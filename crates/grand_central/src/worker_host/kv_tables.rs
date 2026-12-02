@@ -425,11 +425,18 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
 /// ([`Objects::with_kv_tables`](super::Objects::with_kv_tables)). The holder
 /// alone makes and retires lanes, and the host's cache-event adapter alone
 /// writes blocks, cursors and block sizes through them: nothing outside the
-/// crate writes. The public face is four readers: a rank's cursor, a row's
-/// indexed blocks, the resyncs counted under a reason and a model's block
-/// size of record. Each answers a plain value behind one short hold of a
-/// lock of the tables' own (the table's, then one lane's where it reads a
-/// lane), so no caller holds a lock of the tables.
+/// crate writes.
+///
+/// The public face is four readers: a rank's cursor, a row's indexed blocks,
+/// the resyncs counted under a reason and a model's block size of record.
+/// Each answers a plain value. It holds a lock of the tables' own for a
+/// moment: the table's, then one lane's where it reads a lane. So no caller
+/// holds a lock of the tables.
+///
+/// A controller's snapshot sums the indexes through one reader more, which
+/// the crate keeps to itself. It holds the table's lock once, for the ids of
+/// the lanes. Then it finds and reads a lane at a time, as the readers above
+/// do: never a lane's lock under the table's.
 #[derive(Default)]
 pub struct KvTables {
     table: Mutex<Table>,
@@ -687,4 +694,138 @@ impl KvTables {
             .as_ref()
             .map_or(0, |held| held.index.chain.worker_block_count(held.worker))
     }
+
+    /// The indexes of the models `named` summed for an operator's
+    /// snapshot, and every index where it names none.
+    ///
+    /// Two steps, and never a lane's lock under the table's. The first is
+    /// one hold of the table's lock for plain words alone
+    /// ([`Self::lanes_of`]). Then a lane at a time ([`Self::summed`]): the
+    /// table's lock for the one lookup, and that lane's lock alone for
+    /// three words. A lane that left between the two steps is counted
+    /// nowhere, and so is one made again under its row's id for a model
+    /// that is not named. The five counts are not one instant's.
+    #[cfg(feature = "controller")]
+    pub(crate) fn summary(&self, named: &[String]) -> KvSummary {
+        let (ids, indexes) = self.lanes_of(named);
+        self.summed(&ids, named, indexes)
+    }
+
+    /// The first step of [`Self::summary`], in one hold of the table's lock.
+    /// It answers the ids of the lanes that write an index of a model
+    /// `named`, or of every lane where it names none, and the count of those
+    /// indexes. Under the hold nothing is allocated and no handle is copied:
+    /// the room is made ahead of it. A lane is told by its index, as
+    /// [`LentIndex::number_of`] tells one, so no name is compared a lane.
+    ///
+    /// The hold grows with `named`: one lookup of an index for each model
+    /// named, by its name, ahead of the pass over the lanes. The caller
+    /// bounds the names: a snapshot names 128 models at most.
+    #[cfg(feature = "controller")]
+    fn lanes_of(&self, named: &[String]) -> (Vec<WorkerId>, u32) {
+        let count = |indexes: usize| u32::try_from(indexes).unwrap_or(u32::MAX);
+        let mut ids = Vec::new();
+        let mut told = rustc_hash::FxHashSet::default();
+        told.reserve(named.len());
+        loop {
+            let table = self.table.lock();
+            let lanes = table.lanes.len();
+            if lanes > ids.capacity() {
+                // The room is made outside the hold, and the table read anew.
+                drop(table);
+                ids.reserve(lanes);
+                continue;
+            }
+            if named.is_empty() {
+                ids.extend(table.lanes.keys().copied());
+                return (ids, count(table.indexes.len()));
+            }
+            let indexes = named.iter().filter_map(|model| table.indexes.get(&**model));
+            told.extend(indexes.map(|model| Arc::as_ptr(&model.index)));
+            let lanes = table.lanes.iter();
+            let writes = lanes.filter(|(_, entry)| told.contains(&Arc::as_ptr(&entry.index)));
+            ids.extend(writes.map(|(id, _)| *id));
+            return (ids, count(told.len()));
+        }
+    }
+
+    /// The lane of `id` where its row is indexed under a model of `named`.
+    /// With `named` empty any model does. It is one hold of the table's
+    /// lock, as [`Self::lane`] takes it, and one name hashed under it.
+    #[cfg(feature = "controller")]
+    fn lane_under(
+        &self,
+        id: WorkerId,
+        named: &rustc_hash::FxHashSet<&str>,
+    ) -> Option<Arc<Mutex<Lane>>> {
+        let table = self.table.lock();
+        let entry = table.lanes.get(&id)?;
+        let told = named.is_empty() || named.contains(&*entry.model);
+        told.then(|| Arc::clone(&entry.lane))
+    }
+
+    /// The second step of [`Self::summary`]: the lanes of `ids` summed, a
+    /// lane at a time, over `indexes` indexes. Each lane is found under the
+    /// table's lock ([`Self::lane_under`]) and read under its own lock
+    /// alone: whether it was heard, its cursor's view and its blocks. A
+    /// lane that left since its id was read is counted nowhere.
+    ///
+    /// A row stated anew between the two steps keeps its id, and its lane
+    /// is made again: under another model where its first model moved. So
+    /// where models are named each lookup tells the lane's model again, by
+    /// its name: one name a lane, hashed under that lookup's hold.
+    #[cfg(feature = "controller")]
+    fn summed(&self, ids: &[WorkerId], named: &[String], indexes: u32) -> KvSummary {
+        let mut summary = KvSummary {
+            indexes,
+            ..KvSummary::default()
+        };
+        // The names once, ahead of every lock. With none named the set is
+        // empty and allocates nothing.
+        let named: rustc_hash::FxHashSet<&str> = named.iter().map(String::as_str).collect();
+        for id in ids {
+            let Some(lane) = self.lane_under(*id, &named) else {
+                continue;
+            };
+            let lane = lane.lock();
+            let Some(held) = &lane.held else {
+                continue;
+            };
+            let blocks = held.index.chain.worker_block_count(held.worker);
+            summary.blocks = summary
+                .blocks
+                .saturating_add(u64::try_from(blocks).unwrap_or(u64::MAX));
+            summary.lanes += 1;
+            if lane.heard {
+                let cursor = lane.cursor.view();
+                if cursor.replay_pending || cursor.degraded {
+                    summary.resyncing += 1;
+                } else {
+                    summary.live += 1;
+                }
+            }
+        }
+        summary
+    }
+}
+
+/// The indexes as an operator's snapshot sums them ([`KvTables::summary`]):
+/// five plain counts.
+#[cfg(feature = "controller")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct KvSummary {
+    /// The blocks the lanes told hold. A block two rows hold counts twice.
+    pub(crate) blocks: u64,
+    /// The lanes told: the worker rows that publish cache events. A rank of
+    /// a data-parallel engine is a row.
+    pub(crate) lanes: u32,
+    /// The lanes heard from whose cursor asks no replay and is not
+    /// degraded. A lane that a resync started over reads live until its
+    /// next batch: its cursor holds neither mark.
+    pub(crate) live: u32,
+    /// The lanes heard from that are not live: a replay asked whose batches
+    /// have not arrived, or a set a gap left partial until a resync.
+    pub(crate) resyncing: u32,
+    /// The indexes told: one a model that a lane writes.
+    pub(crate) indexes: u32,
 }

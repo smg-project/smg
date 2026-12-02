@@ -465,6 +465,9 @@ class RouterArgs:
     epd_disaggregation: bool = False  # Enable Encode-Prefill-Decode disaggregated mode
     eviction_interval_secs: int = 120
     grand_central: str = "off"
+    # The gateway listener (HOST:PORT) of the Grand Central controller this
+    # gateway is under; it then follows the controller's worker list
+    grand_central_address: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -735,6 +738,8 @@ class RouterArgs:
     # Per-tenant token/request rate limiting
     tenant_rate_limit_config: str | None = None
     tenant_rate_limit_enabled: bool = False
+    # Opt-in per-tenant token usage Prometheus metrics for HTTP workers
+    tenant_token_metrics_enabled: bool = False
     # Tokenizer cache configuration
     tokenizer_cache_enable_l0: bool = False
     tokenizer_cache_enable_l1: bool = False
@@ -1039,6 +1044,23 @@ class RouterArgs:
                 f" Under a provider backend alone (such as --{prefix}backend openai, without"
                 f" --{prefix}enable-igw) the gateway places by no routing policy: on without a"
                 " policy document moves nothing there, and the start says so once."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-address",
+            metavar="HOST:PORT",
+            default=RouterArgs.grand_central_address,
+            help=(
+                "Put this gateway under a Grand Central controller: the address of the"
+                " controller's gateway listener. The controller supplies the workers. The"
+                " gateway follows its worker list, and registers, discovers and health-checks"
+                " no worker of its own and polls no load. The controller decides a request's"
+                " worker on the routes that ask it (crates/grand_central/docs/service.md lists"
+                " them). The gateway's own engine places every other request over that list."
+                " On those routes it also decides a request when it has no session with the"
+                " controller, no answer in time or no target it can send to."
+                f" Needs --{prefix}grand-central on and Linux or macOS, and is"
+                " refused beside worker URLs, a discovery provider or a mesh."
             ),
         )
         routing_group.add_argument(
@@ -2274,6 +2296,17 @@ class RouterArgs:
             action="extend",
             help="Buckets for Prometheus duration metrics",
         )
+        prometheus_group.add_argument(
+            f"--{prefix}tenant-token-metrics-enabled",
+            action="store_true",
+            default=False,
+            help=(
+                "Report worker-reported token usage by authenticated tenant on HTTP"
+                " workers (smg_tenant_tokens_total and"
+                " smg_tenant_token_usage_outcomes_total). Only configured"
+                " tenant_api_keys tenants are labelled."
+            ),
+        )
         profiling_group.add_argument(
             f"--{prefix}jemalloc-prof-dir",
             type=str,
@@ -2791,7 +2824,8 @@ class RouterArgs:
             default=RouterArgs.parser,
             choices=["legacy", "symphony"],
             help="Which parser reads a chat completion's reasoning and tool calls: Symphony "
-            "(symphony, the default) or the per-model parsers (legacy). With Symphony, a model's "
+            "(symphony, the default) or the per-model parsers (legacy); a model whose cards mark "
+            "a table is read by it under either choice. With Symphony, a model's "
             "worker labels decide, "
             "else --tool-call-parser and --reasoning-parser, else Symphony's registry for a model it knows "
             "(a reasoning name alone that a table answers to comes after the registry): "

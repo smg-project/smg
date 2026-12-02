@@ -1,6 +1,7 @@
 //! A gateway's decide stream: which worker a present gateway is answered, a
 //! worker added over the wire, a frame held to the workers that meet its
-//! stated demand, and a dispatch that feeds a registered scorer.
+//! stated demand, and a dispatch that feeds a registered scorer. A
+//! decision's lease in the operators' snapshot too.
 
 use std::{
     io::Write,
@@ -225,12 +226,10 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
 }
 
 /// A worker added through the control listener is decided for a present
-/// gateway with no ask for a build anywhere: the served controller's own
-/// loop pays the build the registration owes. Its tick alone pays inside
-/// this case's bound, so the wake that pays at the window's end is held by
-/// the loop's own case, under paused time.
+/// gateway with no ask for a build anywhere: its registration is in force
+/// when the call answers, and no loop of the served controller pays for it.
 #[tokio::test]
-async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
+async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     use smg_grand_central::service::proto::{
         register_worker_request::Mode, worker_event::Event, RegisterWorkerRequest, WireMode,
         WorkerSpec,
@@ -306,9 +305,8 @@ async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
             .into_inner();
 
         // The add of a worker whose policy turns its probes off: the call's
-        // connect signal readies it. No call asks for a build: the served
-        // loop pays it.
-        let builds = store.membership_builds();
+        // connect signal readies it. No call asks for a build: there is
+        // none.
         let request = RegisterWorkerRequest {
             spec: Some(WorkerSpec {
                 url: "http://w.fleet:8000".to_owned(),
@@ -380,7 +378,6 @@ async fn a_worker_added_over_the_wire_is_decided_with_no_ask_for_a_build() {
                 break;
             }
         }
-        assert_eq!(store.membership_builds(), builds + 1);
 
         stop.send(()).expect("the serve is listening for the stop");
     };
@@ -681,7 +678,7 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         let all = BTreeSet::from([first, second, third]);
 
         // Frames that state no demand, until their picks have named the
-        // three: the served loop pays the builds the registrations owe.
+        // three: each registration is in force at its answer.
         let mut asked = 0u32;
         let mut named = BTreeSet::new();
         while named != all {
@@ -1288,7 +1285,6 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
         };
         ready(&holder, &store, stated).expect("a ready worker");
     }
-    store.publish_now();
 
     let mut readiness = controller.readiness();
     let addr = controller
@@ -1411,6 +1407,182 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
     served.expect("a clean stop");
 }
 
+/// A controller of the stock build takes a document that matches by a
+/// tenant and by a priority band, and decides each frame under the first
+/// binding that takes it. A frame states its tenant by a plain key or by
+/// the key's fingerprint, and the controller checks no caller. A client
+/// that states none is of no tenant and in band zero: its frame passes to
+/// the next binding that takes it, and where none does it is declined
+/// under the name `binding`.
+#[tokio::test]
+async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
+    use smg_grand_central::{
+        document::API_VERSION,
+        engine::BINDING,
+        service::proto::{identity::Form, Identity},
+    };
+
+    const GATEWAY: &str = "gateway-a";
+    const MODEL: &str = "m";
+    // A model the last binding does not name: its requests are decided by
+    // a binding that takes them by their tenant or their band, or by none.
+    const ANOTHER: &str = "another";
+    const PATIENCE: Duration = Duration::from_secs(12);
+
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    controller
+        .identity_as_told("gateway")
+        .expect("the listener");
+
+    // A trace numbers the profiles by name: 0, 1 and 2 here.
+    let mut file = tempfile::NamedTempFile::new().expect("a policy file");
+    write!(
+        file,
+        "apiVersion: {API_VERSION}\nprofiles:\n  a-named: {{pick: random}}\n  b-raised: {{pick: random}}\n  c-shared: {{pick: random}}\nbindings:\n  - match: {{tenant: acme}}\n    profile: a-named\n  - match: {{priority: {{min: 100}}}}\n    profile: b-raised\n  - match: {{model: {MODEL}}}\n    profile: c-shared\n"
+    )
+    .expect("the document is written");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("a stock controller takes a document that matches by a tenant and by a band");
+
+    let (store, holder) = (controller.store(), controller.workers());
+    for (key, model) in [
+        ("http://first:8000", MODEL),
+        ("http://second:8000", MODEL),
+        ("http://third:8000", ANOTHER),
+    ] {
+        let stated = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        };
+        ready(&holder, &store, stated).expect("a ready worker");
+    }
+
+    let mut readiness = controller.readiness();
+    let addr = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway listener");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (served, ()) = tokio::join!(
+        controller.serve(async {
+            let _ = stopped.await;
+        }),
+        async {
+            timeout(PATIENCE, async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+                    .await
+                    .expect("the listener accepts");
+                let (frames, sent) = mpsc::channel(4);
+                let mut session = client
+                    .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+                    .await
+                    .expect("a session")
+                    .into_inner();
+                frames
+                    .send(GatewayFrame {
+                        frame: Some(gateway_frame::Frame::Hello(Hello {
+                            gateway_id: GATEWAY.to_owned(),
+                            protocol_min: 1,
+                            protocol_max: 1,
+                            ..Hello::default()
+                        })),
+                        ..GatewayFrame::default()
+                    })
+                    .await
+                    .expect("the Hello");
+                let welcome = session
+                    .message()
+                    .await
+                    .expect("a frame")
+                    .expect("a Welcome");
+                assert!(matches!(
+                    welcome.frame,
+                    Some(controller_frame::Frame::Welcome(_))
+                ));
+
+                let (requests, sent) = mpsc::channel(4);
+                let mut answers = client
+                    .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+                    .await
+                    .expect("a decide stream")
+                    .into_inner();
+                let stated = |form: Form| Some(Identity { form: Some(form) });
+                let acme = fingerprint(b"acme");
+                // Each frame: its model, its tenant, its band, and the
+                // profile that decides it, or none where no binding takes
+                // it.
+                let frames_asked = [
+                    (MODEL, stated(Form::Plain("acme".to_owned())), 0, Some(0)),
+                    (MODEL, stated(Form::Hash(acme)), 0, Some(0)),
+                    (MODEL, stated(Form::Plain("other".to_owned())), 0, Some(2)),
+                    (MODEL, stated(Form::Plain("other".to_owned())), 100, Some(1)),
+                    // A client that states no tenant: none, a fingerprint
+                    // of zero, an empty name.
+                    (MODEL, None, 0, Some(2)),
+                    (MODEL, stated(Form::Hash(0)), 0, Some(2)),
+                    (MODEL, stated(Form::Plain(String::new())), 0, Some(2)),
+                    (MODEL, None, 200, Some(1)),
+                    (MODEL, None, -100, Some(2)),
+                    // A binding by a tenant names no model: it takes the
+                    // tenant's request for any. No binding takes a frame
+                    // of no tenant, in band zero, for a model the last
+                    // binding does not name.
+                    (ANOTHER, stated(Form::Plain("acme".to_owned())), 0, Some(0)),
+                    (ANOTHER, None, 0, None),
+                ];
+                for (at, (model, tenant, priority, profile)) in frames_asked.into_iter().enumerate()
+                {
+                    requests
+                        .send(DecideRequest {
+                            request_id: vec![b'r', u8::try_from(at).expect("a short list")],
+                            facts: Some(RequestFacts {
+                                model: model.to_owned(),
+                                tenant,
+                                priority,
+                                budget_micros: 1_470_000,
+                                ..RequestFacts::default()
+                            }),
+                            constraints: None,
+                            again: false,
+                            ..Default::default()
+                        })
+                        .await
+                        .expect("a request");
+                    let answer = answers
+                        .message()
+                        .await
+                        .expect("an answer")
+                        .expect("a decision");
+                    let Some(decide_answer::Answer::Decision(answer)) = answer.answer else {
+                        panic!("a decision answers the request {at}: {answer:?}");
+                    };
+                    match (profile, &answer.outcome) {
+                        (Some(profile), Some(decision::Outcome::Pick(_))) => {
+                            let trace = answer.trace.as_ref().expect("a decision's trace");
+                            assert_eq!(trace.profile, profile, "the frame {at}: {answer:?}");
+                        }
+                        (None, Some(decision::Outcome::Shed(shed))) => {
+                            assert_eq!(shed.emptied_by, BINDING, "the frame {at}: {answer:?}");
+                        }
+                        _ => panic!("the frame {at}: {answer:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("the decisions");
+            stop.send(()).expect("the serve is listening for the stop");
+        }
+    );
+    served.expect("a clean stop");
+}
+
 /// A controller that runs a document naming the `bucket` scorer serves it,
 /// as the stage named in a profile and as the preset. A prefill is placed
 /// by its request's size, and the stage hears the lease its controller
@@ -1454,7 +1626,6 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
         let prefills = ["http://p0:8000", "http://p1:8000"]
             .map(|key| ready(&holder, &store, worker(key, Role::Prefill)).expect("a prefill"));
         ready(&holder, &store, worker("http://d0:8000", Role::Decode)).expect("a decode");
-        store.publish_now();
 
         let mut readiness = controller.readiness();
         let addr = controller
@@ -1539,4 +1710,212 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
         asked.expect("the decisions within the case's patience");
         served.expect("a clean stop");
     }
+}
+
+/// A served decision's lease is told by the operators' snapshot, over the
+/// wire, while it is in flight. The row is under its gateway's name, on
+/// the worker the pick named, by the fingerprint of its request's id. It
+/// waits for its dispatch at first, and reads dispatched once the gateway
+/// said so.
+///
+/// The gateway is told too, in the gateways slice: by its name, under the
+/// zone and the protocol its `Hello` said, with its one decide stream and
+/// its one lease in flight.
+#[tokio::test]
+async fn a_served_decisions_lease_is_told_in_a_snapshot() {
+    use smg_grand_central::service::proto::{
+        snapshot_request::Slice, Dispatched, Locality, Side, SnapshotRequest,
+    };
+    const GATEWAY: &str = "gateway-s";
+    const MODEL: &str = "model-s";
+    const PATIENCE: Duration = Duration::from_secs(20);
+    let mut controller = Controller::bind(config()).await.expect("bind");
+    for name in ["gateway", "control"] {
+        controller
+            .identity_as_told(name)
+            .expect("a listener of the configuration");
+    }
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let key = "http://s.fleet:8000".to_owned();
+    let stated = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        max_running: Some(256),
+        ..WorkerFacts::default()
+    };
+    let worker = ready(&holder, &store, stated).expect("a ready worker");
+    let mut document = PolicySpec::preset("random").expect("a preset of this build");
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("the preset validates");
+    store.apply(spec).expect("above the unbound start");
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let gateway = addresses
+            .of(Scope::Gateway)
+            .expect("every scope is mounted");
+        let control = addresses
+            .of(Scope::Control)
+            .expect("every scope is mounted");
+        let mut client = GrandCentralClient::connect(format!("http://{gateway}"))
+            .await
+            .expect("the listener accepts");
+        let mut operator = GrandCentralClient::connect(format!("http://{control}"))
+            .await
+            .expect("the listener accepts");
+        let (frames, sent) = mpsc::channel(4);
+        let mut session = client
+            .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("the stream opens")
+            .into_inner();
+        let hello = Hello {
+            gateway_id: GATEWAY.to_owned(),
+            protocol_min: 1,
+            protocol_max: 1,
+            locality: Some(Locality {
+                zone: "zone-s".to_owned(),
+                ..Locality::default()
+            }),
+            ..Hello::default()
+        };
+        frames
+            .send(GatewayFrame {
+                frame: Some(gateway_frame::Frame::Hello(hello)),
+                ..GatewayFrame::default()
+            })
+            .await
+            .expect("the stream takes the Hello");
+        let answer = timeout(PATIENCE, session.message())
+            .await
+            .expect("a Welcome within the case's patience")
+            .expect("a frame, not a status")
+            .expect("a frame, not the stream's end");
+        assert!(
+            matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+            "a Welcome answers a Hello: {answer:?}"
+        );
+        let (requests, sent) = mpsc::channel(4);
+        let mut answers = client
+            .decide(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+            .await
+            .expect("a present gateway's stream opens")
+            .into_inner();
+        requests
+            .send(DecideRequest {
+                request_id: b"request-s".to_vec(),
+                facts: Some(RequestFacts {
+                    model: MODEL.to_owned(),
+                    budget_micros: 5_000_000,
+                    ..RequestFacts::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("the stream takes the request");
+        let answer = timeout(PATIENCE, answers.message())
+            .await
+            .expect("an answer within the case's patience")
+            .expect("an answer, not a status")
+            .expect("an answer, not the stream's end");
+        let Some(decide_answer::Answer::Decision(decided)) = answer.answer else {
+            panic!("a decision answers the request: {answer:?}");
+        };
+        let lease_id = decided.leases[0].id;
+
+        let asked = SnapshotRequest {
+            slices: vec![Slice::Leases.into()],
+            ..SnapshotRequest::default()
+        };
+        let mut told = async || {
+            let answer = operator
+                .get_snapshot(stating(Some("operator"), asked.clone()))
+                .await;
+            answer.expect("the snapshot is served").into_inner()
+        };
+        let waiting = told().await;
+        let [row] = waiting.leases.as_slice() else {
+            panic!("one lease row: {waiting:?}");
+        };
+        assert_eq!(
+            (row.gateway_id.as_str(), row.worker_id, row.dispatched),
+            (GATEWAY, worker.0, false),
+            "{row:?}"
+        );
+        assert_eq!(row.request_id, fingerprint(b"request-s").to_be_bytes());
+        let lease = row.lease.as_ref().expect("the side's lease");
+        assert_eq!(
+            (lease.id, lease.side(), lease.term),
+            (lease_id, Side::Single, 1),
+            "{row:?}"
+        );
+        assert!(lease.dispatch_ttl_ms > 0, "it waits for its dispatch");
+
+        frames
+            .send(GatewayFrame {
+                seq: 1,
+                frame: Some(gateway_frame::Frame::Dispatched(Dispatched {
+                    lease_id,
+                    side: Side::Single.into(),
+                    ..Dispatched::default()
+                })),
+                ..GatewayFrame::default()
+            })
+            .await
+            .expect("the stream takes the dispatch");
+        let started = Instant::now();
+        loop {
+            let answer = told().await;
+            let [row] = answer.leases.as_slice() else {
+                panic!("one lease row: {answer:?}");
+            };
+            if row.dispatched {
+                let left = row.lease.as_ref().map(|lease| lease.dispatch_ttl_ms);
+                assert_eq!(left, Some(0), "a dispatched side waits no more");
+                break;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the dispatch is applied inside the patience: {answer:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // The gateway itself, while its session and its decide stream stand
+        // and its one lease is dispatched.
+        let asked = SnapshotRequest {
+            slices: vec![Slice::Gateways.into()],
+            ..SnapshotRequest::default()
+        };
+        let answer = operator
+            .get_snapshot(stating(Some("operator"), asked))
+            .await
+            .expect("the snapshot is served")
+            .into_inner();
+        let [row] = answer.gateways.as_slice() else {
+            panic!("one gateway row: {answer:?}");
+        };
+        assert_eq!(
+            (row.gateway_id.as_str(), row.zone.as_str(), row.protocol),
+            (GATEWAY, "zone-s", 1),
+            "{row:?}"
+        );
+        assert_eq!(
+            (row.decide_streams, row.idle_ms, row.leases),
+            (1, 0, 1),
+            "{row:?}"
+        );
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
 }

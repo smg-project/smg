@@ -4,6 +4,8 @@
 //! file of its subject, which reads this file's helpers:
 //!
 //! - `single`: a single request's frame, and a frame that stands alone;
+//! - `canary`: a single request's frame under a binding that names a
+//!   canary;
 //! - `pair`: a pair's frame at its prefill;
 //! - `decode_call`: a decode call behind a pair, under no sessions rule;
 //! - `sessions`: a pair's frame and a decode call under a sessions rule;
@@ -12,7 +14,9 @@
 //! - `found`: a frame over workers a provider found;
 //! - `named`: a frame whose request names its worker;
 //! - `vetoes`: a veto where the worker list and the world disagree on a
-//!   worker's models.
+//!   worker's models;
+//! - `wildcard`: a frame that states the worker crate's wildcard for its
+//!   model, and one that states a name nobody serves.
 
 use std::{
     collections::BTreeSet,
@@ -77,16 +81,19 @@ use crate::{
     worker_host::{tests::stand, Members, Objects},
 };
 
+mod canary;
 mod decode_call;
 mod demands;
 mod encode;
 mod found;
+mod labelled;
 mod leaving;
 mod named;
 mod pair;
 mod sessions;
 mod single;
 mod vetoes;
+mod wildcard;
 
 /// A gateway that is not the cases' own.
 const OTHER: GatewayId = GatewayId(12);
@@ -359,6 +366,16 @@ fn stock_pair_plan() -> AppliedSpec {
     pair_plan(&StageRegistry::builtin(), r#"["healthy"]"#, draws)
 }
 
+/// What the leases on file book on the worker of the row `id`, as its
+/// object counts it. The holder is asked for the object, so the worker of
+/// a row the store holds no more reads too.
+fn load_of(objects: &Objects<Members>, id: WorkerId) -> usize {
+    let held = objects
+        .object(id)
+        .and_then(|object| objects.registry().get(&object));
+    held.expect("its object").load()
+}
+
 /// A ready member `name` of [`PAIRED`] on `role`'s side, on the HTTP wire,
 /// written through `objects`: one `only` alone dials where it names a
 /// gateway.
@@ -618,7 +635,7 @@ fn served_call(
     let request = Checked::new(frame).expect("a frame the record holds");
     let taken = taken_at(&request, gateway, (now, now), place);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let held = (held.0, held.1, Default::default(), 0);
+    let held = (held.0, held.1, Default::default(), 0, false);
     let decided = store.deciding(|world| {
         decide_decode(
             store,

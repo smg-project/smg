@@ -38,10 +38,9 @@ async fn held_back_under(bed: &mut Bed, model: &str, vetoed: WorkerId) {
     assert!(theirs.contains(&vetoed), "{theirs:?}");
 }
 
-/// One more single of the bed's model, never published: its row is
-/// written as a registration call writes it, and its connect signal makes
-/// it ready. The build that lists it is still owed, and no world lists the
-/// worker.
+/// One more single of the bed's model, joined behind the bed's start: its
+/// row is written as a registration call writes it, and its connect signal
+/// makes it ready. The write lists the worker in the store's world.
 fn late_single(bed: &Bed) -> WorkerId {
     let key = String::from("http://late:8000");
     let facts = WorkerFacts {
@@ -59,8 +58,6 @@ fn late_single(bed: &Bed) -> WorkerId {
     bed.reads
         .objects
         .connect_row(&bed.store, late, row.revision);
-    let listed = bed.store.snapshot().booked_of(late);
-    assert_eq!(listed, None, "no world lists the worker yet");
     late
 }
 
@@ -75,12 +72,11 @@ fn seated(bed: &Bed) -> SessionPlace {
 }
 
 /// A gateway's veto holds a worker back from that gateway's decisions
-/// inside the worker's registration window too. The worker's objects
-/// follow its registration as the write lands, so a decision can pick it
-/// while the build that lists it is still owed, and the veto is written
-/// in that window.
+/// from the worker's first write on: a worker that joined behind the
+/// bed's start is a member when its write answers, and the veto written
+/// next stands on it.
 #[tokio::test]
-async fn a_gateways_veto_on_a_worker_inside_its_registration_window_holds_it_back() {
+async fn a_gateways_veto_on_a_worker_that_just_joined_holds_it_back() {
     let mut bed = leading([]);
     let late = late_single(&bed);
     let until = bed.script.taken + Duration::from_secs(60);
@@ -92,7 +88,7 @@ async fn a_gateways_veto_on_a_worker_inside_its_registration_window_holds_it_bac
 /// is the door a served gateway's report of an open breaker takes: the
 /// presence table writes the frame's end through its note.
 #[tokio::test]
-async fn a_veto_frame_on_a_worker_inside_its_registration_window_holds_it_back() {
+async fn a_veto_frame_on_a_worker_that_just_joined_holds_it_back() {
     let mut bed = leading([]);
     let seat = seated(&bed);
     let late = late_single(&bed);
@@ -105,7 +101,7 @@ async fn a_veto_frame_on_a_worker_inside_its_registration_window_holds_it_back()
 /// So does a veto the gateway's `Hello` lists: the table writes each
 /// listed worker's end through the same door of the store.
 #[tokio::test]
-async fn a_hellos_veto_on_a_worker_inside_its_registration_window_holds_it_back() {
+async fn a_hellos_veto_on_a_worker_that_just_joined_holds_it_back() {
     let mut bed = leading([]);
     let seat = seated(&bed);
     let late = late_single(&bed);

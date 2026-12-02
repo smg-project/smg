@@ -1,13 +1,21 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
+    time::Duration,
+};
 
 use smg_worker::{
     health::overload::OverloadThresholds,
+    identity::builder::rank_url,
     jobs::{
         queue::{JobOutcomeError, JobQueue, JobQueueConfig},
         WorkerJob, WorkerJobAsker, WorkerRegistrationMode,
     },
     worker::{HealthCheckConfig, WorkerSpec, WorkerUpdateRequest},
 };
+use tokio::{net::TcpListener, task::JoinSet};
 use tonic::Status;
 
 use super::{
@@ -23,7 +31,7 @@ use crate::{
         replication::tests::journaled_from,
         Config,
     },
-    store::{MemoryStore, Registrant, WorkerStatus},
+    store::{MemoryStore, Registrant, WorkerFacts, WorkerStatus},
 };
 
 const TERM: u64 = 3;
@@ -122,6 +130,113 @@ async fn a_registration_writes_the_workers_row_and_a_removal_takes_it_out() {
     assert!(drained, "the row left with no drain");
     assert!(store.by_key(&url).is_none());
     assert!(jobs.registry.get_by_url(&url).is_none());
+}
+
+/// The job dialed its worker and read its models, so the row it registers
+/// is ready when the job answers, with its checks on and no probe run: a
+/// worker takes traffic at its registration's end, as at a gateway. The
+/// row's object is ready with it.
+#[tokio::test]
+async fn a_registrations_row_is_ready_when_its_job_answers() {
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let (store, jobs, queue) = queue(true);
+
+    queue
+        .submit_and_wait(found(&url), WAIT)
+        .await
+        .expect("the registration");
+    let row = store.by_key(&url).expect("the worker's row");
+    assert!(row.facts.health.probes, "its checks are on");
+    assert_eq!(row.status, WorkerStatus::Ready);
+    let object = jobs.registry.get_by_url(&url).expect("the row's object");
+    assert!(object.is_healthy(), "the object is ready with its row");
+}
+
+/// A listener that takes each caller's connection and closes it unanswered.
+/// Beside its address: a read of how many connections it has taken, and
+/// its task.
+async fn silent_worker() -> (String, impl Fn() -> usize, JoinSet<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let addr = listener.local_addr().expect("the port's address");
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&taken);
+    let mut task = JoinSet::new();
+    task.spawn(async move {
+        while listener.accept().await.is_ok() {
+            counted.fetch_add(1, Relaxed);
+        }
+    });
+    (format!("http://{addr}"), move || taken.load(Relaxed), task)
+}
+
+/// A registration that meets a row another maker holds at its address
+/// ends ahead of its dial, with the store's sentence: the worker gets no
+/// call of it, and the rows stay their maker's. The rows of a worker's
+/// ranks hold its address the same. Where no row stands at the address,
+/// and where the row there is the discovery's own, the job dials.
+#[tokio::test]
+async fn a_registration_over_another_makers_row_ends_ahead_of_its_dial() {
+    const ENDED: &str = "the registration ended ahead of its dial: the row was made by a control \
+                         call: its maker alone changes it";
+    let (plain, plain_dialed, _plain) = silent_worker().await;
+    let (ranked, ranked_dialed, _ranked) = silent_worker().await;
+    let (free, free_dialed, _free) = silent_worker().await;
+    let (own, own_dialed, _own) = silent_worker().await;
+    let (store, jobs, queue) = queue(true);
+    let stated = |key: String, engine: &str, rank: u16, size: u16| WorkerFacts {
+        key,
+        engine: engine.to_owned(),
+        models: vec!["served".to_owned()],
+        dp_rank: rank,
+        dp_size: size,
+        ..WorkerFacts::default()
+    };
+    let rows = [
+        stated(plain.clone(), &plain, 0, 1),
+        stated(rank_url(&ranked, 0), &ranked, 0, 2),
+        stated(rank_url(&ranked, 1), &ranked, 1, 2),
+    ];
+    for facts in rows {
+        let laid = jobs.objects.upsert(&store, facts, Registrant::Control);
+        assert!(laid.is_some(), "a control call's row");
+    }
+    let found_before = Registrant::provider("discovery", own.as_str()).expect("a provider's key");
+    let laid = jobs
+        .objects
+        .upsert(&store, stated(own.clone(), &own, 0, 1), found_before);
+    assert!(laid.is_some(), "a discovery's row");
+    let before = (store.epoch(), store.by_key(&plain));
+    assert!(before.1.is_some());
+
+    for url in [&plain, &ranked] {
+        let refused = queue.submit_and_wait(found(url), WAIT).await;
+        assert!(
+            matches!(&refused, Err(JobOutcomeError::Failed(why)) if why == ENDED),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        (plain_dialed(), ranked_dialed()),
+        (0, 0),
+        "a worker was dialed"
+    );
+    assert_eq!((store.epoch(), store.by_key(&plain)), before);
+
+    // No row stands at the third address, and the fourth's row is the
+    // discovery's own: each registration dials.
+    for url in [&free, &own] {
+        queue.submit(found(url)).await.expect("the job is queued");
+    }
+    let dialed = tokio::time::timeout(WAIT, async {
+        while free_dialed() == 0 || own_dialed() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    assert!(
+        dialed.await.is_ok(),
+        "a free address and a discovery's own were not both dialed"
+    );
+    assert_eq!((plain_dialed(), ranked_dialed()), (0, 0));
 }
 
 /// The door reads the term at the write. A job whose replica leads no more

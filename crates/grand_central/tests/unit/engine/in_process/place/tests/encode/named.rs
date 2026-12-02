@@ -779,13 +779,18 @@ fn a_side_refused_behind_an_encoder_that_could_not_be_sent_to_ends_the_call() {
 /// for the encoder alone. The call asks again as any pair's does, and
 /// asks the rule of the one place the prefill is held to. The rule
 /// refuses the prefill there, and the request is shed under
-/// `target-worker`, behind one decision: the stages hear one pair issued
-/// and let go. That refusal is the pair's, whatever the ask before it was
-/// given up for: it is no answer of the encoders, and does not stand
-/// under the rule's own name.
+/// `target-worker` on the prefills' side, the list the rule emptied,
+/// behind one decision: the stages hear one pair issued and let go. That
+/// refusal is the pair's, whatever the ask before it was given up for: it
+/// is no answer of the encoders, and does not stand under the rule's own
+/// name.
 ///
 /// The classic router asks its filter of the workers it gathers as
-/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`).
+/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`). A
+/// filter that refuses the named prefill there leaves the number to the
+/// two prefills left: the open prefills are its policy's list
+/// (`P:3388-3391`), and that router places the pair on the one the
+/// number reaches among them (`CH:150-162`).
 #[test]
 fn a_rule_that_refuses_the_named_prefill_behind_an_encoder_misses_the_target() {
     let ring = "consistent_hashing";
@@ -813,7 +818,8 @@ fn a_rule_that_refuses_the_named_prefill_behind_an_encoder_misses_the_target() {
         admits: Some(&rule),
         ..carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers)
     };
-    assert_eq!(placed(engine, &three, &request, 1), Err(MISSED));
+    let on_prefills = Err(missed_on(PairSide::Prefill));
+    assert_eq!(placed(engine, &three, &request, 1), on_prefills);
     assert_eq!(of_prefill.get(), 3, "the count's ask, a send's, the list's");
     // No second decision stands behind the list's refusal.
     let (prefill, decode) = (three.id(0, 1), three.id(1, 0));
@@ -901,26 +907,27 @@ fn a_named_worker_that_cannot_take_an_encode_request_after_all_is_missed_on_its_
 /// here, so the call asks again as any pair's does: it asks the rule of
 /// that one place, the rule takes nobody there, and the request is shed
 /// under `target-worker` and not under the rule's own name. The request
-/// carries its item, so the encode pass is laid for it, and its miss
-/// names no side there. A pair's own call names the prefill side: the
-/// list the rule emptied. A rule that keeps the named prefill and refuses
-/// every decode behind the count is answered alike: the request with its
-/// item is missed on no side, where a pair's own call names the decode
-/// side.
+/// carries its item, and its miss names the prefills' side, the list the
+/// rule emptied, as a pair's own call does. A rule that keeps the named
+/// prefill and refuses every decode behind the count is answered alike:
+/// the request with its item is missed on the decodes' side.
 ///
-/// The last legs make that prefill not ready as the count takes it, so
-/// the first decision sheds the request with the prefill's side. The leg
-/// with its item is a request the encode pass is laid for: such a shed
-/// answers its call ahead of the rule (`pair::goes_to_the_rule`), and the
-/// miss names the prefill's side. The leg that states no items is its
-/// pair's alone, and states no hard demand: there that shed goes to the
-/// rule, the rule takes nobody at the one place, and the miss names the
-/// prefill's side again, as a pair's own does: the rule's list. The leg
-/// that states an empty list of items is answered as that one is: the
-/// pass is laid for neither.
+/// The last requests make that prefill not ready as the count takes it,
+/// so the first decision sheds each with the prefill's side. None of
+/// them states a hard demand, so that shed goes to the rule
+/// (`pair::goes_to_the_rule`): with its item, with no items stated and
+/// with an empty list of them. The rule takes nobody at the one place,
+/// and the miss names the prefills' side again, the rule's list. The rule
+/// is asked of that prefill twice for each of them.
 ///
 /// The classic router asks its filter of the workers it gathers as
-/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`). The
+/// candidates, ahead of its policies (`P:3208-3213`, `P:3329-3344`). A
+/// filter that refuses the named prefill there leaves the number to the
+/// two prefills left: the open prefills are its policy's list
+/// (`P:3388-3391`), and that router places the pair on the one the
+/// number reaches among them (`CH:150-162`). One that refuses every
+/// decode leaves no prefill a partner, and that router refuses for the
+/// decode's role (`P:3345-3372`). The
 /// rule that changes its worker is this case's device for a worker that
 /// leaves between the count and the decision. Where that router gathers
 /// its candidates it asks its filter ahead of a worker's availability
@@ -944,14 +951,14 @@ fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
         admits: Some(&rule),
         ..carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers)
     };
-    assert_eq!(placed(engine, &three, &request, 1), Err(MISSED));
+    let on_prefills = Err(missed_on(PairSide::Prefill));
+    assert_eq!(placed(engine, &three, &request, 1), on_prefills);
     assert!(of_prefill.get() > 2, "asked again at the one place");
 
     // The rule keeps the named prefill and refuses every decode behind the
     // count: it takes a decode until that prefill was asked a second time,
-    // where the first decision's walk reads it. The pass is laid for the
-    // request with its item, so the miss names no side, where a pair's own
-    // names the decode side.
+    // where the first decision's walk reads it. The miss names the decode
+    // side, the list the rule emptied, as a pair's own does.
     let decodes_left = {
         let three = Three::of([3, 3, 2], |_, _| false);
         let of_prefill = Cell::new(0_u32);
@@ -968,7 +975,8 @@ fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
         request.admits = Some(&rule);
         placed(engine, &three, &request, 1)
     };
-    assert_eq!(decodes_left, Err(MISSED), "a laid request, its decodes");
+    let on_decodes = Err(missed_on(PairSide::Decode));
+    assert_eq!(decodes_left, on_decodes, "the request with its item");
 
     // The rule again, and it makes the prefill not ready as the count
     // takes it: the answer of the request with its item, with no items
@@ -993,16 +1001,13 @@ fn a_rule_that_refuses_the_named_prefill_behind_the_count_misses_the_target() {
         let answer = placed(engine, &three, &request, usize::from(encode.is_none()));
         (answer, of_prefill.get())
     };
-    // The pass is laid for the request with its item: the first decision's
-    // shed answers the call with its side, and no rule is asked behind it.
-    assert_eq!(left(None), (Err(missed_on(PairSide::Prefill)), 1));
-    // These legs state no items, or an empty list of them, and no hard
-    // demand: the pass is laid for neither. Each is its pair's alone, its
-    // first decision's shed goes to the rule, which takes nobody at the
-    // place, and the miss names the side of the rule's list.
-    for stated in [None, Some(EncodeItems::default())] {
+    // The request with its item, with no items stated and with an empty
+    // list of them: none states a hard demand. The first decision's shed
+    // goes to the rule, which takes nobody at the place, and the miss
+    // names the side of the rule's list.
+    for encode in [None, Some(None), Some(Some(EncodeItems::default()))] {
         let on_prefills = Err(missed_on(PairSide::Prefill));
-        assert_eq!(left(Some(stated)), (on_prefills, 2));
+        assert_eq!(left(encode), (on_prefills, 2));
     }
 }
 

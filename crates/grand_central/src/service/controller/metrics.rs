@@ -1,14 +1,16 @@
 //! The controller's process series: its state, its start time, the load
-//! monitor's counts, the decide call's and the store's two counts (design 14
-//! names the rest, which arrive with the scopes, the replication and the
-//! election), and the engine's family of the panics it held, as a
-//! gateway names it. They live on a recorder of the controller's own, not the
-//! process global, so a gateway that embeds the controller keeps its
-//! recorder and two controllers in one test process keep theirs; the admin
-//! listener renders it in the Prometheus text form. The monitor's counts
-//! are read from the worker crate at each render, the decide call's from
-//! their atomics and the store's from the store, so none carries a recorder
-//! handle and a decision writes no series.
+//! monitor's counts, the decide call's, the store's and the holder's count
+//! of the members outside a list (design 14 names the rest, which arrive
+//! with the scopes, the replication and the election), and the engine's
+//! family of the panics it held, as a gateway names it. They live on a
+//! recorder of the controller's own, not the process global, so a gateway
+//! that embeds the controller keeps its recorder and two controllers in
+//! one test process keep theirs; the admin listener renders it in the
+//! Prometheus text form. The monitor's counts are read from the worker
+//! crate at each render, the decide call's from their atomics, the store's
+//! from the store and the members outside a list from the holder of the
+//! worker objects, so none carries a recorder handle and a decision writes
+//! no series.
 
 use std::{
     sync::{
@@ -97,7 +99,7 @@ pub const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 /// of a replica under a shared lease has not landed yet. Its gateway
 /// decides such a request. `no_member` is a side issued on a worker that is no
 /// member of the store: neither the decision's world nor the store's own
-/// lookup names a slot of its count, and the side got no lease.
+/// lookup lists it, and the side got no lease.
 pub const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 /// Decide requests that carried more block hashes than their generation
 /// reads of them: decided over the first ones, the rest hashed for nothing.
@@ -256,6 +258,26 @@ struct DecideCounters {
     again: [Counter; 2],
     undialed: Counter,
     outlasted: Counter,
+}
+
+/// What one scrape reads of the store: its counts, and the members outside
+/// the standing generation's lists, `engines` then `zones`, as the holder
+/// of the rows counts them at the scrape. The store's counts alone state
+/// no member outside a list.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Scraped {
+    pub(crate) store: StoreStats,
+    pub(crate) outside: [u32; 2],
+}
+
+/// The store's counts alone, for a case that reads no member outside a
+/// list. No scrape is built so: the gauge is never rendered unread.
+#[cfg(test)]
+impl From<StoreStats> for Scraped {
+    fn from(store: StoreStats) -> Self {
+        let outside = [0; 2];
+        Self { store, outside }
+    }
 }
 
 impl Metrics {
@@ -503,12 +525,12 @@ impl Metrics {
     /// decide call's and the store's read, and the render, with no other
     /// scrape between the sample and the render. Two scrapes across a change
     /// of role each render one state, their own.
-    pub(crate) fn render<S: Into<Sample>>(
+    pub(crate) fn render<S: Into<Sample>, C: Into<Scraped>>(
         &self,
         sample: impl FnOnce() -> S,
         loads: &LoadTotals,
         decides: &DecideStats,
-        store: impl FnOnce() -> StoreStats,
+        store: impl FnOnce() -> C,
     ) -> String {
         let _one = self.scrape.lock();
         let sample = sample().into();
@@ -525,7 +547,7 @@ impl Metrics {
             spec.rejected.absolute(counts.rejected);
         }
         self.observe_decides(decides);
-        self.observe_store(store());
+        self.observe_store(store().into());
         self.handle.render()
     }
 
@@ -559,13 +581,19 @@ impl Metrics {
         self.decides.outlasted.absolute(read(&counts.outlasted));
     }
 
-    /// Sets the store's series from one read of its counts: the members
-    /// outside a list, the lifecycle calls that panicked, and the panics
-    /// its engine held, by kind.
-    fn observe_store(&self, counts: StoreStats) {
-        let [engines, zones] = &self.outside;
-        engines.set(f64::from(counts.outside.engines));
-        zones.set(f64::from(counts.outside.zones));
+    /// Sets the store's series from one read of its counts, the lifecycle
+    /// calls that panicked and the panics its engine held, by kind, and
+    /// the members outside a list as the scrape counted them.
+    fn observe_store(
+        &self,
+        Scraped {
+            store: counts,
+            outside,
+        }: Scraped,
+    ) {
+        for (gauge, count) in self.outside.iter().zip(outside) {
+            gauge.set(f64::from(count));
+        }
         self.lifecycle_faults.absolute(counts.lifecycle_faults);
         // The engine's counts stand for the store's life, whichever
         // document each rose under: each series is set to its count as read.

@@ -37,9 +37,12 @@ mod side_shadows;
 mod vetoed;
 
 mod affinity;
+mod binding_rest;
 mod decode_again;
+mod kept_rows;
 mod leases;
 mod selection;
+mod trees;
 
 const MODEL: &str = "model-a";
 
@@ -338,6 +341,9 @@ struct Host {
     prefills: Arc<[Arc<dyn Worker>]>,
     decodes: Arc<[Arc<dyn Worker>]>,
     lists: [PublishedList; 2],
+    /// The instant the host stamps its decisions with, where a case
+    /// states one; the clock's own at each decision where it states none.
+    stamped: Mutex<Option<Instant>>,
 }
 
 /// A pair's request stated ahead, with the lists its host hands for it
@@ -399,6 +405,7 @@ impl Host {
             prefills,
             decodes,
             lists,
+            stamped: Mutex::new(None),
         }
     }
 
@@ -550,7 +557,8 @@ impl Host {
             facts: stated,
             constraints,
         };
-        let (engine, now) = (&self.engine, Instant::now());
+        let now = (*self.stamped.lock()).unwrap_or_else(Instant::now);
+        let engine = &self.engine;
         let decision = lists.decide(engine, None, now, &mut request, held);
         assert_eq!(request.facts.now_micros, engine.clock().micros(now));
         decision

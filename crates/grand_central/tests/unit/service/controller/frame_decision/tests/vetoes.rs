@@ -2,12 +2,11 @@
 //! world disagree on the model a worker serves. A decision takes its world
 //! at its door and its list from the registry later, and a veto holds its
 //! worker back wherever the list names it. The last two cases remove a
-//! vetoed worker no world has listed yet: its place is held back once,
-//! wherever the removal lands among the decision's reads.
+//! vetoed worker under a decision in flight: its place is held back once.
 
 use std::rc::Rc;
 
-use super::{super::taken_of, leaving::inside_removal, *};
+use super::{super::taken_of_members, leaving::inside_removal, *};
 use crate::{
     service::controller::gateway_places::{Asking, GatewayPlaces, Taken},
     store::{MembershipChange, Registrant, StoreSnapshot},
@@ -139,30 +138,29 @@ fn a_veto_holds_back_a_worker_laid_again_under_a_model_its_row_does_not_name() {
             .expect("the worker");
         assert!(registry.refresh_models(&worker, vec![card(MODEL), card(ADDED)]));
     }
-    let builds = store.membership_builds();
+    let published = store.publications();
     let laid = objects.state_overload_switch(&store, false, &|| true);
     assert!(laid >= 2, "the two objects are laid again: {laid}");
-    assert_eq!(store.membership_builds(), builds, "no write of the store");
+    assert_eq!(store.publications(), published, "no write of the store");
     let named = answered(&store, &store.snapshot(), &objects, ADDED, now);
     assert_eq!(named, BTreeSet::from([beside]));
 }
 
-/// A veto written inside its worker's registration window stands in a
-/// world that names no slot for the worker. Where that worker is removed
-/// while a decision holds the world, the decision holds it back as no
-/// member and passes over its veto: its place is stated once. A frame that
-/// names its worker by number reads the held places one entry a place, so
-/// its count passes the leaving worker and the vetoed one behind it, and
-/// reaches the third.
+/// A decision in flight holds a world that lists a worker and carries its
+/// gateway's veto on it. Where that worker is removed under the decision,
+/// the decision's own world still lists it: the leaving road holds no
+/// place of it, and its veto states its place once. A frame that names its
+/// worker by number reads the held places one entry a place, so its count
+/// passes the leaving worker and the vetoed one behind it, and reaches the
+/// third.
 #[test]
-fn a_named_ask_counts_past_a_vetoed_worker_removed_before_any_world_listed_it() {
+fn a_named_ask_inside_the_removal_of_a_vetoed_worker_counts_past_it_once() {
     let replica = Rc::new(JournaledReplica::new());
     let (store, objects) = (&replica.store, &replica.objects);
     // The stock hash ring document: its binding names a target source.
     let spec = preset("consistent_hashing", 1);
     store.apply(spec).expect("above the unbound start");
-    // Three members written ready and never published: the build that
-    // lists them is still owed.
+    // Three members written ready.
     let written = |name: &str| {
         let key = format!("http://{name}:8000");
         let facts = WorkerFacts {
@@ -197,10 +195,10 @@ fn a_named_ask_counts_past_a_vetoed_worker_removed_before_any_world_listed_it() 
     let until = Some(now + Duration::from_secs(60));
     store.gateway_veto(GATEWAY, leaves, until);
     store.gateway_veto(GATEWAY, vetoed, until);
-    // The world a decision in flight holds: both vetoes stand in it, and
-    // it names no slot for a worker of the three.
+    // The world a decision in flight holds: it lists the three, and both
+    // vetoes stand in it.
     let older = store.snapshot();
-    assert_eq!(older.booked_of(leaves), None, "no world lists it yet");
+    assert!(older.lists(leaves), "the world before the removal");
     let reached = inside_removal(&replica, leaves, move |store, objects| {
         let mut frame = frame_for(PAIRED, 1, 7);
         frame.named_worker = Some(0);
@@ -214,12 +212,11 @@ fn a_named_ask_counts_past_a_vetoed_worker_removed_before_any_world_listed_it() 
     assert_eq!(reached, Some(free), "the count passes both held workers");
 }
 
-/// A removal's build moves what the store's lookup answers under a
-/// decision. Here the removal lands behind the decision's read of its
-/// gateway's vetoes. The leaving worker was a member when the decision
-/// asked, so the hold names no place and the worker's veto states its
-/// place once. Asked again behind the removal, the worker is no member:
-/// a hold read there would state the place a second time.
+/// A removal moves what the store's lookup answers under a decision. Here
+/// the removal lands behind the decision's read of its gateway's vetoes,
+/// and ahead of its read of the members. The decision's own world lists
+/// the leaving worker, so the hold names no place of it, whatever the
+/// store answers by then, and the worker's veto states its place once.
 #[test]
 fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     let store = Arc::new(MemoryStore::new());
@@ -227,8 +224,7 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     let spec = preset("random", 1);
     store.apply(spec).expect("above the unbound start");
     side_member(&store, &objects, "s0", Role::Single, None);
-    // One more member, written ready and never published: the build that
-    // lists it is still owed.
+    // One more member, written ready: its write lists it.
     let key = String::from("http://late:8000");
     let facts = WorkerFacts {
         key: key.clone(),
@@ -247,10 +243,10 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
     objects.connect_row(&store, late, row.revision);
     let now = Instant::now();
     store.gateway_veto(GATEWAY, late, Some(now + Duration::from_secs(60)));
-    // The world a decision in flight holds: the veto stands in it, and it
-    // names no slot for the worker.
+    // The world a decision in flight holds: it lists the worker, and the
+    // veto stands in it.
     let older = store.snapshot();
-    assert_eq!(older.booked_of(late), None, "no world lists it yet");
+    assert!(older.lists(late), "the world before the removal");
     // The decision's reads of its list, in a decision's order.
     let generation = objects.registry().model_generation(PAIRED);
     let generation = generation.expect("the model's members");
@@ -281,12 +277,12 @@ fn a_removal_that_lands_among_a_decisions_reads_states_the_place_once() {
         next
     });
     let mut places = GatewayPlaces::default();
-    let leaving = Some((&*store, &*older));
-    let taken = taken_of(&mut places, leaving, (reach, records), asking, vetoes);
+    let leaving = (&*store, &*older);
+    let taken = taken_of_members(&mut places, leaving, (reach, records), asking, vetoes);
     let Taken::Held(held) = taken else {
         panic!("the gateway dials the list: {taken:?}");
     };
     assert_eq!(held.stalled, [place], "the place is stated once");
     assert_eq!(held.held, [place], "and held once");
-    assert_eq!(store.filed_slot(late), None, "the removal landed");
+    assert!(!store.lists(late), "the removal landed");
 }

@@ -165,6 +165,17 @@ pub enum CallSyntax {
     /// engine picks that reading for the table as a whole, as it picks the framed list for
     /// [`Self::JsonList`]: every call of such a table reads so, one the turn starts in included.
     JsonAlone(Option<&'static str>),
+    /// Python dict literals, `{'name': 'NAME', 'arguments': {…}}`, in one Python list or one
+    /// alone, with no markers around them, or content: Sarashina. The table's one state is an
+    /// arguments state entered at the output's start, and the assembler decides at the first
+    /// byte that is not whitespace: `[` with a `{` behind it is the list, `{` one call,
+    /// anything else content. Each dict is read whole as the Python literal it is (either
+    /// quote, `True`, `False`, `None`, nested lists and dicts) and its call leaves whole. The
+    /// marker is the one the family's model writes before its calls, when the table names
+    /// one (`<|tool_calls|>`): read once, at the output's start or after the turn's text,
+    /// which is content, and dropped as the template's wrapping. [`Self::JsonAlone`] reads
+    /// its marker at the output's start alone.
+    PythonDicts(Option<&'static str>),
     /// An XML tree of arguments: `<invoke name="…">`, then one element per argument, `<key>` to
     /// `</key>`, nested for an object and with `<item>` elements for a list, typed by the request's
     /// tools at every depth: MiniMax M3. The terminal that enters the state is the invoke tag's
@@ -248,6 +259,7 @@ pub(crate) fn json_calls(syntax: Option<&CallSyntax>) -> bool {
             CallSyntax::Tagged(..)
             | CallSyntax::Keyed(_)
             | CallSyntax::Pythonic(_)
+            | CallSyntax::PythonDicts(_)
             | CallSyntax::Xml
             | CallSyntax::Attributed(_)
             | CallSyntax::Gemma(_)
@@ -285,6 +297,7 @@ impl CallSyntax {
             Self::Shaped(shape) => shape.tag_texts(),
             Self::Json
             | Self::Pythonic(_)
+            | Self::PythonDicts(_)
             | Self::JsonList
             | Self::JsonAlone(_)
             | Self::ForcedArguments
@@ -407,6 +420,9 @@ pub struct Format {
     structural_tokens: Vec<String>,
     /// The texts of the tokens the engine stops on that are terminals.
     stop_tokens: Vec<String>,
+    /// The stop tokens a request under the table sends the engine: each text with the id the
+    /// format's own encoding holds it under.
+    engine_stops: Vec<(String, u32)>,
     /// How a shaped call's values read.
     values: Values,
     thinks_first: bool,
@@ -418,6 +434,15 @@ pub struct Format {
     /// Whether the table reads a call where the request declares no tool
     /// ([`Self::reads_calls_without_tools`]).
     reads_undeclared_calls: bool,
+    /// The key under which the model's chat template reads the thought of an assistant turn
+    /// that holds calls ([`Self::thought_key_beside_calls`]).
+    thought_key_beside_calls: Option<&'static str>,
+    /// Whether the model's chat template joins the description of every declared tool to a
+    /// text ([`Self::needs_tool_descriptions`]).
+    needs_tool_descriptions: bool,
+    /// Whether the model's chat template writes the first call of an assistant message and no
+    /// other ([`Self::one_call_a_message`]).
+    one_call_a_message: bool,
     /// Whether the JSON of a call's arguments, as the layout writes it, holds none of the
     /// terminals that leave the call ([`Self::keeps_exits_out_of_json`]).
     keeps_exits_out_of_json: bool,
@@ -541,11 +566,15 @@ impl Format {
             unopened: None,
             structural_tokens: Vec::new(),
             stop_tokens: Vec::new(),
+            engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
             addressed_messages: false,
             close_ends_every_message: false,
             reads_undeclared_calls: false,
+            thought_key_beside_calls: None,
+            needs_tool_descriptions: false,
+            one_call_a_message: false,
             keeps_exits_out_of_json: false,
             marker_tokens: Vec::new(),
             layout: None,
@@ -781,6 +810,34 @@ impl Format {
         &self.stop_tokens
     }
 
+    /// The stop tokens a request under the table sends the engine as stop token ids, in the
+    /// order given ([`Self::engine_stops`]), each with the id the format's own encoding holds
+    /// it under: the engine ends a turn at them whatever end ids the checkpoint's own files
+    /// list.
+    #[must_use]
+    pub(crate) fn stops_the_engine_at<'t>(
+        mut self,
+        stops: impl IntoIterator<Item = (&'t str, u32)>,
+    ) -> Self {
+        self.engine_stops = stops
+            .into_iter()
+            .map(|(text, id)| (text.to_string(), id))
+            .collect();
+        self
+    }
+
+    /// The stop tokens a request under the table sends the engine as stop token ids, in the
+    /// order the table gives them; empty where the table names none. Each is its text and the
+    /// id the format's own encoding holds it under: a caller sends the id the tokenizer its
+    /// worker serves holds the text under. Where that tokenizer holds the text as no single
+    /// token, the id given here stands in only for a model that marks the table itself (by its
+    /// cards, or by its name in the registry where no parser name decides); any other model
+    /// the table reads is sent no id for that stop, since the id given here may be some other
+    /// token of its vocabulary.
+    pub fn engine_stops(&self) -> &[(String, u32)] {
+        &self.engine_stops
+    }
+
     /// The table's shaped calls read their values with `reader`: a tagged value's text by the
     /// shape's parser, typed by the parameter's schema; a member of JSON arguments held and typed
     /// where the reader says; a key written twice as it says. Without the row they read as the
@@ -900,6 +957,32 @@ impl Format {
     #[must_use]
     pub(crate) fn reads_undeclared_calls(mut self) -> Self {
         self.reads_undeclared_calls = true;
+        self
+    }
+
+    /// The model's chat template reads the thought of an assistant turn that holds calls under
+    /// `key`, and under no key a caller writes for every template
+    /// ([`Self::thought_key_beside_calls`]).
+    #[must_use]
+    pub(crate) fn reads_thought_beside_calls_under(mut self, key: &'static str) -> Self {
+        self.thought_key_beside_calls = Some(key);
+        self
+    }
+
+    /// The model's chat template joins the description of every declared tool to a text, and
+    /// renders no tool that holds none ([`Self::needs_tool_descriptions`]).
+    #[must_use]
+    pub(crate) fn joins_every_tool_description(mut self) -> Self {
+        self.needs_tool_descriptions = true;
+        self
+    }
+
+    /// The model's chat template writes the first call of an assistant message and no other,
+    /// so a turn of several calls reaches it as one message a call
+    /// ([`Self::one_call_a_message`]).
+    #[must_use]
+    pub(crate) fn writes_the_first_call_alone(mut self) -> Self {
+        self.one_call_a_message = true;
         self
     }
 
@@ -1030,7 +1113,9 @@ impl Format {
     /// thought, an update and the answer come back as their bodies in the order the model wrote
     /// them, and a plain answer comes back bare. A call's marker reads as a call, or stays shown
     /// where [`Self::without_calls`] showed it: a call written with no tools declared comes back
-    /// behind those bodies as the invoke the model wrote. A table that starts in a framing state
+    /// behind those bodies as the invoke the model wrote. Where
+    /// [`Self::without_calls_as_written`] showed that frame, the thought's header is shown with
+    /// it. A table that starts in a framing state
     /// without that word (one compiled from a response template whose every field has an open)
     /// shows the tags of its thought as every other table does.
     /// A marker whose every row stays in a content state (Command's response tags) frames the
@@ -1052,8 +1137,13 @@ impl Format {
             .states
             .first()
             .is_some_and(|state| state.emits == Emits::Wrapper);
-        let framed =
-            self.addressed_messages && self.states.first().is_some_and(|state| state.framing);
+        // Where the message frame is handed on as written, the thought's opener is too: nothing
+        // is taken out of the text.
+        let mut frame = self.terminals.iter();
+        let written = frame.any(|terminal| terminal.frames_messages && terminal.shown);
+        let framed = !written
+            && self.addressed_messages
+            && self.states.first().is_some_and(|state| state.framing);
         let answers: Vec<usize> = self
             .transitions
             .iter()
@@ -1072,10 +1162,6 @@ impl Format {
             })
             .map(|row| row.on)
             .collect();
-        // Where the message frame is handed on as written, the thought's opener is too: nothing
-        // is taken out of the text.
-        let mut frame = self.terminals.iter();
-        let written = frame.any(|terminal| terminal.frames_messages && terminal.shown);
         for (index, terminal) in self.terminals.iter_mut().enumerate() {
             if !terminal.ignored
                 && !calls.contains(&index)
@@ -1172,7 +1258,15 @@ impl Format {
     /// thought, and the engine drops it with the thought, so the text handed on holds no
     /// opener the reader of calls would take for a name. The space between two messages stays
     /// the template's. With [`Self::without_reasoning`], whichever is made first, the thought's
-    /// opener is shown with the rest of the frame and every byte of the messages is content. A
+    /// opener is shown with the rest of the frame and every byte of the messages is content.
+    /// Where the turn is a run of addressed messages (`Self::addressed_messages`: Muse Spark's,
+    /// which starts in the text between two messages), the markers with a row into or out of
+    /// that first state are the frame the same way, all but the thought's header: the header of
+    /// an answer and of an update, a call's invoke and its close, and the end of every message
+    /// but a call's closed whole (the thought's too, and the end that cuts a call) are shown, so
+    /// the reader of calls finds the answer, an update and each call apart; the text between the
+    /// messages, a call's ` to=NAME<|message|>` header and what follows its close in it, stays
+    /// the template's, dropped. A
     /// table without the frame is its [`Self::without_calls`] but for one thing: under the
     /// JSON-answer option ([`Engine::reads_json_answer`](crate::Engine::reads_json_answer)) the
     /// engine reads the quote state in a call of one JSON value this variant hands on, over the
@@ -1188,9 +1282,14 @@ impl Format {
             let mut rows = self.transitions.iter();
             rows.any(|row| row.on == on && !reasons(row.from) && reasons(row.to))
         };
+        let addressed =
+            self.addressed_messages && self.states.first().is_some_and(|state| state.framing);
         let frame: Vec<usize> = self
-            .message_framing()
-            .into_iter()
+            .transitions
+            .iter()
+            .filter(|row| addressed && (row.from == 0 || row.to == 0))
+            .map(|row| row.on)
+            .chain(self.message_framing())
             .filter(|&on| !thinks(on))
             .collect();
         // No marker, nothing that reads the quote state: such a table flags no state. A variant
@@ -1207,6 +1306,7 @@ impl Format {
         let mut kept = self.without_calls();
         for on in frame {
             kept.terminals[on].shown = true;
+            kept.terminals[on].frames_messages = true;
         }
         for (state, handed) in kept.states.iter_mut().zip(handed) {
             state.json_handed = handed;
@@ -1914,6 +2014,36 @@ impl Format {
         self.reads_undeclared_calls
     }
 
+    /// The key under which the model's chat template reads the thought of an assistant turn
+    /// that holds calls, where the template reads it under a key of its own. A caller that
+    /// renders a conversation for the template writes the thought of such a turn under this
+    /// key where the turn holds no content, or the prompt loses the thought the model called
+    /// on. `None` for a table whose template takes the key the caller writes for every model.
+    /// The variants answer as their table: the key is a fact of the prompt, whatever a request
+    /// asks of the response's channels.
+    pub fn thought_key_beside_calls(&self) -> Option<&'static str> {
+        self.thought_key_beside_calls
+    }
+
+    /// Whether the model's chat template joins the description of every declared tool to a
+    /// text, so that it renders no tool declared without one. A caller that renders a
+    /// conversation for the template hands such a tool with an empty description, which the
+    /// template writes as an empty comment. `false` for a table whose template takes a tool
+    /// as it is declared. The variants answer as their table: the fact is one of the prompt.
+    pub fn needs_tool_descriptions(&self) -> bool {
+        self.needs_tool_descriptions
+    }
+
+    /// Whether the model's chat template writes the first call of an assistant message and no
+    /// other. A caller that renders a conversation for the template hands a turn that holds
+    /// several calls as one message a call, in the order of the calls, each followed by the
+    /// results of its call, or the prompt loses every call but the first and their results
+    /// follow no call. `false` for a table whose template writes every call of a message. The
+    /// variants answer as their table: the fact is one of the prompt.
+    pub fn one_call_a_message(&self) -> bool {
+        self.one_call_a_message
+    }
+
     /// The format's name.
     pub fn name(&self) -> &str {
         &self.name
@@ -2120,8 +2250,10 @@ impl Format {
     /// when the table thinks first, and, for a shaped call, a shape a stream can run,
     /// opened only through its terminal (the turn does not start in its state), no terminal the
     /// table ignores, and, when its header is not empty, no row into its state from a state that
-    /// holds a call. The builder keeps a row from naming what the table lacks; this checks the
-    /// rest.
+    /// holds a call; and a marker of the dict syntax of two characters at least behind its
+    /// leading whitespace, since its grammar keeps the marker out of the prose by what follows
+    /// the first of them. The builder keeps a row from naming what the table lacks; this checks
+    /// the rest.
     pub fn validate(&self) -> Result<(), String> {
         let Some(first) = self.states.first() else {
             return Err(format!("format {}: a table with no state", self.name));
@@ -2141,6 +2273,17 @@ impl Format {
         {
             return Err(format!(
                 "format {}: an arguments state with no call syntax",
+                self.name
+            ));
+        }
+        if matches!(
+            &self.calls,
+            Some(CallSyntax::PythonDicts(Some(marker)))
+                if marker.trim_start().chars().nth(1).is_none()
+        ) {
+            return Err(format!(
+                "format {}: a dict call marker of fewer than two characters behind its leading \
+                 whitespace",
                 self.name
             ));
         }
@@ -2418,6 +2561,34 @@ mod tests {
                     .to_string()
             )
         );
+    }
+
+    #[test]
+    fn a_dict_marker_holds_two_characters_at_least() {
+        // The dicts' grammar keeps the marker out of the prose by what follows the marker's
+        // first character: under a marker of one character the prose could hold it anywhere.
+        let dicts = |marker| {
+            Format::new("dicts")
+                .state("calls", Emits::Arguments)
+                .calls(CallSyntax::PythonDicts(marker))
+                .validate()
+        };
+        assert_eq!(
+            dicts(Some("|")),
+            Err(
+                "format dicts: a dict call marker of fewer than two characters behind its leading \
+                 whitespace"
+                    .to_string()
+            )
+        );
+        assert_eq!(dicts(Some("")), dicts(Some("|")));
+        assert_eq!(dicts(Some("|>")), Ok(()));
+        assert_eq!(dicts(None), Ok(()));
+        // The prose's regex takes the whitespace before its first character too, so the
+        // marker's leading whitespace counts for nothing, and whitespace alone is no marker.
+        assert_eq!(dicts(Some("\n|")), dicts(Some("|")));
+        assert_eq!(dicts(Some("\n|>")), Ok(()));
+        assert_eq!(dicts(Some(" \n")), dicts(Some("|")));
     }
 
     /// A thought and calls, the calls' opener read inside the thought too, as Gemma 4 and dots3
@@ -2760,6 +2931,132 @@ mod tests {
         let own = crate::formats::gpt_oss();
         assert!(own.reads_calls_without_tools());
         assert!(!own.without_calls().reads_calls_without_tools());
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_names_a_key_for_a_thought_beside_calls() {
+        // Its model's chat template reads the thought of an assistant turn with calls under a
+        // key of its own, so the table names it, and a caller that renders such a turn writes
+        // the thought there. No other table of the registry names a key, and the variants
+        // answer as the table: the key is a fact of the prompt, whatever a request asks of
+        // the channels.
+        let own = crate::formats::gpt_oss();
+        assert_eq!(own.thought_key_beside_calls(), Some("thinking"));
+        assert_eq!(
+            own.clone().without_calls().thought_key_beside_calls(),
+            Some("thinking")
+        );
+        assert_eq!(
+            own.clone().without_reasoning().thought_key_beside_calls(),
+            Some("thinking")
+        );
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert_eq!(
+                table.format().thought_key_beside_calls(),
+                None,
+                "{} names a key for a thought beside calls",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(read > 0, "the registry lists no other table");
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_needs_a_description_of_every_tool() {
+        // Its model's chat template joins the description of every declared tool to a text
+        // and renders no tool that holds none, so the table says so, and a caller hands such
+        // a tool with an empty description. No other table of the registry says it, and the
+        // variants answer as the table.
+        let own = crate::formats::gpt_oss();
+        assert!(own.needs_tool_descriptions());
+        assert!(own.clone().without_calls().needs_tool_descriptions());
+        assert!(own.clone().without_reasoning().needs_tool_descriptions());
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                !table.format().needs_tool_descriptions(),
+                "{} needs a description of every tool",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "the registry lists no other table that takes a tool as declared"
+        );
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_names_engine_stops() {
+        // A request under the table carries the two stop tokens of the format, so a turn ends
+        // at a call whatever end ids the checkpoint's files list. The variants answer as the
+        // table; no other table of the registry names any, so no other model's request
+        // gains a stop id.
+        let own = crate::formats::gpt_oss();
+        assert_eq!(
+            own.engine_stops(),
+            [
+                ("<|call|>".to_string(), 200_012),
+                ("<|return|>".to_string(), 200_002)
+            ]
+        );
+        assert_eq!(
+            own.clone().without_calls().engine_stops(),
+            own.engine_stops()
+        );
+        assert_eq!(
+            own.clone().without_reasoning().engine_stops(),
+            own.engine_stops()
+        );
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                table.format().engine_stops().is_empty(),
+                "{} names engine stops",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(read > 0, "no other table was read");
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_takes_one_call_a_message() {
+        // Its model's chat template writes the first call of an assistant message and no
+        // other, so the table says so, and a caller hands a turn of several calls as one
+        // message a call. No other table of the registry says it, and the variants answer as
+        // the table.
+        let own = crate::formats::gpt_oss();
+        assert!(own.one_call_a_message());
+        assert!(own.clone().without_calls().one_call_a_message());
+        assert!(own.clone().without_reasoning().one_call_a_message());
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                !table.format().one_call_a_message(),
+                "{} takes one call a message",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "the registry lists no other table that takes every call of a message"
+        );
     }
 
     #[test]

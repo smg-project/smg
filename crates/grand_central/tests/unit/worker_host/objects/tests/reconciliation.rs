@@ -373,6 +373,60 @@ fn a_rows_two_entries_name_one_remainder_and_one_object() {
     assert_eq!(shared(&replica), 2, "a row's end");
 }
 
+/// The entry keeps a third key beside the two: the standing object
+/// itself, by its place in memory. Behind each write of the entry every
+/// row's object finds its row by itself, and the map holds no entry
+/// beside theirs. The writes are a lay, a lay in a standing object's
+/// place, a key's next life, a row stated again and a row's end. A lay in
+/// a standing object's place writes the object that comes twice: it is
+/// found behind both writes. An object another was laid in the place of
+/// finds no row, nor does the object of a key's old life or of a row that
+/// left.
+#[test]
+fn a_standing_object_finds_its_row_by_itself() {
+    /// How many rows the entry holds, where each row's object finds that
+    /// row by itself and the map by the object holds one entry a row.
+    fn found(replica: &Replica) -> usize {
+        let standing: Vec<(WorkerId, Arc<dyn Worker>)> = {
+            let held = replica.objects.held.read();
+            assert_eq!(held.by_object.len(), held.objects.len(), "one entry a row");
+            let rows = held.objects.iter();
+            rows.map(|(row, (_, laid))| (*row, Arc::clone(&laid.object)))
+                .collect()
+        };
+        for (row, object) in &standing {
+            let found = replica.objects.row_standing(object);
+            assert_eq!(found, Some(*row), "{row:?}");
+        }
+        standing.len()
+    }
+
+    let replica = Replica::new();
+    for url in [A, B, C] {
+        replica.write(facts(url, 1));
+    }
+    assert_eq!(found(&replica), 3, "a lay of each row");
+    let (stood, old_life) = (replica.at(A), replica.at(B));
+    replica.write(labelled(A, 1, "gold"));
+    replica.write(facts(B, 2));
+    assert_eq!(found(&replica), 3, "a lay in place and a next life");
+    assert!(!Arc::ptr_eq(&stood, &replica.at(A)), "another object for A");
+    let gone = |object: &Arc<dyn Worker>| replica.objects.row_standing(object).is_none();
+    assert!(gone(&stood), "the object another was laid in the place of");
+    assert!(gone(&old_life), "the object of a key's old life");
+    // The same facts and revision, admitted at another time: the very
+    // object is written again.
+    let (mut row, kept) = (replica.row(C), replica.at(C));
+    row.admitted_at += Duration::from_secs(1);
+    replica.objects.restate(&row);
+    assert_eq!(replica.objects.row_standing(&kept), Some(row.id));
+    assert_eq!(found(&replica), 3, "a row stated again");
+    let left = replica.at(A);
+    replica.remove(A);
+    assert!(gone(&left), "the object of a row that left");
+    assert_eq!(found(&replica), 2, "a row's end");
+}
+
 /// A cut laid whole reads every row once: one write of each kind went
 /// around the holder ahead of it. The objects of
 /// the rows that went leave first, then each row that does not stand as

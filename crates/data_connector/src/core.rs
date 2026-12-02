@@ -150,7 +150,8 @@ pub fn tenant_scope_allows(record: Option<&str>, caller: Option<&str>) -> bool {
 /// answers it) that a caller of `tenant` may see: the newest records down to
 /// the first one stored under another tenant, where the history ends as it
 /// would at a missing record. Empty when the chain's head itself is not
-/// visible.
+/// visible. The cut is made in the list it is handed: the hidden records
+/// leave it and no second list is built.
 pub fn visible_chain(
     mut responses: Vec<Arc<StoredResponse>>,
     tenant: Option<&str>,
@@ -159,7 +160,8 @@ pub fn visible_chain(
         .iter()
         .rposition(|response| !response.is_visible_to(tenant))
         .map_or(0, |index| index + 1);
-    responses.split_off(hidden_up_to)
+    responses.drain(..hidden_up_to);
+    responses
 }
 
 /// Result alias for conversation storage operations
@@ -407,6 +409,31 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         conversation_id: &ConversationId,
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>>;
+
+    /// Lists a page as [`Self::list_items`] does and says whether the list ended behind
+    /// it: `true` only where the store knows that no item follows the last one listed.
+    ///
+    /// This default asks [`Self::list_items`] for one item more than the page and says
+    /// the list ended where the read came back short of that count, which is exact for
+    /// a store that lists every item it holds. A count past the largest signed value is
+    /// asked as it stands: the SQL stores bind it as that value, so one more would bring
+    /// nothing. A store whose read can come back short while items follow overrides it.
+    async fn list_page(
+        &self,
+        conversation_id: &ConversationId,
+        params: ListParams,
+    ) -> ConversationItemResult<(Vec<ConversationItem>, bool)> {
+        let limit = params.limit;
+        let asked = limit.saturating_add(usize::from(limit < isize::MAX.unsigned_abs()));
+        let params = ListParams {
+            limit: asked,
+            ..params
+        };
+        let mut items = self.list_items(conversation_id, params).await?;
+        let ended = items.len() < asked;
+        items.truncate(limit);
+        Ok((items, ended))
+    }
 
     /// Get a single item by ID
     async fn get_item(

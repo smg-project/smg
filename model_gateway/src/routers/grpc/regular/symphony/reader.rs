@@ -24,7 +24,7 @@ use super::{
 };
 #[cfg(test)]
 use super::{names::reading, template::Templates};
-use crate::routers::grpc::utils::{gives_way, isolation, CallIdFamily};
+use crate::routers::grpc::utils::{decode_in_chunks, gives_way, isolation, CallIdFamily};
 #[cfg(test)]
 use crate::{config::ParserChoice, routers::grpc::utils::ModelNames};
 
@@ -525,6 +525,20 @@ impl Delta {
         self.tokens.clear();
     }
 
+    /// Empties the delta for a read of `tokens` tokens, their room reserved before the first
+    /// push: a whole output read in one step (the request that does not stream) grew both
+    /// vectors by doubling from empty, eight regrows and 3.3 KiB moved for an answer of forty
+    /// tokens. A step of one token skips the reserve: its push grows an empty vector the same
+    /// way, and a stream's delta keeps its capacity from the step before, so the check found
+    /// the room there on every step.
+    fn start(&mut self, tokens: usize) {
+        self.clear();
+        if tokens > 1 {
+            self.spans.reserve(tokens);
+            self.tokens.reserve(tokens);
+        }
+    }
+
     fn input(&self) -> Input<'_> {
         Input::Delta {
             token_ids: &self.tokens,
@@ -806,16 +820,39 @@ impl Reader {
         delta: &'d mut Delta,
         out: &mut Events<'d>,
     ) -> Result<bool, SymphonyError> {
-        delta.clear();
-        // The step's tokens, reserved before the first push: a whole output read in one step
-        // (the request that does not stream) grew both vectors by doubling from empty, eight
-        // regrows and 3.3 KiB moved for an answer of forty tokens. A step of one token skips
-        // the reserve: its push grows an empty vector the same way, and a stream's delta keeps
-        // its capacity from the step before, so the check found the room there on every step.
-        if token_ids.len() > 1 {
-            delta.spans.reserve(token_ids.len());
-            delta.tokens.reserve(token_ids.len());
-        }
+        delta.start(token_ids.len());
+        let stopped = self.decode(decoder, token_ids, delta)?;
+        self.fed(stopped, delta, out)
+    }
+
+    /// [`Self::read`] for a whole output that is not streamed: the same tokens through the same
+    /// decoder into the same one delta and the same one feed, decoded a chunk of tokens at a
+    /// time with the runtime worker handed back between two chunks ([`decode_in_chunks`]), so
+    /// that a long output does not hold the worker for the whole of its decode.
+    pub(crate) async fn read_whole<'d>(
+        &mut self,
+        decoder: &mut StopSequenceDecoder,
+        token_ids: &[u32],
+        delta: &'d mut Delta,
+        out: &mut Events<'d>,
+    ) -> Result<bool, SymphonyError> {
+        delta.start(token_ids.len());
+        let stopped =
+            decode_in_chunks(token_ids, |chunk| self.decode(decoder, chunk, delta)).await?;
+        self.fed(stopped, delta, out)
+    }
+
+    /// Decodes `token_ids` through `decoder` onto the end of `delta`: the text the decoder
+    /// releases, each token's span in it and the tokens. Says whether the decoder matched a
+    /// stop, after which the rest of the tokens are not read.
+    /// Always inlined: the streamed read stays one function, with no call.
+    #[inline(always)]
+    fn decode(
+        &mut self,
+        decoder: &mut StopSequenceDecoder,
+        token_ids: &[u32],
+        delta: &mut Delta,
+    ) -> Result<bool, SymphonyError> {
         let mut stopped = false;
         for &token_id in token_ids {
             let start = delta.text.len();
@@ -839,6 +876,20 @@ impl Reader {
                 break;
             }
         }
+        Ok(stopped)
+    }
+
+    /// What a read does with the delta its tokens were decoded onto: the text counted, the
+    /// start decided where the output's first bytes decide it, and the delta fed to the engine,
+    /// its events into `out`. Hands `stopped` on.
+    /// Always inlined, as [`Self::decode`] is.
+    #[inline(always)]
+    fn fed<'d>(
+        &mut self,
+        stopped: bool,
+        delta: &'d Delta,
+        out: &mut Events<'d>,
+    ) -> Result<bool, SymphonyError> {
         self.read += delta.text.len();
         if let Some(marker) = self.trap {
             if delta.text.contains(marker) {

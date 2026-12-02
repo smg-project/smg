@@ -818,6 +818,7 @@ fn an_instance_that_hears_a_snapshot_for_what_it_missed_hears_no_left_word() {
 /// the stage it heard the lease's issue through. The stage of the same
 /// name the later document builds hears on for the plugin, in the same
 /// profile or under another profile's name, across two such documents,
+/// behind a later document that keeps the new stage's profile,
 /// and behind a document that keeps no profile because its `view` or
 /// its `signals` changed: the plugin hears the lease's dispatch and its
 /// release once each. The later stage's fallback never heard the issue and hears
@@ -922,8 +923,9 @@ fn a_plugin_hears_a_lease_to_its_end_across_a_document_that_builds_its_stage_ane
     // The documents applied between the lease's issue and its dispatch,
     // whether the stage table takes a stage ahead of them, and the words
     // the plugin hears behind them: the dispatch and the release, or none.
-    let arms: [(&[&String], bool, u64); 8] = [
+    let arms: [(&[&String], bool, u64); 9] = [
         (&[&anew], false, 2),
+        (&[&anew, &anew], false, 2),
         (&[&anew, &first], false, 2),
         (&[&elsewhere], false, 2),
         (&[&viewed], false, 2),

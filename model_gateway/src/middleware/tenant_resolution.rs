@@ -26,8 +26,8 @@ use crate::{
     config::{RouterConfig, TenantResolutionConfig},
     routers::error,
     tenant::{
-        canonical_tenant_key, DataPlaneCaller, RouteRequestMeta, TenantIdentity, TenantKey,
-        MAX_TENANT_ID_LEN,
+        canonical_tenant_key, AuthenticatedTenantId, DataPlaneCaller, RouteRequestMeta,
+        TenantIdentity, TenantKey, MAX_TENANT_ID_LEN,
     },
 };
 
@@ -172,8 +172,15 @@ pub fn resolve_route_request_meta(
     state: &TenantResolutionState,
     request: &Request<Body>,
 ) -> Result<RouteRequestMeta, Response> {
-    let meta = RouteRequestMeta::new(resolve_raw_tenant_key(state, request)?)
+    let mut meta = RouteRequestMeta::new(resolve_raw_tenant_key(state, request)?)
         .with_extension(AcceptedAt::now());
+    if let Some(tenant_id) = request
+        .extensions()
+        .get::<DataPlaneCaller>()
+        .and_then(DataPlaneCaller::named_tenant_id)
+    {
+        meta = meta.with_extension(AuthenticatedTenantId::new(Arc::clone(tenant_id)));
+    }
     // Carry the middleware request id so backend request ids derive from it
     // (RequestIdLayer runs outside this middleware).
     Ok(match request.extensions().get::<RequestId>() {

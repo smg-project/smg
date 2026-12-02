@@ -13,15 +13,16 @@
 //! went asks that of its decodes itself ([`Made`]), and the walk takes its
 //! answers.
 
-use std::{panic::resume_unwind, sync::Arc, time::Instant};
+use std::{num::NonZeroU16, panic::resume_unwind, sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
 
 use super::{picked, sendable, Made, PlaceRequest, Unplaced};
 use crate::{
     engine::{
-        decision_engine::{DecisionRefused, DecodeRefused},
-        in_process::{encode::EncodeLists, InProcess, WorkerLists},
+        decision::PROFILE_OVERRIDE,
+        decision_engine::{DecideOutcome, Decides, DecisionRefused, DecodeRefused, HeldDecision},
+        in_process::{encode::EncodeLists, single, InProcess, LendsLists, WorkerLists},
         records::worker_id,
     },
     tracking::DecisionGuard,
@@ -34,6 +35,11 @@ impl InProcess {
     /// that can be sent to, as the caller's decode list holds it at this
     /// call. The guard is then on that decode.
     ///
+    /// `named` is the number of the profile the pair named, where a named
+    /// profile decided it ([`Self::place_overriding`]): the decision is
+    /// then made under the document held for that name
+    /// ([`Self::decode_named`]).
+    ///
     /// # Errors
     ///
     /// The decision's shed or its queue, by its own name. A decision none
@@ -44,8 +50,10 @@ impl InProcess {
     pub(crate) fn decode_placed(
         held: &mut DecisionGuard<&'static Self>,
         request: &PlaceRequest<'_>,
+        named: Option<NonZeroU16>,
     ) -> Result<Arc<dyn Worker>, Unplaced> {
-        // No decode call goes over a link: none is placed here for its guard.
+        // The engine's own call places no decode of a guard over a link:
+        // that decode is asked again over the link.
         let Some(&engine) = held.door() else {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
@@ -64,7 +72,12 @@ impl InProcess {
             WorkerLists::None | WorkerLists::Single(_) => None,
         };
         let mut taken = None;
-        let placed = held.decode_placed_under(&made, Instant::now(), |target| {
+        let now = Instant::now();
+        let decide = |door: &Self, gateway, lease: &HeldDecision<'_>| match named {
+            None => door.decide_decode_under(gateway, &made, lease, now),
+            Some(named) => door.decode_named(named, request, &made, lease, now),
+        };
+        let placed = held.decode_placed_under(now, decide, |target| {
             let place = target.pair.map(|pair| pair.decode_position);
             let worker = place.and_then(|place| decodes?.workers.get(place as usize));
             debug_assert_eq!(
@@ -94,6 +107,58 @@ impl InProcess {
             // A pick none of whose decodes holds names workers and no
             // reason.
             Some(unplaced) => Err(picked(&unplaced).err().unwrap_or(Unplaced::NoWorkers)),
+        }
+    }
+
+    /// The engine's decode entry ([`Decides::decide_decode_under`]) for a
+    /// pair that named its profile, whose placement kept the name by
+    /// `named`. The call reads the document in force once, and decides
+    /// under the document that one holds for the name, as a first call
+    /// does ([`Self::place_overriding`]): the named profile decides the
+    /// decode again, whatever document placed the pair. The pair's two
+    /// lists are read under the document in force first, as that call
+    /// reads them ([`Self::in_force_first`]). Under a binding that no
+    /// longer says `override: allowed`, or whose own two sides hold that
+    /// profile now, the document in force decides.
+    ///
+    /// A binding that says the word and cannot take the name declines the
+    /// call under [`PROFILE_OVERRIDE`]: the request takes the profile it
+    /// named or none.
+    fn decode_named(
+        &self,
+        named: NonZeroU16,
+        request: &PlaceRequest<'_>,
+        maker: &impl LendsLists,
+        held: &HeldDecision<'_>,
+        now: Instant,
+    ) -> Result<DecideOutcome, DecisionRefused> {
+        let document = self.in_force();
+        let engine = document.spec.engine();
+        let binding = engine.binding_position(request.model, request.phase());
+        match binding.map(|binding| document.kept(binding, named)) {
+            Some(Ok(Some(kept))) => {
+                // The caller may hand this call lists no call has read:
+                // the document in force reads each first, as at a first
+                // call.
+                let sides = match maker.workers() {
+                    WorkerLists::Pair(lists)
+                    | WorkerLists::Encode(EncodeLists { pair: lists, .. }) => {
+                        Some([lists.prefill, lists.decode])
+                    }
+                    WorkerLists::None | WorkerLists::Single(_) => None,
+                };
+                self.in_force_first(&document, sides.into_iter().flatten())?;
+                self.decode_decided(kept, maker, held, now)
+            }
+            Some(Ok(None)) | None => self.decode_decided(&document, maker, held, now),
+            Some(Err(_)) => {
+                let own = self.under(&document);
+                self.caught(|| {
+                    let request = own.made(maker);
+                    let declined = single::declined(own, &request, PROFILE_OVERRIDE);
+                    Ok(single::issued(own, declined, &request, now))
+                })
+            }
         }
     }
 }

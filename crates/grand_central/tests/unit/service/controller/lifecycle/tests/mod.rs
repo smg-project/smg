@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use tonic::{Code, Status};
 
 use super::{
-    class, completed, dispatch, dispatched, outcome, reason, release, released, side, tells, told,
+    class, dispatch, dispatched, outcome, reason, release, released, side, tells, told, OwnFailed,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -43,7 +43,7 @@ use crate::{
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
         memory::seam, DecodeSide, GatewayId, Hand, LeaseRecord, LeaseState, MemoryStore,
-        PickRecord, Registrant, WorkerFacts,
+        PickRecord, WorkerFacts,
     },
     tracking::{
         lease::{
@@ -52,6 +52,7 @@ use crate::{
         },
         DispatchCredit,
     },
+    worker_host::Objects,
 };
 
 const A: GatewayId = GatewayId(11);
@@ -77,6 +78,21 @@ pub(crate) fn open(store: &MemoryStore, gateway: GatewayId) -> Hand {
         told(store, world, found, said, by, |_, _| true);
     });
     Hand::new(gateway)
+}
+
+/// The arm of a `Completed` frame ([`super::completed`]) for a case that
+/// sends a frame under a lease. Such an end is recorded through the
+/// store's word, and the arm reads no worker object by its own hand: it
+/// is handed a holder of none, and a count of no session's. A case of an
+/// end under a gateway's own id calls the arm itself, with its worker
+/// objects and its session's count.
+pub(crate) fn completed(
+    store: &MemoryStore,
+    hand: &Hand,
+    frame: &proto::Completed,
+) -> Result<(), Status> {
+    let (objects, mut said) = (Objects::new(Arc::default()), OwnFailed::default());
+    super::completed(store, hand, &objects, &mut said, frame).map(drop)
 }
 
 /// What a worker of the cases states under `key`.
@@ -324,6 +340,7 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     let pair = |id: u64| LeaseRecord {
         lease: Lease {
@@ -421,6 +438,7 @@ fn issued_pair(
         state: stands,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     MemoryStore::issue_pair(store, record, side).expect("the key is free");
 }
@@ -1492,27 +1510,6 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
     assert_eq!(sends(&first, stays), 0, "the generation that left");
 }
 
-/// A dispatch on a worker whose object stands is counted while the
-/// store's world lists the worker not yet: a registration's object
-/// stands from its write, and the world lists the worker at the build
-/// its publication window ends with. The decision that sent the
-/// request read the worker objects, and so does its count.
-#[test]
-fn a_dispatch_inside_a_registrations_window_is_counted() {
-    let store = Arc::new(MemoryStore::with_publish_window(Duration::from_secs(3600)));
-    let objects = holder(&store);
-    tells(&store, &objects);
-    let t0 = Instant::now();
-    let count = counting(&store, 1);
-    let written = objects.upsert(&store, stated("late"), Registrant::Control);
-    let joined = written.expect("the store takes the write").id();
-    issued_on(&store, 1, 1, joined, t0);
-    let listed = store.deciding(|world| world.booked_of(joined).is_some());
-    assert!(!listed, "the world lists the worker inside its window");
-    dispatched(&store, &Hand::new(A), &a_dispatched(1), t0).expect("the frame reads");
-    assert_eq!(sends(&count, joined), 1);
-}
-
 /// An apply hands the standing generation's sends to the generation it
 /// takes, under the profile's name. A generation the store refuses
 /// takes none.
@@ -1540,4 +1537,46 @@ fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {
     assert_eq!(sends(&refused, served), 0, "a refused generation");
     let next = counting(&store, 2);
     assert_eq!(sends(&next, served), 1);
+}
+
+/// Every completion a host can say of a request it placed itself reads
+/// whole at this door, as the host's link writes it: under an id of the
+/// host's own, for each side a placement ends, each class, and a status at
+/// either end of its range. They go under one id, as a pair's two sides
+/// do: a second completion under it reads as the first. None is refused,
+/// so no such frame ends its session by its form, and none finds a lease.
+#[cfg(feature = "follower")]
+#[test]
+fn a_hosts_word_of_a_request_it_placed_itself_reads_whole() {
+    use crate::{service::client::wire, tracking::lease::Said};
+
+    let store = MemoryStore::new();
+    let hand = open(&store, A);
+    let own = LeaseId((1 << 63) | 7);
+    let classes = [
+        TransportClass::Ok,
+        TransportClass::ClientError,
+        TransportClass::ServerError,
+        TransportClass::ConnectFailed,
+        TransportClass::Timeout,
+        TransportClass::Cancelled,
+    ];
+    for class in classes {
+        for side in [Side::Single, Side::Prefill, Side::Decode] {
+            for status in [0, 200, 503, u16::MAX] {
+                let outcome = Outcome {
+                    side,
+                    served: WorkerId(3),
+                    ..Outcome::reported(status, class)
+                };
+                let said = wire::frame(own, side, Said::Completed(outcome));
+                let proto::gateway_frame::Frame::Completed(frame) = said else {
+                    panic!("a completion");
+                };
+                let read = completed(&store, &hand, &frame);
+                assert!(read.is_ok(), "{class:?} {side:?} {status}: {read:?}");
+            }
+        }
+    }
+    assert_eq!(state(&store, A, own.0), None, "no lease is found");
 }

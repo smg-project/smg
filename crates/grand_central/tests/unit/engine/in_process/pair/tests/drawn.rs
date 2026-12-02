@@ -1,7 +1,8 @@
-//! A pair whose two sides pick of two is decided by each side's draw where
-//! its request states nothing beside its two lists. The cases here decide
-//! such a pair both ways and hold the two answers together, and state the
-//! requests, the lists and the documents the draw is not asked of.
+//! A pair whose two sides pick of two, or pick under `random` or
+//! `passthrough`, is decided by each side's draw where its request states
+//! nothing beside its two lists. The cases here decide such a pair both
+//! ways and hold the two answers together, and state the requests, the
+//! lists and the documents the draw is not asked of.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -15,6 +16,56 @@ fn presets(prefill: &str, decode: &str) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
     document.generation = 3;
     AppliedSpec::validate(&document).expect("a valid document")
+}
+
+/// Whether `engine` asks the pair of the request's binding by its draws
+/// over lists of `rows`, in one kind of decision: one whose records rest
+/// (`rests`), or one that reads them whole. The engine's question takes
+/// the kind as its type's.
+fn drawn_in(
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    rows: [usize; 2],
+    rests: bool,
+    cx: &Constraints<'_>,
+) -> bool {
+    if rests {
+        engine
+            .pair_drawn_for::<true>(facts, pool, rows, cx)
+            .is_some()
+    } else {
+        engine
+            .pair_drawn_for::<false>(facts, pool, rows, cx)
+            .is_some()
+    }
+}
+
+/// The engine's second word of a pair's draws over lists of `rows` and
+/// of `classes`, for a request that states `facts` under `cx`
+/// ([`Engine::pairs_drawn_over`]): in a decision that reads its records
+/// whole, then in one whose records rest.
+fn second_word_of(
+    engine: &Engine,
+    rows: [usize; 2],
+    (facts, cx): (&RequestFacts<'_>, &Constraints<'_>),
+    classes: &PartnerClasses,
+) -> [bool; 2] {
+    [false, true].map(|rests| engine.pairs_drawn_over(rests, rows, facts, cx, classes))
+}
+
+/// [`second_word_of`] a request that states nothing beside its lists,
+/// over lists every prefill of which pairs with every decode.
+fn second_word(engine: &Engine, rows: [usize; 2]) -> [bool; 2] {
+    let plain = (&facts(), &Constraints::default());
+    second_word_of(engine, rows, plain, &every(rows[0], rows[1] as u32))
+}
+
+/// The classes of 8 prefills and 8 decodes where a prefill pairs with the
+/// decodes of its own parity: two partner classes a side.
+fn two_classes() -> PartnerClasses {
+    let partners = [[0, 2, 4, 6], [1, 3, 5, 7]];
+    PartnerClasses::number(8, (0..8).map(|at| &partners[at % 2][..]))
 }
 
 /// A host of `prefills` and `decodes` whose two sides pick of two.
@@ -44,6 +95,25 @@ impl Counted {
     }
 }
 
+/// An admission that turns its workers not ready while it answers, and
+/// refuses no place: a host's call takes its own time, and a worker may
+/// publish a veto inside it.
+#[derive(Debug)]
+struct Turning(Vec<Arc<dyn Worker>>);
+
+impl PairAdmission for Turning {
+    fn has_capacity(&self, _: usize) -> bool {
+        for worker in &self.0 {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+        true
+    }
+
+    fn has_room(&self, _: usize) -> bool {
+        true
+    }
+}
+
 impl PairAdmission for Counted {
     fn has_capacity(&self, prefill: usize) -> bool {
         self.places.fetch_add(1, Ordering::Relaxed);
@@ -54,6 +124,46 @@ impl PairAdmission for Counted {
         self.rooms.fetch_add(1, Ordering::Relaxed);
         self.full != Some(decode)
     }
+}
+
+/// The window a refused draw opens on its prefill list, as a case states
+/// it: a tenth of a second of the decision clock, in microseconds.
+const WINDOW_MICROS: u64 = 100_000;
+
+/// Stamps the next decisions of `host` at `micros` behind `start`.
+fn stamped_at(host: &Host, start: Instant, micros: u64) {
+    *host.stamped.lock() = Some(start + Duration::from_micros(micros));
+}
+
+/// One decision of `host` under `admission`, drawing by `seed`, with the
+/// records it wrote. The whole pass over 8 and 8 writes sixteen, or what
+/// [`over_its_rows`] says where its rows stand. A pair decided by its
+/// draws writes the rows they ask about ([`by_its_draws`]).
+fn written_by(host: &Host, admission: &dyn PairAdmission, seed: u64) -> (u32, Decision) {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    RECORDS_WRITTEN.with(|written| written.set(0));
+    let decision = host.decide(admission, seed, None);
+    (RECORDS_WRITTEN.with(Cell::get), decision)
+}
+
+/// The records the whole pass of a pair under `preset` writes over 8 and 8
+/// behind another whole pass of its thread, whose rows stand there. At
+/// rest it writes none: the rows are kept as copied. The pick of two reads
+/// a count, so all sixteen are read again.
+fn over_its_rows(preset: &str) -> u32 {
+    if preset == "power_of_two" {
+        16
+    } else {
+        0
+    }
+}
+
+/// Whether `written` records are a draw's over 8 and 8: the rows it asks
+/// about, some and never all. The whole pass writes all or none, so the
+/// count tells the two apart.
+fn by_its_draws(written: u32) -> bool {
+    (1..16).contains(&written)
 }
 
 #[test]
@@ -81,10 +191,10 @@ fn a_read_of_the_gates_asks_every_place_once_and_says_whether_none_is_refused() 
 #[test]
 fn every_row_pairs_and_is_admitted_under_one_class_a_side_alone() {
     let all = every(8, 8);
-    assert!(one_pair(&all, (8, 8)));
+    assert!(all.one_pair_over(8, 8));
     // A list longer than its classes holds a row of no class.
-    assert!(!one_pair(&all, (9, 8)));
-    assert!(!one_pair(&all, (8, 9)));
+    assert!(!all.one_pair_over(9, 8));
+    assert!(!all.one_pair_over(8, 9));
     // One prefill with no capacity, one decode with no room: the
     // admission says so by itself, whatever the classes.
     let mut read = GatesRead::default();
@@ -93,50 +203,274 @@ fn every_row_pairs_and_is_admitted_under_one_class_a_side_alone() {
     assert!(!read.read(&Gates(|_| true, |at| at != 5), (8, 8)));
     // The second prefill pairs with the first decode alone: two classes.
     let narrowed = PartnerClasses::number(2, [&[0, 1][..], &[0][..]]);
-    assert!(!one_pair(&narrowed, (2, 2)));
+    assert!(!narrowed.one_pair_over(2, 2));
 }
 
 #[test]
 fn a_binding_says_at_one_byte_whether_its_pair_draws() {
+    use crate::document::spec::Assignment;
+
     let spec = presets("power_of_two", "power_of_two");
     let engine = spec.engine();
     let (unsaid, plain) = (pool(&[]), Constraints::default());
+    // The engine's own word, asked first: its one byte. A pick of two
+    // reads a count, so its decision's records never rest: it is asked
+    // over records read whole, and a decision whose records rest is no
+    // pick of two's.
     assert!(engine.pairs_drawn());
-    assert!(engine
-        .pair_drawn_for(&facts(), &unsaid, [8, 8], &plain)
-        .is_some());
+    // The engine's second word, behind the byte: the decision's kind and
+    // the pair's floor. A decision whose records rest, and a list under
+    // the floor on either side, are told no before the request is asked.
+    assert_eq!(second_word(engine, [8, 8]), [true, false]);
+    assert_eq!(second_word(engine, [7, 8]), [false, false]);
+    assert_eq!(second_word(engine, [8, 7]), [false, false]);
+    // The request's own words, the question's first line: a session key,
+    // a column of its own, named rows and a number beside no places are
+    // each told no at the second word, in either kind of decision. The
+    // question says the same no by itself.
+    let column = [AffinityFacts::default()];
+    let carried = RequestFacts {
+        affinity: &column,
+        ..facts()
+    };
+    let named = RequestFacts {
+        named: Some(crate::engine::AffinityRows::default()),
+        ..facts()
+    };
+    let numbered = Constraints {
+        target_worker: Some(1),
+        ..Constraints::default()
+    };
+    let all = every(8, 8);
+    for (what, stated, cx) in [
+        ("a session key", keyed(), &plain),
+        ("a column of its own", carried, &plain),
+        ("named rows", named, &plain),
+        ("a number beside no places", facts(), &numbered),
+    ] {
+        let word = second_word_of(engine, [8, 8], (&stated, cx), &all);
+        assert_eq!(word, [false, false], "{what}");
+        let drawn = drawn_in(engine, &stated, &unsaid, [8, 8], false, cx);
+        assert!(!drawn, "{what}: the question's own no");
+    }
+    // The lists' own fact, written where their classes were built: lists
+    // of two partner classes a side are told no at the word, and so are
+    // lists longer than their classes. No draw is tried over either.
+    let apart = two_classes();
+    assert!(!apart.one_pair_over(8, 8));
+    let word = second_word_of(engine, [8, 8], (&facts(), &plain), &apart);
+    assert_eq!(word, [false, false], "two partner classes a side");
+    let word = second_word_of(engine, [9, 8], (&facts(), &plain), &all);
+    assert_eq!(word, [false, false], "a list longer than its classes");
+    let asked = |facts: &RequestFacts<'_>, rows, rests| {
+        drawn_in(engine, facts, &unsaid, rows, rests, &plain)
+    };
+    assert!(asked(&facts(), [8, 8], false));
+    assert!(!asked(&facts(), [8, 8], true), "its records never rest");
     // A list under the floor of a pair's pick of two, on either side.
-    assert!(engine
-        .pair_drawn_for(&facts(), &unsaid, [7, 8], &plain)
-        .is_none());
-    assert!(engine
-        .pair_drawn_for(&facts(), &unsaid, [8, 7], &plain)
-        .is_none());
+    assert!(!asked(&facts(), [7, 8], false));
+    assert!(!asked(&facts(), [8, 7], false));
+    // The floor is a pair's in any document: under the document of three
+    // sides, whose encode side is a hash ring's, the pick of two's pair is
+    // asked from the same eight rows a side.
+    let side = "power_of_two";
+    let three = PolicySpec::epd_presets("consistent_hashing", side, side).expect("the presets");
+    let three = AppliedSpec::validate(&three).expect("a valid document");
+    assert!(three.engine().pairs_drawn());
+    assert_eq!(second_word(three.engine(), [8, 8]), [true, false]);
+    for (rows, drawn) in [([8, 8], true), ([7, 8], false), ([8, 7], false)] {
+        let yes = drawn_in(three.engine(), &facts(), &unsaid, rows, false, &plain);
+        assert_eq!(yes, drawn, "three sides over {rows:?}");
+    }
     // A request with a session key.
-    assert!(engine
-        .pair_drawn_for(&keyed(), &unsaid, [8, 8], &plain)
-        .is_none());
-    // A side that does not pick of two: the binding's byte says no, and a
-    // document with no drawing pair says so at the engine's one byte.
+    assert!(!asked(&keyed(), [8, 8], false));
+    // A pair of the two pickers whose draw is its pass's is asked from the
+    // same floor of a pair, on either side, and in a decision whose
+    // records rest alone: there no row of its lists carries a veto.
+    for (prefill, decode) in [("random", "random"), ("passthrough", "random")] {
+        let spec = presets(prefill, decode);
+        let engine = spec.engine();
+        assert!(engine.pairs_drawn(), "{prefill} and {decode}");
+        // The second word says so of that kind alone: a decision that
+        // reads its records whole, with a worker that is not available,
+        // asks nothing more of such a document.
+        assert_eq!(
+            second_word(engine, [8, 8]),
+            [false, true],
+            "{prefill} and {decode}"
+        );
+        assert_eq!(second_word(engine, [7, 8]), [false, false]);
+        assert_eq!(second_word(engine, [8, 7]), [false, false]);
+        let request = (&facts(), &Constraints::default());
+        let word = second_word_of(engine, [8, 8], request, &two_classes());
+        assert_eq!(word, [false, false], "{prefill} and {decode}: two classes");
+        for (rows, rests, asked) in [
+            ([8, 8], true, true),
+            ([8, 8], false, false),
+            ([7, 8], true, false),
+            ([8, 7], true, false),
+        ] {
+            let drawn = drawn_in(engine, &facts(), &unsaid, rows, rests, &plain);
+            assert_eq!(
+                drawn, asked,
+                "{prefill} and {decode} over {rows:?}, records at rest: {rests}"
+            );
+        }
+    }
+    // A pick of two on the other side reads a count: the binding's own
+    // pair never rests, so such a picker's draw is not asked. Its side is
+    // no pick of two either, and the pair is decided whole at every size.
+    let spec = presets("random", "power_of_two");
+    assert!(!spec.engine().pairs_drawn());
+    assert_eq!(second_word(spec.engine(), [64, 64]), [false, false]);
+    for (rows, rests) in [([8, 8], true), ([8, 16], false), ([16, 16], false)] {
+        let drawn = drawn_in(spec.engine(), &facts(), &unsaid, rows, rests, &plain);
+        assert!(!drawn, "random and a pick of two over {rows:?}");
+    }
+    // A scorer beside such a picker: its whole pass scores every row and
+    // its trace names the best of them, which a draw never scores. The
+    // profile's own word says no, and so does the engine's.
+    let mut scored = PolicySpec::pair_presets("random", "random").expect("the pair presets");
+    for profile in scored.profiles.values_mut() {
+        profile.score = vec!["least-load".into()];
+    }
+    let spec = AppliedSpec::validate(&scored).expect("a valid document");
+    assert!(!spec.engine().pairs_drawn(), "random beside a scorer");
+    for rests in [false, true] {
+        let drawn = drawn_in(spec.engine(), &facts(), &unsaid, [64, 64], rests, &plain);
+        assert!(!drawn, "random beside a scorer");
+    }
+    // A rule that places a key by the fewest requests reads a count: the
+    // binding's own pair does not rest, so its sides are not asked by
+    // their draws in either kind of decision. Under a rule that assigns
+    // at random the pair rests, and is asked in that kind.
+    let manual = PolicySpec::preset("manual").expect("a built-in preset");
+    let stock = manual.bindings[0].sessions.clone().expect("its rule");
+    for (assignment, kinds) in [
+        (Assignment::MinLoad, [false, false]),
+        (Assignment::Random, [false, true]),
+    ] {
+        let mut ruled = PolicySpec::pair_presets("random", "random").expect("the pair presets");
+        ruled.view.headers.clone_from(&manual.view.headers);
+        let mut rule = stock.clone();
+        (rule.assignment, rule.inflight_cap) = (assignment, u16::MAX);
+        ruled.bindings[0].sessions = Some(rule);
+        let spec = AppliedSpec::validate(&ruled).expect("a valid document");
+        let engine = spec.engine();
+        assert_eq!(engine.pairs_drawn(), kinds[1], "{assignment:?}");
+        assert_eq!(second_word(engine, [8, 8]), kinds, "{assignment:?}");
+        let asked =
+            [false, true].map(|rests| drawn_in(engine, &facts(), &unsaid, [8, 8], rests, &plain));
+        assert_eq!(asked, kinds, "{assignment:?}");
+    }
+    // A side that takes turns: the binding's byte says no, and a document
+    // with no drawing pair says so at the engine's one byte.
     for (prefill, decode) in [
         ("round_robin", "round_robin"),
         ("power_of_two", "round_robin"),
         ("round_robin", "power_of_two"),
+        ("random", "round_robin"),
     ] {
         let spec = presets(prefill, decode);
         assert!(!spec.engine().pairs_drawn(), "{prefill} and {decode}");
-        assert!(spec
-            .engine()
-            .pair_drawn_for(&facts(), &unsaid, [8, 8], &plain)
-            .is_none());
+        for rests in [false, true] {
+            let drawn = drawn_in(spec.engine(), &facts(), &unsaid, [64, 64], rests, &plain);
+            assert!(!drawn, "{prefill} and {decode}");
+        }
+    }
+}
+
+/// A pair is asked by its draws under its own binding's word of rest, not
+/// its document's. Beside a binding whose pair picks of two the pair of a
+/// binding under `random` or `passthrough` is asked in a decision whose
+/// records rest, and the pick of two's pair over records read whole, each
+/// from a pair's one floor: eight rows a side in any document.
+/// Each is refused in the other's kind of decision, by the engine's
+/// question of the request's own binding.
+#[test]
+fn each_binding_is_asked_by_its_draws_in_its_own_kind_of_decision() {
+    use super::binding_rest::beside;
+
+    let (unsaid, plain) = (pool(&[]), Constraints::default());
+    let other = RequestFacts {
+        model: "model-b",
+        ..facts()
+    };
+    for mine in ["random", "passthrough"] {
+        let mut document = beside(mine, "power_of_two");
+        document.generation = 3;
+        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        let engine = spec.engine();
+        assert!(engine.pairs_drawn(), "{mine}");
+        // A document of both kinds: the second word says yes in either
+        // kind of decision, and the question of the request's own binding
+        // answers behind it.
+        assert_eq!(second_word(engine, [16, 16]), [true, true], "{mine}");
+        let asked = |facts: &RequestFacts<'_>, rows, rests| {
+            drawn_in(engine, facts, &unsaid, rows, rests, &plain)
+        };
+        let whole = [16, 16];
+        let mine_asked = [asked(&facts(), whole, true), asked(&facts(), whole, false)];
+        let other_asked = [asked(&other, whole, true), asked(&other, whole, false)];
+        assert_eq!(mine_asked, [true, false], "{mine}: at rest alone");
+        assert_eq!(other_asked, [false, true], "a pick of two: read whole");
+        // Each pair keeps one floor: eight rows a side, where its draw
+        // is its pass's and where it picks of two beside another profile.
+        assert!(asked(&facts(), [8, 8], true), "{mine}");
+        assert!(!asked(&facts(), [7, 8], true), "{mine}");
+        assert!(asked(&other, [8, 8], false), "a pick of two");
+        assert!(!asked(&other, [8, 7], false), "a pick of two");
+    }
+}
+
+/// A pair under `random` or `passthrough` is decided by its draws beside
+/// a binding whose pair picks of two, beside one whose stages score, and
+/// under an encode side that scores: seed for seed the pair a document
+/// that holds its binding alone names, with five records written and no
+/// worker object read. The pick of two's own pair beside it is decided by
+/// its draws as the whole pass decides it, two records a side.
+#[test]
+fn a_pair_is_decided_by_its_draws_under_its_own_binding_s_word() {
+    use super::binding_rest::beside;
+
+    for mine in ["random", "passthrough"] {
+        let pair = PolicySpec::pair_presets(mine, mine).expect("the pair presets");
+        let alone = both_ways_writing(&host_of(pair, 8, 8), 8, 8, 5);
+        let three = PolicySpec::epd_presets("consistent_hashing", mine, mine);
+        let documents = [
+            ("a pick of two", beside(mine, "power_of_two")),
+            ("a scoring binding", beside(mine, "least_load")),
+            ("an encode side that scores", three.expect("the presets")),
+        ];
+        for (what, document) in documents {
+            let host = host_of(document, 8, 8);
+            // What the object alone knows: no stage of the pair reads it.
+            host.prefills[1].increment_load();
+            host.decodes[2].increment_load();
+            let beside_it = both_ways_writing(&host, 8, 8, 5);
+            assert_eq!(alone, beside_it, "{mine} beside {what}");
+        }
+        let host = host_of(beside("power_of_two", mine), 16, 16);
+        both_ways(&host, 16, 16);
     }
 }
 
 /// The pair of each of 256 seeds over `host`'s two lists, decided by its
 /// draws and decided whole, the two answers of a seed held together: the
 /// places every seed's pair names. The records a seed's first decision
-/// writes say that its draws decided it.
+/// writes say that its draws decided it: two a side under a pick of two.
 fn both_ways(host: &Host, prefills: usize, decodes: usize) -> Vec<(usize, usize)> {
+    both_ways_writing(host, prefills, decodes, 4)
+}
+
+/// [`both_ways`] for a pair whose draws write `records` records a
+/// decision.
+fn both_ways_writing(
+    host: &Host,
+    prefills: usize,
+    decodes: usize,
+    records: u32,
+) -> Vec<(usize, usize)> {
     use crate::engine::records::RECORDS_WRITTEN;
 
     let every_prefill: Vec<u32> = (0..prefills as u32).collect();
@@ -153,11 +487,11 @@ fn both_ways(host: &Host, prefills: usize, decodes: usize) -> Vec<(usize, usize)
             [None, None],
             UNMASKED,
         );
-        // Two records a side, whatever the lists hold: a pair that fell
-        // to the whole pass writes every row of both lists.
+        // The records its draws name, whatever the lists hold: a pair
+        // that fell to the whole pass writes every row of both lists.
         assert_eq!(
             RECORDS_WRITTEN.with(Cell::get),
-            4,
+            records,
             "seed {seed}: the pair is decided by its draws"
         );
         assert_eq!(
@@ -214,6 +548,223 @@ fn a_pick_of_two_pair_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
     }
 }
 
+/// A pick of two's pair keeps a pair's floor in any document: under the
+/// document of three sides, whose encode side is a hash ring's, and beside
+/// a binding whose pair is of another kind. From eight rows a side its
+/// draws name, seed for seed, the pair its whole pass names, two records
+/// written a side, and the pair a document of its binding alone names.
+#[test]
+fn a_pick_of_two_pair_beside_another_profile_is_decided_by_its_draws_from_eight_rows() {
+    use super::binding_rest::beside;
+
+    let side = "power_of_two";
+    // Loads that differ: the less loaded of two rows leads.
+    let loaded = |host: Host| {
+        for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
+            for _ in 0..at % 3 {
+                worker.increment_load();
+            }
+        }
+        host
+    };
+    for (prefills, decodes) in [(8_usize, 8_usize), (15, 9), (16, 16)] {
+        let alone = both_ways(&loaded(drawing(prefills, decodes)), prefills, decodes);
+        let three = PolicySpec::epd_presets("consistent_hashing", side, side);
+        let documents = [
+            (
+                "an encode side under a hash ring",
+                three.expect("the presets"),
+            ),
+            ("a binding under `random`", beside(side, "random")),
+            ("a binding that scores", beside(side, "least_load")),
+        ];
+        for (what, document) in documents {
+            let host = loaded(host_of(document, prefills, decodes));
+            let beside_it = both_ways(&host, prefills, decodes);
+            assert_eq!(alone, beside_it, "{what} over {prefills} and {decodes}");
+        }
+    }
+}
+
+/// A pair under `random` or `passthrough` on each side is decided by its
+/// draws as the whole pass decides it. Where both lists stand no row is
+/// refused, and such a picker's draw then hands out its pass's targets
+/// row for row. The rows the draws name are written at rest, whatever the
+/// lists hold, with no read of a worker object: a count the object alone
+/// holds moves no pick. The prefill side writes one, the row the pair
+/// names, and the decode side four, the pair's targets.
+#[test]
+fn a_pair_whose_draw_is_its_pass_is_decided_by_its_draws_as_the_whole_pass_decides_it() {
+    for (prefill, decode) in [
+        ("random", "random"),
+        ("passthrough", "passthrough"),
+        ("random", "passthrough"),
+        ("passthrough", "random"),
+    ] {
+        for (prefills, decodes) in [(8_usize, 8_usize), (16, 9), (64, 64)] {
+            let spec = presets(prefill, decode);
+            let host = Host::under((spec, Arc::default()), prefills, decodes);
+            let level = both_ways_writing(&host, prefills, decodes, 5);
+            // What the object alone knows: no stage of the pair reads it.
+            for (at, worker) in host.prefills.iter().chain(host.decodes.iter()).enumerate() {
+                for _ in 0..at % 3 {
+                    worker.increment_load();
+                }
+            }
+            let loaded = both_ways_writing(&host, prefills, decodes, 5);
+            assert_eq!(
+                level, loaded,
+                "{prefill} and {decode}: no count moves a pick"
+            );
+            if prefill == "random" {
+                let places: BTreeSet<usize> = level.iter().map(|pair| pair.0).collect();
+                assert!(places.len() > 4, "the seeds' prefills spread: {places:?}");
+            }
+        }
+    }
+}
+
+/// A pair under `random` or `passthrough` whose list holds a worker that
+/// is not available is decided whole: its decision's records do not rest,
+/// and the engine's word keeps it off the draw before anything is asked of
+/// its request. Every record of both lists is written once, by the whole
+/// pass, and the pair is the one the whole pass names from its start.
+#[test]
+fn a_pair_whose_draw_is_its_pass_is_decided_whole_where_its_records_do_not_rest() {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let every_prefill: Vec<u32> = (0..8).collect();
+    for (prefill, decode) in [("random", "random"), ("passthrough", "passthrough")] {
+        let host = Host::under((presets(prefill, decode), Arc::default()), 8, 8);
+        host.decodes[1].set_status(WorkerStatus::Draining);
+        for seed in 0..256 {
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let decision = host.decide_vetoed(
+                &Counted::default(),
+                (seed, None),
+                Constraints::default(),
+                [None, None],
+                UNMASKED,
+            );
+            assert_eq!(
+                RECORDS_WRITTEN.with(Cell::get),
+                16,
+                "{prefill} and {decode}, seed {seed}: every record once"
+            );
+            assert_ne!(host.picked(&decision).1, 1, "seed {seed}: {decision:?}");
+            let whole = host.decide_vetoed(
+                &Counted::default(),
+                (seed, None),
+                Constraints::default(),
+                [Some(&every_prefill), None],
+                UNMASKED,
+            );
+            assert_eq!(format!("{decision:?}"), format!("{whole:?}"), "seed {seed}");
+        }
+    }
+}
+
+/// A pair asked by its draws reads its host's admission ahead of the rows
+/// its draws name, and a pair at rest writes those rows ready. A worker
+/// that turns not ready while the admission answers takes no part of the
+/// pair: the draw gives up, and the whole pass behind it reads every
+/// worker's object, as a decision that is not at rest does. Every worker
+/// published available where the decision began.
+#[test]
+fn a_worker_that_turns_not_ready_inside_the_admission_takes_no_part_of_a_drawn_pair() {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    for preset in ["random", "passthrough"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        // Every worker of both lists but the last of each.
+        let turned = host.prefills[..7].iter().chain(&host.decodes[..7]);
+        let turning = Turning(turned.cloned().collect());
+        for seed in 0..32 {
+            for worker in &turning.0 {
+                worker.set_status(WorkerStatus::Ready);
+            }
+            // A first decision leaves each list's answer: the two stand.
+            // The next one is the pair's draws', five records at rest.
+            assert!(host.decide(&OPEN, seed, None).pick().is_some());
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            assert!(host.decide(&OPEN, seed, None).pick().is_some());
+            let written = RECORDS_WRITTEN.with(Cell::get);
+            assert_eq!(written, 5, "{preset}: decided by its draws");
+            let decision = host.decide(&turning, seed, None);
+            assert_eq!(host.picked(&decision), (7, 7), "{preset}, seed {seed}");
+        }
+    }
+}
+
+/// A pair at rest whose host's admission refuses a place, under a picker
+/// whose draw is its pass's. The draw is asked, and its question of every
+/// place says no ahead of any record: the whole pass behind it writes
+/// every row of both lists once, at rest, and stamps each from the answer
+/// read for its place. No place is asked again, the refused place is no
+/// part of the pair, and the decision is the one a request decided whole
+/// from its start names.
+#[test]
+fn a_pair_at_rest_with_a_refused_place_is_decided_whole_and_asks_each_place_once() {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let every_prefill: Vec<u32> = (0..8).collect();
+    for preset in ["random", "passthrough"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let (start, mut windows) = (Instant::now(), 0..);
+        // One prefill has no capacity; then the last decode has no room.
+        for (refused, full) in [(Some(3), None), (None, Some(7))] {
+            let gates = || Counted {
+                refused,
+                full,
+                ..Counted::default()
+            };
+            for seed in 0..64 {
+                let case = format!("{preset}, seed {seed}, {refused:?} and {full:?}");
+                // A refused draw sends its list's pairs to the whole pass
+                // for one window. Each seed is stamped a window on, at
+                // the end of the last one: its draw is asked.
+                let window: u64 = windows.next().expect("a window");
+                stamped_at(&host, start, window * WINDOW_MICROS);
+                // A first decision leaves each list's answer: the two
+                // stand, and the next decision's records rest.
+                assert!(host.decide(&OPEN, seed, None).pick().is_some());
+                let asked = gates();
+                RECORDS_WRITTEN.with(|written| written.set(0));
+                let decision = host.decide_vetoed(
+                    &asked,
+                    (seed, None),
+                    Constraints::default(),
+                    [None, None],
+                    UNMASKED,
+                );
+                let written = RECORDS_WRITTEN.with(Cell::get);
+                assert_eq!(asked.asked(), (8, 8), "{case}: a place is asked once");
+                assert_eq!(written, 16, "{case}: every row written once");
+                assert!(decision.pick().is_some(), "{case}: {decision:?}");
+                let (prefill, decode) = host.picked(&decision);
+                assert_ne!(Some(prefill), refused, "{case}: {decision:?}");
+                assert_ne!(Some(decode), full, "{case}: {decision:?}");
+                // The request decided whole from its start names the
+                // same pair.
+                let again = gates();
+                let whole = host.decide_vetoed(
+                    &again,
+                    (seed, None),
+                    Constraints::default(),
+                    [Some(&every_prefill), None],
+                    UNMASKED,
+                );
+                assert_eq!(
+                    again.asked(),
+                    (8, 8),
+                    "{case}: the whole pass asks each place"
+                );
+                assert_eq!(format!("{decision:?}"), format!("{whole:?}"), "{case}");
+            }
+        }
+    }
+}
+
 /// [`drawing`]'s host with each side's picker named: the count-first pick
 /// of two is a form of the preset's profile, not a preset of its own.
 fn drawing_by(picks: [&'static str; 2], prefills: usize, decodes: usize) -> Host {
@@ -227,10 +778,8 @@ fn drawing_by(picks: [&'static str; 2], prefills: usize, decodes: usize) -> Host
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     // The binding's byte: a pair of these two pickers is asked by its draws.
     let (unsaid, plain) = (pool(&[]), Constraints::default());
-    let draws = spec
-        .engine()
-        .pair_drawn_for(&facts(), &unsaid, [prefills, decodes], &plain)
-        .is_some();
+    let rows = [prefills, decodes];
+    let draws = drawn_in(spec.engine(), &facts(), &unsaid, rows, false, &plain);
     assert!(draws, "{picks:?} over {prefills} and {decodes}");
     Host::under((spec, Arc::default()), prefills, decodes)
 }
@@ -283,10 +832,8 @@ fn drawing_by_requests(prefills: usize, decodes: usize) -> Host {
     }
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let (unsaid, plain) = (pool(&[]), Constraints::default());
-    let draws = spec
-        .engine()
-        .pair_drawn_for(&facts(), &unsaid, [prefills, decodes], &plain)
-        .is_some();
+    let rows = [prefills, decodes];
+    let draws = drawn_in(spec.engine(), &facts(), &unsaid, rows, false, &plain);
     assert!(draws, "over {prefills} and {decodes}");
     Host::under((spec, Arc::default()), prefills, decodes)
 }
@@ -451,6 +998,7 @@ fn a_retry_that_names_a_tried_worker_is_decided_whole() {
 fn a_pair_with_a_refused_place_is_decided_whole_and_asks_each_place_once() {
     let host = drawing(8, 8);
     let every_prefill: Vec<u32> = (0..8).collect();
+    let (start, mut windows) = (Instant::now(), 0..);
     // The last decode has no room; then one prefill has no capacity.
     for (refused, full) in [(None, Some(7)), (Some(3), None)] {
         let gates = || Counted {
@@ -459,6 +1007,10 @@ fn a_pair_with_a_refused_place_is_decided_whole_and_asks_each_place_once() {
             ..Counted::default()
         };
         for seed in 0..256 {
+            // Each seed is stamped at the end of the window the last
+            // one's refusal opened: its draw is asked.
+            let window: u64 = windows.next().expect("a window");
+            stamped_at(&host, start, window * WINDOW_MICROS);
             // The draw is asked, and its question of every place says no:
             // the whole pass stamps its rows from the answers it read.
             let asked = gates();
@@ -589,9 +1141,9 @@ fn a_pair_with_a_worker_that_is_not_available_asks_its_places_behind_its_rows() 
 #[test]
 fn a_pair_decided_by_its_draws_writes_two_records_a_side() {
     // The draw writes the two rows a side its seed's stream names; the
-    // whole pass writes every row of both lists. Both name the same pick
-    // behind the same questions, so the count of the records a decision
-    // writes is what tells them apart.
+    // whole pass behind a refused draw writes every row of both lists.
+    // Both name the same pick behind the same questions, so the count of
+    // the records a decision writes is what tells them apart.
     use crate::engine::records::RECORDS_WRITTEN;
 
     let host = drawing(8, 8);
@@ -612,10 +1164,154 @@ fn a_pair_decided_by_its_draws_writes_two_records_a_side() {
     };
     let mut drawn = BTreeSet::new();
     let mut whole = BTreeSet::new();
+    let start = Instant::now();
     for seed in 0..256 {
+        // The refused pair opens a window on its prefill list. Each seed
+        // is stamped at the end of the last one's: its draws are asked.
+        stamped_at(&host, start, seed * WINDOW_MICROS);
         drawn.insert(written(&Counted::default(), seed));
         whole.insert(written(&full, seed));
     }
     assert_eq!(drawn, BTreeSet::from([4]), "a drawn pair's records");
     assert_eq!(whole, BTreeSet::from([16]), "a refused pair's records");
+}
+
+/// A draw its host's admission refuses opens a window on its prefill
+/// list, a tenth of a second behind that request's instant. A decision
+/// stamped inside it is told no ahead of the road to its draws, though
+/// its host admits every place again: the whole pass decides it over the
+/// rows the refusal's own pass left ([`over_its_rows`]) and asks each
+/// place once, and its pick is the one a request decided whole from its
+/// start names, over a run of seeds and to the window's last instant. At
+/// the window's end a host that admits is drawn again. Under each kind of
+/// drawn pair: the two whose draws are their passes' and the pick of
+/// two's.
+#[test]
+fn a_refused_draw_leaves_its_list_s_pairs_to_the_whole_pass_for_one_window() {
+    let every_prefill: Vec<u32> = (0..8).collect();
+    for preset in ["random", "passthrough", "power_of_two"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let start = Instant::now();
+        stamped_at(&host, start, 0);
+        // A first decision leaves each list's answer: the two stand.
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        let (written, _) = written_by(&host, &OPEN, 0);
+        assert!(by_its_draws(written), "{preset}: {written} by its draws");
+        // The refusal, a millisecond on: one prefill has no capacity.
+        let refusing = Counted {
+            refused: Some(3),
+            ..Counted::default()
+        };
+        stamped_at(&host, start, 1_000);
+        let (written, _) = written_by(&host, &refusing, 0);
+        assert_eq!((written, refusing.asked()), (16, (8, 8)), "{preset}");
+        // Inside the window, from the refusal's own instant on.
+        for seed in 0..64 {
+            let case = format!("{preset}, seed {seed}");
+            stamped_at(&host, start, 1_000 + seed * 1_587);
+            let admitting = Counted::default();
+            let (written, decision) = written_by(&host, &admitting, seed);
+            assert_eq!(written, over_its_rows(preset), "{case}: the whole pass");
+            assert_eq!(admitting.asked(), (8, 8), "{case}: a place is asked once");
+            let whole = host.decide_vetoed(
+                &OPEN,
+                (seed, None),
+                Constraints::default(),
+                [Some(&every_prefill), None],
+                UNMASKED,
+            );
+            assert_eq!(format!("{decision:?}"), format!("{whole:?}"), "{case}");
+        }
+        // The window's last instant, and its end.
+        stamped_at(&host, start, 1_000 + WINDOW_MICROS - 1);
+        let (written, _) = written_by(&host, &OPEN, 0);
+        let whole = over_its_rows(preset);
+        assert_eq!(written, whole, "{preset}: the window's last instant");
+        stamped_at(&host, start, 1_000 + WINDOW_MICROS);
+        let (written, _) = written_by(&host, &OPEN, 0);
+        assert!(by_its_draws(written), "{preset}: {written} at its end");
+    }
+}
+
+/// A decision stamped at a window's end is asked by its draws again.
+/// Where its host still refuses a place, that draw opens the window anew
+/// from its own instant: a decision stamped inside the second window is
+/// the whole pass's though its host admits again, and one stamped at the
+/// second window's end is drawn.
+#[test]
+fn a_draw_refused_at_its_window_s_end_opens_the_window_anew() {
+    for preset in ["random", "passthrough", "power_of_two"] {
+        let host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let start = Instant::now();
+        stamped_at(&host, start, 0);
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        // The last decode has no room, at each refusal.
+        let refusing = || Counted {
+            full: Some(7),
+            ..Counted::default()
+        };
+        let first = refusing();
+        let (written, _) = written_by(&host, &first, 1);
+        assert_eq!((written, first.asked()), (16, (8, 8)), "{preset}");
+        // The first window's end: the draw is asked, and refused again.
+        stamped_at(&host, start, WINDOW_MICROS);
+        let second = refusing();
+        let (written, _) = written_by(&host, &second, 2);
+        assert_eq!((written, second.asked()), (16, (8, 8)), "{preset}");
+        // The second window stands from that instant to its last one.
+        for inside in [WINDOW_MICROS + 1, 2 * WINDOW_MICROS - 1] {
+            stamped_at(&host, start, inside);
+            let (written, _) = written_by(&host, &OPEN, 3);
+            let whole = over_its_rows(preset);
+            assert_eq!(written, whole, "{preset}: {inside} is inside the second");
+        }
+        stamped_at(&host, start, 2 * WINDOW_MICROS);
+        let (written, _) = written_by(&host, &OPEN, 4);
+        assert!(by_its_draws(written), "{preset}: {written} at its end");
+    }
+}
+
+/// A refused draw's window is its own prefill list's. Another prefill
+/// list over the same decodes is asked by its draws meanwhile, and so is
+/// a list made anew of the refused list's own workers, as a registry
+/// publishes one at a membership change: its records are new, and hold
+/// no window. The refused list's own pairs stay the whole pass's.
+#[test]
+fn a_refused_draw_s_window_is_its_own_prefill_list_s() {
+    for preset in ["random", "passthrough", "power_of_two"] {
+        let mut host = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let start = Instant::now();
+        stamped_at(&host, start, 0);
+        assert!(host.decide(&OPEN, 0, None).pick().is_some());
+        let refusing = Counted {
+            refused: Some(0),
+            ..Counted::default()
+        };
+        let (written, _) = written_by(&host, &refusing, 1);
+        assert_eq!((written, refusing.asked()), (16, (8, 8)), "{preset}");
+        stamped_at(&host, start, 1_000);
+        let (written, _) = written_by(&host, &OPEN, 2);
+        let whole = over_its_rows(preset);
+        assert_eq!(written, whole, "{preset}: inside the list's window");
+        // Another prefill list, of other workers, over the same decodes.
+        let others = Host::under((presets(preset, preset), Arc::default()), 8, 8);
+        let another = PublishedList::new(Arc::clone(&others.prefills));
+        let refused = std::mem::replace(&mut host.lists[0], another);
+        stamped_at(&host, start, 2_000);
+        assert!(host.decide(&OPEN, 3, None).pick().is_some());
+        let (written, _) = written_by(&host, &OPEN, 4);
+        assert!(by_its_draws(written), "{preset}: another list, {written}");
+        // The refused list's workers, published as a new list.
+        host.lists[0] = PublishedList::new(Arc::clone(&host.prefills));
+        stamped_at(&host, start, 3_000);
+        assert!(host.decide(&OPEN, 5, None).pick().is_some());
+        let (written, _) = written_by(&host, &OPEN, 6);
+        assert!(by_its_draws(written), "{preset}: a list anew, {written}");
+        // The refused list itself, still inside its window. The rows in
+        // the thread are a draw's now: the whole pass writes every record.
+        host.lists[0] = refused;
+        stamped_at(&host, start, 4_000);
+        let (written, _) = written_by(&host, &OPEN, 7);
+        assert_eq!(written, 16, "{preset}: the refused list's window stands");
+    }
 }

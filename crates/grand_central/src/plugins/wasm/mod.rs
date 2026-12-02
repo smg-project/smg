@@ -186,11 +186,14 @@
 //! and `failure: closed` sheds (an emptied pool or a declined pick naming
 //! the plugin).
 //!
-//! What is not here yet: the spec's `plugins` section that names a module,
-//! its memory budget over every row and `max_candidates` (the row lands with
-//! the configuration schema; until then a host builds a [`PluginSpec`]
-//! itself and no document names a plugin), sourcing (a file or an image
-//! reference pulled at validation), and the gRPC plugin service.
+//! What a document names: a plugin its host loaded and handed to the stage
+//! catalog ([`StageRegistry::plugin`](crate::stages::StageRegistry::plugin)),
+//! by the name of its [`PluginSpec`], in the spec's `plugins` block. The
+//! block states no source: a host builds a [`PluginSpec`] itself and loads
+//! it, and a document loads nothing.
+//!
+//! What is not here yet: a stock program's list of the plugins it loads at
+//! its start, and a memory budget over every plugin of a process.
 
 mod bindings;
 pub(crate) mod config;

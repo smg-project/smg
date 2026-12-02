@@ -309,6 +309,46 @@ async fn tenant_key_resolves_to_explicit_tenant_id() {
 }
 
 #[tokio::test]
+async fn named_tenant_id_is_set_for_tenant_key_and_absent_for_shared_key() {
+    let auth_config = AuthConfig::with_tenant_keys(
+        Some("shared-secret".to_string()),
+        &[TenantApiKeyEntry {
+            tenant_id: "team-red".to_string(),
+            key: "team-red-secret".to_string(),
+        }],
+    );
+    let named_app = Router::new()
+        .route(
+            "/",
+            get(|request: Request<Body>| async move {
+                request
+                    .extensions()
+                    .get::<DataPlaneCaller>()
+                    .and_then(|caller| caller.named_tenant_id())
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "none".to_string())
+            }),
+        )
+        .route_layer(from_fn_with_state(auth_config, auth_middleware));
+
+    for (secret, expected) in [("team-red-secret", "team-red"), ("shared-secret", "none")] {
+        let response = named_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(text_of(response).await, expected);
+    }
+}
+
+#[tokio::test]
 async fn distinct_tenant_keys_resolve_to_distinct_tenants() {
     let auth_config = AuthConfig::with_tenant_keys(
         None,

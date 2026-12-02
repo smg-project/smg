@@ -60,7 +60,7 @@ fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its
     // binding names them once.
     binding.routing_key = None;
     binding.sessions = Some(rule);
-    let store = Arc::new(MemoryStore::with_publish_window(Duration::ZERO));
+    let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let (singles, _) = fleet(&store, &objects);
     let spec = AppliedSpec::validate(&document).expect("the document validates");
@@ -693,7 +693,7 @@ fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
     let ahead = Some(LeaseRefused::TermAhead { lease: 3, store: 2 });
     assert_eq!([refused(1), refused(3)], [behind, ahead], "a member's");
     // The row leaves around the holder: the object stands, and neither
-    // the standing world nor the store's table names a slot of its count.
+    // the standing world nor the store's table lists its worker.
     let row = store.row(worker).expect("the row");
     store.remove(worker, row.revision).expect("removed");
     assert_eq!([refused(1), refused(3)], [behind, ahead], "no member's");
@@ -703,8 +703,8 @@ fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
 
 /// A pick made under a world that lists its worker is filed as any
 /// member's is, where the worker's row left behind the decision's read:
-/// the slot is the one that world names, and its cell is booked. The
-/// store's slower lookup, which names none by then, is not asked.
+/// that world lists it, and its worker's count is booked. The store's
+/// slower lookup, which lists it no more by then, is not asked.
 #[test]
 fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
     let store = Arc::new(MemoryStore::new());
@@ -719,7 +719,7 @@ fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
     let taken = taken_at(&request, GATEWAY, (now, now), None);
     let loads = Arc::new(LoadSnapshot::default());
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
-    let (filed, slot) = store.deciding(|world| {
+    let filed = store.deciding(|world| {
         let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
         assert_eq!(first(&decision), Some(worker), "its one worker");
@@ -728,13 +728,18 @@ fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
         // no more.
         let row = store.row(worker).expect("the row");
         store.remove(worker, row.revision).expect("removed");
-        let slot = world.booked_of(worker).expect("the decision's world");
-        assert_eq!(store.filed_slot(worker), None, "the store names it");
-        assert_eq!(store.booked_at(slot), 0, "a lease books the cell");
-        (issue(&store, world, &taken, 1, &decision, booked), slot)
+        assert!(world.lists(worker), "the decision's world");
+        assert!(!store.lists(worker), "the store lists it");
+        assert_eq!(load_of(&objects, worker), 0, "a lease books the count");
+        issue(&store, world, &taken, 1, &decision, booked)
     });
     let lease = filed.expect("the store files it").expect("a pick's lease");
     assert_eq!(lease.booked, worker);
-    // A lease filed with no slot would book no cell.
-    assert_eq!((store.live(GATEWAY), store.booked_at(slot)), (1, 1));
+    // The lease books its worker's count.
+    assert_eq!((store.live(GATEWAY), load_of(&objects, worker)), (1, 1));
+    // It ends as any lease ends, here at its gateway's word, and frees
+    // what it booked and no more.
+    let ended = ReleaseReason::ClientGone;
+    assert!(store.released(GATEWAY, lease.id, None, ended));
+    assert_eq!((store.live(GATEWAY), load_of(&objects, worker)), (0, 0));
 }

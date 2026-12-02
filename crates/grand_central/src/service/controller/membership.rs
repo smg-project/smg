@@ -7,7 +7,9 @@
 //! connect signal at once, as a worker with its health checks off starts
 //! ready; the registrant says "do not check", never "healthy", and says it
 //! of its own registration alone: one that states no policy is checked,
-//! whatever stood under its URL.
+//! whatever stood under its URL. The replica's own writer sends the signal
+//! for a row its registration built too: that registration dialed the
+//! worker itself ([`ReplicaMembershipWriter::lay_rows`]).
 //!
 //! An answer carries the log's place read after the call's write, with the
 //! term that place was written under: the write's own place or a later one.
@@ -130,7 +132,10 @@
 use std::{cell::RefCell, sync::Arc};
 
 use parking_lot::Mutex;
-use smg_worker::identity::{basic::Worker, builder::rank_url};
+use smg_worker::identity::{
+    basic::{ConnectionMode, Worker},
+    builder::rank_url,
+};
 use tonic::{Code, Status};
 use tracing::info;
 
@@ -150,9 +155,9 @@ use crate::{
         WorkerRow, WorkerStatus,
     },
     worker_host::{
-        asks_events_under, awaits_connect, dial_address, drain, lay, lay_one, lay_ready, stated,
-        stating, take, Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
-        Objects, Over, Precondition, Ready, Remover, RowRevision, Stated, Turn,
+        asks_events_under, awaits_connect, dial_address, drain, keep_engine_id, lay, lay_one,
+        lay_ready, stated, stating, take, Members, MembershipWriteOutcome, MembershipWriteRefused,
+        MembershipWriter, Objects, Over, Precondition, Ready, Remover, RowRevision, Stated, Turn,
     },
 };
 
@@ -572,6 +577,10 @@ impl MembershipCalls {
                 let laid = if mode == Mode::Replace {
                     WorkerFactsChange::Another
                 } else {
+                    // The row keeps its engine's KV transfer id where the
+                    // registration is silent of it: equal facts then
+                    // answer the row unmoved.
+                    keep_engine_id(&mut facts, &row, maker);
                     row.compare_new_facts(&facts)
                 };
                 match laid {
@@ -885,7 +894,7 @@ impl MembershipCalls {
             let read = worker_wire::rank_registration(spec, (&url, rank, width), |url| {
                 self.row_under(url)
             });
-            let (facts, standing) = match read {
+            let (mut facts, standing) = match read {
                 Err(unnamed) if mode == Mode::Replace && worker_wire::of_a_new_row(&unnamed) => {
                     return Err(absent());
                 }
@@ -899,12 +908,19 @@ impl MembershipCalls {
                 (_, None) => None,
                 // An add asks its maker of no row: the group's rule says
                 // which standing ranks are the same add's.
-                (Mode::Add, Some(row)) => Some((row.id, row.compare_new_facts(&facts))),
+                (Mode::Add, Some(row)) => {
+                    // A probe may have written the engine's id onto a rank
+                    // an add laid before it lost its lead. The same add
+                    // called again is silent of it, and the rank keeps it.
+                    keep_engine_id(&mut facts, row, maker);
+                    Some((row.id, row.compare_new_facts(&facts)))
+                }
                 (mode, Some(row)) => {
                     made_by(row, maker)?;
                     let laid = if mode == Mode::Replace {
                         WorkerFactsChange::Another
                     } else {
+                        keep_engine_id(&mut facts, row, maker);
                         row.compare_new_facts(&facts)
                     };
                     Some((row.id, laid))
@@ -1041,15 +1057,48 @@ impl ReplicaMembershipWriter {
     }
 
     /// The registration's write over rows of stated facts, in the door's
-    /// turn and under the term it reads there.
-    fn rows(
+    /// turn and under the term it reads there. `built` holds the workers a
+    /// registration built its rows from, one a row in the rows' order, and
+    /// none where its caller states facts alone.
+    ///
+    /// A registration that built a worker dialed it and read its models.
+    /// So a row its write registered, or made the next life of its URL, is
+    /// sent the turn's connect signal behind the write, checked or not: it
+    /// is ready at the registration's end, as a gateway's own registration
+    /// leaves its worker, and the health loop judges it from there. A row
+    /// the write left unmoved or changed in place keeps its status: the
+    /// loop judged that worker. A worker of the host-local wire is sent
+    /// none: its row waits for the signal of its handshake. The signal goes
+    /// with the turn's term, so a lead lost behind the write leaves the row
+    /// pending.
+    fn lay_rows(
         &self,
         maker: &Registrant,
         expect: Precondition,
         rows: &[Stated<'_>],
+        built: &[Arc<dyn Worker>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         self.call(Self::REGISTRATION, None, |term| {
-            lay(&ReplicaTurn { host: self, term }, maker, expect, rows)
+            let turn = ReplicaTurn { host: self, term };
+            let wrote = lay(&turn, maker, expect, rows)?;
+            // The outcomes start with one a stated row, in the rows' order.
+            for (worker, made) in built.iter().zip(&wrote) {
+                let id = match *made {
+                    MembershipWriteOutcome::Registered(id) => id,
+                    MembershipWriteOutcome::Another { new, .. } => new,
+                    MembershipWriteOutcome::InPlace(_)
+                    | MembershipWriteOutcome::Unmoved(_)
+                    | MembershipWriteOutcome::Draining(_)
+                    | MembershipWriteOutcome::Removed(_) => continue,
+                };
+                if *worker.connection_mode() == ConnectionMode::Zmq {
+                    continue;
+                }
+                if let Some(row) = turn.row(id) {
+                    turn.connect(row.id, row.revision);
+                }
+            }
+            Ok(wrote)
         })
     }
 
@@ -1162,7 +1211,8 @@ impl MembershipWriter for ReplicaMembershipWriter {
         })
     }
 
-    // The controller builds each object from its row: the facts alone.
+    // The controller builds each object from its row: the facts alone. The
+    // built workers say which rows the registration dialed ([`Self::lay_rows`]).
     fn found_rows(
         &self,
         maker: &Registrant,
@@ -1170,7 +1220,9 @@ impl MembershipWriter for ReplicaMembershipWriter {
         built: &[Arc<dyn Worker>],
         over: Option<Over<'_>>,
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
-        stating(built, over, stated, |rows| self.rows(maker, expect, rows))
+        stating(built, over, stated, |rows| {
+            self.lay_rows(maker, expect, rows, built)
+        })
     }
 
     fn drained(

@@ -26,6 +26,8 @@ use crate::{
     tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
+#[cfg(feature = "in-process")]
+mod binding_rest;
 mod class_tables;
 mod columns_and_named_rows;
 mod decode_again;
@@ -40,6 +42,7 @@ mod sessions;
 mod shadow_decisions;
 mod shadow_reads;
 mod sheds;
+mod side_traces;
 
 impl Binding {
     /// [`Self::matches_as`], of a binding no engine holds.

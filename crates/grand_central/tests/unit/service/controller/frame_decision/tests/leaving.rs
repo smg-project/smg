@@ -48,8 +48,8 @@ pub(super) fn inside_removal<A: 'static>(
     on_let_go(move || {
         let (store, objects) = (&within.store, &within.objects);
         assert!(objects.leaving(), "the holder counts the removal");
-        let slot = store.deciding(|world| world.booked_of(id));
-        assert_eq!(slot, None, "the world the removal published");
+        let listed = store.deciding(|world| world.lists(id));
+        assert!(!listed, "the world the removal published");
         assert_eq!(objects.registry().len(), stood, "the object stands");
         *said.borrow_mut() = Some(asked(store, objects));
     });
@@ -120,20 +120,21 @@ fn a_decision_inside_the_removal_of_its_models_one_worker_is_shed_as_under_a_vet
     assert_eq!(asked(store, objects), behind, "over no worker");
 }
 
-/// A decision inside a removal takes a member inside its registration
-/// window as before. The decision reads a world older than that member's
-/// build, as one in flight does: the store's slower lookup names the
-/// member's slot, so it is held back by nothing. That world lists the
+/// A decision inside a removal takes a member that joined behind its
+/// world as before. The decision reads a world older than that member's
+/// join, as one in flight does: the store's standing world lists the
+/// member, so it is held back by nothing. The older world lists the
 /// leaving worker too, which the decision takes under that world's vetoes.
 #[test]
-fn a_decision_inside_a_removal_takes_a_member_inside_its_registration_window() {
+fn a_decision_inside_a_removal_takes_a_member_that_joined_behind_its_world() {
     let replica = Rc::new(JournaledReplica::new());
     let (store, objects) = (&replica.store, &replica.objects);
     let spec = preset("random", 1);
     store.apply(spec).expect("above the unbound start");
     let leaves = member(store, objects, 0);
-    // One more member, written ready and never published: the build that
-    // lists it is still owed.
+    // The world a decision in flight took, and one more member that joins
+    // behind it, written ready.
+    let older = store.snapshot();
     let key = String::from("http://late:8000");
     let facts = WorkerFacts {
         key: key.clone(),
@@ -150,8 +151,7 @@ fn a_decision_inside_a_removal_takes_a_member_inside_its_registration_window() {
     let late = written.expect("the store takes the write").id();
     let row = store.row(late).expect("the row");
     objects.connect_row(store, late, row.revision);
-    let older = store.snapshot();
-    assert_eq!(older.booked_of(late), None, "no world lists it yet");
+    assert!(!older.lists(late), "the world taken before the join");
     let now = Instant::now();
     let mut inside = inside_removal(&replica, leaves, move |store, objects| {
         let frame = frame_for(BOOKED, 1, 1);

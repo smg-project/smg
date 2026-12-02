@@ -13,7 +13,8 @@ use smg_worker::{
 use super::*;
 use crate::{
     document::spec::{
-        Assignment, Capacity, FilterSpec, FilterStage, HasRoomParams, PickSpec, PolicySpec,
+        Assignment, BoundedLoadParams, Capacity, ConsistentHashParams, FilterSpec, FilterStage,
+        HasRoomParams, PickSpec, PolicySpec, ProfileSpec, ScoreStage,
     },
     engine::{
         decision::Decision,
@@ -23,8 +24,10 @@ use crate::{
     },
 };
 
+mod carrying;
 mod claims;
 mod conversion;
+mod counted;
 mod draws;
 mod standing_rows;
 mod turns;
@@ -48,6 +51,14 @@ fn applied_of(mut document: PolicySpec) -> AppliedSpec {
 
 fn applied(preset: &str) -> AppliedSpec {
     applied_of(PolicySpec::preset(preset).expect("a built-in preset"))
+}
+
+/// Whether a decision under `spec` may write its rows at rest, by the
+/// engine's word for the binding of [`MODEL`]
+/// ([`Engine::rows_stand_under`]): the document's own word where it
+/// stands whole.
+fn stands_of(spec: &AppliedSpec) -> bool {
+    spec.engine().rows_stand_under(MODEL, || false)
 }
 
 /// A snapshot that holds one report a worker of `queued`, by position:
@@ -236,7 +247,7 @@ fn the_manual_preset_rests_its_rows_under_a_rule_that_assigns_at_random() {
         let spec = applied_of(document);
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
         let (written, _) = pool.write(&workers, &live, &mut rows);
         written[1].in_flight
     };
@@ -281,7 +292,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     let mut rows = Vec::new();
     let mut read = |at: usize| {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pools[at].stands(lists[at], word));
+            .rested_where(stands_of(&spec), |word| pools[at].stands(lists[at], word));
         let (written, _) = pools[at].write(lists[at], &live, &mut rows);
         let routable = written.iter().filter(|row| row.health.routable());
         let in_flight = written.iter().map(|row| row.in_flight);
@@ -309,7 +320,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     let pool = PoolRecords::new(&mixed, &spec, &clock);
     for _ in 0..2 {
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&mixed, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&mixed, word));
         let (written, _) = pool.write(&mixed, &live, &mut rows);
         assert_eq!(written[0].in_flight, 1);
     }
@@ -327,7 +338,7 @@ fn a_wholly_available_list_is_written_with_no_read_of_a_worker_object() {
     for spec in [applied("least_load"), applied_of(keyed)] {
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
         let (written, _) = pool.write(&workers, &live, &mut rows);
         assert_eq!(written[2].in_flight, 1);
     }
@@ -350,7 +361,7 @@ fn a_document_whose_picker_reads_no_count_rests_its_rows() {
     let mut read = |spec: AppliedSpec| {
         let pool = PoolRecords::new(&workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
-            .rested_where(spec.engine(), |word| pool.stands(&workers, word));
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
         let (written, _) = pool.write(&workers, &live, &mut rows);
         written[1].in_flight
     };
@@ -365,6 +376,101 @@ fn a_document_whose_picker_reads_no_count_rests_its_rows() {
     assert_eq!(count, 1, "count-first: it reads the count");
     let count = read(applied("power_of_two"));
     assert_eq!(count, 1, "its scorer reads the count");
+}
+
+/// The hash ring with no load bound orders the rows by its walk from the
+/// request's key, and the picker of the best score draws among equal
+/// ones: neither reads a count. So `consistent_hashing` leaves its
+/// document's rows to be written with no read of a worker object, and so
+/// does the ring keyed by a prompt's first tokens. The ring bounded by
+/// load reads every survivor's requests in flight: `prefix_hash` reads
+/// every object, and so does the plain ring once its spec states a
+/// bound. So does a ring beside a second scorer, and a ring under a
+/// picker that compares counts: the engine holds what reads no count by
+/// name.
+#[test]
+fn the_hash_ring_with_no_load_bound_rests_its_rows() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |spec: AppliedSpec| {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    // The preset `name` with its profile's stages rewritten.
+    let staged = |name: &str, restage: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = PolicySpec::preset(name).expect("a built-in preset");
+        restage(document.profiles.get_mut(name).expect("its profile"));
+        applied_of(document)
+    };
+    let ring = |prefix_tokens, bounded_load| {
+        let ring = ConsistentHashParams {
+            prefix_tokens,
+            bounded_load,
+            ..ConsistentHashParams::default()
+        };
+        ScoreStage::ConsistentHash(ring).into()
+    };
+    assert_eq!(read(applied("consistent_hashing")), 0, "no count is read");
+    let by_prefix = staged("prefix_hash", &|profile| {
+        profile.score = vec![ring(Some(256), None)];
+    });
+    assert_eq!(read(by_prefix), 0, "keyed by a prefix: no count is read");
+    assert_eq!(read(applied("prefix_hash")), 1, "its bound reads the count");
+    let bounded = staged("consistent_hashing", &|profile| {
+        profile.score = vec![ring(None, Some(BoundedLoadParams::default()))];
+    });
+    assert_eq!(read(bounded), 1, "a bound reads the count");
+    let beside = staged("consistent_hashing", &|profile| {
+        profile.score.push("least-requests".into());
+    });
+    assert_eq!(read(beside), 1, "a second scorer reads the count");
+    let by_count = staged("consistent_hashing", &|profile| {
+        profile.pick = "count-first".into();
+    });
+    assert_eq!(read(by_count), 1, "count-first: it reads the count");
+}
+
+/// `bucket` leads a prefill by its own book of the tokens it booked and
+/// scores the rows of every other request alike, and the picker of the
+/// best score draws among equal ones: neither reads a count. So `bucket`
+/// leaves its document's rows to be written with no read of a worker
+/// object, a single request's too. A second scorer beside it reads every
+/// object, and so does a picker that compares counts under it.
+#[test]
+fn bucket_rests_its_rows() {
+    let clock = DecisionClock::new();
+    let workers = fleet(3);
+    // What the object alone knows.
+    workers[1].increment_load();
+    let mut rows = Vec::new();
+    let mut read = |spec: AppliedSpec| {
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None)
+            .rested_where(stands_of(&spec), |word| pool.stands(&workers, word));
+        let (written, _) = pool.write(&workers, &live, &mut rows);
+        written[1].in_flight
+    };
+    // The preset with its profile's stages rewritten.
+    let staged = |restage: &dyn Fn(&mut ProfileSpec)| {
+        let mut document = PolicySpec::preset("bucket").expect("a built-in preset");
+        restage(document.profiles.get_mut("bucket").expect("its profile"));
+        applied_of(document)
+    };
+    assert_eq!(read(applied("bucket")), 0, "no count is read");
+    let beside = staged(&|profile| {
+        profile.score.push("least-requests".into());
+    });
+    assert_eq!(read(beside), 1, "a second scorer reads the count");
+    let by_count = staged(&|profile| {
+        profile.pick = "count-first".into();
+    });
+    assert_eq!(read(by_count), 1, "count-first: it reads the count");
 }
 
 #[test]

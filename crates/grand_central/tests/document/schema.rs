@@ -254,6 +254,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "view",
         "index",
         "signals",
+        "plugins",
         "profiles",
         "plans",
         "bindings",
@@ -290,6 +291,7 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
         "OverloadSpec",
         "SessionsSpec",
         "CanarySpec",
+        "NamedPlugin",
     ] {
         assert!(defs.contains_key(name), "{name} missing from $defs");
     }

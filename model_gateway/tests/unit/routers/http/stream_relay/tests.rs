@@ -25,7 +25,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::{relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay, RequestEnd};
 use crate::{
     routers::{
-        common::{sse::SSE_CHANNEL_BUFFER, sse_rechunk::SseRechunker},
+        common::{
+            sse::SSE_CHANNEL_BUFFER,
+            sse_rechunk::{FlushTiming, RechunkPolicy, SseRechunker},
+        },
         grpc::{backend_client::BasicWorkerBuilder, wire::Wire},
         http::stream_failure::RelaySource,
     },
@@ -49,6 +52,7 @@ where
             end: RequestEnd::default(),
             headers: HeaderMap::new(),
             mode,
+            usage: None,
         },
     )
 }
@@ -354,6 +358,7 @@ where
             end: RequestEnd::default(),
             headers: HeaderMap::new(),
             mode: ChunkMode::Plain,
+            usage: None,
         },
     )
 }
@@ -503,10 +508,13 @@ async fn a_streams_end_on_a_breaker_that_tripped_meanwhile_is_no_trial_success()
 /// a new one.
 #[tokio::test(start_paused = true)]
 async fn the_idle_flush_of_a_re_sliced_stream_waits_for_silence_since_the_last_chunk() {
-    let idle_flush = Wire::Minimax
+    let FlushTiming::Idle(idle_flush) = Wire::Minimax
         .rechunk_policy()
         .expect("MiniMax's streams are re-sliced")
-        .idle_flush;
+        .flush
+    else {
+        panic!("MiniMax's held text leaves on silence");
+    };
     let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(4);
     let mut body = relay_of(ReceiverStream::new(rx), rechunking()).into_body();
     tx.send(Ok(delta("abc"))).await.unwrap();
@@ -524,6 +532,43 @@ async fn the_idle_flush_of_a_re_sliced_stream_waits_for_silence_since_the_last_c
         .expect("the idle flush")
         .expect("a frame")
         .expect("a relayed frame");
+    let events = events_of(&[frame.into_data().expect("a data frame")]);
+    assert_eq!(contents(&events), ["abcdef"], "{events:?}");
+    drop(tx);
+}
+
+/// Under deadline timing the held text of a re-sliced stream leaves at its
+/// deadline, `after` from when the first of it was held, not from the last
+/// upstream chunk: a chunk late in the wait adds to what leaves and does not
+/// move the deadline.
+#[tokio::test(start_paused = true)]
+async fn the_deadline_of_a_re_sliced_streams_held_text_counts_from_when_it_was_held() {
+    let after = Duration::from_millis(200);
+    let policy = RechunkPolicy {
+        flush: FlushTiming::Deadline {
+            after,
+            tiny_after: Duration::from_millis(600),
+        },
+        ..Wire::Minimax
+            .rechunk_policy()
+            .expect("MiniMax's streams are re-sliced")
+    };
+    let mode = ChunkMode::Rechunk(Box::new(SseRechunker::new(policy)));
+    let (tx, rx) = mpsc::channel::<Result<Bytes, reqwest::Error>>(4);
+    let mut body = relay_of(ReceiverStream::new(rx), mode).into_body();
+    let start = tokio::time::Instant::now();
+    tx.send(Ok(delta("abc"))).await.unwrap();
+    tokio::time::sleep(after * 4 / 5).await;
+    tx.send(Ok(delta("def"))).await.unwrap();
+
+    // Six characters are held now, the first of them since the start:
+    // they leave together `after` from then.
+    let frame = body
+        .frame()
+        .await
+        .expect("a frame")
+        .expect("a relayed frame");
+    assert_eq!(start.elapsed(), after);
     let events = events_of(&[frame.into_data().expect("a data frame")]);
     assert_eq!(contents(&events), ["abcdef"], "{events:?}");
     drop(tx);
@@ -552,6 +597,7 @@ async fn a_sized_sse_bodys_content_length_leaves_with_the_relay_and_another_body
                 end: RequestEnd::default(),
                 headers,
                 mode: ChunkMode::Plain,
+                usage: None,
             },
         );
         assert_eq!(

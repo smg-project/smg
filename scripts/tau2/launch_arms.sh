@@ -154,7 +154,7 @@ case "$ARM" in
       # host (concurrent arm/leg) panics with "metrics server bind failed".
       --prometheus-port "$ARM_B_METRICS_PORT"
     )
-    # Empty => omit, so SMG auto-detects (e.g. gpt-oss → harmony pipeline).
+    # Empty => omit, so SMG auto-detects (e.g. gpt-oss → its gpt_oss table).
     [ -n "$SMG_TOOL_PARSER" ] && smg_cmd+=(--tool-call-parser "$SMG_TOOL_PARSER")
     [ -n "$SMG_REASONING_PARSER" ] && smg_cmd+=(--reasoning-parser "$SMG_REASONING_PARSER")
     start arm_b_gateway "$RUN_DIR/arm_b_gateway.log" "${smg_cmd[@]}"

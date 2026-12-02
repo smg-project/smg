@@ -7,7 +7,7 @@
 //!
 //! | entries | who calls | how often |
 //! |---|---|---|
-//! | [`MemoryStore::epoch`] and [`MemoryStore::host_count`] | a host for the epoch of the store's last write, and the holder of its worker objects for a row's count. Neither reads a row or writes one: a host reads a row off that holder and writes one through it, or writes one as a decided change ([`MemoryStore::follow`]). A row's told status the holder reads off the store too (`MemoryStore::told_status`) | in this repository: the count per object laid and per row that stands at a cut laid whole; the epoch per membership call, per veto frame at a gateway's ceiling and per turn of a controller to ready. No decision calls it |
+//! | [`MemoryStore::epoch`] and [`MemoryStore::counted_by`] | a host for the epoch of the store's last write, and once to give the store the reader of its workers' counts, which a lease's file asks where a side books a worker. Neither reads a row or writes one: a host reads a row off the holder of its worker objects and writes one through it, or writes one as a decided change ([`MemoryStore::follow`]). A row's told status the holder reads off the store too (`MemoryStore::told_status`) | in this repository: the reader once a replica, where its shared state is built; the epoch per membership call, per veto frame at a gateway's ceiling and per turn of a controller to ready. No decision calls either |
 //! | [`MemoryStore::gateway_veto`], [`MemoryStore::gateway_veto_noted`] and [`MemoryStore::vetoed`] | every gateway's vetoes. A worker's status is its worker object's word, told by the holder of the objects | per veto a gateway sets or lifts |
 //! | the leases' entries, from [`MemoryStore::term`] to [`MemoryStore::live`] | every decision, dispatch and completion report, the dispatch-deadline sweep, `Hello` pages | two to three frames per request |
 //!
@@ -36,11 +36,11 @@
 //!
 //! A decision reads none of the tables behind those entries. The store
 //! derives a [`StoreSnapshot`] from them (each gateway's standing vetoes
-//! and each member's slot, with no row of a worker's facts or status) and
-//! publishes it by pointer swap: `snapshot` holds the read side. Every
-//! world is published under the generation the store holds, which
-//! [`MemoryStore::apply`] alone replaces: a decision reads the world and its
-//! engine in one load.
+//! and, in a controller's build, the members' ids, with no row of a
+//! worker's facts or status) and publishes it by pointer swap: `snapshot`
+//! holds the read side. Every world is published under the generation the
+//! store holds, which [`MemoryStore::apply`] alone replaces: a decision
+//! reads the world and its engine in one load.
 
 pub(crate) mod applied;
 pub(crate) mod encoding;
@@ -55,7 +55,7 @@ pub(crate) mod workers;
 
 #[cfg(test)]
 #[path = "../../tests/unit/store/tests/mod.rs"]
-mod tests;
+pub(crate) mod tests;
 
 pub use applied::EngineFaults;
 pub use encoding::{EncodeHandoff, EncodeOffer};
@@ -68,8 +68,8 @@ pub use leases::{
 };
 #[cfg(feature = "controller")]
 pub(crate) use memory::DecodeIssue;
-pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreStats, Wake};
-pub use snapshot::{OutsideLists, StoreSnapshot, PUBLISH_WINDOW};
+pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreStats};
+pub use snapshot::StoreSnapshot;
 pub use workers::{
     identity, identity_of, token, HealthPolicy, MembershipChange, Overload, ProviderKey,
     ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,

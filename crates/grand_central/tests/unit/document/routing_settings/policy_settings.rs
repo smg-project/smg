@@ -136,17 +136,19 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
         });
         // The hash index reads no match threshold: its stage counts a
         // holder at every share, and the slice alone keeps the setting.
+        // The selection temperature is the stage's own: it draws among
+        // the workers that hold the prefix, and the preset's picker stays.
         profile["score"][1] = json!({ "prefix-affinity": {
             "weight": 4.0,
             "threshold": 0.0,
             "decay": 0.5,
+            "temperature": 0.05,
             "accounting_ttl_ms": 200,
             "spill": {
                 "abs": 32, "rel": 1.1, "prefix_margin_tokens": 1024, "uncached_credit": true
             },
         }});
         profile["score"][2] = json!({ "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } });
-        profile["pick"] = json!({ "best-with-temperature": { "temperature": 0.05 } });
     });
     assert_eq!(tuned.policy_document(), Ok(expected));
 }

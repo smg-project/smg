@@ -35,12 +35,10 @@ fn expected_document(item: &str) -> Option<&str> {
 /// an item is refused as not in this build in words this list does not give
 /// it.
 const NOT_IN_BUILD: &[(&str, &str)] = &[(
-    // The document also names the prefix-affinity accounting, its
-    // uncached credit and the best-with-temperature picker: the change
-    // that builds the decay rewrites these words, and the entry leaves
-    // with the last of the four.
+    // The one setting of the document this build does not carry: the
+    // entry leaves with the change that builds it.
     "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity decay",
+    "the prefix-affinity uncached credit",
 )];
 
 /// The corpus's size: an item that leaves the directory or arrives in it,

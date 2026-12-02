@@ -141,16 +141,16 @@ service GrandCentral {
   // Gateway scope, server stream: a snapshot then the tail, resumable by seq
   // and term. The stream ends ABORTED when its replica stops leading, and
   // with no error when its watcher takes nothing for 30 s: the watcher
-  // resumes after the last event it took. A principal holds at most 4
-  // watches open at a replica: one more is refused RESOURCE_EXHAUSTED.
+  // resumes after the last event it took. A standby's stream ends
+  // UNAVAILABLE, with the leader that standby knows, when the standby is
+  // no longer synced with its leader's log: the watcher resumes the same
+  // way. A principal holds at most 4 watches open at a replica: one more
+  // is refused RESOURCE_EXHAUSTED.
   rpc WatchWorkers(WatchWorkersRequest) returns (stream WorkerEvent);
-  // Control scope, unary. An answer says the row as written. A registration,
-  // its refresh and a patch owe a build of the pools: it starts within one
-  // publication window (20 ms) of their answer, and they are in force for
-  // decisions when it ends. A deregistration and a new incarnation's
-  // replacing of the old are in force at their answer: no decision made
-  // after it names the worker that left. So is a refresh that takes its
-  // worker off a model, for the pools it leaves.
+  // Control scope, unary. An answer says the row as written, and the write
+  // is in force for decisions at its answer: a registration, its refresh, a
+  // patch, a deregistration and a new incarnation's replacing of the old.
+  // No decision made after a leave's answer names the worker that left.
   rpc RegisterWorker(RegisterWorkerRequest) returns (WorkerEvent);
   rpc PatchWorker(PatchWorkerRequest) returns (WorkerEvent);
   rpc DeregisterWorker(DeregisterWorkerRequest) returns (WorkerEvent);
@@ -407,6 +407,12 @@ message ModelHashing {
 // An empty address means fenced, no leader known: re-resolve through Leader.
 message NotLeader {
   string leader_address = 1;
+  // Set at the end of a standby's Replicate stream alone, where the leader
+  // left for the successor a StepDown named: that replica's controller
+  // id. A standby that reads it waits out none of the wait that its
+  // leader's release states. The named standby steps for the lease at
+  // once, and a standby that reads another's id one renew period later.
+  // Empty everywhere else: no other refusal names a successor.
   string successor_id = 2;
 }
 
@@ -650,7 +656,10 @@ message DecideAnswer {
 // Where an encode request's decision puts its items.
 message EncodePlaced {
   // The encoder of each placed key, in the keys' order: one for the one key,
-  // else one an item. A target here names no pair.
+  // else one an item or one a chunk of items. A target here names no pair.
+  // An answer by chunks names fewer encoders than the request has items. The
+  // items are then cut into as many contiguous runs as encoders, in the
+  // items' order: the first `items % encoders` runs take one item more.
   repeated Target encoders = 1;
   // The one key was placed in the items' stead. The answer says it: the
   // list's length does not, since one item reads the same either way.
@@ -682,7 +691,8 @@ message WatchWorkersRequest {
   // answers one SnapshotRequired and ends the stream, never a silent skip or
   // replay (replicas match by position and term: the replication contract's
   // rejoin check); a synced standby behind it holds the stream and delivers
-  // as it applies. Each run of a controller starts its log at a place drawn
+  // as it applies, and ends it UNAVAILABLE where it is no longer synced.
+  // Each run of a controller starts its log at a place drawn
   // below 2^48. A later run can take a term again, at each start where the
   // lease is not shared and where a shared lease's record was lost, and the
   // draw keeps a position of another run outside the positions this run
@@ -1092,13 +1102,25 @@ message RegisterWorkerRequest {
 // written: a URL, a runtime or a model id that holds a blank or a control
 // character is INVALID_ARGUMENT. Over a standing row (MODE_REPLACE,
 // MODE_UPSERT) the labels and the health policy are the registration's,
-// whole; any other field left unset or empty keeps the row's value, and an
-// overload, a signals, a demand facts or an encode offer block that is
-// present replaces the row's. A URL's first registration names its wire and
-// its role:
+// whole, but for one label (`kv_engine_id`, below); any other field left
+// unset or empty keeps the row's value, and an overload, a signals, a demand
+// facts or an encode offer block that is present replaces the row's. A URL's
+// first registration names its wire and its role:
 // INVALID_ARGUMENT by the field it leaves unset. A wire or a role that
 // states a number this contract does not name is INVALID_ARGUMENT at every
 // registration.
+//
+// The label `kv_engine_id` holds the id of the worker's KV transfer engine.
+// A registration may state it, and the controller's health loop writes the
+// one it reads of the engine. A registration that stays in the row's
+// incarnation and states no such label keeps the row's, and that silence is
+// no change of its facts: a MODE_UPSERT of equal facts or made in place, and
+// the same MODE_ADD of ranks called again. One that states the label writes
+// it, an empty value too: an empty one names no id, so a registrant takes
+// the id off by stating the label empty. A registration that starts another
+// incarnation takes its labels whole: a MODE_REPLACE, and a MODE_UPSERT that
+// starts one. A row that the kept label could carry past a bound below takes
+// the registration's labels as stated.
 //
 // Bounds, each INVALID_ARGUMENT by its field: a URL at most 2,048 bytes; a
 // runtime, a zone and a model id at most 256 bytes each; at most 128 labels,
@@ -1239,7 +1261,8 @@ message SnapshotRequest {
   bool plain_identifiers = 3;
   // Rows per slice at most; 0 sets no limit. A slice's rows are bounded by
   // the bytes of a page as well, whatever is asked. `truncated` says when
-  // either bound left a row out.
+  // either bound left a row out. The leases and the gateways keep bounds
+  // of their own (LeaseRow, GatewayRow).
   uint32 limit = 4;
 }
 
@@ -1262,6 +1285,9 @@ message Snapshot {
   repeated PluginState plugins = 11;
   KvIndexSummary kv_index = 12;
   repeated GatewayRow gateways = 13;
+  // A bound left a row out of a slice, or a file of leases was not read
+  // whole (LeaseRow): one flag for the answer. A caller who must know
+  // which slice was cut asks that slice alone.
   bool truncated = 14;
   // The log position the snapshot is consistent with; non-zero only on a
   // complete, unredacted snapshot, zero on a partial or redacted one.
@@ -1280,21 +1306,39 @@ message Snapshot {
   uint64 membership_epoch = 19;
 }
 
-// What the controller holds of a worker's health.
+// What the controller holds of a worker's health. A worker row with no
+// health row beside it: the worker left while the snapshot was taken.
 message HealthRow {
   fixed64 worker_id = 1;
+  // HealthFlag bits, the plugin view's layout, as a decision reads the
+  // worker at the snapshot.
   uint32 health = 2;
+  // The worker's failed probes in a row at this replica. A passed probe
+  // sets the count to 0, and so does a health verdict: a ready worker
+  // reads under its failure threshold. The verdict on a ready worker and
+  // on a not ready one stands on this count. A pending worker's verdict
+  // counts all of its probes, not this run. A failed worker's count grows
+  // until a probe passes. A replica that never probed the worker reads 0.
   uint32 probe_failures = 3;
   // Gateways with a standing veto on the worker.
   uint32 vetoing_gateways = 4;
   // Zero: the controller keeps no count of a gateway's Completed reports.
   uint32 reporting_ok = 5;
+  // How long the worker's status has stood at this replica, at least: the
+  // time since the replica wrote that status or laid its leader's word of
+  // it. It is the status's age alone: the other bits of `health` carry no
+  // time. 0 while the status moves. The field's largest value for a longer
+  // time.
   uint32 since_ms = 6;
 }
 
+// A worker's last load report, as a decision's row states it. A worker with
+// no report has no sample.
 message LoadSample {
   fixed64 worker_id = 1;
+  // Zero: one sample a worker, the ranks of its report summed.
   uint32 dp_rank = 2;
+  // `report_age_ms` is the report's age at the snapshot.
   LoadRow load = 3;
   // Whether the report counts resident tokens: the row's 0 is both "none"
   // and "not counted". The host's own reading, in no plugin's view.
@@ -1310,12 +1354,38 @@ message SessionRow {
   string model = 5;
 }
 
+// A side in flight of a lease the controller holds: issued or dispatched.
+// A single's lease is one row, and a pair's is two rows of one id. A side
+// that is chosen, completed or released books nothing and is not told.
+// The rows come the longest on file first, then by gateway and by lease
+// id, and a cut keeps those: `limit` rows, and 3,000 rows or half a
+// page's bytes whatever is asked. With `models`, the sides on the workers
+// that serve one: a worker that serves two models tells its leases under
+// either. The leader's own state: no entry of the log carries a lease.
+// A call makes each deciding thread wait one bounded pass over its own
+// file of leases: an operator's call, not a poll. The pass reads a file
+// as far as 4,096 sides, a pair counted as two. A longer file is read
+// that far, and `truncated` is set. Each call reads from the table's
+// start, in the table's order, which is no order of age. The rows are
+// then the longest on file of the part read: a side in the rest is not
+// told, however long it waits.
 message LeaseRow {
+  // The side's lease. `dispatch_ttl_ms` is what is left of its dispatch
+  // deadline at the snapshot, and zero on a dispatched side.
   Lease lease = 1;
+  // The gateway's verified subject, where it holds a session or its grace
+  // period. Else `fingerprint`, a blank and the sixteen hex digits of the
+  // subject's fingerprint: no gateway's name holds a blank. Never empty.
   string gateway_id = 2;
+  // The eight bytes of the request id's fingerprint, the most significant
+  // first: the controller keeps no request id in clear.
   bytes request_id = 3;
+  // The worker the side books, and the rank it books there.
   fixed64 worker_id = 4;
   uint32 dp_rank = 5;
+  // Since the side's lease was issued: a pair's decode side counts from
+  // the instant its prefill side does. The field's largest value for a
+  // longer age.
   uint32 age_ms = 6;
   bool dispatched = 7;
 }
@@ -1356,21 +1426,62 @@ message PluginState {
   bool state_truncated = 9;
 }
 
+// The leader's cache index, summed: the indexes its workers' cache events
+// write, one a model. With `models`, the indexes of the models named. A
+// worker row writes the index of its first model alone, so the worker rows
+// told for a model can outnumber `workers`. The leader's own state: no
+// entry of the log carries a block. This slice never sets `truncated`.
+// The five counts are read a row at a time: they are not one instant's.
 message KvIndexSummary {
+  // The blocks the rows told hold. A block two rows hold counts twice.
   uint64 blocks = 1;
+  // The worker rows told that publish cache events. A rank of a
+  // data-parallel engine is a row. `workers` less the two rank counts is
+  // the rows not heard from yet. An index holds 1,024 rows: a row stated
+  // past that holds no place in it, and is in none of the five counts.
   uint32 workers = 2;
+  // The rows heard from whose cursor asks no replay and is not marked
+  // partial. A row that a resync started over reads live until its next
+  // batch.
   uint32 ranks_live = 3;
+  // The rows heard from that are not live. Either a replay was asked whose
+  // batches have not arrived, or a gap left the set partial until a resync.
   uint32 ranks_resyncing = 4;
+  // The indexes told: one for each model that a row writes.
   uint32 models = 5;
 }
 
+// A gateway the controller's presence table holds: one whose session
+// stands, and one inside its grace period behind its last session's end.
+// The rows come by `gateway_id`, bytewise, and a cut keeps the first of
+// that order: `limit` rows, and a quarter of a page's bytes whatever is
+// asked. `models` names no gateway: every gateway is told whatever models
+// are asked. The leader's own state: no entry of the log carries a row.
 message GatewayRow {
+  // The gateway's verified subject, in clear.
   string gateway_id = 1;
+  // The generation of the last pushed policy spec the gateway's latest
+  // session accepted, and 0 before the first. A refusal moves nothing: it
+  // is read in GetPolicySpec's `acks`. Behind the session's end the number
+  // stays that session's.
   uint64 acknowledged_generation = 2;
+  // The decide streams the gateway holds open at this replica.
   uint32 decide_streams = 3;
+  // The gateway's leases on file at this replica with a side in flight:
+  // issued or dispatched. A pair's lease counts one here, and the leases
+  // slice tells it as two rows of one id. The count is kept as leases are
+  // filed and end, and no lease is read for it: it is whole whatever the
+  // files hold, and sets no `truncated`. Each file of leases is read at
+  // its own instant, where its number is exact.
   uint32 leases = 4;
+  // The zone the latest session's Hello stated. Empty where it stated
+  // none, and where it stated one over 256 bytes.
   string zone = 5;
+  // Since the gateway's last session ended, and 0 while one stands: not
+  // the time since a frame. The field's largest value for a longer time.
+  // A new leadership term starts a gone gateway's time anew.
   uint32 idle_ms = 6;
+  // The protocol version the gateway's latest session speaks.
   uint32 protocol = 7;
 }
 
@@ -1525,12 +1636,22 @@ message GroupLeader {
 }
 
 message StepDownRequest {
-  // A named successor is not served by this build: UNIMPLEMENTED.
+  // A standby's controller id: the wait below is for that standby alone,
+  // and the leader names it to the standbys as it leaves. The leave's
+  // release states a wait of half a renew period: a candidate that reads
+  // no name waits it out, and a standby that reads the name does not.
+  // The election hands the lease to nobody: the named standby steps at
+  // once, and every other standby one renew period later. The leader's own
+  // id is INVALID_ARGUMENT, by this field's name. So is a name that no
+  // standby can state: one outside a controller id's letters, digits,
+  // '.', '_' and '-', or over 253 bytes. Empty names nobody.
   string successor = 1;
-  // Bounded wait for a synced successor; then the lease is released anyway.
-  // The wait is met by one standby that holds the leader's head as the call
-  // read it at its start. 30,000 at most: INVALID_ARGUMENT, by this field's
-  // name, above it.
+  // Bounded wait for a synced successor. The wait is met by one standby
+  // that holds the leader's head as the call read it at its start. With no
+  // successor named the lease is released when the wait ends, met or not.
+  // With one named an unmet wait is FAILED_PRECONDITION, by the name and by
+  // what the wait found, and the leader leads on. 30,000 at most:
+  // INVALID_ARGUMENT, by this field's name, above it.
   uint32 wait_ms = 2;
 }
 

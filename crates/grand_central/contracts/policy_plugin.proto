@@ -323,7 +323,10 @@ message RequestFacts {
   // event-fed request, the configured one on a tree-fed request; 0 reads the
   // view's. Under the text kind it is the window's size in bytes, and a text
   // request always states it. A text frame that carries hashes and states
-  // none is refused by this field.
+  // none is refused by this field. A plugin that declares no hashes and no
+  // affinity reads 0 for a request the engine's own placing call made, where
+  // no other stage of its document declares either: a plugin that reads the
+  // size of a block declares the hashes.
   uint32 block_size = 19;
   // The fingerprint of the request's client, as the host derives it from the
   // client sources of its binding's routing key; 0 where the request names

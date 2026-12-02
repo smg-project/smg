@@ -137,9 +137,8 @@
 //! restore, from its start until it has read the ids on file
 //! ([`MemoryStore::restore_from`]). Under a turn come the world's load
 //! (no lock), a stage's own lock, the engine's sessions table, the
-//! journal's word of a term, the table of the members no world lists yet,
-//! a leaf lock, and the entry of the worker objects a host's word to the
-//! engine asks, a leaf lock too. A standby's restore takes the
+//! journal's word of a term, and the entry of the worker objects a host's
+//! word to the engine asks, a leaf lock. A standby's restore takes the
 //! store's tables under its turns too: the workers', the health's and the
 //! loads', in that order. No path takes one of those and then a turn. A
 //! lifecycle call of a served controller therefore runs under a turn, or
@@ -379,8 +378,9 @@ impl File {
         self.next_due.reached(now) || self.shown.hands.waits()
     }
 
-    /// Takes the turn and applies nothing: for the term's read, which no
-    /// handed frame changes.
+    /// Takes the turn and applies nothing. Two readers do: the term's
+    /// read, which no handed frame changes, and an operator's snapshot of
+    /// the leases, which tells the file as its last holder left it.
     pub(super) fn take(&self) -> Turn<'_> {
         // A case's count of takes, made ahead of the wait for the turn.
         #[cfg(test)]
@@ -1195,7 +1195,7 @@ impl MemoryStore {
         };
         let found = match said {
             Said::Dispatched(dispatch, when) => leases
-                .dispatched(self.slots(), &key, dispatch, when)
+                .dispatched(self.counts(), &key, dispatch, when)
                 .filter(|found| takes_dispatch(found, dispatch.side)),
             Said::Completed(outcome) => leases.end_side(&key, outcome.side, LeaseState::Completed),
             Said::Released(side, reason) => leases.released(&key, side, reason),

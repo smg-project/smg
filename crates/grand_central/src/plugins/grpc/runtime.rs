@@ -497,7 +497,8 @@ impl fmt::Debug for Lane {
 
 /// Whether a lane is open, at the end of a wait for it.
 pub(crate) enum Readiness {
-    Ready,
+    /// Open, with the stage bits the plugin's ack listed.
+    Ready(u32),
     /// Still connecting at the deadline.
     NotYet,
     /// The stream failed.
@@ -604,12 +605,12 @@ impl Lane {
         let mut state = self.state.lock();
         loop {
             match &*state {
-                LaneState::Ready { .. } => return Readiness::Ready,
+                LaneState::Ready { stages, .. } => return Readiness::Ready(*stages),
                 LaneState::Failed(..) | LaneState::Cold => return Readiness::Failed,
                 LaneState::Connecting => {
                     if self.ready.wait_until(&mut state, deadline).timed_out() {
                         return match &*state {
-                            LaneState::Ready { .. } => Readiness::Ready,
+                            LaneState::Ready { stages, .. } => Readiness::Ready(*stages),
                             LaneState::Connecting => Readiness::NotYet,
                             LaneState::Failed(..) | LaneState::Cold => Readiness::Failed,
                         };

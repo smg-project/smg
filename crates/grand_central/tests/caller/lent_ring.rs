@@ -243,7 +243,7 @@ fn a_pairs_two_sides_are_walked_on_the_one_ring() {
 ///
 /// The gateway states a pair's second ask by the request maker of its first,
 /// which lends the model's ring: `with_pair_request` sets the request's
-/// `ring`, and `ByEngine::decode_again` calls it
+/// `ring`, and the ask of the gateway's `decode_again` calls it
 /// (`model_gateway/src/routers/common/placement.rs`).
 #[test]
 fn a_decode_asked_again_is_walked_on_the_ring_its_second_ask_lends() {

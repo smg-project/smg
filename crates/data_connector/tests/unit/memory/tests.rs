@@ -218,6 +218,55 @@ async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_des
     assert_eq!(list(SortOrder::Asc).await, ids[..101].to_vec());
 }
 
+/// A listing asked for no item lists none: in either order, from the head, behind
+/// a cursor the conversation holds and behind one it does not. Asked for one item
+/// over the same conversation it lists one.
+#[tokio::test]
+async fn a_listing_asked_for_no_item_lists_none() {
+    let store = MemoryConversationItemStorage::new();
+    let conv: ConversationId = "conv_zero".into();
+    let mut stamps = AddedAtSequence::new();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let item = store
+            .create_item(make_item("message", Some("user"), json!([])))
+            .await
+            .unwrap();
+        store
+            .link_item(&conv, &item.id, stamps.next_added_at())
+            .await
+            .unwrap();
+        ids.push(item.id);
+    }
+    let cursors = [
+        None,
+        Some(ids[1].0.clone()),
+        Some("msg_unknown".to_string()),
+    ];
+    for order in [SortOrder::Asc, SortOrder::Desc] {
+        for after in &cursors {
+            for (limit, rows) in [(0, 0), (1, 1)] {
+                let listed = store
+                    .list_items(
+                        &conv,
+                        ListParams {
+                            limit,
+                            order,
+                            after: after.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    listed.len(),
+                    rows,
+                    "limit {limit} {order:?} after {after:?}"
+                );
+            }
+        }
+    }
+}
+
 // ========================================================================
 // Response Tests
 // ========================================================================
@@ -1667,4 +1716,321 @@ async fn the_unstored_sweep_leaves_no_order_entry_behind() {
         "{} entries left",
         store.order_len()
     );
+}
+
+/// A store whose retention passed for many responses of one safety identifier
+/// drops them in a pass that reads the list of that identifier a fixed number
+/// of times over, whatever the count of the responses.
+#[tokio::test]
+async fn an_eviction_reads_the_list_of_an_identifier_a_fixed_number_of_times_over() {
+    for count in [256usize, 1_024, 4_096] {
+        let store = MemoryResponseStorage::with_config(&MemoryConfig {
+            max_responses: 100_000,
+            max_items: 1_000,
+            retention_secs: Some(60),
+        });
+        for _ in 0..count {
+            let mut response = StoredResponse::new(None);
+            response.safety_identifier = Some("one".to_string());
+            store.store_response(response).await.unwrap();
+        }
+        let before = listed_ids_read();
+        assert_eq!(store.evict_at(Utc::now() + TimeDelta::seconds(61)), count);
+        let read = listed_ids_read() - before;
+        let bound = 2 * count as u64;
+        assert!(
+            read <= bound,
+            "{count} responses of one identifier: {read} listed ids read, above {bound}"
+        );
+        assert_eq!(store.stats().identifier_count, 0);
+    }
+}
+
+/// A store of a response under a new id reads no listed id, whatever the
+/// count of the responses its safety identifier lists, and each is listed
+/// once.
+#[tokio::test]
+async fn a_store_under_a_new_id_reads_no_listed_id() {
+    let store = MemoryResponseStorage::new();
+    let before = listed_ids_read();
+    for _ in 0..200 {
+        let mut response = StoredResponse::new(None);
+        response.safety_identifier = Some("one".to_string());
+        store.store_response(response).await.unwrap();
+    }
+    assert_eq!(
+        listed_ids_read() - before,
+        0,
+        "listed ids read by 200 stores under one identifier"
+    );
+    let listed = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 200);
+}
+
+/// A record stored again under its id with another safety identifier leaves
+/// its id in the list of the old one, also when the record is deleted. A new
+/// record under that id with the old identifier is then listed once, and a
+/// record stored again with its own identifier stays listed once.
+#[tokio::test]
+async fn an_id_left_in_the_list_of_an_old_identifier_is_listed_once_when_it_returns() {
+    let store = MemoryResponseStorage::new();
+    let mut first = StoredResponse::new(None);
+    first.safety_identifier = Some("old".to_string());
+    let id = first.id.clone();
+    store.store_response(first).await.unwrap();
+    for identifier in ["old", "new"] {
+        let mut again = StoredResponse::new(None);
+        again.id = id.clone();
+        again.safety_identifier = Some(identifier.to_string());
+        store.store_response(again).await.unwrap();
+    }
+    store.delete_response(&id).await.unwrap();
+    let mut back = StoredResponse::new(None);
+    back.id = id.clone();
+    back.safety_identifier = Some("old".to_string());
+    store.store_response(back).await.unwrap();
+    let listed = store
+        .list_identifier_responses("old", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.iter().filter(|response| response.id == id).count(),
+        1,
+        "the returned id in the list of its old identifier"
+    );
+}
+
+/// A record stored first with no safety identifier and again under its id
+/// with one leaves no id in another list: the stores behind it read no listed
+/// id, and the record is listed once.
+#[tokio::test]
+async fn a_first_identifier_of_a_record_leaves_the_later_stores_without_a_walk() {
+    let store = MemoryResponseStorage::new();
+    let bare = StoredResponse::new(None);
+    let id = bare.id.clone();
+    store.store_response(bare).await.unwrap();
+    let mut named = StoredResponse::new(None);
+    named.id = id.clone();
+    named.safety_identifier = Some("one".to_string());
+    store.store_response(named).await.unwrap();
+    let before = listed_ids_read();
+    for _ in 0..50 {
+        let mut response = StoredResponse::new(None);
+        response.safety_identifier = Some("one".to_string());
+        store.store_response(response).await.unwrap();
+    }
+    assert_eq!(
+        listed_ids_read() - before,
+        0,
+        "listed ids read by 50 stores behind a first identifier"
+    );
+    let listed = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 51);
+    assert_eq!(
+        listed.iter().filter(|response| response.id == id).count(),
+        1,
+        "the record that took its first identifier in the list"
+    );
+}
+
+/// A record stored again under its id with no safety identifier leaves its
+/// id in the list of the one it had: stored once more with that identifier,
+/// it is listed once.
+#[tokio::test]
+async fn an_id_left_by_a_record_stored_again_with_no_identifier_is_listed_once_when_it_returns() {
+    let store = MemoryResponseStorage::new();
+    let mut first = StoredResponse::new(None);
+    first.safety_identifier = Some("one".to_string());
+    let id = first.id.clone();
+    store.store_response(first).await.unwrap();
+    let mut bare = StoredResponse::new(None);
+    bare.id = id.clone();
+    store.store_response(bare).await.unwrap();
+    let mut back = StoredResponse::new(None);
+    back.id = id.clone();
+    back.safety_identifier = Some("one".to_string());
+    store.store_response(back).await.unwrap();
+    let listed = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.iter().filter(|response| response.id == id).count(),
+        1,
+        "the returned id in the list of the identifier it had"
+    );
+}
+
+/// A clear takes every list with it, so the stores behind it read no listed
+/// id, also where a record was stored again with another safety identifier
+/// before the clear.
+#[tokio::test]
+async fn a_clear_behind_a_moved_record_leaves_the_later_stores_without_a_walk() {
+    let store = MemoryResponseStorage::new();
+    let mut first = StoredResponse::new(None);
+    first.safety_identifier = Some("old".to_string());
+    let id = first.id.clone();
+    store.store_response(first).await.unwrap();
+    let mut again = StoredResponse::new(None);
+    again.id = id;
+    again.safety_identifier = Some("new".to_string());
+    store.store_response(again).await.unwrap();
+    store.clear();
+    let before = listed_ids_read();
+    for _ in 0..50 {
+        let mut response = StoredResponse::new(None);
+        response.safety_identifier = Some("one".to_string());
+        store.store_response(response).await.unwrap();
+    }
+    assert_eq!(
+        listed_ids_read() - before,
+        0,
+        "listed ids read by 50 stores behind a clear"
+    );
+    let listed = store
+        .list_identifier_responses("one", None, None)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 50);
+}
+
+/// The sweep of unstored responses drops many of one safety identifier in a
+/// pass that reads the list of that identifier once.
+#[tokio::test]
+async fn the_sweep_of_unstored_responses_reads_the_list_of_an_identifier_once() {
+    for count in [256usize, 1_024, 4_096] {
+        let store = MemoryResponseStorage::new();
+        let cutoff = Utc::now();
+        let past = cutoff.timestamp() - 60;
+        for _ in 0..count {
+            let mut response = StoredResponse::new(None);
+            response.safety_identifier = Some("one".to_string());
+            response.raw_response =
+                json!({"status": "completed", "store": false, "completed_at": past});
+            store.store_response(response).await.unwrap();
+        }
+        let before = listed_ids_read();
+        assert_eq!(
+            store.delete_unstored_older_than(cutoff).await.unwrap(),
+            count
+        );
+        let read = listed_ids_read() - before;
+        assert!(
+            read <= count as u64,
+            "{count} unstored responses of one identifier: {read} listed ids read"
+        );
+        assert_eq!(store.stats().response_count, 0);
+        assert_eq!(store.stats().identifier_count, 0);
+    }
+}
+
+/// A pass that drops several responses leaves each safety identifier the ids
+/// of its responses that stay, in the order they were stored, and no list for
+/// an identifier whose responses all went; so does a pass that drops one.
+#[tokio::test]
+async fn an_eviction_leaves_each_identifier_the_ids_of_its_responses_that_stay() {
+    let store = MemoryResponseStorage::with_config(&MemoryConfig {
+        max_responses: 100,
+        max_items: 100,
+        retention_secs: Some(60),
+    });
+    let start = Utc::now();
+    let stored = |id: &str, identifier: Option<&str>, seconds: i64| {
+        let mut response = StoredResponse::new(None);
+        response.id = ResponseId::from(id);
+        response.safety_identifier = identifier.map(str::to_string);
+        let at = start + TimeDelta::seconds(seconds);
+        assert!(store.store_response_if_absent_at(response, at).is_ok());
+    };
+    let listed = |identifier: &str| -> Option<Vec<String>> {
+        let inner = store.store.read();
+        let ids = inner.identifier_index.get(identifier)?;
+        Some(ids.iter().map(|id| id.0.clone()).collect())
+    };
+    for (id, identifier) in [
+        ("a1", Some("a")),
+        ("b1", Some("b")),
+        ("n1", None),
+        ("a2", Some("a")),
+        ("c1", Some("c")),
+    ] {
+        stored(id, identifier, 0);
+    }
+    // A list above the short bound: its dropped records leave behind the pass.
+    for index in 0..SHORT_LIST + 4 {
+        stored(&format!("d-old-{index}"), Some("d"), 0);
+    }
+    stored("a3", Some("a"), 20);
+    stored("b2", Some("b"), 40);
+    stored("a4", Some("a"), 40);
+    stored("d-new-1", Some("d"), 40);
+    stored("d-new-2", Some("d"), 40);
+
+    // Several go: all stored first, of four identifiers and of none.
+    assert_eq!(
+        store.evict_at(start + TimeDelta::seconds(61)),
+        5 + SHORT_LIST + 4
+    );
+    assert_eq!(listed("a"), Some(vec!["a3".to_string(), "a4".to_string()]));
+    assert_eq!(listed("b"), Some(vec!["b2".to_string()]));
+    assert_eq!(listed("c"), None);
+    assert_eq!(
+        listed("d"),
+        Some(vec!["d-new-1".to_string(), "d-new-2".to_string()])
+    );
+    assert_eq!(store.stats().identifier_count, 3);
+
+    // One goes.
+    assert_eq!(store.evict_at(start + TimeDelta::seconds(81)), 1);
+    assert_eq!(listed("a"), Some(vec!["a4".to_string()]));
+    assert_eq!(listed("b"), Some(vec!["b2".to_string()]));
+
+    // The last four go, and their lists with them.
+    assert_eq!(store.evict_at(start + TimeDelta::seconds(101)), 4);
+    assert_eq!(store.stats().identifier_count, 0);
+    assert_eq!(store.stats().response_count, 0);
+}
+
+/// Behind the first record a pass drops, a list of at most `SHORT_LIST` ids is
+/// walked for each of its dropped records and a longer one once.
+#[tokio::test]
+async fn a_short_list_is_walked_a_record_and_a_longer_one_once() {
+    for (ids, expected) in [
+        (SHORT_LIST, (2 * SHORT_LIST - 1) as u64),
+        (SHORT_LIST + 1, (SHORT_LIST + 1) as u64),
+    ] {
+        let store = MemoryResponseStorage::with_config(&MemoryConfig {
+            max_responses: 100,
+            max_items: 100,
+            retention_secs: Some(60),
+        });
+        let start = Utc::now();
+        let stored = |identifier: &str, seconds: i64| {
+            let mut response = StoredResponse::new(None);
+            response.safety_identifier = Some(identifier.to_string());
+            let at = start + TimeDelta::seconds(seconds);
+            assert!(store.store_response_if_absent_at(response, at).is_ok());
+        };
+        // The first record of the pass is of another identifier; two of the
+        // list go with it and the rest of the list stays.
+        stored("other", 0);
+        stored("listed", 0);
+        stored("listed", 0);
+        for _ in 2..ids {
+            stored("listed", 40);
+        }
+        let before = listed_ids_read();
+        assert_eq!(store.evict_at(start + TimeDelta::seconds(61)), 3);
+        assert_eq!(
+            listed_ids_read() - before,
+            1 + expected,
+            "a list of {ids} ids"
+        );
+    }
 }

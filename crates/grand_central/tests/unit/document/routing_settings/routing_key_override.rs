@@ -288,3 +288,85 @@ fn the_overrides_rule_keeps_a_place_from_one_pick() {
     assert_eq!(place_of(plain), (true, false));
     assert_eq!(place_of(sticky("passthrough")), (false, true));
 }
+
+/// Checks `document` in a stock controller's catalog beside the same
+/// document with the word `told` on each binding's rule, which states
+/// `untold` as the settings write it. The two answers are one: the word
+/// costs the document nothing there. Says whether the catalog takes the
+/// document whole.
+fn taken_on_file_as_told(document: &PolicySpec, row: &str) -> bool {
+    let served = StageRegistry::builtin();
+    let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
+    let told = edited(document.clone(), |document| {
+        let bindings = document["bindings"].as_array_mut();
+        for binding in bindings.expect("the document's bindings") {
+            let word = &mut binding["sessions"]["rule_placed"];
+            assert_eq!(*word, json!("untold"), "{row}");
+            *word = json!("told");
+        }
+    });
+    let answer = on_file(document);
+    assert_eq!(answer, on_file(&told), "{row}");
+    answer.is_none()
+}
+
+/// A stock controller takes the override's rule on a pair. The document
+/// the settings write for a pair mode under the override checks in its
+/// catalog as the same document does with the rule's word `told`. The
+/// rule keeps what it places from the profile, and a controller's file of
+/// leases keeps each side's word of a pair. So it holds under every
+/// policy the override places and the prefix ring, and the document under
+/// `random` is taken whole.
+#[test]
+fn a_stock_controller_takes_the_overrides_rule_on_a_pair() {
+    let said = |name: &str| {
+        let pair = RoutingSettings {
+            mode: pair_mode(None, None),
+            ..sticky(name)
+        };
+        pair.policy_document().expect("the pair mode's document")
+    };
+    for name in PLACED.into_iter().chain(["prefix_hash"]) {
+        taken_on_file_as_told(&said(name), name);
+    }
+    assert!(taken_on_file_as_told(&said("random"), "random"));
+}
+
+/// A stock controller takes the override's rule under a plan with an
+/// encode side too. The encode mode says its three sides under one
+/// binding with the rule a pair mode's binding holds, and a gateway of
+/// many routers binds a single request behind it with the rule too
+/// (`the_override_lands_on_the_pair_of_a_plan_with_an_encode_side`). An
+/// encode request's pair is filed as a pair's is, each side under its own
+/// word. So each document checks in a controller's catalog as it does
+/// with the rule's word `told`, and the two under `random` are taken
+/// whole.
+#[test]
+fn a_stock_controller_takes_the_overrides_rule_under_an_encode_side() {
+    let said = |name: &str, many: bool| {
+        let encode = RoutingSettings {
+            mode: ModeSettings::EncodePrefillDecode {
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            ..sticky(name)
+        };
+        let encode = if many { many_routers(encode) } else { encode };
+        let document = encode.policy_document();
+        document.unwrap_or_else(|refusal| panic!("{name}, many routers {many}: {refusal}"))
+    };
+    for name in PLACED.into_iter().chain(["prefix_hash"]) {
+        for many in [false, true] {
+            let document = said(name, many);
+            let row = format!("{name}, many routers {many}");
+            assert_eq!(document.bindings[0].plan, Some(PlanName::Epd), "{row}");
+            taken_on_file_as_told(&document, &row);
+        }
+    }
+    assert!(taken_on_file_as_told(&said("random", false), "random"));
+    assert!(taken_on_file_as_told(
+        &said("random", true),
+        "random, many routers"
+    ));
+}

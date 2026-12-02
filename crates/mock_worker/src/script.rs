@@ -117,6 +117,12 @@ pub struct Answer {
     /// request asks for logprobs too, as the engine computes the row only
     /// then; one that does not is refused.
     pub token_id_logprobs: Option<Vec<f32>>,
+    /// How long the call is held before it is answered (`stall_ms`): its
+    /// first frame comes behind the hold, with the head of the response on
+    /// the gRPC and HTTP wires, and so does the status of an answer that
+    /// states one. A call of several choices is held for the longest of
+    /// its answers.
+    pub stall: Duration,
     /// The pause before every frame but the first.
     pub delay: Duration,
     /// Tokens per frame.
@@ -131,11 +137,17 @@ pub struct Answer {
     /// wire ends the call with it, behind the frames the call's answers
     /// hold. Beside the finish reason `error` (what a line with a status
     /// reads when it states none) the engine left the choice open: its
-    /// frames are sent and no completion.
+    /// frames are sent and no completion, unless the line counts the ids of
+    /// a completion that came (`recorded.complete_ids`).
     pub status: Option<Refusal>,
     /// The gRPC wire a recorded line was read off (`recorded.wire`): the
     /// count the line states is that wire's ([`Answer::counted_on`]).
     pub(crate) recorded_wire: Option<SchedulerWire>,
+    /// Whether a recorded line counts the ids of the choice's completion
+    /// (`recorded.complete_ids`; the recorder writes null where none came):
+    /// that completion came, whatever reason it stated, so the engine did
+    /// not leave the choice open.
+    pub(crate) recorded_complete: bool,
 }
 
 /// The status an engine refused a request with, as a recorded line keeps it.
@@ -234,6 +246,16 @@ pub struct Scripted {
 }
 
 impl Answer {
+    /// How long a call of `answers` is held before it is answered: the
+    /// longest stall among them.
+    pub(crate) fn stall_of(answers: &[Answer]) -> Duration {
+        answers
+            .iter()
+            .map(|answer| answer.stall)
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Read one answer from its JSON object:
     ///
     /// ```json
@@ -242,7 +264,7 @@ impl Answer {
     ///  "finish_reason": "stop", "matched_stop": 2 | "</s>",
     ///  "cached_tokens": 0, "prompt_tokens": 12, "completion_tokens": 3,
     ///  "logprobs": [-0.1, ...],
-    ///  "token_id_logprobs": [-0.2, ...], "delay_ms": 0, "chunk_tokens": 1,
+    ///  "token_id_logprobs": [-0.2, ...], "stall_ms": 0, "delay_ms": 0, "chunk_tokens": 1,
     ///  "chunks": [2, 1], "status": {"code": 3, "message": "...", "trailers": {}}}
     /// ```
     ///
@@ -275,13 +297,15 @@ impl Answer {
             "completion_tokens",
             "logprobs",
             "token_id_logprobs",
+            "stall_ms",
             "delay_ms",
             "chunk_tokens",
             "chunks",
             "status",
             // What a recorded line says beside its answer (the recorder's
             // facts of the exchange): `asked` joins the key, `wire` says
-            // whose count the line states, the rest is for people and tools.
+            // whose count the line states, `complete_ids` that the choice's
+            // completion came, the rest is for people and tools.
             "recorded",
         ];
         if let Some(unknown) = object.keys().find(|k| !known.contains(&k.as_str())) {
@@ -323,6 +347,10 @@ impl Answer {
             ),
             Some(other) => return Err(format!("recorded.wire: expected a string, got {other}")),
         };
+        let recorded_complete = object
+            .get("recorded")
+            .and_then(|r| r.get("complete_ids"))
+            .is_some_and(Value::is_u64);
         let prompt_contains = match object.get("prompt_contains") {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if text.is_empty() => {
@@ -467,6 +495,7 @@ impl Answer {
                 return Err(format!("token_id_logprobs: expected an array, got {other}"))
             }
         };
+        let stall = Duration::from_millis(count("stall_ms")?.unwrap_or(0));
         let delay = Duration::from_millis(count("delay_ms")?.unwrap_or(0));
         let chunk_tokens = match count("chunk_tokens")? {
             None => 1,
@@ -561,11 +590,13 @@ impl Answer {
                 logprobs,
                 sampled_logprobs,
                 token_id_logprobs,
+                stall,
                 delay,
                 chunk_tokens,
                 chunks,
                 status,
                 recorded_wire,
+                recorded_complete,
             },
         })
     }
@@ -655,9 +686,10 @@ impl Answer {
     }
 
     /// Whether the engine left this choice open: the call ended with a
-    /// status ahead of the choice's completion.
+    /// status ahead of the choice's completion (a recorded line counts the
+    /// ids of one that came).
     pub(crate) fn left_open(&self) -> bool {
-        self.status.is_some() && self.finish_reason == "error"
+        self.status.is_some() && self.finish_reason == "error" && !self.recorded_complete
     }
 
     /// The prompt tokens to report for a prompt of `prompt_len` ids.
@@ -1392,10 +1424,11 @@ pub(crate) fn recorded_fetch(call: &str) -> Option<Result<Bytes, tonic::Status>>
 
 /// Why a request with `prompt_ids` that asks `ask` beyond them and found
 /// nothing fails, once the process's store holds a recording: the key it
-/// missed, and whether its prompt is recorded asked otherwise. `None` while
+/// missed, and whether its prompt is recorded asked otherwise, in words and
+/// as the fact (the log of such a request says what it asked). `None` while
 /// the store holds no recording: the request goes on to the engine.
 #[cold]
-pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
+pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<(String, bool)> {
     let store = store();
     if !store.recorded {
         return None;
@@ -1405,7 +1438,7 @@ pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
         held.strip_prefix(key.as_str())
             .is_some_and(|ask| ask.starts_with('/'))
     });
-    Some(format!(
+    let why = format!(
         "mock-worker: no recorded answer under the key {}: {}",
         asked_key(&key, ask),
         if prompt {
@@ -1414,7 +1447,8 @@ pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<String> {
         } else {
             "this prompt is not in the record file"
         }
-    ))
+    );
+    Some((why, prompt))
 }
 
 /// A worker that started, by name (`grpc:<port>`, `http:<port>`,
@@ -1849,6 +1883,32 @@ mod tests {
     }
 
     #[test]
+    fn a_long_run_of_one_token_is_one_frame_under_a_chunk_of_its_length() {
+        let run = serde_json::json!({"output_ids": vec![65_533; 131_072], "chunk_tokens": 131_072});
+        let answer = Answer::parse(&run).expect("a long run").answer;
+        let frames = answer.chunk_frames();
+        assert_eq!(frames.len(), 1);
+        let frame = frames.first().expect("one frame");
+        assert_eq!(frame.ids.len(), 131_072);
+        assert!(frame.last);
+    }
+
+    #[test]
+    fn a_stall_is_read_in_milliseconds_and_a_call_takes_the_longest() {
+        let held = parse(r#"{"output_ids": [1], "stall_ms": 250}"#)
+            .expect("a stalled answer")
+            .answer;
+        assert_eq!(held.stall, Duration::from_millis(250));
+        let plain = parse(r#"{"output_ids": [1]}"#).expect("an answer").answer;
+        assert_eq!(plain.stall, Duration::ZERO);
+        assert_eq!(
+            Answer::stall_of(&[plain.clone(), held, plain]),
+            Duration::from_millis(250)
+        );
+        assert_eq!(Answer::stall_of(&[]), Duration::ZERO);
+    }
+
+    #[test]
     fn frames_cut_the_output_by_chunk_tokens_and_carry_what_aligns() {
         let answer = parse(
             r#"{"output_ids": [10, 11, 12], "output_text": ["a", "b", "c"], "logprobs": [-1, -2, -3], "chunk_tokens": 2}"#,
@@ -2210,6 +2270,55 @@ mod tests {
             .contains("needs key or input_ids"));
     }
 
+    /// Per-piece logprobs align with the ids of an encoded text only where
+    /// the pieces were tokens: more logprobs than the encode gives ids are
+    /// refused with both counts, as fewer are (the case below).
+    #[test]
+    fn more_logprobs_than_encoded_ids_are_refused() {
+        use llm_tokenizer::{traits::Encoder, MockTokenizer};
+        let tokenizer = MockTokenizer::new();
+        let ids = tokenizer
+            .encode("hello world", false)
+            .expect("the mock tokenizer encodes")
+            .token_ids()
+            .len();
+        let pieces: Vec<String> = "hello world".chars().map(|c| format!("\"{c}\"")).collect();
+        let (count, pieces) = (pieces.len(), pieces.join(","));
+        assert!(ids < count, "fewer ids than characters");
+        let logprobs = vec!["-0.5"; count].join(",");
+        let line = format!(r#"{{"output_text": [{pieces}], "logprobs": [{logprobs}]}}"#);
+        let refused = parse(&line)
+            .expect("an answer of a piece a character")
+            .answer
+            .encoded_with(&tokenizer)
+            .expect_err("logprobs that outnumber the encoded ids are refused");
+        let counts = format!("{count} logprobs for {ids} encoded ids");
+        assert!(refused.starts_with(&counts), "{refused}");
+        assert!(refused.contains("give output_ids"), "{refused}");
+    }
+
+    /// Fewer logprobs than the encode gives ids are refused the same way: a
+    /// text of one piece that encodes to two ids holds one logprob.
+    #[test]
+    fn fewer_logprobs_than_encoded_ids_are_refused() {
+        use llm_tokenizer::{traits::Encoder, MockTokenizer};
+        let tokenizer = MockTokenizer::new();
+        let ids = tokenizer
+            .encode("Hello world", false)
+            .expect("the mock tokenizer encodes")
+            .token_ids()
+            .len();
+        assert!(ids > 1, "more ids than the one logprob");
+        let refused = parse(r#"{"output_text": "Hello world", "logprobs": [-0.5]}"#)
+            .expect("an answer of one piece")
+            .answer
+            .encoded_with(&tokenizer)
+            .expect_err("logprobs that fall short of the encoded ids are refused");
+        let counts = format!("1 logprobs for {ids} encoded ids");
+        assert!(refused.starts_with(&counts), "{refused}");
+        assert!(refused.contains("give output_ids"), "{refused}");
+    }
+
     #[test]
     fn sampled_logprobs_are_made_up_once_the_ids_are_known() {
         use llm_tokenizer::MockTokenizer;
@@ -2424,6 +2533,43 @@ mod tests {
             cfg.engine_for("http:18000").output_table.is_none(),
             "the HTTP worker takes none"
         );
+    }
+
+    /// Alternatives need one logprob a position: a list of logprobs of
+    /// another length than the ids, or than the pieces, gives none, and so
+    /// does a `k` of 0.
+    #[test]
+    fn alternatives_need_one_logprob_a_position() {
+        let answer = parse(r#"{"output_ids": [4, 5], "output_text": "hello world"}"#)
+            .expect("answer")
+            .answer;
+        assert_eq!(answer.top_logprobs(&[4, 5], &[-0.5, -1.0], 2).len(), 2);
+        assert!(answer.top_logprobs(&[4, 5], &[-0.5], 2).is_empty());
+        assert!(answer.top_logprobs(&[4], &[-0.5, -1.0], 2).is_empty());
+        assert!(answer.top_logprobs(&[4, 5], &[-0.5, -1.0], 0).is_empty());
+
+        let pieces = ["hello".to_string(), " world".to_string()];
+        assert_eq!(answer.top_pieces(&pieces, &[-0.5, -1.0], 2).len(), 2);
+        assert!(answer.top_pieces(&pieces, &[-0.5], 2).is_empty());
+        assert!(answer.top_pieces(&pieces[..1], &[-0.5, -1.0], 2).is_empty());
+        assert!(answer.top_pieces(&pieces, &[-0.5, -1.0], 0).is_empty());
+    }
+
+    /// The made-up logprobs of a sampled answer are eight values, repeating:
+    /// the second eight ids read the values of the first eight, in order.
+    #[test]
+    fn sampled_logprobs_repeat_after_eight_values() {
+        use llm_tokenizer::MockTokenizer;
+        let ids: Vec<u32> = (1..=16).collect();
+        let sampled = parse(&format!(
+            r#"{{"output_ids": {ids:?}, "logprobs": "sampled"}}"#
+        ))
+        .expect("answer")
+        .answer
+        .encoded_with(&MockTokenizer::new())
+        .expect("encoded");
+        let cycle = [-0.125_f32, -0.25, -0.375, -0.5, -0.625, -0.75, -0.875, -1.0];
+        assert_eq!(sampled.logprobs, Some([cycle, cycle].concat()));
     }
 
     #[test]
@@ -2726,6 +2872,30 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_is_left_open_by_a_status_whose_line_states_no_completion() {
+        // A status with no stated finish reason, or beside a stated `error`,
+        // ended the call ahead of the choice's completion. A line that says
+        // how the choice completed ahead of the status holds no open choice,
+        // and neither does a finish reason of `error` with no status.
+        for (line, open) in [
+            (r#"{"output_ids": [1], "status": {"code": 14}}"#, true),
+            (
+                r#"{"output_ids": [1], "status": {"code": 14}, "finish_reason": "error"}"#,
+                true,
+            ),
+            (
+                r#"{"output_ids": [1], "status": {"code": 14}, "finish_reason": "stop"}"#,
+                false,
+            ),
+            (r#"{"output_ids": [1], "finish_reason": "error"}"#, false),
+            (r#"{"output_ids": [1]}"#, false),
+        ] {
+            let answer = parse(line).expect("answer").answer;
+            assert_eq!(answer.left_open(), open, "{line}");
+        }
+    }
+
+    #[test]
     fn a_status_states_the_code_of_a_failure() {
         // OK ends no call ahead of its answer and a number past the last
         // code names none: a line that states either is refused.
@@ -2743,6 +2913,26 @@ mod tests {
         for code in [1, 16] {
             let status = stating(code).expect("the code of a failure").answer.status;
             assert_eq!(status.map(|status| status.code), Some(code));
+        }
+    }
+
+    #[test]
+    fn a_recorded_count_of_complete_ids_holds_a_completed_choice() {
+        // A count holds a completed choice, zero too; null and a value that
+        // is no count hold none.
+        for (complete_ids, open) in [
+            (json!(2), false),
+            (json!(0), false),
+            (Value::Null, true),
+            (json!("2"), true),
+            (json!(-1), true),
+        ] {
+            let line = json!({
+                "output_ids": [1], "status": {"code": 14}, "finish_reason": "error",
+                "recorded": {"complete_ids": complete_ids},
+            });
+            let answer = Answer::parse(&line).expect("answer").answer;
+            assert_eq!(answer.left_open(), open, "{line}");
         }
     }
 

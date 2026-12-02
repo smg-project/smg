@@ -361,7 +361,7 @@ async fn a_decision_whose_stage_may_refuse_by_reports_applies_what_waits_at_the_
     watching(&bed, 1).await;
     let at = Instant::now();
     lifecycle::dispatched(&bed.store, &hand, &a_dispatched(lease), at).expect("the frame reads");
-    lifecycle::completed(&bed.store, &hand, &a_completed(lease, picked(&answer)))
+    lifecycle::tests::completed(&bed.store, &hand, &a_completed(lease, picked(&answer)))
         .expect("the frame reads");
     // The other model's decision, at the other file, right behind the
     // completion: it reads no request in flight.

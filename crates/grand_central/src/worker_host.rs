@@ -25,7 +25,7 @@
 //! | `role` | `worker_type`, one to one |
 //! | `wire_modes` | `connection_mode`: gRPC where the set holds it, else HTTP, else the host-local wire; an empty set is HTTP |
 //! | `engine_kind` | `runtime_type`, as the worker crate parses the name; unspecified where it knows none |
-//! | `models` | `models`, one card an id, completed from `labels` as a registration completes one, with at most 4,096 class labels over a row's cards; no id is the wildcard |
+//! | `models` | `models`, one card an id, completed from `labels` as a registration completes one: a `num_labels` count makes at most 4,096 class labels over a row's cards, and a card carries the host's aliases for its model where the host handed them ([`Objects::with_model_aliases`]); no id is the wildcard |
 //! | `dp_rank`, `dp_size` | `dp_size` where the width is above one, and `dp_rank` with it unless the row is the engine whole: under its engine's own address at rank 0; else neither |
 //! | `labels` | `labels`, less a `kv_connector` label that names a KV connector and a `kv_engine_id` label that names a KV transfer engine id: each is the object's field of the name, as a registration takes it, and [`facts()`] writes the label back. An empty one stays a label. [`facts()`] lays the spec's `pairing_protocol` and its `constrained_decoding` under the labels of those names too, each over a label of the name |
 //! | `kv_block_size` | `kv_block_size` |
@@ -56,7 +56,10 @@
 //! that leads, [`HealthAdapter`] has the row written again where the id
 //! left the one the object was built with, ahead of the status the same
 //! probe gives, and the object laid in its place is built with it. The
-//! engine's own word stands over a label an operator wrote.
+//! engine's own word stands over a label an operator wrote. A registration
+//! that stays in the row's life and states no such label keeps the row's.
+//! Each door states it, as it states a row's stream and its life: the
+//! host's own, and a served controller's registration call.
 //!
 //! A new object starts at its row's status. A replacement takes the
 //! standing object's running state, including its status. From there an
@@ -70,8 +73,11 @@
 //! hold as stated: inside the crate the two together state the row
 //! (`Objects::row_of`). No credential and no connector is a row's fact. A
 //! host hands the holder its connector ([`Objects::with_connector`]). An
-//! object takes one credential alone: the worker key a controller is
-//! started with, on the rows its own discovery made.
+//! object takes one key alone: the worker key a controller is started
+//! with, on the rows its own discovery made. A host can hand the holder
+//! its own HTTP clients too ([`Objects::with_http_clients`]): each object
+//! that dials over HTTP takes its client there, and a client certificate
+//! the host built them with reaches every such worker.
 //!
 //! # The adapters
 //!
@@ -159,8 +165,8 @@ pub use members::Members;
 pub use members::{EncodeColumns, OpenAdmission};
 #[cfg(feature = "controller")]
 pub(crate) use membership_writer::{
-    asks_events_under, awaits_connect, drain, lay, lay_one, lay_ready, stating, take, Ready,
-    Stated, Turn,
+    asks_events_under, awaits_connect, drain, keep_engine_id, lay, lay_one, lay_ready, stating,
+    take, Ready, Stated, Turn,
 };
 pub use membership_writer::{
     MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Over, Precondition, Remover,

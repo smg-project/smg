@@ -62,19 +62,98 @@ pub(super) fn list_alone(dialect: Dialect, tools: &[&Tool], count: Count<'_>) ->
         calls_joined(dialect, tools, count, between),
         Grammar::ConstString(count.end(close)),
     ]);
+    or_prose(list, count, r"\s*[^\s\[]", None)
+}
+
+/// The calls for `tools` as Python dict literals in a list alone in the turn (Sarashina):
+/// `[{'name': 'NAME', 'arguments': {'key': value, …}}, …]`, the keys in the schema's order and
+/// each value in Python's spelling, closed with the end of the turn, or, when no call is
+/// required, prose that starts with neither bracket, since a dict alone reads as a call, and
+/// that holds no `marker`, since the reader takes the calls behind one wherever it stands. The
+/// arguments of a tool whose schema has no properties are the objects that schema accepts
+/// ([`open_json`] over its keywords under the type `object`, whether the schema names that
+/// type, lists it among others or names none), or any JSON object where it types no object.
+pub(super) fn dicts_alone(tools: &[&Tool], count: Count<'_>, marker: Option<&str>) -> Grammar {
+    let one_call = Grammar::Or(
+        tools
+            .iter()
+            .map(|tool| {
+                let head = format!(
+                    "{{'name': '{}', 'arguments': ",
+                    escape(&tool.function.name, '\'')
+                );
+                match pairs(
+                    tool.function.parameters_schema(),
+                    Values::Python,
+                    Keys::Dict,
+                ) {
+                    Some(pairs) => Grammar::Sequence(vec![
+                        Grammar::ConstString(head + "{"),
+                        pairs,
+                        Grammar::ConstString("}}".to_string()),
+                    ]),
+                    None => {
+                        // A dict's arguments are an object, so the schema is narrowed to the
+                        // objects it accepts: its own keywords under the type `object`.
+                        let schema = tool.function.parameters_schema();
+                        let takes_an_object = match schema.get("type") {
+                            None => true,
+                            Some(Value::Array(types)) => types.iter().any(|one| one == "object"),
+                            Some(one) => one == "object",
+                        };
+                        let mut narrowed = json!({"type": "object"});
+                        if let (true, Some(keywords)) = (takes_an_object, schema.as_object()) {
+                            narrowed = Value::Object(keywords.clone());
+                            narrowed["type"] = json!("object");
+                        }
+                        Grammar::Sequence(vec![
+                            Grammar::ConstString(head),
+                            open_json(narrowed),
+                            Grammar::ConstString("}".to_string()),
+                        ])
+                    }
+                }
+            })
+            .collect(),
+    );
+    let list = Grammar::Sequence(vec![
+        Grammar::ConstString("[".to_string()),
+        count.calls_between(one_call, ", "),
+        Grammar::ConstString(count.end("]")),
+    ]);
+    or_prose(list, count, r"\s*[^\s\[{]", marker)
+}
+
+/// `list` alone in the turn, or, when no call is required, prose that begins as `first` says,
+/// with no byte that opens the calls, and that holds no `marker`. The regex takes the prose's
+/// leading whitespace and its first character, which may be the marker's own, so the text after
+/// them excludes what follows the first character behind the marker's leading whitespace, which
+/// every text that holds the marker holds.
+fn or_prose(list: Grammar, count: Count<'_>, first: &str, marker: Option<&str>) -> Grammar {
     if count.at_least_one {
         list
     } else {
+        let rest = marker
+            .map(str::trim_start)
+            .and_then(|marker| Some(&marker[marker.char_indices().nth(1)?.0..]));
         Grammar::Or(vec![
             Grammar::Sequence(vec![
-                Grammar::Regex(r"\s*[^\s\[]".to_string()),
+                Grammar::Regex(first.to_string()),
                 Grammar::AnyText {
-                    excludes: Vec::new(),
+                    excludes: rest.map(str::to_string).into_iter().collect(),
                 },
             ]),
             list,
         ])
     }
+}
+
+/// How a syntax writes an argument's key: `key=` between a call's parentheses, `'key': ` in a
+/// dict literal.
+#[derive(Clone, Copy)]
+enum Keys {
+    Keyword,
+    Dict,
 }
 
 /// What the framing writes around the calls and between them.
@@ -111,17 +190,20 @@ fn call(name: &str, parameters: &Value, values: Values) -> Grammar {
     ])
 }
 
-/// The arguments the tool's schema asks for, joined by `, `: every pair the schema requires, and
-/// each other pair optional, the comma between two present pairs only ([`joined`]). A schema
-/// without properties takes any text up to the `)`.
+/// The arguments between a call's parentheses: the pairs the tool's schema asks for
+/// ([`pairs`]), or any text up to the `)` where the schema has no properties.
 fn arguments(parameters: &Value, values: Values) -> Grammar {
-    let Some(properties) = parameters
+    pairs(parameters, values, Keys::Keyword).unwrap_or_else(any_arguments)
+}
+
+/// The pairs the tool's schema asks for, joined by `, `: every pair the schema requires, and
+/// each other pair optional, the comma between two present pairs only ([`joined`]). None where
+/// the schema has no properties.
+fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
+    let properties = parameters
         .get("properties")
         .and_then(Value::as_object)
-        .filter(|properties| !properties.is_empty())
-    else {
-        return any_arguments();
-    };
+        .filter(|properties| !properties.is_empty())?;
     let required: Vec<&str> = parameters
         .get("required")
         .and_then(Value::as_array)
@@ -132,39 +214,65 @@ fn arguments(parameters: &Value, values: Values) -> Grammar {
         .iter()
         .map(|(key, schema)| {
             (
-                argument(key, schema, definitions, values),
+                argument(key, schema, definitions, values, keys),
                 required.contains(&key.as_str()),
             )
         })
         .collect();
-    joined(&pairs, ", ")
+    Some(joined(&pairs, ", "))
 }
 
-/// One pair: the key, `=`, and the value the property's schema pins.
-fn argument(key: &str, schema: &Value, definitions: Definitions<'_>, values: Values) -> Grammar {
-    Grammar::Sequence(vec![
-        Grammar::ConstString(format!("{key}=")),
-        value(schema, definitions, values),
-    ])
+/// One pair: the key as the syntax writes it, and the value the property's schema pins. Where
+/// the schema pins nothing, a call takes any text up to its `)` and a dict the JSON the
+/// property's schema accepts ([`open_json`]), which ends where its JSON does: a list of types
+/// or an `anyOf` is held to, a schema with no keyword is any JSON value, and so is one whose
+/// pointer names nothing, since no grammar compiles such a pointer.
+fn argument(
+    key: &str,
+    schema: &Value,
+    definitions: Definitions<'_>,
+    values: Values,
+    keys: Keys,
+) -> Grammar {
+    let (key, value) = match keys {
+        Keys::Keyword => (format!("{key}="), value(schema, definitions, values)),
+        Keys::Dict => (
+            format!("'{}': ", escape(key, '\'')),
+            pinned(schema, definitions, values).unwrap_or_else(|| {
+                open_json(if definitions.pointers_resolve(schema) {
+                    definitions.attached_to(schema)
+                } else {
+                    json!({})
+                })
+            }),
+        ),
+    };
+    Grammar::Sequence(vec![Grammar::ConstString(key), value])
+}
+
+/// A value between a call's parentheses: what the schema pins ([`pinned`]), or any text up to
+/// the call's `)` where it pins nothing.
+fn value(schema: &Value, definitions: Definitions<'_>, values: Values) -> Grammar {
+    pinned(schema, definitions, values).unwrap_or_else(any_value)
 }
 
 /// A value as the dialect writes one: a string `enum` as one of its values quoted the dialect's
 /// way, a string, a boolean and `null` in the dialect's spelling, the rest as the JSON the schema
-/// accepts; any text up to the call's end where the schema pins nothing. The `enum` is read
+/// accepts; none where the schema pins nothing. The `enum` is read
 /// through the property's `$ref`, as [`shape`] reads every keyword, so that a reference to a
 /// definition holding one (an `Enum` field in Pydantic's schemas) is quoted as the template
 /// quotes it and not written bare.
-fn value(schema: &Value, definitions: Definitions<'_>, values: Values) -> Grammar {
+fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Option<Grammar> {
     let target = definitions.target_of(schema);
     if let Some(options) = keyword(schema, target, "enum").and_then(Value::as_array) {
         if !options.is_empty() && options.iter().all(Value::is_string) {
-            return Grammar::Or(
+            return Some(Grammar::Or(
                 options
                     .iter()
                     .filter_map(Value::as_str)
                     .flat_map(|option| quoted(option, values))
                     .collect(),
-            );
+            ));
         }
     }
     let string = move || match values {
@@ -172,21 +280,20 @@ fn value(schema: &Value, definitions: Definitions<'_>, values: Values) -> Gramma
         Values::Quoted => quoted_string(),
         Values::Json => json_string(),
     };
-    match shape(schema, definitions, string) {
-        Some(("boolean", _)) => match values {
+    Some(match shape(schema, definitions, string)? {
+        ("boolean", _) => match values {
             Values::Python | Values::Quoted => words(&["True", "False"]),
             Values::Json => words(&["true", "false"]),
         },
-        Some(("null", _)) => Grammar::ConstString(
+        ("null", _) => Grammar::ConstString(
             match values {
                 Values::Python | Values::Quoted => "None",
                 Values::Json => "null",
             }
             .to_string(),
         ),
-        Some((_, value)) => value,
-        None => any_value(),
-    }
+        (_, value) => value,
+    })
 }
 
 /// An `enum` value as the dialect quotes it: in either quote under Python, each with its own
@@ -249,6 +356,21 @@ fn any_value() -> Grammar {
 /// The arguments of a tool whose schema has no properties: any text that holds no `)`.
 fn any_arguments() -> Grammar {
     any_value()
+}
+
+/// What a dict's schema leaves open, as the JSON `schema` accepts. The reader takes JSON's words
+/// and double-quoted strings as JSON has them, a nested value and a bracket or a parenthesis
+/// inside a string included, and nothing is written past the value's end. A double-quoted
+/// string that is a JSON string it reads by the strict JSON read first, so JSON's escapes are
+/// JSON's there: a character written as two escaped halves is that one character, and an
+/// escaped slash is the slash.
+fn open_json(schema: Value) -> Grammar {
+    Grammar::JsonSchema {
+        schema: Arc::new(schema),
+        style: None,
+        excludes: Vec::new(),
+        whitespace: Whitespace::Free,
+    }
 }
 
 /// `value` with the backslashes and the `quote` it will stand in escaped.
@@ -492,6 +614,154 @@ mod tests {
         let json = arguments(&schema, Values::Python).to_json();
         assert_eq!(json["type"], "or");
         assert_eq!(json["elements"].as_array().expect("two starts").len(), 2);
+    }
+
+    /// Sarashina's grammar for `tools` as the engine gets it, a call required or not.
+    fn dicts_payload(tools: &[Tool], required: bool) -> String {
+        formats::sarashina()
+            .grammar(tools, required, false)
+            .expect("a grammar")
+            .payload()
+            .to_string()
+    }
+
+    #[test]
+    fn a_dicts_prose_holds_no_call_marker_at_its_start_or_after_it() {
+        // The reader takes the marker wherever the prose writes it, and the calls behind it,
+        // which no tag of the grammar held. The prose's first byte may be the marker's `<`, so
+        // the text after it excludes the rest of the marker.
+        let payload = dicts_payload(&weather_tools(), false);
+        assert!(
+            payload.contains(r#""excludes":["|tool_calls|>"]"#),
+            "{payload}"
+        );
+        // The regex takes the whitespace before the prose's first byte too, so a marker that
+        // whitespace leads is excluded as the marker behind that whitespace is.
+        let tools = weather_tools();
+        let tools: Vec<&Tool> = tools.iter().collect();
+        let count = Count {
+            at_least_one: false,
+            one: false,
+            between: None,
+            last: "",
+        };
+        assert_eq!(
+            dicts_alone(&tools, count, Some("\n<|x|>")),
+            dicts_alone(&tools, count, Some("<|x|>"))
+        );
+    }
+
+    #[test]
+    fn a_dict_without_declared_properties_takes_any_json_object_as_its_arguments() {
+        // Free text up to a `}` wrote no nested dict and no brace inside a string, and it let
+        // an opener stand that the call's own close then left unbalanced.
+        let payload = dicts_payload(&[tool("now", value!({"type": "object"}))], true);
+        assert!(
+            payload.contains(r#""value":"{'name': 'now', 'arguments': "}"#),
+            "{payload}"
+        );
+        assert!(
+            payload.contains(r#""json_schema":{"type":"object"}"#),
+            "{payload}"
+        );
+        assert!(!payload.contains("any_text"), "{payload}");
+    }
+
+    #[test]
+    fn a_dict_without_declared_properties_takes_what_its_own_schema_accepts() {
+        // An open object in place of the tool's schema dropped its other keywords: a tool that
+        // takes no arguments could be written with some where a call is required.
+        let schema = value!({"type": "object", "properties": {}, "additionalProperties": false});
+        let payload = dicts_payload(&[tool("now", schema)], true);
+        assert!(
+            payload.contains(r#""additionalProperties":false"#),
+            "{payload}"
+        );
+    }
+
+    #[test]
+    fn a_dict_of_a_tool_sent_with_no_parameters_takes_any_json_object() {
+        // Such a tool reads as the empty schema, which accepts any JSON value, a string or a
+        // number too: the arguments of this syntax are an object, so the open object stays.
+        let mut bare = tool("now", value!({}));
+        bare.function.parameters = None;
+        let payload = dicts_payload(&[bare], true);
+        assert!(
+            payload.contains(r#""json_schema":{"type":"object"}"#),
+            "{payload}"
+        );
+    }
+
+    #[test]
+    fn a_dict_without_declared_properties_takes_the_objects_its_schema_accepts() {
+        // The schema's keywords bound the arguments only where its type was the one word
+        // `object`: a type that lists `object` among others, and a schema that names no type,
+        // wrote the open object, which admits the members such a schema forbids.
+        for (schema, narrowed) in [
+            (
+                value!({"type": ["object", "null"], "additionalProperties": false}),
+                value!({"type": "object", "additionalProperties": false}),
+            ),
+            (
+                value!({"additionalProperties": {"type": "integer"}}),
+                value!({"additionalProperties": {"type": "integer"}, "type": "object"}),
+            ),
+            // No object passes such a schema, and this syntax writes nothing else: the open
+            // object stays.
+            (
+                value!({"type": ["string", "null"], "maxLength": 3}),
+                value!({"type": "object"}),
+            ),
+        ] {
+            let payload = dicts_payload(&[tool("now", schema)], true);
+            assert!(
+                payload.contains(&format!(r#""json_schema":{narrowed}"#)),
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dicts_value_that_no_type_pins_is_any_json_value() {
+        // The text a call's parentheses take there stops at a `)`, which closes no dict: in a
+        // dict it could run past the arguments' end, and it wrote no value that holds a `)`.
+        let schema = value!({"type": "object", "properties": {"q": {}}});
+        let payload = dicts_payload(&[tool("ask", schema)], true);
+        assert!(
+            payload.contains(r#""value":"'q': "},{"type":"json_schema","json_schema":{}}"#),
+            "{payload}"
+        );
+        assert!(!payload.contains("any_text"), "{payload}");
+    }
+
+    /// A dict's value whose schema names no one type the dialect spells, a list of types or an
+    /// `anyOf`, is the JSON that schema accepts, with the definitions it reaches. One whose
+    /// pointer names nothing stays any JSON value: no grammar compiles such a pointer.
+    #[test]
+    fn a_dicts_value_typed_by_a_list_or_by_any_of_is_the_json_its_schema_accepts() {
+        let schema = value!({
+            "type": "object",
+            "properties": {
+                "city": {"type": ["string", "null"]},
+                "unit": {"anyOf": [{"$ref": "#/$defs/Unit"}, {"type": "null"}]},
+                "lost": {"anyOf": [{"$ref": "#/$defs/Gone"}, {"type": "null"}]},
+            },
+            "$defs": {"Unit": {"type": "integer"}},
+        });
+        let payload = dicts_payload(&[tool("ask", schema)], true);
+        for (key, accepted) in [
+            ("city", r#"{"type":["string","null"]}"#),
+            (
+                "unit",
+                r##"{"anyOf":[{"$ref":"#/$defs/Unit"},{"type":"null"}],"$defs":{"Unit":{"type":"integer"}}}"##,
+            ),
+            ("lost", "{}"),
+        ] {
+            let pair = format!(
+                r#""value":"'{key}': "}},{{"type":"json_schema","json_schema":{accepted}}}"#
+            );
+            assert!(payload.contains(&pair), "{key}: {payload}");
+        }
     }
 
     #[test]

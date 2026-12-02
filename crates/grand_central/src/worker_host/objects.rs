@@ -6,7 +6,8 @@
 //! written on the object, and the holder tells the store ([`mod@status`],
 //! which says the lock order once). A host can
 //! also ask it to build each object with the
-//! thresholds its own load monitor judges overload by. A door reads the row
+//! thresholds its own load monitor judges overload by, and each card with
+//! the host's own names for its model. A door reads the row
 //! that stands off it ([`mod@read`]).
 
 #[cfg(feature = "in-process")]
@@ -22,13 +23,15 @@ use std::{
         },
         Arc,
     },
+    time::Instant,
 };
 
 use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
     health::overload::OverloadThresholds,
-    identity::basic::Worker,
+    identity::basic::{BasicWorker, Worker},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
@@ -43,13 +46,17 @@ use super::object::runtime;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 use super::{
-    found::engine_of,
+    found::{as_built, engine_of},
     kv_tables::KvTables,
     membership_writer::RowRevision,
-    object::{builder, dial_address, external, status, takes_default, thresholds, unchecked},
+    object::{
+        builder, dial_address, dials_http, external, status, takes_default, thresholds, unchecked,
+    },
     remainder::RowRemainder,
     steps::DISCOVERY,
 };
+#[cfg(feature = "controller")]
+use crate::document::spec::ViewLists;
 #[cfg(feature = "in-process")]
 use crate::{
     document::spec::Pairing,
@@ -62,25 +69,63 @@ use crate::{
 use crate::{
     engine::{framework::contained, view::WorkerId},
     store::{MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
+    tracking::HostCount,
 };
 
 mod host_count;
 mod read;
+mod since;
 mod standby;
 mod status;
 mod write;
 
-/// A row and the object that stands for it: two pointers, so a copy
-/// names the same remainder and the same object.
+use self::since::Since;
+
+/// How a status write dates a row's word: [`Since::follow`] behind a write
+/// of one status, [`Since::anew`] behind a cut laid whole.
+type Dating = fn(&Since, ObjectStatus, Instant);
+
+/// Says once a process that the host's own client cache built no client,
+/// with the cause the cache returns. Every row asks that cache for the
+/// same client, so a fleet of them is one fact. Each object that dials
+/// over HTTP then keeps the worker crate's own client.
+fn say_no_host_client(cause: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        warn!(
+            cause,
+            "the host's HTTP client for its workers was not built: each object that dials over \
+             HTTP keeps the worker crate's own"
+        );
+    }
+}
+
+/// A row and the object that stands for it: four pointers. A copy names
+/// the same remainder, the same object, the same count and the same word
+/// of its status's time.
 #[derive(Clone)]
 struct Laid {
     /// What of the row the object does not hold as stated, with the row's
     /// id and the revision the object was built from.
     remainder: Arc<RowRemainder>,
     object: Arc<dyn Worker>,
+    /// The handle of the count a lease on the row's worker steps: what a
+    /// store's reader is answered for the row ([`Objects::count_of`]). It
+    /// is the object's own count, made once where the object is laid
+    /// ([`host_count::of`]). An object laid in another's place answers
+    /// the standing object's until the registry's write returned
+    /// ([`Objects::put`]).
+    count: Arc<dyn HostCount>,
+    /// Since when the object's status has stood at this replica: what a
+    /// controller's read of the health slice tells. The holder dates it
+    /// behind each status write of its own ([`Objects::date_status`]). An
+    /// object laid in another's place keeps the standing object's word:
+    /// the registry hands the status on, so nothing moved. No row of the
+    /// store holds it.
+    since: Arc<Since>,
 }
 
-/// What stands, both ways.
+/// What stands, by each of its keys.
 #[derive(Default)]
 struct Held {
     /// A row's object, by the row's id: the object's id in the registry,
@@ -90,10 +135,18 @@ struct Held {
     /// one lookup: the ranks' readers, a cut's compare, the lists' reader
     /// and the host count. A read of a whole row (`Objects::row`), a
     /// status copy and a standby's kept instant still go by the object's
-    /// id, in two lookups.
-    objects: HashMap<WorkerId, (ObjectId, Laid)>,
+    /// id, in two lookups. Hashed as the store's table of rows is: a
+    /// lease's booking reads it ([`Objects::count_of`]).
+    objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     /// An object's row, by the object's id in the registry.
     rows: HashMap<ObjectId, Laid>,
+    /// A standing object's row, by the object itself: its place in memory
+    /// ([`place_of`]). An entry stands exactly while the row's own entry
+    /// holds that object, so no other object lives at that place meanwhile
+    /// and the place names this very object. A reader that holds an object
+    /// finds its row by one lookup of a word ([`Objects::row_standing`]):
+    /// an object another was laid in the place of finds none.
+    by_object: FxHashMap<usize, WorkerId>,
     /// The rows of each engine's ranks, by the address they dial: what
     /// routes a rank's batch on the engine's one events stream.
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
@@ -158,20 +211,37 @@ impl Held {
         }
     }
 
-    /// Replace what stands for `row`, both ways: `laid` under its object's
-    /// id, or nothing where the row leaves. The one writer of the two
+    /// Replace what stands for `row`, every way: `laid` under its object's
+    /// id, or nothing where the row leaves. The one writer of the three
     /// maps. The row's own entry takes the two pointers its object's
     /// entry holds. So a read by the row's id and a read by the object's
     /// id find one remainder and one object. Answers the entry the write
     /// took out.
+    ///
+    /// The object's own entry ([`Self::by_object`]) follows the row's: the
+    /// entry of the object that stood for the row leaves ahead of the one
+    /// that comes. A lay in a standing object's place writes the object
+    /// that comes twice, and its entry stands behind both writes.
     fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
         let Some((id, laid)) = laid else {
-            let (id, _) = self.objects.remove(&row)?;
+            let (id, stood) = self.objects.remove(&row)?;
+            self.by_object.remove(&place_of(&stood.object));
             return self.rows.remove(&id);
         };
-        self.objects.insert(row, (id.clone(), laid.clone()));
+        let stood = self.objects.insert(row, (id.clone(), laid.clone()));
+        if let Some((_, stood)) = &stood {
+            self.by_object.remove(&place_of(&stood.object));
+        }
+        let other = self.by_object.insert(place_of(&laid.object), row);
+        debug_assert!(other.is_none(), "one object stands for one row");
         self.rows.insert(id, laid)
     }
+}
+
+/// An object's place in memory, as a word: what names this very object
+/// among the objects that live ([`Held::by_object`]).
+fn place_of(object: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(object).cast::<()>().addr()
 }
 
 /// A replica's worker objects: for every row of the membership store that
@@ -307,8 +377,16 @@ pub struct Objects<G> {
     /// found dials with, where the host handed them
     /// ([`Self::with_found_http_clients`]).
     found_clients: Option<Arc<WorkerHttpClientCache>>,
+    /// The host's own HTTP clients, which the object of every row that
+    /// dials over HTTP takes its client from, where the host handed them
+    /// ([`Self::with_http_clients`]).
+    http_clients: Option<Arc<WorkerHttpClientCache>>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
+    /// The host's own names for models, an alias to its model, where the
+    /// host handed them ([`Self::with_model_aliases`]). A card built from
+    /// a row carries the ones that name its model.
+    model_aliases: HashMap<String, String>,
     /// The overload thresholds an object built from an engine's row states
     /// for each signal its row names none for, where the host asked for
     /// objects with thresholds ([`Self::with_overload_thresholds`]). An
@@ -324,11 +402,18 @@ pub struct Objects<G> {
     /// whole, a door's read, a first copy and the overload switch.
     ///
     /// The order of the locks, said here once: a door's turn or a document
-    /// door's lock, then this one, then an object's mutation lock, then
-    /// the store's membership lock. Nothing that holds this one takes a
-    /// door's turn or a document door's lock, and no lock of the store is
-    /// held over a write of the registry.
+    /// door's lock, then this one, then a turn of the leases' files, then
+    /// an object's mutation lock, then the store's membership lock.
+    /// Nothing that holds this one takes a door's turn or a document
+    /// door's lock, and no lock of the store is held over a write of the
+    /// registry.
     turn: Mutex<()>,
+    /// The entries, behind a lock that is a leaf of that order. It is
+    /// held for a read or a write of the entries alone: under the turn,
+    /// under an object's mutation lock, and under a turn of the leases'
+    /// files, where the store asks one entry ([`Self::lists_rank`],
+    /// [`Self::count_of`]). Under it nothing is taken. Every write of it
+    /// is made under the turn.
     held: RwLock<Held>,
     /// How many writes of the holder stand between the store's word that
     /// takes a row out and the end of that row's object ([`Self::leaving`]).
@@ -392,6 +477,24 @@ impl<G> Objects<G> {
         self.overload_defaults = Some(defaults);
         self
     }
+
+    /// Build each object's cards with the host's own names for their
+    /// models. `aliases` maps an alias to its model, and a card carries
+    /// each alias that names its model, as a registration on this host
+    /// adds one. The registry then answers a lookup under the alias with
+    /// the model's workers. An alias of a model no row names reaches no
+    /// card.
+    ///
+    /// For a host that follows a controller's worker list and names models
+    /// itself. The names are that host's configuration: no row states one.
+    /// The map is handed once and stands for the holder's life.
+    ///
+    /// Without it a card built from a row carries no alias.
+    #[must_use]
+    pub fn with_model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
+        self.model_aliases = aliases;
+        self
+    }
 }
 
 impl<G: Generation> Objects<G> {
@@ -404,7 +507,9 @@ impl<G: Generation> Objects<G> {
             connector: None,
             found: None,
             found_clients: None,
+            http_clients: None,
             host_local_unchecked: false,
+            model_aliases: HashMap::new(),
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
             turn: Mutex::new(()),
@@ -490,6 +595,30 @@ impl<G: Generation> Objects<G> {
         self
     }
 
+    /// Hand the object of each row that dials over HTTP its client from
+    /// `clients`, the host's own cache, when it is built: so a worker of
+    /// another's list is dialed with the host's request timeout, its pooled
+    /// connection's idle timeout and its private CAs, as a worker the host
+    /// registers is. A row states no pool and no HTTP version of its own:
+    /// its client is the cache's for the default pool, over HTTP/1.1 on a
+    /// clear-text URL.
+    ///
+    /// The cache carries what the host built it with. Where that holds a
+    /// client certificate, every such worker is presented it: a host that
+    /// follows a list it did not write builds this cache with none.
+    ///
+    /// A gRPC row and a row of the host-local wire keep the worker crate's
+    /// own client, unbuilt. Under the stock controller, a row its own
+    /// discovery made keeps the client that controller builds for such
+    /// rows. An object takes its client at its build: one that stands
+    /// keeps it. Where the cache builds no client, one warning a process
+    /// says so, and each object keeps the worker crate's own.
+    #[must_use]
+    pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
+        self.http_clients = Some(clients);
+        self
+    }
+
     /// Hand the holder the KV tables its rows' lanes are made in. The
     /// holder states each row to them where it states the row's facts, and
     /// retires the row's lane where the row leaves: a lane stands exactly
@@ -553,6 +682,12 @@ impl<G: Generation> Objects<G> {
     /// told the object's status.
     /// Where it does not, the table is not written, and the object takes
     /// the status its row holds.
+    ///
+    /// An object laid again shares its standing object's KV transfer
+    /// engine state: the id in force, and a re-read of it that is still
+    /// owed or that ends behind the lay. An id no row states yet stays
+    /// to tell: the tell behind the next probe that passes writes the
+    /// row.
     /// Return how many objects were laid again.
     pub fn state_overload_switch(
         &self,
@@ -577,8 +712,20 @@ impl<G: Generation> Objects<G> {
         let mut laid = 0;
         // Each row as the holder holds it: a row the holder has not read
         // is built under the word where a cut laid whole lays it.
-        for row in changed.into_iter().filter_map(|id| self.row(id)) {
-            self.lay(store, &row);
+        for object in changed.into_iter().filter_map(|id| self.object(id)) {
+            let (Some(row), Some(stood)) = (self.row_of(&object), self.remainder(&object)) else {
+                continue;
+            };
+            // The object is built again of what its worker is now. This
+            // lay writes no row, so the entry keeps the models its row
+            // stated: a write over the row hands the store those
+            // ([`Self::row_before`]), whatever a refresh of the worker's
+            // cards set on the object since.
+            let beside = RowRemainder {
+                models: stood.models.clone(),
+                ..RowRemainder::of(&row)
+            };
+            self.put_beside(&row, self.build_again(&row), beside);
             // What lays an object in another's place settles the two.
             self.settle_row(store, row.id, row.revision, leads);
             laid += 1;
@@ -627,13 +774,6 @@ impl<G: Generation> Objects<G> {
     /// does not hold as stated: the facts a decision reads of the row
     /// alone among them. `None` as [`Self::standing`] answers it. The
     /// remainder is shared with the entry: a row laid again gets another.
-    #[cfg_attr(
-        not(any(test, feature = "controller")),
-        expect(
-            dead_code,
-            reason = "a controller's standby reads the instant a row was admitted at"
-        )
-    )]
     pub(crate) fn remainder(&self, object: &ObjectId) -> Option<Arc<RowRemainder>> {
         let held = self.held.read();
         held.rows
@@ -653,6 +793,19 @@ impl<G: Generation> Objects<G> {
             .map(|laid| laid.remainder.row(laid.object.as_ref()))
     }
 
+    /// The row before a write over the row the object under `object`
+    /// stands for, as the holder hands it to the store: the row of
+    /// [`Self::row_of`] with the models that row stated
+    /// ([`RowRemainder::row_before`]). A read of a row takes
+    /// [`Self::row_of`]. A write over one decides over that read too, and
+    /// hands the store this one. `None` as [`Self::row_of`] answers it.
+    fn row_before_of(&self, object: &ObjectId) -> Option<WorkerRow> {
+        let held = self.held.read();
+        held.rows
+            .get(object)
+            .map(|laid| laid.remainder.row_before(laid.object.as_ref()))
+    }
+
     /// The row and revision the holder built this object from. A writer
     /// holding the object's registry lock uses this to name that revision.
     pub fn standing_of(&self, id: &ObjectId, object: &Arc<dyn Worker>) -> Option<RowRevision> {
@@ -662,6 +815,26 @@ impl<G: Generation> Objects<G> {
             .get(id)
             .filter(|laid| Arc::ptr_eq(&laid.object, object))
             .map(|laid| laid.remainder.standing)
+    }
+
+    /// The row the holder holds this very `object` for, found by the
+    /// object itself: one read of the entry under its read lock, one lookup
+    /// of a word. `None` for an object the holder laid no entry for, and
+    /// for one another object was laid in the place of: a key's next life
+    /// stands under the same URL with a row of its own, and an object of
+    /// the old life finds none here. What a host that placed a request on
+    /// the object reads its controller's row of the worker by.
+    ///
+    /// The answer is the holder's alone, where [`Self::standing_of`] is
+    /// asked behind a read of the registry. Inside the two steps of a
+    /// write the two differ: an object the registry has let go answers its
+    /// row here until the holder's own entry leaves.
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn row_standing(&self, object: &Arc<dyn Worker>) -> Option<WorkerId> {
+        self.held.read().by_object.get(&place_of(object)).copied()
     }
 
     /// The registry's id of the object that stands for `row`.
@@ -730,15 +903,12 @@ impl<G: Generation> Objects<G> {
 
     /// The object that stands for the row `row`, owned; `None` for a row
     /// the holder holds no object for. Asked of the worker a request's end
-    /// names, which may have left since its decision. One read of the
+    /// names, which may have left since its decision, and by a lay in the
+    /// standing object's place. One read of the
     /// entry under its read lock, one lookup by the row's id, a leaf: the
     /// caller may hold a turn of the leases' files. The lock is let go
     /// before the answer returns, so nothing is asked of the object under
     /// it.
-    #[cfg_attr(
-        not(any(test, feature = "controller")),
-        expect(dead_code, reason = "a controller's word to its engine asks it")
-    )]
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
         let held = self.held.read();
         held.objects
@@ -756,7 +926,20 @@ impl<G: Generation> Objects<G> {
         self.len() == 0
     }
 
-    /// A cut's rows, whole: the objects of rows that went are dropped
+    /// The rows a cut of `rows` drops, by the objects that stand: the id
+    /// of each row that holds an object and that the cut does not name.
+    /// It is the one list of a cut's dropped rows. The store's entry is
+    /// handed their rows by it, and [`Self::reconcile`] ends their objects
+    /// by it.
+    fn dropped_by(&self, rows: &[WorkerRow]) -> Vec<WorkerId> {
+        let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
+        let held = self.held.read();
+        let gone = held.objects.keys().filter(|id| !stand.contains(id));
+        gone.copied().collect()
+    }
+
+    /// A cut's rows, whole: the objects of rows that went (`gone`, by
+    /// [`Self::dropped_by`]) are dropped
     /// first, each leaving its URL to a later incarnation's, then every row
     /// its object does not state as it stands is laid again. No
     /// revision held is trusted alone here: in another history, a row
@@ -764,16 +947,7 @@ impl<G: Generation> Objects<G> {
     /// facts. The facts are compared beside it, read back off the object. A row that
     /// stands so may still be another life, made by another or admitted at
     /// another time: its object stays, and its entry is stated again.
-    fn reconcile(&self, store: &MemoryStore, rows: &[WorkerRow]) {
-        let stand: HashSet<WorkerId> = rows.iter().map(|row| row.id).collect();
-        let gone: Vec<WorkerId> = self
-            .held
-            .read()
-            .objects
-            .keys()
-            .filter(|id| !stand.contains(id))
-            .copied()
-            .collect();
+    fn reconcile(&self, rows: &[WorkerRow], gone: Vec<WorkerId>) {
         for id in gone {
             self.end(id);
         }
@@ -782,11 +956,8 @@ impl<G: Generation> Objects<G> {
                 if self.remade(row) {
                     self.restate(row);
                 }
-                // The store may have given the row a new place in its
-                // counts, which holds no count yet: a lay hands its own.
-                self.counted(store, row.id);
             } else {
-                self.lay(store, row);
+                self.lay(row);
             }
         }
     }
@@ -804,12 +975,17 @@ impl<G: Generation> Objects<G> {
         })
     }
 
-    /// Whether the entry kept for `row` names another maker of the row, or
-    /// another time it was admitted at, than the row states.
+    /// Whether the entry kept for `row` names another maker of the row,
+    /// another time it was admitted at, or other models as stated, than
+    /// the row states. Models set on the object since its build can read
+    /// back as the row's while the entry keeps the ones its own row
+    /// stated.
     fn remade(&self, row: &WorkerRow) -> bool {
         let held = self.held.read();
         held.objects.get(&row.id).is_some_and(|(_, laid)| {
-            laid.remainder.maker != row.maker || laid.remainder.admitted_at != row.admitted_at
+            laid.remainder.maker != row.maker
+                || laid.remainder.admitted_at != row.admitted_at
+                || *laid.remainder.models != *row.facts.models
         })
     }
 
@@ -828,9 +1004,17 @@ impl<G: Generation> Objects<G> {
     /// Read the row's told status under the lock the health adapter
     /// writes under. The object's entry must still name that row and its
     /// current revision. The registry writes the status it is handed and
-    /// tells it.
-    #[inline(never)]
+    /// tells it. The status is dated as one a move brought
+    /// ([`Since::follow`]).
     fn copy_status(&self, store: &MemoryStore, row: WorkerId) {
+        self.copy_status_dated(store, row, Since::follow);
+    }
+
+    /// [`Self::copy_status`], with how the status is dated behind the
+    /// write: [`Since::follow`] for one told status, [`Since::anew`] for a
+    /// row of a cut laid whole.
+    #[inline(never)]
+    fn copy_status_dated(&self, store: &MemoryStore, row: WorkerId, dating: Dating) {
         let Some(id) = self.object(row) else {
             return;
         };
@@ -846,8 +1030,49 @@ impl<G: Generation> Objects<G> {
             // promotion. A status that stands writes nothing.
             ((), next)
         };
-        self.registry
-            .apply_if_revision(&id, object.revision(), write);
+        let revision = object.revision();
+        // A status the copy moved stands from here: the word is dated
+        // behind the registry's write.
+        if self
+            .registry
+            .apply_if_revision(&id, revision, write)
+            .is_some()
+        {
+            self.date_status(&id, revision, dating);
+        }
+    }
+
+    /// Date the status of the object under `id`, behind a status write of
+    /// the holder: under the object's mutation lock, with the status it
+    /// holds there. The instant is read behind the move: a word is never
+    /// dated ahead of the status it names. The registry is told no status
+    /// here and tells no event.
+    ///
+    /// `dating` is [`Since::follow`] behind every write but a cut's.
+    /// Where the object's word names the status already nothing moved,
+    /// and the time that stood stands on. So a write that left the status
+    /// as it stood dates nothing, and neither does a move that was taken
+    /// back. Behind a cut laid whole it is [`Since::anew`]: the status
+    /// stands from the lay.
+    ///
+    /// Every status the holder writes or tells passes
+    /// [`Self::status_under`] or [`Self::copy_status`], and each dates the
+    /// word here. A status another writer moves is dated at the holder's
+    /// next write of that object: until then the word names another
+    /// status, and a reader is told no time.
+    fn date_status(&self, id: &ObjectId, revision: u64, dating: Dating) {
+        let since = {
+            let held = self.held.read();
+            held.rows.get(id).map(|laid| Arc::clone(&laid.since))
+        };
+        let Some(since) = since else {
+            return;
+        };
+        let date = |object: &Arc<dyn Worker>| {
+            dating(&since, object.status(), Instant::now());
+            ((), None)
+        };
+        self.registry.apply_if_revision(id, revision, date);
     }
 
     /// Drop the object held for the row `id`, where one is.
@@ -861,8 +1086,8 @@ impl<G: Generation> Objects<G> {
     }
 
     /// Lay `row`'s object: one built from the row.
-    fn lay(&self, store: &MemoryStore, row: &WorkerRow) {
-        self.put(store, row, self.build(row));
+    fn lay(&self, row: &WorkerRow) {
+        self.put(row, self.build(row));
     }
 
     /// State the entry of the object that stands for `row` again, from the
@@ -870,29 +1095,107 @@ impl<G: Generation> Objects<G> {
     /// row's facts and revision to be the ones its object states
     /// ([`Self::stands`]), so nothing a generation's lists, pair classes or
     /// encode columns are derived from moves here, and the registry is not
-    /// written.
+    /// written. The object stays, and its count with it.
     fn restate(&self, row: &WorkerRow) {
         let held = &mut *self.held.write();
         let standing = held.objects.get(&row.id);
-        let standing = standing.map(|(id, laid)| (id.clone(), Arc::clone(&laid.object)));
-        let Some((id, object)) = standing else {
+        let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
             return;
         };
         let remainder = Arc::new(RowRemainder::of(row));
-        held.replace(row.id, Some((id, Laid { remainder, object })));
+        let laid = Laid {
+            remainder,
+            ..standing
+        };
+        held.replace(row.id, Some((id, laid)));
         held.state(row);
+    }
+
+    /// Build the object of `row` for a lay that writes no row, where
+    /// `row` was read back off the object the holder holds for it. The
+    /// object is built of the labels its standing object was built of,
+    /// and shares that object's KV transfer engine state, as a worker's
+    /// metadata update shares it
+    /// ([`BasicWorker::share_kv_engine_state`]).
+    ///
+    /// The row read back states the id in force among its labels. An
+    /// object built of those labels would hold an id a health loop read
+    /// again as the one it was built with: the tell behind the next
+    /// probe that passes would find nothing to write
+    /// ([`Self::tell_engine_id`]), and the table, the journal and every
+    /// follower would keep the old id. Built of its standing object's
+    /// labels, it leaves the tell owed.
+    ///
+    /// The shared state is the id in force and the mark of a re-read
+    /// that did not complete. So a re-read still owed is made at the
+    /// next probe, and an id a probe of the standing object reads behind
+    /// the lay reaches the object laid in its place.
+    fn build_again(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        let standing = self.object_of(row.id);
+        let standing = standing
+            .as_deref()
+            .and_then(|object| object.as_any().downcast_ref::<BasicWorker>());
+        let Some(standing) = standing else {
+            return self.build(row);
+        };
+        let mut object = self.built(&as_built(row, standing));
+        object.share_kv_engine_state(standing);
+        Arc::new(object)
+    }
+
+    /// Build the object of `row` for a write that changes the row in
+    /// place: the object takes the place of the one the holder holds for
+    /// the row, and keeps that object's KV transfer engine state.
+    ///
+    /// The mark of a re-read that did not complete crosses the write: the
+    /// re-read is owed to the engine, whatever the row states. Where the
+    /// row states the id in force on the standing object, the object
+    /// shares that object's state, as a lay that writes no row shares it
+    /// ([`Self::build_again`]): an id a probe of the standing object reads
+    /// behind the lay reaches the object laid, and the tell behind the
+    /// next probe that passes writes the row with it. A patch states that
+    /// id, read back off the object, and so does a registration that is
+    /// silent of it at a door.
+    ///
+    /// Where the row states another id, or none, its writer's word stands.
+    /// The object holds the row's id in a state of its own, with the mark
+    /// as it stands at the lay: its next probe that passes reads the
+    /// engine again, and the tell writes what that read finds.
+    fn build_in_place(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        let standing = self.object_of(row.id);
+        let standing = standing
+            .as_deref()
+            .and_then(|object| object.as_any().downcast_ref::<BasicWorker>());
+        let Some(standing) = standing else {
+            return self.build(row);
+        };
+        let mut object = self.built(row);
+        let in_force = standing.kv_engine_id().filter(|id| !id.is_empty());
+        if object.kv_engine_id() == in_force {
+            object.share_kv_engine_state(standing);
+        } else {
+            object.set_kv_engine_id_confirmed(standing.kv_engine_id_confirmed());
+        }
+        Arc::new(object)
     }
 
     /// Build `row`'s object from its facts, with what the host handed the
     /// holder for it.
     fn build(&self, row: &WorkerRow) -> Arc<dyn Worker> {
+        Arc::new(self.built(row))
+    }
+
+    /// [`Self::build`]'s object ahead of its place behind a shared
+    /// handle: a lay that shares a standing object's state writes it
+    /// there ([`Self::build_again`]).
+    fn built(&self, row: &WorkerRow) -> BasicWorker {
         // A row one gateway alone reaches is built unchecked where the
         // host asked for it: nothing here can dial its worker.
         let reached = !self.host_local_unchecked || row.facts.reachable_from == Reachability::Any;
         let mut worker = if reached {
-            builder(row)
+            builder(row, &self.model_aliases)
         } else {
-            unchecked(row)
+            unchecked(row, &self.model_aliases)
         };
         // The thresholds the host's own monitor judges the object by: the
         // row's own, each over the host's default for its signal. An
@@ -912,26 +1215,30 @@ impl<G: Generation> Objects<G> {
             worker = worker.engine_connector(Arc::clone(connector));
         }
         // What the host handed the holder for the rows its own discovery
-        // made: its found credential, and the clients such a worker is
-        // dialed with. A row of any other maker takes neither. A row
-        // states no pool and no HTTP version of its own.
-        if matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY) {
-            if let Some(credential) = &self.found {
-                worker = worker.api_key(credential.clone());
-            }
-            if let Some(clients) = &self.found_clients {
-                match clients.get(&HttpPoolConfig::default(), false) {
-                    Ok(client) => worker = worker.http_client(client),
-                    Err(reason) => warn!(
-                        worker = ?row.id,
-                        reason,
-                        "the HTTP client of a found worker was not built: its object dials with \
-                         the worker crate's own"
-                    ),
-                }
+        // made: its found credential. A row of any other maker takes none.
+        let found = matches!(&row.maker, Registrant::Provider(by) if by.provider() == DISCOVERY);
+        if let Some(credential) = self.found.as_ref().filter(|_| found) {
+            worker = worker.api_key(credential.clone());
+        }
+        // The one cache the object's HTTP client comes from: the found
+        // clients for a row the host's own discovery made, where the host
+        // handed them, else the host's own where the row dials over HTTP. A
+        // row states no pool and no HTTP version of its own.
+        let found_clients = self.found_clients.as_ref().filter(|_| found);
+        let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
+        if let Some(clients) = found_clients.or_else(host_clients) {
+            match clients.get(&HttpPoolConfig::default(), false) {
+                Ok(client) => worker = worker.http_client(client),
+                Err(reason) if found_clients.is_some() => warn!(
+                    worker = ?row.id,
+                    reason,
+                    "the HTTP client of a found worker was not built: its object dials with \
+                     the worker crate's own"
+                ),
+                Err(reason) => say_no_host_client(&reason),
             }
         }
-        Arc::new(worker.build())
+        worker.build()
     }
 
     /// Put `object` in the registry as `row`'s: registered under a new id
@@ -946,7 +1253,29 @@ impl<G: Generation> Objects<G> {
     /// again under another address lays its rows in order: the first's
     /// object ends, and the last stands until a later row of the cut takes
     /// its address.
-    fn put(&self, store: &MemoryStore, row: &WorkerRow, object: Arc<dyn Worker>) {
+    ///
+    /// The entry keeps the handle of the object's count beside it
+    /// ([`host_count::of`]). An object laid in another's place counts on a
+    /// running state of its own until the registry's write hands it the
+    /// standing object's: a lease booked on it ahead of that write would
+    /// lose its step there. So the entry answers the standing object's
+    /// count until that write returned, and the object's own behind it.
+    /// The standing object is the one the holder laid, or one another
+    /// writer left under the URL: the registry names that one. An object
+    /// under a new id answers its own at once. Where the registry's write
+    /// unwinds, the entry keeps the standing object's count. Where the
+    /// registry says it did not hand the running state on (its warning
+    /// line), a lease booked between the two writes stays on the standing
+    /// object's count for its life.
+    fn put(&self, row: &WorkerRow, object: Arc<dyn Worker>) {
+        self.put_beside(row, object, RowRemainder::of(row));
+    }
+
+    /// [`Self::put`] with what the entry keeps beside the object handed
+    /// in: `beside`. A put behind a write of the row states it of that
+    /// row. A lay that writes no row hands the standing entry's own
+    /// statement of the models ([`Self::state_overload_switch`]).
+    fn put_beside(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
         // The id first, then the entry, then the registry's write: its
         // event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
@@ -961,26 +1290,61 @@ impl<G: Generation> Objects<G> {
         if self.object(row.id).is_some_and(|own| own != id) {
             self.end(row.id);
         }
+        // The word of the status's time: the standing object's where this
+        // one is laid in its place, and a new one from the status the
+        // object was built in where the row is laid first.
+        let since = {
+            let entries = self.held.read();
+            entries
+                .rows
+                .get(&id)
+                .map(|standing| &standing.since)
+                .cloned()
+        };
+        let since = since.unwrap_or_else(|| Arc::new(Since::new(object.status(), Instant::now())));
+        let laid = Laid {
+            remainder: Arc::new(beside),
+            object: Arc::clone(&object),
+            count: host_count::of(&object),
+            since,
+        };
+        // An object another writer left under the URL: the holder holds no
+        // entry for it, and the registry's write replaces it all the same.
+        // The registry is asked for it ahead of the entries' lock.
+        let left = if self.standing(&id).is_some() {
+            None
+        } else {
+            self.registry.get(&id).as_ref().map(host_count::of)
+        };
         let standing = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its
             // standing object dials.
             entries.state(row);
-            let laid = Laid {
-                remainder: Arc::new(RowRemainder::of(row)),
+            // The object the registry's write replaces is the one that
+            // stands under the id: its count answers until that write.
+            let count = entries.rows.get(&id).map(|standing| &standing.count);
+            let first = Laid {
+                remainder: Arc::clone(&laid.remainder),
                 object: Arc::clone(&object),
+                count: Arc::clone(count.or(left.as_ref()).unwrap_or(&laid.count)),
+                since: Arc::clone(&laid.since),
             };
-            let standing = entries.replace(row.id, Some((id, laid)));
-            standing.map(|standing| standing.object)
+            entries.replace(row.id, Some((id.clone(), first)))
         };
         self.registry.register_or_replace(Arc::clone(&object));
-        if let Some(standing) = standing {
-            self.release_verdict(&standing, &object);
+        // The status the object stands in behind the registry's write: the
+        // one it was built in, or the one it took from an object it was
+        // laid in the place of. A word that names another is dated here.
+        self.date_status(&id, object.revision(), Since::follow);
+        if let Some(standing) = &standing {
+            self.release_verdict(&standing.object, &object);
         }
-        // Behind the registry's write: an object laid in another's place
-        // takes the standing object's running state there, and with it the
-        // leases the store counted on that object.
-        self.counted(store, row.id);
+        if standing.is_some() || left.is_some() {
+            // Behind the registry's write the object counts on the running
+            // state it took there: the entry answers its own count.
+            self.held.write().replace(row.id, Some((id, laid)));
+        }
     }
 
     /// Release the overload verdict `laid` took over from `standing`, the
@@ -1137,6 +1501,50 @@ impl Objects<Members> {
     )]
     pub(crate) fn reach<'a>(&self, generation: &'a Members, role: Role) -> &'a ListReach {
         generation.reach(role, |members| self.fixed_facts(members))
+    }
+
+    /// How many of the holder's rows name an engine family, and how many
+    /// a zone, that `lists` do not hold: `engines`, then `zones`. A family
+    /// is a row's runtime name as the holder reads it ([`runtime`]), so
+    /// the spellings it knows of one runtime are one family. Lists that
+    /// name no family and no zone leave no row outside them, and no row is
+    /// read under them.
+    ///
+    /// Counted where it is read, at a scrape, with no turn taken and no
+    /// lock of the store. The read lock of the holder's own table is held
+    /// for one hold of each row ([`Self::every_remainder`]), and the names
+    /// are read behind it.
+    #[cfg(feature = "controller")]
+    pub(crate) fn outside(&self, lists: &ViewLists) -> [u32; 2] {
+        let mut outside = [0_u32; 2];
+        if !lists.names_a_family_or_zone() {
+            return outside;
+        }
+        let names_a_family = lists.names_a_family();
+        for row in self.every_remainder() {
+            let family = if names_a_family {
+                runtime(&row.engine_kind)
+            } else {
+                ""
+            };
+            let (engine, zone) = lists.outside(family, row.zone.as_deref());
+            for (count, out) in outside.iter_mut().zip([engine, zone]) {
+                *count += u32::from(out);
+            }
+        }
+        outside
+    }
+
+    /// A hold of every row's remainder, taken under the read lock of the
+    /// holder's table: one count a row, and no name is read there. A
+    /// writer of a row waits for these holds. So does a decision's read
+    /// of the table that comes behind that writer: the lock lets no
+    /// reader pass a writer that waits.
+    #[cfg(feature = "controller")]
+    pub(crate) fn every_remainder(&self) -> Vec<Arc<RowRemainder>> {
+        let held = self.held.read();
+        let rows = held.objects.values();
+        rows.map(|(_, laid)| Arc::clone(&laid.remainder)).collect()
     }
 
     /// How many members were left out of the lists so far: a worker

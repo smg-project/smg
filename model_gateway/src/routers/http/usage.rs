@@ -1,0 +1,599 @@
+//! Worker-reported token usage extraction and per-tenant Prometheus metric
+//! recording for the HTTP router across buffered JSON and streamed SSE
+//! responses on `/v1/chat/completions`, `/v1/responses`, and `/v1/messages`.
+
+use std::sync::Arc;
+
+use axum::response::Response;
+use openai_protocol::event_types::ResponseEvent;
+use serde::Deserialize;
+use serde_json::{value::RawValue, Map, Value};
+
+use crate::observability::metrics::{metrics_labels, Metrics};
+
+#[derive(Deserialize)]
+struct UsageOnly<'a> {
+    #[serde(borrow)]
+    usage: Option<&'a RawValue>,
+}
+
+pub(crate) const CHAT_COMPLETIONS_ROUTE: &str = "/v1/chat/completions";
+pub(crate) const RESPONSES_ROUTE: &str = "/v1/responses";
+pub(crate) const MESSAGES_ROUTE: &str = "/v1/messages";
+
+/// Bound buffered SSE line/event bytes so an oversized frame cannot bloat
+/// memory while passive usage sniffing runs on a stream.
+const MAX_SSE_USAGE_EVENT_BYTES: usize = 1 << 20;
+
+/// Whether `route` is covered by HTTP per-tenant usage extraction.
+pub(crate) fn is_usage_route(route: &str) -> bool {
+    matches!(
+        route,
+        CHAT_COMPLETIONS_ROUTE | RESPONSES_ROUTE | MESSAGES_ROUTE
+    )
+}
+
+/// Normalized worker-reported token counts for a single response.
+///
+/// `cached_tokens` and `cache_write_tokens` are subsets of `input_tokens`,
+/// matching `smg_router_tokens_total`. `None` distinguishes an unreported or
+/// protocol-unsupported field from an explicit `0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReportedUsage {
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) cached_tokens: Option<u64>,
+    pub(crate) cache_write_tokens: Option<u64>,
+}
+
+/// Final token-usage accounting verdict for a selected HTTP response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageOutcome {
+    Reported(ReportedUsage),
+    Unreported,
+    Interrupted,
+}
+
+/// Authenticated tenant and route metadata for recording a response's usage.
+#[derive(Debug, Clone)]
+pub(crate) struct TenantUsageTarget {
+    tenant_id: Arc<str>,
+    model: String,
+    route: &'static str,
+    endpoint: &'static str,
+}
+
+impl TenantUsageTarget {
+    pub(crate) fn new(
+        tenant_id: Arc<str>,
+        model: impl Into<String>,
+        route: &'static str,
+        endpoint: &'static str,
+    ) -> Self {
+        Self {
+            tenant_id,
+            model: model.into(),
+            route,
+            endpoint,
+        }
+    }
+
+    pub(crate) fn route(&self) -> &'static str {
+        self.route
+    }
+
+    pub(crate) fn record_buffered(&self, body: &[u8]) {
+        let outcome = match extract_buffered_usage(self.route, body) {
+            Some(reported) => UsageOutcome::Reported(reported),
+            None => UsageOutcome::Unreported,
+        };
+        self.record(outcome);
+    }
+
+    pub(crate) fn record(&self, outcome: UsageOutcome) {
+        let outcome_label = match outcome {
+            UsageOutcome::Reported(usage) => {
+                Metrics::record_tenant_tokens(
+                    &self.tenant_id,
+                    &self.model,
+                    self.endpoint,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_tokens,
+                    usage.cache_write_tokens,
+                );
+                metrics_labels::USAGE_OUTCOME_REPORTED
+            }
+            UsageOutcome::Unreported => metrics_labels::USAGE_OUTCOME_UNREPORTED,
+            UsageOutcome::Interrupted => metrics_labels::USAGE_OUTCOME_INTERRUPTED,
+        };
+        Metrics::record_tenant_usage_outcome(
+            &self.tenant_id,
+            &self.model,
+            self.endpoint,
+            outcome_label,
+        );
+    }
+}
+
+/// Response extension carried by the error answer to a buffered body whose
+/// read failed after a successful head. The outcome is recorded only where
+/// that answer is the request's final one, so a retried attempt drops it
+/// unrecorded.
+#[derive(Clone)]
+pub(crate) struct InterruptedUsage(TenantUsageTarget);
+
+impl InterruptedUsage {
+    pub(crate) fn mark(response: &mut Response, target: TenantUsageTarget) {
+        response.extensions_mut().insert(Self(target));
+    }
+
+    /// Record `interrupted` for a final answer that carries the mark.
+    pub(crate) fn record_final(response: &mut Response) {
+        if let Some(Self(target)) = response.extensions_mut().remove::<Self>() {
+            target.record(UsageOutcome::Interrupted);
+        }
+    }
+}
+
+/// Extract worker-reported usage from a buffered JSON response body.
+pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<ReportedUsage> {
+    if !is_usage_route(route) {
+        return None;
+    }
+
+    let raw_usage = serde_json::from_slice::<UsageOnly<'_>>(body).ok()?.usage?;
+    let usage: Value = serde_json::from_str(raw_usage.get()).ok()?;
+    parse_route_usage(route, &usage)
+}
+
+fn parse_route_usage(route: &str, usage: &Value) -> Option<ReportedUsage> {
+    let map = usage.as_object()?;
+    match route {
+        CHAT_COMPLETIONS_ROUTE => parse_openai_usage(
+            map,
+            "prompt_tokens",
+            "completion_tokens",
+            "prompt_tokens_details",
+        ),
+        RESPONSES_ROUTE => {
+            parse_openai_usage(map, "input_tokens", "output_tokens", "input_tokens_details")
+        }
+        MESSAGES_ROUTE => parse_messages_usage(map),
+        _ => None,
+    }
+}
+
+fn parse_openai_usage(
+    usage: &Map<String, Value>,
+    input_key: &str,
+    output_key: &str,
+    details_key: &str,
+) -> Option<ReportedUsage> {
+    let input_tokens = usage.get(input_key)?.as_u64()?;
+    let output_tokens = usage.get(output_key)?.as_u64()?;
+    let cached_tokens = optional_nested_u64(usage, details_key, "cached_tokens")?
+        .map(|cached| cached.min(input_tokens));
+    Some(ReportedUsage {
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        cache_write_tokens: None,
+    })
+}
+
+fn parse_messages_usage(usage: &Map<String, Value>) -> Option<ReportedUsage> {
+    let raw_input = usage.get("input_tokens")?.as_u64()?;
+    let output_tokens = usage.get("output_tokens")?.as_u64()?;
+    let cache_read = optional_u64(usage, "cache_read_input_tokens")?;
+    let cache_write = optional_u64(usage, "cache_creation_input_tokens")?;
+    let input_tokens = raw_input
+        .checked_add(cache_read.unwrap_or(0))?
+        .checked_add(cache_write.unwrap_or(0))?;
+    Some(ReportedUsage {
+        input_tokens,
+        output_tokens,
+        cached_tokens: cache_read,
+        cache_write_tokens: cache_write,
+    })
+}
+
+fn optional_nested_u64(
+    map: &Map<String, Value>,
+    nested_key: &str,
+    field_key: &str,
+) -> Option<Option<u64>> {
+    match map.get(nested_key) {
+        None | Some(Value::Null) => Some(None),
+        Some(Value::Object(details)) => optional_u64(details, field_key),
+        Some(_) => None,
+    }
+}
+
+fn optional_u64(map: &Map<String, Value>, key: &str) -> Option<Option<u64>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => value.as_u64().map(Some),
+    }
+}
+
+/// Incremental SSE scanner that extracts final worker-reported usage without
+/// allocating JSON trees on normal token-delta frames.
+pub(crate) struct SseUsageTracker {
+    route: &'static str,
+    line_buf: Vec<u8>,
+    event_data: Vec<u8>,
+    skip_line: bool,
+    skip_event: bool,
+    /// The previous chunk ended on CR: a leading LF completes that CRLF.
+    after_cr: bool,
+    latest: Option<ReportedUsage>,
+    messages: MessagesStreamState,
+}
+
+#[derive(Default)]
+struct MessagesStreamState {
+    saw_start: bool,
+    saw_delta: bool,
+    saw_stop: bool,
+    invalid: bool,
+    raw_input: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+}
+
+impl MessagesStreamState {
+    fn apply_usage(&mut self, usage: &Value, require_input: bool) {
+        let Some(map) = usage.as_object() else {
+            self.invalid = true;
+            return;
+        };
+        let input = optional_u64(map, "input_tokens");
+        let output = optional_u64(map, "output_tokens");
+        let cache_read = optional_u64(map, "cache_read_input_tokens");
+        let cache_write = optional_u64(map, "cache_creation_input_tokens");
+
+        let (Some(input), Some(output), Some(cache_read), Some(cache_write)) =
+            (input, output, cache_read, cache_write)
+        else {
+            self.invalid = true;
+            return;
+        };
+
+        if require_input && input.is_none() {
+            self.invalid = true;
+            return;
+        }
+        if let Some(n) = input {
+            self.raw_input = Some(n);
+        }
+        if let Some(n) = output {
+            self.output_tokens = Some(n);
+        }
+        if let Some(n) = cache_read {
+            self.cache_read = Some(n);
+        }
+        if let Some(n) = cache_write {
+            self.cache_write = Some(n);
+        }
+    }
+
+    fn finish(self) -> Option<ReportedUsage> {
+        if self.invalid || !self.saw_start || !(self.saw_delta || self.saw_stop) {
+            return None;
+        }
+        let raw_input = self.raw_input?;
+        let output_tokens = self.output_tokens?;
+        let input_tokens = raw_input
+            .checked_add(self.cache_read.unwrap_or(0))?
+            .checked_add(self.cache_write.unwrap_or(0))?;
+        Some(ReportedUsage {
+            input_tokens,
+            output_tokens,
+            cached_tokens: self.cache_read,
+            cache_write_tokens: self.cache_write,
+        })
+    }
+}
+
+impl SseUsageTracker {
+    pub(crate) fn new(route: &'static str) -> Self {
+        Self {
+            route,
+            line_buf: Vec::new(),
+            event_data: Vec::new(),
+            skip_line: false,
+            skip_event: false,
+            after_cr: false,
+            latest: None,
+            messages: MessagesStreamState::default(),
+        }
+    }
+
+    /// Feed a body chunk. Lines end at CR, LF, or CRLF; a CRLF split across
+    /// chunks is one line end.
+    ///
+    /// A line that lies whole in the chunk is read where it lies, and so is
+    /// an event of one `data:` line that ends in the same chunk: only a line
+    /// or an event that a chunk end cuts is copied into a buffer.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        let mut rest = chunk;
+        if self.after_cr && !rest.is_empty() {
+            self.after_cr = false;
+            rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+        }
+        // The open event's only `data:` payload so far, lent by `chunk`.
+        let mut pending: Option<&[u8]> = None;
+        while let Some(end) = memchr::memchr2(b'\n', b'\r', rest) {
+            let line = &rest[..end];
+            if self.skip_line || !self.line_buf.is_empty() {
+                // The line began in an earlier chunk.
+                self.push_line_bytes(line);
+                self.finish_line();
+            } else if line.len() > MAX_SSE_USAGE_EVENT_BYTES {
+                pending = None;
+                self.skip_event = true;
+                self.event_data.clear();
+            } else {
+                self.finish_whole_line(line, &mut pending);
+            }
+            let is_cr = rest[end] == b'\r';
+            rest = &rest[end + 1..];
+            if is_cr {
+                if rest.is_empty() {
+                    self.after_cr = true;
+                } else {
+                    rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+                }
+            }
+        }
+        if let Some(payload) = pending {
+            self.event_data.extend_from_slice(payload);
+        }
+        self.push_line_bytes(rest);
+    }
+
+    /// The outcome of a stream that ended cleanly. A trailing line or event
+    /// without its terminating blank line is discarded, as SSE requires.
+    pub(crate) fn finish_clean(self) -> UsageOutcome {
+        let reported = match self.route {
+            MESSAGES_ROUTE => self.messages.finish(),
+            CHAT_COMPLETIONS_ROUTE | RESPONSES_ROUTE => self.latest,
+            _ => None,
+        };
+        match reported {
+            Some(usage) => UsageOutcome::Reported(usage),
+            None => UsageOutcome::Unreported,
+        }
+    }
+
+    fn push_line_bytes(&mut self, bytes: &[u8]) {
+        if self.skip_line || bytes.is_empty() {
+            return;
+        }
+        if self.line_buf.len().saturating_add(bytes.len()) > MAX_SSE_USAGE_EVENT_BYTES {
+            self.line_buf.clear();
+            self.skip_line = true;
+            return;
+        }
+        self.line_buf.extend_from_slice(bytes);
+    }
+
+    /// The end of a line that began in an earlier chunk.
+    fn finish_line(&mut self) {
+        if self.skip_line {
+            self.skip_line = false;
+            self.skip_event = true;
+            self.event_data.clear();
+            return;
+        }
+        let line = self.line_buf.as_slice();
+        if line.is_empty() {
+            self.flush_event(None);
+        } else if !self.skip_event {
+            if let Some(after_colon) = line.strip_prefix(b"data:") {
+                let payload = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
+                Self::join_data(&mut self.event_data, &mut self.skip_event, payload);
+            }
+        }
+        self.line_buf.clear();
+    }
+
+    /// The end of a line that lies whole in the chunk. `pending` is the
+    /// payload of the open event's only `data:` line while the chunk still
+    /// lends it: an event that ends there is read in place.
+    fn finish_whole_line<'a>(&mut self, line: &'a [u8], pending: &mut Option<&'a [u8]>) {
+        if line.is_empty() {
+            self.flush_event(pending.take());
+        } else if !self.skip_event {
+            if let Some(after_colon) = line.strip_prefix(b"data:") {
+                let payload = after_colon.strip_prefix(b" ").unwrap_or(after_colon);
+                if pending.is_none() && self.event_data.is_empty() {
+                    if !payload.is_empty() {
+                        *pending = Some(payload);
+                    }
+                    return;
+                }
+                if let Some(first) = pending.take() {
+                    self.event_data.extend_from_slice(first);
+                }
+                Self::join_data(&mut self.event_data, &mut self.skip_event, payload);
+            }
+        }
+    }
+
+    /// Append one `data:` payload to the open event, its lines joined by LF.
+    fn join_data(event_data: &mut Vec<u8>, skip_event: &mut bool, payload: &[u8]) {
+        let extra = usize::from(!event_data.is_empty()) + payload.len();
+        if event_data.len().saturating_add(extra) > MAX_SSE_USAGE_EVENT_BYTES {
+            event_data.clear();
+            *skip_event = true;
+        } else {
+            if !event_data.is_empty() {
+                event_data.push(b'\n');
+            }
+            event_data.extend_from_slice(payload);
+        }
+    }
+
+    /// The blank line that ends an event. Its data is `lent` where the
+    /// event was one `data:` line its chunk still lends, else the buffer.
+    fn flush_event(&mut self, lent: Option<&[u8]>) {
+        if self.skip_event {
+            self.skip_event = false;
+            self.event_data.clear();
+            return;
+        }
+        let data = lent.unwrap_or(&self.event_data);
+        if data.is_empty() {
+            return;
+        }
+        Self::process_event(self.route, &mut self.latest, &mut self.messages, data);
+        self.event_data.clear();
+    }
+
+    /// Read one event's data, wherever it lies, into the fields it reports to.
+    fn process_event(
+        route: &'static str,
+        latest: &mut Option<ReportedUsage>,
+        messages: &mut MessagesStreamState,
+        data: &[u8],
+    ) {
+        if data == b"[DONE]" {
+            return;
+        }
+        let has_usage = memchr::memmem::find(data, b"usage").is_some();
+        match route {
+            CHAT_COMPLETIONS_ROUTE => {
+                if !has_usage {
+                    return;
+                }
+                let Ok(frame) = serde_json::from_slice::<UsageOnly<'_>>(data) else {
+                    return;
+                };
+                let Some(raw_usage) = frame.usage else {
+                    return;
+                };
+                if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
+                    if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
+                        *latest = Some(parsed);
+                    }
+                }
+            }
+            RESPONSES_ROUTE => {
+                if !has_usage {
+                    return;
+                }
+                #[derive(Deserialize)]
+                struct ResponseFrame<'a> {
+                    #[serde(rename = "type")]
+                    event_type: Option<&'a str>,
+                    #[serde(borrow)]
+                    response: Option<&'a RawValue>,
+                }
+                let Ok(frame) = serde_json::from_slice::<ResponseFrame<'_>>(data) else {
+                    return;
+                };
+                if !matches!(
+                    frame.event_type,
+                    Some(ResponseEvent::COMPLETED | ResponseEvent::INCOMPLETE)
+                ) {
+                    return;
+                }
+                let Some(raw_response) = frame.response else {
+                    return;
+                };
+                let Ok(resp) = serde_json::from_str::<UsageOnly<'_>>(raw_response.get()) else {
+                    return;
+                };
+                let Some(raw_usage) = resp.usage else {
+                    return;
+                };
+                if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
+                    if let Some(parsed) = parse_route_usage(RESPONSES_ROUTE, &usage) {
+                        *latest = Some(parsed);
+                    }
+                }
+            }
+            MESSAGES_ROUTE => {
+                if !has_usage && memchr::memmem::find(data, b"message_stop").is_none() {
+                    return;
+                }
+                #[derive(Deserialize)]
+                struct MessagesFrame<'a> {
+                    #[serde(rename = "type")]
+                    event_type: Option<&'a str>,
+                    #[serde(borrow)]
+                    message: Option<&'a RawValue>,
+                    #[serde(borrow)]
+                    usage: Option<&'a RawValue>,
+                }
+                let Ok(frame) = serde_json::from_slice::<MessagesFrame<'_>>(data) else {
+                    return;
+                };
+                match frame.event_type {
+                    Some("message_start") => {
+                        let Some(raw_message) = frame.message else {
+                            return;
+                        };
+                        let Ok(msg) = serde_json::from_str::<UsageOnly<'_>>(raw_message.get())
+                        else {
+                            return;
+                        };
+                        let Some(raw_usage) = msg.usage else {
+                            return;
+                        };
+                        if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
+                            messages.saw_start = true;
+                            messages.apply_usage(&usage, true);
+                        }
+                    }
+                    Some("message_delta") => {
+                        let Some(raw_usage) = frame.usage else {
+                            return;
+                        };
+                        if let Ok(usage) = serde_json::from_str::<Value>(raw_usage.get()) {
+                            messages.saw_delta = true;
+                            messages.apply_usage(&usage, false);
+                        }
+                    }
+                    Some("message_stop") => {
+                        messages.saw_stop = true;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Streaming usage observer owned by `stream_relay::Relay`.
+pub(crate) struct StreamUsageObserver {
+    target: TenantUsageTarget,
+    tracker: SseUsageTracker,
+}
+
+impl StreamUsageObserver {
+    pub(crate) fn new(target: TenantUsageTarget) -> Self {
+        let tracker = SseUsageTracker::new(target.route());
+        Self { target, tracker }
+    }
+
+    pub(crate) fn feed(&mut self, chunk: &[u8]) {
+        self.tracker.feed(chunk);
+    }
+
+    pub(crate) fn finish_clean(self) {
+        self.target.record(self.tracker.finish_clean());
+    }
+
+    pub(crate) fn finish_interrupted(self) {
+        self.target.record(UsageOutcome::Interrupted);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/usage/tests.rs"]
+mod tests;

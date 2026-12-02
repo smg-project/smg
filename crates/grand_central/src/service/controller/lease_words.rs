@@ -84,9 +84,11 @@ use crate::{
 /// worker, and an end once a side the lease held live, the frame's side
 /// or with none every side.
 ///
-/// So the dispatch of a single request its sessions rule keeps from the
-/// profile ([`LeaseRecord::untold`]) is told to the session table alone,
-/// where the key's pin moves. No count of sends takes it, under whichever
+/// So the dispatch of a request its sessions rule keeps from the profile
+/// is told to the session table alone, where the key's pin moves: a
+/// single request's by its record's word ([`LeaseRecord::untold`]), and
+/// each side's of a pair by that side's own, the decode side's being
+/// [`DecodeSide::untold`]. No count of sends takes it, under whichever
 /// generation is in force, and no stage hears it. Its end and its
 /// release are told as any lease's.
 ///
@@ -105,6 +107,7 @@ use crate::{
 /// and ends no thread.
 ///
 /// [`LeaseRecord::untold`]: crate::store::LeaseRecord::untold
+/// [`DecodeSide::untold`]: crate::store::DecodeSide::untold
 pub(crate) fn told(
     store: &MemoryStore,
     world: &StoreSnapshot,

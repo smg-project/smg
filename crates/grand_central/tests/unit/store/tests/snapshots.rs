@@ -12,7 +12,7 @@ use super::*;
 /// lists, and each count reads that list once.
 #[test]
 fn a_restore_empties_the_lease_file_and_a_hello_books_what_it_lists_once() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     store.tell_through(heard);
     let (a, b) = (ready(&store, "http://a:1"), ready(&store, "http://b:1"));
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -29,7 +29,7 @@ fn a_restore_empties_the_lease_file_and_a_hello_books_what_it_lists_once() {
     assert_eq!(store.queued(), 3);
     // Another replica led over the same rows, and this one restores from
     // its cut.
-    let leader = MemoryStore::new();
+    let leader = hosted(MemoryStore::new());
     let theirs = (ready(&leader, "http://a:1"), ready(&leader, "http://b:1"));
     assert_eq!(theirs, (a, b));
     drop(told());
@@ -69,14 +69,14 @@ fn a_restore_empties_the_lease_file_and_a_hello_books_what_it_lists_once() {
 /// the lease, as a frame's end is told, whichever thread restores.
 #[test]
 fn a_restore_tells_each_end_under_the_decider_whose_file_holds_its_lease() {
-    let store = MemoryStore::new().with_decision_slots(4);
+    let store = hosted(MemoryStore::new()).with_decision_slots(4);
     let a = ready(&store, "http://a:1");
     MemoryStore::set_term(&store, 1);
     store.tell_through(heard);
-    let (now, world) = (Instant::now(), store.snapshot());
+    let now = Instant::now();
     let issue = || {
         let record = booking(GatewayId(1), 0, a, now);
-        let issued = store.issue_decided(record, world.booked_of(a), |_| ());
+        let issued = store.issue_decided(record, |_| ());
         issued.expect("minted under the store's term").id
     };
     // One lease issued by a thread that acts as the fourth decider, one by
@@ -88,7 +88,7 @@ fn a_restore_tells_each_end_under_the_decider_whose_file_holds_its_lease() {
     let unnamed = issue();
     // Another replica led over the same row, and this one restores from
     // its cut on a thread that names none.
-    let leader = MemoryStore::new();
+    let leader = hosted(MemoryStore::new());
     assert_eq!(ready(&leader, "http://a:1"), a);
     assert!(store.restore_from(leader.checkpoint()));
     let mut ended: Vec<(u64, Option<DecisionSlot>)> = told()
@@ -105,15 +105,13 @@ fn a_restore_tells_each_end_under_the_decider_whose_file_holds_its_lease() {
 
 #[test]
 fn a_watch_snapshot_keeps_a_members_local_tables() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let id = ready(&store, "http://a:1");
-    store.publish_now();
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, id, now);
     let leases: &MemoryStore = &store;
     leases.set_term(1);
     leases.issue(lease).expect("filed");
-    let slot = store.snapshot().booked_of(id).expect("the member's slot");
     store.gateway_veto(gateway, id, Some(now + Duration::from_secs(60)));
 
     let mut cut = store.checkpoint();
@@ -130,7 +128,6 @@ fn a_watch_snapshot_keeps_a_members_local_tables() {
     assert_eq!(leases.live(gateway), 1);
     assert_eq!(leases.get(gateway, lease.lease.id), Some(lease));
     assert_eq!(leases.term(), 1);
-    assert_eq!(store.snapshot().booked_of(id), Some(slot));
     assert_eq!(in_flight(&store), [(id, 1)]);
     assert!(store.vetoed(gateway, id, now));
     assert_eq!(store.row(id), Some(expected));
@@ -138,11 +135,8 @@ fn a_watch_snapshot_keeps_a_members_local_tables() {
 
 #[test]
 fn a_watch_snapshot_evicts_a_leavers_tables_and_its_lease_moves_no_other_count() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let left = store.upsert(facts("http://a:1", 1)).id();
-    store.publish_now();
-    let before = store.snapshot();
-    let slot = before.booked_of(left).expect("the leaver's slot");
     let (gateway, now) = (GatewayId(1), Instant::now());
     let lease = booking(gateway, 1, left, now);
     let leases: &MemoryStore = &store;
@@ -150,11 +144,10 @@ fn a_watch_snapshot_evicts_a_leavers_tables_and_its_lease_moves_no_other_count()
     leases.issue(lease).expect("filed");
     store.gateway_veto(gateway, left, Some(now + Duration::from_secs(60)));
 
-    let source = MemoryStore::new();
+    let source = hosted(MemoryStore::new());
     let joined = ready(&source, "http://b:1");
     assert!(store.watch_from(source.checkpoint()));
     assert_eq!(leases.get(gateway, lease.lease.id), Some(lease));
-    assert_ne!(store.snapshot().booked_of(joined), Some(slot));
     assert_eq!(in_flight(&store), [(joined, 0)]);
     assert!(store.by_key("http://a:1").is_none());
     assert!(!store.vetoed(gateway, left, now));
@@ -164,7 +157,7 @@ fn a_watch_snapshot_evicts_a_leavers_tables_and_its_lease_moves_no_other_count()
 
 #[test]
 fn a_watch_snapshot_gives_a_new_incarnation_its_own_count() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let key = "http://a:1";
     let old = ready(&store, key);
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -173,7 +166,7 @@ fn a_watch_snapshot_gives_a_new_incarnation_its_own_count() {
     leases.set_term(1);
     leases.issue(lease).expect("filed");
 
-    let source = MemoryStore::new();
+    let source = hosted(MemoryStore::new());
     assert_eq!(ready(&source, key), old);
     let new = source.upsert(facts(key, 2)).id();
     assert!(store.watch_from(source.checkpoint()));
@@ -224,7 +217,7 @@ fn a_watch_snapshot_publishes_the_cut_at_once_and_tells_the_members_once() {
         }
     }
 
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let id = ready(&store, "http://a:1");
     let heard = Arc::new(Mutex::new(Vec::new()));
     let mut catalog = StageRegistry::builtin();
@@ -250,7 +243,6 @@ fn a_watch_snapshot_publishes_the_cut_at_once_and_tells_the_members_once() {
     cut.epoch += 2;
     let epoch = cut.epoch;
     store.upsert(facts("http://owed:1", 1));
-    assert!(store.publish_due().is_some(), "a build is owed");
     heard.lock().expect("the stage heard").clear();
     let before = store.snapshot();
     assert!(store.watch_from(cut));
@@ -259,8 +251,6 @@ fn a_watch_snapshot_publishes_the_cut_at_once_and_tells_the_members_once() {
         "a world of the cut stands at once"
     );
     assert_eq!(store.epoch(), epoch);
-    assert_eq!(store.publish_due(), None);
-    assert_eq!(store.filed_members(), 0);
     let (_, rows) = store.all_rows();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, id);
@@ -366,12 +356,12 @@ fn a_stage_that_panics_at_the_stores_word_of_membership_is_held_and_counted() {
 
 #[test]
 fn a_watch_snapshot_the_journal_refuses_changes_nothing() {
-    let store = MemoryStore::journaled(Arc::new(Log::new(8)));
+    let store = hosted(MemoryStore::journaled(Arc::new(Log::new(8))));
     let id = ready(&store, "http://a:1");
     store.set_term(3);
     let before = store.checkpoint();
     let world = store.snapshot();
-    let source = MemoryStore::new();
+    let source = hosted(MemoryStore::new());
     ready(&source, "http://b:1");
     let mut cut = source.checkpoint();
     cut.at = Position { seq: 1, term: 2 };
@@ -452,10 +442,10 @@ impl Journal for WaitsAtRestart {
 fn a_take_beside_a_restore_files_its_first_lease_behind_it() {
     let (reached, stands) = mpsc::channel();
     let (go, word) = mpsc::channel();
-    let store = MemoryStore::journaled(Arc::new(WaitsAtRestart {
+    let store = hosted(MemoryStore::journaled(Arc::new(WaitsAtRestart {
         reached,
         go: Mutex::new(word),
-    }));
+    })));
     let a = ready(&store, "http://a:1");
     let (gateway, now) = (GatewayId(1), Instant::now());
     // The lead before: one lease on file.
@@ -463,7 +453,7 @@ fn a_take_beside_a_restore_files_its_first_lease_behind_it() {
     MemoryStore::issue(&store, booking(gateway, 1, a, now)).expect("filed");
     // Another replica led over the same row, and this one restores from
     // its cut.
-    let leader = MemoryStore::new();
+    let leader = hosted(MemoryStore::new());
     assert_eq!(ready(&leader, "http://a:1"), a);
     let cut = leader.checkpoint();
     let store = &store;

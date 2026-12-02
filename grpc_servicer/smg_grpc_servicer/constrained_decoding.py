@@ -34,6 +34,7 @@ Router reads their other labels.
 
 from __future__ import annotations
 
+import functools
 import importlib.metadata
 import json
 import logging
@@ -316,10 +317,25 @@ def answer_schema_in_place_of_tag(
     return json.dumps(node["json_schema"], separators=(",", ":"), ensure_ascii=False)
 
 
+@functools.cache
+def warn_not_a_refusal(kind: type[BaseException], handed: str) -> None:
+    """Said once per process for each kind of error and each ``handed``: the
+    engine's validation raised an error that is none of its refusals, so the
+    call itself broke, and ``handed`` says what the engine is handed all the
+    same."""
+    logger.warning(
+        "the engine's validation raised %s, which is none of its refusals: the call itself "
+        "broke, and %s; said once for this kind of error, the debug log holds each one",
+        kind.__name__,
+        handed,
+    )
+
+
 def answer_schema_the_engine_judges(
     structural_tag: str,
     grammar_backend: str,
     validate: Callable[[str], None] | None,
+    refusals: tuple[type[BaseException], ...] = (Exception,),
 ) -> str | None:
     """The JSON schema to send in place of a structural tag that is a JSON
     answer's schema alone and bounds its white space
@@ -338,10 +354,14 @@ def answer_schema_the_engine_judges(
     before a tag carried the bound; a tag without the bound is not one the
     bound brought and stays a tag. ``validate`` hands a plain schema to the
     engine's own validation, which raises where it refuses: no rule of the
-    engine is kept here, and an error of any kind reads as a refusal. The
-    debug log holds that error, so a request of the engine's own class that
-    a later release no longer takes shows as what it is. An engine that has
-    none (None) gets the schema for every such tag."""
+    engine is kept here, and an error of any kind sends the schema.
+    ``refusals`` names the errors that validation refuses by, which the
+    engine's servicer knows: an error of another kind is a call that broke,
+    as a request of the engine's own class that a later release no longer
+    takes, and a warning says so once per process for each kind of error;
+    without ``refusals`` every error reads as a refusal. The debug log holds
+    every error. An engine that has none (None) gets the schema for every
+    such tag."""
     schema = answer_schema_in_place_of_tag(
         structural_tag, grammar_backend, ("auto", "xgrammar"), bounded=True
     )
@@ -350,6 +370,12 @@ def answer_schema_the_engine_judges(
     try:
         validate(schema)
     except Exception as error:
+        if not isinstance(error, refusals):
+            warn_not_a_refusal(
+                type(error),
+                "the schema goes to the engine as the schema, without the bound on white "
+                "space of the structural tag it came in",
+            )
         logger.debug("the engine's validation raised on the plain schema: %r", error)
         return schema
     return None

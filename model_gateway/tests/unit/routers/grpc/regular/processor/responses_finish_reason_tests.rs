@@ -74,8 +74,8 @@ fn splitting_without_a_reasoning_parser_leaves_the_text_whole() {
 
 /// One decode for every reader: the text, where each token's text ends,
 /// whether a stop fired; the finish and the matched stop read from it.
-#[test]
-fn decoding_a_choice_reports_its_text_token_ends_and_stop() {
+#[tokio::test]
+async fn decoding_a_choice_reports_its_text_token_ends_and_stop() {
     let tokenizer: Arc<dyn Tokenizer> =
         Arc::new(scripted_tokenizer::ScriptedTokenizer::from_chunks(vec![
             "Hel".into(),
@@ -94,7 +94,9 @@ fn decoding_a_choice_reports_its_text_token_ends_and_stop() {
         llm_tokenizer::StopSequenceConfig::default(),
         false,
     );
-    let decoded = decode_complete(&mut decoder, &[100, 101, 102, 103], "req", 0).unwrap();
+    let decoded = decode_complete(&mut decoder, &[100, 101, 102, 103], "req", 0)
+        .await
+        .unwrap();
     assert_eq!(decoded.text, "Hello world!");
     assert_eq!(decoded.token_ends, vec![3, 6, 11, 12]);
     assert!(!decoded.stopped);
@@ -114,7 +116,9 @@ fn decoding_a_choice_reports_its_text_token_ends_and_stop() {
         },
         false,
     );
-    let decoded = decode_complete(&mut decoder, &[100, 101, 102, 103], "req", 0).unwrap();
+    let decoded = decode_complete(&mut decoder, &[100, 101, 102, 103], "req", 0)
+        .await
+        .unwrap();
     assert_eq!(decoded.text, "Hello ");
     assert!(decoded.stopped);
     assert_eq!(decoded.token_ends.last(), Some(&decoded.text.len()));
@@ -366,4 +370,121 @@ async fn parallel_tool_calls_false_returns_the_first_call() {
         assert_eq!(got[0].function.arguments.as_deref(), Some("{\"q\":1}"));
         assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
     }
+}
+
+/// The decode of a choice as it ran in one piece: every token through the
+/// decoder in one loop, then the decoder's end.
+fn decoded_in_one_piece(
+    decoder: &mut StopSequenceDecoder,
+    ids: &[u32],
+) -> (String, Vec<usize>, bool, bool) {
+    decoder.reset();
+    let mut text = String::new();
+    let (mut stopped, mut held) = (false, false);
+    let mut token_ends = Vec::new();
+    for &id in ids {
+        match decoder.process_token_into(id, &mut text).unwrap() {
+            SequenceDecoderStep::Held => held = true,
+            step => stopped |= step.stopped(),
+        }
+        token_ends.push(text.len());
+        if stopped {
+            break;
+        }
+    }
+    let tail = decoder.finish_into(&mut text).unwrap();
+    if matches!(
+        tail,
+        SequenceDecoderStep::Text | SequenceDecoderStep::StoppedWithText
+    ) {
+        if let Some(last) = token_ends.last_mut() {
+            *last = text.len();
+        }
+    }
+    stopped |= decoder.is_stopped();
+    (text, token_ends, stopped, held)
+}
+
+/// A whole output decoded in chunks reads as the same output decoded in one
+/// piece: its text, where each token's text ends, the stop and the hold. The
+/// outputs run from no token to more than two chunks, with a run of U+FFFD
+/// tokens the decoder keeps back until the next character, and a stop string
+/// of two tokens at every place of a long output, so across every chunk
+/// boundary. On the test's one thread another task has its turns while a
+/// long output decodes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_whole_output_decoded_in_chunks_reads_as_decoded_in_one_piece() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const TOKENS: usize = 600;
+    const SWEPT: usize = 300;
+    let chunks = |stop_at: Option<usize>| -> Vec<String> {
+        (0..TOKENS)
+            .map(|at| match stop_at {
+                Some(stop) if at == stop => "ST".to_string(),
+                Some(stop) if at == stop + 1 => "OP".to_string(),
+                _ if (250..262).contains(&at) => "\u{FFFD}".to_string(),
+                _ => format!("w{at} "),
+            })
+            .collect()
+    };
+    let ids: Vec<u32> = (100..100 + TOKENS as u32).collect();
+    let decoder = |chunks: Vec<String>, stop_sequences: Vec<String>| {
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(scripted_tokenizer::ScriptedTokenizer::from_chunks(chunks));
+        StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig {
+                stop_sequences,
+                ..Default::default()
+            },
+            false,
+        )
+    };
+    let cases = [0, 1, 2, 255, 256, 257, 511, 512, 513, TOKENS]
+        .into_iter()
+        .map(|len| (None, len))
+        .chain((0..SWEPT - 1).map(|stop| (Some(stop), SWEPT)));
+    let mut stops = 0;
+    for (stop_at, len) in cases {
+        let stop_sequences: Vec<String> = stop_at.map(|_| "STOP".to_string()).into_iter().collect();
+        let mut one_piece = decoder(chunks(stop_at), stop_sequences.clone());
+        let mut chunked = decoder(chunks(stop_at), stop_sequences);
+        let expected = decoded_in_one_piece(&mut one_piece, &ids[..len]);
+        let decoded = decode_complete(&mut chunked, &ids[..len], "req", 0)
+            .await
+            .unwrap();
+        stops += usize::from(decoded.stopped);
+        assert_eq!(
+            (
+                decoded.text,
+                decoded.token_ends,
+                decoded.stopped,
+                decoded.held
+            ),
+            expected,
+            "a stop at {stop_at:?}, {len} tokens"
+        );
+    }
+    assert_eq!(stops, SWEPT - 1, "every swept stop fired");
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&turns);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            counted.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut long = decoder(chunks(None), Vec::new());
+    let decoded = decode_complete(&mut long, &ids, "req", 0).await.unwrap();
+    other.abort();
+    assert_eq!(decoded.token_ends.len(), TOKENS);
+    assert!(
+        turns.load(Ordering::Relaxed) > 0,
+        "the decode of a long output held the thread to its end"
+    );
 }

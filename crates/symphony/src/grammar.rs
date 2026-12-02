@@ -552,12 +552,13 @@ impl WayIn<'_> {
 }
 
 /// A block of calls as the engine takes it: one tag per way in, each `content` between the way's
-/// text and the block's close, triggered by each way's first text, the same trigger once.
+/// text and the block's close, triggered by each way's first text, the same trigger once. Where
+/// the tag is blocks back to back (several calls the request owes, in a table whose layout says
+/// the text between two calls), a close opens the first block alone: the close of a block leaves
+/// the model in no thought or answer, so a close written behind it closes nothing and is read
+/// as text beside the calls.
 fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'_>) -> Grammar {
-    let tags = ways_in
-        .iter()
-        .map(|way| Tag::new(way.begin(), content.clone(), close))
-        .collect();
+    let tag = |way: &WayIn<'_>| Tag::new(way.begin(), content.clone(), close);
     let mut triggers: Vec<String> = Vec::new();
     for trigger in ways_in.iter().map(WayIn::trigger) {
         if !triggers.iter().any(|known| known == trigger) {
@@ -569,7 +570,31 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
         between: count.between.map(|_| ""),
         ..count
     };
-    count.triggered(triggers, tags)
+    let back_to_back = count.at_least_one && !count.one && count.between.is_some();
+    // The ways in are parted for blocks back to back alone: every other tag takes them as they
+    // stand.
+    let (closing, plain): (Vec<&WayIn<'_>>, Vec<&WayIn<'_>>) = if back_to_back {
+        ways_in.iter().partition(|way| way.close.is_some())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    match plain.as_slice() {
+        // Every way in with a close is that close and then the one way in with none: the close
+        // may stand once, before the first block.
+        [way] if !closing.is_empty() && closing.iter().all(|closed| closed.rows == way.rows) => {
+            let closes: Vec<&str> = closing.iter().filter_map(|closed| closed.close).collect();
+            // One close is the constant itself, as the lead writes its own.
+            let close = match closes.as_slice() {
+                [close] => Grammar::ConstString((*close).to_string()),
+                closes => words(closes),
+            };
+            Grammar::Sequence(vec![
+                Grammar::Optional(Box::new(close)),
+                count.triggered(triggers, vec![tag(way)]),
+            ])
+        }
+        _ => count.triggered(triggers, ways_in.iter().map(tag).collect()),
+    }
 }
 
 /// What a structural tag is asked for: how many calls the request lets the model make, and where
@@ -823,6 +848,42 @@ impl Format {
     /// a table whose turn ends at a stop token writes nothing after the call. `None` as for
     /// [`Self::grammar`].
     pub fn grammar_for(&self, tools: &[Tool], options: Options) -> Option<Grammar> {
+        self.calls_from(tools, options, None)
+    }
+
+    /// The structural tag of a call the request owes on a prompt that opened the answer itself
+    /// ([`Self::answer_opened`]), the mirror of [`Self::opened_answer_grammar`]: the model stands
+    /// inside the answer and is past its thought, so the tag leads with the way from the answer
+    /// to the calls and holds no thought and no free text, from the first token whatever the
+    /// engine. A table of the XTML syntax, whose calls sit in a block, takes the block's way in
+    /// from the answer: for one call that way in alone; for several calls the answer's close
+    /// once and then the ways in that close nothing, so a later block is held as the first.
+    /// A table whose calls start in the turn's own state takes the answer's close, then the rows
+    /// back to that state or, where the close lands there and no row is left to write, the
+    /// turn's text, which a template writes between two messages. `None` for a table whose
+    /// answer is no region of its own, which no prompt opens, for every other table whose calls
+    /// sit in a block, and wherever [`Self::grammar_for`] derives no tag.
+    pub fn opened_call_grammar(&self, tools: &[Tool], one_call: bool) -> Option<Grammar> {
+        let answer = self.answer_state().filter(|&state| state != 0)?;
+        self.calls_from(
+            tools,
+            Options {
+                at_least_one: true,
+                one_call,
+                ..Options::default()
+            },
+            Some(answer),
+        )
+    }
+
+    /// [`Self::grammar_for`]'s tag from where the prompt left the model: the turn's own state or
+    /// its thought, or, with `opened`, inside the answer the prompt opened (the answer's state).
+    fn calls_from(
+        &self,
+        tools: &[Tool],
+        options: Options,
+        opened: Option<usize>,
+    ) -> Option<Grammar> {
         let named: Vec<&Tool> = tools
             .iter()
             .filter(|tool| !tool.function.name.is_empty())
@@ -866,7 +927,24 @@ impl Format {
             // XTML's grammar is its own: the block's ways in come from the table.
             CallSyntax::Attributed(tags) if tags.typing == Typing::TypeAttribute => {
                 let markers = markers?;
-                let ways_in = self.ways_into(markers.block.as_ref()?.state);
+                let block = markers.block.as_ref()?.state;
+                let ways_in = match opened {
+                    // One call ends the turn behind its block: the answer's way in is the tag.
+                    Some(answer) if count.one => vec![self.way_in(answer, block)?],
+                    // Several calls: a block's close leaves the model in no answer, so a later
+                    // block opens by a way in that closes nothing. Those ways stay, and the
+                    // answer's close stands once ahead of them (below).
+                    Some(answer) => {
+                        let from_answer = self.way_in(answer, block)?;
+                        let mut ways_in = self.ways_into(block);
+                        ways_in.retain(|way| way.close.is_none() && way.rows == from_answer.rows);
+                        if ways_in.is_empty() {
+                            return None;
+                        }
+                        ways_in
+                    }
+                    None => self.ways_into(block),
+                };
                 (xtml::calls(markers, &ways_in, tags, &named, count)?, false)
             }
             CallSyntax::Attributed(tags) => {
@@ -891,6 +969,11 @@ impl Format {
                 None => (pythonic::list_alone(*dialect, &named, count), false),
                 Some(markers) => (pythonic::calls(markers, *dialect, &named, count), true),
             },
+            // Sarashina's list of dicts stands alone in the turn, as Llama 4's list does. Its
+            // prose holds no call marker: the reader would take the calls behind one.
+            CallSyntax::PythonDicts(marker) => {
+                (pythonic::dicts_alone(&named, count, *marker), false)
+            }
             // The named-arguments calls sit in a block (DeepSeek V3.1's, V3's) or stand each from
             // its own opener (Mistral's): in a block, between the block's ways in and its close.
             CallSyntax::NamedArguments {
@@ -946,6 +1029,39 @@ impl Format {
             // derives nothing of its own.
             CallSyntax::ForcedArguments | CallSyntax::ForcedList => return None,
         };
+        // Inside the answer the prompt opened, the model is past its thought. XTML's block closes
+        // the answer on its way in for one call; for several calls the answer's close stands once
+        // ahead of the ways in that close nothing. A tag that starts in the turn's own state
+        // follows the answer's close: the rows back to that state, or, where the close lands
+        // there, the turn's text, which a template writes between two messages.
+        if let Some(answer) = opened {
+            let block = markers.is_some_and(|markers| markers.block.is_some());
+            let tag = match self.call_syntax()? {
+                CallSyntax::Attributed(tags) if tags.typing == Typing::TypeAttribute => {
+                    if options.one_call {
+                        calls
+                    } else {
+                        // The answer's close once: every block then opens by a way in that
+                        // closes nothing, the first as each later one.
+                        let state = markers?.block.as_ref()?.state;
+                        let close = self.way_in(answer, state)?.close?;
+                        Grammar::Sequence(vec![Grammar::ConstString(close.to_string()), calls])
+                    }
+                }
+                _ if !block => {
+                    let (close, landing) = self.close_of(answer)?;
+                    let mut lead = close.to_string();
+                    if landing == 0 {
+                        lead.push_str(self.turn_texts().first().copied().unwrap_or_default());
+                    } else {
+                        lead.extend(self.path(landing, 0)?);
+                    }
+                    Grammar::Sequence(vec![Grammar::ConstString(lead), calls])
+                }
+                _ => return None,
+            };
+            return Some(self.bounded(tag));
+        }
         // The calls' tag takes what the template writes after the thought's close where it starts
         // there; an answer's keeps the schema alone, the engine's own constraint
         // ([`Self::answer_grammar_for`]).
@@ -1091,18 +1207,7 @@ impl Format {
             }
             None => begin.push_str(before),
         }
-        // An answer the stop ends, as the layout writes it or where a stop token may close it,
-        // ends at the model's stop, which writes nothing.
-        let stops = self
-            .layout()
-            .and_then(|layout| layout.answer.as_ref())
-            .map_or_else(|| self.stopped(content), |message| message.stops);
-        let mut end = match self.close_of(content) {
-            Some((close, _)) if !stops => close.to_string(),
-            _ => String::new(),
-        };
-        end.push_str(after);
-        end.push_str(self.turn_end());
+        let end = self.answer_end(content, after);
         // A thought that is a message of its own before an answer that is another, the prompt
         // opening no thought: an engine that starts the grammar after its reasoning parser hands
         // over at the answer's opener, since the thought's close ends every message alike, and so
@@ -1178,6 +1283,75 @@ impl Format {
         .map(|grammar| self.bounded(grammar))
     }
 
+    /// What ends an answer written in the region `content` is, `after` being what the layout
+    /// writes after an answer: the region's close, `after` and the end of the turn. An answer the
+    /// stop ends, as the layout writes it or where a stop token may close it, ends at the model's
+    /// stop, which writes nothing: no close then.
+    fn answer_end(&self, content: usize, after: &str) -> String {
+        let stops = self
+            .layout()
+            .and_then(|layout| layout.answer.as_ref())
+            .map_or_else(|| self.stopped(content), |message| message.stops);
+        let mut end = match self.close_of(content) {
+            Some((close, _)) if !stops => close.to_string(),
+            _ => String::new(),
+        };
+        end.push_str(after);
+        end.push_str(self.turn_end());
+        end
+    }
+
+    /// Whether `prompt` opened the answer itself and leaves the model inside it: the table writes
+    /// the answer in a region of its own (not the turn's own state), and the prompt's replay ends
+    /// there, as where a template writes the region's opener for a request with thinking off
+    /// (Kimi K3's response). The model then writes neither a thought nor the way in, so a JSON
+    /// answer takes [`Self::opened_answer_grammar`] in the place of [`Self::answer_grammar`], from
+    /// the first token whatever the engine. `false` for every prompt of a table whose answer is
+    /// written in the turn's own state or that has no answer state.
+    pub fn answer_opened(&self, prompt: &str) -> bool {
+        self.answer_state()
+            .is_some_and(|answer| answer != 0 && self.prompt_state(prompt) == answer)
+    }
+
+    /// What `prompt` leaves the model inside, by one replay of it: `Some(Emits::Reasoning)` its
+    /// thought ([`Self::reasoning_open`]), `Some(Emits::Content)` an answer the prompt opened
+    /// itself ([`Self::answer_opened`]), `None` neither. The prompt ends in one state, so the
+    /// two questions rest on one walk: a caller that asks both asks this and replays the prompt
+    /// once.
+    pub fn left_inside(&self, prompt: &str) -> Option<Emits> {
+        let state = self.prompt_state(prompt);
+        if self.emits(state) == Emits::Reasoning {
+            Some(Emits::Reasoning)
+        } else if state != 0 && self.answer_state() == Some(state) {
+            Some(Emits::Content)
+        } else {
+            None
+        }
+    }
+
+    /// The grammar of a JSON answer following `schema` on a prompt that opened the answer itself
+    /// ([`Self::answer_opened`]): the schema, then the answer's close and the end of the turn as
+    /// [`Self::answer_grammar`] ends it, with no way in, which the prompt wrote, and no thought,
+    /// which the model is past; the schema alone where the answer ends at the model's stop and
+    /// the layout writes nothing after it. `None` for a table whose answer is no region of its
+    /// own, which no prompt opens.
+    pub fn opened_answer_grammar(&self, schema: &Arc<Value>) -> Option<Grammar> {
+        let content = self.answer_state().filter(|&state| state != 0)?;
+        let answer = Grammar::JsonSchema {
+            schema: Arc::clone(schema),
+            style: None,
+            excludes: Vec::new(),
+            whitespace: self.answer_whitespace(),
+        };
+        let after = self.around(|layout| layout.answer.as_ref()).1;
+        let end = self.answer_end(content, after);
+        Some(self.bounded(if end.is_empty() {
+            answer
+        } else {
+            Grammar::Sequence(vec![answer, Grammar::ConstString(end)])
+        }))
+    }
+
     /// `body` after what the model writes before it. With the prompt's thought open, the prefix
     /// for a tag that takes one (`prefixed`, [`Self::after_the_thought`]), and nothing for a tag
     /// whose ways in close the thought themselves, when the engine does not say where it starts
@@ -1251,7 +1425,8 @@ impl Format {
             ));
         }
         let reasoning = self.state_emitting(Emits::Reasoning)?;
-        let thought = self.region(reasoning, |state| self.is_call_state(state))?;
+        let written = self.written_close(reasoning);
+        let thought = self.region(reasoning, |state| self.is_call_state(state), written)?;
         if thought.home != 0 {
             return None;
         }
@@ -1378,7 +1553,8 @@ impl Format {
             }
             closes
         };
-        if let Some(thought) = self.region(reasoning, |state| self.is_call_state(state)) {
+        let written = self.written_close(reasoning);
+        if let Some(thought) = self.region(reasoning, |state| self.is_call_state(state), written) {
             let home = thought.home;
             let closes = closes_to(&|target| target == home);
             return Some((thought.open, closes));
@@ -1390,7 +1566,7 @@ impl Format {
         if closes.is_empty() {
             return None;
         }
-        if let Some(named) = self.written_close(reasoning) {
+        if let Some(named) = written {
             if let Some(at) = closes.iter().position(|close| *close == named) {
                 closes.swap(0, at);
             }
@@ -1544,8 +1720,9 @@ impl Format {
     /// back where it opened (ChatML's), into the text after it (MiniMax M3's), or no thought.
     fn thought_message(&self) -> Option<Grammar> {
         let reasoning = self.state_emitting(Emits::Reasoning)?;
+        let written = self.written_close(reasoning);
         if self
-            .region(reasoning, |state| self.is_call_state(state))
+            .region(reasoning, |state| self.is_call_state(state), written)
             .is_some()
         {
             return None;
@@ -1616,7 +1793,7 @@ impl Format {
     fn call_markers(&self) -> Option<CallMarkers<'_>> {
         let arguments = self.state_emitting(Emits::Arguments)?;
         let is_arguments = |state: usize| self.emits(state) == Emits::Arguments;
-        let call = self.region(arguments, |_| false)?;
+        let call = self.region(arguments, |_| false, None)?;
         let block = self
             .transitions()
             .find(|&(source, _, target)| {
@@ -1625,7 +1802,7 @@ impl Format {
             .map(|(source, _, _)| source);
         let block = match block {
             Some(state) => {
-                let Region { open, close, .. } = self.region(state, is_arguments)?;
+                let Region { open, close, .. } = self.region(state, is_arguments, None)?;
                 Some(Block { state, open, close })
             }
             None => None,
@@ -1701,13 +1878,17 @@ impl Format {
 
     /// The closes of the thought the lead of the calls' tag writes itself, behind its text:
     /// those of a call the request owes on a prompt that left the thought open, where the
-    /// engine does not say where it starts the grammar ([`Self::after_the_thought`]). None on
-    /// any other request, nor for a table without a thought or one whose thought closes only
-    /// into the block.
+    /// engine runs the grammar from the first token ([`Self::after_the_closed_thought`]) or does
+    /// not say where it starts it ([`Self::after_the_thought`]). None on any other request (a
+    /// turn that owes no call keeps the close among the triggers of its tags), nor for a table
+    /// without a thought or one whose thought closes only into the block.
     fn closes_the_lead_writes(&self, options: Options) -> Vec<&str> {
         let led = options.at_least_one
             && options.reasoning_open
-            && matches!(options.start, GrammarStart::Unknown | GrammarStart::Either);
+            && matches!(
+                options.start,
+                GrammarStart::FirstToken | GrammarStart::Unknown | GrammarStart::Either
+            );
         if !led {
             return Vec::new();
         }
@@ -1765,7 +1946,14 @@ impl Format {
     /// template renders, and otherwise the first such row. The turn's own state, where the opener
     /// leaves the engine, is no region: the rows back into it close the regions it holds. A kind
     /// said again inside a body ([`Self::is_kind_switch`]) neither enters nor closes one.
-    fn region(&self, state: usize, within: impl Fn(usize) -> bool + Copy) -> Option<Region<'_>> {
+    /// `written` is the close the layout names ([`Self::written_close`]); a region of the calls
+    /// hands none, as a layout names the close of a thought or an answer alone.
+    fn region(
+        &self,
+        state: usize,
+        within: impl Fn(usize) -> bool + Copy,
+        written: Option<&str>,
+    ) -> Option<Region<'_>> {
         if state == 0 {
             return None;
         }
@@ -1780,7 +1968,6 @@ impl Format {
                     && !self.is_kind_switch(source, on, target)
             })
         };
-        let written = self.written_close(state);
         let (_, close, home) = written
             .and_then(|text| closes().find(|&(_, on, _)| self.terminal_text(on) == text))
             .or_else(|| closes().next())?;
@@ -1798,6 +1985,10 @@ impl Format {
     /// the terminal its chat template renders there.
     fn written_close(&self, state: usize) -> Option<&str> {
         let layout = self.layout()?;
+        // A layout that says the text between two calls alone names no close: no state is sought.
+        if layout.thought.is_none() && layout.answer.is_none() {
+            return None;
+        }
         let message = if Some(state) == self.state_emitting(Emits::Reasoning) {
             layout.thought.as_ref()
         } else if Some(state) == self.answer_state() {
@@ -1854,8 +2045,9 @@ impl Format {
     /// ([`Self::is_kind_switch`]), which leads into a body, not between the messages; the turn's
     /// own state is no region and has no close.
     fn close_of(&self, state: usize) -> Option<(&str, usize)> {
+        let written = self.written_close(state);
         if let Some(Region { close, home, .. }) =
-            self.region(state, |state| self.is_call_state(state))
+            self.region(state, |state| self.is_call_state(state), written)
         {
             return Some((close, home));
         }
@@ -2069,16 +2261,18 @@ mod tests {
                 "end": "</tool_call>",
             })
         };
+        // The table says its template writes nothing between two calls: required calls stand back
+        // to back.
         assert_eq!(
             grammar.payload(),
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<tool_call>"],
+                "type": "tags_with_separator",
                 "tags": [
                     per_tool("get_weather", &schema),
                     per_tool("lookup", &schema),
                     per_tool("ping", &value!({})),
                 ],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
@@ -2120,7 +2314,7 @@ mod tests {
             elements[1],
             value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
-        assert_eq!(elements[2]["type"], "triggered_tags");
+        assert_eq!(elements[2]["type"], "tags_with_separator");
     }
 
     #[test]
@@ -2130,10 +2324,10 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(
-            payload["format"]["triggers"],
-            value!(["<iquest_tool_call>"])
-        );
+        // Nothing stands between two calls of the template, the table says: required calls stand
+        // back to back.
+        assert_eq!(payload["format"]["type"], "tags_with_separator");
+        assert_eq!(payload["format"]["separator"], "");
         assert_eq!(
             payload["format"]["tags"][0]["begin"],
             "<iquest_tool_call>get_weather"
@@ -2736,15 +2930,10 @@ mod tests {
         for format in [formats::qwen3(CallSyntax::Json), formats::qwen2_5()] {
             let grammar = format.grammar(&tools, true, false).expect("a grammar");
             let payload = grammar.payload();
-            // Qwen3 says the newline between calls: its calls repeat, the newline allowed after each.
-            let tags = if format.layout().is_some() {
-                assert_eq!(payload["format"]["type"], "plus");
-                &payload["format"]["content"]["elements"][0]["elements"]
-            } else {
-                assert_eq!(payload["format"]["type"], "triggered_tags");
-                assert_eq!(payload["format"]["triggers"], value!(["<tool_call>"]));
-                &payload["format"]["tags"]
-            };
+            // Both tables say the newline between calls: their calls repeat, the newline allowed
+            // after each.
+            assert_eq!(payload["format"]["type"], "plus");
+            let tags = &payload["format"]["content"]["elements"][0]["elements"];
             let tags = tags.as_array().expect("tags");
             assert_eq!(tags.len(), 3, "a nameless tool has no tag");
             assert_eq!(
@@ -2756,6 +2945,30 @@ mod tests {
             assert!(tags[0]["content"].get("style").is_none());
             assert_eq!(tags[2]["content"]["json_schema"], value!({}));
         }
+    }
+
+    #[test]
+    fn sarashina_writes_the_list_of_dicts_alone_each_call_named_in_single_quotes() {
+        let tools = weather_tools();
+        let payload = |required: bool| {
+            formats::sarashina()
+                .grammar(&tools, required, false)
+                .expect("a grammar")
+                .payload()
+                .to_string()
+        };
+        // A required call is the list itself; with none required, prose that opens with
+        // neither bracket stands beside it.
+        let (list, free) = (payload(true), payload(false));
+        for tool in tools.iter().filter(|tool| !tool.function.name.is_empty()) {
+            // A tool without properties takes a JSON object there, which opens its own brace.
+            let opening = format!("{{'name': '{}', 'arguments': ", tool.function.name);
+            assert!(list.contains(&opening), "{list}");
+            assert!(free.contains(&opening), "{free}");
+        }
+        assert!(list.contains(r#""value":"}}""#), "{list}");
+        assert!(!list.contains(r"[^\\s\\[{]"), "{list}");
+        assert!(free.contains(r"[^\\s\\[{]"), "{free}");
     }
 
     #[test]
@@ -3128,16 +3341,18 @@ mod tests {
                 "end": "",
             })
         };
+        // The table says its template writes nothing between two calls: required calls stand back
+        // to back.
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["[TOOL_CALLS]"],
+                "type": "tags_with_separator",
                 "tags": [
                     per_tool("get_weather", &schema),
                     per_tool("lookup", &schema),
                     per_tool("ping", &value!({})),
                 ],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
@@ -3257,6 +3472,12 @@ mod tests {
         payload
     }
 
+    /// `payload` with the call owed, or not, on the node at `pointer`.
+    fn owed_at(mut payload: Value, pointer: &str, owed: bool) -> Value {
+        payload.pointer_mut(pointer).expect("the node")["at_least_one"] = Value::Bool(owed);
+        payload
+    }
+
     #[test]
     fn one_call_is_the_qwen3_tag_stopping_after_the_first() {
         // A named function, or `parallel_tool_calls: false`: one tag per named tool, as for any
@@ -3294,36 +3515,46 @@ mod tests {
 
     #[test]
     fn one_call_stops_glm_and_gemma4_after_the_first_and_changes_nothing_else() {
-        // Each call is a tag of its own and a stop token ends the turn: the tags for any number
-        // of calls, pinned above and in `gemma`, stopping after the first, with the call optional
-        // or required and with the thought open or not (the prefix is the same).
+        // Each call is a tag of its own and a stop token ends the turn: the tags of a free choice,
+        // stopping after the first, with the call optional or owed and with the thought open or
+        // not (the prefix is the same). Several required calls, pinned above and in `gemma`, are
+        // not those tags: these tables say what their templates write between two calls, so
+        // those stand back to back.
         let tools = weather_tools();
         for format in [formats::glm(), formats::gemma4(), formats::iquest()] {
             for at_least_one in [true, false] {
                 let many = format
-                    .grammar(&tools, at_least_one, false)
+                    .grammar(&tools, false, false)
                     .expect("a grammar")
                     .payload();
                 assert_eq!(
                     one_call(&format, &tools, at_least_one, false),
-                    stopping_at(many, "/format"),
+                    stopping_at(owed_at(many, "/format", at_least_one), "/format"),
                     "{}",
                     format.name()
                 );
                 let open = format
-                    .grammar(&tools, at_least_one, true)
+                    .grammar(&tools, false, true)
                     .expect("a grammar")
                     .payload();
+                let calls = "/format/elements/1";
+                let stopping = stopping_at(owed_at(open, calls, at_least_one), calls);
                 // Before a call the request owes, the thought's close stands between the prefix
-                // and the tags, once or not at all.
-                let tags = if at_least_one {
-                    "/format/elements/2"
+                // and the tags, once or not at all: the prefix and the close of several owed
+                // calls, then those tags.
+                let expected = if at_least_one {
+                    let mut owed = format
+                        .grammar(&tools, true, true)
+                        .expect("a grammar")
+                        .payload();
+                    owed["format"]["elements"][2] = stopping["format"]["elements"][1].clone();
+                    owed
                 } else {
-                    "/format/elements/1"
+                    stopping
                 };
                 assert_eq!(
                     one_call(&format, &tools, at_least_one, true),
-                    stopping_at(open, tags),
+                    expected,
                     "{}",
                     format.name()
                 );
@@ -3362,14 +3593,16 @@ mod tests {
             one["format"]["elements"][2]["value"],
             "</minimax:tool_call>"
         );
-        // dots3's block around each call: a tag per tool, stopping after the first.
+        // dots3's block around each call: a tag per tool, stopping after the first. Several
+        // required calls repeat with the template's newline after each, so the tags to stop are a
+        // free choice's, the call owed.
         let dots3 = formats::dots3()
-            .grammar(&tools, true, false)
+            .grammar(&tools, false, false)
             .expect("a grammar")
             .payload();
         assert_eq!(
             one_call(&formats::dots3(), &tools, true, false),
-            stopping_at(dots3, "/format")
+            stopping_at(owed_at(dots3, "/format", true), "/format")
         );
     }
 
@@ -4445,8 +4678,13 @@ mod tests {
         );
         assert_eq!(unknown["format"]["elements"][2], newline);
         assert_eq!(unknown["format"]["elements"][3], *calls);
-        // The tag for any number of calls the same way, and the `auto` tag (no call owed).
-        for (at_least_one, one_call) in [(true, false), (false, false), (false, true)] {
+        // The tag for any number of calls the same way, and the `auto` tag (no call owed). Several
+        // required calls repeat with the newline the table says between two, and no other text.
+        for (at_least_one, one_call, calls) in [
+            (true, false, "plus"),
+            (false, false, "triggered_tags"),
+            (false, true, "triggered_tags"),
+        ] {
             let tag = format
                 .grammar_for(
                     &tools,
@@ -4461,7 +4699,7 @@ mod tests {
                 .expect("a tag")
                 .payload();
             assert_eq!(tag["format"]["elements"][0], newline, "{tag}");
-            assert_eq!(tag["format"]["elements"][1]["type"], "triggered_tags");
+            assert_eq!(tag["format"]["elements"][1]["type"], calls);
         }
         // The answer: the schema alone after the gate, the engine's own constraint.
         for start in [
@@ -4625,7 +4863,7 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(glm["format"]["type"], "triggered_tags");
+        assert_eq!(glm["format"]["type"], "tags_with_separator");
     }
 
     /// The four places an engine may start a grammar at.
@@ -5053,8 +5291,9 @@ mod tests {
         // stop token: the region's close is the answer's own, and no path steps on the token.
         let format = framed();
         let content = format.answer_state().expect("an answer state");
+        let written = format.written_close(content);
         let region = format
-            .region(content, |state| format.is_call_state(state))
+            .region(content, |state| format.is_call_state(state), written)
             .expect("the answer's region");
         assert_eq!((region.open, region.close), ("<a>", "</a>"));
         assert_eq!(format.close_of(content), Some(("</a>", 0)));
@@ -5065,6 +5304,284 @@ mod tests {
         );
         assert!(format.stopped(content));
         assert!(!format.stopped(1));
+    }
+
+    /// Several calls owed on a prompt that opened the answer, in a table whose calls sit in a
+    /// block: the block's close leaves the model in no answer, so the answer's close stands once
+    /// ahead and the opener of a block is the tag's one trigger, which holds a later block as
+    /// the first. With the answer's close as the one trigger, a later block was free text to
+    /// the tag and calls to the table. One call ends the turn behind its block: its tag keeps
+    /// the answer's close as its trigger.
+    #[test]
+    fn a_later_block_of_calls_owed_from_inside_the_answer_is_held_by_the_tag() {
+        use crate::formats::registry::Table;
+        fn triggered(node: &Value) -> Option<&Value> {
+            match node {
+                Value::Object(map) if map.get("type") == Some(&Value::from("triggered_tags")) => {
+                    Some(node)
+                }
+                Value::Object(map) => map.values().find_map(triggered),
+                Value::Array(nodes) => nodes.iter().find_map(triggered),
+                _ => None,
+            }
+        }
+        let tools = weather_tools();
+        let mut reached = Vec::new();
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let markers = format.call_markers();
+            let block = markers.as_ref().and_then(|markers| markers.block.as_ref());
+            let answer = format.answer_state().filter(|&state| state != 0);
+            let (Some(answer), Some(block)) = (answer, block) else {
+                continue;
+            };
+            let Some(way) = format.way_in(answer, block.state) else {
+                continue;
+            };
+            if format.opened_call_grammar(&tools, false).is_none() {
+                continue;
+            }
+            let (close, opener) = (way.close.expect("the answer's close"), way.rows[0]);
+            for (one_call, trigger) in [(true, close), (false, opener)] {
+                let tag = format
+                    .opened_call_grammar(&tools, one_call)
+                    .unwrap_or_else(|| panic!("{name}: no opened tag"));
+                assert!(tag.check().is_ok(), "{name}");
+                let payload = tag.payload();
+                let node = triggered(&payload["format"])
+                    .unwrap_or_else(|| panic!("{name}: no triggered tag"));
+                assert_eq!(
+                    node["triggers"],
+                    Value::from(vec![trigger]),
+                    "{name}: {one_call}"
+                );
+                let begin = node["tags"][0]["begin"].as_str().unwrap_or_default();
+                assert!(begin.starts_with(trigger), "{name}: {one_call}: {begin:?}");
+            }
+            reached.push(name);
+        }
+        assert_eq!(reached, ["kimi_k3"]);
+    }
+
+    /// A call the request owes on a prompt that opened the answer, over the whole registry. A
+    /// table with no answer region has no opened tag. Each table with one knows a turn that
+    /// replays into the answer; there its opened tag passes its own check, for one call and for
+    /// several, and the reader, from inside the answer, reads a text the tag admits as the owed
+    /// call with no answer text.
+    #[test]
+    fn a_call_owed_on_a_prompt_that_opened_the_answer_is_read_from_inside_it() {
+        use crate::{engine::Engine, formats::registry::Table, testing};
+        // One text a tag admits: the first choice at every node.
+        fn sample(node: &Value) -> String {
+            let text = |key: &str| node[key].as_str().unwrap_or_default().to_string();
+            let each = |key: &str| -> Vec<String> {
+                let nodes = node[key].as_array().map(Vec::as_slice).unwrap_or_default();
+                nodes.iter().map(sample).collect()
+            };
+            match node["type"].as_str().unwrap_or_default() {
+                "sequence" => each("elements").concat(),
+                "or" => each("elements").swap_remove(0),
+                "triggered_tags" | "tags_with_separator" => each("tags").swap_remove(0),
+                "tag" => {
+                    let end = match &node["end"] {
+                        Value::Array(ends) => ends[0].as_str().unwrap_or_default().to_string(),
+                        end => end.as_str().unwrap_or_default().to_string(),
+                    };
+                    format!("{}{}{end}", text("begin"), sample(&node["content"]))
+                }
+                "const_string" => text("value"),
+                "json_schema" => "{\"city\":\"Paris\"}".to_string(),
+                "any_text" | "optional" | "star" => String::new(),
+                "plus" => sample(&node["content"]),
+                // The patterns a call tag of these tables holds: a call's index, a parameter's name.
+                "regex" => match text("pattern").as_str() {
+                    "[1-9][0-9]*" => "1".to_string(),
+                    "[^\"]+" => "city".to_string(),
+                    other => panic!("a pattern this sample does not know: {other}"),
+                },
+                other => panic!("a node this sample does not know: {other}"),
+            }
+        }
+        let tools = weather_tools();
+        let mut reached = Vec::new();
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let Some(content) = format.answer_state().filter(|&state| state != 0) else {
+                assert!(format.opened_call_grammar(&tools, true).is_none(), "{name}");
+                continue;
+            };
+            let way = format.way_in(0, content).expect("a way into the answer");
+            let (opener, before_it) = way.rows.split_last().expect("an opener");
+            let before = format.around(|layout| layout.answer.as_ref()).0;
+            let way = format!("{}{before}{opener}", before_it.concat());
+            let turns = match format.turn_texts() {
+                turns if turns.is_empty() => vec![""],
+                turns => turns,
+            };
+            let prompt = turns
+                .iter()
+                .map(|turn| format!("{turn}{way}"))
+                .find(|prompt| format.answer_opened(prompt))
+                .unwrap_or_else(|| panic!("{name}: no turn replays into the answer"));
+            for one_call in [true, false] {
+                let tag = format
+                    .opened_call_grammar(&tools, one_call)
+                    .unwrap_or_else(|| panic!("{name}: no opened tag"));
+                assert!(tag.check().is_ok(), "{name}");
+                let text = sample(&tag.payload()["format"]);
+                let mut engine = Engine::new(format.clone(), testing::weather_declared());
+                let said = testing::said(&testing::drive(&mut engine, &prompt, &[text.as_str()]));
+                let called: Vec<String> =
+                    said.calls.iter().map(|call| call.0.to_string()).collect();
+                assert_eq!(called, ["get_weather"], "{name}: {text:?}");
+                assert_eq!(said.content, "", "{name}: {text:?}");
+            }
+            reached.push(name);
+        }
+        assert_eq!(
+            reached,
+            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
+        );
+    }
+
+    /// The reach of a prompt that opened the answer, over the whole registry. The tables that
+    /// write the answer in a region of its own are named here as a gate on purpose: a table
+    /// registered with such a region changes the JSON answer of a prompt that ends inside it,
+    /// and whoever adds it names it here. Each knows a turn that replays into the answer with
+    /// the way in behind it. For each, the opened grammar is the schema first and then what
+    /// ends the answer, where the grammar of a prompt that opened no answer writes the way in
+    /// again whatever the engine's start. The other side: the turn alone is not inside the
+    /// answer, and a table with no such region says no of its turns and has no opened grammar.
+    #[test]
+    fn a_prompt_that_opened_the_answer_owes_the_schema_and_its_end_alone() {
+        use crate::formats::registry::Table;
+        let schema = shared_schema();
+        let (mut regions, mut alone) = (Vec::new(), Vec::new());
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let turns = match format.turn_texts() {
+                turns if turns.is_empty() => vec![""],
+                turns => turns,
+            };
+            for turn in &turns {
+                assert!(!format.answer_opened(turn), "{name}: the turn alone");
+            }
+            let Some(content) = format.answer_state().filter(|&state| state != 0) else {
+                assert!(format.opened_answer_grammar(&schema).is_none(), "{name}");
+                continue;
+            };
+            regions.push(name);
+            // The way in as the grammar of a prompt that opened no answer begins.
+            let way = format.way_in(0, content).expect("a way into the answer");
+            let (opener, rows) = way.rows.split_last().expect("an opener");
+            let before = format.around(|layout| layout.answer.as_ref()).0;
+            let way = format!("{}{before}{opener}", rows.concat());
+            assert!(
+                turns
+                    .iter()
+                    .any(|turn| format.answer_opened(&format!("{turn}{way}"))),
+                "{name}: no turn the table knows replays into the answer with the way in"
+            );
+            for start in [
+                GrammarStart::FirstToken,
+                GrammarStart::AfterReasoning,
+                GrammarStart::Unknown,
+                GrammarStart::Either,
+            ] {
+                let unopened = format
+                    .answer_grammar_for(&schema, false, start)
+                    .expect("a grammar");
+                assert!(unopened.payload_text().contains(&way), "{name} {start:?}");
+            }
+            let grammar = format
+                .opened_answer_grammar(&schema)
+                .expect("an opened grammar");
+            assert!(!grammar.payload_text().contains(&way), "{name}");
+            match &grammar {
+                Grammar::JsonSchema { .. } => alone.push(name),
+                Grammar::Sequence(parts) => assert!(
+                    matches!(
+                        parts.as_slice(),
+                        [Grammar::JsonSchema { .. }, Grammar::ConstString(_)]
+                    ),
+                    "{name}: {}",
+                    grammar.payload_text()
+                ),
+                other => panic!("{name}: {}", other.payload_text()),
+            }
+        }
+        assert_eq!(
+            regions,
+            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
+        );
+        // An answer that ends at the model's stop with nothing after it: the schema alone.
+        assert_eq!(alone, ["muse_spark"]);
+        let kimi = formats::kimi_k3().opened_answer_grammar(&schema);
+        assert_eq!(
+            kimi.map(|grammar| grammar.payload()),
+            Some(value!({"format": {"type": "sequence", "elements": [
+                {"type": "json_schema", "json_schema": *schema},
+                {"type": "const_string",
+                 "value": "<|close|>response<|sep|><|close|>message<|sep|>"},
+            ]}}))
+        );
+    }
+
+    /// One replay says what the prompt leaves the model inside as the two questions say it
+    /// apart, over the whole registry: each turn a table knows, alone, with the thought's opener
+    /// behind it and with the way into an answer's region behind it. All three answers are met:
+    /// a thought, an answer on each table that writes it in a region of its own, and neither.
+    #[test]
+    fn one_replay_says_the_thought_and_the_opened_answer_as_the_two_questions_do() {
+        use crate::formats::registry::Table;
+        let (mut thoughts, mut answers, mut neither) = (0, Vec::new(), 0);
+        for table in Table::ALL {
+            let (name, format) = (table.name(), table.format());
+            let mut written = vec![String::new()];
+            let thought = format.state_emitting(Emits::Reasoning);
+            if let Some((open, _)) = thought.and_then(|state| format.thought_markers(state)) {
+                written.push(open.to_string());
+            }
+            if let Some(content) = format.answer_state().filter(|&state| state != 0) {
+                let way = format.way_in(0, content).expect("a way into the answer");
+                let (opener, rows) = way.rows.split_last().expect("an opener");
+                let before = format.around(|layout| layout.answer.as_ref()).0;
+                written.push(format!("{}{before}{opener}", rows.concat()));
+            }
+            let turns = match format.turn_texts() {
+                turns if turns.is_empty() => vec![""],
+                turns => turns,
+            };
+            for turn in &turns {
+                for written in &written {
+                    let prompt = format!("{turn}{written}");
+                    let apart = (
+                        format.reasoning_open(&prompt),
+                        format.answer_opened(&prompt),
+                    );
+                    let said = match apart {
+                        (true, false) => Some(Emits::Reasoning),
+                        (false, true) => Some(Emits::Content),
+                        (false, false) => None,
+                        (true, true) => panic!("{name}: two states for {prompt:?}"),
+                    };
+                    assert_eq!(format.left_inside(&prompt), said, "{name}: {prompt:?}");
+                    match said {
+                        Some(Emits::Content) if answers.last() != Some(&name) => {
+                            answers.push(name);
+                        }
+                        Some(Emits::Content) => {}
+                        Some(_) => thoughts += 1,
+                        None => neither += 1,
+                    }
+                }
+            }
+        }
+        assert!(thoughts > 0 && neither > 0, "{thoughts} {neither}");
+        assert_eq!(
+            answers,
+            ["kimi_k3", "inkling", "inkling2", "muse_spark", "gpt_oss"]
+        );
     }
 
     /// A thought that closes into framing of its own, a second marker `<n>` that leads on into
@@ -5331,10 +5848,12 @@ mod tests {
         let tools = weather_tools();
         let plain = formats::gemma4();
         let bounded = formats::gemma4().marker_tokens(["<|\"|>", "<|tool_call>", "<tool_call|>"]);
-        for (at_least_one, reasoning_open, one_call) in [
-            (true, false, false),
-            (true, true, false),
-            (false, false, true),
+        // Several required calls stand back to back (the table says its template writes nothing
+        // between two calls), so only the tag of a free choice has a trigger.
+        for (at_least_one, reasoning_open, one_call, triggers) in [
+            (true, false, false, Value::Null),
+            (true, true, false, Value::Null),
+            (false, false, true, value!(["<|tool_call>"])),
         ] {
             let options = Options {
                 at_least_one,
@@ -5362,7 +5881,7 @@ mod tests {
             } else {
                 &payload["format"]
             };
-            assert_eq!(tags["triggers"], value!(["<|tool_call>"]));
+            assert_eq!(tags["triggers"], triggers);
             assert_eq!(tags["tags"][0]["begin"], "<|tool_call>call:get_weather{");
         }
         // The answer holds no marker, and is the same.
@@ -5690,5 +6209,78 @@ mod tests {
         let text = grammar.payload_text();
         assert_eq!(text, grammar.payload().to_string());
         assert_eq!(grammar.payload_len(), text.len());
+    }
+
+    /// Blocks back to back take the close once, before the first, only where every way in with a
+    /// close is that close and then the one way in with none: one close as the constant itself,
+    /// several as one of them. A close with rows of its own behind it, or a second way in with
+    /// no close, keeps one tag a way in.
+    #[test]
+    fn blocks_back_to_back_take_the_close_once_only_before_the_one_way_in_with_none() {
+        let call = Grammar::ConstString("call".to_string());
+        let way = |close, rows: &[&'static str]| WayIn {
+            close,
+            rows: rows.to_vec(),
+        };
+        let blocks = |begins: &[&str]| Grammar::TagsWithSeparator {
+            tags: begins
+                .iter()
+                .map(|begin| Tag::new(*begin, call.clone(), "<end>"))
+                .collect(),
+            separator: String::new(),
+            at_least_one: true,
+            stop_after_first: false,
+        };
+        let once = |close: Grammar| {
+            Grammar::Sequence(vec![
+                Grammar::Optional(Box::new(close)),
+                blocks(&["<open>"]),
+            ])
+        };
+        for (what, ways_in, expected) in [
+            (
+                "one close, then the one way in with none",
+                vec![way(None, &["<open>"]), way(Some("</think>"), &["<open>"])],
+                once(Grammar::ConstString("</think>".to_string())),
+            ),
+            (
+                "two closes, each then the one way in with none",
+                vec![
+                    way(None, &["<open>"]),
+                    way(Some("</think>"), &["<open>"]),
+                    way(Some("</answer>"), &["<open>"]),
+                ],
+                once(words(&["</think>", "</answer>"])),
+            ),
+            (
+                "a close with rows of its own behind it",
+                vec![
+                    way(None, &["<open>"]),
+                    way(Some("</think>"), &["\n", "<open>"]),
+                ],
+                blocks(&["<open>", "</think>\n<open>"]),
+            ),
+            (
+                "two ways in with no close",
+                vec![
+                    way(None, &["<open>"]),
+                    way(None, &["<again>"]),
+                    way(Some("</think>"), &["<open>"]),
+                ],
+                blocks(&["<open>", "<again>", "</think><open>"]),
+            ),
+        ] {
+            let count = Count {
+                at_least_one: true,
+                one: false,
+                between: Some("\n"),
+                last: "",
+            };
+            assert_eq!(
+                block_of(&ways_in, call.clone(), "<end>", count),
+                expected,
+                "{what}"
+            );
+        }
     }
 }

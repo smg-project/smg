@@ -1,6 +1,7 @@
-//! The overload switch of a document's bindings: bindings that differ on
-//! it are refused, and a generation that enters states its word on the
-//! holder.
+//! A controller's own pass of a document. The overload switch of a
+//! document's bindings: bindings that differ on it are refused, and a
+//! generation that enters states its word on the holder. The uncached
+//! credit: a document that writes it is refused as not in this build.
 
 use std::sync::Arc;
 
@@ -60,6 +61,43 @@ fn a_document_whose_bindings_differ_on_the_overload_switch_is_refused_in_its_wor
     assert_eq!(
         would.map_err(|refused| refused.to_string()),
         Err(DIFFERS.to_owned())
+    );
+    assert_eq!(standing(&store), own, "a dry run applies nothing");
+}
+
+/// A controller's door refuses a document that writes the uncached credit
+/// as not in this build, at the stage that writes it: the answer the door
+/// gave such a document before the credit was built. A controller's store
+/// keeps no pick's word of what a worker holds, so its count of sends would
+/// take each send whole. An apply leaves the standing generation, and a
+/// dry run answers what the apply would. The same document with the word
+/// off passes.
+#[test]
+fn a_document_that_writes_the_uncached_credit_is_refused_at_a_controllers_door() {
+    const REFUSED: &str =
+        "profiles.p.score[1].prefix-affinity: the prefix-affinity uncached credit is not in this build";
+    let credited = |credit: bool| {
+        let head = "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    score:\n      - least-load\n";
+        let stage = "      - prefix-affinity:\n          spill:\n            uncached_credit: ";
+        format!("{head}{stage}{credit}\n    pick: best\nbindings:\n  - profile: p\n")
+    };
+    let (store, door) = generations();
+    yaml(&door, credited(false)).expect("the word off");
+    let own = standing(&store);
+
+    let refused = yaml(&door, credited(true)).expect_err("the credit");
+    assert_eq!(refused.to_string(), REFUSED);
+    let SpecRejected::Invalid(invalid) = &refused else {
+        panic!("the pass refuses it: {refused:?}");
+    };
+    assert_eq!(invalid.field_path(), "profiles.p.score[1].prefix-affinity");
+    assert_eq!(standing(&store), own, "the standing generation stays");
+
+    let dry = door.dry_run("", credited(true).as_bytes(), Format::Yaml);
+    let would = dry.expect("no guard").would_run;
+    assert_eq!(
+        would.map_err(|refused| refused.to_string()),
+        Err(REFUSED.to_owned())
     );
     assert_eq!(standing(&store), own, "a dry run applies nothing");
 }

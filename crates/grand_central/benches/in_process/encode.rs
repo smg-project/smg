@@ -34,7 +34,11 @@
 //! So the cell counts what the engine does with a ring lent for the items,
 //! one ask and one walk an item, and no lookup of a host's ring. In
 //! `encode_ring_own` no ring is lent, and the encode stage's own ring
-//! places each item.
+//! places each item. In `encode_ring_prepared` the ring is lent and the
+//! encoders are of a class that takes a prepared input
+//! ([`EncodeHandoff::PreparedInput`]). The list then holds [`ITEMS`]
+//! encoders at least, and none holds a request: the items are spread a
+//! chunk an encoder, each chunk placed under that form's load bound.
 //!
 //! A cell named `encode_vision_...` states a hard demand for vision
 //! ([`seeing`]). With items that demand is the encoders' to meet, and no
@@ -69,7 +73,7 @@ use smg_grand_central::{
         Request, RequestMaker, WorkerId, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
-    store::GatewayId,
+    store::{EncodeHandoff, GatewayId},
     tracking::{DecisionGuard, Outcome, Placement, Side, TransportClass},
 };
 use smg_worker::{identity::basic::Worker, load::state::TestFeed, worker::WorkerType};
@@ -404,6 +408,7 @@ pub(super) fn runs(run: &Run) -> bool {
     // A shadow profile decides beside a single request's decision, and the
     // rule for a list over its thresholds is a pair's cell's to run.
     assert!(run.shadow == Shadowed::No, "an encode cell runs no shadow");
+    assert!(run.labels == 0, "an encode cell lists no label");
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"
@@ -433,7 +438,11 @@ pub(super) fn runs(run: &Run) -> bool {
     };
     let prefills = side("prefill", run.workers, WorkerType::Prefill);
     let decodes = side("decode", run.workers, WorkerType::Decode);
-    let encoders = side("encoder", (run.workers / 8).max(1), WorkerType::Encode);
+    // A cell of a prepared input lists an encoder an item at least, so its
+    // answer names an encoder an item as every other cell's does.
+    let prepared = name.ends_with("_prepared");
+    let fewest = if prepared { ITEMS } else { 1 };
+    let encoders = side("encoder", (run.workers / 8).max(fewest), WorkerType::Encode);
     ENCODERS.store(encoders.len(), Ordering::Relaxed);
     let document = document();
     let spec = AppliedSpec::validate(&document).expect("a valid document");
@@ -447,6 +456,9 @@ pub(super) fn runs(run: &Run) -> bool {
     let mut class = EncoderFacts::default();
     class.class = 1;
     class.references = false;
+    if prepared {
+        class.handoff = EncodeHandoff::PreparedInput;
+    }
     let sides = Sides {
         classes: PartnerClasses::number(decodes.len(), every),
         decodes: published(&decodes),
@@ -463,7 +475,8 @@ pub(super) fn runs(run: &Run) -> bool {
             let texts = (0..TEXTS).map(text).map(keyed);
             texts.map(|(hash, text)| (text, hash)).collect()
         }),
-        ring: (name == "encode_ring").then(|| ListOrder::of(&encoders)),
+        ring: matches!(name, "encode_ring" | "encode_ring_prepared")
+            .then(|| ListOrder::of(&encoders)),
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);

@@ -1020,3 +1020,101 @@ async fn the_zmq_link_sends_no_abort_for_a_stop_the_engine_ends_the_request_on()
         "the engine ended the request itself, yet an abort frame came"
     );
 }
+
+/// A long stream over the ZMQ link reaches the client whole and in order: the
+/// engine sends one token a step for 512 steps and then its finishing step;
+/// every token's text stands in the content in the order the engine sent it,
+/// the choice ends once, and the usage counts every token of the stream.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the mock engine runs beside the stream under test; its task is awaited"
+)]
+async fn a_long_stream_over_the_zmq_link_arrives_whole_and_in_order() {
+    const STEPS: usize = 512;
+    let (_base, client, engine) = connected_zmq_pair().await;
+    let stop_id = u32::from('$');
+    let stream = client
+        .generate_vllm(vllm::GenerateRequest {
+            request_id: "long-stream-zmq".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(4096),
+                stop_token_ids: vec![stop_id],
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        })
+        .await
+        .expect("generation");
+
+    // The engine: the alphabet over and over, one letter a step, then the
+    // stop id as its finishing step; it keeps the link up until the reader
+    // has the whole stream.
+    let script: String = ('a'..='z').cycle().take(STEPS).collect();
+    let sent = script.clone();
+    let (read_tx, read_rx) = oneshot::channel::<()>();
+    let engine_task = tokio::spawn(async move {
+        let (mut input, mut output) = engine.split();
+        let request = match input.recv().await.expect("the request") {
+            EngineInbound::Add(request) => request,
+            other => panic!("expected Add, got {other:?}"),
+        };
+        for character in sent.chars() {
+            output
+                .send_outputs(&engine_step(
+                    &request.request_id,
+                    vec![u32::from(character)],
+                ))
+                .await
+                .expect("output");
+        }
+        output
+            .send_outputs(&finished_step(&request.request_id, vec![stop_id], stop_id))
+            .await
+            .expect("finishing output");
+        read_rx
+            .await
+            .expect("the reader says when it has the stream");
+    });
+
+    // The events are read while the stream runs: the channel holds fewer
+    // than the stream sends.
+    let (tx, rx) = sse_channel();
+    let (result, events) = tokio::join!(
+        async move {
+            let result = timeout(
+                Duration::from_secs(60),
+                processor(false).process_streaming_chunks(
+                    ProtoStream::Zmq(stream),
+                    dispatch(),
+                    Arc::new(CharacterTokenizer::default()),
+                    (None, Some(vec![stop_id]), false, false, true),
+                    single_choice_spec(),
+                    &tx,
+                    None,
+                ),
+            )
+            .await;
+            drop(tx);
+            result
+        },
+        collect_events(rx),
+    );
+    let result = result.expect("the stream ends at the engine's end");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(chat_text(&events, 0, "content"), script);
+    assert_eq!(finish_reasons(&events), [(0, "stop".to_string())]);
+    assert_eq!(usage(&events)["completion_tokens"], STEPS + 1);
+    read_tx.send(()).expect("the engine waits for the reader");
+    timeout(Duration::from_secs(10), engine_task)
+        .await
+        .expect("the engine task ends")
+        .expect("the engine task");
+}

@@ -173,6 +173,58 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
     );
 }
 
+/// Under a temperature or a decay the cache-aware preset weighs every
+/// holder: its lists are named whole beside its sample of sixteen. A
+/// request named no more rows than the sample in each list is its draw's,
+/// before the records as behind them, and each row named has its record
+/// written beside the rows drawn. A request named one row more in either
+/// list is no draw's: every record is written first, and the decision is
+/// the one the engine makes over them.
+#[test]
+fn a_profile_that_weighs_every_holder_draws_before_the_records_within_its_sample() {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+
+    let (workers, loads) = mixed_fleet(64);
+    let holders: Vec<AffinityHolder> = (0..17)
+        .map(|at| AffinityHolder {
+            row: at * 3 + 1,
+            overlap_blocks: if at < 8 { 12 } else { 6 },
+            predicted_blocks: 0,
+        })
+        .collect();
+    let warming: Vec<u32> = (0..17).map(|at| at * 3 + 2).collect();
+    let named = |held: usize, warm: usize| AffinityRows {
+        holders: &holders[..held],
+        warming: &warming[..warm],
+        ..AffinityRows::default()
+    };
+    for (temperature, decay) in [(Some(1.0), None), (None, Some(0.5))] {
+        let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+        for profile in document.profiles.values_mut() {
+            for stage in &mut profile.score {
+                if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+                    (prefix.temperature, prefix.decay) = (temperature, decay);
+                }
+            }
+        }
+        let sample = applied_of(document.clone())
+            .engine()
+            .sample_for(MODEL, Phase::Single);
+        assert_eq!(sample, 16, "{temperature:?} {decay:?}: the sample stands");
+        for converted in [false, true] {
+            let within = Some(named(16, 16));
+            let draws =
+                assert_drawn_as_written(&document, &workers, &loads, within, 400, converted);
+            assert_eq!(draws, 400, "{temperature:?} {decay:?}: within the sample");
+        }
+        for past in [named(17, 1), named(2, 17)] {
+            let draws =
+                assert_drawn_as_written(&document, &workers, &loads, Some(past), 100, false);
+            assert_eq!(draws, 0, "{temperature:?} {decay:?}: past the sample");
+        }
+    }
+}
+
 #[test]
 fn a_draw_that_keeps_nobody_widens_to_every_record() {
     // One worker in sixty-four is ready: nearly every draw of two lands on
@@ -269,7 +321,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         written.set(written.get() + 1);
         *row = *fixed;
-        live.write(eight[fixed.position as usize].as_ref(), row);
+        live.write::<false>(eight[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
     let decision = engine.decide_drawn(
@@ -383,6 +435,169 @@ fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() 
                 assert_eq!(targets(&got), targets(&want), "{at}: the pass's pick");
                 assert_eq!(targets(&got).len(), 2, "{at}: a pick and its alternate");
             }
+        }
+    }
+}
+
+/// The presets whose profile draws first.
+const DRAWING: [&str; 4] = ["round_robin", "passthrough", "random", "power_of_two"];
+
+/// Asserts that requests held to the places of `cx` are decided over
+/// `workers` as the whole write decides them, target for target: the
+/// decision of the host that asks a draw first ([`decide`]) beside the
+/// decision over every record written first, under two engines of
+/// `document` asked the same requests in the same order. `shaped` makes
+/// each request of its seed. No decision of the host is a draw's.
+fn assert_held_as_written<'a>(
+    document: &PolicySpec,
+    workers: &[Arc<dyn Worker>],
+    loads: Option<&Arc<LoadSnapshot>>,
+    cx: &Constraints<'_>,
+    shaped: impl Fn(u64) -> RequestFacts<'a>,
+    at: &str,
+) {
+    let (drawing, writing) = (applied_of(document.clone()), applied_of(document.clone()));
+    let clock = DecisionClock::new();
+    let drawn_pool = PoolRecords::new(workers, &drawing, &clock);
+    let written_pool = PoolRecords::new(workers, &writing, &clock);
+    let mut rows = Vec::new();
+    let mut scratch = Scratch::default();
+    for seed in 0..32u64 {
+        let now = Instant::now();
+        let request = shaped(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+
+        let live = Live::at(drawing.engine(), &clock, now, loads, None);
+        let mut facts = request;
+        let held = decide(
+            drawing.engine(),
+            &drawn_pool,
+            workers,
+            &live,
+            &mut facts,
+            cx,
+        );
+
+        let live = Live::at(writing.engine(), &clock, now, loads, None);
+        let mut facts = request;
+        facts.now_micros = live.now_micros();
+        let (written, pool_facts) = written_pool.write(workers, &live, &mut rows);
+        let whole = writing
+            .engine()
+            .decide(&facts, &pool_facts, written, cx, &mut scratch);
+
+        assert!(!held.trace().drew_first(), "{at}, seed {seed}: no draw's");
+        assert_eq!(
+            targets(&held),
+            targets(&whole),
+            "{at}, seed {seed}: the whole write's targets"
+        );
+        assert_eq!(
+            matches!(held, Decision::Shed(_)),
+            matches!(whole, Decision::Shed(_)),
+            "{at}, seed {seed}"
+        );
+    }
+}
+
+/// A request held to places is decided as the whole write decides it, at
+/// every size of its list, under each preset that draws: a first attempt,
+/// and a retry that names the first worker tried. Under 16 workers such a
+/// request is written whole, as every request that refuses a row is. From
+/// 16 its host asks no draw of it either, and writes the list whole. The
+/// fleets: every worker ready, and one whose states differ, with a report
+/// of every worker, of the first half and of none.
+#[test]
+fn a_request_held_to_places_is_the_whole_writes_at_every_size() {
+    /// A fleet of the case: its name, its workers and their reports.
+    type Fleet<'a> = (
+        &'a str,
+        &'a [Arc<dyn Worker>],
+        Option<&'a Arc<LoadSnapshot>>,
+    );
+    for size in [DRAW_FROM - 1, DRAW_FROM, DRAW_FROM + 1, 4 * DRAW_FROM] {
+        let tried = [WorkerId::from_address(&url(0))];
+        let last = size as u32 - 1;
+        let (few, alone) = ([1, 2, 5, last - 1], [last]);
+        let but_first: Vec<u32> = (1..=last).collect();
+        let ready = fleet(size);
+        let (mixed, all) = mixed_fleet(size);
+        let queued: Vec<i32> = (0..size / 2).map(|at| (at as i32 % 9) * 300).collect();
+        let (half, _) = reports(&queued, Duration::from_millis(5));
+        let fleets: [Fleet<'_>; 4] = [
+            ("every worker ready, no report", &ready[..], None),
+            ("states that differ, a report each", &mixed[..], Some(&all)),
+            ("states that differ, half reported", &mixed[..], Some(&half)),
+            ("states that differ, no report", &mixed[..], None),
+        ];
+        let fresh = |seed| RequestFacts { seed, ..single() };
+        let retry = |seed| RequestFacts {
+            seed,
+            attempt: 1,
+            tried: &tried,
+            ..single()
+        };
+        for (fleet, workers, loads) in fleets {
+            for name in DRAWING {
+                let document = PolicySpec::preset(name).expect("a built-in preset");
+                let held = [
+                    ("a few places", &few[..]),
+                    ("every place but the first", &but_first[..]),
+                    ("one place", &alone[..]),
+                ];
+                for (held, places) in held {
+                    let cx = Constraints {
+                        places: Some(places),
+                        ..Constraints::default()
+                    };
+                    let at = format!("{name}, {size} workers, {fleet}, {held}");
+                    assert_held_as_written(&document, workers, loads, &cx, fresh, &at);
+                    let at = format!("{at}, a retry");
+                    assert_held_as_written(&document, workers, loads, &cx, retry, &at);
+                }
+            }
+        }
+    }
+}
+
+/// From the draw's floor up a request held to places is asked no draw. A
+/// thread that has decided such requests alone never made the rows a draw
+/// asks about, and its targets stand among the places. The same thread's
+/// next request, held to nothing, is its draw's and makes them.
+#[test]
+fn a_request_held_to_places_is_asked_no_draw() {
+    const PLACES: [u32; 3] = [1, 2, 5];
+    for name in DRAWING {
+        for size in [DRAW_FROM, 4 * DRAW_FROM] {
+            // The rows are the calling thread's own: each list is decided
+            // by a thread that has decided nothing.
+            let decided = std::thread::spawn(move || {
+                let (spec, clock) = (applied(name), DecisionClock::new());
+                let workers = fleet(size);
+                let pool = PoolRecords::new(&workers, &spec, &clock);
+                let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+                let held = Constraints {
+                    places: Some(&PLACES),
+                    ..Constraints::default()
+                };
+                let drawn_rows = || with_buffers(|buffers| buffers.rows.len());
+                for seed in 0..8u64 {
+                    let mut facts = RequestFacts { seed, ..single() };
+                    let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &held);
+                    let named = targets(&decision);
+                    assert!(!decision.trace().drew_first(), "seed {seed}: no draw's");
+                    assert!(!named.is_empty(), "seed {seed}: a pick");
+                    assert!(
+                        named.iter().all(|(place, _)| PLACES.contains(place)),
+                        "seed {seed}: {named:?}"
+                    );
+                }
+                assert_eq!(drawn_rows(), 0, "no row of a draw is made");
+                let free = Constraints::default();
+                let drew = decide(spec.engine(), &pool, &workers, &live, &mut single(), &free);
+                assert!(drew.trace().drew_first(), "held to nothing: a draw");
+                assert_eq!(drawn_rows(), size, "the draw's rows");
+            });
+            assert!(decided.join().is_ok(), "{name}, {size} workers");
         }
     }
 }
@@ -563,7 +778,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         written.set(written.get() + 1);
         *row = *fixed;
-        live.write(workers[fixed.position as usize].as_ref(), row);
+        live.write::<false>(workers[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
     let decision = spec.engine().decide_drawn(

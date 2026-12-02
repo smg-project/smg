@@ -59,6 +59,10 @@ pub(crate) struct FoundDial {
 /// log. The key is the start's alone and no row holds it, so a replica
 /// started without it builds those objects with none. The same holds for
 /// the client identity and the private CAs such an object dials with.
+///
+/// A lease on file counts on its worker's object. The store keeps no count
+/// of its own: it is given the holder here, once, as the reader of its
+/// workers' counts ([`MemoryStore::counted_by`], [`Objects::count_of`]).
 pub(crate) struct WorkerObjects {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -101,13 +105,18 @@ impl WorkerObjects {
             Some(key) => objects.with_found_credential(key),
             None => objects,
         };
-        let objects = match found.clients {
+        let objects = Arc::new(match found.clients {
             Some(clients) => objects.with_found_http_clients(clients),
             None => objects,
-        };
+        });
+        // The first reader a store is given stays: a store has one holder.
+        // A second holder built over the store keeps objects that no lease
+        // of the store counts on.
+        let counts = Arc::clone(&objects);
+        let _ = store.counted_by(move |row| counts.count_of(row));
         Self {
             store,
-            objects: Arc::new(objects),
+            objects,
             tables,
         }
     }

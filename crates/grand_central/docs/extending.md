@@ -8,7 +8,7 @@ A host can add policy code of its own in three ways. This page covers each way, 
 | [A WebAssembly component](#load-a-webassembly-component) | A component for the `smg:policy` package. | Inside the host, under a memory cap and a metered budget. |
 | [A gRPC plugin](#call-a-grpc-plugin) | A `PolicyPlugin` service. | Behind a Unix socket, or TCP with mutual TLS. |
 
-Host code sets up both plugin kinds, and [Plugin inputs and fallback](#plugin-inputs-and-fallback) covers what they share. [The built-in stages](stages.md) lists the stock stages. [Embed the engine](embedding.md) covers a host that decides in its own process.
+Host code loads both plugin kinds, and [Plugin inputs and fallback](#plugin-inputs-and-fallback) covers what they share. A spec can name a loaded plugin of either kind: see [Name a plugin in a spec](#name-a-plugin-in-a-spec). [The built-in stages](stages.md) lists the stock stages. [Embed the engine](embedding.md) covers a host that decides in its own process.
 
 ## Register a Rust stage
 
@@ -22,6 +22,7 @@ Implement `Filter`, `Scorer` or `Picker`. Add a factory to `StageRegistry::built
 | `filter_with` | A filter that reads parameters. | The bare name, or `{ name: { .. } }`. |
 | `picker` | A picker that takes no parameter. | The bare name. A map under it is refused. |
 | `picker_with` | A picker that reads parameters. | The bare name, or `pick: { name: { .. } }`. |
+| `plugin` | A loaded plugin, under the name it was loaded under. | The name under `plugins`, and at one place of a profile. |
 
 - A factory handed to `scorer`, `filter` or `picker` runs once at a registration that finds its name free: its stage's name is checked there. It runs again where a validation reads an entry that names the stage, a dry run too.
 - Under one of [the engine's own refusal names](#the-engines-own-refusal-names), such as `binding`, such a factory runs at registration alone: validation refuses a spec that names the stage.
@@ -42,7 +43,7 @@ The engine sheds and declines requests under names of its own, which no stock st
 | `encoders` | `encode-vision` | `ec-compatible` | `encode-media` |
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
-| `profile-override` | | | |
+| `profile-override` | `shadow-frames` | `binding-labels` | |
 
 ### What a host says on its catalog
 
@@ -51,10 +52,37 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
-| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding. |
+| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
+| `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
+| `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `match.labels` on a binding. |
+| `keying_by_binding` | It reads a request's key by the binding that takes the request: through `InProcess::place` or `InProcess::place_overriding`, or by `AppliedSpec::key_sources_of` in its own maker. | A `sessions` rule in a spec that matches on a fact of the request. |
+| `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked` and what their answers hand on. No maker of its own makes a request. | What its sum opens. Today that is what `keying_by_binding` opens. |
 
-Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles` is in a build with the `in-process` feature, as `InProcess::place_overriding` is. The SMG gateway and the standalone service say none yet. The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band) and of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile).
+Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `holding_labels` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings` and `asking_by_placing_calls`. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+
+`asking_by_placing_calls` is a sum. It says each word the placing calls keep with nothing more asked of their host. Today that is `keying_by_binding` alone.
+
+A word joins the sum only where those calls keep it by themselves, and a case through `InProcess::place` shows it. From that landing every host that says the sum takes what the word opens. A host with a maker or rows of its own says each word it keeps, by that word's own call.
+
+The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions).
+
+A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a shadow. Any other profile keys by its own blocks, and its depths are held to them. A shadow is held by its name alone, at its live profile's own depth too.
+
+### A host's own check of a spec
+
+A catalog can carry its host's own judge of a spec: `StageRegistry::builtin().judged_by(|spec| ...)`. The judge refuses a spec for a reason the crate cannot know, such as a field no request of that host can hold.
+
+- The validator asks the judge first, ahead of its own checks, at every door that validates over the catalog.
+- The doors are a start and a later spec (`validate_in`), and the operator door's `apply`, `enforce`, `dry_run` and `roll_back`.
+- A stored spec and a leader's generation are judged as they enter. So are `dry_run_against` and a spec a controller pushes (`service::client::apply_pushes`).
+- A refusal reads as the validator's own, in the judge's words. A door that counts a refusal counts it, and the spec in force stays.
+- The judge sees the spec as it was read, with nothing checked yet. It can be asked on any thread, and more than once a spec.
+- It is asked of the standing spec again, of a stored spec and of a rollback too.
+- It reads the spec against its host's settings. It waits for nothing and takes no lock a request holds.
+- A judge that panics is held where a door holds a spec's fault, as a stage's check that panics is.
+- A judge builds no stage. A judged table keeps a profile's stages across specs as the same table with no judge does.
+- A later `judged_by` replaces the judge. The stock catalog judges nothing, and no request reads the catalog.
 
 ### The example program
 
@@ -71,6 +99,14 @@ target/release/grand-central-example --controller-id controller-0 \
 - A filter or a scorer you register opens a stream of its own where it draws: `Draw::for_stage(facts.seed, self.name())`.
 - The seed's own stream is `Draw::new(facts.seed)`. `best` reads it between tied rows.
 - A stage that draws one of two from that stream can draw the very number `best` draws between two tied rows. The two choices are then one draw, not two.
+
+### A stage that reads no request
+
+- A scorer or a picker you register is taken to read the request it is handed: `Scorer::reads_request` and `Picker::reads_request` answer yes by default.
+- A stage that reads the request's seed and the decision's instant, and no other fact of the request, can answer no. The rows it is handed are no fact of the request.
+- Where every scorer and the picker of a profile answer no, `InProcess::place` can decide a plain single request of that profile without building the request. The design's section 5.6 lists what else the place must hold.
+- The stages are then handed the request's model, phase, seed, budget and prompt sizes and the decision's instant, and every other fact at its default.
+- The engine reads the answer when it is built for a spec. A stage that answers no and reads another fact reads that default: nothing reports it.
 
 ### A host with a store of its own
 
@@ -114,6 +150,16 @@ impl Scorer for PreferWorker {
         }
         TieBand::NORMALIZED
     }
+
+    // True: a row's score reads that row alone.
+    fn row_wise(&self) -> bool {
+        true
+    }
+
+    // False: it only places, and turns no request away.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
 }
 
 stages.scorer_with("prefer-worker", |build| {
@@ -143,6 +189,11 @@ impl Filter for MinFree {
 
     fn keep(&self, facts: &RequestFacts<'_>, candidate: &Candidate, _: &Constraints<'_>) -> bool {
         facts.in_flight(candidate).saturating_add(self.slots) <= 8
+    }
+
+    // True: its answer for a row reads that row alone.
+    fn row_wise(&self) -> bool {
+        true
     }
 }
 
@@ -189,6 +240,16 @@ impl Picker for PastFirst {
         let from = (self.rows as usize).min(kept.len());
         Best.pick(facts, candidates, &kept[from..], &scores[from..], band, out);
     }
+
+    // True where it passes over no row: it then takes the best of every row.
+    fn takes_best(&self) -> bool {
+        self.rows == 0
+    }
+
+    // False: it declines only where it passes over every row, and reads no report.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
 }
 
 stages.picker_with("past-first", |build| {
@@ -227,6 +288,54 @@ pick:
 - Whatever a spec writes under a stock stage that takes no parameter is refused.
 - A Rust caller that makes a `ProfileSpec` by `ProfileSpec::of(pick)` and assigns its filters holds them as `document::FilterSpec`. `"healthy".into()` reads as before. A `String` pushed or compared does not: use `.into()` and `FilterSpec::name()`.
 - A Rust caller that matches on `document::PickSpec` adds a wildcard arm: the type is non-exhaustive and holds `Added`.
+
+### What a stage costs
+
+Over a large pool the engine decides many requests without a pass over every worker. It does so only where each stage of the profile says it may. Each of the three stages above says so in one method, which answers `false` by default. One stage that keeps the default gives up, for its whole profile, what the table's last column names.
+
+| Method | A stage answers `true` where | What the answer spares |
+|---|---|---|
+| `Scorer::row_wise` | It scores a row from that row alone, whichever rows it is handed and in whatever order. | The pass over every worker, under a picker that draws first, as `power-of-two` and `best` with a sample do. |
+| `Filter::row_wise` | It keeps or drops a row by that row alone, and answers the same however often it is asked. | That pass, and the pass under a hash ring that places a keyed request by itself. |
+| `Picker::takes_best` | It compares every row it is handed and takes the best scores among them, in their order. It draws between equal scores alone. | The pass where `consistent-hash` is the profile's one scorer. Under any other scorer its profile reads every worker. |
+
+One more method costs on a served controller alone. `refuses_by_reports` answers `true` by default. A stage that only places, or refuses by nothing its gateways report, answers `false`, as the scorer and the picker above do. The filter above refuses by a count of requests in flight, so it keeps the default. Where one stage keeps the default, the controller applies its gateways' late reports ahead of each decision.
+
+These methods may move behind one `hints()` value before the first release. [`best` with a sample](stages.md#best-with-a-sample) lists the stock scorers that work on a draw.
+
+The first table counts the instructions of one decision: a single request's, and a pair's in its last three rows. Each row is a cell of the `in_process` benchmark, counted under callgrind as [the head of its file](../benches/in_process.rs) says. A count is the median of three runs. A silent stage is the stage shown above with none of these methods.
+
+| Profile | Cell | 8 workers | 64 workers | 512 workers |
+|---|---|---|---|---|
+| The `power_of_two` preset | `power_of_two` | 3,659 | 3,688 | 3,727 |
+| With the scorer, silent | `host_scorer` | 4,828 | 14,036 | 87,701 |
+| With the scorer as shown | `host_scorer_hinted` | 3,872 | 3,901 | 3,940 |
+| The `consistent_hashing` preset | `consistent_hashing` | 3,258 | 3,388 | 3,520 |
+| With the filter, silent | `host_filter` | 4,487 | 16,632 | 113,011 |
+| With the filter as shown | `host_filter_hinted` | 3,597 | 3,727 | 3,859 |
+| The picker in the place of `best`, silent | `host_picker` | 3,971 | 14,530 | 98,175 |
+| The picker in the place of `best`, at `rows: 0` | `host_picker_hinted` | 3,243 | 3,373 | 3,505 |
+| With the scorer as shown | `host_scorer_keyed` | 4,245 | 15,737 | 106,807 |
+| The `least_load` preset | `least_load` | 5,942 | 25,032 | 172,367 |
+| With the scorer as shown | `host_scorer_whole` | 6,238 | 26,258 | 181,663 |
+| A pair under `power_of_two` | `pair_power_of_two` | 7,983 | 9,120 | 19,010 |
+| With the scorer on both sides, silent | `pair_host_scorer` | 11,590 | 38,689 | 255,767 |
+| With the scorer on both sides, as shown | `pair_host_scorer_hinted` | 8,415 | 9,552 | 19,442 |
+
+- `least_load` reads every worker for each request. A stage beside it costs its own work, whatever its method answers.
+- The hash ring's scorer places a keyed request by itself while it is its profile's one scorer. A second scorer ends that, whatever its method answers.
+- The counts move as the engine does. Between two runs of one build a cell moves by under twenty instructions. Run the cells to read them on your build.
+
+A plugin's decision is timed. The second table gives the nanoseconds of one decision whose three stages are one plugin, beside the same profile out of built-in stages. Read each row against the row of built-in stages: a time holds for the machine that measured it.
+
+| Profile | Benchmark id | 8 workers | 64 workers | 512 workers |
+|---|---|---|---|---|
+| Built-in stages | `policy_wasm/native/<n>` | 116 | 351 | 2,450 |
+| A WebAssembly component of the `policy-packed` world | `policy_wasm/decide/packed/<n>` | 2,250 | 3,650 | 14,300 |
+| A WebAssembly component of the `policy` world | `policy_wasm/decide/record/<n>` | 4,140 | 16,000 | 112,000 |
+| A gRPC plugin over a Unix socket | `policy_grpc/decide/all/<n>` | 43,600 | 63,800 | 203,000 |
+
+The gRPC benchmark times the same floor as `policy_grpc/native/<n>`.
 
 ### What a factory can ask
 
@@ -418,6 +527,54 @@ fn component_scorer(
 
 [Component build and host example](../../../examples/wasm/wasm-guest-policy) · [WIT](../contracts/smg-policy.wit) · [Host configuration](../src/plugins/wasm/config.rs)
 
+## Name a plugin in a spec
+
+A host can hand a loaded plugin to its stage catalog: a WebAssembly component or a gRPC plugin. A spec then names the plugin, and no host code builds its stages.
+
+```rust
+use std::sync::Arc;
+use smg_grand_central::{
+    plugins::shared::OpenDecisions,
+    plugins::wasm::{Plugin, PluginSpec, Runtime},
+    stages::StageRegistry,
+};
+
+fn catalog_with(
+    decisions: &Arc<OpenDecisions>,
+    component: Vec<u8>,
+) -> Result<StageRegistry, Box<dyn std::error::Error>> {
+    let runtime = Arc::new(Runtime::new(decisions)?);
+    let plugin = Plugin::load(&runtime, PluginSpec::new("team-scorer", component))?;
+    let mut stages = StageRegistry::builtin();
+    stages.plugin(&plugin)?;
+    Ok(stages)
+}
+```
+
+```text
+plugins:
+  team-scorer: { failure: open }
+profiles:
+  default:
+    score:
+      - least-load
+      - team-scorer: { weight: 2 }
+    pick: best
+```
+
+- Hand the catalog to the validator as for a Rust stage. [The `plugins` field](policy-spec.md#plugins) lists the spec's rules.
+- A plugin's name is the name of its `PluginSpec` or its `GrpcPluginSpec`. Plugins and stages share one namespace: `plugin` refuses a name that is held.
+- A spec states no source of a plugin. The code a process runs and the address it dials are those its host loaded.
+- So an apply, a dry run and a spec read again load nothing. They bind the plugins that are loaded.
+- The validator refuses a spec that names a plugin the catalog does not hold. Its error stands at `plugins.<name>`.
+- The stages are the adapters of this page, with no fallback stage. The spec's `failure` word decides where the plugin fails, whatever the plugin's own row says.
+- Each validation takes one binder of the plugin. So the profiles of one spec forward a lifecycle event once.
+- A filter's stage forwards no event. So the validator refuses a plugin that subscribes to events where the spec names it under `filter` alone.
+- The validator refuses a gRPC plugin at a place whose stage its acknowledgement left out when the host loaded it. A WebAssembly component exports all three stages. So a spec cannot name a gRPC plugin that lists no stage: host code binds it.
+- A gRPC plugin's decision on a thread whose stream is not open takes the `failure` word at once. Call `Plugin::warm` on each deciding thread.
+- The validator refuses a plugin loaded under one of [the engine's own refusal names](#the-engines-own-refusal-names).
+- Neither stock program loads a plugin yet: `plugin` is a call of host code.
+
 ## Call a gRPC plugin
 
 - Implement the `PolicyPlugin` service with the supplied proto.
@@ -462,7 +619,7 @@ fn socket_picker(
 
 ## Plugin inputs and fallback
 
-Host code sets up both plugin kinds. A policy spec can name a registered stage adapter through the host's catalog. Under one of the engine's own refusal names it cannot: validation refuses that spec. A spec has no `plugins` field.
+Host code loads both plugin kinds. A policy spec can name a loaded plugin under `plugins`: see [Name a plugin in a spec](#name-a-plugin-in-a-spec). It can also name a stage adapter that the host registered in its catalog, with no `plugins` entry. Under one of the engine's own refusal names it can name neither: validation refuses that spec.
 
 A host building a profile in Rust can bind several adapters to one plugin binding. Catalog registration requires a distinct stage name for each entry, and each adapter takes its name from its plugin.
 

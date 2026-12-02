@@ -17,7 +17,12 @@
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/engine.md`.
 
-use std::{borrow::Cow, collections::VecDeque, ops::Range, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashSet, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 
 use crate::{
     event::{
@@ -49,8 +54,13 @@ enum Closed {
 }
 
 /// A [`Format`] running as a [`Parser`]. One per generated choice.
+///
+/// The layout is pinned (`repr(C)`) to keep the scanner, which [`Parser::feed`] reads at every
+/// delta, at the front whatever the size of the other fields; it is no interface.
 #[derive(Debug)]
+#[repr(C)]
 pub struct Engine {
+    scanner: Scanner,
     /// The table, shared with every engine that runs it.
     format: Arc<Format>,
     /// The request's tools, which type a tagged call's values and say which functions a call may
@@ -61,16 +71,16 @@ pub struct Engine {
     /// (one allocation, for an output with a call) and searched per call ([`Self::declares`]).
     /// A plain option behind `&mut self`, so the engine stays `Sync`.
     names: Option<Box<[usize]>>,
-    scanner: Scanner,
     state: usize,
     /// The call being assembled while the engine is in an arguments state.
     call: Option<Box<dyn CallAssembler>>,
     calls: u32,
     /// Where the output's call ids count from.
     ids: CallIds,
-    /// The ids this output's calls were given, in order: a table that carries the model's id
-    /// falls back to the minted one where a header repeats an id already given.
-    given_ids: Vec<String>,
+    /// The ids this output's calls were given, held where the table carries the model's id and
+    /// nowhere else: a header that repeats one of them gives way to the minted id. A set, so
+    /// settling a call's id costs the same wherever the call stands in the turn.
+    given_ids: HashSet<String>,
     tokens: Ledger,
     reasoning_tokens: u32,
     stage: Stage,
@@ -80,6 +90,10 @@ pub struct Engine {
     stay: Stay,
     /// A shaped call whose terminal arrived and whose header is still being read.
     pending: Option<Pending>,
+    /// A shaped call whose header failed and started again behind its terminal written a second
+    /// time ([`Self::give_back`]), from then until that terminal comes out of the bytes given
+    /// back: its header holds every byte read after that terminal, none of which is read again.
+    moved: Option<Pending>,
     /// The bytes of the call being assembled, and the ignored terminals that arrived among them
     /// while the assembler held bytes.
     region: Region,
@@ -443,6 +457,11 @@ fn assembler(
                 json::list::Framing::ObjectOrList { opener }
             },
         )),
+        // The dicts' reader takes every byte of the output, the family's call marker among
+        // them, wherever the prose writes it.
+        Some(CallSyntax::PythonDicts(opener)) => {
+            Box::new(pythonic::dicts::Assembler::new(index, ids, opener))
+        }
         Some(CallSyntax::Xml) => Box::new(tagged::xml::Assembler::new(index, id())),
         Some(CallSyntax::Attributed(tags)) => {
             Box::new(tagged::attributed::Assembler::new(index, id(), tags))
@@ -473,7 +492,7 @@ fn assembler(
         // validates enters the state no other way.
         Some(CallSyntax::Shaped(shape)) => Box::new(ShapedCall {
             call: shape::Assembler::new(index, id(), shape, values, None)
-                .with_call_id(CallId::Minted, &[]),
+                .with_call_id(CallId::Minted),
             declared: declared.clone(),
         }),
     }
@@ -541,13 +560,14 @@ impl Engine {
             call: None,
             calls: 0,
             ids,
-            given_ids: Vec::new(),
+            given_ids: HashSet::new(),
             tokens: Ledger::new(),
             reasoning_tokens: 0,
             stage: Stage::Fresh,
             at_turn_start,
             stay: Stay::default(),
             pending: None,
+            moved: None,
             region: Region::default(),
             scratch: Events::new(),
             json_answer: false,
@@ -716,9 +736,23 @@ impl Engine {
     /// alike, since a scan from a piece's start reads nothing before it, and the scanner takes
     /// what it held back. When the queue runs out first, what was held comes after them, and the
     /// new scan stands; at the end of the stream it is finished.
-    fn scan_again(&mut self, text: String, queue: &mut VecDeque<Piece<'_>>, at_end: bool) {
+    fn scan_again(&mut self, mut text: String, queue: &mut VecDeque<Piece<'_>>, at_end: bool) {
         let held = self.scanner.set_aside();
         let mut pieces = owned(&self.scanner.feed(&text));
+        if let Some(moved) = self.moved.take() {
+            // `text` ends at the terminal a header started again behind ([`Self::give_back`]).
+            // The header stands for that terminal where the scan gives it as its last piece
+            // after text alone and holds nothing: what follows is then cut as it was when the
+            // header read it, and the terminal is the next one taken ([`Self::take`]). Anywhere
+            // else every byte is scanned in one go, as before the header moved.
+            if self.scanner.held().is_empty() && ends_at_terminal(&pieces, moved.terminal) {
+                self.moved = Some(moved);
+            } else {
+                drop(self.scanner.set_aside());
+                text.push_str(&moved.call.into_header_bytes());
+                pieces = owned(&self.scanner.feed(&text));
+            }
+        }
         while !self.scanner.held().is_empty() {
             let Some(piece) = queue.pop_front() else {
                 break;
@@ -745,17 +779,23 @@ impl Engine {
             // The header reads the piece's bytes as they are: a marker's are the table's.
             return match piece {
                 Piece::Text(text) => self.read_header(&text, out),
-                Piece::Marker(index) => {
-                    let format = Arc::clone(&self.format);
-                    self.read_header(format.terminal_text(index), out)
-                }
+                Piece::Marker(index) => self.read_terminal(index, out),
             };
         }
+        // The first terminal after a header started again is the one it stands behind
+        // ([`Self::scan_again`]). Where the terminal opens a call here, the header is that
+        // call's; where it does not, the bytes the header holds follow it and are read again.
+        let mut moved = match piece {
+            // Tested first: a table with no shaped call never parks a header, and moving the
+            // empty field out for each of its markers was counted in every parse.
+            Piece::Marker(_) if self.moved.is_some() => self.moved.take(),
+            _ => None,
+        };
         if matches!(piece, Piece::Marker(_)) && self.quoted() {
             // Inside a string of the JSON answer the marker is the answer's text, whatever row
             // or header it would take outside one ([`Self::reads_json_answer`]).
             self.place(piece, out);
-            return None;
+            return header_bytes(moved);
         }
         if let Piece::Marker(index) = piece {
             let leaves = self.format.next(self.state, index).is_some();
@@ -764,17 +804,20 @@ impl Engine {
                 if !self.call_closes(&terminal) {
                     // The trailer does not end at the terminal: it closes nothing and is the
                     // call's text, as the template's closing pattern reads past it.
+                    // No header stands moved here: it moves behind a terminal with a row into
+                    // a call's state, and the table check gives a state that holds a call no
+                    // such row and starts no turn in one ([`Format::validate`]).
                     self.text(Cow::Owned(terminal), out);
-                    return None;
+                    return header_bytes(moved);
                 }
             }
-            if let Some(pending) = self.pending_call(index) {
+            if let Some(pending) = self.pending_call(index, &mut moved) {
                 self.pending = Some(pending);
                 return self.read_header("", out);
             }
         }
         self.place(piece, out);
-        None
+        header_bytes(moved)
     }
 
     /// Takes one piece where the turn and the table put it: the turn's first piece decides where
@@ -830,8 +873,10 @@ impl Engine {
 
     /// A shaped call pending its header, when terminal `index` has a row into the call's state from
     /// this state, or, as the turn's first piece, from the state the turn starts in: the header is
-    /// read before anything the row does, the turn's start included.
-    fn pending_call(&self, index: usize) -> Option<Pending> {
+    /// read before anything the row does, the turn's start included. Its header is the one
+    /// `moved` holds, where a header started again behind this terminal: the header of a new
+    /// call that has read the bytes after it. Without a row, `moved` is left as it is.
+    fn pending_call(&self, index: usize, moved: &mut Option<Pending>) -> Option<Pending> {
         let Some(&CallSyntax::Shaped(shape)) = self.format.call_syntax() else {
             return None;
         };
@@ -844,12 +889,16 @@ impl Engine {
         if self.format.emits(to) != Emits::Arguments {
             return None;
         }
-        let terminal = self.format.terminal_text(index);
-        let id = self.ids.id(self.calls);
-        let values = self.format.value_reader();
-        let call =
-            shape::Assembler::new(self.calls, id, shape, values, terminal.chars().next_back())
-                .with_call_id(self.format.call_id_source(), &self.given_ids);
+        let call = match moved.take() {
+            Some(moved) => moved.call,
+            None => {
+                let terminal = self.format.terminal_text(index);
+                let id = self.ids.id(self.calls);
+                let values = self.format.value_reader();
+                shape::Assembler::new(self.calls, id, shape, values, terminal.chars().next_back())
+                    .with_call_id(self.format.call_id_source())
+            }
+        };
         Some(Pending {
             terminal: index,
             from,
@@ -862,7 +911,29 @@ impl Engine {
     /// gives the bytes back once the header decides. Returns what to read again then.
     fn read_header(&mut self, bytes: &str, out: &mut Events) -> Option<String> {
         let pending = self.pending.as_mut()?;
-        match pending.call.header(bytes) {
+        let header = pending.call.header(bytes);
+        self.header_decided(header, out)
+    }
+
+    /// Reads terminal `index`, which arrived while a shaped call's header is being read, into
+    /// the header as its bytes. The call's own terminal is one a header that fails can start
+    /// again behind ([`Self::give_back`]).
+    fn read_terminal(&mut self, index: usize, out: &mut Events) -> Option<String> {
+        let format = Arc::clone(&self.format);
+        let bytes = format.terminal_text(index);
+        let pending = self.pending.as_mut()?;
+        let header = if index == pending.terminal {
+            pending.call.header_opener(bytes)
+        } else {
+            pending.call.header(bytes)
+        };
+        self.header_decided(header, out)
+    }
+
+    /// What the header's answer does: the row is taken once it matched, the bytes are given
+    /// back once it failed. Returns what to read again then.
+    fn header_decided(&mut self, header: shape::Header, out: &mut Events) -> Option<String> {
+        match header {
             shape::Header::Pending => None,
             shape::Header::Matched => Some(self.open_shaped(out)),
             shape::Header::Failed => Some(self.give_back(out)),
@@ -920,12 +991,25 @@ impl Engine {
     /// the state it came in, as a regular expression's search for the call's opening goes on after
     /// it, and the rest of the terminal and every byte the header read are handed back to read
     /// again. None of them was emitted, so the tokens are still counted in the output's order.
+    ///
+    /// Where the header read the terminal again and stood behind it as the header of a new call
+    /// would, it starts again there ([`shape::Assembler::restart_header`]) and only the bytes
+    /// up to that terminal are handed back: the header keeps what it read after it and waits in
+    /// `moved` for the terminal to come out of them ([`Self::scan_again`]). An answer that
+    /// writes the terminal over and over with no header then has each byte read by one header,
+    /// where each terminal's header read every byte after it up to the hold cap.
     fn give_back(&mut self, out: &mut Events) -> String {
-        let Some(Pending { terminal, call, .. }) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             return String::new();
         };
-        let mut first = self.format.terminal_text(terminal).to_string();
-        first.push_str(&call.into_header_bytes());
+        let mut first = self.format.terminal_text(pending.terminal).to_string();
+        match pending.call.restart_header() {
+            Some(before) => {
+                first.push_str(&before);
+                self.moved = Some(pending);
+            }
+            None => first.push_str(&pending.call.into_header_bytes()),
+        }
         let at = first.chars().next().map_or(0, char::len_utf8);
         let again = first.split_off(at);
         self.place(Piece::Text(first.into()), out);
@@ -1555,10 +1639,20 @@ impl Engine {
         events: impl IntoIterator<Item = Event<'d>>,
         out: &mut Events<'d>,
     ) {
-        for event in events {
-            if let Event::ToolCallStart { id, name, .. } = &event {
+        for mut event in events {
+            if let Event::ToolCallStart {
+                index, id, name, ..
+            } = &mut event
+            {
+                // The id a header carries stands unless this output gave it already: a repeat
+                // gives way to the id minted for the call, so a response's ids stay distinct.
+                if self.format.call_id_source() == CallId::Header
+                    && !self.given_ids.insert(id.clone())
+                {
+                    *id = self.ids.id(*index);
+                    self.given_ids.insert(id.clone());
+                }
                 self.calls += 1;
-                self.given_ids.push(id.clone());
                 if !self.declared.tools().is_empty() && !self.declares(name) {
                     let unknown = Event::Malformed {
                         text: self.tokens.text(""),
@@ -1752,6 +1846,20 @@ fn piece_text<'p>(format: &'p Format, piece: &'p Piece<'_>) -> &'p str {
 /// bytes it was read from.
 fn owned(scanned: &Scanned<'_>) -> Vec<Piece<'static>> {
     scanned.pieces().map(Piece::into_owned).collect()
+}
+
+/// Whether `pieces` are text and then the terminal at `index`, their last.
+fn ends_at_terminal(pieces: &[Piece<'_>], index: usize) -> bool {
+    matches!(
+        pieces.split_last(),
+        Some((Piece::Marker(last), before))
+            if *last == index && before.iter().all(|piece| matches!(piece, Piece::Text(_)))
+    )
+}
+
+/// The bytes the header of `moved` holds, to read again: its terminal opened no call.
+fn header_bytes(moved: Option<Pending>) -> Option<String> {
+    moved.map(|moved| moved.call.into_header_bytes())
 }
 
 impl Parser for Engine {

@@ -4,6 +4,7 @@ use openai_protocol::{
     model_card::ModelCard,
     worker::{HealthCheckConfig, WorkerStatus},
 };
+use smg_grand_central::document::{OverloadSpec, Pairing, PolicySpec};
 use smg_worker::identity::basic::{ConnectionMode, Worker};
 use tower::ServiceExt;
 
@@ -473,6 +474,182 @@ fn http_workers_are_exempt_from_tokenizer_gate() {
     assert!(snapshot.tokenizers_ready);
 }
 
+/// A gateway under a controller (`--grand-central-address`): the tokenizers
+/// of the workers its controller tells it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod a_followed_worker {
+    use std::collections::BTreeMap;
+
+    use smg_grand_central::{
+        engine::{Role, WireModes},
+        service::controller::{Controller, Scope, State},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+    };
+    use smg_worker::test_support::RefusedAddress;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::{
+        app_context::{worker_follower_tests::controller_config, AppContext},
+        workflow::{
+            tokenizer_registration::test_support::tokenizer_dir,
+            worker_events::spawn_worker_event_reactions, JobQueue, JobQueueConfig, WorkflowEngines,
+        },
+    };
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// The `/readiness` answer of `state`: its status and its body.
+    async fn answer(state: &ProbeState) -> (StatusCode, serde_json::Value) {
+        let response = state.readiness_response();
+        (response.status(), json_of(response).await)
+    }
+
+    /// A gRPC worker the controller tells runs no registration workflow
+    /// here: the task on the registry's events submits its model's tokenizer
+    /// job, from the row's labels. Readiness holds the gateway at its
+    /// tokenizer rule until that load, and is ready behind it. An HTTP
+    /// worker the controller tells gets no tokenizer, as one registered here
+    /// gets none. Once the controller removes the gRPC worker, its model's
+    /// tokenizer leaves with it.
+    #[tokio::test]
+    async fn a_followed_grpc_workers_tokenizer_loads_and_readiness_turns_ready() {
+        const MODEL: &str = "followed-model";
+        const PLAIN_MODEL: &str = "followed-plain-model";
+        let mut controller = Controller::bind(controller_config()).await.expect("bind");
+        controller
+            .identity_as_told("gateway")
+            .expect("a listener of the configuration");
+        let address = controller
+            .addresses()
+            .of(Scope::Gateway)
+            .expect("the gateway's listener");
+        let mut leads = controller.readiness();
+        let (store, holder) = (controller.store(), controller.workers());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let serve = controller.serve(async {
+            let _ = stopped.await;
+        });
+        // Nothing dials either worker: its row states no probe.
+        let (unserved, plain) = (RefusedAddress::reserve(), RefusedAddress::reserve());
+        let url = format!("grpc://{}", unserved.addr());
+        let plain_url = format!("http://{}", plain.addr());
+        let tokenizer = tokenizer_dir();
+        let source = tokenizer.path().to_str().expect("a UTF-8 path");
+        // A worker the controller alone is told, made ready there as a
+        // registration makes one. Its row names a tokenizer.
+        let tell = |url: &str, model: &str, wire_modes: WireModes| {
+            let stated = WorkerFacts {
+                key: url.to_owned(),
+                engine: url.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes,
+                models: vec![model.to_owned()],
+                dp_size: 1,
+                labels: BTreeMap::from([("tokenizer_path".to_owned(), source.to_owned())]),
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            };
+            let id = holder
+                .upsert(&store, stated, Registrant::Control)
+                .expect("the controller's store takes the row")
+                .id();
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder.connect_row(&store, id, revision);
+            id
+        };
+        let followed = async {
+            assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+            // The start under an address: the context with its follower,
+            // then the job queue, the workflow engines and the task on the
+            // registry's events.
+            let config = RouterConfig {
+                grand_central: true,
+                grand_central_address: Some(address.to_string()),
+                ..RouterConfig::default()
+            };
+            let app = AppContext::from_config(config, 60, None, None)
+                .await
+                .expect("the gateway starts");
+            let app = Arc::new(app);
+            app.worker_job_queue
+                .set(JobQueue::new(
+                    JobQueueConfig::default(),
+                    Arc::downgrade(&app),
+                ))
+                .ok();
+            app.workflow_engines
+                .set(WorkflowEngines::new(&app.router_config))
+                .ok();
+            spawn_worker_event_reactions(&app);
+            let state = ProbeState::new(app.inflight_tracker.clone());
+
+            // The HTTP worker first: the task reads its event ahead of the
+            // gRPC worker's.
+            tell(&plain_url, PLAIN_MODEL, WireModes::HTTP);
+            let id = tell(&url, MODEL, WireModes::GRPC);
+            let healthy = || {
+                let workers = app.worker_registry.get_all();
+                workers.iter().filter(|worker| worker.is_healthy()).count()
+            };
+            tokio::time::timeout(WAIT, async {
+                while healthy() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("both workers the controller told are followed");
+
+            let ready = tokio::time::timeout(WAIT, async {
+                loop {
+                    state.recompute_with(
+                        &app.worker_registry,
+                        &app.router_config,
+                        |model| app.tokenizer_registry.get(model).is_some(),
+                        MmProcessingMode::Auto,
+                    );
+                    if answer(&state).await.0 == StatusCode::OK {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            let (status, body) = answer(&state).await;
+            assert!(ready.is_ok(), "readiness stays at {status}: {body}");
+            let grpc = app.worker_registry.get_by_url(&url);
+            let grpc = grpc.expect("the gRPC worker is followed");
+            assert!(grpc.connection_mode().uses_grpc_pipeline());
+            assert!(app.tokenizer_registry.contains(MODEL));
+            assert!(
+                !app.tokenizer_registry.contains(PLAIN_MODEL),
+                "an HTTP worker's model gets no tokenizer here"
+            );
+
+            // The controller removes the gRPC worker: its model's tokenizer
+            // leaves with its last worker, as a removal here releases one.
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder
+                .remove(&store, id, revision)
+                .expect("the controller's store takes the removal");
+            tokio::time::timeout(WAIT, async {
+                while app.tokenizer_registry.contains(MODEL) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the tokenizer leaves with the worker");
+            stop.send(()).expect("the controller serves");
+        };
+        let (served, ()) = tokio::join!(serve, followed);
+        served.expect("the controller stops");
+    }
+}
+
 #[test]
 fn recompute_resolves_tokenizers_through_registry() {
     let state = probe_state();
@@ -497,12 +674,17 @@ fn recompute_resolves_tokenizers_through_registry() {
     assert!(!snapshot.tokenizers_ready);
 }
 
-#[tokio::test]
-async fn prepared_epd_readiness_requires_compatible_pipeline() {
+/// The model the prepared-input cases serve.
+const PREPARED_MODEL: &str = "served-qwen";
+
+/// The decode worker of [`prepared_pool`].
+const PREPARED_DECODE: &str = "grpc://127.0.0.1:9503";
+
+/// The settings of an encode-prefill-decode gateway whose workers run the
+/// prepared-input pipeline, with no tokenizer to wait for.
+fn prepared_config() -> RouterConfig {
     use openai_protocol::worker::RuntimeType;
 
-    let state = probe_state();
-    let registry = WorkerRegistry::new();
     let mut router_config = config(RoutingMode::EncodePrefillDecode {
         encode_urls: vec![],
         prefill_urls: vec![],
@@ -513,17 +695,28 @@ async fn prepared_epd_readiness_requires_compatible_pipeline() {
     });
     router_config.disable_tokenizer_autoload = true;
     router_config.startup_worker_runtime_type = Some(RuntimeType::Sglang);
-    for (port, role, kv) in [
-        (9501, WorkerType::Encode, "mooncake"),
-        (9502, WorkerType::Prefill, "mooncake"),
-        (9503, WorkerType::Decode, "nixl"),
+    router_config
+}
+
+/// A registry of [`PREPARED_MODEL`]'s encode, prefill and decode workers,
+/// each ready and stating its role's prepared input, with the decode's KV
+/// backend as `decode_kv` says it. The three fit one pipeline where it is
+/// the others' `mooncake`.
+fn prepared_pool(decode_kv: &str) -> WorkerRegistry {
+    use openai_protocol::worker::RuntimeType;
+
+    let registry = WorkerRegistry::new();
+    for (url, role, kv) in [
+        ("grpc://127.0.0.1:9501", WorkerType::Encode, "mooncake"),
+        ("grpc://127.0.0.1:9502", WorkerType::Prefill, "mooncake"),
+        (PREPARED_DECODE, WorkerType::Decode, decode_kv),
     ] {
         let mut cap = test_capability(role, 1);
         cap.kv_backend = kv.into();
         registry
             .register(Arc::new(
-                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
-                    .model(ModelCard::new("served-qwen"))
+                BasicWorkerBuilder::new(url)
+                    .model(ModelCard::new(PREPARED_MODEL))
                     .worker_type(role)
                     .runtime_type(RuntimeType::Sglang)
                     .connection_mode(ConnectionMode::Grpc)
@@ -537,6 +730,14 @@ async fn prepared_epd_readiness_requires_compatible_pipeline() {
             ))
             .unwrap();
     }
+    registry
+}
+
+#[tokio::test]
+async fn prepared_epd_readiness_requires_compatible_pipeline() {
+    let state = probe_state();
+    let registry = prepared_pool("nixl");
+    let router_config = prepared_config();
     let tokenizers = TokenizerRegistry::new();
     state.recompute(&registry, &tokenizers, &router_config);
     let snapshot = state.readiness();
@@ -545,6 +746,148 @@ async fn prepared_epd_readiness_requires_compatible_pipeline() {
         snapshot.models[0].reason,
         Some("no_compatible_epd_pipeline")
     );
+}
+
+/// A pool the two words tell apart ([`prepared_pool`], one fitting
+/// pipeline). Its workers report no transfer backend, so its prefill pairs
+/// with its decode under every pairing mode but strict. Its decode is
+/// vetoed by overload alone, so a pair's placement takes it only where a
+/// pool whose every worker is vetoed steers.
+fn pool_the_words_tell_apart() -> WorkerRegistry {
+    let registry = prepared_pool("mooncake");
+    let decode = registry.get_by_url(PREPARED_DECODE);
+    decode.expect("the decode worker").set_overloaded(true);
+    registry
+}
+
+/// Whether [`pool_the_words_tell_apart`] holds a pipeline under two words:
+/// under a pairing that is not strict and no shed, and under no other.
+fn holds_a_pipeline(pairing: PdPairingMode, shed: bool) -> bool {
+    pairing != PdPairingMode::Strict && !shed
+}
+
+/// The model's entry in the readiness a gateway's own server derives over
+/// `registry`. The two places a pair's placement reads its two words are
+/// made as a start makes them of `router_config`: the policy registry,
+/// which the probe state holds, and the shed word written to `registry`.
+/// A probe state that holds no policy registry answers the same entry: it
+/// reads the pairing mode the configuration puts in force at that start.
+fn entry_of_a_start(router_config: &RouterConfig, registry: &WorkerRegistry) -> ModelReadiness {
+    registry.set_overload_shed(router_config.overload_words_in_force().shed);
+    let policies = Arc::new(PolicyRegistry::of_config(router_config));
+    let state = ProbeState::following(InFlightRequestTracker::new(), None, Some(&policies));
+    recompute(&state, registry, router_config);
+    let entry = state.readiness().models[0].clone();
+    let bare = probe_state();
+    recompute(&bare, registry, router_config);
+    assert_eq!(bare.readiness().models, std::slice::from_ref(&entry));
+    entry
+}
+
+/// With no policy spec, readiness judges an encode-prefill-decode model's
+/// pipeline by the gateway's two settings, as it did when it read them off
+/// the configuration. Under each pairing mode and each shed word a start's
+/// two registries say the settings' words, and the model's entry is the one
+/// the check gives over the settings themselves. So it is with Grand
+/// Central off, and with it on beside no supplied spec.
+#[tokio::test]
+async fn with_no_policy_spec_readiness_judges_a_pipeline_by_the_two_settings() {
+    let registry = pool_the_words_tell_apart();
+    let workers = registry.get_by_model(PREPARED_MODEL);
+    let modes = [
+        PdPairingMode::Off,
+        PdPairingMode::Lenient,
+        PdPairingMode::Strict,
+    ];
+    let sheds_and_options = [(false, false), (false, true), (true, false), (true, true)];
+    for pairing in modes {
+        for (shed, grand_central) in sheds_and_options {
+            let said = format!("{pairing:?}, shed {shed}, Grand Central {grand_central}");
+            let router_config = RouterConfig {
+                grand_central,
+                pd_pairing_mode: pairing,
+                worker_overload_shed: shed,
+                ..prepared_config()
+            };
+            let ready = prepared_pipeline_ready(
+                &workers,
+                router_config.pd_pairing_mode,
+                router_config.worker_overload_shed,
+            );
+            assert_eq!(ready, holds_a_pipeline(pairing, shed), "{said}");
+
+            let entry = entry_of_a_start(&router_config, &registry);
+            let policies = PolicyRegistry::of_config(&router_config);
+            assert_eq!(policies.pd_pairing_mode(), pairing, "{said}");
+            assert_eq!(registry.overload_shed_enabled(), shed, "{said}");
+            assert_eq!(entry.ready, ready, "{said}");
+            let reason = (!ready).then_some("no_compatible_epd_pipeline");
+            assert_eq!(entry.reason, reason, "{said}");
+        }
+    }
+}
+
+/// The stock paired policy spec under `pairing`, each of its bindings with
+/// an `overload` block that says `shed`.
+fn supplied(pairing: Pairing, shed: bool) -> PolicySpec {
+    let mut spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("paired presets");
+    spec.plans.pd_pair.pairing = pairing;
+    for binding in &mut spec.bindings {
+        let mut overload = OverloadSpec::default();
+        overload.shed_when_all_vetoed = shed;
+        binding.overload = Some(overload);
+    }
+    spec
+}
+
+/// The settings of a gateway that starts with the policy spec `spec`
+/// beside its own two settings.
+fn running(spec: PolicySpec, pairing: PdPairingMode, shed: bool) -> RouterConfig {
+    RouterConfig {
+        grand_central: true,
+        policy_spec: Some(spec),
+        pd_pairing_mode: pairing,
+        worker_overload_shed: shed,
+        ..prepared_config()
+    }
+}
+
+/// Under a policy spec the gateway starts with, readiness judges a model's
+/// pipeline by the spec's two words, which its pairs are placed under, and
+/// not by the gateway's two settings. A spec that pairs strictly, or that
+/// sheds, beside settings that do neither: the model's pairs are refused,
+/// and it reads not ready. The settings' own words hold a pipeline.
+#[tokio::test]
+async fn under_a_supplied_spec_a_model_whose_pairs_are_refused_reads_not_ready() {
+    let registry = pool_the_words_tell_apart();
+    assert!(holds_a_pipeline(PdPairingMode::Lenient, false));
+    for (pairing, shed) in [(Pairing::Strict, false), (Pairing::Lenient, true)] {
+        let router_config = running(supplied(pairing, shed), PdPairingMode::Lenient, false);
+        let entry = entry_of_a_start(&router_config, &registry);
+        assert_eq!(registry.overload_shed_enabled(), shed, "{pairing:?}");
+        let reason = Some("no_compatible_epd_pipeline");
+        assert_eq!(entry.reason, reason, "{pairing:?}, shed {shed}");
+    }
+}
+
+/// The other way: a spec that pairs leniently and steers, beside settings
+/// that pair strictly or shed. The model's pairs are placed, and it reads
+/// ready. The settings' own words hold no pipeline.
+#[tokio::test]
+async fn under_a_supplied_spec_a_model_whose_pairs_are_placed_reads_ready() {
+    let registry = pool_the_words_tell_apart();
+    for (pairing, shed) in [
+        (PdPairingMode::Strict, false),
+        (PdPairingMode::Lenient, true),
+    ] {
+        let said = format!("{pairing:?}, shed {shed}");
+        assert!(!holds_a_pipeline(pairing, shed), "{said}");
+        let router_config = running(supplied(Pairing::Lenient, false), pairing, shed);
+        let entry = entry_of_a_start(&router_config, &registry);
+        assert!(!registry.overload_shed_enabled(), "{said}");
+        assert_eq!(entry.reason, None, "{said}");
+        assert!(entry.ready, "{said}");
+    }
 }
 
 /// Under worker-side media placement, a model whose workers report a
@@ -1142,4 +1485,208 @@ async fn maintainer_exits_when_registry_dropped() {
         matches!(exited, Ok(Ok(()))),
         "maintainer must exit once the registries are dropped, got {exited:?}"
     );
+}
+
+/// A gateway under a controller (`--grand-central-address`): readiness waits
+/// for the follower's first snapshot of the controller's worker list.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod under_a_controller {
+    use std::net::SocketAddr;
+
+    use smg_grand_central::{
+        service::{
+            controller::{Controller, Scope, State},
+            worker_follower::WorkerFollowerSettings,
+        },
+        store::MemoryStore,
+        worker_host::Objects,
+    };
+    use smg_worker::test_support::RefusedAddress;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::{
+        app_context::worker_follower_tests::controller_config,
+        server::{build_app_context, start_observability, Extensions, ServerConfig},
+    };
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// A follower of the controller at `address` that writes `registry`, as
+    /// the gateway's start makes one.
+    fn follower_of(address: SocketAddr, registry: &Arc<WorkerRegistry>) -> Arc<ListFollower> {
+        let settings =
+            WorkerFollowerSettings::of(address.to_string(), None, "test-gateway".to_owned());
+        Arc::new(ListFollower::start(
+            settings,
+            Arc::new(MemoryStore::new()),
+            Arc::new(Objects::new(Arc::clone(registry))),
+            || {},
+        ))
+    }
+
+    /// The `/readiness` answer of `state`: its status and its body.
+    async fn answer(state: &ProbeState) -> (StatusCode, serde_json::Value) {
+        let response = state.readiness_response();
+        (response.status(), json_of(response).await)
+    }
+
+    /// A snapshot's workers are laid into the registry one after another.
+    /// So before its follower has taken the first list whole, a gateway
+    /// under a controller is not ready over a registry that reads ready to
+    /// a gateway under no controller, and its answer names the option. The
+    /// drain's answer still comes first.
+    #[tokio::test]
+    async fn a_gateway_under_a_controller_is_not_ready_before_the_first_worker_list() {
+        // Nothing listens at the address: each dial is refused.
+        let unserved = RefusedAddress::reserve();
+        let registry = Arc::new(WorkerRegistry::new());
+        let follower = follower_of(unserved.addr(), &registry);
+        let inflight_tracker = InFlightRequestTracker::new();
+        let state = ProbeState::following(inflight_tracker.clone(), Some(&follower), None);
+        let under_none = probe_state();
+
+        registry
+            .register(http_worker("http://w1:8080", WorkerStatus::Ready))
+            .unwrap();
+        for state in [&state, &under_none] {
+            recompute(state, &registry, &regular_config());
+        }
+        assert_eq!(answer(&under_none).await.0, StatusCode::OK);
+        let response = state.readiness_response();
+        assert!(response.extensions().get::<ProbeResponse>().is_some());
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_of(response).await,
+            json!({
+                "status": "not ready",
+                "reason": "no worker list from the controller yet (--grand-central-address)"
+            })
+        );
+
+        inflight_tracker.begin_drain();
+        let (status, body) = answer(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], "draining");
+    }
+
+    /// The follower takes the first list of a controller that lists no
+    /// worker. From then readiness is the registry's standing answer: not
+    /// ready for want of a healthy worker, and ready once the registry
+    /// holds one. It stays that answer when the controller is gone. A
+    /// follower that is gone went with its context, and the gateway is not
+    /// ready.
+    #[tokio::test]
+    async fn the_first_worker_list_hands_readiness_to_the_registry() {
+        let mut controller = Controller::bind(controller_config()).await.expect("bind");
+        controller
+            .identity_as_told("gateway")
+            .expect("a listener of the configuration");
+        let address = controller
+            .addresses()
+            .of(Scope::Gateway)
+            .expect("the gateway's listener");
+        let mut leads = controller.readiness();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let serve = controller.serve(async {
+            let _ = stopped.await;
+        });
+        let registry = Arc::new(WorkerRegistry::new());
+        let followed = async {
+            assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
+            let follower = follower_of(address, &registry);
+            let state = ProbeState::following(InFlightRequestTracker::new(), Some(&follower), None);
+            recompute(&state, &registry, &regular_config());
+            assert_eq!(
+                answer(&state).await.1["reason"],
+                NO_LIST_FROM_THE_CONTROLLER
+            );
+            tokio::time::timeout(WAIT, async {
+                while answer(&state).await.1["reason"] == NO_LIST_FROM_THE_CONTROLLER {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the first worker list arrives");
+            let (status, body) = answer(&state).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["reason"], "insufficient healthy workers");
+
+            registry
+                .register(http_worker("http://w1:8080", WorkerStatus::Ready))
+                .unwrap();
+            recompute(&state, &registry, &regular_config());
+            assert_eq!(answer(&state).await.0, StatusCode::OK);
+            stop.send(()).expect("the controller serves");
+            (state, follower)
+        };
+        let (served, (state, follower)) = tokio::join!(serve, followed);
+        served.expect("the controller stops");
+        assert_eq!(answer(&state).await.0, StatusCode::OK);
+
+        drop(follower);
+        let (status, body) = answer(&state).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], NO_LIST_FROM_THE_CONTROLLER);
+    }
+
+    /// Under a controller the two words in force are those of the spec it
+    /// pushed last, and the gateway's own readiness judges a pipeline by
+    /// them. The gateway is started as its server starts it, with settings
+    /// whose two words hold a pipeline. A pushed spec that sheds refuses
+    /// the model's pairs, and so does one that pairs strictly: the model
+    /// reads not ready under each. No setting of the gateway changed, and
+    /// no worker. A push emits no worker event, so nobody asks for the next
+    /// snapshot. Under a third spec, which pairs leniently and steers, the
+    /// model reads ready by the maintainer's own checkpoint.
+    #[tokio::test]
+    async fn the_gateways_readiness_follows_the_words_of_a_pushed_spec() {
+        // A controller's address nobody serves: the keeper dials, and waits.
+        let router_config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some("127.0.0.1:1".to_owned()),
+            pd_pairing_mode: PdPairingMode::Lenient,
+            worker_overload_shed: false,
+            ..prepared_config()
+        };
+        let config = ServerConfig::minimal(router_config.clone());
+        let app = build_app_context(&config, Extensions::new())
+            .await
+            .expect("the gateway starts");
+        let (policies, workers) = (&app.policy_registry, &app.worker_registry);
+        let engine = policies.engine().expect("the gateway's own engine");
+        for worker in pool_the_words_tell_apart().get_all() {
+            workers.register(worker).expect("a worker of the pool");
+        }
+        let state = start_observability(&config, &app, None)
+            .await
+            .expect("the probe state of the gateway's own server");
+        let entry = || state.readiness().models[0].clone();
+        assert!(entry().ready, "the settings' own words hold a pipeline");
+
+        let push = |pairing: Pairing, shed: bool| {
+            let mut document = supplied(pairing, shed);
+            document.generation = engine.spec().generation() + 1;
+            let spec = router_config
+                .hosted_policy(&document, RouterConfig::stock_stages())
+                .expect("the pushed spec is checked");
+            let put = policies.put_pushed(engine, workers, document, spec);
+            assert!(put.is_ok(), "the engine takes its next number");
+        };
+        for (pairing, shed) in [(Pairing::Lenient, true), (Pairing::Strict, false)] {
+            push(pairing, shed);
+            // The checkpoint's own step, taken here.
+            recompute(&state, workers, &router_config);
+            let reason = Some("no_compatible_epd_pipeline");
+            assert_eq!(entry().reason, reason, "{pairing:?}, shed {shed}");
+        }
+
+        push(Pairing::Lenient, false);
+        let turned = tokio::time::timeout(WAIT, async {
+            while !entry().ready {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        turned.await.expect("a checkpoint reads the pushed words");
+    }
 }

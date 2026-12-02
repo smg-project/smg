@@ -2,7 +2,8 @@
 //! binary started on a spec file laid out as a mounted ConfigMap, on
 //! ephemeral ports, asked for its document by the generated client on the
 //! control listener. A start on a valid file answers its bytes under
-//! generation 1, or under the number the file writes. The mount is then
+//! generation 1, or under the number the file writes, a file that matches
+//! by a tenant and by a priority band among them. The mount is then
 //! updated as a ConfigMap's is, a link swapped to a new directory, and the
 //! read call answers the next generation; a changed document under the
 //! standing line is rejected, counted once, and the running generation keeps
@@ -167,6 +168,24 @@ async fn a_replica_started_on_a_spec_file_answers_its_document() {
         written.digest, first.digest,
         "the line is not in the digest"
     );
+}
+
+/// The binary starts on a document that matches by a tenant and by a
+/// priority band, and answers it under generation 1: the stock controller
+/// says of itself that it states both facts, as each client's frame gives
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_starts_on_a_document_that_matches_by_a_tenant_and_a_band() {
+    const BY_CALLER: &str = "apiVersion: smg.policy/v1\nprofiles:\n  named:\n    pick: random\n  raised:\n    pick: random\n  shared:\n    pick: random\nbindings:\n  - match: { tenant: acme }\n    profile: named\n  - match: { priority: { min: 100 } }\n    profile: raised\n  - profile: shared\n";
+
+    let lease = tempfile::tempdir().expect("a directory");
+    let mount = Mount::new(BY_CALLER);
+    let replica = start("spec-callers", &lease, &mount.file());
+
+    let first = answers(&replica, 1).await;
+    assert_eq!(first.document, BY_CALLER.as_bytes());
+    let applied = replica.logs(|replica| replica.logged("policy spec applied"));
+    assert!(applied.await, "{}", replica.log());
 }
 
 /// The mount updated as a ConfigMap's is, the read call answers the next
@@ -369,9 +388,9 @@ async fn a_replica_on_a_listing_file_counts_the_member_its_list_does_not_name() 
 /// crate does. Under a file that lists one runtime and one zone, a worker
 /// registered in another spelling of that runtime stands inside the list of
 /// engine families. A second worker, of a name and a zone the lists do not
-/// hold, is the one member counted outside each list. One build counts
-/// both lists, so the scrape that counts the second worker's zone has read
-/// both rows.
+/// hold, is the one member counted outside each list. One walk of a
+/// scrape counts both lists, so the scrape that counts the second worker's
+/// zone has read both rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_replica_counts_a_listed_runtime_in_another_spelling_inside_its_list() {
     use openai_protocol::worker::RuntimeType;

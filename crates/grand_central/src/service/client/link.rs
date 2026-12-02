@@ -19,26 +19,24 @@ use tokio_stream::{
 use tonic::{transport::Endpoint, Status};
 
 use super::{
-    dial_leader, fit, hello, numbered, reads_demands, Answer, Decide, Error, Session, Stub,
-    VetoRefused, Watch, ANSWER_WAIT, KEEPALIVE,
+    dial_leader, fit, hello, kept_alive, numbered, reads_demands, Answer, Decide, Error, Session,
+    Stub, VetoRefused, Watch, ANSWER_WAIT,
 };
 use crate::{
     engine::view::{Phase, WorkerId},
     service::{
-        controller::{
-            wire::{self, Refusal},
-            VETOES_MAX,
-        },
         proto::{
             busy, controller_frame, decide_answer, gateway_frame, gateway_veto, released, Busy,
             ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
             GatewayFrame, GatewayVeto, Released, Side, SpecAck, SpecPush, VetoAssertion,
             WatchWorkersRequest, Welcome,
         },
+        protocol::frame_ranges::{self, Refusal, VETOES_MAX},
     },
 };
 
-/// About six seconds at ten thousand reports a second.
+/// About six seconds at ten thousand reports a second, and about three
+/// where tells hold the half of the queue they may take ([`Link::tell`]).
 const FRAME_QUEUE: usize = 65_536;
 
 /// The reports that wait for a session at most: half of what a session's
@@ -125,10 +123,10 @@ impl Link {
     /// stream, and starts their readers on the calling runtime.
     ///
     /// The link sets its own keepalive on the endpoint, over any the caller
-    /// set: a ping every [`KEEPALIVE`], idle or not, and [`ANSWER_WAIT`]
-    /// for its answer. The link's readers wait with no bound of their own,
-    /// as a watch does, so the keepalive is what ends a session whose
-    /// controller went silent.
+    /// set: a ping every [`KEEPALIVE`](super::KEEPALIVE), idle or not, and
+    /// [`ANSWER_WAIT`] for its answer. The link's readers wait with no
+    /// bound of their own, as a watch does, so the keepalive is what ends
+    /// a session whose controller went silent.
     pub async fn connect(endpoint: Endpoint, gateway_id: &str) -> Result<Self, Error> {
         let link = Self::idle();
         link.redial(endpoint, gateway_id).await?;
@@ -177,10 +175,7 @@ impl Link {
         // one's welcome, so the controller and the link keep the same
         // session.
         let _turn = shared.dialing.lock().await;
-        let endpoint = endpoint
-            .http2_keep_alive_interval(KEEPALIVE)
-            .keep_alive_timeout(ANSWER_WAIT)
-            .keep_alive_while_idle(true);
+        let endpoint = kept_alive(endpoint);
         let (mut stub, floor) = dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
@@ -204,6 +199,23 @@ impl Link {
     /// every field reads zero, its protocol among them.
     pub fn welcome(&self) -> Arc<Welcome> {
         Arc::clone(&self.shared.state.lock().welcome)
+    }
+
+    /// Whether a frame asked over this link states the later decode its
+    /// request states (`DecideRequest.decode_later`); `later` is the
+    /// request's own word. The two words of a later decode are older than
+    /// protocol 2, and a controller of protocol 1 may predate them. So the
+    /// frame states the word over a session whose welcome chose protocol 2
+    /// or a later version the hello offered. The request's word is read
+    /// first: a request that states no later decode takes no lock of the
+    /// link here.
+    ///
+    /// The session can change between this read and the send, and the link
+    /// tests no word of a later decode under the lock its frame is queued
+    /// under. It need not. A controller that predates the word issues both
+    /// sides, and the answer is read for either shape.
+    pub(crate) fn states_later(&self, later: bool) -> bool {
+        later && reads_demands(self.shared.state.lock().welcome.protocol)
     }
 
     /// Whether a session and its decide stream stand.
@@ -352,6 +364,11 @@ impl Link {
     /// Over any other it is refused here by `demands`, and nothing is
     /// sent. A controller of protocol 1 reads no demand, and would decide
     /// the request among the workers its demand rules out.
+    ///
+    /// A request that names a decode call's lease
+    /// (`DecideRequest.decode_of`) is sent over such a session alone too,
+    /// and refused over any other by `decode_of`. A controller of protocol
+    /// 1 may predate the word, and would decide the frame as a new pair's.
     pub async fn ask(
         &self,
         request: DecideRequest,
@@ -410,6 +427,20 @@ impl Link {
     /// it.
     pub fn queue_frame(&self, frame: gateway_frame::Frame) {
         self.shared.report(frame);
+    }
+
+    /// Tells the controller the end of a request its host placed itself:
+    /// a completion under the host's own id, of no lease the controller
+    /// holds. A tell is best effort and no report: it gives way to the
+    /// leases' reports in everything. It is handed to the session that
+    /// stands, and only where that session's queue holds less than half
+    /// its bound. Else it is dropped: with no session, with a queue at half
+    /// or more, and with a queue whose stream is gone. A tell never waits
+    /// in the line, never ends a session and never pushes a report out: the
+    /// reports keep the other half of the queue. A dropped tell is counted
+    /// nowhere.
+    pub(crate) fn tell(&self, frame: gateway_frame::Frame) {
+        self.shared.tell(frame);
     }
 
     /// Says the host's veto of `kind` on `worker` for `standing` from this
@@ -476,15 +507,15 @@ impl Link {
 /// with no facts reads as one that leaves every field of them unset, a
 /// single's.
 fn in_range(request: &DecideRequest) -> Result<(), Error> {
-    let checked = wire::asked_decode(request.decode_of).and_then(|decode_of| {
+    let checked = frame_ranges::asked_decode(request.decode_of).and_then(|decode_of| {
         let phase = match &request.facts {
-            Some(facts) => wire::ranges(facts)?.0,
+            Some(facts) => frame_ranges::ranges(facts)?.0,
             None => Phase::Single,
         };
-        wire::stated_items(request.encode.as_ref(), phase, decode_of)?;
+        frame_ranges::stated_items(request.encode.as_ref(), phase, decode_of)?;
         match &request.demands {
             None => Ok(()),
-            Some(stated) => wire::stated_demands(stated).map(|_| ()),
+            Some(stated) => frame_ranges::stated_demands(stated).map(|_| ()),
         }
     });
     match checked {
@@ -1028,6 +1059,20 @@ impl Shared {
         }
     }
 
+    /// [`Link::tell`], under the one lock every report is queued under.
+    fn tell(&self, frame: gateway_frame::Frame) {
+        let state = self.state.lock();
+        let Some(open) = state.open.as_ref() else {
+            return;
+        };
+        // The reports keep half of the queue: a tell takes none of it.
+        let queue = &open.reports;
+        if queue.capacity() > queue.max_capacity() / 2 {
+            // A queue whose stream is gone takes nothing.
+            let _ = queue.try_send(frame);
+        }
+    }
+
     fn begin(
         &self,
         mut request: DecideRequest,
@@ -1045,6 +1090,11 @@ impl Shared {
         // is the one of the session that takes the frame.
         if !reads_demands(protocol) && states_demand(&request) {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("demands")));
+        }
+        // Such a controller may predate a decode call's word, and would
+        // decide the frame that names a lease as a new pair's.
+        if !reads_demands(protocol) && request.decode_of.is_some() {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
         }
         if open.pending.contains_key(request.request_id.as_slice()) {
             return Err(DecisionUnavailable::InFlight);

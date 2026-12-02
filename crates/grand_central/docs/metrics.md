@@ -33,6 +33,7 @@ Set `explain: { sample: N }` to keep a sample of picks and sheds. Zero turns it 
 ### What a record names
 
 - A record's names are the plan, the profile, and that profile's picker, filters and scorers in their declared order. `DecisionRecord::names` reads them from the engine it is given.
+- Under a binding's [canary](policy-spec.md#a-canary-profile) the profile is the one that decided: the canary's for a request it took.
 - A shed made ahead of every profile names the plan alone. A subset hint of zero on a pool with members is one example.
 - In process, `Trace::made_under()` gives the profile's position, or `None` for such a shed.
 - On the wire, read `trace.no_profile` first. When it is true, the decision was made ahead of every profile and `trace.profile` is 0.
@@ -171,6 +172,7 @@ These still differ there, among others:
 
 - The count is the chosen worker's, a miss where it is no holder of the match. Classic observes the match whoever it chose.
 - Under `best` with a sample, where each filter and scorer returns true from `row_wise`, a decision is named that many of the match's holders at most, drawn among them. A pick of a holder left out states a miss.
+- A scorer that weighs every holder is named each one, so its pick is never a holder left out.
 - Past 65,535 tokens or characters both counts are halved together, as often as it takes the request's to fit 16 bits. A count past 4,294,967,295 is cut to that number first.
 
 ### The tree sizes

@@ -2,6 +2,8 @@ use super::*;
 
 #[cfg(debug_assertions)]
 mod debug_stops;
+#[cfg(feature = "in-process")]
+mod first_ask;
 
 /// A decision over a pool whose host says that every row holds a
 /// report ([`PoolFacts::reported`]): what a profile is asked by rank

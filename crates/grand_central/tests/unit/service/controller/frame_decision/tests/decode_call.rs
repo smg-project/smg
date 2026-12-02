@@ -488,7 +488,7 @@ fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_
     let loads = Arc::new(LoadSnapshot::default());
     let held = store.held_pair(GATEWAY, prefill.id);
     let held = held.expect("the lease takes a decode side");
-    let (issued, slot) = store.deciding(|world| {
+    let issued = store.deciding(|world| {
         let decided = decide_decode(
             &store,
             world,
@@ -505,16 +505,15 @@ fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_
         // world.
         let row = store.row(d).expect("the row");
         store.remove(d, row.revision).expect("removed");
-        assert_eq!(store.filed_slot(d), None, "the store names it");
-        let slot = world.booked_of(d).expect("the decision's world");
-        assert_eq!(store.booked_at(slot), 0, "a chosen side books a cell");
-        let issued = issue_decode(&store, world, &taken, prefill.id, &decision, booked);
-        (issued, slot)
+        assert!(!store.lists(d), "the store lists it");
+        assert!(world.lists(d), "the decision's world");
+        assert_eq!(load_of(&objects, d), 0, "a chosen side books a count");
+        issue_decode(&store, world, &taken, prefill.id, &decision, booked)
     });
     let (side, _) = issued.expect("the store issues it").expect("a pick");
     assert_eq!((side.side, side.booked), (Side::Decode, d));
-    // A side issued with no slot would book no cell.
-    assert_eq!(store.booked_at(slot), 1);
+    // The side books its worker's count.
+    assert_eq!(load_of(&objects, d), 1);
 }
 
 /// A stage that panics at the issue a decode call tells it is held and
@@ -662,7 +661,7 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
         tokens_out: 0,
         duration_micros: 0,
     };
-    lifecycle::completed(&store, &hand, &ended).expect("the frame reads");
+    lifecycle::tests::completed(&store, &hand, &ended).expect("the frame reads");
     assert!(heard().is_empty(), "a side no stage heard issued");
     let complete = Some((LeaseState::Completed, d));
     assert_eq!((side_on_file(second.id), booked()), (complete, [2, 1]));

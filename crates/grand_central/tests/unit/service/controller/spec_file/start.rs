@@ -93,8 +93,8 @@ fn a_start_refuses_a_file_it_cannot_run() {
 /// tells its stages.
 ///
 /// Under a rule that keeps what it places from the profile the same spec
-/// is refused by that field's name, and the first start's generation
-/// stands.
+/// starts too: a controller's file keeps a word for each side of a pair,
+/// and an encode request's pair is filed as a pair's is.
 ///
 /// The settings write that spec:
 /// `the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides` in
@@ -102,7 +102,7 @@ fn a_start_refuses_a_file_it_cannot_run() {
 #[test]
 fn a_start_takes_a_sessions_rule_under_three_sides_as_a_controller_checks_it() {
     let mut bed = bed(b"");
-    let catalog = Arc::new(StageRegistry::builtin().without_lifecycle());
+    let catalog = Arc::new(StageRegistry::builtin());
     let store = Arc::new(MemoryStore::new());
     let validate = AppliedSpec::validate_digested;
     bed.generations = Arc::new(Generations::validating(store, catalog, validate, None));
@@ -120,11 +120,6 @@ fn a_start_takes_a_sessions_rule_under_three_sides_as_a_controller_checks_it() {
     document["generation"] = 2.into();
     document["bindings"][0]["sessions"]["rule_placed"] = "untold".into();
     fs::write(&path, document.to_string()).expect("the file");
-    match bed.start_on(&path) {
-        Err(SpecRejected::Invalid(refused)) => {
-            assert_eq!(refused.field_path(), "bindings[0].sessions.rule_placed");
-        }
-        other => panic!("started as {other:?}"),
-    }
-    assert_eq!(bed.generation(), 1, "the first start's generation stands");
+    assert_eq!(bed.start_on(&path), Ok(2));
+    assert_eq!(bed.generation(), 2);
 }

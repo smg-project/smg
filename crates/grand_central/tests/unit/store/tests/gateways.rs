@@ -165,7 +165,7 @@ fn gateways_dropped_together_leave_whole_and_say_their_leases_in_the_order_asked
 /// not name keeps its lease and hears nothing.
 #[test]
 fn a_gateway_let_go_tells_each_of_its_leases_released_as_expired() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     store.tell_through(heard);
     let a = ready(&store, "http://a:8000");
     let (gone, stays, now) = (GatewayId(1), GatewayId(2), Instant::now());

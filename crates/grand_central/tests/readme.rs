@@ -18,7 +18,7 @@
 //! - a `yaml` block of any page under the mark `<!-- refused -->` is a
 //!   document the validator refuses, and the fenced text after it ends with
 //!   the validator's words: the guarantees page shows two, and the policy
-//!   spec's page one;
+//!   spec's page two;
 //! - the three stage tables of the README and of the stages' page, each
 //!   between its `begin` and `end` marks, name the catalog's filters,
 //!   scorers and pickers: every name, no other, in the catalog's order;
@@ -154,8 +154,8 @@ const BENCHMARKS_DOCUMENTS: usize = 0;
 const README_COMMANDS: usize = 4;
 
 /// The documents the pages show refused: two stand on the guarantees page
-/// and one on the policy spec's page.
-const REFUSALS: usize = 3;
+/// and two on the policy spec's page.
+const REFUSALS: usize = 4;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that
@@ -823,6 +823,73 @@ fn the_embedding_page_names_every_cargo_feature_of_the_manifest() {
         "the embedding page's Cargo features are not the manifest's:\n{}",
         faults.join("\n")
     );
+}
+
+/// A build of the gateway's side holds no part of the controller. Through
+/// every feature it names, `follower` turns on neither `controller` nor a
+/// package of the server. So a gateway that follows a controller links no
+/// listener by it. `client` turns on both, as it did before `follower`
+/// stood: a host that names `client` builds what it built.
+///
+/// No gate of the crate's own files names `client`. A gateway names
+/// `follower`, and its test build names `controller` beside it. Neither
+/// names `client`, so neither builds what stands behind such a gate,
+/// though both of its parts are on.
+#[test]
+fn the_follower_feature_turns_on_no_part_of_the_controller() {
+    let entries = feature_entries();
+    let listed = |name: &str| {
+        entries
+            .iter()
+            .find(|(feature, _)| *feature == name)
+            .map_or(&[][..], |(_, words)| words.as_slice())
+    };
+    // Every word `follower` turns on, through the features it names.
+    let mut waiting = vec!["follower"];
+    let mut on: Vec<&str> = Vec::new();
+    while let Some(feature) = waiting.pop() {
+        for &word in listed(feature) {
+            if !on.contains(&word) {
+                on.push(word);
+                waiting.push(word);
+            }
+        }
+    }
+    assert!(
+        on.contains(&"protocol") && on.contains(&"dep:tonic"),
+        "the walk under `follower` lost the shape of the manifest: {on:?}"
+    );
+    assert!(
+        !on.contains(&"controller"),
+        "`follower` turns `controller` on: {on:?}"
+    );
+    assert_eq!(
+        listed("client"),
+        ["follower", "controller"],
+        "`client` no longer turns on `follower` and `controller` alone"
+    );
+    // Three packages of the server: the admin endpoints' framework, the
+    // command line and the gRPC health service. `controller` names each,
+    // and nothing under `follower` does.
+    for package in ["dep:axum", "dep:clap", "dep:tonic-health"] {
+        assert!(
+            listed("controller").contains(&package),
+            "`controller` no longer names {package}: this case reads another package of the server"
+        );
+        assert!(
+            !on.contains(&package),
+            "a feature under `follower` names {package}, a package of the server: {on:?}"
+        );
+    }
+    // The gate's text is joined here, so this file holds no such gate.
+    let gate = ["feature = \"", "client\""].concat();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for folder in ["src", "tests", "benches"] {
+        assert!(
+            !held_under(&root.join(folder), &gate),
+            "a gate under {folder}/ names `client`, which no build of the gateway names"
+        );
+    }
 }
 
 /// A count as a page writes it: its thousands parted by commas.

@@ -17,6 +17,11 @@
 //! [`RESTORES`] restores at once, and lets go of the cut of one whose
 //! stream took no part for [`STALLED`] ([`Hold`]).
 //!
+//! A stream ends where the fence closes. Behind a leave to a successor a
+//! `StepDown` named, that end waits for the election's answer and names
+//! the successor ([`Leave`]). The release is in the record by then, or its
+//! write failed.
+//!
 //! No load row is journaled or sent ([`journaled`]): a replica polls
 //! its engines itself from the take that makes it the leader. A controller
 //! that leads itself over a lease in its own process can have no standby,
@@ -38,7 +43,7 @@ use std::{
 use parking_lot::Mutex;
 use prost::Message as _;
 use tokio::{
-    sync::{watch, Notify},
+    sync::{oneshot, watch, Notify},
     time::{interval, Interval, MissedTickBehavior},
 };
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
@@ -48,7 +53,7 @@ use super::{
     election::LeasePlace,
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
     generations::Generations,
-    service::not_leader,
+    service::{names_successor, not_leader},
     watch_workers, worker_wire,
 };
 use crate::{
@@ -58,7 +63,7 @@ use crate::{
         replication::{Entry, Event as Written, Log, NotLeading},
     },
     store::{Journal, MemoryStore, Position, StoreCheckpoint},
-    worker_host::{runtime, Members, Objects},
+    worker_host::{Members, Objects},
 };
 
 /// The watched kinds' ring: the membership and status events a watcher or a
@@ -108,11 +113,6 @@ pub(crate) fn journaled(
 /// The store and its feed with the log's places starting after `first`,
 /// the store with a file of leases a decider, `deciders` of them
 /// ([`MemoryStore::with_decision_slots`]): the one place the two are built.
-/// The store reads a member's runtime name as the replica's worker host
-/// does ([`MemoryStore::journaled_with_runtime_names`]), so a leader and
-/// a standby count the members outside a list of engine families by one
-/// reading.
-///
 /// The log tells one listener, and that listener is made here: one
 /// callback that wakes the feed's one task. The callback runs on the
 /// writer's thread once the store has let the write's locks go: it wakes
@@ -136,8 +136,7 @@ pub(super) fn journaled_at(
     };
     let feed = watch_workers::Feed::of(Arc::new(log), landed);
     let journal: Arc<dyn Journal> = Arc::<Log>::clone(&feed.log);
-    let store =
-        MemoryStore::journaled_with_runtime_names(journal, runtime).with_decision_slots(deciders);
+    let store = MemoryStore::journaled(journal).with_decision_slots(deciders);
     (Arc::new(store), feed)
 }
 
@@ -161,6 +160,9 @@ pub(crate) struct Replication {
     /// What the standby of each standing stream said it holds: what a
     /// `StepDown` that waits reads ([`Replication::synced_standby`]).
     standing: Arc<Standing>,
+    /// The successor a `StepDown` named for the leave of one term: what
+    /// the end of a standby's stream says ([`Replication::names`]).
+    leave: Arc<Leave>,
 }
 
 impl Replication {
@@ -178,36 +180,76 @@ impl Replication {
             cuts: Arc::default(),
             documents: None,
             standing: Arc::default(),
+            leave: Arc::default(),
         }
     }
 
     /// Waits, `most` at the longest, until the standby of a stream that
     /// stands under `term`, the term this replica leads, has said it holds
     /// the log's head: the head as this call reads it, once, at its start.
-    /// `true` where one has. The writes of the wait's own time are not
-    /// covered, and the answer says that one standby held that head, not
-    /// that this standby takes the lease. A standby that said so and left
-    /// is no standby here, and neither is one whose stream was opened
-    /// under an earlier term. The marks are asked every [`IDLE`]: an
+    /// `Ok` where one has. The writes of the wait's own time are not
+    /// covered, and the answer says that the standby held that head, not
+    /// that it takes the lease. A standby that said so and left is no
+    /// standby here, and neither is one whose stream was opened under an
+    /// earlier term. The marks are asked every [`IDLE`]: an
     /// acknowledgement wakes nobody. The wait ends unmet where the fence
     /// no longer says this replica leads `term`: a lead that is over, by
     /// a stop too, has nothing to hand over. A log no standby can follow
     /// waits for none.
-    pub(crate) async fn synced_standby(&self, term: u64, most: Duration) -> bool {
+    ///
+    /// Any standby meets the wait where `named` is empty, else the standby
+    /// of that name alone. An unmet wait says what its last look found.
+    pub(crate) async fn synced_standby(
+        &self,
+        term: u64,
+        named: &str,
+        most: Duration,
+    ) -> Result<(), Unsynced> {
         if self.log.alone() {
-            return false;
+            return Err(Unsynced::NotJoined);
         }
         let head = self.log.head().seq;
         let until = tokio::time::Instant::now() + most;
         loop {
-            if self.standing.holds(term, head) {
-                return true;
+            let said = self.standing.said(term, named, head);
+            if said == Some(true) {
+                return Ok(());
             }
             let now = tokio::time::Instant::now();
             if now >= until || self.fence.leader_term(Instant::now()) != Some(term) {
-                return false;
+                return Err(said.map_or(Unsynced::NotJoined, |_| Unsynced::Behind));
             }
             tokio::time::sleep_until(until.min(now + IDLE)).await;
+        }
+    }
+
+    /// Names `successor` for the leave of the lease held under `term`, and
+    /// says the word that asks that leave of the election, both under one
+    /// hold of the cell. `say` says it, with the sender of the election's
+    /// answer ([`super::election::ElectionNotifier::hand_over_told`]). Each
+    /// stream that stands under `term` ends behind that answer and names
+    /// the successor ([`Leave`]).
+    ///
+    /// A second name under one term changes nothing and says no word: the
+    /// first stands, and its word is said. Kept in one step and said in a
+    /// second, the word of a later call could reach the election first.
+    /// The election would answer that word to nobody and drop the first
+    /// untold, and no stream would name a successor.
+    pub(crate) fn names(
+        &self,
+        term: u64,
+        successor: String,
+        say: impl FnOnce(oneshot::Sender<()>),
+    ) {
+        let mut named = self.leave.0.lock();
+        if named.as_ref().is_none_or(|first| first.term != term) {
+            let (left, answer) = oneshot::channel();
+            *named = Some(Named {
+                term,
+                successor,
+                owed: Some(answer),
+            });
+            say(left);
         }
     }
 
@@ -410,29 +452,111 @@ impl Replication {
 /// outlive its replica's lead. The log can be restored at a lower place
 /// under a later leader, and lead again from there: a place of the
 /// earlier term is no place of that history.
+///
+/// A mark stands beside its standby's name too: the principal its hello
+/// was admitted from. A `StepDown` that names a successor reads that
+/// standby's marks alone.
 #[derive(Default)]
-struct Standing(Mutex<Vec<(u64, Weak<AtomicU64>)>>);
+struct Standing(Mutex<Vec<Mark>>);
+
+/// One standing stream's mark: the term its stream was opened under, its
+/// standby's name, and the place that standby said. The place is the
+/// stream's own, and gone with it.
+struct Mark {
+    term: u64,
+    standby: Box<str>,
+    said: Weak<AtomicU64>,
+}
 
 impl Standing {
-    /// The mark of a new stream opened under `term`, at `said`. The marks
-    /// of the streams that are gone are let go here.
-    fn stand(&self, term: u64, said: u64) -> Arc<AtomicU64> {
-        let mark = Arc::new(AtomicU64::new(said));
+    /// The mark of a new stream of `standby` opened under `term`, at
+    /// `said`. The marks of the streams that are gone are let go here.
+    fn stand(&self, term: u64, standby: &str, said: u64) -> Arc<AtomicU64> {
+        let said = Arc::new(AtomicU64::new(said));
         let mut marks = self.0.lock();
-        marks.retain(|(_, gone)| gone.strong_count() != 0);
-        marks.push((term, Arc::downgrade(&mark)));
-        mark
+        marks.retain(|mark| mark.said.strong_count() != 0);
+        marks.push(Mark {
+            term,
+            standby: standby.into(),
+            said: Arc::downgrade(&said),
+        });
+        said
     }
 
-    /// Whether the standby of a stream that stands under `term` said it
-    /// holds `seq`.
-    fn holds(&self, term: u64, seq: u64) -> bool {
-        self.0.lock().iter().any(|(under, mark)| {
-            *under == term
-                && mark
-                    .upgrade()
-                    .is_some_and(|mark| mark.load(Ordering::Relaxed) >= seq)
+    /// Whether a standby said it holds `seq`, on the streams that stand
+    /// under `term`: any standby's where `named` is empty, else the ones
+    /// of the standby of that name. `None` where no such stream stands.
+    fn said(&self, term: u64, named: &str, seq: u64) -> Option<bool> {
+        let marks = self.0.lock();
+        let asked = marks
+            .iter()
+            .filter(|mark| mark.term == term && (named.is_empty() || *mark.standby == *named));
+        let standing = asked.filter_map(|mark| mark.said.upgrade());
+        let said = standing.map(|said| said.load(Ordering::Relaxed) >= seq);
+        said.reduce(|any, one| any || one)
+    }
+}
+
+/// What an unmet wait for a synced standby found at its last look
+/// ([`Replication::synced_standby`]). Its text ends the sentence a refusal
+/// begins with the standby's name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Unsynced {
+    /// No stream of such a standby stands under the term.
+    NotJoined,
+    /// A stream stands, and its standby has not said it holds the head.
+    Behind,
+}
+
+impl fmt::Display for Unsynced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotJoined => "has no stream standing at this leader",
+            Self::Behind => "has not said that it holds this leader's head",
         })
+    }
+}
+
+/// The successor one `StepDown` named for the leave of one term
+/// ([`Replication::names`]), and the election's answer to that leave. A
+/// stream that stood under the term ends behind the answer, and its end
+/// names the successor. The release is written by then, or its write
+/// failed: a standby that steps at the name reads the record the leave
+/// left.
+///
+/// An answer dropped untold names nobody: the election left no lease at
+/// the word, and the stream ends as any other. A standby leaves a stream
+/// that says nothing for its quiet bound, so no end waits longer.
+#[derive(Default)]
+struct Leave(Mutex<Option<Named>>);
+
+/// One named leave.
+struct Named {
+    term: u64,
+    successor: String,
+    /// The election's answer, while it is owed.
+    owed: Option<oneshot::Receiver<()>>,
+}
+
+impl Leave {
+    /// The successor that the end of a stream under `term` names: empty
+    /// where none is named for that term, or where the election left no
+    /// lease at the word. `None` while the election's answer is owed: the
+    /// stream's end waits for it.
+    fn successor(&self, term: u64) -> Option<String> {
+        let mut named = self.0.lock();
+        let Some(named) = named.as_mut().filter(|named| named.term == term) else {
+            return Some(String::new());
+        };
+        if let Some(owed) = &mut named.owed {
+            match owed.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => return None,
+                Ok(()) => {}
+                Err(oneshot::error::TryRecvError::Closed) => named.successor.clear(),
+            }
+            named.owed = None;
+        }
+        Some(named.successor.clone())
     }
 }
 
@@ -836,7 +960,7 @@ impl Feed {
             restored: None,
             said: source
                 .standing
-                .stand(term, if held { place.seq } else { 0 }),
+                .stand(term, standby, if held { place.seq } else { 0 }),
         }
     }
 
@@ -956,9 +1080,17 @@ impl Feed {
     /// heartbeat: an empty batch at the position after the head. Every
     /// frame states the log's head as its look found it: the standby reads
     /// there whether the frame left it at the head.
+    ///
+    /// A closed fence ends the stream. Behind a leave to a named successor
+    /// that end waits for the election's answer and names the successor
+    /// ([`Leave`]): the looks until then find nothing to send.
     fn look(&mut self, now: Instant) -> Step {
         if let Err(status) = leads(&self.source.fence, self.term, now) {
-            return Step::Close(status);
+            return match self.source.leave.successor(self.term) {
+                None => Step::Idle,
+                Some(successor) if successor.is_empty() => Step::Close(status),
+                Some(successor) => Step::Close(names_successor(&status, successor)),
+            };
         }
         match std::mem::replace(&mut self.restore, Restore::No) {
             Restore::No => {}

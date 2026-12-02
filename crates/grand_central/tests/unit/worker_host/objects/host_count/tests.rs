@@ -1,6 +1,13 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
-use smg_worker::registry::WorkerRegistry;
+use smg_worker::{
+    identity::builder::BasicWorkerBuilder,
+    registry::{WorkerId as ObjectId, WorkerRegistry},
+};
 
 use super::*;
 use crate::{
@@ -18,16 +25,20 @@ const B: &str = "http://b:8000";
 const GATEWAY: GatewayId = GatewayId(1);
 
 /// A holder with the store it writes, under the term its leases state.
+/// The store asks the holder for a row's count, as a host that files
+/// leases over a holder has it ask.
 struct Replica {
     store: Arc<MemoryStore>,
-    objects: Objects<Members>,
+    objects: Arc<Objects<Members>>,
 }
 
 impl Replica {
     fn new() -> Self {
         let store = Arc::new(MemoryStore::new());
         store.set_term(1);
-        let objects = Objects::new(Arc::new(WorkerRegistry::new()));
+        let objects = Arc::new(Objects::new(Arc::new(WorkerRegistry::new())));
+        let counts = Arc::clone(&objects);
+        assert!(store.counted_by(move |row| counts.count_of(row)));
         Self { store, objects }
     }
 
@@ -121,6 +132,61 @@ impl Replica {
         let (store, objects) = (&self.store, &self.objects);
         assert!(objects.patch(store, row.id, patch, row.revision).is_some());
     }
+
+    /// Run `inside` between the two writes of a lay: the row at `url` is
+    /// laid again in the place of its object `before`, by a relabel. The
+    /// lay has ended when this returns.
+    fn inside_a_lay<T>(
+        &self,
+        url: &str,
+        before: &Arc<dyn Worker>,
+        inside: impl FnOnce() -> T,
+    ) -> T {
+        let row = self.store.by_key(url).expect("a row");
+        let id = self.objects.object(row.id).expect("the object's id");
+        // The lay's first write: the entry names the new object.
+        let written = || self.objects.standing_of(&id, before).is_none();
+        self.between_two_writes((&id, before), || self.relabel(url), written, inside)
+    }
+
+    /// Run `inside` between the two writes of the lay that `lay` makes in
+    /// the place of `before`, the object the registry holds under `id`.
+    /// The registry's write of a lay waits on that object's mutation lock,
+    /// so a thread of the case holds the lock through the registry's own
+    /// call and the lay stands between its two writes. `written` says that
+    /// the first of them was made. The lay has ended when this returns.
+    fn between_two_writes<T>(
+        &self,
+        (id, before): (&ObjectId, &Arc<dyn Worker>),
+        lay: impl FnOnce() + Send,
+        written: impl Fn() -> bool,
+        inside: impl FnOnce() -> T,
+    ) -> T {
+        let revision = before.revision();
+        let (holds, held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            // Dropped where the case fails inside: the lock's holder goes on.
+            let release = release;
+            let registry = self.objects.registry();
+            scope.spawn(move || {
+                registry.apply_if_revision(id, revision, |_| {
+                    holds.send(()).expect("the case waits");
+                    (released.recv().is_ok(), None)
+                })
+            });
+            held.recv().expect("the lock is held");
+            scope.spawn(lay);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !written() {
+                assert!(Instant::now() < deadline, "the lay wrote no entry");
+                thread::yield_now();
+            }
+            let answer = inside();
+            release.send(()).expect("the lock's holder waits");
+            answer
+        })
+    }
 }
 
 /// A lease on file counts on its worker's object from its filing to
@@ -186,20 +252,18 @@ fn a_keyed_lease_counts_on_its_workers_object_under_its_sessions_text() {
     assert_eq!((keyed(&at_a), keyed(&at_b)), ((0, 0, 0), (0, 0, 0)));
 }
 
-/// The sessions of the leases that stand follow their row's object: a
-/// lease filed ahead of the object is on it once it is laid, and an
-/// object laid in its place reads the same sessions, whose ends are
-/// taken off it.
+/// An object laid in another's place reads the sessions of the leases
+/// booked on the one before it: it takes that object's running state,
+/// the sessions' counts with it, and their ends are taken off both.
 #[test]
-fn the_sessions_that_stand_follow_their_rows_object() {
+fn an_object_laid_in_anothers_place_reads_the_sessions_that_stand() {
     let replica = Replica::new();
-    let a = replica.row(A, 1);
+    let a = replica.write(A);
     replica.file_of(1, a, ONE);
     replica.file_of(2, a, ONE);
     replica.file_of(3, a, TWO);
-    replica.lay_standing();
     let before = replica.at(A);
-    assert_eq!(keyed(&before), (2, 1, 2), "the leases that stood");
+    assert_eq!(keyed(&before), (2, 1, 2), "the leases that stand");
 
     // The row's facts move: the holder builds another object for it.
     replica.relabel(A);
@@ -213,10 +277,10 @@ fn the_sessions_that_stand_follow_their_rows_object() {
     assert_eq!((keyed(&after), keyed(&before)), ((0, 0, 0), (0, 0, 0)));
 }
 
-/// A row that leaves takes the sessions of the leases that book it off
-/// its object: their ends step nothing.
+/// A row that leaves keeps the sessions of the leases that book it on
+/// its object: each leaves at its lease's end, on the count it booked.
 #[test]
-fn a_row_that_leaves_takes_its_sessions_off_its_object() {
+fn a_row_that_leaves_keeps_its_sessions_on_its_object_until_they_end() {
     let replica = Replica::new();
     let a = replica.write(A);
     let object = replica.at(A);
@@ -225,8 +289,9 @@ fn a_row_that_leaves_takes_its_sessions_off_its_object() {
     assert_eq!(keyed(&object), (1, 1, 2));
     let row = replica.store.by_key(A).expect("a row");
     assert!(replica.store.remove(row.id, row.revision).is_some());
-    assert_eq!(keyed(&object), (0, 0, 0), "at the store's write");
+    assert_eq!(keyed(&object), (1, 1, 2), "the store's write steps none");
     replica.end(1);
+    assert_eq!(keyed(&object), (0, 1, 1));
     replica.end(2);
     assert_eq!(keyed(&object), (0, 0, 0));
 }
@@ -262,21 +327,30 @@ fn a_leases_session_is_read_under_the_name_its_requests_facts_make() {
     assert_eq!(object.routing_key_load(), 0);
 }
 
-/// A lease filed between a row's write and its object's lay is on the
-/// object once it is laid: the first count handed takes it.
+/// A lease filed between a row's write and its object's lay books no
+/// count: the holder keeps none for the row yet. The object laid behind
+/// it counts the leases booked from then on, and the first lease's end
+/// frees nothing on it.
 #[test]
-fn a_lease_filed_ahead_of_its_workers_object_counts_on_it() {
+fn a_lease_filed_ahead_of_its_workers_object_books_no_count() {
     let replica = Replica::new();
     let a = replica.row(A, 1);
     replica.file(1, a);
     replica.lay_standing();
-    assert_eq!(replica.at(A).load(), 1, "the lease that stood");
+    let object = replica.at(A);
+    assert_eq!(object.load(), 0, "no lease that stood ahead of it");
+    replica.file(2, a);
+    assert_eq!(object.load(), 1);
     replica.end(1);
-    assert_eq!(replica.at(A).load(), 0);
+    assert_eq!(object.load(), 1, "an end of a lease that booked none");
+    replica.end(2);
+    assert_eq!(object.load(), 0);
 }
 
 /// An object laid in another's place under its id reads the leases
-/// filed over the one before it, and their ends are taken off it.
+/// booked on the one before it: it takes that object's running state.
+/// Their ends are taken off both, and a lease filed behind the lay books
+/// the new object's count.
 #[test]
 fn an_object_laid_in_anothers_place_reads_the_leases_that_stand() {
     let replica = Replica::new();
@@ -301,10 +375,11 @@ fn an_object_laid_in_anothers_place_reads_the_leases_that_stand() {
     assert_eq!((after.load(), before.load()), (0, 0));
 }
 
-/// A row that leaves takes the leases that book it off its object,
-/// and the store keeps the object no longer: their ends step nothing.
+/// A row that leaves keeps the leases that book it on its object: each
+/// ends on the count it booked. The registry and the holder keep the
+/// object no longer, and the last lease's end lets it go.
 #[test]
-fn a_row_that_leaves_takes_its_leases_off_its_object() {
+fn a_row_that_leaves_keeps_its_leases_on_its_object_until_they_end() {
     let replica = Replica::new();
     let a = replica.write(A);
     let object = replica.at(A);
@@ -314,57 +389,51 @@ fn a_row_that_leaves_takes_its_leases_off_its_object() {
     let row = replica.store.by_key(A).expect("a row");
     let (store, objects) = (&replica.store, &replica.objects);
     assert!(objects.remove(store, row.id, row.revision).is_some());
-    assert_eq!(object.load(), 0, "at the store's write");
+    assert_eq!(object.load(), 2, "the row's leaving steps none");
     assert!(replica.objects.registry().get_by_url(A).is_none());
-    assert_eq!(Arc::strong_count(&object), 1, "the store lets it go");
+    assert!(replica.objects.count_of(a).is_none(), "no count to book");
 
     replica.end(1);
+    assert_eq!(object.load(), 1);
     replica.end(2);
     assert_eq!(object.load(), 0);
+    assert_eq!(Arc::strong_count(&object), 1, "the last end lets it go");
 }
 
-/// A worker's new life reads its own row's leases alone: the leases of
-/// the life before it left the count with that life's row.
+/// A worker's new life counts its own row's leases alone, on a running
+/// state of its own: the leases of the life before it stay on that
+/// life's object, and end there.
 #[test]
-fn a_workers_new_life_reads_its_own_rows_leases() {
+fn a_workers_new_life_counts_its_own_rows_leases() {
     let replica = Replica::new();
     let old = replica.write(A);
     replica.file(1, old);
     replica.file(2, old);
-    assert_eq!(replica.at(A).load(), 2);
+    let before = replica.at(A);
+    assert_eq!(before.load(), 2);
 
     let new = replica.life(A, 2);
     assert_ne!(old, new);
     let object = replica.at(A);
     assert_eq!(object.load(), 0, "no lease of the life before it");
     replica.file(3, new);
-    assert_eq!(object.load(), 1);
+    assert_eq!((object.load(), before.load()), (1, 2));
     replica.end(1);
-    assert_eq!(object.load(), 1, "an end of the life before it");
+    assert_eq!(
+        (object.load(), before.load()),
+        (1, 1),
+        "an end of the life before it"
+    );
     replica.end(3);
-    assert_eq!(object.load(), 0);
-}
-
-/// A lease filed on a worker's new life before its object is laid is
-/// on that object, and no lease of the life before it is.
-#[test]
-fn a_lease_filed_ahead_of_a_new_lifes_object_counts_on_it() {
-    let replica = Replica::new();
-    let old = replica.write(A);
-    replica.file(1, old);
-    let new = replica.row(A, 2);
-    replica.file(2, new);
-    replica.lay_standing();
-    assert_eq!(replica.at(A).load(), 1, "the new life's lease");
     replica.end(2);
-    assert_eq!(replica.at(A).load(), 0);
+    assert_eq!((object.load(), before.load()), (0, 0));
 }
 
 /// A lease filed ahead of an object that takes a standing one's place
-/// is on the new object: the count is handed behind the registry's
-/// write, on the running state the object keeps.
+/// books the standing object's count, and reads on the new object: the
+/// registry's write hands it the standing one's running state.
 #[test]
-fn a_lease_filed_ahead_of_an_object_laid_in_anothers_place_counts_on_it() {
+fn a_lease_filed_ahead_of_an_object_laid_in_anothers_place_reads_on_it() {
     let leader = Replica::new();
     let a = leader.write(A);
     let follower = Replica::new();
@@ -383,34 +452,103 @@ fn a_lease_filed_ahead_of_an_object_laid_in_anothers_place_counts_on_it() {
     assert!(!Arc::ptr_eq(&before, &after), "another object");
     assert_eq!(after.load(), 1, "the lease filed ahead of it");
     follower.end(1);
-    assert_eq!(after.load(), 0);
+    assert_eq!((after.load(), before.load()), (0, 0));
 }
 
-/// An object with a running state of its own, laid by another holder
-/// over the same store, takes the leases that stand, and the object
-/// before it gives them up.
+/// A lease booked while an object is laid in another's place loses no
+/// step. Between the entry's write and the registry's, the standing
+/// object's count answers. The new object states the lease once the
+/// registry's write handed it the standing one's running state.
 #[test]
-fn an_object_of_another_running_state_takes_the_leases_that_stand() {
+fn a_lease_booked_between_the_two_writes_of_a_lay_reads_on_the_new_object() {
     let replica = Replica::new();
     let a = replica.write(A);
-    replica.file(1, a);
+    let before = replica.at(A);
+    replica.inside_a_lay(A, &before, || {
+        replica.file(1, a);
+        assert_eq!(before.load(), 1, "the standing object's count answers");
+    });
+    let after = replica.at(A);
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    assert_eq!(after.load(), 1, "the lease booked between the two writes");
     replica.file(2, a);
-    let first = replica.at(A);
-    assert_eq!(first.load(), 2);
-
-    let other = Objects::<Members>::new(Arc::new(WorkerRegistry::new()));
-    lay_standing(&other, &replica.store);
-    let second = other.registry().get_by_url(A).expect("an object");
-    assert_eq!((second.load(), first.load()), (2, 0));
+    assert_eq!(after.load(), 2);
     replica.end(1);
-    assert_eq!((second.load(), first.load()), (1, 0));
+    replica.end(2);
+    assert_eq!((after.load(), before.load()), (0, 0));
 }
 
-/// A store that took another's rows gives each row a new place in its
-/// counts: the cut's read hands each standing object again, so a
-/// lease filed at the new place counts on it.
+/// A lease booked while a row's object takes the place of one another
+/// writer left under its URL loses no step. The holder holds no entry for
+/// that object, so the registry names it: between the entry's write and
+/// the registry's, its count answers. The row's object states the lease
+/// once the registry's write handed it that object's running state.
 #[test]
-fn a_whole_read_hands_each_standing_object_again() {
+fn a_lease_booked_while_a_row_takes_another_writers_objects_place_loses_no_step() {
+    let replica = Replica::new();
+    let registry = replica.objects.registry();
+    let left: Arc<dyn Worker> = Arc::new(<BasicWorkerBuilder>::new(A).build());
+    let id = registry.register(Arc::clone(&left)).expect("a free URL");
+    let row = || replica.store.by_key(A).expect("the row").id;
+    let write = || {
+        replica.write(A);
+    };
+    let written = || replica.objects.standing(&id).is_some();
+    replica.between_two_writes((&id, &left), write, written, || {
+        replica.file(1, row());
+        assert_eq!(left.load(), 1, "the count of the object that stands");
+    });
+    let after = replica.at(A);
+    assert!(!Arc::ptr_eq(&left, &after), "the row's object");
+    assert_eq!(after.load(), 1, "the lease booked between the two writes");
+    replica.file(2, row());
+    assert_eq!(after.load(), 2);
+    replica.end(1);
+    replica.end(2);
+    assert_eq!((after.load(), left.load()), (0, 0));
+}
+
+/// What the holder answers the store for a row ([`Objects::count_of`]),
+/// three ways. For a row laid: the count of its object. Between the two
+/// writes of a lay in that object's place: the standing object's count
+/// still, and the new object's own behind the lay, on the running state
+/// it took. For a row the holder holds no object for: none.
+#[test]
+fn the_holder_answers_a_row_laid_a_row_inside_a_lay_and_none_for_a_row_not_held() {
+    let replica = Replica::new();
+    let a = replica.write(A);
+    let before = replica.at(A);
+    let laid = replica.objects.count_of(a).expect("the row's count");
+    laid.booked();
+    assert_eq!(before.load(), 1, "the object laid for the row");
+
+    let inside = replica.inside_a_lay(A, &before, || {
+        let inside = replica.objects.count_of(a).expect("the row's count");
+        inside.booked();
+        assert_eq!(before.load(), 2, "the standing object's count");
+        inside
+    });
+    let after = replica.at(A);
+    assert!(!Arc::ptr_eq(&before, &after), "another object");
+    assert_eq!(after.load(), 2, "both steps on the object that stands");
+    let behind = replica.objects.count_of(a).expect("the row's count");
+    behind.booked();
+    assert_eq!((after.load(), before.load()), (3, 3), "one running state");
+
+    // A row written around the holder: no object is laid for it.
+    let around = replica.row(B, 1);
+    assert!(replica.objects.count_of(around).is_none(), "no object laid");
+    for count in [laid, inside, behind] {
+        count.freed();
+    }
+    assert_eq!((after.load(), before.load()), (0, 0));
+}
+
+/// A cut read again leaves a standing object its count. The leases on
+/// file at the read leave on the count they booked, and a lease filed
+/// behind it counts on the same object.
+#[test]
+fn a_cut_read_again_leaves_a_standing_object_its_count() {
     let leader = Replica::new();
     let a = leader.write(A);
     let follower = Replica::new();
@@ -418,19 +556,19 @@ fn a_whole_read_hands_each_standing_object_again() {
     assert!(follower.objects.restore_from(&follower.store, cut()));
     let object = follower.at(A);
     let held = Arc::strong_count(&object);
-
-    // The same rows again: every row takes a new place, and the cut's
-    // read hands the standing object to it.
-    assert!(follower.objects.restore_from(&follower.store, cut()));
-    assert!(Arc::ptr_eq(&object, &follower.at(A)), "the object stands");
-    let kept = Arc::strong_count(&object);
-    assert_eq!(kept, held, "the old place let it go, the new one holds it");
     follower.store.set_term(1);
     follower.file(1, a);
-    assert_eq!(object.load(), 1, "the lease filed at the new place");
+    assert_eq!(object.load(), 1);
+
+    // The same rows again: the object stands, and the lease on file
+    // leaves it.
+    assert!(follower.objects.restore_from(&follower.store, cut()));
+    assert!(Arc::ptr_eq(&object, &follower.at(A)), "the object stands");
+    assert_eq!(object.load(), 0, "the restore ends the lease on its count");
+    assert_eq!(Arc::strong_count(&object), held, "no handle more");
+    follower.store.set_term(1);
     follower.file(2, a);
-    assert_eq!(object.load(), 2);
-    follower.end(1);
+    assert_eq!(object.load(), 1, "a lease filed behind the read");
     follower.end(2);
     assert_eq!(object.load(), 0);
 }

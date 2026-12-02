@@ -55,7 +55,8 @@ pub struct CacheConfig {
     pub l0_max_memory: usize,
     /// Enable L1 (prefix) cache
     pub enable_l1: bool,
-    /// Maximum memory for L1 cache in bytes
+    /// Byte budget of the L1 cache: what its entries keep (the ids of each
+    /// prefix and per-entry overhead)
     pub l1_max_memory: usize,
 }
 
@@ -306,13 +307,9 @@ impl Encoder for CachedTokenizer {
                                 break;
                             }
                             if speculative {
-                                l1.insert_prefix_speculative(
-                                    seed.digest,
-                                    seed.end,
-                                    &tokens[head..],
-                                );
+                                l1.insert_prefix_speculative(seed.digest, &tokens[head..]);
                             } else {
-                                l1.insert_prefix(seed.digest, seed.end, &tokens[head..]);
+                                l1.insert_prefix(seed.digest, &tokens[head..]);
                             }
                             from = seed;
                         }
@@ -1554,5 +1551,149 @@ mod tests {
         let cached = CachedTokenizer::new(Arc::new(inner), CacheConfig::default());
 
         assert_eq!(cached.response_template(), Some(&expected));
+    }
+
+    /// What a [`MeetingTokenizer`] saw since it was armed.
+    #[derive(Default)]
+    struct Meeting {
+        armed: bool,
+        inside: usize,
+        met: bool,
+    }
+
+    /// Wraps [`SplittingTokenizer::bos`]. Once armed, the first `encode`
+    /// waits, at most `patience`, for a second one to be inside at the same
+    /// moment: segments encoded on two threads of a pool meet there, segments
+    /// encoded one after the other cannot.
+    struct MeetingTokenizer {
+        inner: SplittingTokenizer,
+        meeting: std::sync::Mutex<Meeting>,
+        arrival: std::sync::Condvar,
+        patience: std::time::Duration,
+    }
+
+    impl MeetingTokenizer {
+        fn new(patience: std::time::Duration) -> Self {
+            Self {
+                inner: SplittingTokenizer::bos(),
+                meeting: std::sync::Mutex::default(),
+                arrival: std::sync::Condvar::new(),
+                patience,
+            }
+        }
+
+        fn arm(&self) {
+            *self.meeting.lock().unwrap() = Meeting {
+                armed: true,
+                ..Meeting::default()
+            };
+        }
+
+        /// Whether two calls were inside at once since [`Self::arm`].
+        fn met(&self) -> bool {
+            self.meeting.lock().unwrap().met
+        }
+    }
+
+    impl Encoder for MeetingTokenizer {
+        fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+            {
+                let mut meeting = self.meeting.lock().unwrap();
+                meeting.inside += 1;
+                if meeting.inside > 1 {
+                    meeting.met = true;
+                    self.arrival.notify_all();
+                } else if meeting.armed {
+                    meeting.armed = false;
+                    drop(
+                        self.arrival
+                            .wait_timeout_while(meeting, self.patience, |meeting| !meeting.met)
+                            .unwrap(),
+                    );
+                }
+            }
+            let encoding = self.inner.encode(input, add_special_tokens);
+            self.meeting.lock().unwrap().inside -= 1;
+            encoding
+        }
+
+        fn encode_batch(&self, inputs: &[&str], add_special_tokens: bool) -> Result<Vec<Encoding>> {
+            inputs
+                .iter()
+                .map(|input| self.encode(input, add_special_tokens))
+                .collect()
+        }
+    }
+
+    impl Decoder for MeetingTokenizer {
+        fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String> {
+            self.inner.decode(token_ids, skip_special_tokens)
+        }
+    }
+
+    impl traits::Tokenizer for MeetingTokenizer {
+        fn vocab_size(&self) -> usize {
+            self.inner.vocab_size()
+        }
+        fn get_special_tokens(&self) -> &SpecialTokens {
+            self.inner.get_special_tokens()
+        }
+        fn token_to_id(&self, _token: &str) -> Option<TokenIdType> {
+            None
+        }
+        fn id_to_token(&self, _id: TokenIdType) -> Option<String> {
+            None
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    const POOL_TURN: &str = "<|im_start|>a turn of the conversation<|im_end|>";
+
+    /// The fewest turns whose text the plain encoder takes the pool for, on
+    /// the pool this is called on.
+    fn fewest_turns_worth_the_pool() -> usize {
+        (1..)
+            .find(|&turns| native::NativeEncoder::worth_the_pool(&POOL_TURN.repeat(turns)))
+            .unwrap()
+    }
+
+    /// A first request (a miss) through the wrapper, on a pool of two threads,
+    /// of `fewer` turns less than the plain encoder takes the pool for:
+    /// whether two of its segments met inside the encoder, with the ids
+    /// checked against the uncached ones.
+    fn segments_of_a_miss_meet(fewer: usize, patience: u64) -> bool {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = POOL_TURN.repeat(fewest_turns_worth_the_pool() - fewer) + "next";
+            let meeting = Arc::new(MeetingTokenizer::new(std::time::Duration::from_millis(
+                patience,
+            )));
+            let cached = CachedTokenizer::new(meeting.clone(), l1_only_config());
+            let uncached = meeting.inner.encode(&text, false).unwrap();
+            meeting.arm();
+            let encoding = cached.encode(&text, false).unwrap();
+            assert_eq!(encoding.token_ids(), uncached.token_ids());
+            meeting.met()
+        })
+    }
+
+    #[test]
+    fn a_long_miss_encodes_its_segments_on_the_pool() {
+        // The deepest boundary lies right where the plain encoder starts to
+        // take the pool: two segments of the miss are inside the encoder at
+        // once. One after the other, the first would wait here in vain.
+        assert!(segments_of_a_miss_meet(0, 30_000));
+    }
+
+    #[test]
+    fn a_miss_below_the_size_of_the_pool_encodes_one_segment_after_the_other() {
+        // One turn fewer: the plain encoder would not take the pool for the
+        // text up to the deepest boundary, and no two segments meet.
+        assert!(!segments_of_a_miss_meet(1, 200));
     }
 }

@@ -6,7 +6,7 @@ use super::*;
 
 #[test]
 fn a_lease_above_the_stores_term_is_refused_and_one_below_is_kept() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let leases: &MemoryStore = &store;
     let now = Instant::now();
     let gateway = GatewayId(1);
@@ -58,17 +58,16 @@ const NONE: [u64; 0] = [];
 
 #[test]
 fn the_store_mints_a_decisions_lease_under_its_own_term_alone() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
-    let world = store.snapshot();
     let decided = |term: u64| {
         let record = LeaseRecord {
             term,
             ..booking(gateway, 0, a, now)
         };
-        let issued = store.issue_decided(record, world.booked_of(a), |_| ());
+        let issued = store.issue_decided(record, |_| ());
         issued.map(|lease| lease.id.0)
     };
     leases.set_term(3);
@@ -115,7 +114,7 @@ fn the_store_mints_a_decisions_lease_under_its_own_term_alone() {
 /// every id either way, so the kept terms are read through a test's door.
 #[test]
 fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
@@ -124,8 +123,7 @@ fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
         term: 3,
         ..booking(gateway, 0, a, now)
     };
-    let booked = store.snapshot().booked_of(a);
-    let issued = store.issue_decided(record, booked, |_| ());
+    let issued = store.issue_decided(record, |_| ());
     issued.expect("minted under the store's term");
     leases.set_term(4);
     assert_eq!(store.kept_terms(), [3], "a lease of the term is on file");
@@ -146,13 +144,13 @@ fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
 /// new term's first id.
 #[test]
 fn a_restore_that_raises_the_term_starts_the_blocks_under_it() {
-    let standby = MemoryStore::new();
+    let standby = hosted(MemoryStore::new());
     let term: &MemoryStore = &standby;
     term.set_term(3);
     let (gateway, now) = (GatewayId(1), Instant::now());
-    let held = standby.issue_decided(lease(gateway, 0, 3, now), None, |_| ());
+    let held = standby.issue_decided(lease(gateway, 0, 3, now), |_| ());
     held.expect("minted under the term the standby stood at");
-    let mut cut = MemoryStore::new().checkpoint();
+    let mut cut = hosted(MemoryStore::new()).checkpoint();
     cut.at.term = 7;
     assert!(standby.restore_from(cut));
     assert_eq!(term.term(), 7);
@@ -161,13 +159,13 @@ fn a_restore_that_raises_the_term_starts_the_blocks_under_it() {
         [3],
         "the rise is told the ids on file"
     );
-    let issued = standby.issue_decided(lease(gateway, 1, 7, now), None, |_| ());
+    let issued = standby.issue_decided(lease(gateway, 1, 7, now), |_| ());
     assert_eq!(issued.map(|lease| lease.id.0), Ok(7 << 32 | 1));
 }
 
 #[test]
 fn an_issue_ends_two_leases_past_their_dispatch_deadline_at_most() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
     let leases: &MemoryStore = &store;
     let (gateway, t0) = (GatewayId(1), Instant::now());
@@ -201,7 +199,7 @@ fn an_issue_ends_two_leases_past_their_dispatch_deadline_at_most() {
 
 #[test]
 fn an_issue_steps_over_four_places_of_the_deadline_queue_at_most() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
     let leases: &MemoryStore = &store;
     let (gateway, t0) = (GatewayId(1), Instant::now());
@@ -226,7 +224,7 @@ fn an_issue_steps_over_four_places_of_the_deadline_queue_at_most() {
 
 #[test]
 fn a_lease_that_left_or_was_dispatched_leaves_the_deadline_queue_at_the_next_issues() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let a = ready(&store, "http://a:1");
     let leases: &MemoryStore = &store;
     let (gateway, t0) = (GatewayId(1), Instant::now());
@@ -261,7 +259,7 @@ fn a_lease_that_left_or_was_dispatched_leaves_the_deadline_queue_at_the_next_iss
 
 #[test]
 fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_filed_in() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
@@ -311,7 +309,7 @@ fn dispatch_and_completion_each_look_up_the_lease_once() {
 #[cfg(feature = "controller")]
 #[test]
 fn a_decode_take_back_looks_up_the_lease_once() {
-    let store = MemoryStore::new();
+    let store = hosted(MemoryStore::new());
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
     let (gateway, id, now) = (GatewayId(1), LeaseId(1), Instant::now());
     store.set_term(1);

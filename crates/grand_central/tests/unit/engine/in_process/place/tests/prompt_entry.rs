@@ -37,13 +37,13 @@ const WHOLE: Overlap = Overlap {
 
 /// A caller's entry for its prompt: the prompt's token ids under no cache
 /// partition, and how many times a decision asked for it.
-struct Entry<'a> {
+pub(super) struct Entry<'a> {
     tokens: &'a [u32],
-    asked: Cell<u32>,
+    pub(super) asked: Cell<u32>,
 }
 
 impl<'a> Entry<'a> {
-    const fn of(tokens: &'a [u32]) -> Self {
+    pub(super) const fn of(tokens: &'a [u32]) -> Self {
         Self {
             tokens,
             asked: Cell::new(0),
@@ -85,7 +85,7 @@ impl PromptEntry for Words<'_> {
 
 /// A single request over `members` that states `entry` for its prompt and
 /// `admits` as its route's rule.
-fn stating<'a>(
+pub(super) fn stating<'a>(
     members: &'a PublishedList,
     entry: &'a Entry<'a>,
     admits: Option<WorkerRule<'a>>,
@@ -145,7 +145,7 @@ fn lent_in_order() -> (&'static InProcess, Arc<TokenTree>, Heard) {
 
 /// The workers `tree` holds `tokens` whole for, by their ids. A page is
 /// sixteen tokens, and every prompt here is whole pages.
-fn holders(tree: &TokenTree, tokens: &[u32]) -> Vec<WorkerId> {
+pub(super) fn holders(tree: &TokenTree, tokens: &[u32]) -> Vec<WorkerId> {
     let found = tree.match_prefix_with_counts(tokens);
     if found.matched_token_count < tokens.len() {
         return Vec::new();
@@ -931,6 +931,10 @@ fn a_text_is_hashed_where_a_lookup_reads_its_hashes() {
     let first = asked.expect("a placement").id();
     let hashed = matches!(call.whole.get(), Some(Some(_)));
     assert!(hashed, "the column's fill hashed them");
+    // The repeats read the workers' real admission times, as the one
+    // call does: the list's eight are admitted in one step and the
+    // repeats follow at once, inside the warm-up window of sixty
+    // seconds. No run that stalls between them was tried.
     for turn in 0..16 {
         let again = column.place(&request).expect("a placement");
         assert_eq!(again.id(), first, "turn {turn}");

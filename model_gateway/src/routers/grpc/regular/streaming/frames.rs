@@ -63,15 +63,17 @@ pub(super) const CHUNK_FLUSH_BYTES: usize = 16 * 1024;
 /// not by doubling).
 pub(super) const FRAME_ROOM: usize = 2 * CHUNK_FLUSH_BYTES;
 
-/// The unsent bytes at which a chat burst's frame takes [`CHAT_BURST_ROOM`]
-/// (`ChatStream::read_engine`): an eighth of a frame, half the stream's first
-/// room, so a paced engine's frames, one event each, stay under it and keep
-/// the room they have.
+/// The unsent bytes at which a burst's frame takes [`CHAT_BURST_ROOM`] on the
+/// chat stream and on the Messages stream
+/// (`StreamingProcessor::take_burst_room`): an eighth of a frame, half the
+/// stream's first room, so a paced engine's frames, one event each, stay
+/// under it and keep the room they have.
 pub(super) const CHAT_BURST_MARK: usize = CHUNK_FLUSH_BYTES / 8;
 
-/// The room the chat loop's frame buffer takes once a burst's unsent bytes
-/// reach [`CHAT_BURST_MARK`] (`ChatStream::read_engine`): one frame and two
-/// such marks. The frame leaves at the flush bound plus the event that
+/// The room the frame buffer of the chat loop and of the Messages loop takes
+/// once a burst's unsent bytes reach [`CHAT_BURST_MARK`]
+/// (`StreamingProcessor::take_burst_room`): one frame and two such marks.
+/// The frame leaves at the flush bound plus the event that
 /// crossed it, and what it leaves behind still holds the next burst up to
 /// its own mark, so each frame of a burst costs one reservation: taken back
 /// in place when the connection has dropped the sent frame, a fresh

@@ -17,10 +17,11 @@ use crate::{
     document::{AppliedSpec, PolicySpec},
     engine::view::Role,
     service::controller::{
+        decision_slots::tests::holder,
         metrics::{LoadTotals, Metrics},
         readiness::{tests::fenced, Phase},
     },
-    store::{MemoryStore, WorkerFacts},
+    store::{MemoryStore, Registrant, WorkerFacts},
 };
 
 async fn get(app: axum::Router, path: &str) -> (StatusCode, String, String) {
@@ -55,6 +56,7 @@ async fn the_probes_follow_the_state_and_liveness_never_fails() {
         loads: Arc::new(LoadTotals::default),
         decides: Arc::default(),
         store: Arc::new(MemoryStore::new()),
+        outside: Arc::new(|| [0; 2]),
     });
 
     let (status, _, body) = get(app.clone(), "/readiness").await;
@@ -103,6 +105,7 @@ async fn version_and_metrics_render_the_controllers_own() {
         loads: Arc::new(LoadTotals::default),
         decides: Arc::default(),
         store: Arc::new(MemoryStore::new()),
+        outside: Arc::new(|| [0; 2]),
     });
 
     let (status, content_type, body) = get(app.clone(), "/version").await;
@@ -128,6 +131,10 @@ async fn version_and_metrics_render_the_controllers_own() {
 async fn the_scrape_reads_the_stores_counts_at_each_render() {
     let (_elector, _phase, _steps, reader) = fenced();
     let store = Arc::new(MemoryStore::new());
+    // The holder of the worker objects counts its rows outside the lists.
+    let objects = holder(&store);
+    let rows = Arc::clone(&objects);
+    let lists = Arc::clone(&store);
     // What the load monitor's reader answers for the flips: the case
     // moves it.
     let flips = Arc::new(AtomicU64::new(0));
@@ -141,6 +148,7 @@ async fn the_scrape_reads_the_stores_counts_at_each_render() {
         }),
         decides: Arc::default(),
         store: Arc::clone(&store),
+        outside: Arc::new(move || lists.deciding(|world| rows.outside(world.spec().lists()))),
     });
     let mut document = PolicySpec::preset("round_robin").expect("a preset of this build");
     document.generation = 1;
@@ -160,18 +168,19 @@ async fn the_scrape_reads_the_stores_counts_at_each_render() {
         ..WorkerFacts::default()
     };
 
-    store.upsert(member("listed", "alpha", "east"));
-    store.publish_now();
+    let join = |facts: WorkerFacts| {
+        let written = objects.upsert(&store, facts, Registrant::Control);
+        written.expect("the store takes the write");
+    };
+    join(member("listed", "alpha", "east"));
     let (_, _, body) = get(app.clone(), "/metrics").await;
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"engines\"} 0"));
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"zones\"} 0"));
     assert!(body.contains("smg_grand_central_overload_flips_total 0"));
 
-    // A member the lists do not name is counted at the scrape after the
-    // build its registration owes.
-    store.upsert(member("stray", "beta", "west"));
-    store.upsert(member("far", "alpha", "north"));
-    store.publish_now();
+    // A member the lists do not name is counted at the next scrape.
+    join(member("stray", "beta", "west"));
+    join(member("far", "alpha", "north"));
     let (_, _, body) = get(app.clone(), "/metrics").await;
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"engines\"} 1"));
     assert!(body.contains("smg_grand_central_members_outside_list{list=\"zones\"} 2"));

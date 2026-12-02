@@ -12,7 +12,7 @@ use crate::{
     engine::{
         decision::{
             Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
-            Trace, CONTROLLER, MAX_TARGETS, TRACE_TOP,
+            Trace, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS, TARGET_WORKER, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
@@ -112,7 +112,8 @@ pub(crate) fn request(
         }),
         again: false,
         // A frame made here alone asks both sides at once. The placing call
-        // states a later decode over it, where its request does.
+        // and a handle's own ask state a later decode over it, where their
+        // request does and the link's frames state the word.
         decode_later: false,
         decode_of: None,
         // An encode request's frame states its items ([`encode_request`]).
@@ -240,13 +241,24 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
 /// The stage a shed keeps off the wire. A demand's stage stays by its
 /// name, as the door in process names it, since a host answers by it: a
 /// window that holds too little is the request's fault and none of the
-/// pool's. Any other stage is named by the controller's own document, and
+/// pool's. So do three names of the engine's own that a host answers by,
+/// which no stage of a document bears. One is the name a request is
+/// declined under where no binding takes it ([`BINDING`]): a host answers
+/// that no retry changes it. Another is the name a request that names its
+/// worker is shed under where that worker cannot take it
+/// ([`TARGET_WORKER`]): a host answers a shed under it as a decline,
+/// whatever its reason. The last is the name an encode request that states
+/// the later decode is declined under ([`DECODE_LATER`]): a host asks such
+/// a request again with no such word. The engine's third public name, of a
+/// request that names its profile, reaches no shed here: no frame names a
+/// profile. Any other stage is named by the controller's own document, and
 /// reads `controller`. `wires` and `vision` also name the controller's own
 /// shed of a gateway's reach and of an encode request's media, as they do
 /// in process: a frame that states no demand reads them by name too.
 fn emptied_by(stage: &str) -> &'static str {
     successors(Some(UnmetDemand::Runtime), |demand| behind(*demand))
         .map(UnmetDemand::stage)
+        .chain([BINDING, TARGET_WORKER, DECODE_LATER])
         .find(|kept| *kept == stage)
         .unwrap_or(CONTROLLER)
 }
@@ -275,6 +287,9 @@ pub(crate) enum Asks {
     /// carry the prefill's lease alone, and its decode then stands chosen.
     /// A controller that predates the word issues both sides.
     Later,
+    /// The decode side of the lease under this id
+    /// (`DecideRequest.decode_of`): a pick carries that side's one lease.
+    DecodeOf(u64),
 }
 
 /// The controller's decision as the door's own record, told at `now`.
@@ -342,7 +357,8 @@ pub(crate) fn decided_asking(
 /// other decision `placed` stays empty and `told` is not read.
 ///
 /// By the contract the encoders are one where the answer says `one`, else
-/// one a key, and an encoder names no pair. An answer that says otherwise
+/// one a key or one a chunk of keys ([`EncodePlaced::runs`]): no more than
+/// the keys. An encoder names no pair. An answer that says otherwise
 /// cannot be read. Neither can one that says `one` to a request that
 /// stated no key for its items as one, or that stated no item: the one key
 /// is placed in the stead of items alone. Nor can a pick of a request with
@@ -367,8 +383,15 @@ pub(crate) fn placed(
     if told.one && (items.one.is_none() || items.keys.is_empty()) {
         return Err(unread("encode.one", "the request stated no items as one"));
     }
-    let count = if told.one { 1 } else { items.keys.len() };
-    if told.encoders.len() != count {
+    // The one key's encoder alone, else an encoder a key at most: an
+    // answer by chunks names fewer, and none names no encoder for a key.
+    let (named, keys) = (told.encoders.len(), items.keys.len());
+    let fits = if told.one {
+        named == 1
+    } else {
+        named <= keys && (named == 0) == (keys == 0)
+    };
+    if !fits {
         return Err(unread("encode.encoders", "encoder count out of range"));
     }
     let room = placed.room(told.one);
@@ -426,7 +449,8 @@ fn targets(told: &[proto::Target]) -> Result<Targets, Unread> {
 }
 
 /// Checks the leases a pick carries before keeping its own side's record,
-/// with whether a pair's decode stands chosen.
+/// with whether a pair's decode stands chosen. A decode call's pick keeps
+/// the decode side's record, which comes under the id the call named.
 fn pick_lease(
     told: &[proto::Lease],
     targets: &Targets,
@@ -437,9 +461,10 @@ fn pick_lease(
     if targets.iter().any(|target| target.pair.is_some() != paired) {
         return Err(unread("pick.targets.pair", "mixed single and pair targets"));
     }
+    let first = !matches!(asks, Asks::DecodeOf(_));
     match (paired, told) {
-        (false, []) => Ok((None, false)),
-        (false, [single]) => {
+        (false, []) if first => Ok((None, false)),
+        (false, [single]) if first => {
             let single = leased(single, Side::Single, targets, now)?;
             Ok((Some(single), false))
         }
@@ -447,7 +472,14 @@ fn pick_lease(
             let prefill = leased(prefill, Side::Prefill, targets, now)?;
             Ok((Some(prefill), true))
         }
-        (true, [prefill, decode]) => {
+        (true, [decode]) if !first => {
+            let decode = leased(decode, Side::Decode, targets, now)?;
+            if asks != Asks::DecodeOf(decode.lease.id.0) {
+                return Err(unread("leases.id", "not the lease the call named"));
+            }
+            Ok((Some(decode), false))
+        }
+        (true, [prefill, decode]) if first => {
             let prefill = leased(prefill, Side::Prefill, targets, now)?;
             let decode = leased(decode, Side::Decode, targets, now)?;
             if prefill.lease.id != decode.lease.id {

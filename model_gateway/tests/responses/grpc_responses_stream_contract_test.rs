@@ -708,6 +708,16 @@ async fn openai_mode_tool_turn_events(
     instructions: &str,
     max_tool_calls: Option<u32>,
 ) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
+    openai_mode_turn_events(instructions, max_tool_calls, None).await
+}
+
+/// [`openai_mode_tool_turn_events`] for a request that may declare a
+/// function of its own, `own_function`, beside its MCP tool.
+async fn openai_mode_turn_events(
+    instructions: &str,
+    max_tool_calls: Option<u32>,
+    own_function: Option<&str>,
+) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
     let mut mcp = common::mock_mcp_server::MockMCPServer::start().await?;
     let dir = tempfile::tempdir()?;
     let mcp_config = dir.path().join("mcp.yaml");
@@ -741,6 +751,16 @@ async fn openai_mode_tool_turn_events(
     let mcp_config = mcp_config.to_str().ok_or("the config path is UTF-8")?;
     let context = common::create_test_context_with_mcp_config(config, mcp_config).await;
     let router = RouterFactory::create_router(&context).await?;
+    let mut tools = vec![json!({
+        "type": "mcp", "server_label": "mock", "server_url": mcp.url(),
+        "require_approval": "never",
+    })];
+    if let Some(name) = own_function {
+        tools.push(json!({
+            "type": "function", "name": name,
+            "parameters": {"type": "object", "properties": {}},
+        }));
+    }
     let request: ResponsesRequest = serde_json::from_value(json!({
         "model": "mock-model",
         "input": "search for two things",
@@ -748,10 +768,7 @@ async fn openai_mode_tool_turn_events(
         "stream": true,
         "store": false,
         "max_tool_calls": max_tool_calls,
-        "tools": [{
-            "type": "mcp", "server_label": "mock", "server_url": mcp.url(),
-            "require_approval": "never",
-        }],
+        "tools": tools,
     }))?;
     let meta = RouteRequestMeta::new(TenantKey::from("test-tenant"));
     let response = router
@@ -883,6 +900,188 @@ async fn a_call_closed_with_no_argument_delta_runs_with_its_closing_items_argume
             .is_some_and(|answer| answer.contains(&format!("Mock search results for: {query}"))),
         "{closed}"
     );
+}
+
+/// The `mcp_call` items a stream closed, in the order it closed them: the
+/// arguments of each, and whether its output is the mock search's answer to
+/// the query those arguments name.
+fn closed_calls(events: &[Value]) -> Vec<(&str, bool)> {
+    events
+        .iter()
+        .filter(|event| {
+            event["type"] == "response.output_item.done" && event["item"]["type"] == "mcp_call"
+        })
+        .map(|event| {
+            let item = &event["item"];
+            let arguments = item["arguments"].as_str().unwrap_or_default();
+            let answered = serde_json::from_str::<Value>(arguments)
+                .ok()
+                .and_then(|arguments| {
+                    let query = arguments["query"].as_str()?;
+                    let answer = item["output"].as_str()?;
+                    Some(answer.contains(&format!("Mock search results for: {query}")))
+                })
+                .unwrap_or(false);
+            (arguments, answered)
+        })
+        .collect()
+}
+
+/// An upstream may interleave the events of two calls: the second call's
+/// item opens and its arguments begin before the first call closes. On the
+/// OpenAI-mode route each call then runs once, at its own closing event and
+/// with its own whole arguments: the first call's closing event does not
+/// run the second with the part of its arguments read so far.
+#[tokio::test]
+async fn two_interleaved_calls_each_run_with_their_own_whole_arguments() {
+    let events = openai_mode_tool_turn_events("interleave two calls in one turn", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        closed_calls(&events),
+        [
+            ("{\"query\":\"SGLang router MCP integration\"}", true),
+            ("{\"query\":\"a second search\"}", true),
+        ],
+        "{events:?}"
+    );
+}
+
+/// The `mcp_call` items a response lists, each as its status and its
+/// arguments.
+fn listed_calls(response: &Value) -> Vec<(&str, &str)> {
+    response["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "mcp_call")
+        .map(|item| {
+            (
+                item["status"].as_str().unwrap_or_default(),
+                item["arguments"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// A turn the upstream ends in order while its second call never read a
+/// closing event. That call does not run: the first call's closing event
+/// does not run it with the part of its arguments read so far. Behind the
+/// call that ran it is closed as not executed, the way a cut turn closes
+/// such a call: no item the stream announced stays open, and the final
+/// response lists it so at its place.
+#[tokio::test]
+async fn a_call_the_upstream_never_closes_is_closed_as_not_executed() {
+    // The call opens before the first call closes, or behind its hand-over.
+    for turn in [
+        "never close the second call",
+        "open a second call late and leave it open",
+    ] {
+        let events = openai_mode_tool_turn_events(turn, None).await.unwrap();
+        unclosed_call_is_closed_as_not_executed(&events);
+    }
+}
+
+fn unclosed_call_is_closed_as_not_executed(events: &[Value]) {
+    let closed: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "response.output_item.done" && event["item"]["type"] == "mcp_call"
+        })
+        .map(|event| &event["item"])
+        .collect();
+    assert_eq!(closed.len(), 2, "both calls are closed: {events:?}");
+    assert_eq!(closed[0]["status"], "completed", "{events:?}");
+    assert_eq!(closed[1]["status"], "failed", "{events:?}");
+    assert!(
+        closed[1]
+            .to_string()
+            .contains("Not executed - the upstream stream ended before this call was complete"),
+        "{}",
+        closed[1]
+    );
+    assert_eq!(
+        events
+            .last()
+            .map(|terminal| listed_calls(&terminal["response"])),
+        Some(vec![
+            ("completed", "{\"query\":\"SGLang router MCP integration\"}"),
+            ("failed", "{\"query\":\"a s"),
+        ]),
+        "{events:?}"
+    );
+}
+
+/// An upstream may close its calls in another order than it opened them.
+/// Each runs at its own closing event, and the final response lists them
+/// by the output index the stream gave each, not in the order they ran.
+#[tokio::test]
+async fn calls_closed_in_reverse_order_are_listed_by_their_output_index() {
+    let events = openai_mode_tool_turn_events("close the second call first", None)
+        .await
+        .unwrap();
+    let first = "{\"query\":\"SGLang router MCP integration\"}";
+    let second = "{\"query\":\"a second search\"}";
+    assert_eq!(
+        closed_calls(&events),
+        [(second, true), (first, true)],
+        "the stream closes the second call first: {events:?}"
+    );
+    let terminal = events.last().unwrap();
+    assert_eq!(
+        listed_calls(&terminal["response"]),
+        [("completed", first), ("completed", second)],
+        "{terminal}"
+    );
+}
+
+/// A streamed turn that calls a function the request declares itself, on a
+/// request that also holds an MCP tool: the call is the client's to run. It
+/// reaches the client as the upstream wrote it, a `function_call` item with
+/// its argument deltas, no `mcp_call` item is written for it, and the one
+/// terminal response lists the call once.
+#[tokio::test]
+async fn a_call_for_a_request_function_is_streamed_to_the_client_as_its_own() {
+    let events = openai_mode_turn_events(
+        "call the function the request declares",
+        None,
+        Some("lookup_order"),
+    )
+    .await
+    .unwrap();
+    let arguments = "{\"query\":\"SGLang router MCP integration\"}";
+    let is_call = |item: &Value| {
+        item["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("_call"))
+    };
+    let opened: Vec<&str> = events
+        .iter()
+        .filter(|event| event["type"] == "response.output_item.added" && is_call(&event["item"]))
+        .filter_map(|event| event["item"]["type"].as_str())
+        .collect();
+    assert_eq!(opened, ["function_call"], "{events:?}");
+    let streamed: String = events
+        .iter()
+        .filter(|event| event["type"] == "response.function_call_arguments.delta")
+        .filter_map(|event| event["delta"].as_str())
+        .collect();
+    assert_eq!(streamed, arguments, "{events:?}");
+    let terminals: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "response.completed")
+        .collect();
+    assert_eq!(terminals.len(), 1, "{events:?}");
+    let listed: Vec<&Value> = terminals[0]["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| is_call(item))
+        .collect();
+    assert_eq!(listed.len(), 1, "{}", terminals[0]);
+    assert_eq!(listed[0]["type"], "function_call");
+    assert_eq!(listed[0]["name"], "lookup_order");
+    assert_eq!(listed[0]["arguments"], arguments);
 }
 
 #[tokio::test]

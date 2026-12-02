@@ -71,7 +71,6 @@ impl Replica {
         self.objects.connect_row(&self.store, id, revision);
         let status = self.store.row(id).map(|record| record.status);
         assert_eq!(status, Some(WorkerStatus::Ready), "the worker is ready");
-        self.store.publish_now();
     }
 
     /// Waits for `holds`, which `what` names.

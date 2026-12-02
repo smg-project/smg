@@ -196,10 +196,10 @@ refuses a `data:` item above its own per-kind input bound
 `SMG_AUDIO_MAX_INPUT_BYTES`; default 256 MiB each) with a 400
 `media_ref_too_large` before the worker sees it, and the worker refuses one
 above `--mm-max-item-bytes` with a message that names the worker as the flag's
-owner, which the router relays as a 400 `start_generation_failed`. With the
-defaults a 50 MB item clears the router and stops at the worker's 32 MiB, so
-that flag is the one to raise; the router's `--max-payload-size` (default
-512 MiB) must also hold the whole request body.
+owner, which the router relays as a 400 `media_too_large` with the worker's
+message alone. With the defaults a 50 MB item clears the router and stops at
+the worker's 32 MiB, so that flag is the one to raise; the router's
+`--max-payload-size` (default 512 MiB) must also hold the whole request body.
 
 Media URL download budgets can be set with `--mm-fetch-timeout-ms` (images
 and audio, default **10000**) and `--mm-video-fetch-timeout-ms` (video,

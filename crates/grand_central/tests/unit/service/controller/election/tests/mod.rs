@@ -31,6 +31,7 @@ use crate::{
 mod followed_term;
 mod lease_place;
 mod log_lines;
+mod named_successor;
 mod slow_store;
 mod standing;
 mod stop;
@@ -65,7 +66,31 @@ impl Said {
             .try_iter()
             .filter_map(|word| match word {
                 Word::StepDown(above) => above,
-                Word::HandOver(_) | Word::Stop => None,
+                Word::HandOver(..) | Word::Named(..) | Word::Stop => None,
+            })
+            .collect()
+    }
+
+    /// The successors' names said since the last call, in order: whether
+    /// each was this replica's own.
+    pub(in crate::service::controller) fn names(&self) -> Vec<bool> {
+        self.heard
+            .try_iter()
+            .filter_map(|word| match word {
+                Word::Named(own, _) => Some(own),
+                Word::StepDown(_) | Word::HandOver(..) | Word::Stop => None,
+            })
+            .collect()
+    }
+
+    /// The hand-overs said since the last call, in order: each one's
+    /// term, and whether its word asks the election for an answer.
+    pub(in crate::service::controller) fn hand_overs(&self) -> Vec<(u64, bool)> {
+        self.heard
+            .try_iter()
+            .filter_map(|word| match word {
+                Word::HandOver(under, told) => Some((under, told.is_some())),
+                Word::StepDown(_) | Word::Named(..) | Word::Stop => None,
             })
             .collect()
     }

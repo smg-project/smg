@@ -1100,6 +1100,10 @@ impl WorkerRuntime {
 
     // ── Health-check counters ───────────────────────────────────────
 
+    pub fn consecutive_failures(&self) -> usize {
+        self.consecutive_failures.load(Ordering::Acquire)
+    }
+
     pub fn consecutive_failures_increment(&self) -> usize {
         self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1
     }

@@ -45,7 +45,8 @@ pub const TEMPLATE_PARSER: &str = "hf";
 #[serde(rename_all = "lowercase")]
 pub enum ParserChoice {
     /// The tool-call and reasoning parser crates, one parser per model family: the way back
-    /// from the default, for the whole gateway or for one request.
+    /// from the default, for the whole gateway or for one request. A model whose cards mark a
+    /// table is read by that table under either choice.
     Legacy,
     /// Symphony's tables, the default, by one precedence per model
     /// (`routers::grpc::regular::symphony::names::reads`):
@@ -575,6 +576,10 @@ pub struct RouterConfig {
     /// `tenant_rate_limit_enabled` is true.
     #[serde(default)]
     pub tenant_rate_limit_config: Option<String>,
+    /// Report worker-reported token usage by authenticated tenant on the HTTP
+    /// worker path (Prometheus metrics, default: false).
+    #[serde(default)]
+    pub tenant_token_metrics_enabled: bool,
     pub cors_allowed_origins: Vec<String>,
     pub retry: RetryConfig,
     pub circuit_breaker: CircuitBreakerConfig,
@@ -696,6 +701,12 @@ pub struct RouterConfig {
     /// Central.
     #[serde(skip)]
     pub policy_spec: Option<PolicySpec>,
+    /// The Grand Central controller this gateway is under: the address of
+    /// the controller's gateway listener, as `host:port`. The gateway
+    /// follows the controller's worker list in place of workers of its own.
+    /// Requires Grand Central.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_address: Option<String>,
 }
 
 /// Capacity threshold for one PD role.
@@ -2086,6 +2097,7 @@ impl Default for RouterConfig {
             ),
             tenant_rate_limit_enabled: false,
             tenant_rate_limit_config: None,
+            tenant_token_metrics_enabled: false,
             cors_allowed_origins: vec![],
             retry: RetryConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
@@ -2120,6 +2132,7 @@ impl Default for RouterConfig {
             grand_central: false,
             policy_spec_path: None,
             policy_spec: None,
+            grand_central_address: None,
             server_cert: None,
             server_key: None,
             server_key_path: None,

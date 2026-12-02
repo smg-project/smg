@@ -1,6 +1,6 @@
 //! What a host asks of the holder for the objects it builds: a host-local
-//! row's checks off, each row's overload thresholds, and its document's
-//! overload switch.
+//! row's checks off, each row's overload thresholds, its document's
+//! overload switch, and its own names for models.
 
 use super::*;
 
@@ -88,11 +88,147 @@ fn an_object_states_its_rows_thresholds_where_the_host_judges_overload() {
     }
 }
 
+/// A gateway's refresh grows a worker's cards, and the host's overload
+/// switch then lays the worker's object again. That lay writes no row.
+/// So a read of the row states the cards the object serves, the row
+/// before a write states the models the row stated, and the removal
+/// behind it hands the store the row its table holds: a debug build's
+/// hold of the handed row stands.
+#[test]
+fn a_row_laid_again_behind_a_refresh_keeps_the_models_its_row_stated() {
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let mut replica = Replica::new();
+    let registry = Arc::clone(replica.objects.registry());
+    let objects = Objects::new(Arc::clone(&registry)).with_overload_thresholds(defaults);
+    replica.objects = Arc::new(objects);
+    let id = replica.write(facts(A, 1));
+    let card = openai_protocol::model_card::ModelCard::new;
+    let refreshed = vec![card("m"), card("late")];
+    assert!(registry.refresh_models(&replica.at(A), refreshed));
+    assert_eq!(switch(&replica, false), 1, "the object is laid again");
+    let read = replica.objects.row(id).expect("the row");
+    assert_eq!(read.facts.models, ["m", "late"], "as the object serves");
+    let before = replica.objects.row_before(id).expect("the row before");
+    assert_eq!(before.facts.models, ["m"], "as the row stated");
+    replica.remove(A);
+    assert!(registry.is_empty(), "the removal landed");
+}
+
 /// The overload switch stated on `replica`'s holder, as a replica that
 /// leads states it: how many objects were laid again.
 fn switch(replica: &Replica, on: bool) -> usize {
     let store = replica.store.as_ref();
     replica.objects.state_overload_switch(store, on, &|| true)
+}
+
+/// A replica whose host states overload defaults, with one row under A:
+/// a row the overload switch lays again. The row states `engine_id` as
+/// its worker's KV transfer engine id, where one is given.
+fn engine_row(engine_id: Option<&str>) -> Replica {
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let mut replica = Replica::new();
+    let registry = Arc::clone(replica.objects.registry());
+    replica.objects = Arc::new(Objects::new(registry).with_overload_thresholds(defaults));
+    let label = engine_id.map(|id| ("kv_engine_id".to_owned(), id.to_owned()));
+    replica.write(WorkerFacts {
+        labels: label.into_iter().collect(),
+        ..facts(A, 1)
+    });
+    replica
+}
+
+/// The KV transfer engine id the table's row of A states.
+fn engine_id_stated(replica: &Replica) -> Option<String> {
+    replica.row(A).facts.labels.get("kv_engine_id").cloned()
+}
+
+/// The tell behind a probe of A's object that passed at `probed`: the
+/// revision of the object the probe is judged over.
+fn tell(replica: &Replica, probed: u64) -> Option<u64> {
+    let (store, object) = (replica.store.as_ref(), replica.id(A));
+    replica
+        .objects
+        .tell_engine_id(store, &object, probed, SoleLead::TERM)
+}
+
+/// A health loop reads a worker's KV transfer engine id again, and the
+/// host's overload switch lays the worker's object again ahead of the
+/// telling. That lay writes no row, so the id stays to tell: the object
+/// laid again keeps it in force over the one its row states, and the
+/// tell behind the next probe that passes writes the row with it, once.
+/// A row that states an id and one that states none go alike.
+#[test]
+fn an_engine_id_read_again_is_told_behind_the_overload_switch() {
+    for stated in [None, Some("engine-1")] {
+        let replica = engine_row(stated);
+        let stated = stated.map(str::to_owned);
+        let in_force = || replica.at(A).kv_engine_id();
+        let read = Some("engine-2".to_owned());
+        assert!(replica.at(A).refresh_kv_engine_id(read.clone()));
+        assert_eq!(switch(&replica, false), 1, "the object is laid again");
+        assert_eq!(in_force(), read, "on the object laid again");
+        assert_eq!(engine_id_stated(&replica), stated, "the lay wrote no row");
+
+        // The probe that passes next tells it, and the one behind it
+        // finds nothing to tell.
+        let probed = replica.at(A).revision();
+        let laid = tell(&replica, probed).expect("the object stands");
+        assert_ne!(laid, probed, "the row is written, and its object laid");
+        assert_eq!(engine_id_stated(&replica), read, "as the engine reported");
+        assert_eq!(in_force(), read);
+        assert_eq!(tell(&replica, laid), Some(laid), "told once");
+    }
+}
+
+/// The object the switch lays again is built of the labels its row
+/// states. So an id that goes back to the row's own behind the lay
+/// leaves nothing to tell, and no row is written.
+#[test]
+fn an_engine_id_back_at_its_rows_own_behind_the_switch_writes_no_row() {
+    let replica = engine_row(Some("engine-1"));
+    let read = |id: &str| replica.at(A).refresh_kv_engine_id(Some(id.to_owned()));
+    assert!(read("engine-2"));
+    assert_eq!(switch(&replica, false), 1, "the object is laid again");
+    assert!(read("engine-1"));
+    let (probed, written) = (replica.at(A).revision(), replica.row(A).revision);
+    assert_eq!(tell(&replica, probed), Some(probed), "nothing to tell");
+    assert_eq!(replica.row(A).revision, written, "the row stands");
+}
+
+/// A worker whose re-read of its KV transfer engine id did not complete
+/// stays unconfirmed across the switch's lay: the object laid again
+/// shares the standing object's mark, so its next probe reads the id
+/// again.
+#[test]
+fn an_engine_id_re_read_still_owed_stays_owed_behind_the_overload_switch() {
+    let replica = engine_row(Some("engine-1"));
+    replica.at(A).set_kv_engine_id_confirmed(false);
+    assert_eq!(switch(&replica, false), 1, "the object is laid again");
+    assert!(!replica.at(A).kv_engine_id_confirmed(), "the mark stands");
+}
+
+/// A probe launched on the standing object may read the id behind the
+/// switch's lay. What it reads reaches the object laid again, and the
+/// tell behind the next probe that passes writes the row with it.
+#[test]
+fn an_engine_id_read_behind_the_switchs_lay_reaches_the_object_laid_again() {
+    let replica = engine_row(Some("engine-1"));
+    let stood = replica.at(A);
+    let in_force = || replica.at(A).kv_engine_id();
+    assert_eq!(switch(&replica, false), 1, "the object is laid again");
+    let read = Some("engine-2".to_owned());
+    assert!(stood.refresh_kv_engine_id(read.clone()), "where it stood");
+    assert_eq!(in_force(), read, "on the object laid again");
+    let probed = replica.at(A).revision();
+    let laid = tell(&replica, probed).expect("the object stands");
+    assert_ne!(laid, probed, "the row is written, and its object laid");
+    assert_eq!(engine_id_stated(&replica), read, "as the engine reported");
 }
 
 /// A host states its document's overload switch on the holder. Off, the
@@ -529,4 +665,84 @@ fn an_external_rows_object_states_no_default_threshold() {
     assert_eq!(stated(F), none, "in any spelling of the name");
     assert_eq!(stated(C), defaults, "an engine's row takes the default");
     assert_eq!(stated(E), defaults, "one that names its runtime too");
+}
+
+/// A host that names models itself hands the holder its aliases, an alias
+/// to its model. A card built from a row then carries the aliases that
+/// name its model, as a registration on that host adds them: the registry
+/// answers a lookup under the alias with the model's workers, over a
+/// lay-again too. An alias of a model no row names reaches no card. A
+/// holder that was handed none builds each card with no alias.
+#[test]
+fn an_objects_card_carries_the_hosts_aliases_for_its_model() {
+    let aliases = HashMap::from([
+        ("an-alias".to_string(), "m".to_string()),
+        ("another".to_string(), "a-model-no-row-names".to_string()),
+    ]);
+    let mut naming = Replica::new();
+    let registry = Arc::clone(naming.objects.registry());
+    naming.objects = Arc::new(Objects::new(registry).with_model_aliases(aliases));
+    for (replica, asked) in [(Replica::new(), false), (naming, true)] {
+        let registry = replica.objects.registry();
+        let found = |name: &str| registry.get_by_model(name).len();
+        let carried = || {
+            let cards = replica.at(A).models();
+            cards
+                .into_iter()
+                .flat_map(|card| card.aliases)
+                .collect::<Vec<_>>()
+        };
+        let own = if asked {
+            vec!["an-alias".to_string()]
+        } else {
+            Vec::new()
+        };
+
+        replica.write(facts(A, 1));
+        assert_eq!(found("m"), 1, "the model's own name");
+        assert_eq!(carried(), own);
+        assert_eq!(found("an-alias"), usize::from(asked));
+        let resolved = registry.resolve_model_alias("an-alias");
+        assert_eq!(resolved.as_deref(), asked.then_some("m"));
+        assert_eq!(found("another"), 0, "an alias of a model no row names");
+
+        // The row's labels move: its object is laid again, with the alias.
+        replica.write(labelled(A, 1, "gold"));
+        let labels = replica.at(A).metadata().spec.labels.clone();
+        assert_eq!(labels.get("tier").map(String::as_str), Some("gold"));
+        assert_eq!(carried(), own, "over a lay-again");
+        assert_eq!(found("an-alias"), usize::from(asked), "over a lay-again");
+    }
+}
+
+/// A lay-again builds a row's object by the holder's one builder, so its
+/// card carries the host's aliases again, and the registry answers under
+/// the alias across the replacement. Here the overload switch lays the
+/// row again: its object stated the host's default and states none now.
+#[test]
+fn a_lay_again_keeps_the_hosts_aliases_on_a_card() {
+    let defaults = OverloadThresholds {
+        waiting_requests: Some(8),
+        token_usage: Some(0.8),
+    };
+    let aliases = HashMap::from([("an-alias".to_string(), "m".to_string())]);
+    let mut replica = Replica::new();
+    let registry = Arc::clone(replica.objects.registry());
+    replica.objects = Arc::new(
+        Objects::new(registry)
+            .with_overload_thresholds(defaults)
+            .with_model_aliases(aliases),
+    );
+    replica.write(facts(A, 1));
+    assert_eq!(replica.at(A).metadata().overload, defaults);
+
+    assert_eq!(switch(&replica, false), 1, "the row's object is laid again");
+    let again = replica.at(A);
+    assert_eq!(again.metadata().overload, OverloadThresholds::default());
+    let carried = again.models().into_iter().flat_map(|card| card.aliases);
+    assert_eq!(carried.collect::<Vec<_>>(), ["an-alias"]);
+    let registry = replica.objects.registry();
+    assert_eq!(registry.get_by_model("an-alias").len(), 1);
+    let resolved = registry.resolve_model_alias("an-alias");
+    assert_eq!(resolved.as_deref(), Some("m"));
 }

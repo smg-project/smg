@@ -50,6 +50,7 @@ use crate::engine::{
     in_process::lists::LentList,
     records::{HeldCells, Live, PoolRecords},
     view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
+    TokenKey,
 };
 
 #[cfg(test)]
@@ -206,8 +207,8 @@ impl EncodeLists<'_> {
     /// pair's two ([`PairLists::prefill_places`],
     /// [`PairLists::decode_places`]) and the encoders'
     /// ([`Self::encoders_places`]). Each side of the pair is decided among
-    /// its own, numbered with the workers the engine admits for the items,
-    /// and each item's encoder is one at the encoders' places. A list
+    /// its own, of which the engine keeps the workers it admits for the
+    /// items, and each item's encoder is one at the encoders' places. A list
     /// whose places name workers and none that takes the request, though a
     /// worker outside them does, sheds it under the places' name, and no
     /// key is placed: the request is held off every worker that takes it.
@@ -265,7 +266,8 @@ impl EncodeLists<'_> {
         let document = engine.in_force();
         let engine = engine.under(&document);
         let sides = self.asked(engine);
-        self.decide_over(
+        // No maker names an entry in a tree here: no tree is asked for.
+        self.decide_over::<false>(
             engine,
             sides,
             None,
@@ -274,6 +276,7 @@ impl EncodeLists<'_> {
             request,
             items,
             placed,
+            |_| None,
             |_| true,
             |_| true,
             SessionCountedUnder::default,
@@ -376,7 +379,7 @@ impl EncodeLists<'_> {
         clippy::too_many_arguments,
         reason = "a pair's inputs and the encode side's"
     )]
-    fn decide_over(
+    fn decide_over<'p, const TREES: bool>(
         &self,
         engine: Loaded<'_, '_>,
         (prefill, decode): (&PoolMembers, &PoolMembers),
@@ -386,6 +389,7 @@ impl EncodeLists<'_> {
         request: &mut Request<'_>,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
+        token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
         sends_to: impl Fn(&Target) -> bool,
         sends_to_encoder: impl Fn(u32) -> bool,
         counted: impl FnOnce() -> SessionCountedUnder,
@@ -425,9 +429,9 @@ impl EncodeLists<'_> {
         request.facts.now_micros = live.now_micros();
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         // Each side reads the places and the mask its host states beside
-        // its list. The engine's pass decides the pair over the prefills
-        // and the decodes it admits for the items, and numbers both with
-        // them.
+        // its list. The engine's pass decides the pair over both lists
+        // whole, with the prefills and the decodes it admits for the items
+        // as each side's places.
         let (facts, cx) = (&request.facts, &request.constraints);
         let [prefill_cx, decode_cx] = pair.sides_of(cx);
         // The encoders read their own list's places and vetoes: the
@@ -455,23 +459,44 @@ impl EncodeLists<'_> {
             }
             None => facts,
         };
-        let mut decide = |buffers: &mut Buffers| {
+        let decide = |buffers: &mut Buffers| {
+            // An encode request's trace names its best rows. The thread's
+            // scratch keeps the word of its last decision, which a pair's
+            // may have been ([`PairLists::decide_sides`]): this one states
+            // its own.
+            buffers.scratch.unread(false);
             let [prefills, decodes] = &mut buffers.rows;
             let (workers, prefill_records) = (prefill.workers(), prefill.records(spec, clock));
             let (decode_workers, decode_records) = (decode.workers(), decode.records(spec, clock));
             let (encode_workers, records) = (encoders.workers(), encoders.records(spec, clock));
             // The rows are filled with no read of a worker object where
             // the three lists are wholly available and the host states no
-            // veto beside any.
-            let live = live.rested_where(spec.engine(), |word| {
-                pair.prefill_stalled.is_empty()
+            // veto beside any. A request the encode side lays no pass for
+            // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
+            // no stage of the encode profile, and is asked the pair's word.
+            // The engine asks which only where a binding answers. The word
+            // the lists were asked under is kept for the encoders, which
+            // are written behind the host's admission. A request the pass
+            // may spread is read from the objects all the same: it states
+            // several items, and an encoder hands a prepared input on. The
+            // spread takes the encoders by their count of requests under
+            // every profile, and a row filled so states no count.
+            let laid = || items.lays_a_pass(facts.media.holds_pixels());
+            let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let mut asked_under = 0;
+            let prepared =
+                |of: &EncoderFacts| of.handoff == crate::store::EncodeHandoff::PreparedInput;
+            let live = live.rested_where(stands, |word| {
+                asked_under = word;
+                (items.keys.len() < 2 || !self.facts.iter().any(prepared))
+                    && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()
                     && prefill_records.stands(workers, word)
                     && decode_records.stands(decode_workers, word)
                     && records.stands(encode_workers, word)
             });
-            let (prefills, pool) = prefill_records.write(workers, &live, prefills);
+            let (prefills, pool) = prefill_records.write_kept(workers, &live, prefills);
             // The decodes' records read the key's count under their own
             // name, and the encoders' under none. A request that names no
             // count reads its three lists by the one value. Each is
@@ -483,8 +508,18 @@ impl EncodeLists<'_> {
             } else {
                 [&live; 2]
             };
-            let (decodes, _) = decode_records.write(decode_workers, decode_live, decodes);
+            let (decodes, _) = decode_records.write_kept(decode_workers, decode_live, decodes);
             stamp(prefills, decodes, pair.classes, pair.admission);
+            // The host's admission was asked between the word's read and
+            // this write: where a published state moved meanwhile, the
+            // encoders are read whole.
+            let moved;
+            let encode_live = if encode_live.stands_still(asked_under) {
+                encode_live
+            } else {
+                moved = encode_live.read_whole();
+                &moved
+            };
             let (rows, _) = records.write(encode_workers, encode_live, &mut buffers.encoders);
             // An encoder's limit of running requests, as its registration
             // states it: the worker object's own, read in place where the
@@ -601,6 +636,24 @@ impl EncodeLists<'_> {
             };
             // Each side of the pair is handed its own list's column of who
             // holds the prompt, as a pair's first decision is.
+            // The road that asks each side's tree is an instance of this
+            // function of its own, as a pair's is.
+            if TREES {
+                return overlap::decide_in_trees(
+                    &engine.affinity,
+                    spec,
+                    facts,
+                    Some(|| listed(prefill, prefill_records)),
+                    || listed(decode, decode_records),
+                    &mut buffers.columns,
+                    token_key,
+                    // An encode request is hashed at its making.
+                    overlap::no_list,
+                    sends,
+                    over_columns,
+                    |_, _| {},
+                );
+            }
             overlap::decide_by_columns(
                 &engine.affinity,
                 spec,
@@ -721,9 +774,11 @@ impl Loaded<'_, '_> {
         self.over_three(maker, placed, |lists, request, loads, placed| {
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
+            let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
             decide(
-                self, lists, request, items, loads, placed, now, sends_to, encoder, counted,
+                self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
+                counted,
             )
         })
     }
@@ -742,6 +797,7 @@ impl Loaded<'_, '_> {
             let later = request.constraints.decode_later;
             let sends_to = |target: &_| maker.sends_to(target);
             let encoder = |place| maker.sends_to_encoder(place);
+            let token_key = |page| maker.token_key(page);
             let counted = || maker.session_counted_under();
             let decided = decided(
                 self,
@@ -751,6 +807,7 @@ impl Loaded<'_, '_> {
                 loads,
                 placed,
                 clock(),
+                token_key,
                 sends_to,
                 encoder,
                 counted,
@@ -836,7 +893,7 @@ impl Loaded<'_, '_> {
     clippy::too_many_arguments,
     reason = "an encode request's inputs, and where its caller sends it"
 )]
-pub(super) fn decide(
+pub(super) fn decide<'p>(
     own: Loaded<'_, '_>,
     lists: &EncodeLists<'_>,
     request: &mut Request<'_>,
@@ -844,6 +901,7 @@ pub(super) fn decide(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -883,7 +941,27 @@ pub(super) fn decide(
         placed.clear();
         return single::declined(own, request, DECODE_LATER);
     }
-    lists.decide_over(
+    // The pair's side that may be decided inside a token tree its host
+    // lends is asked for its tree on a road of its own, as a pair's is.
+    let (prefill, decode) = (sides.0.affinity(), sides.1.affinity());
+    let kind = request.facts.hash_kind;
+    if overlap::sides_may_walk(&own.document.spec, kind, prefill, decode) {
+        return lists.decide_over::<true>(
+            own,
+            sides,
+            encoders,
+            loads,
+            now,
+            request,
+            items,
+            placed,
+            token_key,
+            sends_to,
+            sends_to_encoder,
+            counted,
+        );
+    }
+    lists.decide_over::<false>(
         own,
         sides,
         encoders,
@@ -892,6 +970,7 @@ pub(super) fn decide(
         request,
         items,
         placed,
+        token_key,
         sends_to,
         sends_to_encoder,
         counted,
@@ -909,7 +988,7 @@ pub(super) fn decide(
     clippy::too_many_arguments,
     reason = "an encode request's inputs, and where its caller sends it"
 )]
-pub(super) fn decided(
+pub(super) fn decided<'p>(
     own: Loaded<'_, '_>,
     lists: &EncodeLists<'_>,
     request: &mut Request<'_>,
@@ -917,6 +996,7 @@ pub(super) fn decided(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
+    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -929,6 +1009,7 @@ pub(super) fn decided(
         loads,
         placed,
         now,
+        token_key,
         sends_to,
         sends_to_encoder,
         counted,

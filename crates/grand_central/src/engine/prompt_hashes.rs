@@ -241,6 +241,45 @@ impl PromptHashes {
         }
     }
 
+    /// What [`Self::write_to`] writes of a prompt with no block hashed, with
+    /// no value made of it: for a request under a document that reads no
+    /// block of any request (`AppliedSpec::reads_no_block`). It writes what
+    /// the prompt's blocks would hash, its token ids before its text, the
+    /// seed of its partition, and the prompt's sizes: the count of its
+    /// token ids, or its text's length in bytes, and in characters where
+    /// `sized` says a stage of the document reads a request's size. A size
+    /// the facts already hold stays. A prompt its caller holds in neither
+    /// form writes nothing.
+    ///
+    /// The size of one block is not written: it stays `0`, which reads the
+    /// view's ([`RequestFacts::block_size`]). So no model's size of record
+    /// is looked up for a request no block of which is read.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn sizes_into(
+        facts: &mut RequestFacts<'_>,
+        tokens: Option<&[u32]>,
+        text: Option<&str>,
+        sized: bool,
+        seeds: HashSeeds,
+    ) {
+        facts.hash_kind = match (tokens, text) {
+            (Some(_), _) => HashKind::Token,
+            (None, Some(_)) => HashKind::Text,
+            (None, None) => return,
+        };
+        facts.namespace_seed = seeds.partition;
+        if facts.prompt_tokens == 0 {
+            facts.prompt_tokens = prompt_tokens_of(tokens);
+        }
+        if facts.prompt_chars == 0 {
+            facts.prompt_chars = prompt_chars_of(tokens, text, sized);
+        }
+        if facts.prompt_bytes == 0 {
+            facts.prompt_bytes = prompt_bytes_of(tokens, text);
+        }
+    }
+
     /// A copy of `facts` with these hashes written over it
     /// ([`Self::write_to`]): what a decision reads of a request whose
     /// making left its list out ([`Self::unhashed`]), where it reads the

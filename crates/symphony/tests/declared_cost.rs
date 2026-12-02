@@ -8,8 +8,10 @@
 //! (the assembler's own copy of the call's bytes still grows by doubling as the value lengthens,
 //! the one cost that remains, outside the pin); and a tagged syntax's streamed string argument
 //! allocates nothing per delta either, on each of the four tagged assemblers, its fragment
-//! borrowing the delta as the JSON syntax's does. A separate executable, so it can declare the
-//! counting allocator the pins need.
+//! borrowing the delta as the JSON syntax's does. And a run of call objects in one delta costs in
+//! step with its length: an object copies about twice its own bytes at most, however much of the
+//! delta stands behind its close. A separate executable, so it can declare the counting allocator
+//! the pins need.
 
 #![expect(unsafe_code, reason = "a global allocator that counts allocations")]
 
@@ -32,19 +34,26 @@ thread_local! {
     /// The allocations the thread made: each test counts its own, whichever run beside it. A
     /// constant without a destructor, so the count is reached from the allocator without one.
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    /// The bytes those allocations asked for; a block that grows counts its new size.
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
 }
 
-fn count_one() {
+fn count_one(size: usize) {
     ALLOCATIONS.with(|count| count.set(count.get() + 1));
+    ALLOCATED.with(|bytes| bytes.set(bytes.get() + size));
 }
 
 fn allocations() -> usize {
     ALLOCATIONS.with(Cell::get)
 }
 
+fn allocated() -> usize {
+    ALLOCATED.with(Cell::get)
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count_one();
+        count_one(layout.size());
         // SAFETY: the layout is the caller's, handed to the system allocator unchanged.
         unsafe { System.alloc(layout) }
     }
@@ -55,7 +64,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        count_one();
+        count_one(new_size);
         // SAFETY: `ptr` came from `alloc` or `realloc` above with this layout.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -464,6 +473,58 @@ fn an_xml_calls_string_argument_streams_borrowed() {
     );
 }
 
+/// A run of call objects in one delta costs in step with its length: an object takes the delta a
+/// piece at a time, each piece at most as long as the larger of 1,024 bytes and what the object
+/// holds, and stops at the piece that holds its close, so four times the calls allocate about
+/// four times the bytes. Every object appending the rest of the delta to its own copy allocated
+/// sixteen times the bytes.
+#[test]
+fn a_run_of_call_objects_in_one_delta_allocates_in_step_with_its_length() {
+    let allocated_for = |calls: usize| {
+        let call = r#"{"name": "lookup_0", "arguments": {"key": "k7-1", "limit": 10}}"#;
+        let text = vec![call; calls].join("; ");
+        let mut engine = Engine::new(
+            Table::named("json").expect("the table").format(),
+            Declared::shared(tools()),
+        );
+        let mut out = Events::new();
+        engine
+            .feed(
+                Input::Prompt {
+                    token_ids: &[],
+                    text: "",
+                },
+                &mut out,
+            )
+            .expect("prompt");
+        black_box(out.drain());
+        let before = allocated();
+        engine
+            .feed(
+                Input::Delta {
+                    token_ids: &[],
+                    text: &text,
+                    spans: &[],
+                },
+                &mut out,
+            )
+            .expect("delta");
+        let bytes = allocated() - before;
+        let ends = out
+            .as_slice()
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCallEnd { .. }))
+            .count();
+        assert_eq!(ends, calls, "every object of the run is a call");
+        bytes
+    };
+    let (run, longer) = (allocated_for(256), allocated_for(1024));
+    assert!(
+        longer <= 5 * run,
+        "four times the calls allocated {longer} bytes where the run allocated {run}"
+    );
+}
+
 /// What a delta of text cut before a marker the table keeps as text allocates today: the
 /// marker's own text, once; the cut text's event borrows the delta.
 const PIN_CUT_TEXT_CALLS: usize = 1;
@@ -522,7 +583,7 @@ fn text_the_scanner_cuts_before_a_marker_keeps_its_borrow_of_the_delta() {
 /// allocate today, delta by delta: the call's id and its start's events, the fragments the JSON
 /// syntax owns as the value grows, the close's events; the text cut before the opener is
 /// borrowed.
-const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [4, 4, 7, 2, 2];
+const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [4, 4, 6, 2, 2];
 
 /// A call opened at the end of a text delta, fed its arguments in three deltas and closed:
 /// what each delta allocates is the call's own (its id, its name, the fragments the syntax
@@ -579,5 +640,70 @@ fn a_call_boundary_allocates_the_calls_own_and_no_copy_of_the_cut_text() {
         ),
         "the output ends with its three calls counted: {:?}",
         out.as_slice()
+    );
+}
+
+/// The calls in each half of the long turn: enough for a cost that grows with the calls before
+/// a call to show, since the second half would then allocate three times what the first does.
+const LONG_TURN_HALF: usize = 256;
+
+/// A table whose header carries the call's id settles each id against the ids the output gave
+/// already, and a call costs the same wherever it stands in the turn: the engine holds those
+/// ids once, as a set. Copied to every call's reader, the list cost each call a copy of every
+/// id before it, and a turn of calls the square of their count.
+#[test]
+fn a_call_whose_header_carries_its_id_costs_the_same_late_in_a_long_turn() {
+    let table = Table::named("kimi_k2").expect("the table whose header carries the id");
+    let mut engine = Engine::new(table.format(), Declared::shared(tools()));
+    let mut out = Events::new();
+    engine
+        .feed(
+            Input::Prompt {
+                token_ids: &[],
+                text: "",
+            },
+            &mut out,
+        )
+        .expect("prompt");
+    black_box(out.drain());
+    allocations_for_delta(&mut engine, &mut out, "<|tool_calls_section_begin|>");
+    let call = |place: usize| {
+        format!(
+            "<|tool_call_begin|>functions.lookup_0:{place}<|tool_call_argument_begin|>\
+             {{\"key\": \"k7\"}}<|tool_call_end|>"
+        )
+    };
+    let mut half = |from: usize| -> usize {
+        (from..from + LONG_TURN_HALF)
+            .map(|place| allocations_for_delta(&mut engine, &mut out, &call(place)))
+            .sum()
+    };
+    let early = half(0);
+    let late = half(LONG_TURN_HALF);
+    assert!(
+        late <= early + early / 10,
+        "the second {LONG_TURN_HALF} calls of a turn allocated {late} times and the first \
+         {early}: what a call costs does not grow with the calls before it"
+    );
+    // The ids are the headers' own, so the set is what settled them: a call the reader gave a
+    // minted id would prove nothing about the ids the headers carry.
+    let last = call(2 * LONG_TURN_HALF);
+    let mut read = Events::new();
+    engine
+        .feed(
+            Input::Delta {
+                token_ids: &[],
+                text: &last,
+                spans: &[],
+            },
+            &mut read,
+        )
+        .expect("delta");
+    let suffix = format!(":{}", 2 * LONG_TURN_HALF);
+    assert!(
+        read.iter()
+            .any(|event| matches!(event, Event::ToolCallStart { id, .. } if id.ends_with(&suffix))),
+        "the call's id is its header's: {:?}",
+        read.as_slice()
     );
 }

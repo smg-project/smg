@@ -21,8 +21,8 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    super::{completed, dispatched, outcome, released},
-    a_completed, a_dispatched, a_released, open,
+    super::{dispatched, outcome, released},
+    a_completed, a_dispatched, a_released, completed, open,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
@@ -479,6 +479,7 @@ fn a_pairs_lease_lends_nothing_as_a_singles() {
         state: LeaseState::ISSUED,
         tokens: TOKENS,
         target_index: 0,
+        untold: false,
     };
     let pair = Sides {
         record,

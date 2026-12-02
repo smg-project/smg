@@ -83,7 +83,11 @@ pub(crate) static OWN_REQUEST_ID: HeaderName = HeaderName::from_static("x-smg-re
 /// keeps a sample of its decisions (`own_request_id_layer` in `server.rs`):
 /// the engine reads a host's id of a request only where it keeps a
 /// decision. That choice is made once, where the applications are built. A
-/// policy spec put in force later on the running engine does not move it.
+/// policy spec a worker's label puts in force later on the running engine
+/// does not move it. A controller's pushed spec can start a sample and end
+/// one. So under a controller the server's layer calls this for a request
+/// that crosses it while the spec in force keeps a sample, and for no
+/// other (`pushed_request_id_layer` in `server.rs`).
 pub(crate) fn restate(mut request: Request) -> Request {
     let id = request
         .extensions()

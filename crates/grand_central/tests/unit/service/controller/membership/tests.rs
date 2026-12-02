@@ -46,6 +46,7 @@ use crate::{
 mod audit;
 mod changes;
 mod connect_signal;
+mod engine_id;
 mod lives;
 mod makers;
 mod objects;
@@ -460,7 +461,8 @@ impl Rows for ReplicaMembershipWriter {
         expect: Precondition,
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
-        ReplicaMembershipWriter::rows(self, maker, expect, rows)
+        // Stated facts alone: no worker was built, so no row was dialed.
+        ReplicaMembershipWriter::lay_rows(self, maker, expect, rows, &[])
     }
 }
 

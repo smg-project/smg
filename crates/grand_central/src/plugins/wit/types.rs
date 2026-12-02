@@ -324,6 +324,9 @@ pub(crate) const TYPES: &[Item] = &[
             " `block-hashes` is empty unless the plugin's row declares `token_hashes` or",
             " `text_hashes` among its needs. `prompt-tokens` is zero unless the row",
             " declares `prompt_size`: a plugin that reads the request's size declares it.",
+            " `block-size` is zero for a request the engine's own placing call made,",
+            " where no stage of the document declares the hashes or the affinity: a",
+            " plugin that reads the size of a block declares the hashes.",
         ],
         fields: &[
             Field {

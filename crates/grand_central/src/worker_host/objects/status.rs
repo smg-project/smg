@@ -51,7 +51,7 @@ use smg_worker::{
     worker::WorkerStatus as ObjectStatus,
 };
 
-use super::{super::object::row_status, Objects};
+use super::{super::object::row_status, Objects, Since};
 use crate::{
     engine::view::WorkerId,
     store::{HealthWrite, LeadWord, MemoryStore},
@@ -274,6 +274,10 @@ impl<G: Generation> Objects<G> {
     /// tells the store its object's status behind the put
     /// ([`Self::tell_row`]). A told row's put and a cut are followed by
     /// the table's status ([`mod@super::standby`]).
+    ///
+    /// Behind the write the holder dates the status the object stands in,
+    /// in a second turn of the object's lock ([`Self::date_status`]). A
+    /// controller's snapshot tells how long that status stood.
     fn status_under(
         &self,
         store: &MemoryStore,
@@ -330,9 +334,14 @@ impl<G: Generation> Objects<G> {
             }
             (told, next)
         };
-        self.registry
-            .apply_if_revision(id, revision, under)
-            .unwrap_or((HealthWrite::Stale, None))
+        let written = self.registry.apply_if_revision(id, revision, under);
+        // Behind the write, the status that stands is dated: a driver's
+        // move the store took, a move of this write's own, or the status
+        // a move went back to. A status that stood dates nothing.
+        if written.is_some() {
+            self.date_status(id, revision, Since::follow);
+        }
+        written.unwrap_or((HealthWrite::Stale, None))
     }
 }
 

@@ -92,8 +92,9 @@ pub enum AffinitySource {
     Index,
     /// The record of the prefixes sent alone.
     Predictor,
-    /// Each worker by what it has: its cache events where it publishes
-    /// them, and the prefixes sent to it where it does not. That is for a
+    /// Each worker by what is held of it: its cache events where the
+    /// model's index holds a block for it, and the prefixes sent to it
+    /// where the index holds none. That is for a
     /// request no placement map names: under a hash index a single request
     /// whose host lends its map can be named by that map alone. Of the
     /// others, a request hashed by its text can read the prefixes sent to every
@@ -106,7 +107,11 @@ pub enum AffinitySource {
     /// request's profile is handed a whole column. Where it names any
     /// other single request its rows, it names sent prefixes only from a
     /// tree its host lends, by the entry the host names for the request:
-    /// with no tree lent, or no entry named, it names none.
+    /// with no tree lent, or no entry named, it names none. A side of a
+    /// pair is read worker by worker, as the first sentence says, unless
+    /// it is decided inside a token tree its host lends for the side's
+    /// phase: that tree then names the side's holders, and the record of
+    /// sent prefixes is neither read nor written for the side.
     #[default]
     Merged,
 }
@@ -127,7 +132,13 @@ pub struct SpillParams {
     /// The gate's floor from the held prefix, in tokens (default 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_margin_tokens: Option<u32>,
-    /// Credit a hit with its uncached remainder only (default false).
+    /// Count a send to a worker that holds the request's head at the
+    /// prompt it has left to prefill (default false). The profile's tally
+    /// of sends counts the send's tokens less the tokens its decision says
+    /// the worker holds, never under the mean prefill of the profile's
+    /// `least-load` and never over the whole prompt. A decode's send, a
+    /// send that states no size and a send whose decision states no
+    /// holding count whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncached_credit: Option<bool>,
 }
@@ -147,16 +158,28 @@ pub struct PrefixAffinityParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub threshold: Option<f32>,
-    /// The decay of the overlap by the candidate's waiting backlog; at or
-    /// above zero (default 0, off).
+    /// The decay of a holder's match by its waiting backlog; at or above
+    /// zero (default 0, off). The match is divided by `1 + decay * x`:
+    /// `x` is the holder's waiting uncached tokens above the least among
+    /// the holders that report, in blocks, over the request's blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0))]
     pub decay: Option<f32>,
+    /// The temperature of the draw among the workers that hold a part of
+    /// the request's prefix; at or above zero (default 0, off). A holder
+    /// weighs `exp((held - deepest) / (spread * temperature))` by the
+    /// blocks it holds: the spread is the deepest match less the
+    /// shallowest. The holder drawn names the match that leads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0.0))]
+    pub temperature: Option<f32>,
     /// Where placements come from (default `merged`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AffinitySource>,
-    /// How long an optimistic dispatch booking lives before the engine
-    /// reports it, in milliseconds (default 0, off).
+    /// How long a request the profile sent names its worker as a holder
+    /// of the request's prefix before the engine reports the blocks, in
+    /// milliseconds (default 0, off). Read under `source: merged` and a
+    /// tree index, for a model whose index of cache events holds a block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting_ttl_ms: Option<u64>,
     /// The spill gate.
@@ -170,9 +193,23 @@ impl Default for PrefixAffinityParams {
             weight: 1.0,
             threshold: None,
             decay: None,
+            temperature: None,
             source: None,
             accounting_ttl_ms: None,
             spill: None,
+        }
+    }
+}
+
+impl PrefixAffinityParams {
+    /// The accounting time the stage reads, in milliseconds: the one it
+    /// writes, where its source reads sent prefixes beside cache events
+    /// (`merged`). Zero under any other source: a stage that reads one of
+    /// the two alone has no use of a time.
+    pub(crate) fn accounting_time(&self) -> u64 {
+        match self.source.unwrap_or_default() {
+            AffinitySource::Merged => self.accounting_ttl_ms.unwrap_or(0),
+            AffinitySource::Index | AffinitySource::Predictor => 0,
         }
     }
 }
@@ -352,7 +389,11 @@ pub struct ConsistentHashParams {
     /// the request's caller lends its ring no block is read: the request
     /// is keyed at the token, at each boundary it reaches or else at the
     /// depth, a shorter request whole, and a text at four characters a
-    /// token. A routing key the request's own id handed (a `rid` source)
+    /// token. The check of a host whose catalog says it lends its ring
+    /// holds the depth and each of the view's boundaries under such a ring
+    /// to no block where that ring places the profile: every ring of the
+    /// profile is cut at this one depth, and no binding names the profile as
+    /// a shadow. A routing key the request's own id handed (a `rid` source)
     /// leads no prompt under this form: it names the session alone, and
     /// the request is keyed by its prefix as one with no routing key. A
     /// gateway's frame states to a controller where the key came from.
@@ -591,8 +632,9 @@ pub struct BestWithTemperatureParams {
     /// The temperature of the draw by score. A row weighs
     /// `exp((score - best) / (spread * temperature))`: the spread is the
     /// best combined score less the lowest. At or above zero; 0 picks as
-    /// the `best` picker does. Above zero it is refused beside a
-    /// `prefix-affinity` scorer: that draw is not in this build.
+    /// the `best` picker does. The draw covers every row: a
+    /// `prefix-affinity` scorer's own `temperature` draws among the
+    /// workers that hold the request's prefix.
     #[schemars(range(min = 0.0))]
     pub temperature: f32,
 }

@@ -1,6 +1,7 @@
 //! The load monitor under a serve: its counts on the admin page, the overload
-//! thresholds a start states, a document that switches the default off, and
-//! the overload word a regime stream tells of a worker the monitor judges.
+//! thresholds a start states, a document that switches the default off, the
+//! overload word a regime stream tells of a worker the monitor judges, and
+//! that worker's report and health in the operators' snapshot.
 
 use std::{
     net::SocketAddr,
@@ -13,7 +14,10 @@ use smg_grand_central::{
     engine::{Role, WireModes, WorkerId},
     service::{
         controller::{Config, Controller, Scope, State},
-        proto::{grand_central_client::GrandCentralClient, OverloadRegime, RegimeRequest},
+        proto::{
+            grand_central_client::GrandCentralClient, snapshot_request::Slice, HealthFlag,
+            OverloadRegime, RegimeRequest, SnapshotRequest,
+        },
     },
     store::{MemoryStore, Overload, WorkerFacts},
     worker_host::{Members, Objects},
@@ -483,6 +487,100 @@ async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_jud
                 "this replica no longer leads under the WatchRegime stream's term"
             )
         );
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+/// A served controller tells a worker's load report and its health in the
+/// operators' snapshot, over the wire. One worker's page reads 5 queued
+/// requests, and the start vetoes a worker at 4. The health slice reads
+/// the worker ready from the first answer, under its worker row's id.
+///
+/// Once the monitor has judged the report and published it, the health
+/// reads overloaded too and the loads slice holds the worker's sample with
+/// the report's queue. The monitor sets its verdict ahead of the
+/// publication. An answer between the two reads overloaded with no sample,
+/// and the case asks again inside the same patience.
+#[tokio::test]
+async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (worker, _worker) = metrics_server(METRICS_TEXT)
+        .await
+        .expect("a metrics server");
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    configuration.worker_overload = OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: Config::DEFAULT_WORKER_OVERLOAD.token_usage,
+    };
+    let mut controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("control")
+        .expect("a listener of the configuration");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the ready row");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses
+            .of(Scope::Control)
+            .expect("every scope is mounted");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("the listener accepts");
+        let asked = SnapshotRequest {
+            slices: vec![
+                Slice::Workers.into(),
+                Slice::Health.into(),
+                Slice::Loads.into(),
+            ],
+            ..SnapshotRequest::default()
+        };
+        let (healthy, overloaded) = (HealthFlag::Healthy as u32, HealthFlag::Overloaded as u32);
+        let started = Instant::now();
+        loop {
+            let answer = client
+                .get_snapshot(stating(Some("operator"), asked.clone()))
+                .await
+                .expect("the snapshot is served")
+                .into_inner();
+            let [row] = answer.workers.as_slice() else {
+                panic!("one worker row: {answer:?}");
+            };
+            let [health] = answer.health.as_slice() else {
+                panic!("one health row: {answer:?}");
+            };
+            assert_eq!(health.worker_id, row.id, "{answer:?}");
+            if health.health == healthy | overloaded {
+                // The monitor sets the verdict ahead of publishing the
+                // report, and a take reads the reports ahead of the
+                // health: an answer across that instant holds no sample
+                // yet, and the next one is asked.
+                if let [sample] = answer.loads.as_slice() {
+                    let load = sample.load.as_ref().expect("the report's row");
+                    assert_eq!((sample.worker_id, load.queued), (row.id, 5), "{answer:?}");
+                    break;
+                }
+                assert!(answer.loads.is_empty(), "{answer:?}");
+            } else {
+                assert_eq!(health.health, healthy, "{answer:?}");
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the monitor judges the worker's report and tells it inside the patience: {answer:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);
     served.expect("a clean stop");

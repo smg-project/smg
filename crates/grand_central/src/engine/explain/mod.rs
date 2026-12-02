@@ -105,8 +105,9 @@ impl DecisionRecord {
         let Some(at) = trace.made_under() else {
             return Some(names);
         };
-        // A single request may name its profile: its trace then names a
-        // profile of the document its binding does not.
+        // A single request may name its profile, and its binding's canary
+        // may decide it: its trace then names a profile of the document
+        // that is not the binding's own.
         let named = || {
             let named = engine.profiles().get(usize::from(at));
             let named = named.filter(|_| binding.plan == Plan::Single);

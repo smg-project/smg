@@ -1647,12 +1647,20 @@ async fn the_fleet_registers_its_loads_follow_and_a_dead_engine_leaves_the_healt
         // each request's life on its session. No leader issued such a
         // request's lease, so its reports name no lease on file and write
         // nothing: each holds the class its transport read.
+        // An engine that answers, or refuses, is waited for with room for a
+        // loaded host. A hung one is waited out under one dial's bound.
         let live = engines[0];
-        let class = harness.send(live).await.expect("a live engine is sent");
+        let class = harness
+            .send(live, ROOM)
+            .await
+            .expect("a live engine is sent");
         assert_eq!(class, Class::Ok, "a live engine answers to the end");
-        let class = harness.send(dead).await.expect("a dead engine is sent");
+        let class = harness
+            .send(dead, ROOM)
+            .await
+            .expect("a dead engine is sent");
         assert_eq!(class, Class::ConnectFailed, "a dead engine connects none");
-        let class = tokio::time::timeout(ROOM, harness.send(hung))
+        let class = tokio::time::timeout(ROOM, harness.send(hung, DIAL_TIMEOUT))
             .await
             .expect("a hung engine's send ends at the dial bound")
             .expect("a hung engine is sent");

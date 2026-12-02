@@ -1834,7 +1834,7 @@ fn flat_renderer_joins_the_prefill_and_reports_from_text() {
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
     let ids = block_on(encode_prompt_blocking(
         tokenizer.clone(),
-        &processed.text,
+        &mut processed.text.clone(),
         encoding,
     ))
     .unwrap();
@@ -2503,7 +2503,12 @@ fn deferred_renderer_gets_the_prefill_and_its_job_runs_in_the_tokenize_step() {
     assert_eq!(flat.unbilled_prompt_tokens, 0);
 
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(tokenizer);
-    let ids = block_on(encode_prompt_blocking(tokenizer, &processed.text, encoding)).unwrap();
+    let ids = block_on(encode_prompt_blocking(
+        tokenizer,
+        &mut processed.text.clone(),
+        encoding,
+    ))
+    .unwrap();
     assert_eq!(ids.token_ids(), &[7, 8, 9]);
 }
 
@@ -2570,7 +2575,12 @@ fn deferred_encode_takes_the_offload_path_for_large_prompts() {
             .unwrap()
     };
     let encode = |text: &str, encoding: PromptEncoding| {
-        block_on(encode_prompt_blocking(tokenizer.clone(), text, encoding)).unwrap()
+        block_on(encode_prompt_blocking(
+            tokenizer.clone(),
+            &mut text.to_owned(),
+            encoding,
+        ))
+        .unwrap()
     };
 
     let (processed, encoding) = render(&"x".repeat(ENCODE_OFFLOAD_MIN_BYTES * 4));
@@ -2640,7 +2650,7 @@ fn a_conversation_of_a_few_kilobytes_is_encoded_on_the_request_thread() {
     );
     block_on(encode_prompt_blocking(
         tokenizer.clone(),
-        &processed.text,
+        &mut processed.text.clone(),
         encoding,
     ))
     .unwrap();
@@ -2988,13 +2998,27 @@ fn a_tool_declared_without_a_schema_reaches_the_template_with_a_null_schema() {
 struct RecordsEncodes {
     inner: llm_tokenizer::MockTokenizer,
     seen: parking_lot::Mutex<Vec<(std::thread::ThreadId, usize)>>,
+    ends: EncodeEnds,
+}
+
+/// How a [`RecordsEncodes`] ends an encode it has recorded.
+#[derive(Clone, Copy)]
+enum EncodeEnds {
+    Encoded,
+    Failed,
+    Panicked,
 }
 
 impl RecordsEncodes {
     fn new() -> Self {
+        Self::ending(EncodeEnds::Encoded)
+    }
+
+    fn ending(ends: EncodeEnds) -> Self {
         Self {
             inner: llm_tokenizer::MockTokenizer::new(),
             seen: parking_lot::Mutex::new(Vec::new()),
+            ends,
         }
     }
 }
@@ -3004,7 +3028,11 @@ impl llm_tokenizer::traits::Encoder for RecordsEncodes {
         self.seen
             .lock()
             .push((std::thread::current().id(), input.as_ptr() as usize));
-        self.inner.encode(input, add_special_tokens)
+        match self.ends {
+            EncodeEnds::Encoded => self.inner.encode(input, add_special_tokens),
+            EncodeEnds::Failed => Err(anyhow::anyhow!("the encode failed")),
+            EncodeEnds::Panicked => panic!("the encode panicked"),
+        }
     }
 
     fn encode_batch(
@@ -3048,17 +3076,17 @@ impl Tokenizer for RecordsEncodes {
 fn a_prompt_below_the_offload_threshold_is_encoded_from_the_callers_own_text() {
     let recorder = Arc::new(RecordsEncodes::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
-    let short = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES - 1);
-    let long = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES);
+    let mut short = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES - 1);
+    let mut long = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES);
     block_on(encode_prompt_blocking(
         Arc::clone(&tokenizer),
-        &short,
+        &mut short,
         PromptEncoding::FromText,
     ))
     .unwrap();
     block_on(encode_prompt_blocking(
         tokenizer,
-        &long,
+        &mut long,
         PromptEncoding::FromText,
     ))
     .unwrap();
@@ -3073,11 +3101,85 @@ fn a_prompt_below_the_offload_threshold_is_encoded_from_the_callers_own_text() {
         seen[1].0, here,
         "a prompt at the threshold encodes on the blocking pool"
     );
-    assert_ne!(
+    assert_eq!(
         seen[1].1,
         long.as_ptr() as usize,
-        "the blocking task reads a copy of its own, which outlives the caller's borrow"
+        "the blocking task reads the caller's own text, lent for the encode, not a copy"
     );
+    assert_eq!(
+        long.len(),
+        ENCODE_OFFLOAD_MIN_BYTES,
+        "the lent text is the caller's again once the encode returns"
+    );
+}
+
+/// A prompt the encode sends to the blocking pool is lent to it, not copied:
+/// for the call the calling thread allocates a small part of the prompt's
+/// length, where a copy for the task allocated all of it.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_prompt_lent_to_the_blocking_pool_is_not_copied() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(RecordsEncodes::new());
+    let mut prompt = "a".repeat(64 * ENCODE_OFFLOAD_MIN_BYTES);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let allocated = bytes_allocated_during(|| {
+        runtime
+            .block_on(encode_prompt_blocking(
+                tokenizer,
+                &mut prompt,
+                PromptEncoding::FromText,
+            ))
+            .unwrap();
+    });
+    assert_eq!(prompt.len(), 64 * ENCODE_OFFLOAD_MIN_BYTES);
+    assert!(
+        allocated < prompt.len() as u64 / 16,
+        "{allocated} bytes allocated on the calling thread for a prompt of {} bytes",
+        prompt.len()
+    );
+}
+
+/// A failed encode hands the lent text back beside its error; an encode that
+/// panics takes the text with its task: the call answers the pool's failure
+/// and leaves the text empty.
+#[test]
+fn a_failed_encode_hands_the_lent_text_back_and_a_panicked_one_does_not() {
+    let encode = |ends| {
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(RecordsEncodes::ending(ends));
+        let mut text = "a".repeat(ENCODE_OFFLOAD_MIN_BYTES);
+        let error = block_on(encode_prompt_blocking(
+            tokenizer,
+            &mut text,
+            PromptEncoding::FromText,
+        ))
+        .err()
+        .map(|error| error.to_string());
+        (error, text.len())
+    };
+    assert_eq!(
+        encode(EncodeEnds::Failed),
+        (
+            Some("the encode failed".to_string()),
+            ENCODE_OFFLOAD_MIN_BYTES
+        )
+    );
+    let (error, left) = encode(EncodeEnds::Panicked);
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("tokenizer task failed")),
+        "{error:?}"
+    );
+    assert_eq!(left, 0);
 }
 
 /// A pool call dropped while its job runs keeps the job's permit until the
@@ -3121,6 +3223,62 @@ fn a_dropped_pool_call_holds_its_permit_until_the_blocking_work_ends() {
             "the permit returned before the work ended"
         );
     });
+}
+
+/// A pool call dropped while its job still waits for a thread of the
+/// blocking pool takes the job off the pool: its work never runs, and its
+/// permit comes back once the pool reaches the job.
+#[test]
+fn a_pool_call_dropped_while_its_job_waits_for_a_pool_thread_runs_nothing() {
+    static PERMITS: Semaphore = Semaphore::const_new(1);
+    let (runs, ran) = mpsc::channel::<()>();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The one thread of the pool is held, so the job waits behind it.
+        let (holds, held) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            holds.send(()).ok();
+            goes.recv_timeout(Duration::from_secs(10)).ok();
+        });
+        let mut is_held = false;
+        for _ in 0..10_000 {
+            is_held = held.try_recv().is_ok();
+            if is_held {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(is_held, "the thread of the pool is held");
+        {
+            let mut call = std::pin::pin!(pool_on(&PERMITS, move || {
+                runs.send(()).ok();
+                anyhow::Ok(())
+            }));
+            // One poll takes the permit and hands the job to the pool, where
+            // it waits for the held thread; the call is dropped there.
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            assert_eq!(PERMITS.available_permits(), 0);
+        }
+        // The call is gone. The pool runs its jobs in the order they came:
+        // once a later job has ended, the pool has reached the dropped one.
+        go.send(()).ok();
+        holder.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(10), PERMITS.acquire()).await;
+        assert!(
+            permit.is_ok(),
+            "the permit of the dropped call never came back"
+        );
+    });
+    assert!(
+        ran.try_recv().is_err(),
+        "the work ran for a call that had left"
+    );
 }
 
 /// A chat request rendered through `template`, as the preparation stage
@@ -3430,6 +3588,318 @@ fn a_root_message_reaches_the_template_with_its_date_and_location() {
     }
 }
 
+/// The thought of an assistant turn with calls is handed to the template under
+/// the key the model's table names for it, and only where the turn hands no
+/// content: the empty text a turn without content is handed, or an empty
+/// text of its own. A content the template's own test takes for one (a text
+/// of blanks alone, a text) keeps the thought under the key every template
+/// is handed, since such a template refuses a content beside its key. The
+/// message's own fields are read first: a turn without calls, a turn without
+/// a thought and a turn with a content never ask for the key, and a walk asks
+/// once, however many such turns it holds.
+#[test]
+fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_content() {
+    let turn = |content: Value, thought: Option<&str>, calls: bool| {
+        let mut message = json!({"role": "assistant"});
+        if !content.is_null() {
+            message["content"] = content;
+        }
+        if let Some(thought) = thought {
+            message["reasoning_content"] = json!(thought);
+        }
+        if calls {
+            message["tool_calls"] = json!([{
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"q\":\"a\"}"}
+            }]);
+        }
+        serde_json::from_value::<ChatMessage>(message).expect("an assistant message")
+    };
+    let asked = std::cell::Cell::new(0_usize);
+    let handed = |message: ChatMessage, named: Option<&'static str>| {
+        let key = || {
+            asked.set(asked.get() + 1);
+            CallTurns {
+                thought_key: named,
+                ..CallTurns::default()
+            }
+        };
+        process_content_format_keyed(
+            &[message],
+            ChatTemplateContentFormat::String,
+            None,
+            MediaPartOrder::MediaFirst,
+            &key,
+        )
+        .expect("the message as a template value")
+        .remove(0)
+    };
+    let thought = "I will look it up.";
+
+    // No content, and an empty text: the thought moves under the key.
+    for content in [Value::Null, json!("")] {
+        let value = handed(turn(content, Some(thought), true), Some("thinking"));
+        assert_eq!(value["thinking"], thought);
+        assert!(value.get("reasoning_content").is_none(), "{value}");
+        assert_eq!(value["content"], "");
+    }
+    assert_eq!(asked.get(), 2);
+
+    // A content by the template's own test: the thought stays where it was,
+    // and the content is read before the key is asked.
+    for content in [json!("  "), json!("Let me check.")] {
+        let value = handed(turn(content, Some(thought), true), Some("thinking"));
+        assert_eq!(value["reasoning_content"], thought);
+        assert!(value.get("thinking").is_none(), "{value}");
+    }
+    assert_eq!(asked.get(), 2);
+
+    // A table that names no key: the message every other model is handed.
+    let value = handed(turn(Value::Null, Some(thought), true), None);
+    assert_eq!(value["reasoning_content"], thought);
+    assert!(value.get("thinking").is_none(), "{value}");
+    assert_eq!(asked.get(), 3);
+
+    // A turn without calls and a turn without a thought ask for no key.
+    let value = handed(
+        turn(json!("Paris."), Some("Easy."), false),
+        Some("thinking"),
+    );
+    assert_eq!(value["reasoning_content"], "Easy.");
+    let value = handed(turn(Value::Null, None, true), Some("thinking"));
+    assert!(value.get("thinking").is_none(), "{value}");
+    assert_eq!(asked.get(), 3);
+
+    // Two such turns in one walk: the table is asked once for both.
+    let asked = std::cell::Cell::new(0_usize);
+    let key = || {
+        asked.set(asked.get() + 1);
+        CallTurns {
+            thought_key: Some("thinking"),
+            ..CallTurns::default()
+        }
+    };
+    let values = process_content_format_keyed(
+        &[
+            turn(Value::Null, Some(thought), true),
+            turn(Value::Null, Some(thought), true),
+        ],
+        ChatTemplateContentFormat::String,
+        None,
+        MediaPartOrder::MediaFirst,
+        &key,
+    )
+    .expect("the messages as template values");
+    assert!(
+        values.iter().all(|value| value["thinking"] == thought),
+        "{values:?}"
+    );
+    assert_eq!(asked.get(), 1);
+}
+
+/// A turn of several calls is handed as one message a call where the model's
+/// table says its template writes the first call of a message and no other:
+/// the first message keeps the thought and the content, each later one holds
+/// its call and the empty content, and each tool message right behind the
+/// turn follows the message of the call it names. A result that names no call
+/// of the turn follows them all, and a call with no result stands alone. A
+/// table that does not say so keeps the turn as one message. The walk asks
+/// once, and only where a turn holds several calls.
+#[test]
+fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so() {
+    let call = |id: &str, name: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}});
+    let result = |id: &str| json!({"role": "tool", "tool_call_id": id, "content": id});
+    let messages =
+        |turns: Value| serde_json::from_value::<Vec<ChatMessage>>(turns).expect("chat messages");
+    let asked = std::cell::Cell::new(0_usize);
+    let handed = |messages: &[ChatMessage], format, one_call_a_message| {
+        let table = || {
+            asked.set(asked.get() + 1);
+            CallTurns {
+                thought_key: Some("thinking"),
+                one_call_a_message,
+            }
+        };
+        process_content_format_keyed(messages, format, None, MediaPartOrder::MediaFirst, &table)
+            .expect("the messages as template values")
+    };
+    // A message in short: its role, its thought, the ids of its calls, the id a result names.
+    let read = |values: &[Value]| -> Vec<String> {
+        values
+            .iter()
+            .map(|value| {
+                let mut short = value["role"].as_str().unwrap_or_default().to_string();
+                if let Some(thought) = value["thinking"].as_str() {
+                    short.push_str(&format!(" thinking={thought}"));
+                }
+                for call in value["tool_calls"].as_array().into_iter().flatten() {
+                    short.push_str(&format!(
+                        " call={}",
+                        call["id"].as_str().unwrap_or_default()
+                    ));
+                }
+                if let Some(id) = value["tool_call_id"].as_str() {
+                    short.push_str(&format!(" result={id}"));
+                }
+                short
+            })
+            .collect()
+    };
+    let text = ChatTemplateContentFormat::String;
+
+    // Three calls and a thought; the results stand out of order, one names no
+    // call of the turn, and one stands behind a later message.
+    let history = messages(json!([
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "reasoning_content": "THOUGHT",
+         "tool_calls": [call("a", "lookup"), call("b", "fetch"), call("c", "lookup")]},
+        result("b"),
+        result("x"),
+        result("a"),
+        {"role": "user", "content": "Go on"},
+        result("c"),
+    ]));
+    let split = handed(&history, text, true);
+    assert_eq!(
+        read(&split),
+        [
+            "user",
+            "assistant thinking=THOUGHT call=a",
+            "tool result=a",
+            "assistant call=b",
+            "tool result=b",
+            "assistant call=c",
+            "tool result=x",
+            "user",
+            "tool result=c",
+        ]
+    );
+    assert_eq!(
+        split[3],
+        json!({"role": "assistant", "content": "", "tool_calls": [call("b", "fetch")]})
+    );
+    assert_eq!(asked.get(), 1);
+
+    // A table that does not say so: the turn stays one message, where it stood.
+    assert_eq!(
+        read(&handed(&history, text, false)),
+        [
+            "user",
+            "assistant thinking=THOUGHT call=a call=b call=c",
+            "tool result=b",
+            "tool result=x",
+            "tool result=a",
+            "user",
+            "tool result=c",
+        ]
+    );
+    assert_eq!(asked.get(), 2);
+
+    // A turn of one call asks nothing. A content stays on the first message,
+    // calls with no result yet stand alone, and a later message holds the
+    // empty content of the template's format.
+    let pending = messages(json!([
+        {"role": "assistant", "content": "One.", "tool_calls": [call("a", "lookup")]},
+        result("a"),
+        {"role": "assistant", "content": "Two.",
+         "tool_calls": [call("b", "lookup"), call("c", "fetch")]},
+    ]));
+    assert_eq!(
+        read(&handed(&pending[..2], text, true)),
+        ["assistant call=a", "tool result=a"]
+    );
+    assert_eq!(asked.get(), 2);
+    for (format, empty) in [
+        (text, json!("")),
+        (ChatTemplateContentFormat::OpenAI, json!([])),
+    ] {
+        let split = handed(&pending, format, true);
+        assert_eq!(
+            read(&split),
+            [
+                "assistant call=a",
+                "tool result=a",
+                "assistant call=b",
+                "assistant call=c"
+            ],
+            "{format:?}"
+        );
+        assert_eq!(split[2]["content"], "Two.", "{format:?}");
+        assert_eq!(split[3]["content"], empty, "{format:?}");
+    }
+    assert_eq!(asked.get(), 4);
+}
+
+/// A long turn of calls is split in one walk of its results: a call finds the
+/// results that name its id without a walk of every result of the turn, so
+/// the task that prepares the request is not held by the square of the turn:
+/// the split reads each result once, counted. Results that name one id follow
+/// its first call in their order, and a later call of that id stands alone.
+#[test]
+fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
+    const CALLS: usize = 2_000;
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "lookup", "arguments": "{}"}});
+    let result =
+        |id: &str, content: &str| json!({"role": "tool", "tool_call_id": id, "content": content});
+    let split = |turns: Vec<Value>| {
+        let messages =
+            serde_json::from_value::<Vec<ChatMessage>>(Value::Array(turns)).expect("chat messages");
+        let table = || CallTurns {
+            thought_key: None,
+            one_call_a_message: true,
+        };
+        process_content_format_keyed(
+            &messages,
+            ChatTemplateContentFormat::String,
+            None,
+            MediaPartOrder::MediaFirst,
+            &table,
+        )
+        .expect("the messages as template values")
+    };
+
+    // One id named by two calls and by two results.
+    let handed = split(vec![
+        json!({"role": "assistant", "tool_calls": [call("a"), call("b"), call("a")]}),
+        result("a", "first"),
+        result("b", "second"),
+        result("a", "third"),
+    ]);
+    let read: Vec<String> = handed
+        .iter()
+        .map(|value| match value["tool_calls"][0]["id"].as_str() {
+            Some(id) => format!("call {id}"),
+            None => format!("result {}", value["content"].as_str().unwrap_or_default()),
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            "call a",
+            "result first",
+            "result third",
+            "call b",
+            "result second",
+            "call a",
+        ]
+    );
+
+    // Many calls with their results in the reverse order: every result is read
+    // once, where a walk of every result for every call reads the square.
+    let id = |at: usize| format!("call_{at:05}");
+    let calls: Vec<Value> = (0..CALLS).map(|at| call(&id(at))).collect();
+    let mut turns = vec![json!({"role": "assistant", "tool_calls": calls})];
+    turns.extend((0..CALLS).rev().map(|at| result(&id(at), "done")));
+    let before = results_read();
+    let handed = split(turns);
+    assert_eq!(results_read() - before, CALLS as u64);
+    assert_eq!(handed.len(), 2 * CALLS);
+    for (at, pair) in handed.chunks(2).enumerate() {
+        assert_eq!(pair[0]["tool_calls"][0]["id"], id(at));
+        assert_eq!(pair[1]["tool_call_id"], id(at));
+    }
+}
+
 /// The arguments of an assistant turn's tool calls are parsed wherever the
 /// turn's fields stand, and nothing else is touched: a turn of another role
 /// that carries calls, a turn whose calls are no list and a value that is no
@@ -3466,4 +3936,1270 @@ fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone()
         );
     }
     assert_eq!(&messages[2..], untouched.as_slice());
+}
+
+/// A chat request, to a model whose tool messages take tool references, that
+/// declares `tools` and holds one tool message for each of `contents`.
+fn tool_reference_request(tools: Vec<Value>, contents: Vec<Value>) -> ChatCompletionRequest {
+    let mut messages = vec![json!({"role": "user", "content": "Find a tool"})];
+    messages.extend(
+        contents.into_iter().map(
+            |content| json!({"role": "tool", "tool_call_id": "call_search", "content": content}),
+        ),
+    );
+    serde_json::from_value(json!({
+        "model": "glm-5.3-flash",
+        "messages": messages,
+        "tools": tools
+    }))
+    .unwrap()
+}
+
+fn function_tool(name: &str) -> Value {
+    json!({"type": "function", "function": {"name": name}})
+}
+
+fn tool_reference(name: &str) -> Value {
+    json!({"type": "tool_reference", "name": name})
+}
+
+/// A request reads its tool declarations for its tool references a fixed
+/// number of times over, whatever the count of the references and of the
+/// tool messages that hold them. Every reference names the last declared
+/// tool, the order in which a scan reads the most.
+#[test]
+fn tool_references_read_the_declarations_a_fixed_number_of_times_over() {
+    for count in [1_024usize, 4_096, 16_384] {
+        let names: Vec<String> = (0..count).map(|index| format!("tool_{index:05}")).collect();
+        let last = tool_reference(&names[count - 1]);
+        let shapes = [
+            (
+                "one tool message",
+                vec![Value::Array(vec![last.clone(); count])],
+            ),
+            ("a tool message a reference", vec![json!([last]); count]),
+        ];
+        for (shape, contents) in shapes {
+            let tools = names.iter().map(|name| function_tool(name)).collect();
+            let request = tool_reference_request(tools, contents);
+            let before = declarations_read();
+            assert_eq!(
+                validate_chat_template_content_parts(&request, MediaListing::AsRendered),
+                Ok(()),
+                "{shape}, {count} references"
+            );
+            let read = declarations_read() - before;
+            let bound = (SCANNED_TOOL_REFERENCES as u64 + 1) * count as u64;
+            assert!(
+                read <= bound,
+                "{shape}: {count} references over {count} tools read {read} declarations, \
+                 above {bound}"
+            );
+        }
+    }
+}
+
+/// The first references of a request scan its declarations and the ones
+/// behind them read the names gathered once: a reference to the first
+/// declared tool reads one declaration while it scans, the first reference
+/// behind the scanned ones reads every declaration once, and no reference
+/// behind that one reads any. A request with no reference reads none.
+#[test]
+fn the_scanned_tool_references_end_at_their_count() {
+    const TOOLS: usize = 100;
+    let names: Vec<String> = (0..TOOLS).map(|index| format!("tool_{index:03}")).collect();
+    let scanned = SCANNED_TOOL_REFERENCES;
+    for (references, read) in [
+        (0, 0),
+        (1, 1),
+        (scanned, scanned),
+        (scanned + 1, scanned + TOOLS),
+        (scanned + 1_000, scanned + TOOLS),
+    ] {
+        let content = if references == 0 {
+            json!("no reference")
+        } else {
+            Value::Array(vec![tool_reference(&names[0]); references])
+        };
+        let tools = names.iter().map(|name| function_tool(name)).collect();
+        let request = tool_reference_request(tools, vec![content]);
+        let before = declarations_read();
+        assert_eq!(
+            validate_chat_template_content_parts(&request, MediaListing::AsRendered),
+            Ok(()),
+            "{references} references"
+        );
+        assert_eq!(
+            declarations_read() - before,
+            read as u64,
+            "{references} references"
+        );
+    }
+}
+
+/// A part of a tool message that holds tool references is judged alike while
+/// the references scan the declarations and once the names are gathered: a
+/// declared function is accepted; a name no function tool declares, a missing
+/// name and a name that is no string are refused in one sentence, and a part
+/// that is no reference in another.
+#[test]
+fn a_tool_reference_is_judged_alike_scanned_and_gathered() {
+    const UNDECLARED: &str = "tool_reference.name must name a function available to the template";
+    const MIXED: &str = "tool_reference content must contain only tool references";
+    let tools = vec![
+        function_tool("search"),
+        function_tool("weather"),
+        json!({"type": "custom", "function": {"name": "shell"}}),
+    ];
+    let rows = [
+        (tool_reference("weather"), Ok(())),
+        (tool_reference("undeclared"), Err(UNDECLARED)),
+        (tool_reference("shell"), Err(UNDECLARED)),
+        (json!({"type": "tool_reference"}), Err(UNDECLARED)),
+        (
+            json!({"type": "tool_reference", "name": 42}),
+            Err(UNDECLARED),
+        ),
+        (json!({"type": "text", "text": "extra"}), Err(MIXED)),
+    ];
+    for ahead in [1, SCANNED_TOOL_REFERENCES] {
+        for (last, verdict) in &rows {
+            let mut content = vec![tool_reference("search"); ahead];
+            content.push(last.clone());
+            let request = tool_reference_request(tools.clone(), vec![Value::Array(content)]);
+            assert_eq!(
+                validate_chat_template_content_parts(&request, MediaListing::AsRendered),
+                verdict.map_err(str::to_owned),
+                "{ahead} references ahead of {last}"
+            );
+        }
+    }
+}
+
+/// A tokenizer with a chat template that records the thread of every render
+/// and the span it ran in.
+struct RecordsRenders {
+    inner: llm_tokenizer::MockTokenizer,
+    seen: parking_lot::Mutex<Vec<std::thread::ThreadId>>,
+    /// The name of the span each render ran in.
+    spans: parking_lot::Mutex<Vec<Option<&'static str>>>,
+    /// The [`encode_permits`] free during each render.
+    free: parking_lot::Mutex<Vec<usize>>,
+    /// Whether a render panics once its thread is recorded.
+    panics: bool,
+    /// Where a render parks once it is recorded, in a case that parks it.
+    parks: Option<ParksRender>,
+}
+
+/// The two ends a parked render holds: it tells the first that it began and
+/// waits on the second, ten seconds at most.
+struct ParksRender {
+    began: mpsc::Sender<()>,
+    goes: parking_lot::Mutex<mpsc::Receiver<()>>,
+}
+
+impl RecordsRenders {
+    fn new() -> Self {
+        Self::with_template(
+            "{% for message in messages %}<{{ message.role }}>{{ message.content }}{% endfor %}",
+        )
+    }
+
+    fn with_template(template: &str) -> Self {
+        Self {
+            inner: llm_tokenizer::MockTokenizer::new()
+                .with_chat_template(template)
+                .unwrap(),
+            seen: parking_lot::Mutex::new(Vec::new()),
+            spans: parking_lot::Mutex::new(Vec::new()),
+            free: parking_lot::Mutex::new(Vec::new()),
+            panics: false,
+            parks: None,
+        }
+    }
+
+    fn panicking() -> Self {
+        Self {
+            panics: true,
+            ..Self::new()
+        }
+    }
+
+    /// A recorder whose render parks, with the two ends its case keeps: the
+    /// first hears that the render began, the second lets it go.
+    fn parking() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (began, begins) = mpsc::channel();
+        let (go, goes) = mpsc::channel();
+        let parks = ParksRender {
+            began,
+            goes: parking_lot::Mutex::new(goes),
+        };
+        (
+            Self {
+                parks: Some(parks),
+                ..Self::new()
+            },
+            begins,
+            go,
+        )
+    }
+}
+
+impl llm_tokenizer::traits::Encoder for RecordsRenders {
+    fn encode(&self, input: &str, add_special_tokens: bool) -> anyhow::Result<Encoding> {
+        self.inner.encode(input, add_special_tokens)
+    }
+
+    fn encode_batch(
+        &self,
+        inputs: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<Encoding>> {
+        self.inner.encode_batch(inputs, add_special_tokens)
+    }
+}
+
+impl llm_tokenizer::traits::Decoder for RecordsRenders {
+    fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> anyhow::Result<String> {
+        self.inner.decode(token_ids, skip_special_tokens)
+    }
+}
+
+impl Tokenizer for RecordsRenders {
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn get_special_tokens(&self) -> &llm_tokenizer::traits::SpecialTokens {
+        self.inner.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.inner.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: u32) -> Option<String> {
+        self.inner.id_to_token(id)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn apply_chat_template(
+        &self,
+        messages: &[Value],
+        params: ChatTemplateParams<'_>,
+    ) -> anyhow::Result<String> {
+        self.seen.lock().push(std::thread::current().id());
+        self.free.lock().push(encode_permits().available_permits());
+        self.spans.lock().push(
+            tracing::Span::current()
+                .metadata()
+                .map(tracing::Metadata::name),
+        );
+        assert!(!self.panics, "the render panics");
+        if let Some(parks) = &self.parks {
+            parks.began.send(()).ok();
+            parks.goes.lock().recv_timeout(Duration::from_secs(10)).ok();
+        }
+        self.inner.apply_chat_template(messages, params)
+    }
+}
+
+/// A chat of one user message of `text`; with a tool choice, two declared
+/// tools beside it.
+fn chat_of_text(text: String, tool_choice: Option<Value>) -> Arc<ChatCompletionRequest> {
+    let mut body = json!({"model": "m", "messages": [{"role": "user", "content": text}]});
+    if let Some(tool_choice) = tool_choice {
+        let tool = |name: &str| {
+            json!({"type": "function", "function": {
+                "name": name, "parameters": {"type": "object", "properties": {}}
+            }})
+        };
+        body["tools"] = json!([tool("get_time"), tool("get_date")]);
+        body["tool_choice"] = tool_choice;
+    }
+    Arc::new(serde_json::from_value(body).unwrap())
+}
+
+/// Under [`RENDER_OFFLOAD_MIN_BYTES`] of message text the prompt is rendered
+/// on the thread that runs the request; from that much text on, on the
+/// blocking pool. Both render the prompt the render in place gives.
+#[test]
+fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let here = std::thread::current().id();
+    let provider = ProviderProfile::for_model("m");
+    for (bytes, pooled) in [
+        (RENDER_OFFLOAD_MIN_BYTES - 1, false),
+        (RENDER_OFFLOAD_MIN_BYTES, true),
+    ] {
+        let request = chat_of_text("a".repeat(bytes), None);
+        assert_eq!(message_text_bytes(&request.messages), bytes);
+        let mut rendered = request_as_rendered(&request);
+        let (through, _, _) = runtime
+            .block_on(render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
+            ))
+            .unwrap();
+        let (in_place, _, _) = process_chat_messages_with_kept_calls(
+            &request,
+            &*tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+            &CallTurns::default,
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            through.text == in_place.text,
+            "the prompt of {bytes} bytes of text differs from the render in place"
+        );
+        assert_eq!(through.text.len(), bytes + "<user>".len());
+        let seen = std::mem::take(&mut *recorder.seen.lock());
+        assert_eq!(seen.len(), 2, "{bytes} bytes of text");
+        assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
+        assert_eq!(seen[1], here);
+    }
+}
+
+/// A request whose tool choice narrows its tools is rendered from a copy:
+/// the pool renders that copy and hands it back, so the stage reads the
+/// narrowed tools after the render as before it. The template prints every
+/// tool it is handed, so the prompt tells which of the two the pool rendered.
+#[test]
+fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::with_template(
+        "{% for tool in tools %}[{{ tool.function.name }}]{% endfor %}\
+         {% for message in messages %}<{{ message.role }}>{{ message.content }}{% endfor %}",
+    ));
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text(
+        "a".repeat(RENDER_OFFLOAD_MIN_BYTES),
+        Some(json!({
+            "type": "allowed_tools", "mode": "auto",
+            "tools": [{"type": "function", "name": "get_time"}]
+        })),
+    );
+    let mut rendered = request_as_rendered(&request);
+    assert!(matches!(rendered, std::borrow::Cow::Owned(_)));
+    let provider = ProviderProfile::for_model("m");
+    let (through, _, _) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(render_chat_blocking(
+            &request,
+            &mut rendered,
+            &tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+            &CallTurns::default,
+            &|| false,
+            || (CallTurns::default, || false),
+        ))
+        .unwrap();
+    assert_ne!(
+        recorder.seen.lock().as_slice(),
+        [std::thread::current().id()]
+    );
+    assert!(matches!(rendered, std::borrow::Cow::Owned(_)));
+    let tools = rendered.tools.as_deref().unwrap_or_default();
+    assert_eq!(function_names(tools).collect::<Vec<_>>(), ["get_time"]);
+    assert_eq!(
+        function_names(request.tools.as_deref().unwrap_or_default()).count(),
+        2
+    );
+    let in_place = |request: &ChatCompletionRequest| {
+        process_chat_messages_with_kept_calls(
+            request,
+            &*tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+            &CallTurns::default,
+            &|| false,
+        )
+        .unwrap()
+        .0
+        .text
+    };
+    assert!(
+        through.text == in_place(&rendered),
+        "the pool renders the narrowed copy"
+    );
+    assert!(
+        through.text != in_place(&request),
+        "the prompt of the narrowed copy differs from the prompt of the request"
+    );
+}
+
+/// A render that panics ends the task that asked for it with its own panic
+/// on both sides of [`RENDER_OFFLOAD_MIN_BYTES`]: raised on the blocking
+/// pool, it goes on unwinding where a render in place raises it.
+#[test]
+fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_bound() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::panicking());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let here = std::thread::current().id();
+    let provider = ProviderProfile::for_model("m");
+    for (bytes, pooled) in [
+        (RENDER_OFFLOAD_MIN_BYTES - 1, false),
+        (RENDER_OFFLOAD_MIN_BYTES, true),
+    ] {
+        let request = chat_of_text("a".repeat(bytes), None);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut rendered = request_as_rendered(&request);
+            runtime
+                .block_on(render_chat_blocking(
+                    &request,
+                    &mut rendered,
+                    &tokenizer,
+                    None,
+                    MediaPartOrder::MediaFirst,
+                    provider,
+                    &CallTurns::default,
+                    &|| false,
+                    || (CallTurns::default, || false),
+                ))
+                .is_ok()
+        }))
+        .unwrap_err();
+        assert_eq!(
+            raised.downcast_ref::<&str>().copied(),
+            Some("the render panics"),
+            "{bytes} bytes of text"
+        );
+        let seen = std::mem::take(&mut *recorder.seen.lock());
+        assert_eq!(seen.len(), 1, "{bytes} bytes of text");
+        assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
+    }
+}
+
+/// A render whose job the blocking pool ends before it ran (a runtime that
+/// shuts down) is narrowed again and rendered in place: the prompt and the
+/// narrowed copy of a render in place.
+#[test]
+fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text(
+        "a".repeat(RENDER_OFFLOAD_MIN_BYTES),
+        Some(json!({
+            "type": "allowed_tools", "mode": "auto",
+            "tools": [{"type": "function", "name": "get_time"}]
+        })),
+    );
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let ended = runtime();
+    let pool_of_the_ended = ended.handle().clone();
+    drop(ended);
+    let (through, _, _) = runtime()
+        .block_on(async {
+            let _entered = pool_of_the_ended.enter();
+            render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
+            )
+            .await
+        })
+        .unwrap();
+    assert_eq!(
+        recorder.seen.lock().as_slice(),
+        [std::thread::current().id()]
+    );
+    assert!(matches!(rendered, std::borrow::Cow::Owned(_)));
+    let tools = rendered.tools.as_deref().unwrap_or_default();
+    assert_eq!(function_names(tools).collect::<Vec<_>>(), ["get_time"]);
+    assert_eq!(
+        through.text.len(),
+        RENDER_OFFLOAD_MIN_BYTES + "<user>".len()
+    );
+}
+
+/// The text that sizes a render is every text of the messages a render
+/// copies: a conversation whose bytes stand in the arguments of one tool call
+/// is rendered on the blocking pool from [`RENDER_OFFLOAD_MIN_BYTES`] on, as
+/// one whose bytes stand in a content.
+#[test]
+fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_on() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let here = std::thread::current().id();
+    let provider = ProviderProfile::for_model("m");
+    // Every text of the three messages but the pad of the arguments: the id
+    // of the call stands on the call and on the tool result that answers it.
+    let rest = "hi".len()
+        + "call_1".len()
+        + "get_time".len()
+        + r#"{"q":""}"#.len()
+        + "call_1".len()
+        + "ok".len();
+    for (bytes, pooled) in [
+        (RENDER_OFFLOAD_MIN_BYTES - 1, false),
+        (RENDER_OFFLOAD_MIN_BYTES, true),
+    ] {
+        let arguments = format!(r#"{{"q":"{}"}}"#, "a".repeat(bytes - rest));
+        let request: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "get_time", "arguments": arguments}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+                ]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(message_text_bytes(&request.messages), bytes);
+        let mut rendered = request_as_rendered(&request);
+        let (through, _, _) = runtime
+            .block_on(render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
+            ))
+            .unwrap();
+        let (in_place, _, _) = process_chat_messages_with_kept_calls(
+            &request,
+            &*tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            provider,
+            &CallTurns::default,
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            through.text == in_place.text,
+            "the prompt of {bytes} bytes of text differs from the render in place"
+        );
+        let seen = std::mem::take(&mut *recorder.seen.lock());
+        assert_eq!(seen.len(), 2, "{bytes} bytes of text");
+        assert_eq!(seen[0] != here, pooled, "{bytes} bytes of text");
+        assert_eq!(seen[1], here);
+    }
+}
+
+/// [`message_text_bytes`] reads, in every kind of message, each text it names:
+/// the content as one text or as parts (a part that is no text adds nothing),
+/// the name, the id a tool result answers, and of an assistant turn the
+/// refusal, the reasoning, every tool call and the deprecated function call.
+#[test]
+fn the_text_of_a_conversation_is_summed_over_every_kind_of_message() {
+    let cases = [
+        (json!({"role": "system", "content": "12345"}), 5),
+        (
+            json!({"role": "system", "name": "nm", "content": "12345"}),
+            7,
+        ),
+        (
+            json!({"role": "developer", "name": "n", "content": "1234"}),
+            5,
+        ),
+        (json!({"role": "root", "name": "nm", "content": "123"}), 5),
+        (
+            json!({"role": "user", "name": "n", "content": [
+                {"type": "text", "text": "123"}, {"type": "text", "text": "45678"}
+            ]}),
+            9,
+        ),
+        (
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "12"},
+                {"type": "image_url", "image_url": {"url": "http://media.invalid/a.png"}}
+            ]}),
+            2,
+        ),
+        (
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "1234567"}),
+            "call_1".len() + 7,
+        ),
+        (
+            json!({"role": "function", "name": "f", "content": "123456"}),
+            7,
+        ),
+        (
+            json!({"role": "function", "name": "fn", "content": null}),
+            2,
+        ),
+        (json!({"role": "assistant", "content": "12"}), 2),
+        (
+            json!({"role": "assistant", "content": [{"type": "text", "text": "123"}]}),
+            3,
+        ),
+        (
+            json!({"role": "assistant", "content": null, "reasoning_content": "1234"}),
+            4,
+        ),
+        (
+            json!({"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "ab", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {
+                    "name": "abc", "arguments": r#"{"q":1}"#
+                }}
+            ]}),
+            "c1".len() + "ab".len() + "{}".len() + "c2".len() + "abc".len() + r#"{"q":1}"#.len(),
+        ),
+        (
+            json!({"role": "assistant", "function_call": {"name": "abcd", "arguments": "{}"}}),
+            "abcd".len() + "{}".len(),
+        ),
+        (
+            json!({"role": "assistant", "name": "nm", "content": "1"}),
+            3,
+        ),
+        (
+            json!({"role": "assistant", "refusal": "no!", "content": "1"}),
+            4,
+        ),
+    ];
+    let mut conversation = Vec::new();
+    let mut whole = 0;
+    for (message, bytes) in cases {
+        let one: ChatMessage = serde_json::from_value(message.clone()).unwrap();
+        assert_eq!(
+            message_text_bytes(std::slice::from_ref(&one)),
+            bytes,
+            "{message}"
+        );
+        conversation.push(one);
+        whole += bytes;
+    }
+    assert_eq!(message_text_bytes(&conversation), whole);
+}
+
+/// A runtime of one thread whose blocking pool has the subscriber of
+/// `dispatch`, as the thread of the case has it: a span of that subscriber
+/// entered on the pool is the current span there.
+fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runtime {
+    let on_pool = dispatch.clone();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // Kept for the life of the thread: the pool ends with the runtime.
+            std::mem::forget(tracing::dispatcher::set_default(&on_pool));
+        })
+        .build()
+        .unwrap()
+}
+
+/// The blocking pool renders inside the span the request's task is in, as a
+/// render in place does: a line the render logs names its request on both
+/// sides of [`RENDER_OFFLOAD_MIN_BYTES`].
+#[test]
+fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
+    let _alone = PERMIT_CASES.lock();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&dispatch);
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let here = std::thread::current().id();
+    let provider = ProviderProfile::for_model("m");
+    tracing::dispatcher::with_default(&dispatch, || {
+        let span = tracing::info_span!("long_request");
+        let _entered = span.enter();
+        for bytes in [RENDER_OFFLOAD_MIN_BYTES - 1, RENDER_OFFLOAD_MIN_BYTES] {
+            let request = chat_of_text("a".repeat(bytes), None);
+            let mut rendered = request_as_rendered(&request);
+            runtime
+                .block_on(render_chat_blocking(
+                    &request,
+                    &mut rendered,
+                    &tokenizer,
+                    None,
+                    MediaPartOrder::MediaFirst,
+                    provider,
+                    &CallTurns::default,
+                    &|| false,
+                    || (CallTurns::default, || false),
+                ))
+                .unwrap();
+        }
+    });
+    let seen = recorder.seen.lock();
+    assert_eq!(
+        (seen.len(), seen[0] == here, seen[1] == here),
+        (2, true, false)
+    );
+    assert_eq!(
+        recorder.spans.lock().as_slice(),
+        [Some("long_request"), Some("long_request")]
+    );
+}
+
+/// A body type that records the thread its normalize ran on and the span it
+/// ran in.
+#[derive(serde::Deserialize)]
+struct NormalizedIn {
+    #[serde(skip)]
+    thread: Option<std::thread::ThreadId>,
+    #[serde(skip)]
+    span: Option<String>,
+    pad: String,
+}
+
+impl validator::Validate for NormalizedIn {
+    fn validate(&self) -> Result<(), validator::ValidationErrors> {
+        Ok(())
+    }
+}
+
+impl openai_protocol::validated::Normalizable for NormalizedIn {
+    fn normalize(&mut self) {
+        self.thread = Some(std::thread::current().id());
+        self.span = tracing::Span::current()
+            .metadata()
+            .map(|metadata| metadata.name().to_owned());
+    }
+}
+
+/// The extractor reads a long body on the blocking pool inside the span the
+/// request's task is in, as it reads a short one in place: a line the
+/// normalize logs names its request either way.
+#[test]
+fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request() {
+    use axum::extract::FromRequest as _;
+    use openai_protocol::validated::ValidatedJson;
+
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+    let runtime = runtime_with_subscriber(&dispatch);
+    let here = std::thread::current().id();
+    // The extractor reads a body on the pool from 8 MiB on.
+    let (short, long) = (1024, 9 * 1024 * 1024);
+    let read = tracing::dispatcher::with_default(&dispatch, || {
+        let span = tracing::info_span!("long_request");
+        let _entered = span.enter();
+        [short, long].map(|pad| {
+            let mut request = http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(format!(
+                    r#"{{"pad":"{}"}}"#,
+                    "a".repeat(pad)
+                )))
+                .unwrap();
+            axum::extract::DefaultBodyLimit::max(2 * long).apply(&mut request);
+            let ValidatedJson(read) = runtime
+                .block_on(ValidatedJson::<NormalizedIn>::from_request(request, &()))
+                .unwrap();
+            assert_eq!(read.pad.len(), pad);
+            (read.thread.is_some_and(|thread| thread != here), read.span)
+        })
+    });
+    assert_eq!(
+        read,
+        [
+            (false, Some("long_request".to_owned())),
+            (true, Some("long_request".to_owned()))
+        ]
+    );
+}
+
+/// Taken first by every case that renders at the bound or takes many of the
+/// [`encode_permits`]: they are one fair semaphore for the whole process, so
+/// two cases that take many at once can wait for each other with no end, and
+/// a render of another case takes a permit the moment one comes back, which
+/// hides a permit that came back too early from the case that counts them.
+static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// A render on the blocking pool holds one of the [`encode_permits`] for as
+/// long as it runs: with all but one of them taken, the render reads none
+/// free from the pool.
+#[test]
+fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    let here = std::thread::current().id();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let _others = encode_permits()
+                .acquire_many(u32::try_from(all - 1).unwrap())
+                .await
+                .unwrap();
+            render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
+            )
+            .await
+            .unwrap();
+        });
+    assert_ne!(recorder.seen.lock().as_slice(), [here]);
+    assert_eq!(recorder.free.lock().as_slice(), [0]);
+}
+
+/// A render at the bound waits for a permit: with every permit taken no job
+/// renders it. The pool of the case has one thread, so its empty job ends
+/// behind every job handed to the pool before it.
+#[test]
+fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let taken = encode_permits()
+                .acquire_many(u32::try_from(all).unwrap())
+                .await
+                .unwrap();
+            let mut render = std::pin::pin!(render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
+            ));
+            for _ in 0..2 {
+                assert!(
+                    futures::poll!(render.as_mut()).is_pending(),
+                    "no job renders the prompt while every permit is taken"
+                );
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+            }
+            assert!(recorder.seen.lock().is_empty());
+            drop(taken);
+            render.await.unwrap();
+        });
+    assert_eq!(recorder.seen.lock().len(), 1);
+}
+
+/// The permit of a render rides in its job: a request dropped while the pool
+/// renders its prompt counts that render against the bound until the render
+/// ends. The bound is read behind the drop and judged once the render is let
+/// go, so a regression fails the case and parks no thread.
+#[test]
+fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_render_ends() {
+    let _alone = PERMIT_CASES.lock();
+    let (recorder, begins, go) = RecordsRenders::parking();
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(recorder);
+    let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    block_on(async {
+        let _others = encode_permits()
+            .acquire_many(u32::try_from(all - 1).unwrap())
+            .await
+            .unwrap();
+        let began = {
+            let mut render = std::pin::pin!(render_chat_blocking(
+                &request,
+                &mut rendered,
+                &tokenizer,
+                None,
+                MediaPartOrder::MediaFirst,
+                provider,
+                &CallTurns::default,
+                &|| false,
+                || (CallTurns::default, || false),
+            ));
+            // The polls take the last permit and hand the render to the
+            // blocking pool, where it parks.
+            let mut began = false;
+            for _ in 0..10_000 {
+                assert!(
+                    futures::poll!(render.as_mut()).is_pending(),
+                    "the render waits for its parked job"
+                );
+                began = begins.try_recv().is_ok();
+                if began {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            began
+        };
+        // The request is gone while its render still runs: read the bound,
+        // then let the render end.
+        let free_behind_the_drop = encode_permits().available_permits();
+        go.send(()).ok();
+        assert!(began, "the render began");
+        assert_eq!(
+            free_behind_the_drop, 0,
+            "the permit came back before the render ended"
+        );
+    });
+}
+
+/// A request dropped while its render still waits for a thread of the
+/// blocking pool takes the job off the pool: nothing is rendered for it, and
+/// its permit comes back once the pool reaches the job.
+#[test]
+fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let _others = encode_permits()
+            .acquire_many(u32::try_from(all - 1).unwrap())
+            .await
+            .unwrap();
+        // The one thread of the pool is held, so the render waits behind it.
+        let (holds, held) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            holds.send(()).ok();
+            goes.recv_timeout(Duration::from_secs(10)).ok();
+        });
+        let mut is_held = false;
+        for _ in 0..10_000 {
+            is_held = held.try_recv().is_ok();
+            if is_held {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(is_held, "the thread of the pool is held");
+        // A poll takes the last permit and hands the render to the pool,
+        // where it waits for the held thread, and the request is dropped
+        // there. The job holds the tokenizer, so a third holder says it was
+        // handed over: a render of another case can hold the last permit for
+        // a moment, and then the poll is made again.
+        let mut queued = false;
+        for _ in 0..10_000 {
+            {
+                let mut render = std::pin::pin!(render_chat_blocking(
+                    &request,
+                    &mut rendered,
+                    &tokenizer,
+                    None,
+                    MediaPartOrder::MediaFirst,
+                    provider,
+                    &CallTurns::default,
+                    &|| false,
+                    || (CallTurns::default, || false),
+                ));
+                assert!(
+                    futures::poll!(render.as_mut()).is_pending(),
+                    "the render waits for its queued job"
+                );
+            }
+            queued = Arc::strong_count(&recorder) > 2;
+            if queued {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(queued, "the render was handed to the pool");
+        // The request is gone. The pool runs its jobs in the order they came:
+        // once a later job has ended, the pool has reached the render's.
+        go.send(()).ok();
+        holder.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let permit =
+            tokio::time::timeout(Duration::from_secs(10), encode_permits().acquire()).await;
+        assert!(
+            permit.is_ok(),
+            "the permit of the dropped render never came back"
+        );
+    });
+    assert!(
+        recorder.seen.lock().is_empty(),
+        "a render ran for a request that had left"
+    );
+}
+
+/// A template that tells both answers of the table: the thought of a turn
+/// under the key `thinking`, and whether a declared tool holds a description.
+const TELLS_BOTH_ANSWERS: &str = "{% for message in messages %}<{{ message.role }}>\
+     {% if message.thinking is defined %}[thinking {{ message.thinking }}]{% endif %}{% endfor %}\
+     {% for tool in tools %}[{{ tool.function.name }}\
+     {% if tool.function.description is defined and tool.function.description is not none %} described\
+     {% endif %}]{% endfor %}";
+
+/// A chat of `bytes` of message text that declares one tool, with
+/// `description` where it holds one; `thought_beside_call` adds a turn that
+/// holds a thought beside a call and no content, followed by its result.
+fn chat_with_a_tool(
+    bytes: usize,
+    thought_beside_call: bool,
+    description: Option<&str>,
+) -> Arc<ChatCompletionRequest> {
+    let chat = |text: String| -> Arc<ChatCompletionRequest> {
+        let mut messages = vec![json!({"role": "user", "content": text})];
+        if thought_beside_call {
+            messages.push(json!({
+                "role": "assistant", "content": null, "reasoning_content": "Think.",
+                "tool_calls": [{
+                    "id": "a", "type": "function",
+                    "function": {"name": "get_time", "arguments": "{}"}
+                }]
+            }));
+            messages.push(json!({"role": "tool", "tool_call_id": "a", "content": "noon"}));
+        }
+        let mut function =
+            json!({"name": "get_time", "parameters": {"type": "object", "properties": {}}});
+        if let Some(description) = description {
+            function["description"] = json!(description);
+        }
+        Arc::new(
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": messages,
+                "tools": [{"type": "function", "function": function}]
+            }))
+            .unwrap(),
+        )
+    };
+    let fixed = message_text_bytes(&chat(String::new()).messages);
+    let request = chat("a".repeat(bytes - fixed));
+    assert_eq!(message_text_bytes(&request.messages), bytes);
+    request
+}
+
+/// The prompt of `request` rendered in place with the two answers given.
+fn rendered_in_place(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    thought_key: Option<&'static str>,
+    descriptions: bool,
+) -> String {
+    let (in_place, _, _) = process_chat_messages_with_kept_calls(
+        request,
+        tokenizer,
+        None,
+        MediaPartOrder::MediaFirst,
+        ProviderProfile::for_model("m"),
+        &|| CallTurns {
+            thought_key,
+            ..CallTurns::default()
+        },
+        &|| descriptions,
+    )
+    .unwrap();
+    in_place.text
+}
+
+/// The prompt of `request` through [`render_chat_blocking`] with askers that
+/// answer `thought_key` and `descriptions`, and every asking in its order:
+/// which asker (one of the borrowed two, one of the two `owned_askers` made,
+/// or the making itself) and whether it ran on the thread that drives the
+/// render.
+fn rendered_with_told_askers(
+    request: &Arc<ChatCompletionRequest>,
+    tokenizer: &Arc<dyn Tokenizer>,
+    thought_key: Option<&'static str>,
+    descriptions: bool,
+) -> (String, Vec<(&'static str, bool)>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let here = std::thread::current().id();
+    let told: Arc<parking_lot::Mutex<Vec<(&'static str, bool)>>> = Arc::default();
+    let tell = move |told: &parking_lot::Mutex<Vec<(&'static str, bool)>>, asker: &'static str| {
+        told.lock()
+            .push((asker, std::thread::current().id() == here));
+    };
+    let turns = move || CallTurns {
+        thought_key,
+        ..CallTurns::default()
+    };
+    let mut rendered = request_as_rendered(request);
+    let (through, _, _) = runtime
+        .block_on(render_chat_blocking(
+            request,
+            &mut rendered,
+            tokenizer,
+            None,
+            MediaPartOrder::MediaFirst,
+            ProviderProfile::for_model("m"),
+            &|| {
+                tell(&told, "borrowed call turns");
+                turns()
+            },
+            &|| {
+                tell(&told, "borrowed descriptions");
+                descriptions
+            },
+            || {
+                tell(&told, "made");
+                let (of_turns, of_descriptions) = (Arc::clone(&told), Arc::clone(&told));
+                (
+                    move || {
+                        tell(&of_turns, "owned call turns");
+                        turns()
+                    },
+                    move || {
+                        tell(&of_descriptions, "owned descriptions");
+                        descriptions
+                    },
+                )
+            },
+        ))
+        .unwrap();
+    let told = std::mem::take(&mut *told.lock());
+    (through.text, told)
+}
+
+/// The prompt of a request whose history asks for the call turns of its
+/// table, through [`render_chat_blocking`] at `bytes` of message text: the
+/// prompt the render in place gives for the same answer, with the thought
+/// under the key of the table, and `asked` as its askings. Its tool holds a
+/// description, so nothing is asked about descriptions.
+fn call_turns_reach_a_render_of(bytes: usize, asked: &[(&str, bool)]) {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(RecordsRenders::with_template(TELLS_BOTH_ANSWERS));
+    let request = chat_with_a_tool(bytes, true, Some("The time of day."));
+    let (through, told) = rendered_with_told_askers(&request, &tokenizer, Some("thinking"), false);
+    assert!(
+        through == rendered_in_place(&request, &*tokenizer, Some("thinking"), false),
+        "the prompt differs from the render in place"
+    );
+    assert!(
+        through != rendered_in_place(&request, &*tokenizer, None, false),
+        "the prompt holds the thought under no key of the table"
+    );
+    assert_eq!(told, asked);
+}
+
+/// Under [`RENDER_OFFLOAD_MIN_BYTES`] the borrowed asker of the call turns is
+/// asked once, in place, and no owned asker is made.
+#[test]
+fn the_call_turns_reach_a_render_in_place_by_the_borrowed_asker() {
+    call_turns_reach_a_render_of(
+        RENDER_OFFLOAD_MIN_BYTES - 1,
+        &[("borrowed call turns", true)],
+    );
+}
+
+/// From [`RENDER_OFFLOAD_MIN_BYTES`] on the owned asker of the call turns is
+/// made on the thread of the request and asked once, on the pool; the
+/// borrowed one is not asked.
+#[test]
+fn the_call_turns_reach_a_render_on_the_pool_by_the_owned_asker() {
+    let _alone = PERMIT_CASES.lock();
+    call_turns_reach_a_render_of(
+        RENDER_OFFLOAD_MIN_BYTES,
+        &[("made", true), ("owned call turns", false)],
+    );
+}
+
+/// The prompt of a request that declares a tool with no description, through
+/// [`render_chat_blocking`] at `bytes` of message text: the prompt the render
+/// in place gives where the template needs every description, the tool handed
+/// with the empty text, and `asked` as its askings. Its history holds no turn
+/// of calls, so nothing is asked about such turns.
+fn the_need_of_descriptions_reaches_a_render_of(bytes: usize, asked: &[(&str, bool)]) {
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(RecordsRenders::with_template(TELLS_BOTH_ANSWERS));
+    let request = chat_with_a_tool(bytes, false, None);
+    let (through, told) = rendered_with_told_askers(&request, &tokenizer, None, true);
+    assert!(
+        through == rendered_in_place(&request, &*tokenizer, None, true),
+        "the prompt differs from the render in place"
+    );
+    assert!(
+        through != rendered_in_place(&request, &*tokenizer, None, false),
+        "the prompt holds the tool as it was declared"
+    );
+    assert_eq!(told, asked);
+}
+
+/// Under [`RENDER_OFFLOAD_MIN_BYTES`] the borrowed asker of the tool
+/// descriptions is asked once, in place, and no owned asker is made.
+#[test]
+fn the_need_of_tool_descriptions_reaches_a_render_in_place_by_the_borrowed_asker() {
+    the_need_of_descriptions_reaches_a_render_of(
+        RENDER_OFFLOAD_MIN_BYTES - 1,
+        &[("borrowed descriptions", true)],
+    );
+}
+
+/// From [`RENDER_OFFLOAD_MIN_BYTES`] on the owned asker of the tool
+/// descriptions is made on the thread of the request and asked once, on the
+/// pool; the borrowed one is not asked.
+#[test]
+fn the_need_of_tool_descriptions_reaches_a_render_on_the_pool_by_the_owned_asker() {
+    let _alone = PERMIT_CASES.lock();
+    the_need_of_descriptions_reaches_a_render_of(
+        RENDER_OFFLOAD_MIN_BYTES,
+        &[("made", true), ("owned descriptions", false)],
+    );
 }

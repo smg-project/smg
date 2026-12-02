@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 
 use super::{
     chat_utils::{self, PromptError},
-    prepared_tools::prepare_tools,
+    prepared_tools::{prepare_tools_with_calls, ForcedCalls},
 };
 use crate::routers::grpc::{
     context::SharedComponents,
@@ -106,6 +106,29 @@ pub fn process_messages(
     media_order: MediaPartOrder,
     provider: ProviderProfile,
 ) -> Result<(ProcessedMessages, PromptEncoding), PromptError> {
+    process_messages_with_kept_calls(
+        request,
+        tokenizer,
+        chat_tools,
+        placeholder_tokens,
+        media_order,
+        provider,
+    )
+    .map(|(processed, encoding, _)| (processed, encoding))
+}
+
+/// [`process_messages`] with what the prepared set of `chat_tools` keeps for
+/// its forced calls (`prepared_tools`), where the table keeps the set: the
+/// Messages preparation hands it to the constraint of a forced call, which
+/// reads the list the template rendered and then walks no tools.
+pub(crate) fn process_messages_with_kept_calls(
+    request: &CreateMessageRequest,
+    tokenizer: &dyn Tokenizer,
+    chat_tools: Option<&[ChatTool]>,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
     process_messages_prompt(
         MessagesPrompt::for_request(request, provider),
         tokenizer,
@@ -141,7 +164,7 @@ fn process_messages_prompt(
     chat_tools: Option<&[ChatTool]>,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
-) -> Result<(ProcessedMessages, PromptEncoding), PromptError> {
+) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
     let content_format = tokenizer.chat_template_content_format_for_request(chat_tools.is_some());
 
     // Step 1: Convert InputMessages to chat template JSON values
@@ -187,7 +210,10 @@ fn process_messages_prompt(
     // Step 4: the tools as the template reads them, prepared once per
     // distinct tool set and shared by every request that carries the same
     // tools.
-    let prepared_tools = chat_tools.map(prepare_tools).transpose()?;
+    let (prepared_tools, forced_calls) = chat_tools
+        .map(prepare_tools_with_calls)
+        .transpose()?
+        .unzip();
 
     // Step 5: the thinking preference the request states, or its provider
     // profile reads from the effort, as for Chat.
@@ -265,6 +291,7 @@ fn process_messages_prompt(
             generation_prompt: rendered.generation_prompt,
         },
         rendered.encoding,
+        forced_calls.flatten(),
     ))
 }
 
@@ -335,7 +362,7 @@ pub(crate) async fn count_input_tokens(
     placeholders: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
 ) -> Result<u32, CountError> {
-    let (processed, encoding) = process_messages_prompt(
+    let (mut processed, encoding, _) = process_messages_prompt(
         prompt,
         &*tokenizer,
         (!tools.is_empty()).then_some(tools),
@@ -343,7 +370,7 @@ pub(crate) async fn count_input_tokens(
         media_order,
     )
     .map_err(CountError::Render)?;
-    let encoded = chat_utils::encode_prompt_blocking(tokenizer, &processed.text, encoding)
+    let encoded = chat_utils::encode_prompt_blocking(tokenizer, &mut processed.text, encoding)
         .await
         .map_err(CountError::Encode)?;
     u32::try_from(encoded.token_ids().len()).map_err(|_| {

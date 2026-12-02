@@ -5,9 +5,12 @@ use tokio::time::timeout;
 use super::*;
 use crate::{
     annotations::ToolAnnotations,
-    core::config::{
-        test_support::sse_server, ArgMappingConfig, ResponseFormatConfig, Tool as McpTool,
-        ToolConfig,
+    core::{
+        config::{
+            test_support::sse_server, ArgMappingConfig, ResponseFormatConfig, Tool as McpTool,
+            ToolConfig,
+        },
+        session,
     },
 };
 
@@ -1375,4 +1378,145 @@ async fn every_client_names_identity_so_a_server_compressing_unasked_answers_in_
             .any(|line| line.eq_ignore_ascii_case("accept-encoding: identity")),
         "the request head names no identity coding:\n{head}"
     );
+}
+
+/// A server that answers every call. With a gate it first says that the call
+/// reached it and then waits to be released.
+struct Whoami(Option<[Arc<tokio::sync::Notify>; 2]>);
+
+impl rmcp::ServerHandler for Whoami {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+    }
+
+    async fn call_tool(
+        &self,
+        _request: CallToolRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if let Some([reached, release]) = &self.0 {
+            reached.notify_one();
+            release.notified().await;
+        }
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text("me")]).into())
+    }
+}
+
+/// Lists `whoami` under `category` for the server at `url` and pools a
+/// connection to `server`, served in memory, as the one a request made to
+/// that address. Returns a session bound to that connection and the served
+/// end, which answers while it is held.
+async fn pooled_whoami<'a>(
+    orchestrator: &'a McpOrchestrator,
+    url: &str,
+    category: ToolCategory,
+    server: Whoami,
+) -> (session::McpToolSession<'a>, impl Sized) {
+    use rmcp::ServiceExt;
+
+    orchestrator.tool_inventory().insert_entry(
+        ToolEntry::from_server_tool(url, create_test_tool("whoami")).with_category(category),
+    );
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (served, client) = tokio::join!(server.serve(server_io), ().serve(client_io));
+    let client = client.unwrap();
+    let config = sse_server("tools", url);
+    let key = PoolKey::from_config(&config, None);
+    orchestrator
+        .connection_pool
+        .get_or_create(key.clone(), config, |_, _| std::future::ready(Ok(client)))
+        .await
+        .unwrap();
+    let binding = session::McpServerBinding {
+        label: "tools".to_string(),
+        server_key: url.to_string(),
+        allowed_tools: None,
+        list_error: None,
+        pool_key: Some(key),
+    };
+    (
+        session::McpToolSession::new(orchestrator, vec![binding], "request"),
+        served.unwrap(),
+    )
+}
+
+fn whoami_call() -> ToolExecutionInput {
+    ToolExecutionInput {
+        call_id: "call".to_string(),
+        tool_name: "whoami".to_string(),
+        arguments: serde_json::json!({}),
+    }
+}
+
+/// The latency stats of a dynamic server's tools leave with its last pooled
+/// connection: three addresses called in turn through a pool of one leave
+/// the stats of the one still pooled.
+#[tokio::test]
+async fn a_dynamic_servers_latency_stats_leave_with_its_pooled_connection() {
+    let mut config = McpConfig::default();
+    config.pool.max_connections = 1;
+    let orchestrator = &McpOrchestrator::new(config).await.unwrap();
+    let urls = [
+        "http://a.example/mcp",
+        "http://b.example/mcp",
+        "http://c.example/mcp",
+    ];
+
+    for url in urls {
+        // Pooling this address evicts the one before it.
+        let (session, _served) =
+            pooled_whoami(orchestrator, url, ToolCategory::Dynamic, Whoami(None)).await;
+        let output = session.execute_tool(whoami_call()).await;
+        assert_eq!(output.error_message, None);
+    }
+
+    let held: Vec<String> = orchestrator
+        .metrics()
+        .all_tool_latencies()
+        .into_iter()
+        .map(|(tool, _)| tool.server_key().to_string())
+        .collect();
+    assert_eq!(held, [urls[2]]);
+}
+
+/// A call still in flight when its dynamic server's last pooled connection
+/// is evicted ends behind the eviction and keeps no latency stats. A tool
+/// listed as a configured server's keeps them: it has no pooled connection
+/// to leave with.
+#[tokio::test]
+async fn a_call_ending_behind_its_servers_eviction_keeps_no_latency_stats() {
+    let url = "http://slow.example/mcp";
+    for (category, kept) in [(ToolCategory::Dynamic, false), (ToolCategory::Static, true)] {
+        let mut config = McpConfig::default();
+        config.pool.max_connections = 1;
+        let orchestrator = &McpOrchestrator::new(config).await.unwrap();
+        let gate = [(); 2].map(|()| Arc::new(tokio::sync::Notify::new()));
+        let [reached, release] = &gate;
+        let (session, _served) =
+            pooled_whoami(orchestrator, url, category, Whoami(Some(gate.clone()))).await;
+
+        let evict = async {
+            timeout(Duration::from_secs(10), reached.notified())
+                .await
+                .expect("the call reached its server");
+            // A second address takes the one place of the pool.
+            let other = "http://other.example/mcp";
+            let pooled = pooled_whoami(orchestrator, other, category, Whoami(None)).await;
+            assert!(!orchestrator
+                .tool_inventory()
+                .has_tool_qualified(url, "whoami"));
+            release.notify_one();
+            pooled
+        };
+        let (_output, _other) = tokio::join!(session.execute_tool(whoami_call()), evict);
+
+        let stats = orchestrator
+            .metrics()
+            .tool_latency(&QualifiedToolName::new(url, "whoami"));
+        assert_eq!(stats.is_some(), kept, "{category:?}");
+    }
 }

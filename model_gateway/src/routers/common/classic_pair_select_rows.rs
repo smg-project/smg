@@ -32,10 +32,10 @@
 //!   cargo test -p smg --lib routers::common::classic_pair_select_rows -- --ignored --nocapture
 //! ```
 //!
-//! That filter also runs this module's five child recorders
+//! That filter also runs this module's six child recorders
 //! ([`classic_pair_bound_rows`], [`classic_pair_runtime_rows`],
 //! [`classic_pair_named_rows`], [`classic_pair_sticky_rows`],
-//! [`classic_sticky_families_rows`]), each of
+//! [`classic_sticky_families_rows`], [`classic_ruled_turn_rows`]), each of
 //! which writes a sheet of its own beside this one: the rows of the first
 //! three draw nothing. A row of the second is placed
 //! on the wire that carries one runtime's request, and names the runtime of
@@ -45,7 +45,9 @@
 //! fourth is a list of steps under the sticky routing-key override, in a
 //! shape of its own. A row of the fifth is such a list where one key comes
 //! as a single request, as a token count and as a pair, over a pool of
-//! single workers beside the two.
+//! single workers beside the two. A row of the sixth is one round of
+//! single requests under round robin, some under a rule of their own,
+//! placed again and again over a pool of single workers alone.
 //!
 //! A sequence row is recorded twenty times from fresh pools and fresh
 //! policies and must come out the same each time; a drawn row records how
@@ -418,6 +420,7 @@ impl Bed {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             ));
         };
         let mut answer = None;
@@ -437,6 +440,7 @@ impl Bed {
                     Some(capacity),
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 answer = Some(self.answer(&placed));
                 match placed {
@@ -1079,3 +1083,7 @@ mod classic_pair_sticky_rows;
 /// The rows of one key that comes as a single request, as a token count
 /// and as a pair under that override, on a sheet of their own.
 mod classic_sticky_families_rows;
+
+/// The rows of round robin's turns under a request's own rule, placed by
+/// the selection of one worker, on a sheet of their own.
+mod classic_ruled_turn_rows;

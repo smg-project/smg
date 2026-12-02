@@ -3075,3 +3075,44 @@ fn a_purge_beside_splits_by_another_tenant_leaves_the_purged_nothing_counted() {
         "what each tree still counts for the purged tenant"
     );
 }
+
+/// The two root rows of a tenant are ensure-present: a new tenant takes both, and a tenant that
+/// holds them writes neither again, by the plain insert and by the fused match and insert.
+#[test]
+fn test_present_tenant_writes_no_root_row() {
+    let written = || crate::common::TENANT_ROW_WRITES.with(|writes| writes.get());
+    let tree = TokenTree::new();
+    let tokens: Vec<TokenId> = (0..1024).collect();
+    let before = written();
+
+    tree.insert_tokens(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "a new tenant takes its two root rows"
+    );
+    tree.insert_tokens(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the plain insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(&tokens, "row-count-tenant-a");
+    assert_eq!(
+        written() - before,
+        2,
+        "the fused insert of a present tenant writes no row"
+    );
+    tree.match_and_insert(&tokens, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "the fused insert of a new tenant takes its two rows"
+    );
+    tree.insert_tokens(&tokens, "row-count-tenant-b");
+    assert_eq!(
+        written() - before,
+        4,
+        "a tenant the fused insert entered writes no row again"
+    );
+}

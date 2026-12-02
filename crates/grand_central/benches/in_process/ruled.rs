@@ -12,7 +12,22 @@
 //! decides again among the workers it takes. What that costs a request is
 //! this entry's count less the `place` entry's. A first decision that
 //! names the rule's workers is taken at once, and asks the rule of no
-//! list.
+//! list. A single request under a picker that takes turns is the
+//! exception: its rule is asked of its list ahead of its first decision.
+//! So is one under `passthrough`: the rule is asked on of the list in its
+//! order behind the pick it refused, as far as the last worker, which is
+//! the request's place, and no decision is made again.
+//!
+//! `--entry place_but_first`: the one call asked with a rule that refuses
+//! the first worker of each list and no other. Under a picker that takes
+//! turns a single request's rule is asked of its list ahead of its first
+//! ask, and the request is picked among the workers the rule takes: each
+//! of them is read once. What a rule that refuses one worker costs such a
+//! request is this entry's count less the `place` entry's. Under a picker
+//! that keeps no order the rule is asked of the pick, and of the list
+//! where the pick is the worker it refuses. Under `passthrough` the pick
+//! is the list's first worker: the rule is asked of it and of the next
+//! one, which is the request's place.
 //!
 //! A single request's cell, a pair's and an encode request's take both
 //! entries. An encode request's rule is its pair's: it is asked of the
@@ -51,10 +66,18 @@ pub(super) const HELD: &str = "place_held";
 /// every prefill behind the first, and no decode.
 pub(super) const ALONE: &str = "place_alone";
 
+/// The word of `--entry` that asks the one call with a rule that refuses
+/// the first worker of each list and no other.
+pub(super) const BUT_FIRST: &str = "place_but_first";
+
 /// Whether `entry` asks the one call with a route's rule stated.
 pub(super) fn names(entry: &str) -> bool {
-    matches!(entry, ENTRY | HELD | ALONE)
+    matches!(entry, ENTRY | HELD | ALONE | BUT_FIRST)
 }
+
+/// Whether this run's rule refuses each list's first worker alone
+/// ([`BUT_FIRST`]).
+static FIRST_OUT: AtomicBool = AtomicBool::new(false);
 
 /// Whether this run's rule takes the prefills behind the first alone
 /// ([`ALONE`]).
@@ -76,14 +99,16 @@ pub(super) fn stated(run: &Run) -> bool {
         LAST.get_or_init(|| format!("-{:04}:8000", run.workers - 1));
     }
     PREFILLS.store(run.entry == ALONE, Ordering::Relaxed);
+    FIRST_OUT.store(run.entry == BUT_FIRST, Ordering::Relaxed);
     STATED.store(stated, Ordering::Relaxed);
     stated
 }
 
 /// The route's rule a request states: the run's where its run states one,
 /// and none otherwise. It admits every worker, under [`HELD`] the last
-/// worker of each list alone, and under [`ALONE`] every prefill behind
-/// its list's first and no decode.
+/// worker of each list alone, under [`BUT_FIRST`] every worker but each
+/// list's first, and under [`ALONE`] every prefill behind its list's first
+/// and no decode.
 pub(super) fn admits(stated: bool) -> Option<WorkerRule<'static>> {
     let every: WorkerRule<'static> = &|_| true;
     let last: WorkerRule<'static> = &|worker: &dyn Worker| {
@@ -94,8 +119,12 @@ pub(super) fn admits(stated: bool) -> Option<WorkerRule<'static>> {
         let url = worker.url();
         url.starts_with("http://prefill-") && !url.ends_with("-0000:8000")
     };
+    let but_first: WorkerRule<'static> =
+        &|worker: &dyn Worker| !worker.url().ends_with("-0000:8000");
     stated.then(|| {
-        if PREFILLS.load(Ordering::Relaxed) {
+        if FIRST_OUT.load(Ordering::Relaxed) {
+            but_first
+        } else if PREFILLS.load(Ordering::Relaxed) {
             behind
         } else if LAST.get().is_some() {
             last
@@ -107,7 +136,9 @@ pub(super) fn admits(stated: bool) -> Option<WorkerRule<'static>> {
 
 /// The result line's word for a run that states a rule.
 pub(super) fn word() -> Option<&'static str> {
-    let word = if PREFILLS.load(Ordering::Relaxed) {
+    let word = if FIRST_OUT.load(Ordering::Relaxed) {
+        " entry=place_but_first"
+    } else if PREFILLS.load(Ordering::Relaxed) {
         " entry=place_alone"
     } else if LAST.get().is_some() {
         " entry=place_held"

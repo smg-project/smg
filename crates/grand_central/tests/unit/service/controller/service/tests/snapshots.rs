@@ -133,6 +133,10 @@ async fn a_replica_that_does_not_lead_serves_no_snapshot() {
     let (_elector, _standing, control) = sourced(false);
     for request in [
         snapshot(&[Slice::Workers, Slice::Spec]),
+        // The gateways are a leader's own: a standby holds no session.
+        snapshot(&[Slice::Gateways]),
+        // A standby fills KV tables of its own, and tells no sum of them.
+        snapshot(&[Slice::KvIndex]),
         // A request no leader serves either: the lead is read first.
         from("operator-a", proto::SnapshotRequest::default()),
     ] {
@@ -169,15 +173,15 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
         "{}",
         refused.message()
     );
-    let health = control
-        .get_snapshot(snapshot(&[Slice::Workers, Slice::Health]))
+    let sessions = control
+        .get_snapshot(snapshot(&[Slice::Workers, Slice::Sessions]))
         .await
         .expect_err("refused");
     assert_eq!(
-        (health.code(), health.message()),
+        (sessions.code(), sessions.message()),
         (
             Code::Unimplemented,
-            "slices: this build does not serve SLICE_HEALTH: it serves SLICE_WORKERS, SLICE_SPEC"
+            "slices: this build does not serve SLICE_SESSIONS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
         )
     );
     let plain = proto::SnapshotRequest {
@@ -238,11 +242,11 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
         )
     );
     // A request refused by its field is refused by it, with no place.
-    let health = control
-        .get_snapshot(snapshot(&[Slice::Health]))
+    let sessions = control
+        .get_snapshot(snapshot(&[Slice::Sessions]))
         .await
         .expect_err("refused");
-    assert_eq!(health.code(), Code::Unimplemented);
+    assert_eq!(sessions.code(), Code::Unimplemented);
     // So is the spec slice of a controller with no spec source: the
     // source is read ahead of the turn.
     let spec = control
@@ -651,4 +655,232 @@ async fn a_snapshot_tells_a_rows_age_at_the_call() {
         (least..=most).contains(&age),
         "an age of {age} ms, outside {least} to {most} ms"
     );
+}
+
+/// The leader serves the health and the loads of the rows its door
+/// registered, each under its worker row's id. A worker made ready and
+/// under an overload verdict reads both bits, as a decision reads its
+/// object. The load monitor holds no report here: no sample is told.
+#[tokio::test]
+async fn the_leader_serves_the_health_and_the_loads_of_its_rows() {
+    use proto::snapshot_request::Slice;
+
+    use crate::engine::view::WorkerId;
+
+    let (mut elector, _standing, service) = service_alone(&[Scope::Control]);
+    elector.lead_at(Instant::now());
+    service.shared.store.set_term(1);
+    let spec = proto::WorkerSpec {
+        url: "grpc://10.0.0.5:8000".to_owned(),
+        wire: proto::WireMode::Grpc as i32,
+        role: proto::Role::Single as i32,
+        models: vec!["model-a".to_owned()],
+        ..Default::default()
+    };
+    let request = proto::RegisterWorkerRequest {
+        spec: Some(spec),
+        ..Default::default()
+    };
+    service
+        .register_worker(from("operator-a", request))
+        .await
+        .expect("registered");
+    let slices = [Slice::Workers, Slice::Health, Slice::Loads];
+    let registered = service
+        .get_snapshot(snapshot(&slices))
+        .await
+        .expect("served")
+        .into_inner();
+    let [row] = registered.workers.as_slice() else {
+        panic!("one row: {:?}", registered.workers);
+    };
+    let [health] = registered.health.as_slice() else {
+        panic!("one health row: {:?}", registered.health);
+    };
+    assert_eq!(
+        (health.worker_id, health.health, health.vetoing_gateways),
+        (row.id, 0, 0),
+        "registered and not ready"
+    );
+    assert!(registered.loads.is_empty() && !registered.truncated);
+
+    let shared = &service.shared;
+    shared
+        .objects
+        .connect_row(&shared.store, WorkerId(row.id), row.revision);
+    let object = shared.objects.registry().get_by_url(&row.url);
+    assert!(object.expect("an object").set_overloaded(true));
+    let judged = service
+        .get_snapshot(snapshot(&[Slice::Health]))
+        .await
+        .expect("served")
+        .into_inner();
+    let [health] = judged.health.as_slice() else {
+        panic!("one health row: {:?}", judged.health);
+    };
+    let bits = proto::HealthFlag::Healthy as u32 | proto::HealthFlag::Overloaded as u32;
+    assert_eq!((health.worker_id, health.health), (row.id, bits));
+    assert!(judged.workers.is_empty() && judged.loads.is_empty());
+}
+
+/// The leader serves the leases in flight on its store's files: a lease
+/// a decision of its term issued, under the name its presence table holds
+/// of the lease's gateway. The slices that are not asked stay empty.
+#[tokio::test]
+async fn the_leader_serves_the_leases_in_flight() {
+    use proto::snapshot_request::Slice;
+
+    use crate::{
+        engine::view::WorkerId,
+        service::controller::principal::gateway_id,
+        store::{LeaseRecord, LeaseState, PickRecord},
+        tracking::lease::Lease,
+    };
+
+    let (mut elector, _standing, service) = service_alone(&[Scope::Control]);
+    let now = Instant::now();
+    elector.lead_at(now);
+    let shared = &service.shared;
+    shared.store.set_term(1);
+    let gateway = gateway_id("gateway-a");
+    let _seat = shared
+        .gateways
+        .welcome(gateway, "gateway-a", 1, now)
+        .expect("the table takes the Hello");
+    let record = LeaseRecord {
+        lease: Lease::default(),
+        gateway,
+        request: 7,
+        target: WorkerId(5),
+        picked: PickRecord::default(),
+        decode: None,
+        untold: false,
+        term: 1,
+        issued_at: now,
+        dispatch_deadline: now + Duration::from_secs(5),
+        state: LeaseState::ISSUED,
+    };
+    let issued = shared.store.issue_decided(record, |_| ());
+    let lease = issued.expect("minted under the term");
+    let answer = service
+        .get_snapshot(snapshot(&[Slice::Leases]))
+        .await
+        .expect("served")
+        .into_inner();
+    let [row] = answer.leases.as_slice() else {
+        panic!("one row: {:?}", answer.leases);
+    };
+    assert_eq!(
+        (row.gateway_id.as_str(), row.worker_id, row.dispatched),
+        ("gateway-a", 5, false)
+    );
+    let told = row.lease.as_ref().map(|told| (told.id, told.term));
+    assert_eq!(told, Some((lease.id.0, 1)));
+    assert_eq!(row.request_id, 7_u64.to_be_bytes());
+    assert!(answer.workers.is_empty() && answer.health.is_empty() && !answer.truncated);
+}
+
+/// The leader serves the gateways it holds, by name: each under the
+/// protocol and the zone its `Hello` said, with the decide streams it
+/// holds open. A `Hello` that states no locality leaves the zone empty.
+/// The slices that are not asked stay empty.
+#[tokio::test]
+async fn the_leader_serves_the_gateways_it_holds() {
+    use proto::snapshot_request::Slice;
+
+    use crate::service::controller::principal::gateway_id;
+
+    let (mut elector, _standing, service) = service_alone(&[Scope::Control]);
+    let now = Instant::now();
+    elector.lead_at(now);
+    let shared = &service.shared;
+    shared.store.set_term(1);
+    let (zoned, plain) = (gateway_id("gateway-a"), gateway_id("gateway-b"));
+    let locality = proto::Locality {
+        zone: "zone-1".to_owned(),
+        ..proto::Locality::default()
+    };
+    let _seat = shared
+        .welcome_hello(zoned, "gateway-a", (3, Some(&locality)), 1, now)
+        .expect("the table takes the Hello");
+    let _other = shared
+        .welcome_hello(plain, "gateway-b", (2, None), 1, now)
+        .expect("the table takes the Hello");
+    let _open = shared.streams.opened(zoned);
+    let answer = service
+        .get_snapshot(snapshot(&[Slice::Gateways]))
+        .await
+        .expect("served")
+        .into_inner();
+    let row = |name: &str, streams: u32, zone: &str, protocol: u32| proto::GatewayRow {
+        gateway_id: name.to_owned(),
+        acknowledged_generation: 0,
+        decide_streams: streams,
+        leases: 0,
+        zone: zone.to_owned(),
+        idle_ms: 0,
+        protocol,
+    };
+    assert_eq!(
+        answer.gateways,
+        [row("gateway-a", 1, "zone-1", 3), row("gateway-b", 0, "", 2)]
+    );
+    assert!(answer.workers.is_empty() && answer.leases.is_empty() && !answer.truncated);
+}
+
+/// The leader serves its cache index's summary: the blocks its workers'
+/// cache events wrote, the rows that write them, and the rows heard from.
+/// The slices that are not asked stay empty.
+#[tokio::test]
+async fn the_leader_serves_its_cache_indexs_summary() {
+    use proto::snapshot_request::Slice;
+    use smg_worker::kv_events::port::BatchOutcome;
+
+    use crate::{
+        store::{Registrant, Signals, WorkerFacts},
+        worker_host::tests::stored_chain,
+    };
+
+    let (mut elector, _standing, service) = service_alone(&[Scope::Control]);
+    elector.lead_at(Instant::now());
+    let shared = &service.shared;
+    shared.store.set_term(1);
+    let asking = |key: &str| {
+        let signals = Signals {
+            events: true,
+            ..Signals::default()
+        };
+        let facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            models: vec!["model-a".to_owned()],
+            dp_size: 1,
+            signals,
+            ..WorkerFacts::default()
+        };
+        let written = shared
+            .objects
+            .upsert(&shared.store, facts, Registrant::Control);
+        written.expect("the store takes the write").id()
+    };
+    let heard = asking("grpc://10.0.0.5:8000");
+    let _quiet = asking("grpc://10.0.0.6:8000");
+    let tables = shared.objects.kv_tables().expect("the replica's tables");
+    let stored = stored_chain(&tables, heard, 1, &[1, 2]);
+    assert_eq!(stored, BatchOutcome::Applied);
+    let answer = service
+        .get_snapshot(snapshot(&[Slice::KvIndex]))
+        .await
+        .expect("served")
+        .into_inner();
+    let summed = proto::KvIndexSummary {
+        blocks: 2,
+        workers: 2,
+        ranks_live: 1,
+        ranks_resyncing: 0,
+        models: 1,
+    };
+    assert_eq!(answer.kv_index, Some(summed));
+    assert!(answer.workers.is_empty() && answer.gateways.is_empty() && !answer.truncated);
 }

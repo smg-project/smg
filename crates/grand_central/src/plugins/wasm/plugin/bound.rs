@@ -37,7 +37,7 @@ use crate::{
         framework::{self, DecisionScope, TieBand},
         view::{Candidate, Phase, PoolFacts, RequestFacts},
     },
-    plugins::shared::{BoundPlugin, Budget, Fallback, HalfOpen},
+    plugins::shared::{BoundPlugin, Budget, Fallback, HalfOpen, Loaded},
     tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
     Draw,
 };
@@ -214,6 +214,25 @@ impl Binder {
     }
 }
 
+/// The plugin as a stage catalog takes it: a document names it by the name
+/// its row gave it, and each engine build takes one binder of it.
+impl Loaded for Plugin {
+    type Bound = PluginBinding;
+
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn observes(&self) -> EventSet {
+        Plugin::observes(self)
+    }
+
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<PluginBinding>> {
+        let binder = self.binder();
+        Box::new(move || binder.bind())
+    }
+}
+
 /// A plugin bound to one profile: the three stage adapters of a profile
 /// share it, so one decision constructs one `decision` resource per phase
 /// whichever stages the profile asks of the plugin.
@@ -310,7 +329,7 @@ impl PluginBinding {
             if plugin.emptied.get_or_default().get() {
                 // An earlier open or call of this decision dropped the
                 // instance: the plugin's part in the decision is over, and
-                // the close rebuilds the slot under the full init frame.
+                // the slot is the close's to rebuild.
                 open.bypass = true;
                 return;
             }
@@ -322,7 +341,7 @@ impl PluginBinding {
         }
         if guard.is_none() {
             // A cold slot: `init` runs under what the decision has left (a
-            // slot still empty at the close is rebuilt under the full frame).
+            // slot still empty at the close is the close's to rebuild).
             // The budget is wall time here as in a call: the instantiation is
             // charged the larger of its fuel at the calibration and its
             // elapsed time, however it ends. Its own time has two ends like
@@ -368,8 +387,8 @@ impl PluginBinding {
                     // never fires before the remainder has passed). The
                     // decision's budget is spent (the charge drew the whole
                     // remainder, so no later open of the decision runs on it
-                    // again), the slot stays cold for the close to rebuild
-                    // under the full frame, and the breaker, which judges
+                    // again), the slot stays cold for the close, which rebuilds
+                    // it by its own rule, and the breaker, which judges
                     // `init` under its own frame, is untouched. The plugin's
                     // sample takes the time of this `init` as of any other:
                     // a charge that reached the remainder, so one long on the
@@ -550,6 +569,17 @@ impl PluginBinding {
             last = plugin.note_close(decision, on_thread.budget());
         }
         walk.returned = true;
+        let emptied = plugin.emptied.get_or_default().replace(false);
+        // A shadow profile's run is only counted, and its request waits
+        // behind this close ([`framework::ShadowRun`]). So the rebuild below
+        // runs there only where the decision still holds `init`'s whole
+        // frame, taken here: another plugin's close of the decision reads
+        // what this one left. A slot left cold is the next decision's that
+        // asks the plugin, which instantiates it under its own remainder as
+        // a thread's first does.
+        let rebuilds = emptied
+            && (!framework::ShadowRun::on_this_thread()
+                || on_thread.budget().take_whole(INIT_FRAME_MICROS));
         drop(on_thread);
         // A slot this decision emptied (a call interrupted or trapped, an
         // answer outside the contract, a destructor that ran out) is rebuilt
@@ -559,7 +589,7 @@ impl PluginBinding {
         // bypassed. Another open of this decision still holding a resource of
         // the dropped store (one plugin, two binding profiles) finds the
         // generation changed.
-        if plugin.emptied.get_or_default().replace(false) {
+        if rebuilds {
             let now = plugin.runtime.now_micros();
             if !plugin.breaker.is_open(now) {
                 let mut guard = plugin.slot().borrow_mut();
@@ -870,6 +900,12 @@ impl DecisionScope for PluginBinding {
 
     fn close(&self) {
         PluginBinding::close(self);
+    }
+
+    /// The plugin's own frame, or the default one where its row states
+    /// none: what one stage call of a decision runs to at the longest.
+    fn frame_micros(&self) -> u32 {
+        self.plugin.frame.frame_micros(u32::MAX)
     }
 }
 

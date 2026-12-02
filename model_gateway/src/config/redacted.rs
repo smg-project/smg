@@ -114,6 +114,7 @@ const PLAIN: &[&str] = &[
     "priority_scheduler_tenant_metric_top_n",
     "tenant_rate_limit_enabled",
     "tenant_rate_limit_config",
+    "tenant_token_metrics_enabled",
     "cors_allowed_origins",
     "retry",
     "circuit_breaker",
@@ -138,6 +139,7 @@ const PLAIN: &[&str] = &[
     "storage_hook_wasm_path",
     "grand_central",
     "policy_spec_path",
+    "grand_central_address",
 ];
 
 /// The fields `redacted` rewrites before they leave, as the classification

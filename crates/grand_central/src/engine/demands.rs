@@ -4,7 +4,10 @@
 //! ([`DemandFacts`]). The door keeps the demands before any stage runs, in
 //! the pass that keeps its gateway's wires: a row that fails one is no
 //! candidate, and no stage, no rule and no plugin is shown it. No document
-//! writes a filter for a demand, so none can leave one out.
+//! writes a filter for a demand, so none can leave one out. A route's own
+//! rule is its caller's and stands outside the door: the call that places
+//! a request in a host's own process may ask it of a worker that fails a
+//! demand (`PlaceRequest::admits`).
 //!
 //! A worker's facts are stated by its registration. Whether it takes images
 //! is the bit its row carries

@@ -499,7 +499,7 @@ fn the_decode_decided_again_reads_the_snapshot_of_its_own_call() {
     let again = guard.decide_decode_under(&call, now).expect("a decision");
     assert!(again.pick().is_some());
     assert_eq!(read_of(&sides), stepped_side(Phase::Decode, 3, 500.0));
-    let asked = |list: &PublishedList| sides.engine.members_of(list.lent()).signal.get().is_some();
+    let asked = |list: &PublishedList| sides.engine.members_of(list.lent()).ahead.get().is_some();
     let asked = anew.members.each_ref().map(asked);
     assert_eq!(
         asked,

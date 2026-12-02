@@ -20,8 +20,8 @@ pub use local::{
     UpdateRemainingPoliciesStep, UpdateWorkerPropertiesStep,
 };
 use local::{
-    CheckLocalWorkerStep, DiscoverZmqLabelsStep, EnsureHarmonyEncodingStep, SubmitTokenizerJobStep,
-    CHECK_LOCAL_WORKER_STEP, ZMQ_LABELS_STEP,
+    CheckLocalWorkerStep, DiscoverZmqLabelsStep, SubmitTokenizerJobStep, CHECK_LOCAL_WORKER_STEP,
+    ZMQ_LABELS_STEP,
 };
 use openai_protocol::worker::WorkerSpec;
 pub use shared::{
@@ -32,8 +32,7 @@ use shared::{ACTIVATE_WORKERS_STEP, REGISTER_WORKERS_STEP};
 use smg_worker::{
     jobs::WorkerJobAsker,
     workflow::{
-        startup_attempts, worker_registration_workflow, RegistrationGates,
-        CREATE_LOCAL_WORKER_STEP, DISCOVER_DP_STEP,
+        worker_registration_workflow, RegistrationGates, CREATE_LOCAL_WORKER_STEP, DISCOVER_DP_STEP,
     },
 };
 use wfaas::{BackoffStrategy, FailureAction, RetryPolicy, StepDefinition, WorkflowDefinition};
@@ -68,8 +67,6 @@ use crate::{
 ///       |                               |
 ///  check_local_worker                   |
 ///       |                               |
-///  ensure_harmony_encoding              |
-///  (gRPC gpt-oss only)                  |
 ///       +---------------+---------------+
 ///                        |
 ///                 register_workers  (shared)
@@ -84,9 +81,6 @@ pub fn create_worker_registration_workflow(
 ) -> WorkflowDefinition<WorkerWorkflowData> {
     let settings = router_config.registration_settings();
     let startup_delay = Duration::from_secs(settings.startup_delay_secs);
-    // The steps that poll a starting engine share one attempt budget, which
-    // the worker crate derives from the startup timings.
-    let max_attempts = startup_attempts(&settings);
 
     // Step 0: Classify worker type (Local vs External). This is the entry step,
     // so it carries the one-time startup grace period: leave the engine alone
@@ -146,26 +140,6 @@ pub fn create_worker_registration_workflow(
         .depends_on(&[DISCOVER_DP_STEP]),
     )
     .add_step(check_local_worker)
-    // Step 3b (local): gRPC gpt-oss workers need the Harmony encoding; load
-    // it before registration so an unavailable vocab fails this worker
-    // instead of panicking the gateway or erroring at first request.
-    .add_step(
-        StepDefinition::new(
-            "ensure_harmony_encoding",
-            "Ensure Harmony Encoding",
-            Arc::new(EnsureHarmonyEncodingStep),
-        )
-        .with_retry(RetryPolicy {
-            max_attempts,
-            backoff: BackoffStrategy::Exponential {
-                base: Duration::from_secs(1),
-                max: Duration::from_secs(10),
-            },
-        })
-        .with_timeout(Duration::from_secs(30))
-        .with_failure_action(FailureAction::FailWorkflow)
-        .depends_on(&[CHECK_LOCAL_WORKER_STEP]),
-    )
     // === EXTERNAL BRANCH ===
     // Step 1 (external): Discover models from /v1/models
     .add_step(
@@ -206,11 +180,7 @@ pub fn create_worker_registration_workflow(
         )
         .with_timeout(Duration::from_secs(5))
         .with_failure_action(FailureAction::FailWorkflow)
-        .depends_on(&[
-            CHECK_LOCAL_WORKER_STEP,
-            "ensure_harmony_encoding",
-            "create_external_workers",
-        ]),
+        .depends_on(&[CHECK_LOCAL_WORKER_STEP, "create_external_workers"]),
     )
     // Step 5a: Submit tokenizer job (local only)
     .add_step(

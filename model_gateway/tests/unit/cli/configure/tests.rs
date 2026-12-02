@@ -16,7 +16,7 @@ use super::{
     super::{url_port::CommandLine, Cli, CliArgs, Commands},
     PolicySpecPrint,
 };
-use crate::config::{RouterConfig, RoutingMode};
+use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
 
 /// The urls of a side that the binary reads ahead of clap, each with its
 /// bootstrap port.
@@ -135,6 +135,69 @@ fn the_banner_names_the_document_where_one_decides() {
         let (args, ..) = parsed(&argv).expect("the binary takes the line");
         assert_eq!(args.policy_line(), line, "{flags:?}");
     }
+}
+
+/// `--grand-central-address` reaches the router configuration as it was
+/// typed, and a line without it puts the gateway under no controller. The
+/// binary refuses the address beside the switch off and beside a worker
+/// URL, each under the address's own field.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_controllers_address_reaches_the_router_configuration() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let config = router_config(&line(&under)).expect("the binary takes the line");
+    assert_eq!(
+        config.grand_central_address.as_deref(),
+        Some("controller:30100")
+    );
+    let config = router_config(&line(&under[..2])).expect("the binary takes the line");
+    assert_eq!(config.grand_central_address, None);
+
+    let off = router_config(&line(&under[2..])).expect_err("the switch is off");
+    assert!(
+        off.contains("grand_central_address") && off.contains("--grand-central on"),
+        "{off}"
+    );
+    let listed = [&under[..], &["--worker-urls", "http://worker:8000"]].concat();
+    let listed = router_config(&line(&listed)).expect_err("a worker URL beside the address");
+    assert!(
+        listed.contains("grand_central_address") && listed.contains("--worker-urls"),
+        "{listed}"
+    );
+}
+
+/// A line that states the address and none of the settings the address's
+/// warning watches is warned of nothing: the command line's own default of
+/// each watched setting is the configuration's. The warning compares with
+/// the configuration's defaults, so a flag whose default moved away from
+/// them would be named at every start under an address, though nobody
+/// typed it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_line_that_states_the_address_alone_is_warned_of_no_setting() {
+    let argv = [
+        "smg",
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let config = router_config(&argv.map(str::to_owned)).expect("the binary takes the line");
+    assert_eq!(
+        ConfigValidator::grand_central_address_scope_warning(&config),
+        None
+    );
 }
 
 /// Holds the routing part of a command line to the document its whole
@@ -256,10 +319,10 @@ const OTHERS: &[(&str, Verdict)] = &[
 
 /// The items whose document names a stage this build of the controller does
 /// not run yet, with the controller's word for it: the list of its own
-/// corpus test.
+/// corpus test. The one item sets the uncached credit beside a hash index.
 const NOT_IN_BUILD: &[(&str, &str)] = &[(
     "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity decay",
+    "the prefix-affinity uncached credit",
 )];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
@@ -375,9 +438,6 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
 enum Fate {
     /// Its value lands in the document, and the controller runs it.
     Lands,
-    /// Its value lands in the document, and this build's controller does
-    /// not run that part yet: the controller's word for the part.
-    Deferred(&'static str),
     /// It is refused, this setting named.
     Refused(&'static str),
     /// The document is the same with it and without, and why.
@@ -403,15 +463,6 @@ const fn lands(
         context,
         values,
         fate: Fate::Lands,
-    }
-}
-
-const fn deferred(flag: &'static str, values: &'static [&'static str], word: &'static str) -> Row {
-    Row {
-        flag,
-        context: &[],
-        values,
-        fate: Fate::Deferred(word),
     }
 }
 
@@ -498,11 +549,7 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("balance-abs-threshold", &[], &["32"]),
     lands("balance-rel-threshold", &[], &["1.1"]),
     lands("balance-prefix-margin-tokens", &[], &["1024"]),
-    deferred(
-        "balance-uncached-credit",
-        &[],
-        "the prefix-affinity uncached credit",
-    ),
+    lands("balance-uncached-credit", &[], &[]),
     lands("bucket-adjust-interval-secs", BUCKET, &["10"]),
     lands("balance-token-usage-threshold", &[], &["0.3"]),
     lands("overload-token-usage-threshold", &[], &["0.9"]),
@@ -516,23 +563,15 @@ const ROUTING_FLAGS: &[Row] = &[
     kept("worker-overload-waiting-requests", &[], &["32"], THRESHOLDS),
     kept("worker-overload-token-usage", &[], &["0.9"], THRESHOLDS),
     lands("worker-overload-shed", &[], &[]),
-    deferred("overlap-decay", &["0.5"], "the prefix-affinity decay"),
-    deferred(
-        "selection-temperature",
-        &["0.05"],
-        "the best-with-temperature picker",
-    ),
+    lands("overlap-decay", &[], &["0.5"]),
+    lands("selection-temperature", &[], &["0.05"]),
     kept(
         "selection-policy",
         &[],
         &["cache-aware-default"],
         "the one selection policy is the default, and the preset decides as it does",
     ),
-    deferred(
-        "selection-accounting-ttl-ms",
-        &["200"],
-        "the prefix-affinity accounting",
-    ),
+    lands("selection-accounting-ttl-ms", &[], &["200"]),
     lands("eviction-interval", &[], &["60"]),
     lands("max-tree-size", &[], &["1024"]),
     lands("block-size", &[], &["256"]),
@@ -579,6 +618,12 @@ const ROUTING_FLAGS: &[Row] = &[
         &[],
         &["on"],
         "it chooses who runs the policy document and leaves the flags' meaning alone",
+    ),
+    kept(
+        "grand-central-address",
+        &["--grand-central", "on"],
+        &["controller:30100"],
+        "it names the controller that supplies the workers and moves none of the document",
     ),
     kept(
         "print-policy-spec",
@@ -642,13 +687,6 @@ impl Row {
                 .validate()
                 .map(drop)
                 .map_err(|word| format!("the controller refuses its document: {word}")),
-            Fate::Deferred(word) => match landed(&with, &without)?.validate() {
-                Err(SpecError::NotInBuild { what, .. }) if what == word => Ok(()),
-                Ok(_) => Err(format!(
-                    "the controller runs its document, and it is listed as deferred: {word}"
-                )),
-                Err(other) => Err(format!("the controller refuses its document: {other}")),
-            },
             Fate::Refused(setting) => match &with {
                 Err(RoutingSettingsError::UnsupportedSetting { setting: named, .. })
                     if *named == setting =>
@@ -781,21 +819,30 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
         "{bucket:?}"
     );
 
-    // A document this build's controller does not run yet: it prints, with
-    // the controller's word for the part.
-    let decayed = printed(&["smg", "--overlap-decay", "0.5", "--print-policy-spec"]);
+    // A document this build's controller does not run yet, the uncached
+    // credit beside a hash index: it prints, with the controller's word
+    // for the part.
+    let credited = printed(&[
+        "smg",
+        "--cache-index",
+        "hash",
+        "--cache-boundaries",
+        "512,2048",
+        "--balance-uncached-credit",
+        "--print-policy-spec",
+    ]);
     assert_ne!(
-        read_back(&decayed),
+        read_back(&credited),
         PolicySpec::preset("cache_aware").expect("a preset")
     );
     assert!(
-        decayed
+        credited
             .refusal()
             .is_some_and(|sentence| is_one_sentence_headed(
                 sentence,
                 "profiles.cache_aware.score[1].prefix-affinity: "
             )),
-        "{decayed:?}"
+        "{credited:?}"
     );
 }
 

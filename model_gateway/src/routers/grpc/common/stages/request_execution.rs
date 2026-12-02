@@ -3335,6 +3335,49 @@ pub(crate) fn prefill_silence_response(
     response
 }
 
+/// How late the timer of a side's silence bound may be polled before the
+/// round it ended is void (see [`void_round`]).
+const LATE_POLL_TOLERANCE: Duration = Duration::from_millis(250);
+
+/// Until when a side waits on, unjudged, when the timer of its silence
+/// bound was polled later than `deadline` by more than
+/// [`LATE_POLL_TOLERANCE`]: the router itself did not run across the
+/// deadline, so the round says nothing about the worker, whose answer may
+/// sit unread. Nothing is judged and nothing is charged: the side waits on
+/// for the lateness, where an answer that sat unread ends the wait at once.
+/// `voided` is what the void rounds of this wait have added so far: they add
+/// up to one `bound` at most, so a worker that is silent gets its verdict
+/// at most one `bound` later, however late the router's timers stay. `None`
+/// when the timer was polled on time, or the wait has spent that `bound`:
+/// the round is judged. The clock is read behind an elapsed timer alone; a
+/// void round is told in one DEBUG line with the request, the worker and
+/// the lateness.
+pub(crate) fn void_round(
+    deadline: Instant,
+    bound: Duration,
+    voided: &mut Duration,
+    worker: &Arc<dyn Worker>,
+    request_id: &str,
+) -> Option<Instant> {
+    let now = Instant::now();
+    let late = now.saturating_duration_since(deadline);
+    if late <= LATE_POLL_TOLERANCE {
+        return None;
+    }
+    let more = late.min(bound.saturating_sub(*voided));
+    if more.is_zero() {
+        return None;
+    }
+    *voided += more;
+    debug!(
+        request_id = %request_id,
+        worker = worker.redacted_url(),
+        late_ms = u64::try_from(late.as_millis()).unwrap_or(u64::MAX),
+        "a silence round is void: its timer was polled late"
+    );
+    Some(now + more)
+}
+
 /// One check of a prefill side past its deadline, in `phase`: how much
 /// longer it waits (see [`liveness::prefill_side_reprieve`]), or the
 /// verdict that takes its place. Once its worker has answered nothing
@@ -3403,7 +3446,8 @@ fn judge_prefill_side(
 /// request's other encode sends alive past the request (see
 /// [`supervise_encode_sends`]). The first-response phase races the watch
 /// again ([`first_prefill_response_within`], through its own
-/// [`PrefillWait`]).
+/// [`PrefillWait`]). In both phases a round whose timer was polled late is
+/// void and judges nothing (see [`void_round`]).
 pub(crate) async fn dispatch_prefill_within(
     wait: PrefillWait,
     mut dispatch: SideDispatch,
@@ -3423,6 +3467,7 @@ pub(crate) async fn dispatch_prefill_within(
         return dispatch.await;
     };
     let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
     loop {
         let timed = tokio::select! {
             biased;
@@ -3439,6 +3484,10 @@ pub(crate) async fn dispatch_prefill_within(
         };
         if let Ok(result) = timed {
             return result;
+        }
+        if let Some(later) = void_round(deadline, bound.bound, &mut voided, &worker, &request_id) {
+            deadline = later;
+            continue;
         }
         match judge_prefill_side(
             &worker,
@@ -3509,6 +3558,7 @@ pub(crate) async fn first_prefill_response_within(
         .map(|(_, decode)| decode)
         .filter(|decode| !decode.holds_item_ahead());
     let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
     loop {
         tokio::select! {
             biased;
@@ -3529,6 +3579,10 @@ pub(crate) async fn first_prefill_response_within(
                     return Ok(first);
                 }
             }
+        }
+        if let Some(later) = void_round(deadline, bound.bound, &mut voided, worker, request_id) {
+            deadline = later;
+            continue;
         }
         let more = judge_prefill_side(
             worker,
@@ -3571,6 +3625,42 @@ pub(crate) mod tests {
 
     /// A boxed encode send, as the supervisor's tests build them.
     type EncodeSend = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
+    /// The void rounds of one wait add up to one bound at most: late polls
+    /// are void until the wait has spent it, and the late poll after that is
+    /// judged, as a poll on time is.
+    #[test]
+    fn the_void_rounds_of_one_wait_add_up_to_one_bound() {
+        let bound = Duration::from_secs(1);
+        let late = Duration::from_millis(400);
+        let polled_late = || {
+            Instant::now()
+                .checked_sub(late)
+                .expect("an instant 400 ms back")
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prefill:30000")
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        let mut voided = Duration::ZERO;
+        let mut rounds = 0;
+        while let Some(later) = void_round(polled_late(), bound, &mut voided, &worker, "request") {
+            assert!(later > Instant::now(), "a void round waits on");
+            rounds += 1;
+            assert!(rounds <= 3, "one bound of void rounds, then a verdict");
+        }
+        assert_eq!(voided, bound, "the void rounds add up to the bound");
+        assert!(rounds >= 2, "400 ms of lateness a round: {rounds} rounds");
+
+        let mut unspent = Duration::ZERO;
+        assert_eq!(
+            void_round(Instant::now(), bound, &mut unspent, &worker, "request"),
+            None
+        );
+        assert_eq!(unspent, Duration::ZERO, "a poll on time is judged");
+    }
 
     /// A decode side retired because its prefill fell silent is not charged
     /// for failing late: the handoff it waited for never came, and the
@@ -6218,6 +6308,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             );
             let pair = pair.expect("the pair is placed");
             WorkerSelection::Disaggregated {
@@ -6390,8 +6481,8 @@ pub(crate) mod tests {
     #[test]
     /// Preserve vLLM reference requests when constructing the pixel-free decode request.
     fn clone_without_mm_pixels_keeps_vllm_media_refs() {
-        // The clone keeps the references; on the sequential path they are
-        // replaced by the prefill side's identity before decode is sent.
+        // The clone keeps the references: an identity-only decode side falls
+        // back to them when the prefill side returns no identity.
         let refs = vllm::MediaRefs {
             items: vec![vllm::MediaRef {
                 modality: smg_grpc_client::common_proto::Modality::Image as i32,
@@ -6413,6 +6504,62 @@ pub(crate) mod tests {
         };
         assert_eq!(decode.media_refs, Some(refs));
         assert!(decode.mm_inputs.is_none());
+    }
+
+    /// The clone for a side whose references another side's answer replaces
+    /// leaves them, and the pixels, on the original: the clone has neither,
+    /// and keeps the rest of the request (its prompt ids and the batch's
+    /// identity among it).
+    #[test]
+    fn clone_without_mm_pixels_or_media_refs_leaves_both_on_the_original() {
+        let mut request = media_refs_request("pd-refs-out", 1);
+        // A hashed batch, so the clone keeps its identity and the check of
+        // the pixels reads that batch rather than its absence.
+        if let ProtoGenerateRequest::Vllm(req) = &mut request {
+            req.mm_inputs = Some(vllm::MultimodalInputs {
+                pixel_values: Some(vllm::TensorData {
+                    shape: vec![1, 3],
+                    dtype: "float32".to_string(),
+                    payload: Some(vllm::tensor_data::Payload::Inline(vec![0; 12].into())),
+                }),
+                mm_hashes: vec!["h1".to_string()],
+                mm_placeholders: vec![vllm::PlaceholderRange {
+                    offset: 2,
+                    length: 1,
+                }],
+                ..Default::default()
+            });
+        }
+        let clone = request.clone_without_mm_pixels_or_media_refs();
+        let ProtoGenerateRequest::Vllm(original) = request else {
+            panic!("expected vLLM request");
+        };
+        let ProtoGenerateRequest::Vllm(side) = clone else {
+            panic!("expected vLLM clone");
+        };
+        assert_eq!(
+            original.media_refs.map(|refs| refs.items.len()),
+            Some(1),
+            "the original keeps its references"
+        );
+        assert!(
+            original
+                .mm_inputs
+                .is_some_and(|mm| mm.pixel_values.is_some()),
+            "and its pixels"
+        );
+        assert!(side.media_refs.is_none(), "the clone carries no references");
+        let side_mm = side
+            .mm_inputs
+            .as_ref()
+            .expect("the clone keeps the batch's identity");
+        assert!(side_mm.pixel_values.is_none(), "but not its pixels");
+        assert_eq!(side_mm.mm_hashes, vec!["h1".to_string()]);
+        let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &side.input else {
+            panic!("the clone stays tokenized");
+        };
+        assert_eq!(tokenized.input_ids, vec![7, 8, 9]);
+        assert_eq!(side.request_id, "pd-refs-out");
     }
 
     /// Build a reference request for the PD clone and routing regression tests.

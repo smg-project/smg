@@ -21,7 +21,10 @@
 //! Under `in-process`, `Engine::decide_pair_drawn` tries a pair's
 //! decision in which each side is asked by its draw.
 //! `Engine::pairs_drawn` says whether some binding's pair may be asked
-//! so, and `Engine::pair_drawn_for` whether the request's own may.
+//! so, `Engine::pairs_drawn_over` whether one may in a decision of its
+//! kind over lists of their sizes and of one partner class a side, for a
+//! request that states nothing a draw does not read, and
+//! `Engine::pair_drawn_for` whether the request's own may.
 //!
 //! This module is a child of the framework's because these functions read
 //! private fields of the engine and call private functions of that module
@@ -31,16 +34,19 @@ use std::cell::OnceCell;
 
 use super::{
     carries_a_column, classed, counts_no_place, filter, held_to, keeps_its_first, live_sides,
-    number_not_counted, places, reason_of, rows_not_written, run_profile, run_side, run_side_lent,
-    shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count, Engine, Filter, Half,
-    PairPools, Scratch, Set, ShedOver,
+    number_not_counted, places, reason_of, rows_not_written, run_profile, run_profile_joined,
+    run_side, run_side_lent, shed, target_missed, vetoed, with_lent, AllVetoed, Buffers, Count,
+    Engine, Filter, Half, PairPools, Scratch, Set, ShedOver,
 };
 #[cfg(feature = "in-process")]
-use super::{run_side_drawn_written, DrawnSide, Marks, PairDrawn};
+use super::{
+    pair_classes::PartnerClasses, run_side_drawn_written, DrawnPair, DrawnSide, Marks, PairDrawn,
+    WRITTEN_PAIR_FROM,
+};
 // The two imports under `cfg(doc)` hold names that only doc links of this
 // module use.
 #[cfg(doc)]
-use super::{side_reads_another_column, side_shadows, PairTable, Picker, Scorer};
+use super::{side_reads_another_column, side_shadows, PairTable, Picker, Scorer, SideShadow};
 #[cfg(doc)]
 use crate::{document::spec::Needs, tracking::lease::Lease};
 #[cfg(feature = "in-process")]
@@ -63,6 +69,22 @@ use crate::{
         pickers::target_of,
     },
 };
+
+/// Whether a request states what a pair asked by its draws does not read:
+/// a session key, a column of its own or named rows
+/// ([`carries_a_column`]), or a number beside no places
+/// ([`counts_no_place`]). The key is asked first: a host's keyed requests
+/// leave at one test. One
+/// predicate with two callers, each on the request's facts and the
+/// decision's constraints: the first line of the engine's question of a
+/// pair's draws ([`Engine::pair_drawn_for`]), and the word a pair's
+/// decision asks ahead of the road to that question
+/// ([`Engine::pairs_drawn_over`]).
+#[cfg(feature = "in-process")]
+#[inline]
+fn states_more_than_its_lists(facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
+    !facts.session_key.is_none() || carries_a_column(facts) || counts_no_place(cx)
+}
 
 impl Engine {
     /// The `pd-pair` plan, and the pair half of `epd`: the prefill profile
@@ -162,8 +184,8 @@ impl Engine {
     /// branches, where no prefill is eligible and where none is open).
     ///
     /// The question is asked over whole lists alone. Behind a part of a
-    /// list (`PairPools::part`: a hard demand its door judged, or a
-    /// request the encode pass is laid for) it is not asked. The shed
+    /// list (`PairPools::part`: a hard demand its door judged) it is not
+    /// asked. The shed
     /// keeps the name of the stage that left a pass nobody: it is
     /// saturated where that stage is the overload veto. It says its list
     /// there as it did before the question stood: the prefills that pair
@@ -748,9 +770,11 @@ impl Engine {
                     )
                 } else {
                     // The partners carry the decode profile's fold, as
-                    // the prefill side carries its own.
+                    // the prefill side carries its own. The side's pick
+                    // stands under the prefill's trace below, so it names
+                    // no best row of its own.
                     let fold = self.row_tests[usize::from(decode_index)];
-                    run_profile(
+                    run_profile_joined(
                         decode_profile,
                         decode_index,
                         &decode_facts,
@@ -863,33 +887,99 @@ impl Engine {
         self.pairs_drawn
     }
 
+    /// Whether some binding's pair may be asked by its draws in this kind
+    /// of decision over lists of `rows`, for this request: the engine's
+    /// part of what a pair's decision asks second, behind
+    /// [`Self::pairs_drawn`]. `rests` says
+    /// that the decision's records rest: a pair whose draws are their
+    /// passes' is asked there alone, and a pick of two's where they are
+    /// read whole. Each list holds a pair's one floor of rows
+    /// ([`WRITTEN_PAIR_FROM`]). The request states nothing a draw does
+    /// not read ([`states_more_than_its_lists`]): no session key, no
+    /// column of its own or named rows, no number beside no places. And
+    /// the two are one pair by their classes' own word, written at their
+    /// build ([`PartnerClasses::one_pair_over`]): lists of more than one
+    /// partner class a side are told no here, and no draw is tried over
+    /// them. The cheapest test stands first: the kind and the floors read
+    /// what the call is handed, the request is asked its session key
+    /// first, and the classes' word is read behind them.
+    ///
+    /// The question behind this word ([`Self::pair_drawn_for`]) answers
+    /// the same no by itself, its first line by the same predicate. It
+    /// stands at the end of the road a decision lays for a draw: the
+    /// records' entry, the pool's facts and its binding's lookup. So a
+    /// pair of a kind no binding draws in pays none of that: under a
+    /// document whose pairs draw at rest alone, one with a worker that is
+    /// not available. Nor does a pair under the floor, nor a request with
+    /// a session key: a host's keyed requests, each of which the question
+    /// refuses.
+    ///
+    /// Asked by the records' word of the same decision
+    /// ([`PoolRecords::pair_drawn_now`](crate::engine::records::PoolRecords::pair_drawn_now)),
+    /// which asks its prefill list behind this. That word stands out of
+    /// line and this one is inlined into it: no value of either lives in
+    /// the pair's own function, which keeps a list's stamp loop in
+    /// registers.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn pairs_drawn_over(
+        &self,
+        rests: bool,
+        rows: [usize; 2],
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        classes: &PartnerClasses,
+    ) -> bool {
+        self.pairs_drawn_in[usize::from(rests)]
+            && rows[0] >= WRITTEN_PAIR_FROM
+            && rows[1] >= WRITTEN_PAIR_FROM
+            && !states_more_than_its_lists(facts, cx)
+            && classes.one_pair_over(rows[0], rows[1])
+    }
+
     /// Whether each side of a pair may be
     /// asked by its draw ([`run_side_drawn_written`]), which writes the records
-    /// it asks about and no other. Both profiles are a pick of two whose
-    /// filters fold into one test of a row, each list holds its profile's
-    /// floor of rows, and the request states nothing the pair's whole
-    /// decision reads beside its two picks. Asked before a record is
-    /// written; answers the two profiles.
+    /// it asks about and no other. Each profile is a pick of two, or a
+    /// picker whose draw is its pass's where no row is refused, its filters
+    /// fold into one test of a row, each list holds a pair's floor of rows
+    /// ([`WRITTEN_PAIR_FROM`]), and the request states nothing the pair's whole
+    /// decision reads beside its two picks. The binding is asked in its
+    /// own kind of decision: one whose records rest (`PASS`) where its
+    /// draws are their passes', one that reads them whole under a pick of
+    /// two. In a decision that rests every row a draw names is written
+    /// with no veto, so no test refuses one and the draw hands out its
+    /// pass's targets: such a pair is asked there and nowhere else. Asked
+    /// before a record is written; answers the two profiles, for that
+    /// kind alone.
     #[cfg(feature = "in-process")]
-    pub(crate) fn pair_drawn_for(
+    pub(crate) fn pair_drawn_for<const PASS: bool>(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         rows: [usize; 2],
         cx: &Constraints<'_>,
-    ) -> Option<PairDrawn> {
-        if carries_a_column(facts) || counts_no_place(cx) || !facts.session_key.is_none() {
+    ) -> Option<PairDrawn<PASS>> {
+        if states_more_than_its_lists(facts, cx) {
             return None;
         }
         let entry = self.pair_entry(facts.model)?;
-        if !entry.pair_drawn {
+        // The binding's one byte says its kind ([`Entry::pair_drawn`]). A
+        // pair whose draws are their passes' is not asked where a list
+        // does not stand or a stage counts a session's requests: the
+        // decision then reads its records whole.
+        let kind = if PASS {
+            DrawnPair::ItsPass
+        } else {
+            DrawnPair::Two
+        };
+        if entry.pair_drawn != kind {
             return None;
         }
         let binding = &entry.binding;
         let decode_index = binding.decode_profile.unwrap_or(binding.profile);
         for (index, rows) in [(binding.profile, rows[0]), (decode_index, rows[1])] {
             let at = usize::from(index);
-            if rows < self.written_from.get(at).copied().unwrap_or(usize::MAX)
+            if rows < WRITTEN_PAIR_FROM
                 || (self.marks[at].first() & (Marks::ENGINES | Marks::OWNS) != 0
                     && !pool.engines.is_empty())
             {
@@ -914,14 +1004,22 @@ impl Engine {
     /// of its own, joined as [`Self::decide_pair`] joins its two picks.
     /// `None` where a side's draw answers no pick: the caller then decides
     /// whole, over records it writes itself.
+    ///
+    /// One copy a kind of pair, the kind of the answer it is handed
+    /// ([`PairDrawn`]), each out of line: a pick of two's runs the code it
+    /// ran before a draw could be its pass's. `PASS` is a pair whose draws
+    /// are their passes' ([`DrawnPair::ItsPass`]): its prefills hand out
+    /// one target, which the join takes, and each side's trace is its
+    /// whole pass's.
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair's facts, each side's rows with its writer, and the engine's scratch"
     )]
-    pub(crate) fn decide_pair_drawn(
+    #[inline(never)]
+    pub(crate) fn decide_pair_drawn<const PASS: bool>(
         &self,
-        drawn: PairDrawn,
+        drawn: PairDrawn<PASS>,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         prefills: DrawnSide<'_>,
@@ -950,9 +1048,11 @@ impl Engine {
             decode_ring_positions: None,
             ..*facts
         };
+        // One copy of the side's function a kind of side: the prefills'
+        // hand out one target where their draw is their pass's.
         let (fixed, rows, write) = prefills;
         let prefill_rows = fixed.len();
-        let prefill = run_side_drawn_written(
+        let prefill = run_side_drawn_written::<PASS, PASS>(
             self,
             prefill_index,
             &prefill_facts,
@@ -966,7 +1066,7 @@ impl Engine {
         let prefill_pick = prefill?;
         let prefill_target = prefill_pick.targets.iter().next()?;
         let (fixed, rows, write) = decodes;
-        let mut decision = Decision::Pick(run_side_drawn_written(
+        let mut decision = Decision::Pick(run_side_drawn_written::<PASS, false>(
             self,
             decode_index,
             &decode_facts,
@@ -1088,11 +1188,12 @@ impl Engine {
     /// Whether the pair binding at `at` names a shadow for `side` that
     /// the build found free to run beside the live profile
     /// ([`side_shadows`]). That shadow is then due beside each decision
-    /// the pair's profiles make, and a host says one that
-    /// [`Self::shadow_side`] does not run as skipped.
+    /// the pair's profiles make, and a host says one that its run does
+    /// not take as skipped: [`Self::shadow_side`], or
+    /// [`Self::shadow_side_as`] for one that shows its rows to a plugin.
     pub(crate) fn shadows_side(&self, at: u32, side: PairSide) -> bool {
         let sides = self.shadow_sides.get(at as usize);
-        sides.is_some_and(|sides| sides[side.index()].is_some())
+        sides.is_some_and(|sides| sides[side.index()].index().is_some())
     }
 
     /// Whether the shadow the pair binding at `at` names for `side` is
@@ -1102,6 +1203,54 @@ impl Engine {
     pub(crate) fn side_apart(&self, at: u32, side: PairSide) -> bool {
         let sides = self.side_apart.get(at as usize);
         sides.is_some_and(|sides| sides[side.index()])
+    }
+
+    /// Whether the shadow the pair binding at `at` names for `side`, one
+    /// that is free to run ([`Self::shadows_side`]), shows its rows to a
+    /// plugin ([`SideShadow::Shown`]). The run of a side that holds no
+    /// scope says none for it ([`Self::shadow_side`]). The request waits
+    /// for that side's answer, so a host states what the request has left
+    /// and asks the side by its own word ([`Self::shadow_side_as`],
+    /// [`Self::open_side_shadow`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn side_shown(&self, at: u32, side: PairSide) -> bool {
+        let sides = self.shadow_sides.get(at as usize);
+        sides.is_some_and(|sides| sides[side.index()].of::<true>().is_some())
+    }
+
+    /// One side of a pair's decision, made once more with that side's
+    /// shadow profile, where its stages hold no scope
+    /// ([`Self::shadow_side_as`]). `None` for a side whose shadow shows
+    /// its rows to a plugin ([`SideShadow::Shown`]): no profile that holds
+    /// a scope is run shut. Its caller asks that side by its own word,
+    /// under what the request has left.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair's entry and its inputs, beside the side and the live pick"
+    )]
+    #[cfg_attr(
+        not(any(feature = "in-process", test)),
+        expect(
+            dead_code,
+            reason = "the one caller is the engine over worker lists, built under `in-process`"
+        )
+    )]
+    pub(crate) fn shadow_side<'l>(
+        &self,
+        at: u32,
+        side: PairSide,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        pools: PairPools<'_>,
+        cx: &Constraints<'_>,
+        decode_cx: &Constraints<'_>,
+        live: &Pick,
+        scratch: &mut Scratch,
+        lends: &dyn Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])>,
+    ) -> Option<Decision> {
+        self.shadow_side_as::<false>(
+            at, side, facts, pool, pools, cx, decode_cx, live, scratch, lends,
+        )
     }
 
     /// One side of a pair's decision, made once more with that side's
@@ -1212,18 +1361,29 @@ impl Engine {
     /// `None` too for a prefill's shadow whose default may not be asked,
     /// as said above, and only where the default would be asked. Its own
     /// pick stands, and so does its limit's shed.
+    ///
+    /// A shadow profile that shows its rows to a plugin runs under a scope
+    /// of its own ([`Self::open_side_shadow`]): one over the side's whole
+    /// list, opened ahead of the side's first run and closed on every path
+    /// out. Its runs, the limit's test and the default's steps that ask
+    /// its own hard filters read under it. Such a side says `None` ahead
+    /// of the open over rows that carry a mask beside them, and for a
+    /// request that has not its plugins' frames left: `facts` state what
+    /// is left when the side is asked, the decode's behind the prefill's.
+    /// A prefill's shadow whose default may not be asked says `None`
+    /// behind its run: its plugins were asked by then.
+    ///
+    /// `SHOWN` names the kind of side that is asked: one whose shadow
+    /// shows its rows to a plugin, or one whose shadow holds no scope
+    /// ([`SideShadow`]). A side of the other kind says `None`. The word
+    /// is a parameter of the type: the run of a side that holds no scope
+    /// tests nothing for a plugin, and holds no guard.
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair's entry and its inputs, beside the side and the live pick"
     )]
-    #[cfg_attr(
-        not(any(feature = "in-process", test)),
-        expect(
-            dead_code,
-            reason = "the one caller is the engine over worker lists, built under `in-process`"
-        )
-    )]
-    pub(crate) fn shadow_side<'l>(
+    #[inline(always)]
+    pub(crate) fn shadow_side_as<'l, const SHOWN: bool>(
         &self,
         at: u32,
         side: PairSide,
@@ -1236,7 +1396,7 @@ impl Engine {
         scratch: &mut Scratch,
         lends: &dyn Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])>,
     ) -> Option<Decision> {
-        let index = self.shadow_sides.get(at as usize)?[side.index()]?;
+        let index = self.shadow_sides.get(at as usize)?[side.index()].of::<SHOWN>()?;
         if self.side_apart(at, side) {
             return None;
         }
@@ -1254,8 +1414,8 @@ impl Engine {
         let came = facts;
         let unlent = self.unlent(index, held_to(&lives, side, facts), facts);
         let facts = unlent.as_ref().unwrap_or(facts);
-        let (prefills, prefill_facts) = pools.side(PairSide::Prefill, facts)?;
-        let (decodes, decode_facts) = pools.side(PairSide::Decode, facts)?;
+        let (prefills, mut prefill_facts) = pools.side(PairSide::Prefill, facts)?;
+        let (decodes, mut decode_facts) = pools.side(PairSide::Decode, facts)?;
         // The shadow's own place, asked behind the filter half, or ahead
         // of it where a filter of the profile declares the ring need. It
         // is asked once: a run of the side that follows reads the answer.
@@ -1273,6 +1433,11 @@ impl Engine {
         let steers = entry.vetoed == AllVetoed::Steer;
         Some(match side {
             PairSide::Prefill => {
+                // A shadow that shows its rows to a plugin runs under a
+                // scope of its own over the prefills. It closes on every
+                // path out of this arm.
+                let _scope =
+                    self.side_scope::<SHOWN>(index, &mut prefill_facts, prefills, pool, cx)?;
                 // The prefills the live prefill profile was shown: the
                 // classes with a partner stand in the scratch as the
                 // pair's decision left them ([`Self::decide_pair`]). The
@@ -1385,6 +1550,10 @@ impl Engine {
             PairSide::Decode => {
                 let prefill = live.targets.first()?;
                 let class = prefills.get(prefill.position as usize)?.pair_class;
+                // The decode's shadow's own scope over the decodes, as the
+                // prefill's above: opened behind every none of the arm.
+                let _scope =
+                    self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
                 if defaulted == LiftedVeto::None {
                     // The partners of the live pair's prefill, put to the
                     // binding's all-vetoed rule as the live decode side's
@@ -1440,6 +1609,47 @@ impl Engine {
         })
     }
 
+    /// A decode decided after its prefill, made once more with the side's
+    /// shadow profile, where its stages hold no scope
+    /// ([`Self::shadow_decode_later_as`]). `None` for a shadow that shows
+    /// its rows to a plugin, as at the pair's first decision
+    /// ([`Self::shadow_side`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the decode entry and its inputs, beside the binding"
+    )]
+    #[cfg_attr(
+        not(any(feature = "in-process", test)),
+        expect(
+            dead_code,
+            reason = "the one caller is the engine over worker lists, built under `in-process`"
+        )
+    )]
+    pub(crate) fn shadow_decode_later<'l>(
+        &self,
+        at: u32,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        pools: PairPools<'_>,
+        prefill: WorkerId,
+        first_decode: Option<(WorkerId, u16)>,
+        decode_cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+        lends: &dyn Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])>,
+    ) -> Option<Decision> {
+        self.shadow_decode_later_as::<false>(
+            at,
+            facts,
+            pool,
+            pools,
+            prefill,
+            first_decode,
+            decode_cx,
+            scratch,
+            lends,
+        )
+    }
+
     /// The decode side of a decode decided after its prefill
     /// ([`Self::decide_decode`]), made once more with the side's shadow
     /// profile over the rows that call decided over: the decodes that
@@ -1468,24 +1678,26 @@ impl Engine {
     /// is free to run ([`side_shadows`]), where that shadow would be handed
     /// another column ([`Self::side_apart`]), and where the held prefill
     /// left the rows. The same beside a decode its sessions rule or its
-    /// picker's assignment placed ([`Self::places_side`]).
+    /// picker's assignment placed ([`Self::places_side`]). And the same
+    /// for a shadow that shows its rows to a plugin, over a mask beside
+    /// the decodes and for a request that has not its plugins' frames
+    /// left: it runs under a scope of its own, as at the pair's first
+    /// decision ([`Self::open_side_shadow`]).
     ///
     /// The run follows that call over the same `scratch`: the call left
     /// there whether it read the held prefill's first partners
     /// ([`Scratch::among_first`]), and the shadow reads the same partners
     /// by that word.
+    ///
+    /// `SHOWN` names the kind of shadow that is asked, as at the pair's
+    /// first decision ([`Self::shadow_side_as`]): one of the other kind
+    /// says `None`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the decode entry and its inputs, beside the binding"
     )]
-    #[cfg_attr(
-        not(any(feature = "in-process", test)),
-        expect(
-            dead_code,
-            reason = "the one caller is the engine over worker lists, built under `in-process`"
-        )
-    )]
-    pub(crate) fn shadow_decode_later<'l>(
+    #[inline(always)]
+    pub(crate) fn shadow_decode_later_as<'l, const SHOWN: bool>(
         &self,
         at: u32,
         facts: &RequestFacts<'_>,
@@ -1498,7 +1710,7 @@ impl Engine {
         lends: &dyn Fn(u16) -> Option<(&'l dyn LentRing, &'l [u64])>,
     ) -> Option<Decision> {
         let side = PairSide::Decode;
-        let index = self.shadow_sides.get(at as usize)?[side.index()]?;
+        let index = self.shadow_sides.get(at as usize)?[side.index()].of::<SHOWN>()?;
         if self.side_apart(at, side) {
             return None;
         }
@@ -1518,6 +1730,10 @@ impl Engine {
         let prefill = pools.prefills.iter().find(|row| row.id == prefill)?;
         // The call's own draw sequence, as its live decode's.
         decode_facts.seed = facts.seed;
+        // A shadow that shows its rows to a plugin runs under a scope of
+        // its own over the decodes, as at the pair's first decision.
+        let _scope =
+            self.side_scope::<SHOWN>(index, &mut decode_facts, decodes, pool, decode_cx)?;
         // The partners the live call read: the held prefill's first
         // partners where it read those, by the word it left.
         let class = prefill.pair_class;
@@ -1700,7 +1916,7 @@ impl Engine {
             // a pair's first decision does: the run asks it ahead of the
             // stages where the fold is asked about a side.
             let fold = self.row_tests[usize::from(index)];
-            run_side(
+            run_side::<true>(
                 profile,
                 index,
                 &decode_facts,

@@ -88,6 +88,14 @@ pub mod metrics_labels {
     /// The prompt tokens the engine served from its cache: a share of
     /// `input`, counted again under its own type.
     pub const TOKEN_CACHED: &str = "cached";
+    /// Prompt tokens written to the prompt cache: a share of `input`,
+    /// counted again under its own type (e.g. Anthropic Messages).
+    pub const TOKEN_CACHE_WRITE: &str = "cache_write";
+
+    // Per-tenant HTTP token usage outcomes
+    pub const USAGE_OUTCOME_REPORTED: &str = "reported";
+    pub const USAGE_OUTCOME_UNREPORTED: &str = "unreported";
+    pub const USAGE_OUTCOME_INTERRUPTED: &str = "interrupted";
 
     // PD KV connector modes (smg_pd_kv_connector_mode_total)
     pub const KV_CONNECTOR_MOONCAKE: &str = "mooncake";

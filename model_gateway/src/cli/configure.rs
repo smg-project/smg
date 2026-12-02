@@ -7,7 +7,6 @@ use std::collections::HashMap;
 
 use rand::{distr::Alphanumeric, RngExt};
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, JwtConfig, Role};
-use smg_grand_central::stages::StageRegistry;
 use smg_mesh::{MTLSConfig, MeshServerConfig};
 use smg_service_discovery::RuntimeDiscoveryConfig;
 use smg_worker::identity::{
@@ -1313,6 +1312,7 @@ impl CliArgs {
             )
             .tenant_rate_limit_enabled(self.serving.tenant_rate_limit_enabled)
             .tenant_rate_limit_config(self.serving.tenant_rate_limit_config.clone())
+            .tenant_token_metrics_enabled(self.serving.tenant_token_metrics_enabled)
             .cors_allowed_origins(self.serving.cors_allowed_origins.clone())
             .retry_config(RetryConfig {
                 max_retries: self.serving.retry_max_retries,
@@ -1386,6 +1386,7 @@ impl CliArgs {
             .maybe_tool_call_parser(self.model.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.model.mcp_config_path.as_ref())
             .grand_central(self.routing.grand_central == "on")
+            .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
             .maybe_policy_spec_path(self.routing.policy_spec.as_ref())
             .retries(!self.serving.disable_retries)
             .upstream_http2(self.routing.upstream_http2)
@@ -1604,6 +1605,15 @@ impl CliArgs {
     /// answers this document as the stock table does. The routing part of
     /// the line is read alone ([`Self::routing_config`]). Nothing is bound
     /// or spawned.
+    ///
+    /// The stock stages are this gateway's own table of them
+    /// (`RouterConfig::stock_stages`), which says that a gateway lends its
+    /// ring: the print is the document a gateway's own process runs. A
+    /// standalone controller keeps its own ring and counts it in blocks.
+    /// Its check refuses a prefix ring whose depth holds no whole block of
+    /// the document's size, as under `--block-size 512`. It keys short a
+    /// ring whose depth ends on none, as under `--block-size 100`. A depth
+    /// of whole blocks suits both.
     pub(crate) fn policy_spec_print(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1623,7 +1633,7 @@ impl CliArgs {
         };
         // A document this gateway's check refuses is still the one the flags
         // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, &StageRegistry::builtin()) {
+        match config.hosted_policy(&document, RouterConfig::stock_stages()) {
             Ok(_) => PolicySpecPrint::Document(yaml),
             Err(refusal) => PolicySpecPrint::DocumentRefused {
                 document: yaml,

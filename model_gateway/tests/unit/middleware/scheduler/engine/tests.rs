@@ -1037,3 +1037,129 @@ async fn test_non_preempting_class_does_not_cancel() {
         "can_preempt=false class must not cancel anyone"
     );
 }
+
+#[test]
+fn test_find_victim_walks_no_handle_when_every_lower_request_is_past_ttft() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let streaming: Vec<_> = (0..6)
+        .map(|i| {
+            let permit = sched
+                .acquire_inflight(Class::Bulk, rid(&format!("bulk-{i}")))
+                .unwrap();
+            assert!(permit.try_mark_first_byte());
+            permit
+        })
+        .collect();
+    victim_walk::take();
+    assert!(sched.find_preemption_victim(Class::Interactive).is_none());
+    assert_eq!(
+        victim_walk::take(),
+        0,
+        "every lower request is past its first byte: no handle is inspected"
+    );
+    drop(streaming);
+}
+
+#[test]
+fn test_find_victim_walks_no_handle_when_no_lower_class_is_in_flight() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let _peers: Vec<_> = (0..6)
+        .map(|i| {
+            sched
+                .acquire_inflight(Class::Interactive, rid(&format!("peer-{i}")))
+                .unwrap()
+        })
+        .collect();
+    victim_walk::take();
+    assert!(sched.find_preemption_victim(Class::Interactive).is_none());
+    assert_eq!(
+        victim_walk::take(),
+        0,
+        "requests of the arrival's own class are no victims: no handle is inspected"
+    );
+}
+
+#[test]
+fn test_find_victim_still_walks_when_a_lower_request_is_ahead_of_its_first_byte() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let streaming = sched
+        .acquire_inflight(Class::Bulk, rid("streaming"))
+        .unwrap();
+    assert!(streaming.try_mark_first_byte());
+    let _waiting = sched
+        .acquire_inflight(Class::Default, rid("waiting"))
+        .unwrap();
+    victim_walk::take();
+    let victim = sched
+        .find_preemption_victim(Class::Interactive)
+        .expect("the request ahead of its first byte is a victim");
+    assert_eq!(victim.request_id().0, "waiting");
+    assert_eq!(
+        victim_walk::take(),
+        2,
+        "the walk reads every handle in flight"
+    );
+}
+
+#[test]
+fn test_ahead_count_drops_once_at_the_first_byte_and_at_the_release() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let ahead = |class: Class| sched.ahead_of_first_byte[class as usize].load(Ordering::Acquire);
+
+    let marked = sched.acquire_inflight(Class::Bulk, rid("marked")).unwrap();
+    let released = sched
+        .acquire_inflight(Class::Bulk, rid("released"))
+        .unwrap();
+    assert_eq!(ahead(Class::Bulk), 2);
+
+    assert!(marked.try_mark_first_byte());
+    assert!(
+        !marked.try_mark_first_byte(),
+        "a second mark changes nothing"
+    );
+    assert_eq!(ahead(Class::Bulk), 1);
+
+    drop(released);
+    assert_eq!(ahead(Class::Bulk), 0);
+
+    drop(marked);
+    assert_eq!(
+        ahead(Class::Bulk),
+        0,
+        "a marked request leaves the count once"
+    );
+    assert_eq!(ahead(Class::Default), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_preemption_takes_its_victim_out_of_the_ahead_count() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 1).unwrap();
+    let victim = sched.acquire_inflight(Class::Bulk, rid("victim")).unwrap();
+    assert_eq!(
+        sched.ahead_of_first_byte[Class::Bulk as usize].load(Ordering::Acquire),
+        1
+    );
+
+    // The victim never winds down, so the arrival preempts it, finds no slot
+    // within the budget and then waits out its queue.
+    let outcome = sched
+        .admit(Class::Interactive, rid("arrival"), CancellationToken::new())
+        .await;
+    assert!(matches!(
+        outcome,
+        AdmitOutcome::Rejected(RejectionReason::QueueTimeout)
+    ));
+    assert!(!victim.handle().is_preemptible());
+    assert_eq!(
+        sched.ahead_of_first_byte[Class::Bulk as usize].load(Ordering::Acquire),
+        0,
+        "a preempted request leaves the count at the preemption, ahead of its release"
+    );
+
+    drop(victim);
+    assert_eq!(
+        sched.ahead_of_first_byte[Class::Bulk as usize].load(Ordering::Acquire),
+        0,
+        "the release of a preempted request does not drop the count again"
+    );
+}

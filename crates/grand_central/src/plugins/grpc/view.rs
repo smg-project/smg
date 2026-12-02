@@ -30,7 +30,7 @@ pub(crate) const FILTER: u32 = proto::Stage::Filter as u32;
 pub(crate) const SCORE: u32 = proto::Stage::Score as u32;
 pub(crate) const PICK: u32 = proto::Stage::Pick as u32;
 
-fn health_bits(h: Health) -> u32 {
+pub(crate) fn health_bits(h: Health) -> u32 {
     // The same numbering as the WIT's `health` flags and the packed row.
     let mut bits = 0;
     for (on, bit) in [
@@ -108,7 +108,7 @@ fn regime(r: OverloadRegime) -> i32 {
     }) as i32
 }
 
-fn load(row: &LoadRow) -> proto::LoadRow {
+pub(crate) fn load(row: &LoadRow) -> proto::LoadRow {
     proto::LoadRow {
         running: row.running,
         queued: row.queued,

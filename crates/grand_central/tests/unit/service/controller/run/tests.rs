@@ -720,48 +720,31 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
 }
 
 /// The controller's file of leases keeps each side's own session
-/// verdict of a pair. So its own start takes a spec file that binds a
-/// sessions rule under the pair plan, as it takes the same file with
-/// no rule.
+/// verdict of a pair, and each side's own word of what its rule placed.
+/// So its own start takes a spec file that binds a sessions rule under
+/// the pair plan, one that keeps what it places from the profile among
+/// them, as it takes the same file with no rule.
 #[tokio::test]
 async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
     let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n";
     let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
+    let untold = format!("{rule}      rule_placed: untold\n");
     let start = |document: String| {
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
         let stages = StageRegistry::builtin();
         bind(config, stages, &[], SpecSource::File(path.clone()))
     };
-    for document in [pair.to_string(), format!("{pair}{rule}")] {
+    for document in [
+        pair.to_string(),
+        format!("{pair}{rule}"),
+        format!("{pair}{untold}"),
+    ] {
         let started = start(document).await;
         let controller = started.expect("a pair starts, under a rule and under none");
         assert_eq!(controller.store().snapshot().spec().generation(), 1);
-    }
-}
-
-/// The controller tells a lease's words off its file, which keeps no
-/// word of a pair's side. So its own start refuses a spec file whose
-/// sessions rule keeps what it places from the profile, under the pair
-/// plan, by that field's name: a refusal the stages that need the
-/// lifecycle's calls no longer share.
-#[tokio::test]
-async fn a_spec_file_whose_rule_keeps_a_pairs_side_from_its_profile_refuses_the_start() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let path = dir.path().join("policy.yaml");
-    let document = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n      rule_placed: untold\n";
-    std::fs::write(&path, document).expect("the file");
-    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-    let source = SpecSource::File(path.clone());
-    match bind(config, StageRegistry::builtin(), &[], source).await {
-        Err(Error::SpecFile {
-            source: SpecRejected::Invalid(SpecError::BadSessions { index, name, .. }),
-            ..
-        }) => assert_eq!((index, name), (0, "rule_placed")),
-        Err(other) => panic!("the start was refused as {other}"),
-        Ok(_) => panic!("a file of leases keeps no word of a pair's side"),
     }
 }
 

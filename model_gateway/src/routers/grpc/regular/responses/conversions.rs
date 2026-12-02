@@ -271,8 +271,7 @@ fn push_item(
         } => {
             if let Some(call_id) = call_id.as_deref().filter(|id| !id.is_empty()) {
                 // Function call output - add as tool message
-                // Note: The function name is looked up from prev_outputs in Harmony path
-                // For Chat path, we just use the call_id
+                // The Chat path uses the call_id alone
                 messages.push(tool_result(
                     call_id,
                     output
@@ -779,7 +778,7 @@ fn role_to_chat_message(role: &str, content: MessageContent) -> ChatMessage {
 /// Map TextConfig from Responses API to ResponseFormat for Chat API
 ///
 /// Converts the structured output configuration from the Responses API format
-/// to the Chat API format for non-Harmony models.
+/// to the Chat API format.
 fn map_text_to_response_format(text: Option<&TextConfig>) -> Option<ResponseFormat> {
     let text_config = text?;
     let format = text_config.format.as_ref()?;

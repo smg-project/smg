@@ -267,3 +267,113 @@ async fn a_served_frame_with_items_is_not_decided_alone_under_a_plan_that_pairs_
     assert_eq!(bed.store.live(GATEWAY), 1, "nothing more is filed");
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
 }
+
+/// An encode request's pair is filed as a pair's is, each side under its
+/// own word: under `epd` too the service tells no stage the issue or the
+/// dispatch of a side its sessions rule keeps from the profile. A key's
+/// first encode request is each side's profile's to place, and the stage
+/// hears both issues and both dispatches. The key's next request follows
+/// its pin on both sides. Under `untold` the stage hears nothing of it
+/// ahead of its release. Under `told`, the default, it hears each word.
+#[tokio::test]
+async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+
+    use super::{
+        pair::{SideWords, Worded},
+        settled, Hand,
+    };
+    use crate::{
+        document::{Assignment, RulePlaced},
+        service::controller::lifecycle::{
+            self,
+            tests::{a_dispatched, a_released},
+        },
+        tracking::lease::Side,
+    };
+    let both = [Side::Prefill, Side::Decode];
+    for kept in [RulePlaced::Untold, RulePlaced::Told] {
+        let told = Arc::new(Mutex::new(SideWords::new()));
+        let hears = Arc::clone(&told);
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .picker("worded", move || Box::new(Worded(Arc::clone(&hears))))
+            .expect("a free name");
+        let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "view": { "headers": ["x-session-id"] },
+          "profiles": {
+            "encoders": { "filter": ["healthy"], "pick": "random" },
+            "sides": { "filter": ["healthy"], "pick": "worded" }
+          },
+          "bindings": [
+            { "plan": "epd",
+              "profiles": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
+              "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } }
+          ]
+        }"#;
+        let mut document: PolicySpec = serde_json::from_str(document).expect("a document");
+        let rule = document.bindings[0].sessions.as_mut();
+        let rule = rule.expect("the plan's rule");
+        (rule.assignment, rule.rule_placed) = (Assignment::Delegate, kept);
+        let digest = document.digest().expect("the document digests");
+        let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+            .expect("the catalog holds the stage");
+        let mut bed = bed(Some(spec), true, (2, 8), []);
+        for (name, role) in [
+            ("ep0", Role::Prefill),
+            ("ed0", Role::Decode),
+            ("ee0", Role::Encode),
+        ] {
+            member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+        }
+        let at = bed.script.taken;
+        let hand = Hand::new(GATEWAY);
+        let keyed = |n: u8| {
+            let mut frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.session_key = Some(proto::Identity {
+                form: Some(proto::identity::Form::Hash(7)),
+            });
+            frame
+        };
+        let sent = |bed: &super::Bed, id: u64| {
+            for side in [proto::Side::Prefill, proto::Side::Decode] {
+                let frame = proto::Dispatched {
+                    side: side.into(),
+                    ..a_dispatched(id)
+                };
+                lifecycle::dispatched(&bed.store, &hand, &frame, at).expect("the frame reads");
+            }
+        };
+        // A pair's two leases stand under one id.
+        let id_of = |answer: &proto::DecideAnswer| {
+            let (_, sides) = pair_of(answer);
+            sides.first().expect("a lease a side").0
+        };
+        let first = id_of(&bed.ask(keyed(1)).await);
+        sent(&bed, first);
+        let whole = ["issued", "dispatched"];
+        let whole = whole
+            .into_iter()
+            .flat_map(|word| both.map(|side| (word, side)));
+        let whole: SideWords = whole.collect();
+        settled(|| told.lock().len() >= whole.len()).await;
+        assert_eq!(*told.lock(), whole, "{kept:?}: a new key");
+        told.lock().clear();
+
+        let id = id_of(&bed.ask(keyed(2)).await);
+        sent(&bed, id);
+        lifecycle::released(&bed.store, &hand, &a_released(id)).expect("the frame reads");
+        let mut words = SideWords::new();
+        if kept == RulePlaced::Told {
+            words.extend(whole);
+        }
+        words.extend(both.map(|side| ("released", side)));
+        settled(|| told.lock().len() >= words.len()).await;
+        assert_eq!(*told.lock(), words, "{kept:?}");
+    }
+}

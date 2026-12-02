@@ -185,9 +185,10 @@ commands_of() {
             local selectors
             # The example controller rides the Grand Central crate's invocation: it asks for the crate's
             # `controller` feature, which this line turns on already, so nothing is built twice.
+            # `controller` is on by name for the crate's test targets that require it.
             # `worker-host` is on for the cases of the crate's worker objects and for the test targets that
             # run the stock binary, which require it.
-            echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/client,smg-grand-central/kubernetes,smg-grand-central/worker-host"
+            echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/client,smg-grand-central/controller,smg-grand-central/kubernetes,smg-grand-central/worker-host"
             # The Grand Central crate's library once more, under `discovery`: no package of the shard asks for
             # that feature, so nothing else would run the cases behind it. The line above stays as it
             # is: it runs the case of a build without the feature.

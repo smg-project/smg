@@ -1,16 +1,17 @@
 use std::{sync::Arc, time::Duration};
 
 use super::{
-    Generations, LoadTotals, Metrics, StoreStats, MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP,
-    POLICY_FAULTS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_RESTORES_ASKED_TOTAL,
-    REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_GENERATION, START_TIME_SECONDS, STATE,
+    Generations, LoadTotals, Metrics, Scraped, StoreStats, MEMBERS_OUTSIDE_LIST,
+    POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, REPLICATION_LAG_SECONDS,
+    REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_GENERATION,
+    START_TIME_SECONDS, STATE,
 };
 use crate::{
     service::controller::{
         decision_slots::DecideStats,
         readiness::{Sample, State},
     },
-    store::{EngineFaults, OutsideLists},
+    store::EngineFaults,
 };
 
 impl Metrics {
@@ -351,13 +352,12 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
     assert!(rendered.contains("smg_grand_central_lifecycle_faults_total 0"));
     assert!(rendered.contains("# HELP smg_grand_central_members_outside_list "));
 
-    let counts = StoreStats {
-        outside: OutsideLists {
-            engines: 2,
-            zones: 5,
+    let counts = Scraped {
+        store: StoreStats {
+            lifecycle_faults: 4,
+            engine_faults: EngineFaults::default(),
         },
-        lifecycle_faults: 4,
-        engine_faults: EngineFaults::default(),
+        outside: [2, 5],
     };
     let rendered = metrics.render(
         || State::Leader,

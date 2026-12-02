@@ -1,7 +1,7 @@
-//! What a plugin row resolves to before the host loads it. The spec's
-//! `plugins` section (its names, its memory budget over every row, its
-//! `max_candidates`) deserializes into these; until that row lands a host
-//! builds them directly.
+//! What a host states of a plugin before it loads it. A host builds these
+//! directly. A policy spec names a loaded plugin by its row's name
+//! ([`PluginSpec::name`]) and states nothing of the row: no source, no
+//! memory cap and no budget.
 
 use std::fmt;
 
@@ -110,9 +110,8 @@ impl Default for LogLimit {
 pub struct PluginSpec {
     /// The name the trace and the shed carry as the stage.
     pub name: String,
-    /// The component's bytes. Sourcing (a file or an image reference pulled
-    /// at validation and cached by digest) hands them over; the host reads
-    /// no path itself.
+    /// The component's bytes. Whoever starts the process hands them over:
+    /// the host reads no path itself, and no document names a source.
     pub component: Vec<u8>,
     /// The spec's `abi` pin; `None` accepts any version in the host's range.
     pub abi: Option<Abi>,

@@ -10,10 +10,10 @@ use super::*;
 /// recipes are those of [`Lent`], which give one text two places. With
 /// `heads` off it places no head.
 #[derive(Debug)]
-struct Told {
-    ring: Lent,
-    heads: bool,
-    asked: Mutex<Vec<String>>,
+pub(super) struct Told {
+    pub(super) ring: Lent,
+    pub(super) heads: bool,
+    pub(super) asked: Mutex<Vec<String>>,
 }
 
 impl LentRing for Told {
@@ -38,7 +38,7 @@ impl LentRing for Told {
 type Stated = (bool, Vec<u64>, Option<Vec<u64>>);
 
 /// The stock pair of two presets.
-fn pair(prefill: &str, decode: &str) -> PolicySpec {
+pub(super) fn pair(prefill: &str, decode: &str) -> PolicySpec {
     PolicySpec::pair_presets(prefill, decode).expect("the pair presets")
 }
 
@@ -52,7 +52,7 @@ fn prefix_at_128() -> ScoreStage {
 }
 
 /// Two prefix forms of two depths: 256 tokens ahead of 128.
-fn two_depths() -> PolicySpec {
+pub(super) fn two_depths() -> PolicySpec {
     let mut document = pair("prefix_hash", "prefix_hash");
     let decode = document.profiles.get_mut("decode").expect("the side");
     decode.score[0] = prefix_at_128().into();

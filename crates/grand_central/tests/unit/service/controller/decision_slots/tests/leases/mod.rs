@@ -266,7 +266,7 @@ async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
 /// `Busy` with no reason, under a count of its own, and nothing goes on
 /// file. The row of each of the three members is taken out around the
 /// holder, so every object a decision is lent stands where neither the
-/// standing world nor the store's table names a slot of its count. A
+/// standing world nor the store's table lists its worker. A
 /// keyed pick is refused alike: its lease would count for its key. A
 /// store that stands under a later term than the fence showed answers
 /// for its term first, as it answers a member's pick: "not leader", and
@@ -295,10 +295,10 @@ async fn a_pick_that_is_no_member_of_the_store_gets_no_lease_and_leaves_as_busy(
 }
 
 /// A removal the store refuses moves nothing a decision reads: the row
-/// and the slot of its count stand, and the worker's next pick gets its
-/// lease as before, under no count. Each member's row moved in the store
-/// around the holder, so the holder's removal names a revision the store
-/// holds no more.
+/// stands and the store lists its worker, and the worker's next pick gets
+/// its lease as before, under no count. Each member's row moved in the
+/// store around the holder, so the holder's removal names a revision the
+/// store holds no more.
 #[tokio::test]
 async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
     let mut bed = leading([]);
@@ -377,51 +377,4 @@ async fn a_decision_reads_the_leases_on_file_in_its_workers_records() {
     let (read, own): (Vec<u32>, Vec<u32>) = rows[3].iter().copied().unzip();
     assert_eq!(read.iter().sum::<u32>(), 3, "{rows:?}");
     assert_eq!(own.iter().sum::<u32>(), 3, "{rows:?}");
-}
-
-/// A decision can pick a worker the store's world does not list yet:
-/// the worker objects follow a registration as its write lands, and
-/// the store builds the pools that list it a window later. The
-/// lease of such a pick books the worker's count all the same, by the
-/// slot the registration filed: the next decision reads one request in
-/// flight on the worker, on its object and in its record. A lease that
-/// booked nothing would leave every decision of the window reading the
-/// new worker idle.
-#[tokio::test]
-async fn a_pick_inside_its_workers_registration_window_books_its_count() {
-    const LATE: &str = "model-late";
-    let rows = Arc::new(Mutex::new(Vec::new()));
-    let kept = Arc::clone(&rows);
-    let spec = picking("seen", move || -> Box<dyn Picker> {
-        let rows = Arc::clone(&kept);
-        Box::new(Seen { rows })
-    });
-    let mut bed = bed(Some(spec), true, (1, 8), []);
-    // One more member, alone under its model, written ready and never
-    // published: the build that lists it is still owed.
-    let key = String::from("http://late:8000");
-    let facts = WorkerFacts {
-        key: key.clone(),
-        engine: key,
-        incarnation: 1,
-        role: Role::Single,
-        models: vec![LATE.to_owned()],
-        dp_size: 1,
-        max_running: Some(4),
-        ..WorkerFacts::default()
-    };
-    let late = rewritten(&bed, facts);
-    let row = bed.store.row(late).expect("the row");
-    bed.reads
-        .objects
-        .connect_row(&bed.store, late, row.revision);
-    let listed = bed.store.snapshot().booked_of(late);
-    assert_eq!(listed, None, "no world lists the worker yet");
-    for request in 1..=2u8 {
-        let answer = bed.ask(frame_for(LATE, request, u64::from(request))).await;
-        assert_eq!(picked(&answer), late);
-    }
-    // What the second decision was handed: the first one's lease, in
-    // the count its facts read and in the worker's record.
-    assert_eq!(rows.lock()[1], [(1, 1)]);
 }

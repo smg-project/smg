@@ -12,12 +12,14 @@ use std::sync::Arc;
 #[cfg(doc)]
 use crate::document::spec::KeySourceSpec;
 #[cfg(feature = "in-process")]
-use crate::document::spec::{index_matching, IndexSpec, Override, ProfileSpec, SignalSpec};
+use crate::document::spec::{
+    index_matching, IndexSpec, NamedPlugin, Override, PlanName, ProfileSpec, SignalSpec,
+};
 #[cfg(feature = "in-process")]
 use crate::engine::sticky_sessions::SessionTable;
 use crate::{
     document::{
-        routing_key::KeySources,
+        routing_key::{KeptName, KeySources},
         spec::{
             DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch, Pairing, PolicySpec,
             SpecError, ViewLists, ViewSpec, STOCK,
@@ -25,7 +27,7 @@ use crate::{
     },
     engine::{
         framework::Engine,
-        view::{blocks_within, HashKind, Phase},
+        view::{blocks_within, HashKind, Phase, RequestFacts},
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
@@ -33,13 +35,14 @@ use crate::{
 };
 
 /// What a spec's profiles were built from: each profile's block by its
-/// name, and the two blocks every profile's build reads beside its own.
+/// name, and the three blocks every profile's build reads beside its own.
 #[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
 struct BuiltFrom {
     profiles: BTreeMap<String, ProfileSpec>,
     view: ViewSpec,
     signals: BTreeMap<String, SignalSpec>,
+    plugins: BTreeMap<String, NamedPlugin>,
 }
 
 /// One profile a request may name under a binding that says
@@ -102,6 +105,9 @@ pub struct AppliedSpec {
     /// Whether a hash ring keyed by a prefix alone reads those hashes
     /// ([`Self::hashes_keyed_on_rings_alone`]).
     rings_alone: bool,
+    /// Whether nothing reads a block of a request
+    /// ([`Self::reads_no_block`]).
+    no_block: bool,
     /// The document's `view.max_block_hashes`: no read is past it.
     max_block_hashes: u32,
     /// The view's block size: a request that names none is counted by it.
@@ -116,11 +122,17 @@ pub struct AppliedSpec {
     lists: ViewLists,
     /// The document's `view.headers`, in their order
     /// ([`AppliedSpec::view_headers`]).
-    view_headers: Box<[Box<str>]>,
+    /// Each stands with its name as a map of headers finds it
+    /// ([`AppliedSpec::view_headers_kept`]).
+    view_headers: Box<[(Box<str>, KeptName)]>,
     /// Each binding's routing key sources, by the binding's place in the
     /// document; none where a binding names none
     /// ([`AppliedSpec::key_sources_for`]).
     key_sources: Box<[Option<KeySources>]>,
+    /// Whether a binding names a key source at all
+    /// ([`AppliedSpec::names_key_source`]).
+    #[cfg(feature = "in-process")]
+    names_key_source: bool,
     /// Whether a binding names a target source
     /// ([`AppliedSpec::names_target`]).
     names_target: bool,
@@ -130,6 +142,9 @@ pub struct AppliedSpec {
     /// bindings says so.
     #[cfg(feature = "in-process")]
     named: Box<[NamedProfile]>,
+    /// Whether every binding's sources hand a header's value whole
+    /// ([`AppliedSpec::hands_keys_whole`]).
+    keys_whole: bool,
     /// What the bindings say of the overload switch, taken together
     /// ([`AppliedSpec::overload_switch`]).
     overload_switch: OverloadSwitch,
@@ -205,6 +220,10 @@ impl AppliedSpec {
                 .bindings
                 .iter()
                 .all(|binding| binding.shadow.is_none());
+        // A stage can read what the workers hold of a request and declare
+        // none of its hashes: the lookup that names a request's holders
+        // then reads the size of one block, whatever the depth says.
+        let no_block = depth.read == HashDepth::Unread && !engine.needs().affinity;
         Self {
             engine,
             #[cfg(feature = "in-process")]
@@ -212,11 +231,13 @@ impl AppliedSpec {
                 profiles: document.profiles.clone(),
                 view: document.view.clone(),
                 signals: document.signals.clone(),
+                plugins: document.plugins.clone(),
             },
             digest: Some(digest),
             depth: depth.read,
             named_alone: depth.by_stage == HashDepth::Unread,
             rings_alone,
+            no_block,
             signal_columns,
             max_block_hashes: document.view.max_block_hashes,
             block_size: Gates::of(None, None, document.view.block_size).block_size,
@@ -229,12 +250,18 @@ impl AppliedSpec {
                 .view
                 .headers
                 .iter()
-                .map(|name| name.as_str().into())
+                .map(|name| (name.as_str().into(), KeptName::of(name)))
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
             #[cfg(feature = "in-process")]
             named: Box::default(),
+            keys_whole: key_sources
+                .iter()
+                .flatten()
+                .all(KeySources::hands_values_whole),
             overload_switch: OverloadSwitch::of(&document.bindings),
+            #[cfg(feature = "in-process")]
+            names_key_source: key_sources.iter().any(Option::is_some),
             key_sources,
         }
     }
@@ -244,9 +271,14 @@ impl AppliedSpec {
     /// `override: allowed`, every profile of the document, in name order.
     ///
     /// A named profile decides its request as `document` would with that
-    /// binding's `profile` written as the named one. So that document is
-    /// validated here, over the same `catalog` and denied headers, once
-    /// for each such binding and each profile but the binding's own.
+    /// binding's `profile` written as the named one and its canary left
+    /// out: a request that names another profile is not the canary's to
+    /// draw. Under a pair plan the name is written on the prefill side and
+    /// on the decode side, and the encode side of `epd` stays as it is.
+    /// So that document is validated here, over the same `catalog`
+    /// and denied headers, once for each such binding and each profile but
+    /// the binding's own: the one profile of a single plan, and the one
+    /// that both sides of a pair hold.
     ///
     /// A profile the binding could not name is left out: the validator
     /// refuses the rewritten document. A profile that a binding names as
@@ -272,17 +304,32 @@ impl AppliedSpec {
             if binding.profile_override != Override::Allowed {
                 continue;
             }
-            // The single plan's two spellings of its profile.
-            let own = binding.profile.as_ref();
-            let own = own.or_else(|| binding.profiles.get("single"));
+            // The single plan's two spellings of its profile. A pair's one
+            // name speaks for its two sides: it is the binding's own where
+            // both sides hold it.
+            let single = binding.plan.unwrap_or_default() == PlanName::Single;
+            let side = |side: &str| binding.profiles.get(side);
+            let own = if single {
+                binding.profile.as_ref().or_else(|| side("single"))
+            } else {
+                side("prefill").filter(|prefill| side("decode") == Some(prefill))
+            };
             for name in document.profiles.keys() {
                 let spec = if Some(name) == own {
                     None
                 } else {
                     let mut rewritten = document.clone();
                     let turned = &mut rewritten.bindings[at];
-                    turned.profile = Some(name.clone());
-                    turned.profiles.clear();
+                    if single {
+                        turned.profile = Some(name.clone());
+                        turned.profiles.clear();
+                    } else {
+                        // The encode side of `epd` stays the binding's.
+                        for side in ["prefill", "decode"] {
+                            turned.profiles.insert(side.into(), name.clone());
+                        }
+                    }
+                    turned.canary = None;
                     let Ok(built) = rewritten.built(catalog, denied_headers) else {
                         continue;
                     };
@@ -320,6 +367,7 @@ impl AppliedSpec {
             depth: HashDepth::Unread,
             named_alone: true,
             rings_alone: false,
+            no_block: true,
             signal_columns: Arc::default(),
             max_block_hashes: ViewSpec::default().max_block_hashes,
             block_size: Gates::default().block_size,
@@ -330,9 +378,12 @@ impl AppliedSpec {
             lists: ViewLists::default(),
             view_headers: Box::default(),
             key_sources: Box::default(),
+            #[cfg(feature = "in-process")]
+            names_key_source: false,
             names_target: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
+            keys_whole: true,
             overload_switch: OverloadSwitch::On,
         }
     }
@@ -425,9 +476,15 @@ impl AppliedSpec {
     /// Keeps `standing`'s stage objects, and with them what the stages
     /// hold, for each profile whose name and text did not change
     /// ([`Engine::keep_from`]). A profile's build reads three blocks of its
-    /// spec: its own, the spec's `view` and its `signals`. So a new spec
-    /// that changes `signals` builds every profile anew, and so does one
-    /// that changes `view`, with one exception.
+    /// spec whole: its own, the spec's `view` and its `signals`. So a new
+    /// spec that changes `signals` builds every profile anew, and so does
+    /// one that changes `view`, with one exception.
+    ///
+    /// Of the spec's `plugins` it reads the entry of each plugin it names.
+    /// So a changed entry builds anew the profiles that name its plugin,
+    /// and no other. A plugin's stage built anew takes over the hearing of
+    /// the standing stage of its name: its plugin hears a lease issued
+    /// before to its end.
     ///
     /// The exception is a view that differs in its header list alone
     /// ([`ViewSpec::same_but_for_headers`]). No stage is built from that
@@ -449,9 +506,15 @@ impl AppliedSpec {
     pub(crate) fn keep_from(&mut self, standing: &Self) {
         let (new, old) = (&self.built_from, &standing.built_from);
         let read_alike = new.view.same_but_for_headers(&old.view) && new.signals == old.signals;
+        let moved = |stage: &str| new.plugins.get(stage) != old.plugins.get(stage);
         let same = |name: &str| {
             let block = new.profiles.get(name);
-            read_alike && block.is_some() && block == old.profiles.get(name)
+            let names_moved = block.is_some_and(|p| {
+                let filters = p.filter.iter().map(|stage| stage.name());
+                let scorers = p.score.iter().map(|stage| stage.name());
+                filters.chain(scorers).chain([p.pick.name()]).any(moved)
+            });
+            read_alike && block.is_some() && block == old.profiles.get(name) && !names_moved
         };
         self.engine.keep_from(&standing.engine, same);
     }
@@ -568,6 +631,26 @@ impl AppliedSpec {
         self.rings_alone
     }
 
+    /// Whether nothing under this generation reads a block of a request:
+    /// no stage declares the hashes, so [`Self::block_hashes_read`]
+    /// answers `0` for every kind and size, and no stage reads what the
+    /// workers hold of a request. A stage can read that and declare no
+    /// hash: the lookup that names a request's holders then counts the
+    /// request's blocks by the size of one. Both are asked of every
+    /// profile's stages, live and shadow, a plugin's row among them: the
+    /// engine's needs fold them all in, as the depth does, so a shadow
+    /// needs no test of its own here. The engine's own call makes
+    /// no hashes' value of a prompt no block of which is read and looks up
+    /// no model's block size for it: it writes the prompt's sizes into the
+    /// request's facts, and no size of a block.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) const fn reads_no_block(&self) -> bool {
+        self.no_block
+    }
+
     /// What the host must feed under this generation
     /// ([`Engine::needs`]).
     #[must_use]
@@ -582,10 +665,58 @@ impl AppliedSpec {
     /// ([`RequestFacts::session_key`](crate::engine::RequestFacts::session_key)).
     /// `None` where no binding matches or the binding names no source: the
     /// request carries no key.
+    ///
+    /// Under a document a binding of which matches by a fact of the
+    /// request, no one binding answers for a model whose first binding
+    /// asks such a fact. The answer is `None` for that model, whatever its
+    /// bindings name. [`Self::key_sources_of`] answers for a request there.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         let at = self.engine.binding_position(model, phase)?;
+        self.key_sources_at(at)
+    }
+
+    /// [`Self::key_sources_for`] by a request: the sources of the binding
+    /// the request of `facts` resolves to at its phase, as its decision
+    /// finds that binding. Under a document a binding of which matches by a
+    /// fact of the request, that is the first binding of the request's
+    /// model and phase whose every field holds for it.
+    ///
+    /// It reads of `facts` what a binding's match reads: the model, the
+    /// phase, the prompt's sizes
+    /// ([`RequestFacts::prompt_size`](crate::engine::RequestFacts::prompt_size)),
+    /// the tenant, the priority band and the headers the view shows. It
+    /// reads no key. So a host that makes its facts itself states those
+    /// first, asks here, derives the request's key by the answer and
+    /// writes the key into the same facts.
+    ///
+    /// `None` where no binding takes the request or its binding names no
+    /// source: the request carries no key. Under a document that states no
+    /// request field the answer is [`Self::key_sources_for`]'s, for every
+    /// model and phase.
+    ///
+    /// A host that derives its keys by this call says so on its catalog
+    /// ([`StageRegistry::keying_by_binding`]). The validator takes a
+    /// sessions rule beside such a match over that catalog alone.
+    #[must_use]
+    pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
+        let at = self.engine.binding_position_of(facts, facts.phase)?;
+        self.key_sources_at(at)
+    }
+
+    /// The sources the binding at `at` names, by its place in the
+    /// document: `None` where it names none.
+    pub(crate) fn key_sources_at(&self, at: u32) -> Option<&KeySources> {
         self.key_sources.get(usize::try_from(at).ok()?)?.as_ref()
+    }
+
+    /// Whether a binding of this generation names a key source at all,
+    /// decided when the document was applied. Under a generation where none
+    /// does, no request carries a key: the engine's own placing call asks
+    /// this first and looks no binding up for a request's sources.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn names_key_source(&self) -> bool {
+        self.names_key_source
     }
 
     /// Whether a binding of this generation takes a routing key from the
@@ -648,7 +779,31 @@ impl AppliedSpec {
     /// [`Header`](crate::engine::view::Header), which names its header by
     /// its place here.
     pub fn view_headers(&self) -> impl Iterator<Item = &str> {
-        self.view_headers.iter().map(|name| &**name)
+        self.view_headers.iter().map(|(name, _)| &**name)
+    }
+
+    /// [`Self::view_headers`], each with its name as a map of headers
+    /// finds it ([`KeptName`]): the engine's own placing call reads a
+    /// request's headers by them.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) fn view_headers_kept(&self) -> impl Iterator<Item = (&str, &KeptName)> {
+        self.view_headers.iter().map(|(name, kept)| (&**name, kept))
+    }
+
+    /// Whether a routing key a header hands under this generation is that
+    /// header's whole value: no binding's sources take a lineage suffix off
+    /// ([`KeySources::derive`]). A key that leaves in the clear is then the
+    /// text of its header, and the engine's own call states that header to
+    /// a stage by the key's text: the header is read once a request.
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(dead_code, reason = "the engine's own placing call reads it")
+    )]
+    pub(crate) const fn hands_keys_whole(&self) -> bool {
+        self.keys_whole
     }
 }
 

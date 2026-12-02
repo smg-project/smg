@@ -20,6 +20,12 @@
 //! a request forwarded unread that is handed back to the buffered path
 //! behind its pick is placed again, and where its body states an id the
 //! second decision stands under that id.
+//!
+//! Under a controller (`--grand-central-address`) the ring holds the
+//! decisions of this gateway's own engine alone. A request the controller
+//! placed leaves no record here: the controller keeps its sample, and its
+//! own `Explain` call reads it. The 404 of an id that finds no record says
+//! so there.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -56,6 +62,17 @@ const NOT_KEPT: (&str, &str) = (
     "No decision of that request id is in the ring",
 );
 
+/// [`NOT_KEPT`] on a gateway under a controller (`--grand-central-address`):
+/// the same code, and one sentence more. A request the controller placed
+/// leaves no record in this gateway's ring, and the controller's own
+/// `Explain` call answers for it.
+const NOT_KEPT_HERE: (&str, &str) = (
+    NOT_KEPT.0,
+    "No decision of that request id is in the ring. This gateway is under a Grand Central \
+     controller (--grand-central-address): the controller's Explain call answers for a \
+     request the controller placed",
+);
+
 /// The 404 of an id that finds no record, with its code and its reason.
 fn not_found((code, reason): (&str, &str)) -> Response {
     refusal(StatusCode::NOT_FOUND, code, reason.to_string())
@@ -73,8 +90,9 @@ fn addresses(workers: &[Arc<dyn Worker>]) -> HashMap<WorkerId, &str> {
 
 /// `GET /policy/explain/{request_id}`: 200 with the kept decision of the
 /// request the id names, or 404 with one of three reasons ([`OFF`],
-/// [`NO_SAMPLE`], [`NOT_KEPT`]). This handler refuses no id for its form:
-/// an id the path extractor read is looked up as it is given.
+/// [`NO_SAMPLE`], [`NOT_KEPT`]). On a gateway under a controller the third
+/// says one sentence more ([`NOT_KEPT_HERE`]). This handler refuses no id
+/// for its form: an id the path extractor read is looked up as it is given.
 ///
 /// The answer is the Grand Central crate's JSON of the record
 /// (`DecisionRecord::json`), under the engine of the policy spec in force.
@@ -98,7 +116,8 @@ pub(super) async fn get(
         return not_found(NO_SAMPLE);
     }
     let Some(record) = engine.explained(request_id.as_bytes()) else {
-        return not_found(NOT_KEPT);
+        let follows = state.context.follows_controller();
+        return not_found(if follows { NOT_KEPT_HERE } else { NOT_KEPT });
     };
     let workers = state.context.worker_registry.get_all();
     let addresses = addresses(&workers);

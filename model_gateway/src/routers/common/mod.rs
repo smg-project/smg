@@ -237,7 +237,8 @@ pub mod bench_support {
         attempt_ledger::AttemptLedger,
         overload,
         placement::{
-            select_pair, select_single, Placed, PlacedPair, PlacementInputs, RequestEnd, Stated,
+            select_pair, select_single, AskedPair, Decider, OwnPlacer, Placed, PlacedPair,
+            PlacementInputs, RequestEnd, Stated,
         },
         prefill_admission::hold_unbounded,
         sse::sse_channel,
@@ -274,6 +275,42 @@ pub mod bench_support {
                 Self::Http => RoutingPool::HttpRegular,
                 Self::Grpc => RoutingPool::GrpcPipelineRegular,
             }
+        }
+
+        /// A single placement as the route's router makes it. The gRPC
+        /// stage calls the plain front. The regular HTTP router first
+        /// reads who decides the request ([`OwnPlacer::decider`]), and
+        /// places it by the gateway's own placer where no controller does:
+        /// a bench's registry is under none.
+        ///
+        /// Both routes read the engine once, and under no engine neither
+        /// reads more. So the bench tells its two routes apart under an
+        /// engine alone: a classic cell counts no test of the bench's own,
+        /// and a cell under the engine counts that one test.
+        #[inline(always)]
+        fn single(
+            self,
+            registry: &WorkerRegistry,
+            policies: &PolicyRegistry,
+            model: &str,
+            inputs: PlacementInputs<'_>,
+        ) -> Option<Placed> {
+            let (pool, stated) = (self.pool(), Stated::nothing);
+            let own = OwnPlacer(policies.engine());
+            if own.0.is_none() {
+                return own
+                    .select_single(registry, policies, model, pool, None, inputs, stated)
+                    .ok();
+            }
+            let own = match self {
+                Self::Http => match own.decider(policies) {
+                    Decider::Here(own) => own,
+                    Decider::Controller(_) => return None,
+                },
+                Self::Grpc => own,
+            };
+            own.select_single(registry, policies, model, pool, None, inputs, stated)
+                .ok()
         }
     }
 
@@ -437,10 +474,82 @@ pub mod bench_support {
         tokens: Option<&[u32]>,
         headers: Option<&HeaderMap>,
     ) -> Option<usize> {
-        let pool = route.pool();
         let inputs = PlacementInputs {
             tokens,
             headers,
+            ..Default::default()
+        };
+        let worker = route.single(registry, policies, model, inputs)?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(headers, None));
+        drop(guard);
+        Some(went)
+    }
+
+    /// [`route_classic`] on the regular HTTP router of a gateway under a
+    /// controller's address. The route reads who decides the request, asks
+    /// the controller, waits for its answer and places the request by it:
+    /// the two halves that router takes around its wait (`Asking::ask`,
+    /// then `AskedSingle::place`). Where no controller decides, the
+    /// gateway's own placer places the request. A function of its own, so
+    /// that every other cell runs the code it ran before this one.
+    pub async fn route_asked(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        tokens: Option<&[u32]>,
+        headers: Option<&HeaderMap>,
+    ) -> Option<usize> {
+        let inputs = || PlacementInputs {
+            tokens,
+            headers,
+            ..Default::default()
+        };
+        let (pool, stated) = (RoutingPool::HttpRegular, Stated::nothing);
+        let placed = match OwnPlacer(policies.engine()).decider(policies) {
+            Decider::Here(own) => {
+                own.select_single(registry, policies, model, pool, None, inputs(), stated)
+            }
+            Decider::Controller(asking) => {
+                let ask = asking.ask(registry, model, pool, None, &inputs(), stated());
+                ask.await.place(registry, policies, model, inputs())
+            }
+        };
+        let worker = placed.ok()?;
+        let shed =
+            overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
+        if shed.is_some() {
+            return None;
+        }
+        let went = placed_on(worker.worker());
+        let guard = worker.into_guard(policies.sticky_key(headers, None));
+        drop(guard);
+        Some(went)
+    }
+
+    /// [`route_classic`] for a request whose route states a rule of its own
+    /// (`PlacementInputs::candidate_filter`): one that refuses the fleet's
+    /// first worker and takes every other. A function of its own, so that
+    /// a request with no rule runs the code it ran before this one.
+    pub fn route_ruled(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        route: Route,
+        tokens: Option<&[u32]>,
+        headers: Option<&HeaderMap>,
+    ) -> Option<usize> {
+        let pool = route.pool();
+        let but_first = |worker: &dyn Worker| !worker.url().ends_with("-0000:9000");
+        let inputs = PlacementInputs {
+            tokens,
+            headers,
+            candidate_filter: Some(&but_first),
             ..Default::default()
         };
         let worker = select_single(
@@ -476,22 +585,12 @@ pub mod bench_support {
         text: &str,
         headers: Option<&HeaderMap>,
     ) -> Option<usize> {
-        let pool = route.pool();
         let inputs = PlacementInputs {
             text: Some(text),
             headers,
             ..Default::default()
         };
-        let worker = select_single(
-            registry,
-            policies,
-            model,
-            pool,
-            None,
-            inputs,
-            Stated::nothing,
-        )
-        .ok()?;
+        let worker = route.single(registry, policies, model, inputs)?;
         let shed =
             overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
         if shed.is_some() {
@@ -515,6 +614,21 @@ pub mod bench_support {
         model: &str,
         tokens: Option<&[u32]>,
     ) -> Option<usize> {
+        route_pair_by(registry, policies, model, tokens, None)
+    }
+
+    /// The body of [`route_pair`], handed the controller's answer where the
+    /// route holds one for the pair. Laid by force into each front: a pair
+    /// of [`route_pair`] hands a literal `None` and runs the code it ran
+    /// before.
+    #[inline(always)]
+    fn route_pair_by(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        tokens: Option<&[u32]>,
+        answer: Option<AskedPair<'_>>,
+    ) -> Option<usize> {
         let pairs = registry
             .get_routing_snapshot(model)
             .pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
@@ -531,6 +645,7 @@ pub mod bench_support {
             None,
             inputs,
             Stated::nothing,
+            answer,
         )
         .ok()?;
         let went = placed_on(pair.prefill.worker());
@@ -553,6 +668,28 @@ pub mod bench_support {
         Some(went)
     }
 
+    /// [`route_pair`] as the HTTP pair router places a pair. The route
+    /// first reads who decides the pair (`OwnPlacer::decider`), ahead of
+    /// its admission queue. A gateway under no controller asks nobody
+    /// there and never waits. The route's one selection then places the
+    /// pair, handed the slot of the answer. The route holds that slot
+    /// across its queue, so it is shown to an opaque reader here. No pair
+    /// cell of the bench is under a controller: under one this front
+    /// answers `None` and asks nobody.
+    pub fn route_pair_asked(
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model: &str,
+        tokens: Option<&[u32]>,
+    ) -> Option<usize> {
+        let mut asked = match OwnPlacer(policies.engine()).decider(policies) {
+            Decider::Here(_) => None,
+            Decider::Controller(_) => return None,
+        };
+        let answer = black_box(&mut asked).take();
+        route_pair_by(registry, policies, model, tokens, answer)
+    }
+
     /// [`route_classic`] on a route that tells the request's end: the same
     /// placement and overload read, and then `end`'s form of the request's
     /// end where [`route_classic`] drops its guard at once.
@@ -565,22 +702,12 @@ pub mod bench_support {
         headers: Option<&HeaderMap>,
         end: Ended,
     ) -> Option<usize> {
-        let pool = route.pool();
         let inputs = PlacementInputs {
             tokens,
             headers,
             ..Default::default()
         };
-        let worker = select_single(
-            registry,
-            policies,
-            model,
-            pool,
-            None,
-            inputs,
-            Stated::nothing,
-        )
-        .ok()?;
+        let worker = route.single(registry, policies, model, inputs)?;
         let shed =
             overload::shed_if_worker_overloaded(&*worker, model, registry.overload_shed_enabled());
         if shed.is_some() {
@@ -688,6 +815,7 @@ pub mod bench_support {
             None,
             inputs,
             Stated::nothing,
+            None,
         )
         .ok()?;
         let went = placed_on(pair.prefill.worker());
@@ -850,6 +978,7 @@ pub mod bench_support {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 )
                 .ok()
                 .map(|pair| (pair.prefill.into_worker(), pair.decode.into_worker()))

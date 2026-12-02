@@ -514,11 +514,10 @@ async fn a_standby_passes_its_probes_only_while_it_is_synced_with_its_leader() {
 }
 
 /// A row its leader wrote reaches the published world of a standby that
-/// still follows. The standby's applier leaves the followed row's build
-/// owed, and no write of the standby's own comes behind it: its own serve
-/// pays the publication, as a leader's serve pays its own. The row is on
-/// file with its build owed from the applier's one hold of the table, so a
-/// read that finds the row and no build owed found the build paid.
+/// still follows, with no write of the standby's own behind it. The
+/// standby's store publishes a world behind the followed join, which lists
+/// its member. Its holder reads the row under its key, and the holder's
+/// cut over the store holds it under that key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -531,17 +530,20 @@ async fn a_followed_row_reaches_the_published_world_of_a_standby() {
     let port = leader.replication.port();
     let mut standby = Replica::serve("replication-1", FOLLOWER, port, shared(&dir)).await;
     standby.reads(State::Follower).await;
+    // The worlds the standby's store published so far: the followed join
+    // publishes one more.
+    let before = standby.store.publications();
     let published = |replica: &Replica| {
-        // The row the holder reads under the key, where the holder's cut
-        // holds it under that key: the rows the holder and the store both
-        // hold.
+        // A world published behind the count above, and the row the holder
+        // reads under the key, where the holder's cut holds it under that
+        // key: the rows the holder and the store both hold.
         let row = replica.workers.read_row_under("http://a:8000");
         let cut = replica.workers.checkpoint(&replica.store).rows;
-        let on_file = row.is_some_and(|row| {
+        let held = row.is_some_and(|row| {
             cut.iter()
                 .any(|told| told.id == row.id && told.facts.key == "http://a:8000")
         });
-        on_file && replica.store.publish_due().is_none()
+        held && replica.store.publications() > before
     };
     assert!(!published(&standby), "no row is written yet");
 

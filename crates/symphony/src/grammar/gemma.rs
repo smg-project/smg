@@ -429,11 +429,12 @@ mod tests {
             {"type": "const_string", "value": ":"},
             untyped(),
         ]});
+        // The table says its template writes nothing between two calls: required calls stand back
+        // to back.
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<|tool_call>"],
+                "type": "tags_with_separator",
                 "tags": [
                     {
                         "type": "tag",
@@ -458,6 +459,7 @@ mod tests {
                         "end": "}<tool_call|>",
                     },
                 ],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
@@ -499,11 +501,11 @@ mod tests {
             string,
             {"type": "regex", "pattern": format!("{LITERALS}|None")},
         ]});
+        // Nothing stands between two calls here either: required calls stand back to back.
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<start_function_call>"],
+                "type": "tags_with_separator",
                 "tags": [{
                     "type": "tag",
                     "begin": "<start_function_call>call:note{",
@@ -515,6 +517,7 @@ mod tests {
                     ]},
                     "end": "}<end_function_call>",
                 }],
+                "separator": "",
                 "at_least_one": true,
             }})
         );
@@ -924,6 +927,9 @@ mod tests {
             payload["format"]["elements"][1],
             value!({"type": "optional", "content": {"type": "const_string", "value": "<channel|>"}})
         );
-        assert_eq!(payload["format"]["elements"][2]["type"], "triggered_tags");
+        assert_eq!(
+            payload["format"]["elements"][2]["type"],
+            "tags_with_separator"
+        );
     }
 }

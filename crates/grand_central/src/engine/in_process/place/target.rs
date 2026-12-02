@@ -144,8 +144,8 @@ fn held<'a>(
 /// shed is on the side that decision's shed names. Where the route's rule
 /// took no worker of a list behind the call's first ask, that is the
 /// list's side for a pair held to its named prefill alone, the named
-/// prefill's first, and none for an encode request the pass is laid for
-/// ([`again`](super::pair::again)). Where the call had no worker for its
+/// prefill's first ([`again`](super::pair::again)), with an encode pass
+/// laid for the request and with none. Where the call had no worker for its
 /// asks it is on `unsent`, the side its last ask could not send to
 /// ([`Call::unsent`]): none for a single request, and none for an encode
 /// request the pass is laid for, whose walk writes none. Any other answer
@@ -363,9 +363,8 @@ pub(super) fn single<'a>(
 /// names none, and `Some(None)` where its text is no number
 /// ([`KeySources::target`](crate::document::KeySources::target)).
 pub(super) fn number(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
-    let sources = spec.key_sources_for(request.model, request.phase());
-    let headers = request.headers;
-    sources.and_then(|sources| sources.target(|name| headers.header(name)))
+    let sources = spec.key_sources_for(request.model, request.phase())?;
+    sources.target_by(&super::ByKeptName(request.headers))
 }
 
 /// What holds a pair to the workers its request names: the number
@@ -561,7 +560,8 @@ pub(super) fn pair<'a>(
 /// header, and changes nothing else of its answer.
 ///
 /// One that names a worker and that the encode pass is not laid for
-/// ([`super::pair::laid`]) is its pair's alone: it states no items
+/// (`EncodeItems::lays_a_pass`, the pass's own test) is its pair's alone:
+/// it states no items
 /// ([`PlaceRequest::encode`]), or none by an empty list, and holds its
 /// decode to no images. It is answered as a pair that names that worker
 /// is, by the pair's own arm over the pair's two lists ([`pair`]), which
@@ -640,7 +640,8 @@ pub(super) fn encode<'a>(
     let Some(held) = engine.caught(read).map_err(Unplaced::Refused)? else {
         return super::encode::three(engine, request, lists);
     };
-    match request.encode.filter(|_| super::pair::laid(request)) {
+    let pixels = request.media.holds_pixels();
+    match request.encode.filter(|items| items.lays_a_pass(pixels)) {
         Some(items) => {
             let items = super::encode::ringed(request, items);
             named(engine, request, &lists.pair, held, (lists, items))
@@ -1044,8 +1045,7 @@ fn held_pair<'a, B: Beside<'a>>(
     // was. Held to its prefill alone, the call asks again as any pair's
     // does, and its rule is asked of that one place: a rule that then
     // takes no worker of a list sheds the request on that list's side,
-    // the named prefill's first, and on none where the encode pass is
-    // laid for it.
+    // the named prefill's first.
     call.named = if decode.is_some() {
         super::Named::Both
     } else {

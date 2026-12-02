@@ -259,7 +259,7 @@ fn pick_of(profile: &str) -> Option<WorkerId> {
 /// decisions does: it makes each of them.
 #[test]
 fn a_stage_that_needs_the_lifecycle_is_built_where_the_hosts_leases_are_on_file() {
-    let on_file = kept_catalog().without_lifecycle();
+    let on_file = kept_catalog();
     for profile in [
         r#"{"score":["kept"],"pick":"best"}"#,
         r#"{"score":["high-id",{"kept":{"weight":2}}],"pick":"best"}"#,
@@ -705,4 +705,60 @@ fn the_stock_catalog_is_the_lists_the_spec_publishes() {
             panic!("{name}: {unknown:?}");
         }
     }
+}
+
+/// The words the catalog of a host of the placing calls says
+/// ([`StageRegistry::asking_by_placing_calls`]): its sum, word by word, and
+/// no other. A word added to this list turns a feature on at that landing
+/// in every host that says the sum, an SMG gateway among them. So the
+/// change that adds one carries a case through the gateway too.
+///
+/// The validator takes over the sum what it takes over the sum's words,
+/// and the sum opens no other refusal.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    // The sum's words, each by its own call.
+    let words = StageRegistry::builtin().keying_by_binding();
+    // A catalog prints every word it holds, so a word that joins the sum
+    // or leaves it shows here.
+    assert_eq!(format!("{sum:?}"), format!("{words:?}"));
+    assert_ne!(
+        format!("{sum:?}"),
+        format!("{:?}", StageRegistry::builtin())
+    );
+
+    let document = |bindings: &str| -> PolicySpec {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"random"}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        serde_json::from_str(&text).expect("a well-formed document")
+    };
+    // A sessions rule beside a match on a fact of the request: the sum's
+    // word opens it, and the stock table refuses it by the rule's path.
+    let ruled = document(concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
+        r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"p"}"#
+    ));
+    assert!(ruled.validate_in(&sum, &[]).is_ok());
+    assert!(ruled.validate_in(&words, &[]).is_ok());
+    assert_eq!(
+        ruled.validate().err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].sessions".to_owned(),
+            what: "a sessions rule in a document that matches by a fact of the request",
+        })
+    );
+    // A match by a tenant asks a word of what a host states. The sum does
+    // not say it, and refuses the field as the stock table does.
+    let tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);
+    let refused = || SpecError::NotInBuild {
+        path: "bindings[0].match.tenant".to_owned(),
+        what: "the tenant matcher",
+    };
+    assert_eq!(tenant.validate_in(&sum, &[]).err(), Some(refused()));
+    assert_eq!(tenant.validate().err(), Some(refused()));
 }

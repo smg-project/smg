@@ -147,13 +147,14 @@ impl framework::Filter for ReadsHeld {
     }
 }
 
-/// Every pool a decision reads has its cells, and a side the admission
-/// narrows carries its admitted rows' cells. Here the admission leaves out
-/// the first prefill and the first decode, so each side's admitted row
-/// stands at position 0, where the host's cells hold its neighbour's
-/// value. The request's own cells name no pool. Each row that is asked
-/// reads its own value: a prefill 10 and its place, a decode 20 and its
-/// place, an encoder 30 and its place.
+/// Every pool a decision reads has its cells. Here the pass leaves out
+/// the first prefill and the first decode, and each side's admitted row
+/// is read at its own place in its host's list, with the host's cells.
+/// The one open encoder stands second in its pool and first among the
+/// encoders offered, which carry their own rows' cells. The request's own
+/// cells name no pool. Each row that is asked reads its own value: a
+/// prefill 10 and its place, a decode 20 and its place, an encoder 30 and
+/// its place.
 #[test]
 fn each_admitted_row_and_each_encoder_reads_its_own_cells() {
     let read = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -260,9 +261,10 @@ fn cells_of_no_signal_are_lent_to_the_encoders_offered_as_cells() {
     }
 }
 
-/// The decision of a bed whose admission narrows both sides, as the case
-/// above lays it, with `prefill` and `decode` cells handed for two rows a
-/// side.
+/// The decision of a bed laid as the case above lays it, but with no
+/// encoder open, with `prefill` and `decode` cells handed for two rows a
+/// side. The pass answers for its encoders ahead of its pair's decision,
+/// so the pair's own assertion of the cells is never reached here.
 #[cfg(debug_assertions)]
 fn decided_over_cells(prefill: usize, decode: usize) {
     let cell = SignalCell {
@@ -281,7 +283,7 @@ fn decided_over_cells(prefill: usize, decode: usize) {
     ];
     bed.encoders = vec![
         unready(row(0, Role::Encode, 0, 0)),
-        row(1, Role::Encode, 0, 3),
+        unready(row(1, Role::Encode, 0, 3)),
     ];
     bed.facts = vec![pushing(1), pushing(2)];
     bed.decode_images = true;
@@ -293,9 +295,9 @@ fn decided_over_cells(prefill: usize, decode: usize) {
 }
 
 /// A debug build refuses a side's cells of another shape at the entry,
-/// whatever the admission. The copy for the admitted rows pads a short
-/// set with cells of no value, and the pair's own assertion then reads
-/// the copy.
+/// before a stage of the encode side is asked. The pair's own assertion
+/// stands behind the pass's answers for its encoders, and the bed holds
+/// no open encoder: the entry's assertion alone refuses here.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the signal cells are those of the rows the decision was given")]
@@ -311,8 +313,8 @@ fn a_debug_build_refuses_the_decodes_cells_of_another_shape_at_the_encode_entry(
 }
 
 /// A release build asserts no shape, so the host's cells may end before an
-/// admitted row. The scratch is one a side for every pass: a pass's cells
-/// are its own rows' alone.
+/// encoder offered. The rows admitted are one list for every pass: a
+/// pass's cells are its own rows' alone.
 #[test]
 fn an_admitted_row_outside_the_hosts_cells_takes_cells_of_no_value() {
     let cell = |value| SignalCell {
