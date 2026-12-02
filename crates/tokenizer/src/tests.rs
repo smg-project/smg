@@ -876,6 +876,160 @@ fn byte_fallback_invalid_run_keeps_the_decode_window_bounded() {
     assert!(max_window <= 16, "held window grew to {max_window} tokens");
 }
 
+#[test]
+fn byte_fallback_held_literal_run_reads_the_last_ids_alone() {
+    // A run of literal U+FFFD written as byte tokens stays held while it is
+    // valid. Each held step reads the last ids of the window: it renders
+    // nothing and asks nothing of the ids pending before it (both were
+    // proportional to the run so far, quadratic over the run).
+    use crate::{
+        huggingface::{render_every_token, rendered_ids, skip_tests},
+        sequence::Sequence,
+        stream::DecodeStream,
+        SequenceDecoderOutput, StopSequenceConfig, StopSequenceDecoder,
+    };
+    let tokenizer = byte_fallback_full_tokenizer(vec![]);
+    let literal = byte_ids("\u{FFFD}");
+    let run: Vec<u32> = literal.iter().copied().cycle().take(3_000).collect();
+    let mut decoder =
+        StopSequenceDecoder::new(tokenizer.clone(), StopSequenceConfig::default(), true);
+    let (rendered, asked) = (rendered_ids(), skip_tests());
+    for &id in &run {
+        assert_eq!(
+            decoder.process_token(id).unwrap(),
+            SequenceDecoderOutput::Held
+        );
+    }
+    let (rendered, asked) = (rendered_ids() - rendered, skip_tests() - asked);
+    assert!(rendered <= 3_000, "the held run rendered {rendered} ids");
+    assert!(asked <= 4 * 3_000, "the held run asked {asked} skip tests");
+    assert_eq!(
+        decoder.process_token(1).unwrap(),
+        SequenceDecoderOutput::Text(format!("{}x", "\u{FFFD}".repeat(1_000)))
+    );
+
+    // Every step equals the step that renders every token and reads every
+    // pending id: the run cut at every byte, behind nothing, a piece, a
+    // character of bytes, a skipped special token and an invalid byte, with
+    // a piece, an invalid byte, a stray continuation, a special token, an id
+    // with no token and a character behind it.
+    let heads: [&[u32]; 5] = [&[], &[1], &[197, 171], &[258], &[257]];
+    let tails: [&[u32]; 7] = [
+        &[],
+        &[1],
+        &[257],
+        &[130],
+        &[258, 241],
+        &[100_000, 193],
+        &[197, 171, 1],
+    ];
+    let mut compared = 0;
+    for head in heads {
+        for len in 0..=14 {
+            for tail in tails {
+                let ids: Vec<u32> = head
+                    .iter()
+                    .chain(literal.iter().cycle().take(len))
+                    .chain(tail)
+                    .copied()
+                    .collect();
+                for skip in [true, false] {
+                    for stop_matching in [false, true] {
+                        let case = format!("ids={ids:?} skip={skip} matching={stop_matching}");
+                        let build = || {
+                            let config = StopSequenceConfig::default();
+                            if stop_matching {
+                                StopSequenceDecoder::for_stop_matching(
+                                    tokenizer.clone(),
+                                    config,
+                                    skip,
+                                )
+                            } else {
+                                StopSequenceDecoder::new(tokenizer.clone(), config, skip)
+                            }
+                        };
+                        let (mut short, mut full) = (build(), build());
+                        for &id in &ids {
+                            render_every_token(true);
+                            let want = full.process_token(id).unwrap();
+                            render_every_token(false);
+                            assert_eq!(short.process_token(id).unwrap(), want, "{case}");
+                        }
+                        render_every_token(true);
+                        let want = full.finish().unwrap();
+                        render_every_token(false);
+                        assert_eq!(short.finish().unwrap(), want, "{case}");
+                        assert_eq!(
+                            short.prefix_mismatches(),
+                            full.prefix_mismatches(),
+                            "{case}"
+                        );
+                        compared += ids.len();
+                    }
+                }
+            }
+        }
+    }
+
+    // Behind a prompt whose last bytes are an open run, which no step has
+    // read: a seeded sequence reads them whole at its first step; a stream
+    // lays them pending and reads them whole at no step. Every step and
+    // the end of both equal those of the step that renders every token.
+    let prompts: [&[u32]; 6] = [
+        &[1, 241],
+        &[1, 241, 193],
+        &[241, 193, 191, 241, 193],
+        &[257, 34, 34, 34, 241],
+        &[1, 241, 34, 34, 34, 34],
+        &[241, 193, 191, 241, 193, 191],
+    ];
+    for prompt in prompts {
+        for phase in 0..3 {
+            for len in 0..=9 {
+                for tail in tails {
+                    let ids: Vec<u32> = literal
+                        .iter()
+                        .cycle()
+                        .skip(phase)
+                        .take(len)
+                        .chain(tail)
+                        .copied()
+                        .collect();
+                    for skip in [true, false] {
+                        let case = format!("prompt={prompt:?} ids={ids:?} skip={skip}");
+                        let build = || {
+                            Sequence::with_tokens_and_options(
+                                tokenizer.clone(),
+                                prompt.to_vec(),
+                                skip,
+                            )
+                        };
+                        let (mut short, mut full) = (build(), build());
+                        render_every_token(true);
+                        let mut wide = DecodeStream::new(tokenizer.clone(), prompt, skip);
+                        render_every_token(false);
+                        let mut narrow = DecodeStream::new(tokenizer.clone(), prompt, skip);
+                        for &id in &ids {
+                            render_every_token(true);
+                            let want = (full.append_token(id).unwrap(), wide.step(id).unwrap());
+                            render_every_token(false);
+                            let got = (short.append_token(id).unwrap(), narrow.step(id).unwrap());
+                            assert_eq!(got, want, "{case}");
+                        }
+                        render_every_token(true);
+                        let want = (full.finish().unwrap(), wide.flush().unwrap());
+                        render_every_token(false);
+                        let got = (short.finish().unwrap(), narrow.flush().unwrap());
+                        assert_eq!(got, want, "{case}");
+                        compared += ids.len();
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 20_000, "{compared} steps compared");
+}
+
 /// One stream through the client stop decoder with special tokens skipped:
 /// its whole text, the steps that gave text, the recoveries it counted and
 /// the longest window it held.
@@ -3369,6 +3523,47 @@ fn decode_stream_sends_no_replacement_character_of_the_prompt_again() {
             (&[259, 232, 153], &[167], &["\u{65e5}", ""]),
             (&[259, 241], &[193, 191, 1], &["", "", "\u{FFFD}x", ""]),
             (&[259, 241, 193], &[191, 1], &["", "\u{FFFD}x", ""]),
+        ];
+        for (prompt, steps, want) in rows {
+            assert_eq!(
+                decode_stream_chunks(&tokenizer, prompt, steps, skip),
+                want,
+                "prompt {prompt:?} steps {steps:?} skip={skip}"
+            );
+        }
+    }
+}
+
+/// Replacement characters a stream makes behind a literal one its bytes
+/// completed are text of the stream: a prompt that ends inside that literal
+/// takes none of them off, whether tokens or bytes spell them. Where a byte
+/// behind the literal breaks its run, the bytes of the prompt stay lost and
+/// their characters come off as text sent (the last row).
+#[test]
+fn decode_stream_keeps_replacement_characters_made_behind_a_completed_literal() {
+    let tokenizer = byte_fallback_full_with(vec![], &[("\u{FFFD}", 259)]);
+    for skip in [true, false] {
+        let rows: [(&[u32], &[u32], &[&str]); 4] = [
+            (
+                &[241, 193],
+                &[191, 259, 259, 1],
+                &["", "", "", "\u{FFFD}\u{FFFD}\u{FFFD}x", ""],
+            ),
+            (
+                &[241],
+                &[193, 191, 259, 259, 259, 1],
+                &["", "", "", "", "", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}x", ""],
+            ),
+            (
+                &[241, 193],
+                &[191, 241, 193, 191, 259, 1],
+                &["", "", "", "", "", "\u{FFFD}\u{FFFD}\u{FFFD}x", ""],
+            ),
+            (
+                &[241, 193],
+                &[191, 130, 259, 1],
+                &["", "", "", "\u{FFFD}\u{FFFD}\u{FFFD}x", ""],
+            ),
         ];
         for (prompt, steps, want) in rows {
             assert_eq!(

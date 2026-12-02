@@ -225,7 +225,59 @@ impl PieceTable {
         }
         self.text_of(id).ends_with('\u{FFFD}')
     }
+
+    /// Whether the text [`Self::render`] gives ends in a replacement
+    /// character for certain, read from the last ids alone: `ids` are the
+    /// rendered ids from the last one backwards. The last piece that adds
+    /// text decides: a piece of text (or a kept special token) by its own
+    /// text, a byte token by the end of its run. A run that is valid UTF-8
+    /// ends in its last character, which is a suffix of its last four
+    /// bytes, and any other run renders one replacement character per
+    /// byte: the text ends in one unless such a suffix is valid and ends in
+    /// another character. `false` also where the ids render nothing, and
+    /// where skipped ids keep the read from the run's last four bytes or
+    /// its start.
+    pub(crate) fn tail_ends_in_replacement(
+        &self,
+        ids: impl Iterator<Item = TokenIdType>,
+        skip_special_tokens: bool,
+    ) -> bool {
+        let mut tail = [0u8; 4];
+        let mut len = 0;
+        for (read, id) in ids.enumerate() {
+            if read == TAIL_IDS {
+                return false;
+            }
+            match self.piece(id) {
+                Piece::Absent => {}
+                Piece::Special if skip_special_tokens => {}
+                Piece::Byte(byte) => {
+                    len += 1;
+                    tail[tail.len() - len] = byte;
+                    if len == tail.len() {
+                        break;
+                    }
+                }
+                Piece::Text | Piece::Special if len == 0 => {
+                    return self.text_of(id).ends_with('\u{FFFD}');
+                }
+                // The run begins behind this piece.
+                Piece::Text | Piece::Special => break,
+            }
+        }
+        let run = &tail[tail.len() - len..];
+        if run.is_empty() {
+            return false;
+        }
+        (0..run.len())
+            .find_map(|start| std::str::from_utf8(&run[start..]).ok())
+            .is_none_or(|text| text.ends_with('\u{FFFD}'))
+    }
 }
+
+/// The ids [`PieceTable::tail_ends_in_replacement`] reads at most: the four
+/// bytes of a character and a few skipped ids between them.
+const TAIL_IDS: usize = 8;
 
 /// The byte a `<0xHH>` token stands for, exactly as the `ByteFallback`
 /// decoder reads it.

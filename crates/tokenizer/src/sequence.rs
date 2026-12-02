@@ -345,7 +345,7 @@ impl Sequence {
             .chars()
             .take_while(|&character| character == '\u{FFFD}')
             .count();
-        let ahead = self.completed_literal(&open, pending, marks);
+        let ahead = self.completed_literal(&open, pending, marks, &text[from..]);
         let Some(behind) = self.behind.as_deref_mut() else {
             return;
         };
@@ -363,14 +363,18 @@ impl Sequence {
     /// that renders a cut sequence an id at a time cannot render ids that
     /// are cut or lost as one character. The text itself must hold it: it
     /// begins with `marks` replacement characters, fewer than those ids
-    /// render where the bytes behind them left their run no text. A decoder
-    /// that renders a cut sequence as one replacement character gives no
-    /// such sign, and its text reads as the characters of the pending ids.
+    /// render where the bytes behind them left their run no text. Where
+    /// `text` begins with more, replacement characters of the stream may
+    /// follow the literal, and its first id decides ([`Self::lost_first`]).
+    /// A decoder that renders a cut sequence as one replacement character
+    /// gives no such sign, and its text reads as the characters of the
+    /// pending ids.
     fn completed_literal(
         &self,
         open: &[TokenIdType],
         pending: usize,
         marks: usize,
+        text: &str,
     ) -> Option<usize> {
         let decode =
             |ids: &[TokenIdType]| self.tokenizer.decode(ids, self.skip_special_tokens).ok();
@@ -390,9 +394,40 @@ impl Sequence {
                     .then(|| decode(&open[..head]))
                     .flatten()
                     .map(|ahead| ahead.chars().count())
-                    .filter(|ahead| marks <= ahead + rendering)
+                    .filter(|&ahead| {
+                        marks <= ahead + rendering
+                            || !self.lost_first(open, pending, head, ahead, text)
+                    })
             })
         })
+    }
+
+    /// Whether the id at `head` of `open` is lost in `text`, the first text
+    /// released behind the pending ids, which begins with `ahead` replacement
+    /// characters of the pending ids ahead of that id and with one more: a
+    /// lost id renders a replacement character of its own, so the ids behind
+    /// it (the pending ones, then every id of the stream: [`Behind::own`])
+    /// render the same text less that character. Behind the first id of a
+    /// character the text holds they render more of them. One decode of the
+    /// ids of the stream, at its first release alone; where they are not
+    /// kept, or do not decode, the id reads as lost.
+    fn lost_first(
+        &self,
+        open: &[TokenIdType],
+        pending: usize,
+        head: usize,
+        ahead: usize,
+        text: &str,
+    ) -> bool {
+        let behind = self.behind.as_deref();
+        let Some(own) = behind.and_then(|behind| behind.own.as_deref()) else {
+            return true;
+        };
+        let rest = [&open[head + 1..pending], own].concat();
+        let Ok(rest) = self.tokenizer.decode(&rest, self.skip_special_tokens) else {
+            return true;
+        };
+        text.get((ahead + 1) * '\u{FFFD}'.len_utf8()..) == Some(rest.as_str())
     }
 
     /// Check if the sequence is empty

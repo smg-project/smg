@@ -2782,6 +2782,29 @@ impl HuggingFaceTokenizer {
                 ids.push(id);
                 return Ok(DecodeStep::default());
             }
+            if let Some(table) = self.pieces.as_ref().filter(|_| !step_renders_every_token()) {
+                // A byte a character can end with: whether the window ends
+                // in a replacement character with it depends on its run,
+                // and the run's last four bytes say so for a literal
+                // U+FFFD written as byte tokens, and for a character still
+                // open ([`PieceTable::tail_ends_in_replacement`]). Where
+                // they do, and with no text emitted also for the window as
+                // it stood, the full step renders, lays no prefix, holds
+                // and returns with the id taken: taken here without the
+                // two renders, a held run of such characters costs each
+                // token its push, not the window so far.
+                let held = table.tail_ends_in_replacement(
+                    std::iter::once(id).chain(ids.iter().rev().copied()),
+                    skip_special_tokens,
+                ) && (!prefix.is_empty()
+                    || ids.is_empty()
+                    || table
+                        .tail_ends_in_replacement(ids.iter().rev().copied(), skip_special_tokens));
+                if held {
+                    ids.push(id);
+                    return Ok(DecodeStep::default());
+                }
+            }
         }
         if prefix.is_empty() && !ids.is_empty() {
             let new_prefix = self.window_decode(ids, skip_special_tokens)?;
@@ -3051,6 +3074,19 @@ impl HuggingFaceTokenizer {
                 // suppress the stable prompt text before it.
                 *prefix_index = stable_seed_end;
                 *prefix = self.window_decode(&ids[..*prefix_index], skip_special_tokens)?;
+                if *prefix_index < ids.len() {
+                    // The seed's open bytes are pending now, and no step
+                    // has asked them for a lost run: this one reads them
+                    // whole.
+                    return self.step_behind_open_seed(
+                        token_id,
+                        ids,
+                        prefix,
+                        prefix_index,
+                        skip_special_tokens,
+                        count,
+                    );
+                }
             } else if stable_seed_end < *prefix_index {
                 // A completed seed run is prompt text. Start new bytes at
                 // its boundary so later invalid bytes cannot rewrite it.
@@ -3153,7 +3189,7 @@ impl HuggingFaceTokenizer {
             // stay as sent).
             let pending = ids.len() - *prefix_index;
             if pending >= LOST_RUN_BYTES && self.byte_fallback_value(token_id).is_some() {
-                let lost = self.lost_pending_run(
+                let lost = self.lost_asked_run(
                     token_id,
                     ids,
                     prefix,
@@ -3167,6 +3203,135 @@ impl HuggingFaceTokenizer {
             }
         }
         Ok(Stepped::Step(step))
+    }
+
+    /// The first step behind a seed whose last bytes are an open run: the
+    /// window step and the lost-run question of [`Self::stepped`], asked of
+    /// every pending byte ([`Self::lost_pending_run`]). The seed's bytes
+    /// became pending without a step, so no step has read them, which
+    /// [`Self::lost_asked_run`] relies on. A stream behind a context does
+    /// not come here: it lays the open bytes of its context pending below
+    /// the end of the window. No lost run and no plain piece stands here:
+    /// both want a window with nothing pending.
+    #[cold]
+    #[inline(never)]
+    fn step_behind_open_seed(
+        &self,
+        token_id: TokenIdType,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+        count: bool,
+    ) -> Result<Stepped<'_>> {
+        let step = self.step_decode_lenient(
+            &[token_id],
+            skip_special_tokens,
+            ids,
+            prefix,
+            prefix_index,
+            count,
+        )?;
+        if step.text.is_none()
+            && ids.len() - *prefix_index >= LOST_RUN_BYTES
+            && self.byte_fallback_value(token_id).is_some()
+        {
+            let lost = self.lost_pending_run(
+                token_id,
+                ids,
+                prefix,
+                prefix_index,
+                skip_special_tokens,
+                count,
+            );
+            if let Some(lost) = lost {
+                return Ok(Stepped::Step(lost));
+            }
+        }
+        Ok(Stepped::Step(step))
+    }
+
+    /// [`Self::lost_pending_run`] of a held step behind a step of this
+    /// stream: the answer of the last pending ids where they give it, else
+    /// the whole read.
+    ///
+    /// The short answer is the whole read's where a step took every
+    /// pending byte ahead, by one step function with one
+    /// `skip_special_tokens` value, as the sequence and stream types step
+    /// a window. Pending bytes no step took come two ways. The open bytes
+    /// of a seed are read whole by the first step behind them
+    /// ([`Self::step_behind_open_seed`]). The open bytes of a context that
+    /// a stream lays pending are read whole by no step: there the short
+    /// answer can leave a run open that the whole read reports lost, and
+    /// what such a stream sends is settled by the text it keeps back
+    /// (`keep_back` in `sequence.rs`). A caller of the trait that steps
+    /// one window by both `decode_step` and `decode_step_eager`, or that
+    /// changes the flag between two steps, can likewise read a lost run
+    /// later than the whole read would read it.
+    #[inline(never)]
+    fn lost_asked_run(
+        &self,
+        token_id: TokenIdType,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+        count: bool,
+    ) -> Option<DecodeStep> {
+        if !step_renders_every_token()
+            && self.pending_run_open(&ids[*prefix_index..], skip_special_tokens)
+        {
+            return None;
+        }
+        self.lost_pending_run(
+            token_id,
+            ids,
+            prefix,
+            prefix_index,
+            skip_special_tokens,
+            count,
+        )
+    }
+
+    /// Whether the last five pending ids say that the run is not lost:
+    /// each a byte token the window reads, the last of them the token of
+    /// this step, and the bytes from the last character they begin on
+    /// valid UTF-8 or the start of a character. Where a step took the
+    /// byte ahead of this one, it held with four bytes pending, so it asked
+    /// the same question of every pending id and the run was not lost:
+    /// an id that is no byte is pending (not lost whatever follows), or
+    /// the bytes were valid UTF-8 up to a character still open, and then
+    /// only that character can fail with one more byte. A run of literal
+    /// U+FFFD written as byte tokens so costs each held step five ids,
+    /// not every pending one. `false` asks the whole read: fewer than five
+    /// pending ids, an id among the five that is no byte or that the
+    /// window skips, or a last character that fails. Pending ids no step
+    /// took: see [`Self::lost_asked_run`].
+    fn pending_run_open(&self, pending: &[TokenIdType], skip_special_tokens: bool) -> bool {
+        const TAIL: usize = LOST_RUN_BYTES + 1;
+        let Some(tail) = pending.last_chunk::<TAIL>() else {
+            return false;
+        };
+        let mut bytes = [0u8; TAIL];
+        for (byte, &id) in bytes.iter_mut().zip(tail) {
+            let Some(value) = self.byte_fallback_value(id) else {
+                return false;
+            };
+            if self.byte_token_marked_special && self.skipped_in_window(id, skip_special_tokens) {
+                return false;
+            }
+            *byte = value;
+        }
+        // The last byte ahead of this step's that begins a character: no
+        // character has four bytes behind its first.
+        let Some(start) = bytes[..TAIL - 1]
+            .iter()
+            .rposition(|byte| !(0x80..0xC0).contains(byte))
+        else {
+            return false;
+        };
+        std::str::from_utf8(&bytes[start..])
+            .map_or_else(|error| error.error_len().is_none(), |_| true)
     }
 
     /// The pending bytes of a held step as a lost run: where they fail
