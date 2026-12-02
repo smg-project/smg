@@ -10,7 +10,12 @@
 //! prepared per scenario), `PREFIX_BENCH_SCENARIOS=encode,l0,l1,both,pressure,components`
 //! (the scenario groups to run, default all; a group left out constructs no
 //! cached tokenizer, so the inner tokenizer sees only that group's encodes).
-//! One JSON line per measurement and a table at the end.
+//! One JSON line per measurement and a table at the end. The L1 rows that
+//! store (`l1_next_turn_10`, `l1_next_turn_1`, `l1_unique`) each run on a
+//! cache at its working size: the default budget, filled before the clock
+//! starts, so a timed request evicts and stores into freed memory as on a
+//! serving process; an `l1_at_budget` line tells the charge and the
+//! evictions of the row.
 //!
 //! The group `agent` runs only when `PREFIX_BENCH_SCENARIOS` names it (it
 //! replays whole conversations and takes minutes): long tool-using
@@ -321,6 +326,39 @@ fn counters(t: &CachedTokenizer) -> [u64; 4] {
     ]
 }
 
+/// An L1 cache at its working size, as a serving process keeps one: the
+/// default budget, filled before any clock starts by the texts of `filler`
+/// (of about `tokens` ids each) until it evicts. A request timed on it stores
+/// into memory an eviction freed. On a cache that still grows it would pay the
+/// page faults of new memory, or not, by whether the allocator kept what the
+/// cache dropped before it: a state of the process, not of the code under test.
+fn at_budget(
+    inner: &Arc<dyn Tokenizer>,
+    tokens: usize,
+    filler: impl Fn(usize) -> String,
+) -> CachedTokenizer {
+    let budget = CacheConfig::default().l1_max_memory;
+    let t = l1_only(inner, budget);
+    // Every text stores at least the prefix at its deepest boundary, nearly
+    // all of its ids, so this many of them go over the budget.
+    for v in 0..=budget / (tokens * size_of::<u32>()) {
+        t.encode(&filler(v), false).expect("fill");
+    }
+    t
+}
+
+/// What a row timed on [`at_budget`] says beside its time: the charge the
+/// cache holds against its budget and the evictions since `evicted`.
+fn at_budget_line(model: &str, scenario: &str, tokens: usize, t: &CachedTokenizer, evicted: u64) {
+    println!(
+        "{}",
+        json!({"kind":"l1_at_budget","model":model,"tokens":tokens,"scenario":scenario,
+            "budget_bytes":CacheConfig::default().l1_max_memory,
+            "charged_bytes":t.l1_cache_stats().map_or(0, |s| s.memory_bytes),
+            "evictions":l1_evictions() - evicted})
+    );
+}
+
 /// A conversation of `turns` user/assistant exchanges after a system prompt,
 /// plus distinct last user messages: `head + turn(user, tail[v]) + generation`.
 struct Shape {
@@ -494,7 +532,8 @@ fn main() {
             // next turn of a seen conversation (10 % and 1 % new text; each
             // request's text is built before its clock starts), and distinct
             // conversations (a miss that seeds geometric checkpoints plus the
-            // deepest boundary).
+            // deepest boundary). Each row that stores runs on a cache of its
+            // own at its working size (`at_budget`).
             if wanted("l1") {
                 let t = cached(&inner, false, true);
                 assert_eq!(ids(&t, &text0), reference);
@@ -503,13 +542,22 @@ fn main() {
                     black_box(t.encode(&text0, false).expect("encode"));
                 });
                 rows.push(("l1_repeat".into(), stat, delta(before, counters(&t))));
+                // What fills a cache before a row that stores: conversations of
+                // the row's size that share no prefix with it or with each
+                // other (the text ahead of the first special token differs).
+                let filler = |v: usize| {
+                    let family = Family::detect(&specials);
+                    let seed = 1_000_000 + v as u64;
+                    let conversation = shape(family, seed, bytes_per_token, tokens, 0.10, 1);
+                    format!("{v} {}", conversation.request(0))
+                };
                 for (label, sh) in [("l1_next_turn_10", &tail10), ("l1_next_turn_1", &tail1)] {
-                    let t = cached(&inner, false, true);
+                    let t = at_budget(&inner, measured_tokens, filler);
                     let first = sh.request(0);
                     t.encode(&first, false).expect("warm");
                     let second = sh.request(1);
                     assert_eq!(ids(&t, &second), ids(inner.as_ref(), &second), "{label}");
-                    let before = counters(&t);
+                    let (before, evicted) = (counters(&t), l1_evictions());
                     let stat = timed_with(
                         variants - 2,
                         budget,
@@ -519,13 +567,15 @@ fn main() {
                         },
                     );
                     rows.push((label.into(), stat, delta(before, counters(&t))));
+                    at_budget_line(name, label, measured_tokens, &t, evicted);
                 }
-                let t = cached(&inner, false, true);
-                let before = counters(&t);
+                let t = at_budget(&inner, measured_tokens, filler);
+                let (before, evicted) = (counters(&t), l1_evictions());
                 let stat = timed(variants, budget, |v| {
                     black_box(t.encode(&unique[v], false).expect("encode"));
                 });
                 rows.push(("l1_unique".into(), stat, delta(before, counters(&t))));
+                at_budget_line(name, "l1_unique", measured_tokens, &t, evicted);
             }
 
             // Both caches, the gateway's shape when L1 is switched on.
