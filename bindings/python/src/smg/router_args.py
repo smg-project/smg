@@ -2883,8 +2883,8 @@ class RouterArgs:
             "knows to the registry and reads only the models it does not know: a Symphony table's name here "
             "(and in "
             "--tool-call-parser, or here alone) reads them with that table, and so does a legacy parser's "
-            "name whose format a table reads (the table's aliases); any other legacy parser's name keeps "
-            "the legacy parsers for them",
+            "name whose format a table reads (the table's aliases); no name selects the legacy parsers "
+            "under Symphony",
         )
         tool_call_parser_choices = get_available_tool_call_parsers()
         parser_group.add_argument(
@@ -2897,8 +2897,8 @@ class RouterArgs:
             "registry, which reads a model it knows only where the flags select nothing: a Symphony table's "
             "name here (and in "
             "--reasoning-parser, or here alone) reads them with that table, and so does a legacy parser's "
-            "name whose format a table reads (the table's aliases); any other legacy parser's name keeps "
-            "the legacy parsers for them",
+            "name whose format a table reads (the table's aliases); no name selects the legacy parsers "
+            "under Symphony",
         )
         parser_group.add_argument(
             f"--{prefix}mcp-config-path",

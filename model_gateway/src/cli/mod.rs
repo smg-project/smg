@@ -1682,8 +1682,8 @@ struct ModelArgs {
     /// --tool-call-parser, or there alone) reads them with that table, and
     /// so does a legacy parser's name whose format a table reads (the
     /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// response_template compiles into; no name selects the legacy parsers
+    /// under Symphony.
     #[arg(long, help_heading = "Parsers")]
     reasoning_parser: Option<String>,
 
@@ -1694,8 +1694,8 @@ struct ModelArgs {
     /// --reasoning-parser, or here alone) reads them with that table, and
     /// so does a legacy parser's name whose format a table reads (the
     /// table's aliases); `hf` reads each with the table its tokenizer's
-    /// response_template compiles into; any other legacy parser's name keeps
-    /// the legacy parsers for them.
+    /// response_template compiles into; no name selects the legacy parsers
+    /// under Symphony.
     #[arg(long, help_heading = "Parsers")]
     tool_call_parser: Option<String>,
 
