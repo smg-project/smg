@@ -1499,10 +1499,10 @@ fn test_usage_conversion() {
 }
 
 #[test]
-fn test_harmony_usage_cached_tokens_propagated() {
+fn test_usage_cached_tokens_propagated_to_input_tokens_details() {
     use openai_protocol::responses::InputTokensDetails;
 
-    // Simulate the Harmony path: Usage (not UsageInfo) -> InputTokensDetails via From trait
+    // Usage (not UsageInfo) -> InputTokensDetails via the From trait
     let usage = openai_protocol::common::Usage::from_counts(100, 50).with_cached_tokens(30);
     let details = usage
         .prompt_tokens_details
@@ -1513,7 +1513,7 @@ fn test_harmony_usage_cached_tokens_propagated() {
 }
 
 #[test]
-fn test_harmony_usage_no_cached_tokens() {
+fn test_usage_without_cached_tokens_has_no_input_tokens_details() {
     use openai_protocol::responses::InputTokensDetails;
 
     let usage = openai_protocol::common::Usage::from_counts(100, 50);

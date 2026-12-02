@@ -2313,15 +2313,6 @@ jobs:
             bash scripts/ci_retry.sh 3 30 hf download "$repository" --revision "$revision" \
               --include '*.json' --include '*.jinja' --local-dir "$ROUTER_LOCAL_MODEL_PATH/$repository"
           done
-          # The Harmony vocab the gateway loads when a gpt-oss worker registers
-          # (from this directory, TIKTOKEN_ENCODINGS_BASE on the test step; a
-          # download on first use otherwise). Fetched only when the restored
-          # copy is missing or wrong: the digest is the one the loader checks.
-          mkdir -p "$ROUTER_LOCAL_MODEL_PATH/tiktoken"
-          vocab="$ROUTER_LOCAL_MODEL_PATH/tiktoken/o200k_base.tiktoken"
-          echo "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d  $vocab" | sha256sum -c --status 2>/dev/null \
-            || bash scripts/ci_retry.sh 3 30 curl -fsSL --connect-timeout 10 --max-time 120 -o "$vocab" \
-              https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken
 
       # Right after the fetch and before the tests, so a run on main that the
       # next push cancels during the tests has saved already.
@@ -2364,7 +2355,6 @@ jobs:
           E2E_MIN_SELECTED: "515"
           MOCK_WORKER_BIN: ${{ github.workspace }}/target/debug/mock-worker
           ROUTER_LOCAL_MODEL_PATH: ${{ runner.temp }}/models
-          TIKTOKEN_ENCODINGS_BASE: ${{ runner.temp }}/models/tiktoken
         run: |
           pytest e2e_test/chat_completions e2e_test/completions e2e_test/router e2e_test/responses \
             --reruns 2 --reruns-delay 5 \
