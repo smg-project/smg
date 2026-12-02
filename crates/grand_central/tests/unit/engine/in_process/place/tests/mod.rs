@@ -5,6 +5,7 @@ mod asked;
 mod bare;
 mod binding_labels;
 mod by_answer;
+mod drawn;
 mod encode;
 mod first_ask;
 mod kept_names;

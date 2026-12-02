@@ -2031,7 +2031,8 @@ scorer and under another picker.
    nothing of the request is gathered for it. It does so where one pick decides every single place
    of the document, no binding names a target source, no stage, count of sends or session table
    takes a lease's events and no sample is kept. Under any other document the call reads a named
-   target or asks a decision first, and that decision asks the pick, as every other entry's does.
+   target, asks a draw of two (step 3) or asks a decision first, and that decision asks the pick,
+   as every other entry's does.
    A request that names its profile (`InProcess::place_overriding`) is asked what the document
    that decides it asks.
 
@@ -2068,6 +2069,21 @@ scorer and under another picker.
    document that keeps a sample keeps one as on the whole pass. The list's value keeps the
    place's answer beside the profile one pick decides (5.2). A host's own maker states its
    request's seed where it builds the request, so its request is built.
+
+   Where every single place of the document is such a place under a picker that draws two rows
+   for every request, a count of sends is all that takes a lease's event, no sample is kept and
+   no binding names a target source or a source of a routing value, the call asks nothing of its
+   own maker for a plain request that states no rule of its route, as where it asks a pick
+   (step 2). Under a seed drawn as a built request's is, the bare decision names the place: the
+   first worker it names takes the request, no request is built, and the placement owes its
+   send. Over a list of two workers or more, every one of which publishes its routing state
+   available, with no ranks of a data-parallel engine, that is the draw alone: the two rows the
+   seed draws are written, scored and put in the picker's order, and nothing else of a decision
+   is made. It is asked under the size a decision asks its own draw from (step 7) too: with
+   every row kept the draw's pick of a seed is the pass's at any size. Over any other list, and
+   where that draw names no worker, the decision runs whole at that seed and its first worker
+   takes the request. The worker is read once: one that leaves ready between that read and the
+   call's answer is handed, as under a pick, and no alternate stands behind it.
 4. **The binding.** The first binding in document order whose model pattern and phase match gives
    the plan and the profile. No match is a refusal, `PolicyDeclined`, naming `binding`.
 5. **Short answers for a routing key.** A request with a routing key may be answered from the

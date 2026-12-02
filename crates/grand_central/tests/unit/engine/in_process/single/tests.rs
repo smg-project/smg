@@ -494,7 +494,7 @@ fn a_refused_turn_falls_to_the_kept_workers_rotation_at_every_size() {
 /// of `shape`: that many ranks of one data-parallel engine in their
 /// order, or a worker that registered no rank for a `1`. Beside it,
 /// each worker's engine by its place in the list.
-fn engines(shape: &[usize]) -> (Arc<[Arc<dyn Worker>]>, Vec<usize>) {
+pub(crate) fn engines(shape: &[usize]) -> (Arc<[Arc<dyn Worker>]>, Vec<usize>) {
     let address = |engine: usize| format!("http://engine-{engine}:8000");
     let rank = |engine: usize, rank: usize, size: usize| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::new(address(engine))

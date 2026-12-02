@@ -445,6 +445,33 @@ impl Engine {
             .any(|place| matches!(self.one_pick(place), OnePick::Labelled(_)))
     }
 
+    /// Whether its picker's draw of two rows decides every single place a
+    /// binding of the document names. A document that names no single
+    /// place answers yes, as it does of one pick ([`Self::singles_alone`]):
+    /// no request of it has a place to be asked of. Each is a place
+    /// whose decision reads of a request its seed and the instant alone
+    /// ([`OnePick::Unread`]): such a profile draws for every request,
+    /// holds no scope and leaves no placement to an assignment. And its
+    /// picker is one of the crate's two that draw two rows
+    /// ([`super::DRAWS_TWO`]): with every row kept, that draw's pick of a
+    /// seed is its whole pass's at any size of pool. A picker that takes
+    /// turns draws its list's own turn, which its pass does not.
+    ///
+    /// The engine of a gateway's own process asks it once, where a
+    /// document is put in force: under such a document it asks a plain
+    /// single request's draw ahead of the request's maker. A document that
+    /// names a single place of another kind beside one answers no: none of
+    /// its requests is asked a draw that its place does not take.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn singles_drawn(&self) -> bool {
+        let drawn = |place: Named<'_>| {
+            matches!(self.one_pick(place), OnePick::Unread(_))
+                && super::DRAWS_TWO.contains(&place.profile.picker.name())
+        };
+        let mut singles = self.places().filter(|place| place.phase == Phase::Single);
+        singles.all(drawn)
+    }
+
     /// The picker of `profile`, an alone place this document answered
     /// ([`Self::place_for`]). `None` for a handle whose position is past
     /// this document's profiles: one that another document answered.
