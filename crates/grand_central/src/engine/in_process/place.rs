@@ -3067,6 +3067,97 @@ fn behind_pick<'a>(
     ask::<false, true>(engine, request, Some(list), &mut call)
 }
 
+/// The first ask of a call for a single request over `list`, under a
+/// document that asks such a request's draw first ([`SingleFirst::Drawn`]).
+/// The place of a plain request that states no route's rule is drawn
+/// ahead of the request's maker ([`Made`]), which is not built for it:
+/// under a seed drawn as a making draws one, the two rows the seed's
+/// stream draws, their scores and the picker's order name the place, which
+/// is the first target of the decision the request's bare facts are given
+/// at that seed and instant ([`Loaded::place_drawn`]). The placement holds
+/// no decision and no lease, and it owes its send as a decision issued no
+/// lease does ([`owing`]).
+///
+/// The bare facts are the ones a making states of such a request
+/// ([`Made::bare`]), with its budget whole as a call's first decision is
+/// given it, but for the two lengths of its text: they are a lease's to
+/// state, and none is issued.
+///
+/// The draw runs under the engine's catch, as a decision does. Where it is
+/// not asked of the list, or names no worker, the decision the bare facts
+/// are given answers at that same seed and instant, and its first target is
+/// the place: no list pays for an ask its decision does not take. A
+/// decision that names no worker answers its shed or its queue. Every
+/// other request is asked as under any document ([`single`]): one that is
+/// not plain, one that states a rule, and one of a model the document
+/// names no place for.
+///
+/// Out of line, behind [`first_ahead`]: that test holds no frame of this
+/// ask, so a request that names its worker pays the test alone.
+#[inline(never)]
+fn drawn_ahead<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+) -> Result<Placement<'a>, Unplaced> {
+    let unruled = request.admits.is_none();
+    let Some(plain) = plain_of(request, &[], None).filter(|_| unruled) else {
+        return single(engine, request, Some(list), &mut Call::default());
+    };
+    let drawn = engine.caught(|| {
+        let members = engine.members_of(list);
+        // Every single place of such a document is drawn and none names a
+        // source of a routing value, so a list's word is the bare one
+        // wherever it has one ([`PoolMembers::alone`]): a model no binding
+        // names has none.
+        let word = members.alone(&engine.document.spec, request.model);
+        let Some((profile, _)) = word else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        let mut facts = RequestFacts {
+            model: request.model,
+            phase: plain.phase,
+            budget_micros: super::budget::shown(request.budget_micros),
+            seed: fresh_seed(),
+            prompt_tokens: plain.prompt_tokens,
+            ..RequestFacts::default()
+        };
+        let first = engine.place_drawn(members, profile, &mut facts, now);
+        Ok(Some((first, profile, now)))
+    });
+    let Some((first, profile, now)) = drawn.map_err(Unplaced::Refused)? else {
+        return single(engine, request, Some(list), &mut Call::default());
+    };
+    let target = first?;
+    let worker = list.workers.get(target.position as usize);
+    let worker = worker.ok_or(Unplaced::NoWorkers)?;
+    let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(profile.0));
+    placement.encoders = owing(engine, request, now, (target.id, target.dp_rank));
+    Ok(placement)
+}
+
+/// The first ask of a call for a single request over `list`, under a
+/// document that asks neither a decision first nor a pick: the worker the
+/// request names ([`SingleFirst::Target`], [`target::single`]), or the
+/// request's draw ([`SingleFirst::Drawn`], [`drawn_ahead`]). `first` is the
+/// document's word.
+///
+/// Out of line, behind one arm of the call's test of that word: a request
+/// that is asked a decision first, or its place, pays nothing for either.
+#[inline(never)]
+fn first_ahead<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+    first: SingleFirst,
+) -> Result<Placement<'a>, Unplaced> {
+    if first == SingleFirst::Target {
+        return target::single(engine, request, list);
+    }
+    drawn_ahead(engine, request, list)
+}
+
 /// One ask for a single request over `list`, the list its caller lent:
 /// one decision, and the first of its targets that can be sent to
 /// ([`walk`]): ready ([`ready`]) and admitted by its route's rule. At a
@@ -3694,7 +3785,10 @@ fn placed_under<'a>(
         WorkerLists::Single(list) => match own.document.single_first {
             SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
             SingleFirst::Place => place_ahead(own, request, list),
-            SingleFirst::Target => target::single(own, request, list),
+            // The two other firsts stand out of line behind one arm: a
+            // request that is asked a decision first, or its place, pays
+            // the two tests it paid.
+            first => first_ahead(own, request, list, first),
         },
         WorkerLists::None => single(own, request, None, &mut Call::default()),
         // A pair's lists and an encode request's are read where the

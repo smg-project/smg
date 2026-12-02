@@ -283,6 +283,19 @@ pub(super) enum SingleFirst {
     /// target source ([`AppliedSpec::names_target`]), and the request's
     /// number is read ahead of a decision.
     Target,
+    /// The request's place by its picker's draw of two rows, ahead of the
+    /// request's maker: that draw decides every single place the document
+    /// names ([`Engine::singles_drawn`](crate::engine::Engine::singles_drawn)),
+    /// no binding names a source of a routing value
+    /// ([`AppliedSpec::names_key_source`]), so no request states a key,
+    /// and a count of sends is all that takes a word of a lease
+    /// ([`InForce::owes_sends_alone`]), so the place owes its send and
+    /// nothing of a plain request is built for it. Where the draw is not
+    /// asked of a list, or names no worker, the decision the request's
+    /// bare facts are given names the place, with no request made. A
+    /// request that is not plain, or that states a route's rule, is asked
+    /// a decision.
+    Drawn,
 }
 
 /// The bits of [`InForce::words`] that say the document's pairing: one of
@@ -351,6 +364,8 @@ impl InForce {
             SingleFirst::Target
         } else if !leases_or_samples && engine.singles_alone() {
             SingleFirst::Place
+        } else if owes_sends_alone && !spec.names_key_source() && engine.singles_drawn() {
+            SingleFirst::Drawn
         } else {
             SingleFirst::Decision
         };

@@ -4811,6 +4811,80 @@ fn run_drawn_written(
     decision
 }
 
+/// The first target of [`run_drawn_written`]'s pick, and nothing else of
+/// its decision: the rows the seed's stream draws over `fixed`, each
+/// written at its place (`write`) and put to the profile's tests, then the
+/// scores of the rows kept and the picker's order of them. `None` where
+/// the draw keeps nobody or its order names none: the whole decision
+/// answers then, by the same seed. For a plain request that states no
+/// constraint, of a profile no row of which a host names.
+///
+/// The draw is [`run_drawn_written`]'s, written a second time here: one
+/// body in line at both read 2 instructions more on every decision that
+/// is a draw's, and 7 more on this pick, counted with Callgrind. A case
+/// holds the two to one target at each seed.
+#[cfg(feature = "in-process")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
+)]
+#[inline(never)]
+fn pick_drawn_written(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    fixed: &[Candidate],
+    rows: &mut [Candidate],
+    write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    buf: &mut Buffers,
+) -> Option<Target> {
+    let at = usize::from(index);
+    let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
+    debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
+    #[cfg(debug_assertions)]
+    for (row, fixed) in rows.iter_mut().zip(fixed) {
+        *row = unwritten(fixed);
+    }
+    buf.reserve_empty(fixed.len());
+    let mut draw = Draw::new(facts.seed);
+    let cx = &Constraints::default();
+    let drew = {
+        let mut ask = |fixed: &Candidate| {
+            let Some(row) = rows.get_mut(fixed.position as usize) else {
+                return false;
+            };
+            write(fixed, row);
+            let row = &*row;
+            match tests {
+                Some(tests) => tests.keeps(facts, row, cx),
+                None => profile.filters.iter().all(|f| f.keep(facts, row, cx)),
+            }
+        };
+        buf.draw_first(&*profile.picker, facts, pool, fixed, &mut ask, &mut draw)
+    };
+    if !drew {
+        return None;
+    }
+    // A picker that read no value of the stream left the seed as it was.
+    let resumed;
+    let after = if draw.state() == facts.seed {
+        facts
+    } else {
+        resumed = RequestFacts {
+            seed: draw.state(),
+            ..*facts
+        };
+        &resumed
+    };
+    let band = buf.combine(profile, after, rows);
+    let mut targets = Targets::new();
+    profile
+        .picker
+        .order_drawn(after, rows, &buf.kept, buf.scores(), band, &mut targets);
+    targets.as_slice().first().copied()
+}
+
 /// One side of a pair by its draw ([`Engine::decide_pair_drawn`]): the two
 /// rows the seed's stream draws over `fixed`, each written at its place
 /// (`write`) and put to the profile's tests, then scored and ordered as
@@ -9626,6 +9700,37 @@ impl Engine {
             rows,
             write,
             cx,
+            &mut scratch.single,
+        )
+    }
+
+    /// The first target of [`Self::decide_drawn`]'s pick under `profile`,
+    /// for a plain request that states no constraint, and nothing else of
+    /// that decision ([`pick_drawn_written`]). `None` where the draw names
+    /// no pick: [`Self::decide_drawn`] answers then, by the same seed.
+    #[cfg(feature = "in-process")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one pick's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
+    )]
+    pub(crate) fn pick_drawn(
+        &self,
+        profile: AloneProfile,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        scratch: &mut Scratch,
+    ) -> Option<Target> {
+        pick_drawn_written(
+            self,
+            profile.0,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
             &mut scratch.single,
         )
     }
