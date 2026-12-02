@@ -191,7 +191,7 @@ A host can add stages of its own in three ways:
 - A decode profile chosen by the request. The `pd-pair` bindings that can take one model's requests name one decode profile and one `overload` block. They differ in `match` and in the prefill profile.
 - Two profiles with `prefix-affinity` or `warmup-slice` for one model's requests beside such a match, where the two read rows of their own. Two that read the same rows are taken, and so is one a model. A pair's side cannot name one.
 - A sessions rule on a `pd-pair` binding beside such a match. Every host refuses it.
-- `admission` on a binding.
+- An admission that is on. A spec lists `admissions` and a binding names one, and each is checked for its shape. No build holds a request yet.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` under `epd`.
 - A pair's `canary` in the standalone service. A host takes it where its catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`). An SMG gateway says so. The standalone service takes that word off every catalog, and refuses a spec that writes one.

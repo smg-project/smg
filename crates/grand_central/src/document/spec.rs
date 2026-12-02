@@ -1414,12 +1414,243 @@ pub enum Override {
     Locked,
 }
 
-/// Fairness admission on the binding; reserved in v1 and off.
+/// The block v1 reserved on a binding: a switch that stays off. A binding
+/// names an admission of the document's `admissions` instead. With
+/// `enabled: false` the block names no admission, and `enabled: true` is
+/// refused.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 #[non_exhaustive]
 pub struct AdmissionSpec {
     pub enabled: bool,
+}
+
+/// What a binding's `admission` reads: the name of an admission the
+/// document lists under `admissions`, or the block v1 reserved. The key
+/// with nothing under it names none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+#[non_exhaustive]
+pub enum BindingAdmission {
+    /// The name of an admission of the document.
+    Named(String),
+    /// The block v1 reserved: a switch that stays off.
+    Reserved(AdmissionSpec),
+}
+
+impl<'de> Deserialize<'de> for BindingAdmission {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Written;
+
+        impl<'de> Visitor<'de> for Written {
+            type Value = BindingAdmission;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("the name of an admission of `admissions`, or `{ enabled: false }`")
+            }
+
+            fn visit_str<E: de::Error>(self, name: &str) -> Result<Self::Value, E> {
+                Ok(BindingAdmission::Named(name.to_owned()))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let written = de::value::MapAccessDeserializer::new(map);
+                AdmissionSpec::deserialize(written).map(BindingAdmission::Reserved)
+            }
+        }
+
+        deserializer.deserialize_any(Written)
+    }
+}
+
+/// The most admissions a document lists.
+pub const MAX_ADMISSIONS: usize = 16;
+
+/// The most pressure lines an admission keeps.
+const MAX_ADMISSION_LINES: usize = 4;
+
+/// The longest wait an admission may promise a ticket, in milliseconds:
+/// under one hour.
+const MAX_ADMISSION_WAIT_MS: u32 = 3_599_999;
+
+/// How an admission treats a request of a band it may hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum AdmissionMode {
+    /// The admission judges each request and counts what it would hold.
+    #[default]
+    LogOnly,
+    /// The admission also holds.
+    Enforce,
+}
+
+/// One pressure line of an admission: what one side's pool holds against
+/// what it can hold. The line's limit is the capacity less the headroom,
+/// summed over the pool's workers. A crossed line clears where the pool's
+/// use is back at `reopen` of that limit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AdmissionLine {
+    /// The side whose pool the line reads: a side of the plan of each
+    /// binding that names the admission. Left out, it is the one side of
+    /// `single`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// What the pool holds: named values and their coefficients, summed
+    /// as `has-room` sums them. No value of a request or of a candidate
+    /// is read, no coefficient is zero, and none is under zero on a
+    /// `sent.` term.
+    #[serde(deserialize_with = "keyed_once")]
+    #[schemars(extend(
+        "minProperties" = 1,
+        "additionalProperties" = {
+            "type": "number",
+            "format": "double",
+            "not": { "const": 0 }
+        }
+    ))]
+    pub used: BTreeMap<String, f64>,
+    /// One worker's capacity in the units of `used`: a number above zero,
+    /// or a signal the document declares, written `signal.<name>`.
+    pub capacity: Capacity,
+    /// The share of the capacity kept free: from 0 to under 1.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[schemars(extend("minimum" = 0, "exclusiveMaximum" = 1))]
+    pub headroom: f64,
+    /// The share of the limit at which a crossed line clears: above 0, at
+    /// most 1 (default 0.9).
+    #[serde(
+        default = "AdmissionLine::default_reopen",
+        skip_serializing_if = "AdmissionLine::reopens_by_default"
+    )]
+    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
+    pub reopen: f64,
+}
+
+impl AdmissionLine {
+    /// The share of its limit at which a line clears where the document
+    /// writes none.
+    const REOPEN: f64 = 0.9;
+
+    const fn default_reopen() -> f64 {
+        Self::REOPEN
+    }
+
+    // serde hands the field by reference.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    fn reopens_by_default(reopen: &f64) -> bool {
+        reopen.to_bits() == Self::REOPEN.to_bits()
+    }
+}
+
+/// An admission of a document's `admissions`: one hold, which its
+/// bindings name. It keeps one cap in a host, and one order and its lines'
+/// sums for each model. An admission that is off, and one that no binding
+/// names, is checked for its shape and does nothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Admission {
+    /// The switch v1 reserved (default `false`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub enabled: bool,
+    /// Whether the admission holds, or judges and counts alone (default
+    /// `log-only`).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub mode: AdmissionMode,
+    /// The bands the admission may hold: `min` and `max`, both inclusive
+    /// (default `{ max: -1 }`, every band under 0).
+    #[serde(
+        default = "Admission::default_bands",
+        skip_serializing_if = "Admission::holds_default_bands"
+    )]
+    pub priority: Bounds<i32>,
+    /// The pressure lines: at most 4. An admission with no line is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("maxItems" = MAX_ADMISSION_LINES))]
+    pub lines: Vec<AdmissionLine>,
+    /// The longest a ticket waits, from its request's first decision, in
+    /// milliseconds: from 1 to 3599999. An admission that leaves it out is
+    /// refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
+    pub max_wait_ms: Option<u32>,
+    /// The most tickets the admission holds in one host: from 1 to 65535.
+    /// An admission that leaves it out is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("minimum" = 1))]
+    pub max_held: Option<u16>,
+    /// The range a refusal's retry hint is drawn from, in seconds: `min`
+    /// and `max`, each from 1 to 65535, `min` at or under `max`. An
+    /// admission that leaves it out is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_s: Option<Bounds<u16>>,
+    /// The part of a line's room one host may use, where several hosts
+    /// decide alone: above 0, at most 1 (default 1).
+    #[serde(
+        default = "Admission::whole_share",
+        skip_serializing_if = "Admission::is_whole_share"
+    )]
+    #[schemars(extend("exclusiveMinimum" = 0, "maximum" = 1))]
+    pub share: f64,
+    // The key is read, and the field stays the crate's own until a limit
+    // has a type of its own.
+    /// Reserved for a rate limit: a list that holds a rule is refused. An
+    /// empty list reads as the key left out.
+    #[serde(default, skip_serializing_if = "Admission::writes_no_rule")]
+    pub(crate) limits: Option<Vec<serde_json::Value>>,
+}
+
+impl Admission {
+    /// Whether the admission may hold a request: it is on, under
+    /// `enforce`.
+    #[must_use]
+    pub const fn holds(&self) -> bool {
+        self.enabled && matches!(self.mode, AdmissionMode::Enforce)
+    }
+
+    /// The bands an admission may hold where the document writes none:
+    /// every band under 0.
+    fn default_bands() -> Bounds<i32> {
+        Bounds {
+            min: None,
+            max: Some(-1),
+        }
+    }
+
+    fn holds_default_bands(bands: &Bounds<i32>) -> bool {
+        *bands == Self::default_bands()
+    }
+
+    const fn whole_share() -> f64 {
+        1.0
+    }
+
+    /// Whether `limits` holds no rule: the key left out, the key with
+    /// nothing under it, or an empty list. The three read alike, so the
+    /// document writes none of them.
+    #[expect(
+        clippy::ref_option,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    fn writes_no_rule(limits: &Option<Vec<serde_json::Value>>) -> bool {
+        limits.as_ref().is_none_or(Vec::is_empty)
+    }
+
+    // serde hands the field by reference.
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "the signature serde's `skip_serializing_if` calls"
+    )]
+    fn is_whole_share(share: &f64) -> bool {
+        share.to_bits() == Self::whole_share().to_bits()
+    }
 }
 
 /// The plan a binding runs.
@@ -1579,9 +1810,12 @@ pub struct BindingSpec {
     /// `locked`). One name speaks for both sides of a pair.
     #[serde(rename = "override", skip_serializing_if = "is_default")]
     pub profile_override: Override,
-    /// Fairness admission; reserved in v1.
+    /// The admission that may hold the binding's requests: the name of an
+    /// admission the document lists under `admissions`. The block v1
+    /// reserved is still read: `{ enabled: false }` names no admission,
+    /// and `{ enabled: true }` is refused.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub admission: Option<AdmissionSpec>,
+    pub admission: Option<BindingAdmission>,
 }
 
 /// Which decisions a decider keeps for explain.
@@ -1766,6 +2000,18 @@ pub struct PolicySpec {
         "propertyNames" = { "minLength": 1 }
     ))]
     pub profiles: BTreeMap<String, ProfileSpec>,
+    /// The admissions the document's bindings name, by name: a name is
+    /// written as a signal's. At most 16. One name is one hold.
+    #[serde(
+        default,
+        deserialize_with = "keyed_once",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    #[schemars(extend(
+        "maxProperties" = MAX_ADMISSIONS,
+        "propertyNames" = { "pattern": SIGNAL_NAME_PATTERN }
+    ))]
+    pub admissions: BTreeMap<String, Admission>,
     /// The plans' rules.
     #[serde(default, skip_serializing_if = "is_default")]
     pub plans: PlansSpec,
@@ -2133,6 +2379,7 @@ impl PolicySpec {
             signals: BTreeMap::new(),
             plugins: BTreeMap::new(),
             profiles,
+            admissions: BTreeMap::new(),
             plans: PlansSpec::default(),
             bindings: Vec::new(),
             explain: ExplainSpec::default(),

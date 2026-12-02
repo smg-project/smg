@@ -4842,14 +4842,14 @@ gateway                                           controller (leader)
   breakers, its in-flight counts and its rate limits. It runs no discovery, no health checker and
   no load monitor.
 - A rate limiter is no part of this design: the gateway keeps its own. Its later home is reserved
-  in the schema: a binding's `admission` block, which a document may not switch on today
+  in the schema: the list `limits` of an admission, which a document may not fill today
   (section 14). A limit written there would be decided with the placement. Three things stand to
   build on. A decision can already refuse a request, with a reason and a time to retry. A lease's
   events say when a request starts and ends. A request states its tenant to the engine
   (`PlaceRequest::tenant`), and a binding may match by it under a host whose catalog says it
   states one; the gateway states the key its own check of the caller resolves, by the key's
   fingerprint (`PlaceRequest::tenant_hash`).
-  That block is not the admission window of a pair's prefills, which stays the host's
+  An admission is not the admission window of a pair's prefills, which stays the host's
   (section 8.2).
 - About the workers, the controller tells a gateway only their list, on `WatchWorkers`: each
   worker's address, role, models and status, with the facts a decision reads of it. A gateway

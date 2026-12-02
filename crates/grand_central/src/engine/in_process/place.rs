@@ -637,13 +637,18 @@ pub struct PlaceRequest<'a> {
     /// For an encode request the rule is its pair's: it is asked of the
     /// pair's two workers and of the pair's two lists, and of no encoder.
     pub admits: Option<WorkerRule<'a>>,
+    /// The ticket the request waited on, where an admission held it
+    /// ([`Unplaced::Held`]) and its turn came ([`InProcess::turn`]): the
+    /// request is placed again by the same call, with its ticket. `None`
+    /// for a request no admission held. No build reads it yet.
+    pub ticket: Option<Ticket>,
 }
 
 impl<'a> PlaceRequest<'a> {
     /// A first attempt for `model` over `lists` that states no other fact:
     /// no prompt, no header, no id, no tenant, no media, no demand, no
     /// encode item, nothing tried, no budget, no second ask of a decode, no
-    /// count on a decode, no ring and no rule of its route.
+    /// count on a decode, no ring, no rule of its route and no ticket.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -669,6 +674,7 @@ impl<'a> PlaceRequest<'a> {
             counted_on_decode: false,
             ring: None,
             admits: None,
+            ticket: None,
         }
     }
 
@@ -2130,6 +2136,44 @@ impl<G: Generation> Asked<'_, G> {
     }
 }
 
+/// A held request's place in its admission's order. The engine issues it
+/// with [`Unplaced::Held`], and its host hands it back: to wait for its
+/// turn ([`InProcess::turn`]), to place the request at that turn
+/// ([`PlaceRequest::ticket`]), or to give it up ([`InProcess::give_up`]).
+/// The engine alone makes one: a host copies, compares and reads the one
+/// it was handed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Ticket {
+    /// The ticket's number in its engine: no two tickets a process issues
+    /// bear one number.
+    pub id: u64,
+    /// The longest wait left to the ticket when it was issued, in
+    /// microseconds.
+    pub max_wait_micros: u32,
+}
+
+/// How a ticket's wait ended ([`InProcess::turn`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Turn {
+    /// The ticket's turn came: its host places the request again, with
+    /// the ticket.
+    Now,
+    /// The ticket's longest wait passed. Its host refuses the request,
+    /// with the retry hint.
+    Waited {
+        /// The seconds after which a retry may find room.
+        retry_after_secs: u16,
+    },
+    /// The step was closed, at the host's shutdown. The host refuses the
+    /// request, with the retry hint.
+    Closed {
+        /// The seconds after which a retry may find room.
+        retry_after_secs: u16,
+    },
+}
+
 /// Why a request has no worker. The engine says why, and its caller answers
 /// its client by it: a status and its words are the caller's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2204,6 +2248,13 @@ pub enum Unplaced {
     /// The engine queued the request. A caller that holds no request
     /// answers as for overloaded workers.
     Queued,
+    /// An admission of the spec in force holds the request, on the ticket
+    /// it carries. A host that said it holds requests
+    /// ([`StageRegistry::holding_requests`](crate::stages::StageRegistry::holding_requests))
+    /// keeps the request and its connection, waits for the ticket's turn
+    /// ([`InProcess::turn`]) and places the request again with the ticket
+    /// ([`PlaceRequest::ticket`]). No build answers this yet.
+    Held(Ticket),
     /// The caller's admission limit alone left a pair's request no prefill
     /// ([`PairAdmission::has_capacity`](crate::engine::PairAdmission::has_capacity)):
     /// a prefill with an open partner stands but for its limit, and no
@@ -3821,6 +3872,48 @@ impl InProcess {
         let document = self.in_force();
         placed_under(self.under(&document), request)
     }
+
+    /// Waits for `ticket`'s turn. It ends at the turn, at the ticket's
+    /// longest wait or at the close of the step
+    /// ([`Self::close_admission`]). Dropped before it ends, it gives the
+    /// ticket up.
+    ///
+    /// No build issues a ticket yet, so no host holds one: the answer is
+    /// the turn, at once.
+    #[expect(
+        clippy::unused_async,
+        reason = "the wait of a later build: a host awaits it from the first"
+    )]
+    pub async fn turn(&'static self, ticket: Ticket) -> Turn {
+        let _ = ticket;
+        Turn::Now
+    }
+
+    /// Gives `ticket` up, by `reason`: its client left
+    /// ([`ReleaseReason::ClientGone`]), or its host's wait was dropped
+    /// ([`ReleaseReason::Abandoned`]). The ticket ends, and the tickets
+    /// behind it move up. A ticket holds no lease, so every other reason
+    /// ends it as abandoned.
+    ///
+    /// No build issues a ticket yet: nothing is given up.
+    #[expect(
+        clippy::unused_self,
+        reason = "the engine's step of a later build: a host calls it on its engine from the first"
+    )]
+    pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
+        let _ = (ticket, reason);
+    }
+
+    /// Ends every ticket and holds no new one: the first step of a host's
+    /// shutdown. Behind it [`Self::place`] sheds a request that would take
+    /// a ticket, under [`ADMISSION_CLOSED`](crate::engine::decision::ADMISSION_CLOSED).
+    ///
+    /// No build holds a ticket yet: nothing ends.
+    #[expect(
+        clippy::unused_self,
+        reason = "the engine's step of a later build: a host calls it on its engine from the first"
+    )]
+    pub fn close_admission(&self) {}
 
     /// Places `request` by the controller's answer its host holds for it,
     /// and by this engine where it holds none: one placing call for a host

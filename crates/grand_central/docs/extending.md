@@ -43,7 +43,8 @@ The engine sheds and declines requests under names of its own, which no stock st
 | `encoders` | `encode-vision` | `ec-compatible` | `encode-media` |
 | `decode-vision` | `encode-column` | `encode-scope` | `decode-later` |
 | `encode-items` | `admits` | `budget` | `controller` |
-| `profile-override` | `shadow-frames` | `binding-labels` | |
+| `profile-override` | `shadow-frames` | `binding-labels` | `admission` |
+| `admission-closed` | `admission-limit` | | |
 
 ### What a host says on its catalog
 
@@ -59,8 +60,9 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | `keying_by_binding` | It reads a request's key by the binding that takes the request: through `InProcess::place` or `InProcess::place_overriding`, or by `AppliedSpec::key_sources_of` in its own maker. | A `sessions` rule in a spec that matches on a fact of the request. |
 | `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked` and what their answers hand on. No maker of its own makes a request. | What its sum opens. Today that is what `keying_by_binding` and `following_first_decisions` open. |
 | `following_first_decisions` | It asks a pair's later decode with what the pair's first decision held. The placing calls do so. A host on its own lists hands that decision's seed to `Engine::decide_decode_held`. | `canary` on a `pd-pair` binding. |
+| `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. No build takes an admission that is on yet. |
 
-Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `holding_labels` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls, the second where its priority scheduler is on. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls, the second where its priority scheduler is on. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
 
 `asking_by_placing_calls` is a sum. It says each word the placing calls keep with nothing more asked of their host. Today those are `keying_by_binding` and `following_first_decisions`.
 

@@ -94,7 +94,9 @@ use engines::{run_engines, run_owned};
 pub(crate) use issuing::{Issuing, Stood};
 pub use keyed::PoolRows;
 pub use pair_pools::{FirstPartners, FirstPartnersError, PairPools, PairTable, PairTableError};
-pub(crate) use request_match::{BesideAPair, HeaderAsked, HoldersNamed, RequestMatch, Tenant};
+pub(crate) use request_match::{
+    BesideAPair, HeaderAsked, HoldersNamed, OfOneModel, RequestMatch, Tenant,
+};
 use vetoed::{AllVetoed, Count, Half};
 
 /// Drops candidates before scoring. A `soft` filter steps aside when it would

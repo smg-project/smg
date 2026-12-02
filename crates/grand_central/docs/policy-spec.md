@@ -38,6 +38,7 @@ These rules hold for the whole spec:
 | `index` | Prefix index settings by model. See [Index](#index). | Empty |
 | `signals` | Named values of a worker's report. See [Signals](#signals). | Empty |
 | `plugins` | The plugins the profiles name, each loaded by the host. See [Plugins](#plugins). | Empty |
+| `admissions` | The admissions the bindings name, by name. See [Admissions](#admissions). | Empty |
 | `plans.pd-pair` | The rules of a pair. See [Prefill and decode](#prefill-and-decode). | See there |
 | `bindings` | The bindings, in order. See [Bindings](#bindings). | Empty |
 | `explain.sample` | Each deciding thread keeps every Nth pick or shed it counts, for explain. The count can start over: see [Explain](metrics.md#explain). N is 0 to 4294967295. | `0`: keeps none |
@@ -246,6 +247,101 @@ plugins.team-scorer: no plugin of that name is loaded in this process
 ```
 
 A host that loaded `team-scorer` runs the spec. See [Name a plugin in a spec](extending.md#name-a-plugin-in-a-spec).
+
+## Admissions
+
+An *admission* is a hold that bindings name. `admissions` lists up to 16 of them, each under a name written as a signal's name is. No build runs an admission yet. The validator checks each one's shape and refuses one that is on.
+
+| Field | What it holds | Default |
+|---|---|---|
+| `enabled` | The switch. `true` is refused: no build runs an admission yet. | `false` |
+| `mode` | `log-only` judges and counts. `enforce` also holds. | `log-only` |
+| `priority` | The priority bands the admission may hold, from `min` to `max`. Write one bound or both. | `{ max: -1 }` |
+| `lines` | The pressure lines, from 1 to 4. | Required |
+| `max_wait_ms` | The longest a held request waits, from 1 to 3599999. | Required |
+| `max_held` | The most requests the admission holds in one host, from 1 to 65535. | Required |
+| `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
+| `share` | The part of a line's room one host may use: above 0, at most 1. | `1` |
+| `limits` | Reserved. A list with an entry is refused, and an empty list reads as left out. | Unset |
+
+A line reads one pool as the filter `has-room` reads one worker:
+
+| Field | What it holds | Default |
+|---|---|---|
+| `pool` | The side whose pool the line reads: `single`, `prefill`, `decode` or `encode`. | The one side of `single` |
+| `used` | Named values of the pool's workers, each with its coefficient. | Required |
+| `capacity` | One worker's capacity: a number above zero, or `signal.<name>`. | Required |
+| `headroom` | The share of the capacity kept free, from 0 to under 1. | `0` |
+| `reopen` | The share of the limit at which a crossed line clears: above 0, at most 1. | `0.9` |
+
+- `used` names no value of a request or of a candidate. No coefficient is zero, and none is under zero on a `sent.` term.
+- One line of an admission at least names a `sent.` term.
+- A line that reads a `load.` name needs `view.max_report_age_ms`. One that reads a signal needs that signal's `max_age_ms`.
+- A binding names an admission of the section: `admission: NAME`.
+- Each line reads a side of that binding's plan, and a pair's line names its side.
+- The form v1 reserved is still read. `admission: { enabled: false }` names no admission, and `{ enabled: true }` is refused.
+- The bindings of one plan that take one model's requests name one admission among them. Each names it, or names none.
+- The bindings of one admission that take one model's requests state the same `match.labels`.
+- Their profiles of one side state the same `sent_ttl_ms` and `sent_report_delay_ms`.
+- A spec with no admissions is unchanged, and so is its digest.
+
+```yaml
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    lines:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity: 4
+    max_wait_ms: 60000
+    max_held: 500
+    retry_after_s: { min: 10, max: 30 }
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+```
+
+Here the spec lists one admission and its binding names it. The admission is off, so it changes no decision.
+
+The same admission switched on is refused. The stock stage catalog states no priority band, so it says so:
+
+<!-- refused -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 15000
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+admissions:
+  batch:
+    enabled: true
+    lines:
+      - used: { load.queued: 1, sent.requests: 1 }
+        capacity: 4
+    max_wait_ms: 60000
+    max_held: 500
+    retry_after_s: { min: 10, max: 30 }
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+```
+
+```text
+admissions.batch.enabled: an admission that is on, under a host that states no priority band is not in this build
+```
+
+[The admission step](admission.md) is the design. This section is its first piece.
 
 ## Bindings
 
@@ -1055,7 +1151,9 @@ The validator checks each reserved field for shape and refuses its active use.
 | `match.labels` | A list that is not empty, under a host that does not hold labels. | Labels of `view.labels`, each once. |
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
-| `admission.enabled` | `true`. | |
+| A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
+| `admissions.NAME.enabled` | `true`. No build runs an admission yet. | See [Admissions](#admissions). |
+| `admissions.NAME.limits` | A list with an entry. | A list. An empty one reads as left out. |
 | `sessions.issue_session_id` | `true`. | |
 
 ## Plans

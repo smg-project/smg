@@ -11,12 +11,15 @@ use std::{
     sync::Arc,
 };
 
-use self::profile::{accounting_of, check_own_rings, check_profile};
+use self::{
+    admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
+    profile::{accounting_of, check_own_rings, check_profile},
+};
 use super::{
-    selector, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch, IndexKind,
-    IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName, PluginFailure,
-    PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec, SignalSpec, SpecError,
-    ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES,
+    selector, Admission, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch,
+    IndexKind, IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName,
+    PluginFailure, PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec, SignalSpec,
+    SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES,
     MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS,
     MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
@@ -40,6 +43,7 @@ use crate::{
     },
 };
 
+mod admission;
 mod profile;
 
 /// A field path under construction, for the messages.
@@ -283,6 +287,18 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
 /// bytes, a unit of 1 to 31 ASCII characters with no space, and a maximum
 /// age of 1 to 3,599,999 where one is written. A signal no stage reads is allowed: a host's own
 /// stage may read it.
+/// The form of a signal's name, which an admission's name takes too.
+const SIGNAL_NAME_FORM: &str =
+    "a lower-case name of letters, digits and underscores, at most 63 bytes";
+
+/// Whether `name` is written as a signal's name is ([`SIGNAL_NAME_FORM`]).
+fn named_as_a_signal(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= MAX_SIGNAL_NAME
+        && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 fn check_signals(signals: &BTreeMap<String, SignalSpec>) -> Result<(), SpecError> {
     if signals.len() > MAX_SIGNALS {
         return Err(SpecError::TooManyListed {
@@ -292,15 +308,11 @@ fn check_signals(signals: &BTreeMap<String, SignalSpec>) -> Result<(), SpecError
         });
     }
     for (name, spec) in signals {
-        let mut bytes = name.bytes();
-        let named = name.len() <= MAX_SIGNAL_NAME
-            && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if !named {
+        if !named_as_a_signal(name) {
             return Err(SpecError::BadField {
                 path: "signals".to_owned(),
                 value: name.clone(),
-                reason: "a lower-case name of letters, digits and underscores, at most 63 bytes",
+                reason: SIGNAL_NAME_FORM,
             });
         }
         // The key's path is built at a refusal alone.
@@ -568,6 +580,8 @@ struct BindingContext<'a> {
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`StageRegistry::following_first_decisions`]).
     follows_first_decisions: bool,
+    /// The admissions the document lists, by name.
+    admissions: &'a BTreeMap<String, Admission>,
 }
 
 fn check_bounds<T>(bounds: &Bounds<T>, at: &At) -> Result<(), SpecError>
@@ -1451,12 +1465,7 @@ fn check_binding_rules(
     if b.profile_override == Override::Allowed && !cx.names_profiles {
         deferred.note(at.field("override"), "the profile override header");
     }
-    if b.admission.as_ref().is_some_and(|a| a.enabled) {
-        return Err(SpecError::Reserved {
-            path: at.sub("admission").field("enabled"),
-            reason: "admission is reserved in v1 and stays off",
-        });
-    }
+    check_binding_admission(b, cx.admissions, at)?;
     Ok(shadow)
 }
 
@@ -1883,6 +1892,13 @@ impl PolicySpec {
             }
             build.push(built, asked);
         }
+        // The admissions, behind the profiles and ahead of the bindings
+        // that name them. One that is on asks two words of the host.
+        let host = Host {
+            states_bands: stated.priorities,
+            holds_requests: catalog.holds_requests(),
+        };
+        check_admissions(self, &signal_columns, host, &mut deferred)?;
         // A binding addresses its profile by position in the built vector,
         // which holds every document profile once the deferred check below
         // has passed; the bound above keeps the position in a u16.
@@ -1936,6 +1952,7 @@ impl PolicySpec {
                 pairs_by_request: catalog.finds_pairs_by_request(),
                 holders: &holders,
                 follows_first_decisions: catalog.follows_first_decisions(),
+                admissions: &self.admissions,
             };
             let matched = (&mut asked, &mut held);
             let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
@@ -1978,6 +1995,7 @@ impl PolicySpec {
             check_holders_alike(&self.bindings, &beside, &holders)?;
             check_pairs_alike(&self.bindings, &beside)?;
         }
+        check_admissions_alike(&self.bindings, &bindings, &asked, &self.profiles)?;
         if self.bindings.is_empty() {
             // One profile, refused above when there are more.
             bindings.push(Binding {

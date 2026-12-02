@@ -1188,6 +1188,22 @@ pub const TARGET_WORKER: &str = "target-worker";
 /// it.
 pub const BINDING: &str = "binding";
 
+/// The name a request is shed under ([`ShedReason::FlowLimit`]) where the
+/// admission that would hold it holds its cap of tickets. A caller that
+/// reads the name answers that the hold is full, with the retry hint. No
+/// build sheds under it yet.
+pub const ADMISSION: &str = "admission";
+
+/// The name a request is declined under ([`ShedReason::PolicyDeclined`])
+/// where it would take a ticket behind the close of the step: its host is
+/// shutting down. No build declines under it yet.
+pub const ADMISSION_CLOSED: &str = "admission-closed";
+
+/// The name kept for a request that a limit of its admission refuses: the
+/// list `limits` of an admission is reserved for a rate limit. No build
+/// sheds under it yet.
+pub const ADMISSION_LIMIT: &str = "admission-limit";
+
 /// The name a request that names its profile is declined under
 /// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
 /// and the name is of no profile that binding could name. The call that
@@ -1199,9 +1215,10 @@ pub const PROFILE_OVERRIDE: &str = "profile-override";
 /// engine sheds or declines under that no stock stage bears. The registry
 /// takes a host's stage of such a name, and no document can name that
 /// stage, so a host asks this of a name before it ships a stage. The public
-/// [`BINDING`], [`TARGET_WORKER`] and [`PROFILE_OVERRIDE`] are among the
-/// words. A stock stage's name is none of them: the registry itself refuses
-/// a host's stage under one. The name is matched whole and by case. A later
+/// [`BINDING`], [`TARGET_WORKER`], [`PROFILE_OVERRIDE`], [`ADMISSION`],
+/// [`ADMISSION_CLOSED`] and [`ADMISSION_LIMIT`] are among the words. A
+/// stock stage's name is none of them: the registry itself refuses a
+/// host's stage under one. The name is matched whole and by case. A later
 /// release may keep more names.
 #[must_use]
 pub fn refuses_under(name: &str) -> bool {
@@ -1367,12 +1384,15 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 31] = [
+pub(crate) const KEPT: [&str; 34] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
     TARGET_WORKER,
     BINDING,
+    ADMISSION,
+    ADMISSION_CLOSED,
+    ADMISSION_LIMIT,
     PROFILE_OVERRIDE,
     VISION,
     REFERENCES,
