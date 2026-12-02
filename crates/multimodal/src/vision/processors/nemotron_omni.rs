@@ -634,35 +634,45 @@ impl NemotronOmniProcessor {
         let (out_w, out_h) = (cols * p, rows * p);
         let scale = CLIP_STD.map(|s| s as f32);
         let mean = CLIP_MEAN.map(|m| m as f32);
+        let (w, h) = (out_w as u32, out_h as u32);
         // The resize hands over one row of patches at a time, so the resized
-        // image never stands whole in memory.
-        let patch_row = move |strip: &[f32]| {
-            let (pixels, _) = strip.as_chunks::<3>();
-            for j in 0..cols {
-                for c in 0..3 {
-                    let (mean, scale) = (mean[c], scale[c]);
-                    for dy in 0..PATCH_SIZE {
-                        let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
-                        // One channel of a patch row is gathered into a fixed array,
-                        // then normalized there with that channel's mean and scale:
-                        // the resized image is read once, and the sixteen divisions
-                        // run as one vector block. Normalizing inside the gather
-                        // divides one value at a time and is slower.
-                        let mut values = [0.0_f32; PATCH_SIZE];
-                        for (value, pixel) in values.iter_mut().zip(row) {
-                            *value = pixel[c];
+        // image never stands whole in memory. The closure is inlined into the
+        // resize so that its divisions compile to the instruction set of the
+        // kernel that calls it.
+        resize_bicubic_torch_aa_f32_strips(
+            raw,
+            width,
+            height,
+            w,
+            h,
+            p,
+            #[inline(always)]
+            move |strip: &[f32]| {
+                let (pixels, _) = strip.as_chunks::<3>();
+                for j in 0..cols {
+                    for c in 0..3 {
+                        let (mean, scale) = (mean[c], scale[c]);
+                        for dy in 0..PATCH_SIZE {
+                            let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
+                            // One channel of a patch row is gathered into a fixed array,
+                            // then normalized there with that channel's mean and scale:
+                            // the resized image is read once, and the sixteen divisions
+                            // run as one vector block. Normalizing inside the gather
+                            // divides one value at a time and is slower.
+                            let mut values = [0.0_f32; PATCH_SIZE];
+                            for (value, pixel) in values.iter_mut().zip(row) {
+                                *value = pixel[c];
+                            }
+                            // f32 op order matches the reference: x / 255, - mean, / std.
+                            for value in &mut values {
+                                *value = (*value / 255.0 - mean) / scale;
+                            }
+                            out.extend_from_slice(&values);
                         }
-                        // f32 op order matches the reference: x / 255, - mean, / std.
-                        for value in &mut values {
-                            *value = (*value / 255.0 - mean) / scale;
-                        }
-                        out.extend_from_slice(&values);
                     }
                 }
-            }
-        };
-        let (w, h) = (out_w as u32, out_h as u32);
-        resize_bicubic_torch_aa_f32_strips(raw, width, height, w, h, p, patch_row)?;
+            },
+        )?;
         Ok(())
     }
 
