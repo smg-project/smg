@@ -8,7 +8,7 @@
 //! written under the span parses the object once more to copy it into the
 //! line's `span` and `spans` members; and the chrono timestamp formatter
 //! parses its strftime pattern on every line. [`SpanFields`] keeps a span's
-//! fields as entries that are only ever appended to, [`JsonLine`] writes the
+//! fields as entries it appends to and never parses, [`JsonLine`] writes the
 //! line from those entries directly, and [`UtcSeconds`] writes the timestamp
 //! from the clock's fields. The lines are byte for byte those of the stock
 //! JSON format with `flatten_event`, file and line number on (the tests run
@@ -49,6 +49,14 @@ pub const TIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 /// a raw control character (they are escaped), so the byte cannot occur
 /// inside an entry.
 const ENTRY_SEPARATOR: char = '\x1f';
+
+/// The size past which a span's entries are compacted. A request's span
+/// records each of its fields once or twice and stays well under it, so it
+/// is never compacted.
+const COMPACTED_ABOVE: usize = 2048;
+
+/// The most keys a span has: a callsite declares at most 32 fields.
+const MOST_KEYS: usize = 32;
 
 /// The timestamp of every line: [`TIME_FORMAT`] of the UTC clock, written
 /// from the clock's fields, digit by digit, instead of through a pattern
@@ -100,7 +108,10 @@ fn two_digits(value: u32) -> [u8; 2] {
 /// `"name":value` serialized as the stock format serializes it, separated by
 /// `ENTRY_SEPARATOR` in the order they were recorded. A field recorded
 /// again is appended again; [`JsonLine`] keeps the last value and writes the
-/// entries in key order, which is what the stock format's map did.
+/// entries in key order, which is what the stock format's map did. A span
+/// that records the same fields over and over does not keep every value it
+/// held: past [`COMPACTED_ABOVE`] bytes its entries are cut to the last of
+/// each key whenever they outgrow their allocation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpanFields;
 
@@ -121,10 +132,18 @@ impl<'writer> FormatFields<'writer> for SpanFields {
         fields: &Record<'_>,
     ) -> fmt::Result {
         let first = current.fields.is_empty();
+        let room = current.fields.capacity();
         let mut writer = current.as_writer();
         let mut visitor = SpanEntries::new(&mut writer, first);
         fields.record(&mut visitor);
-        visitor.result
+        visitor.result?;
+        // The entries outgrew their allocation. Before a long text grows
+        // on, drop what later records replaced; it then has room to double
+        // again, so the walk is paid once per doubling.
+        if current.fields.capacity() != room && current.fields.len() > COMPACTED_ABOVE {
+            keep_last_entries(&mut current.fields);
+        }
+        Ok(())
     }
 }
 
@@ -227,15 +246,12 @@ where
     let stored = extensions
         .get::<FormattedFields<SpanFields>>()
         .map_or("", |fields| fields.fields.as_str());
-    // Field names are identifiers (the macro spells them), so the key of an
-    // entry is the text up to the quote that closes it and sorts as the name
-    // sorted in the stock format's map.
-    let mut entries: Vec<(&str, &str)> = Vec::with_capacity(8);
+    let mut entries: Vec<(&str, &str)> = Vec::with_capacity(MOST_KEYS);
     for entry in stored
         .split(ENTRY_SEPARATOR)
         .filter(|entry| !entry.is_empty())
     {
-        let key = entry[1..].split('"').next().unwrap_or("");
+        let key = entry_key(entry);
         match entries.iter_mut().find(|(seen, _)| *seen == key) {
             Some(slot) => slot.1 = entry,
             None => entries.push((key, entry)),
@@ -250,6 +266,41 @@ where
     writer.write_str("\"name\":")?;
     write_json(writer, span.metadata().name())?;
     writer.write_char('}')
+}
+
+/// The key of an entry. Field names are identifiers (the macro spells
+/// them), so it is the text up to the quote that closes it and sorts as the
+/// name sorted in the stock format's map.
+fn entry_key(entry: &str) -> &str {
+    entry[1..].split('"').next().unwrap_or("")
+}
+
+/// Cuts a span's entries to the last entry of each key, in the order those
+/// were recorded, with room for as much again. [`write_span`] writes the
+/// same members from either text.
+fn keep_last_entries(stored: &mut String) {
+    let compact = {
+        let mut kept: Vec<(&str, &str)> = Vec::with_capacity(MOST_KEYS);
+        for entry in stored
+            .rsplit(ENTRY_SEPARATOR)
+            .filter(|entry| !entry.is_empty())
+        {
+            let key = entry_key(entry);
+            if !kept.iter().any(|(later, _)| *later == key) {
+                kept.push((key, entry));
+            }
+        }
+        let bytes: usize = kept.iter().map(|(_, entry)| entry.len() + 1).sum();
+        let mut compact = String::with_capacity(2 * bytes);
+        for (_, entry) in kept.iter().rev() {
+            if !compact.is_empty() {
+                compact.push(ENTRY_SEPARATOR);
+            }
+            compact.push_str(entry);
+        }
+        compact
+    };
+    *stored = compact;
 }
 
 /// `value` as JSON, through the same serializer and escaping as the stock

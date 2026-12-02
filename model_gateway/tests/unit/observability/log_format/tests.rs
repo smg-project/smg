@@ -120,6 +120,10 @@ fn scenario() {
 }
 
 fn stock_lines() -> String {
+    stock_lines_of(scenario)
+}
+
+fn stock_lines_of(run: fn()) -> String {
     let capture = Capture::default();
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -129,18 +133,22 @@ fn stock_lines() -> String {
         .with_writer(capture.clone())
         .json()
         .flatten_event(true);
-    tracing::subscriber::with_default(Registry::default().with(layer), scenario);
+    tracing::subscriber::with_default(Registry::default().with(layer), run);
     capture.text()
 }
 
 fn fast_lines() -> String {
+    fast_lines_of(scenario)
+}
+
+fn fast_lines_of(run: fn()) -> String {
     let capture = Capture::default();
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_writer(capture.clone())
         .fmt_fields(SpanFields)
         .event_format(JsonLine::with_timer(FixedTime));
-    tracing::subscriber::with_default(Registry::default().with(layer), scenario);
+    tracing::subscriber::with_default(Registry::default().with(layer), run);
     capture.text()
 }
 
@@ -169,6 +177,81 @@ fn a_field_recorded_again_keeps_its_last_value_once() {
         2,
         "span and spans: {finished}"
     );
+}
+
+/// One span that records two of its fields at every piece of a long stream,
+/// a line behind every hundredth piece: its entries are compacted many
+/// times over.
+fn stream_scenario() {
+    let stream = info_span!(
+        "stream",
+        route = "/v1/chat/completions",
+        piece = tracing::field::Empty,
+        bytes = tracing::field::Empty,
+    );
+    let _entered = stream.enter();
+    for piece in 0..10_000u64 {
+        stream.record("piece", piece);
+        stream.record("bytes", format!("{} sent", piece * 7).as_str());
+        if piece % 100 == 99 {
+            info!("a hundred pieces");
+        }
+    }
+}
+
+/// The bytes a span keeps of its fields, read from the registry.
+fn stored_bytes(span: &tracing::Span) -> usize {
+    tracing::dispatcher::get_default(|dispatch| {
+        let registry = dispatch.downcast_ref::<Registry>().expect("the registry");
+        let span = registry
+            .span(&span.id().expect("an enabled span"))
+            .expect("the open span");
+        let extensions = span.extensions();
+        extensions
+            .get::<FormattedFields<SpanFields>>()
+            .map_or(0, |fields| fields.fields.len())
+    })
+}
+
+#[test]
+fn a_span_recorded_without_end_keeps_a_bounded_text() {
+    let capture = Capture::default();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .fmt_fields(SpanFields)
+        .event_format(JsonLine::with_timer(FixedTime));
+    tracing::subscriber::with_default(Registry::default().with(layer), || {
+        let stream = info_span!(
+            "stream",
+            kept = "as recorded",
+            piece = tracing::field::Empty
+        );
+        let _entered = stream.enter();
+        let mut most = 0;
+        for piece in 0..10_000u64 {
+            stream.record("piece", piece);
+            most = most.max(stored_bytes(&stream));
+        }
+        assert!(most <= 2 * COMPACTED_ABOVE, "{most} bytes");
+        info!("the last piece");
+    });
+    let line = capture.text();
+    assert!(
+        line.contains(r#""span":{"kept":"as recorded","piece":9999,"name":"stream"}"#),
+        "{line}"
+    );
+}
+
+#[test]
+fn compacted_entries_write_the_lines_of_the_stock_json_format() {
+    let stock = stock_lines_of(stream_scenario);
+    let fast = fast_lines_of(stream_scenario);
+    assert_eq!(stock.lines().count(), 100, "{stock}");
+    for (stock_line, fast_line) in stock.lines().zip(fast.lines()) {
+        assert_eq!(fast_line, stock_line);
+    }
+    assert_eq!(fast, stock);
 }
 
 #[test]
