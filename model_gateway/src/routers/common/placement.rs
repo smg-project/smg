@@ -1137,6 +1137,10 @@ impl OwnPlacer {
         }
         // No answer stands under no engine but by a fault: only a gateway
         // that runs an engine asks. Its drop here gives the lease up.
+        debug_assert!(
+            answer.is_none(),
+            "a placer with no engine is handed a controller's answer"
+        );
         classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs)
             .map(Placed::from)
             .ok_or(SingleMiss::UNSAID)
@@ -2483,6 +2487,12 @@ pub(crate) fn select_pair(
             ),
         };
     }
+    // No answer stands under no engine but by a fault: only a gateway that
+    // runs an engine asks. Its drop here gives the lease up.
+    debug_assert!(
+        answer.is_none(),
+        "a pair placed with no engine is handed a controller's answer"
+    );
     classic_pair(
         registry,
         policies,

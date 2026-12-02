@@ -182,7 +182,7 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for an encode request or a gRPC pair. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription, a pair and a pair's later decode.
+- An SMG gateway that asks a standalone service for an encode request, or for a gRPC pair's later decode. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription, a pair and a pair's later decode.
 - An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt.
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
 - A binding that lists labels (`match.labels`) under `pd-pair` or `epd` in any host. Under `single` the standalone service and the SMG gateway take the field, and so does a host whose stage catalog says that it holds labels.
