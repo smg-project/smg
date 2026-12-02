@@ -95,6 +95,10 @@ pub fn worker_registration_workflow<H: WorkflowHost>(
             .with_failure_action(FailureAction::FailWorkflow)
             .depends_on(&[DETECT_CONNECTION_MODE_STEP]),
         )
+        // HTTP metadata discovery queries up to 3 endpoints sequentially
+        // (/server_info, /model_info, /v1/models), each with METADATA_TIMEOUT (10s).
+        // Keep the outer step timeout >= 30s so a slow first endpoint does not cancel
+        // the entire step prematurely before fallback endpoints can return model_id.
         .add_step(
             StepDefinition::new(
                 DISCOVER_METADATA_STEP,
@@ -105,7 +109,7 @@ pub fn worker_registration_workflow<H: WorkflowHost>(
                 max_attempts: 3,
                 backoff: BackoffStrategy::Fixed(Duration::from_secs(1)),
             })
-            .with_timeout(Duration::from_secs(10))
+            .with_timeout(Duration::from_secs(30))
             .with_failure_action(FailureAction::ContinueNextStep)
             .depends_on(&[DETECT_RUNTIME_STEP]),
         )
