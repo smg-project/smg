@@ -6023,7 +6023,7 @@ pub struct Engine {
     /// the tallies are set ([`Self::count_sends`]); until then, and under
     /// any other list, a dispatch tells the tallies out of line, which is
     /// right for every list.
-    sent_alone: bool,
+    one_whole_count: bool,
     /// Beside each profile, the place in `sent_credits` of the tally its
     /// stages read, where one asked for it at the build.
     #[cfg(feature = "in-process")]
@@ -7886,7 +7886,7 @@ impl Engine {
             keepers,
             takers,
             sent_credits: Vec::new(),
-            sent_alone: false,
+            one_whole_count: false,
             #[cfg(feature = "in-process")]
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
@@ -8587,7 +8587,7 @@ impl Engine {
     /// tally that counts every send whole. Called where the list is set:
     /// at the build, at a keep and for the engine that hears on.
     pub(crate) fn count_sends(&mut self) {
-        self.sent_alone = matches!(
+        self.one_whole_count = matches!(
             self.sent_credits.as_slice(),
             [one] if !one.credits_remainder()
         );
