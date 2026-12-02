@@ -55,7 +55,7 @@ use super::{
     media_verdict, mm_settings,
     pixel_cache::pixel_cache_with_budget,
     plan::{prepare_placeholder_tokens, validate_rendered_media_anchors, MediaPlan},
-    process::{process_multimodal_plan_with_admission, PreprocessAdmission},
+    process::{on_pool_unrecorded, process_multimodal_plan_with_admission, PreprocessAdmission},
     MediaBatch, RegistryTokenizer,
 };
 use crate::routers::grpc::proto_wrapper::vllm_mm_identity;
@@ -1092,7 +1092,7 @@ impl WorkerMediaPipeline {
         let encoder_dtype = self.assembly.encoder_dtype.clone();
         let spec_name = self.spec_name;
         let span = tracing::Span::current();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        on_pool_unrecorded(move || -> anyhow::Result<_> {
             let _entered = span.enter();
             let compact = assemble_sglang_compact_batches(
                 output.intermediate,
@@ -1144,7 +1144,7 @@ impl WorkerMediaPipeline {
             .await?;
         let dtype = self.assembly.encoder_dtype.clone();
         let span = tracing::Span::current();
-        let inputs = tokio::task::spawn_blocking(move || {
+        let inputs = on_pool_unrecorded(move || {
             let _entered = span.enter();
             assemble_sglang_batches(output.intermediate, &dtype).map(|data| data.into_protos())
         })
