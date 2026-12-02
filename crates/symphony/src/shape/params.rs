@@ -120,8 +120,23 @@ impl Params {
         }
     }
 
-    /// Append the next bytes of the call and push the parameters they complete.
+    /// Append the next bytes of the call and push the parameters they complete: at most
+    /// [`PIECE`] bytes at a time, as a stream hands them, so that what the search holds behind a
+    /// parameter stays within a piece.
     pub(crate) fn feed(&mut self, bytes: &str, declared: &Declared, out: &mut Events) {
+        let mut rest = bytes;
+        loop {
+            let (piece, after) = rest.split_at(rest.floor_char_boundary(PIECE));
+            self.feed_piece(piece, declared, out);
+            if after.is_empty() {
+                return;
+            }
+            rest = after;
+        }
+    }
+
+    /// One piece of the call's bytes: the parameters it completes are pushed.
+    fn feed_piece(&mut self, bytes: &str, declared: &Declared, out: &mut Events) {
         if !self.shape.trailer.0.is_empty() {
             let (shape, before) = (self.shape, self.floor_before);
             self.tail
@@ -222,7 +237,7 @@ impl Params {
                 return;
             };
             let passed = tail[..at].to_string();
-            let from = tail.split_off(at);
+            let from = behind(tail, at);
             tail.clear();
             self.skip(&passed, out);
             let mut matcher =
@@ -251,14 +266,14 @@ impl Params {
         let mut held = matcher.into_held();
         match found {
             Some(found) => {
-                let rest = held.split_off(found.end());
+                let rest = behind(&mut held, found.end());
                 self.write(&held, &found, declared, out);
                 self.set_floor(&held, &rest);
                 self.search = Search::Scanning(rest);
             }
             None => {
                 let first = held.chars().next().map_or(0, char::len_utf8);
-                let rest = held.split_off(first);
+                let rest = behind(&mut held, first);
                 self.skip(&held, out);
                 self.search = Search::Scanning(rest);
             }
@@ -379,4 +394,24 @@ fn longest_start_of(text: &str, literal: &str) -> usize {
                 && text.ends_with(&literal[..length])
         })
         .unwrap_or(0)
+}
+
+/// The most bytes of a call the writer takes in one step: a longer delta is taken in pieces of at
+/// most this many bytes, so that what the search holds behind a parameter stays within a piece.
+const PIECE: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`behind`] split off: what the parameters of a call leave behind them, for a
+    /// test to count.
+    pub(crate) static BEHIND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Splits `held` at `at` and returns what stood behind it: the bytes the search goes on with. A
+/// test counts them.
+fn behind(held: &mut String, at: usize) -> String {
+    let rest = held.split_off(at);
+    #[cfg(test)]
+    BEHIND.with(|behind| behind.set(behind.get() + rest.len()));
+    rest
 }
