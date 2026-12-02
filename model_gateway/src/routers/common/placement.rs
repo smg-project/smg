@@ -167,8 +167,7 @@ pub(crate) struct PlacementInputs<'a> {
     /// suffixes with it: the request's own id. No classic policy reads it.
     /// Grand Central is handed it and derives the routing value by its
     /// document's own rule, so it is stated whether or not the sticky
-    /// override derives a key. The HTTP pair route alone states the derived
-    /// key here, and so states an id only where the override derives one.
+    /// override derives a key.
     pub rid: Option<&'a str>,
     /// The request's cache partition, when set.
     pub cache_namespace: Option<CacheNamespace>,
@@ -1012,9 +1011,11 @@ pub(crate) fn select_single(
 pub(crate) struct OwnPlacer(pub(crate) Option<&'static InProcess>);
 
 impl OwnPlacer {
-    /// Who decides a single request this placer would place: the gateway's
-    /// controller where the gateway runs an engine and is under a
-    /// controller it has not left, else this placer.
+    /// Who decides a request this placer would place, a single request or
+    /// a pair: the gateway's controller where the gateway runs an engine
+    /// and is under a controller it has not left, else this placer. A
+    /// pair's route asks this of the pair, and again of a decode it asks
+    /// behind the prefill's answer.
     ///
     /// A route makes the placer of the registry's engine, read once as
     /// [`select_single`] reads it, and asks this under an engine alone. With
@@ -1163,22 +1164,27 @@ fn classic_single(
     classic_over(registry, policies, model_id, &snapshot, pool, wire, inputs)
 }
 
-/// How long a single request waits for its controller's decision before the
-/// gateway's own engine decides it. The round trip of one ask reads in
-/// tenths of a millisecond, so a controller that answers is heard, and one
-/// that hangs costs a request this much. One constant, and no option.
+/// How long a request waits for its controller's decision before the
+/// gateway's own engine decides it: a single request, a pair, and a pair's
+/// decode asked again behind its prefill. The round trip of one ask reads
+/// in tenths of a millisecond, so a controller that answers is heard, and
+/// one that hangs costs a request this much. One constant, and no option.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
 
-/// Who decides a single request a route is about to place
-/// ([`OwnPlacer::decider`]).
+/// Who decides a request a route is about to place, a single request or a
+/// pair ([`OwnPlacer::decider`]).
 pub(crate) enum Decider {
-    /// The gateway itself: the route places the request by its own placer
-    /// ([`OwnPlacer::select_single`]).
+    /// The gateway itself: the route places a single request by its own
+    /// placer ([`OwnPlacer::select_single`]), a pair by the pair placement
+    /// ([`select_pair`]), and a pair's decode again by [`decode_again`].
     Here(OwnPlacer),
-    /// The gateway's controller: the route asks it ([`Asking::ask`]), waits
-    /// for its answer and places the request by it
-    /// ([`AskedSingle::place`]).
+    /// The gateway's controller: the route asks it, waits for its answer
+    /// and places the request by it. A single request goes by
+    /// [`Asking::ask`] and [`AskedSingle::place`], a pair by
+    /// [`Asking::ask_pair`] and the pair placement, which is handed the
+    /// answer, and a pair's decode again by [`Asking::ask_decode`] and
+    /// [`Asking::decode_placed`].
     #[cfg_attr(
         not(any(target_os = "linux", target_os = "macos")),
         expect(
@@ -1189,7 +1195,8 @@ pub(crate) enum Decider {
     Controller(Asking),
 }
 
-/// A single placement that is asked of this gateway's controller. It holds
+/// A placement that is asked of this gateway's controller: a single
+/// request's, a pair's, or a pair's decode again. It holds
 /// the gateway's own engine, which makes the request and decides it where
 /// no answer comes, and the gateway's side of the controller. The route
 /// keeps it until the answer is placed: the ask borrows it. The registry's
@@ -3514,9 +3521,42 @@ pub(crate) struct DecodeCall<'a> {
     pub(crate) inputs: PlacementInputs<'a>,
 }
 
+impl DecodeCall<'_> {
+    /// The call's request stated again ([`with_pair_request`]) over the
+    /// pair index as it stands now, and `ask` made on it: the one place
+    /// that spreads this value's fields into the pair's request. `claimed`
+    /// is the decode's guard where the route claimed that decode's room,
+    /// and `stated` what the decode's answer kept of the request. A decode
+    /// call reads no prefill capacity and states no encode side.
+    #[inline(always)]
+    fn stated_again<R>(
+        self,
+        engine: &'static InProcess,
+        claimed: Option<&WorkerLoadGuard>,
+        stated: Stated,
+        ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
+    ) -> R {
+        let pairs = (self.pairs)();
+        with_pair_request(
+            engine,
+            self.registry,
+            self.policies,
+            self.model_id,
+            &pairs,
+            self.wire,
+            None,
+            claimed,
+            self.inputs,
+            stated,
+            None::<NoEncode>,
+            ask,
+        )
+    }
+}
+
 /// The decode a pair's decode call takes: the request stated again
-/// ([`with_pair_request`]) and the side's own call `taking` made on it.
-/// One body for the engine's own call ([`decode_again`]) and for the
+/// ([`DecodeCall::stated_again`]) and the side's own call `taking` made on
+/// it. One body for the engine's own call ([`decode_again`]) and for the
 /// second half of a controller's ([`Asking::decode_placed`]). Nothing where
 /// the call takes no decode: the first decision's decode stands, and why
 /// is logged.
@@ -3529,26 +3569,12 @@ fn decode_taken(
     claimed: bool,
     taking: impl FnOnce(&PlaceRequest<'_>) -> Result<Arc<dyn Worker>, Unplaced>,
 ) -> Option<Arc<dyn Worker>> {
-    let pairs = (call.pairs)();
-    let taken = with_pair_request(
-        engine,
-        call.registry,
-        call.policies,
-        call.model_id,
-        &pairs,
-        call.wire,
-        None,
-        claimed.then_some(ahead),
-        call.inputs,
-        stated,
-        None::<NoEncode>,
-        |request| {
-            // `ahead` counts the request on its first decode across
-            // this decision: the engine reads that decode without it.
-            request.counted_on_decode = true;
-            taking(request)
-        },
-    );
+    let taken = call.stated_again(engine, claimed.then_some(ahead), stated, |request| {
+        // `ahead` counts the request on its first decode across this
+        // decision: the engine reads that decode without it.
+        request.counted_on_decode = true;
+        taking(request)
+    });
     match taken {
         Ok(worker) => Some(worker),
         Err(unplaced) => {
@@ -3622,21 +3648,9 @@ impl Asking {
     ) -> Option<AskDecode<'_>> {
         let (engine, under) = (self.engine, &*self.under);
         let ask = decode.decode_asked(|side, stated| {
-            let pairs = (call.pairs)();
-            with_pair_request(
-                engine,
-                call.registry,
-                call.policies,
-                call.model_id,
-                &pairs,
-                call.wire,
-                None,
-                None,
-                call.inputs,
-                stated,
-                None::<NoEncode>,
-                |request| side.decode_asked(&under.objects, request, CONTROLLER_WAIT),
-            )
+            call.stated_again(engine, None, stated, |request| {
+                side.decode_asked(&under.objects, request, CONTROLLER_WAIT)
+            })
         })?;
         Some(Box::pin(async move { AskedDecode(ask.await) }))
     }

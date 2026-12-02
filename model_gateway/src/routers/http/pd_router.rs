@@ -1073,11 +1073,10 @@ impl PDRouter {
                     headers: context.headers.as_ref(),
                     rid_key: rid_key.as_deref(),
                     // The attempt holds the key the route derived of the
-                    // body's id and no copy of the id, so the id it states
-                    // to the gateway's own engine is that key. A key that
-                    // still ends in a turn or retry suffix keys one level
-                    // coarser than under the classic override. An ask to a
-                    // controller states the body's own id, read below.
+                    // body's id and no copy of the id, so these inputs
+                    // state that key, which no classic policy reads. Where
+                    // an engine stands the selection states the body's own
+                    // id in its place, read below.
                     rid: rid_key.as_deref(),
                     cache_namespace,
                     candidate_filter,
@@ -1093,8 +1092,10 @@ impl PDRouter {
                         placement::Stated::of_limit(view.request.max_output_tokens())
                     })
                 },
-                // The body's own id, read for an ask to a controller and
-                // for nothing else: one request has one id on the link.
+                // The body's own id, read where an engine stands and
+                // nowhere else: one request has one id, on the link to a
+                // controller and in the key the gateway's own engine
+                // derives.
                 move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
             )
             .await;
@@ -1265,23 +1266,24 @@ impl PDRouter {
             }
 
             // A decode that is asked again behind its prefill is asked of
-            // the gateway's controller where the gateway is under one. That
-            // call states the body's own id on its frame, as the pair's ask
-            // did: one request has one id on the link. The lease lets the
-            // body go below, so the id is read here, for that call alone.
+            // the gateway's controller where the gateway is under one, and
+            // of its own engine where it is under none. Either call states
+            // the body's own id, as the pair's selection did: one request
+            // has one id, on the link and in the key the engine derives.
+            // The lease lets the body go below, so the id is read here, for
+            // a decode that is asked again and for no other.
             let asks = asks_decode_again(&mode, &guards.decode);
-            let controller = if asks {
+            let (controller, own_id) = if asks {
                 let own = placement::OwnPlacer(self.policy_registry.engine());
+                let id = lease.with_view(|view| view.request.rid().map(str::to_owned));
                 match own.decider(&self.policy_registry) {
-                    placement::Decider::Controller(asking) => {
-                        let id = lease.with_view(|view| view.request.rid().map(str::to_owned));
-                        Some((asking, id))
-                    }
-                    placement::Decider::Here(_) => None,
+                    placement::Decider::Controller(asking) => (Some(asking), id),
+                    placement::Decider::Here(_) => (None, id),
                 }
             } else {
-                None
+                (None, None)
             };
+            let own_id = own_id.as_deref();
             lease.release_dispatch();
 
             if let (true, Some((prefill_endpoint, _))) = (concurrent_write, &moriio_endpoints) {
@@ -1333,8 +1335,9 @@ impl PDRouter {
                     tokens: tokens.as_deref(),
                     headers,
                     rid_key: rid_key.as_deref(),
-                    // The derived key again, as the selection stated it.
-                    rid: rid_key.as_deref(),
+                    // The body's own id again, as the selection stated it
+                    // to the engine.
+                    rid: own_id,
                     cache_namespace,
                     candidate_filter: Some(&keeps_the_shape),
                     tried: &tried_before,
@@ -1357,10 +1360,10 @@ impl PDRouter {
                     // is not `Sync`: it holds the pair index's read as a
                     // plain call. The dispatch keeps these closures across
                     // its waits.
-                    Some((asking, id)) => {
+                    Some(asking) => {
                         asked = move |first: &Placed| {
                             let call = self.decode_call(model_id, &pairs, inputs);
-                            Self::ask_decode_again(asking, call, id.as_deref(), first)
+                            Self::ask_decode_again(asking, call, own_id, first)
                         };
                         // This route claims no room at a decode's admission
                         // gate, and says so.
@@ -2889,8 +2892,11 @@ impl PDRouter {
     /// the engine decides and nowhere else. The call rides with the
     /// selection while it waits, for a pair the classic policies pick too:
     /// that is what a classic pair selection pays for it. `own_id` reads
-    /// the body's own id. It is called for an ask to a controller and for
-    /// no other pair.
+    /// the body's own id. It is called once where an engine stands, ahead
+    /// of the ask and of the admission, and the selection states that id
+    /// to the engine in the inputs' place: to a controller's ask, to the
+    /// placing of its answer and to the gateway's own engine. A classic
+    /// selection makes no call and states the inputs as handed.
     async fn select_pd_pair_with_admission(
         &self,
         model_id: &str,
@@ -2906,20 +2912,27 @@ impl PDRouter {
         // placed.
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let decider = own.decider(&self.policy_registry);
+        // The id an engine is stated is the request's own, as the regular
+        // router states it: the engine derives the request's key of it by
+        // its document's rule. The inputs hold the key the route derived
+        // of that id, which lost its suffixes once, stands only under the
+        // sticky override and is shared by every request of one session.
+        // The link takes one ask an id at a time, and reads a second ask
+        // under an id as the first sent again. A classic selection reads
+        // no id: this one test of the engine's presence is all it pays.
+        let id;
+        let inputs = if own.0.is_some() {
+            id = own_id();
+            PlacementInputs {
+                rid: id.as_deref(),
+                ..inputs
+            }
+        } else {
+            inputs
+        };
         let ask = match &decider {
             placement::Decider::Controller(asking) => {
-                // The frame's id is the request's own, as the regular
-                // router's ask states it. The inputs hold the key the
-                // route derived of that id, which every request of one
-                // session shares: the link takes one ask an id at a time,
-                // and reads a second ask under an id as the first sent
-                // again. The selection keys by the inputs, as before.
-                let id = own_id();
-                let asked = PlacementInputs {
-                    rid: id.as_deref(),
-                    ..inputs
-                };
-                self.ask_pd_pair(asking, model_id, asked, stated())
+                self.ask_pd_pair(asking, model_id, inputs, stated())
             }
             placement::Decider::Here(_) => None,
         };
@@ -3014,11 +3027,11 @@ impl PDRouter {
     /// of its controller, which the attempt keeps: the wait borrows it.
     ///
     /// The frame's id is `own_id`, the body's own, as the pair's ask states
-    /// it ([`Self::select_pd_pair_with_admission`]). The call's inputs hold
-    /// the key the route derived of that id, which every request of one
-    /// session shares, and the link takes one ask an id at a time. Under
-    /// the shared key the calls of two such requests would meet there, and
-    /// the second would not leave.
+    /// it ([`Self::select_pd_pair_with_admission`]). The attempt's inputs
+    /// state the same id, and this half states it whatever a call's inputs
+    /// hold: the link takes one ask an id at a time. Under a key that every
+    /// request of one session shares, the calls of two such requests would
+    /// meet there, and the second would not leave.
     fn ask_decode_again<'k>(
         asking: &'k placement::Asking,
         call: placement::DecodeCall<'_>,
@@ -9013,7 +9026,7 @@ mod tests {
     /// How long a pending side's stub waits before answering by itself: far
     /// past `HANG_GUARD`, so an answer within the guard is the test's doing
     /// (a release) or the router's (a cancellation), never the stub's.
-    const PENDING_ANSWER: std::time::Duration = std::time::Duration::from_secs(3600);
+    pub(super) const PENDING_ANSWER: std::time::Duration = std::time::Duration::from_secs(3600);
 
     /// A router with one prefill seat and a queue of one, over the two stubs.
     /// The queue's own timeout is as far out as a pending stub's answer: a
@@ -10156,7 +10169,7 @@ mod tests {
     /// The sequential shape's pair: a prefill engine of the handoff kind (its
     /// side runs first, its server answering the handoff the decode side
     /// carries) and a decode engine of the same runtime, both ready.
-    fn sequential_pair(prefill_url: String, decode_url: String) -> [Arc<dyn Worker>; 2] {
+    pub(super) fn sequential_pair(prefill_url: String, decode_url: String) -> [Arc<dyn Worker>; 2] {
         let prefill: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new(prefill_url)
                 .worker_type(WorkerType::Prefill)
@@ -10178,7 +10191,7 @@ mod tests {
 
     /// Which dispatch shape a failure row runs on.
     #[derive(Clone, Copy, Debug)]
-    enum Shape {
+    pub(super) enum Shape {
         Sequential,
         Parallel,
     }
@@ -11824,7 +11837,12 @@ mod tests {
     }
 
     /// One prefill worker of `shape` and the decode workers behind it.
-    fn register_fleet(router: &PDRouter, shape: Shape, prefill_url: &str, decode_urls: &[&str]) {
+    pub(super) fn register_fleet(
+        router: &PDRouter,
+        shape: Shape,
+        prefill_url: &str,
+        decode_urls: &[&str],
+    ) {
         for decode_url in decode_urls {
             let (prefill_url, decode_url) = (prefill_url.to_string(), (*decode_url).to_string());
             match shape {
@@ -13102,3 +13120,8 @@ mod tests {
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/under_controller.rs"]
 mod under_controller;
+
+// The id a pair's request states to Grand Central.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/stated_id.rs"]
+mod stated_id;

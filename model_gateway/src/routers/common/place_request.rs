@@ -319,8 +319,7 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 ///   and turn suffixes off by its document's own rule. The key classic
 ///   placement derives of the id ([`PlacementInputs::rid_key`]) is not
 ///   handed: it lost its suffixes once, and stands only under the sticky
-///   override. The one exception is the HTTP pair route: its attempt holds
-///   the derived key alone, and states it as the id.
+///   override.
 /// - The name of the header that holds the gateway's own id of the request
 ///   ([`request_id::OWN_REQUEST_ID`]): the id the response's `x-request-id`
 ///   header shows. The gateway restates it on the request under a policy
