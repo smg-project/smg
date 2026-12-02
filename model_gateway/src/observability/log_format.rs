@@ -110,7 +110,7 @@ fn two_digits(value: u32) -> [u8; 2] {
 /// again is appended again; [`JsonLine`] keeps the last value and writes the
 /// entries in key order, which is what the stock format's map did. A span
 /// that records the same fields over and over does not keep every value it
-/// held: past [`COMPACTED_ABOVE`] bytes its entries are cut to the last of
+/// held: past `COMPACTED_ABOVE` bytes its entries are cut to the last of
 /// each key whenever they outgrow their allocation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SpanFields;
