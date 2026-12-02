@@ -7,9 +7,13 @@ use super::*;
 use crate::{
     connection::engine::HealthAnswer,
     jobs::{WorkerJobAsker, WorkerRegistrationMode},
+    settings::RegistrationSettings,
     test_support::{RefusedAddress, ScriptedAnswers, ScriptedConnector},
     worker::{HttpPoolConfig, WorkerSpec},
-    workflow::{host::testing::ProbingHost, runtimes::GRPC_RUNTIMES},
+    workflow::{
+        host::testing::{registration_settings, ProbingHost},
+        runtimes::GRPC_RUNTIMES,
+    },
 };
 
 /// A host whose connector reaches no engine.
@@ -78,6 +82,47 @@ async fn spawn_http1_only_server() -> String {
         }
     });
     format!("http://{addr}")
+}
+
+/// A worker whose health route is `/healthz` and wants the API key: the
+/// probe asks the configured route with the key, not a bare `/health`.
+#[tokio::test]
+async fn probes_the_configured_health_endpoint_with_the_api_key() {
+    let app = axum::Router::new().route(
+        "/healthz",
+        axum::routing::get(|headers: http::HeaderMap| async move {
+            match headers.get("authorization") {
+                Some(v) if v == "Bearer k" => http::StatusCode::OK,
+                _ => http::StatusCode::UNAUTHORIZED,
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    let host = ProbingHost::with_settings(
+        RegistrationSettings {
+            health_endpoint: "/healthz".to_string(),
+            ..registration_settings()
+        },
+        ScriptedConnector::default(),
+    );
+    let mut spec = WorkerSpec::new(format!("http://{addr}"));
+    spec.api_key = Some("k".to_string());
+    let mut ctx = local_context(host, spec);
+
+    let result = DetectConnectionModeStep.execute(&mut ctx).await;
+
+    assert!(matches!(result, Ok(StepResult::Success)), "{result:?}");
+    assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Http));
 }
 
 #[tokio::test]

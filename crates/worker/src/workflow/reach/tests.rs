@@ -52,7 +52,7 @@ async fn a_failed_http_probe_goes_without_the_clients_url() {
     let refused = RefusedAddress::reserve();
     let url = format!("{}?token=s3cret", refused.http_url());
 
-    let err = try_http_reachable(&url, 1, &worker_client())
+    let err = try_http_reachable(&url, "/health", None, 1, &worker_client())
         .await
         .expect_err("nothing listens at the address");
 
