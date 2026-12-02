@@ -2409,6 +2409,16 @@ async fn an_absent_clip_decoded_at_an_assumed_rate(
     frames: usize,
     refusal: fn() -> MediaConnectorError,
 ) -> (Result<DecodedVideoFrames, MediaConnectorError>, usize) {
+    an_absent_clip_decoded_within_a_budget(frames, refusal, None).await
+}
+
+/// [`an_absent_clip_decoded_at_an_assumed_rate`] with the decode held to
+/// `budget`.
+async fn an_absent_clip_decoded_within_a_budget(
+    frames: usize,
+    refusal: fn() -> MediaConnectorError,
+    budget: Option<&VideoByteBudget>,
+) -> (Result<DecodedVideoFrames, MediaConnectorError>, usize) {
     let stated = ProbedVideoInfo {
         width: Some(64),
         height: Some(48),
@@ -2430,7 +2440,7 @@ async fn an_absent_clip_decoded_at_an_assumed_rate(
     probe_switch::ANSWER.with(|answer| answer.set(Some(stated)));
     unselected_switch::PASSES.with(|passes| passes.set(0));
     unselected_switch::REFUSAL.with(|switch| switch.set(Some(refusal)));
-    let decoded = decode_video_with_ffmpeg(&dir.path().join("absent.avi"), 0, cfg, None).await;
+    let decoded = decode_video_with_ffmpeg(&dir.path().join("absent.avi"), 0, cfg, budget).await;
     probe_switch::ANSWER.with(|answer| answer.set(None));
     unselected_switch::REFUSAL.with(|switch| switch.set(None));
     let passes = unselected_switch::PASSES.with(|passes| passes.get());
@@ -2489,6 +2499,31 @@ async fn a_work_cap_refusal_at_an_assumed_rate_runs_one_pass_without_a_selection
         "{refusal}"
     );
     assert_eq!(passes, 1, "the passes without a selection");
+}
+
+/// A clip that states a frame count and no rate, whose selection a byte
+/// budget refuses: a refusal by memory ends the decode by rule, at an assumed
+/// rate too, so no pass without a selection runs and the refusal read is the
+/// budget's. The clip is not there, so no tool is needed; a pass without a
+/// selection would answer by the switch and be counted.
+#[tokio::test]
+async fn a_memory_refusal_at_an_assumed_rate_runs_no_pass_without_a_selection() {
+    // Room for the pick records of the selection and for no frame.
+    let budget = limited_video_budget(cfg().max_frames * PICK_RECORD_BYTES);
+    let (decoded, passes) = an_absent_clip_decoded_within_a_budget(
+        24,
+        || MediaConnectorError::VideoDecode("the pass without a selection".to_string()),
+        Some(&budget),
+    )
+    .await;
+    assert_eq!(passes, 0, "the passes without a selection");
+    let Err(refusal) = decoded else {
+        panic!("a budget with no room for a frame refuses the decode");
+    };
+    assert!(
+        matches!(&refusal, MediaConnectorError::InputBudgetExhausted(_)),
+        "{refusal}"
+    );
 }
 
 /// Skipped when ffmpeg or ffprobe is not on PATH.
