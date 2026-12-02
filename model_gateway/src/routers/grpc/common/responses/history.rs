@@ -572,8 +572,7 @@ async fn resolve_item_references(
             resolved.push(item);
             continue;
         };
-        if let Some(found) = resolved.first_of(id).cloned() {
-            resolved.push(found);
+        if resolved.push_copy_of(id) {
             continue;
         }
         let stored = storage
@@ -638,6 +637,9 @@ thread_local! {
     /// The rows the references resolved on this thread walked to compare
     /// their ids. A test reads it to pin where the walks end.
     static REFERENCE_ROWS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The keys the index of the ids copied for the rows pushed on this
+    /// thread. A test reads it to pin which pushes copy one.
+    static ID_KEYS_COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The rows `resolve_item_references` resolved so far. A reference finds the
@@ -663,13 +665,29 @@ impl ResolvedRows {
         }
     }
 
+    /// Adds a row of the request or of the store. Where the index stands, the
+    /// row is noted under its id unless an earlier row has that id.
     fn push(&mut self, row: ResponseInputOutputItem) {
         if let Some(first_of_id) = &mut self.first_of_id {
             if let Some(id) = input_item_id(&row) {
+                #[cfg(test)]
+                ID_KEYS_COPIED.set(ID_KEYS_COPIED.get() + 1);
                 first_of_id.entry(id.to_string()).or_insert(self.rows.len());
             }
         }
         self.rows.push(row);
+    }
+
+    /// Adds a copy of the first row that has `id` and says whether one does.
+    /// That first row stays the one a reference finds, so the index of the
+    /// ids is left as it stands: the copy costs it no key and no second
+    /// look-up.
+    fn push_copy_of(&mut self, id: &str) -> bool {
+        let Some(found) = self.first_of(id).cloned() else {
+            return false;
+        };
+        self.rows.push(found);
+        true
     }
 
     /// The first row that has `id`, if one does.

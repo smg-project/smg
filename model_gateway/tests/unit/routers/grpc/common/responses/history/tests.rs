@@ -1170,6 +1170,34 @@ async fn a_reference_reads_the_first_row_of_its_id_once_the_ids_are_indexed() {
     );
 }
 
+/// Behind the index of the ids, the copy of a row a reference found costs
+/// the index no key: the first row of its id is the one it names already.
+/// A row of an id no row had costs one.
+#[tokio::test]
+async fn a_copy_of_an_indexed_row_costs_the_index_no_key() {
+    let storage = MemoryResponseStorage::new();
+    let mut keys = Vec::new();
+    for copies in [8_usize, 64, 512] {
+        let mut items: Vec<ResponseInputOutputItem> = (0..32)
+            .map(|n| message_with_id(&format!("msg_{n}"), "plain"))
+            .collect();
+        // Five references walk all the rows; the index serves the rest.
+        items.extend((0..5 + copies).map(|_| reference("msg_31")));
+        items.push(message_with_id("msg_late", "pushed behind the index"));
+        ID_KEYS_COPIED.set(0);
+        let resolved = resolve_item_references(&storage, items, None)
+            .await
+            .expect("every reference names a row of the list");
+        keys.push(ID_KEYS_COPIED.get());
+        assert_eq!(resolved.len(), 32 + 5 + copies + 1);
+    }
+    assert_eq!(
+        keys,
+        [1, 1, 1],
+        "keys copied behind the index for 8, 64 and 512 copies and one row of a new id"
+    );
+}
+
 /// Reasoning step `k` of a turn, as the conversations API stores one.
 fn reasoning_row(k: usize) -> NewConversationItem {
     NewConversationItem {
