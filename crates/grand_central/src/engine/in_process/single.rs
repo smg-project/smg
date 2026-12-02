@@ -1343,13 +1343,13 @@ fn leased(
 /// Under a document where a count of sends is all that takes a word of a
 /// lease, and that keeps no sample ([`InForce::owes_sends_alone`]), the
 /// pick is issued no lease: no id is taken, and nothing of the pick is
-/// told. A count reads of a lease its dispatch alone, and of that the
-/// rank, the instant and the size. The placement states the three itself
-/// at its send ([`Placement::sent`](crate::tracking::Placement::sent)), by
-/// what the call that placed the request states of it
-/// (`place::owing`). Such a place's binding states no
-/// sessions rule, so the pick is the profile's own and its session table
-/// has no word for it.
+/// told. A count reads of a single request's lease its dispatch alone, and
+/// of that the rank, the instant and the size. The placement states the
+/// three itself at its send
+/// ([`Placement::sent`](crate::tracking::Placement::sent)), by what the
+/// call that placed the request states of it (`place::owing`). Such a
+/// place's binding states no sessions rule, so the pick is the profile's
+/// own and its session table has no word for it.
 ///
 /// Under any other document the decision is issued as every whole
 /// decision is. Either way it is written into `whole`, the room its

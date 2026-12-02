@@ -268,6 +268,16 @@ For example, `terms: { load.queued: 11, candidate.in_flight: 2.5 }` adds 11 for 
 
 For example, `terms: { load.queued: 11, sent.requests: 11 }` prices a request just sent like one the report already shows queued.
 
+**When a send starts counting.** A send counts from its dispatch, where its host says that the request went out. A pair's decode counts earlier, from the decision that issues its side.
+
+- That is the pair's first decision, which names the decode beside its prefill.
+- Under `plans.pd-pair.decode: after-prefill` it is the decode's own decision. A decode sent with no such decision counts from its dispatch.
+- A controller issues a pair again where a late dispatch files its lease again. The decode counts from that issue too.
+- So a pair decided while an earlier pair's prefill runs reads that pair's decode as sent.
+- A decode that is issued and never sent counts until an event of the next list ends it.
+- A report sampled between that decision and the decode's dispatch ends the count early. A profile's `sent_report_delay_ms` of a prefill's time or more keeps the decode counted through such a report.
+- A `least-load` that a host builds by hand counts every send from its dispatch, a pair's decode among them.
+
 **When a send stops counting.** A send with an entry of its own stops counting at the first of these events, or where the far bound below lets it go:
 
 - A report sampled at or after the send. Where the profile sets `sent_report_delay_ms`, the report is at least that long after it.

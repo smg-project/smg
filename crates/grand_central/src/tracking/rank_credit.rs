@@ -196,6 +196,9 @@ impl Dispatches {
     /// oldest. Instants mostly rise, so the newest is asked
     /// first: a dispatch no older than it is a push, and the place is
     /// searched for the one that is.
+    // In line at its callers: as a call it costs each record of a send 12
+    // instructions, counted with Callgrind.
+    #[inline(always)]
     fn hold(&mut self, at_micros: u64, size: SendSize) {
         let newest = self.0.back().map(|&(held_at, _)| held_at);
         if newest.is_some_and(|newest| newest > at_micros) {

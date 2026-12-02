@@ -252,13 +252,29 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
     })
 }
 
+/// The decode a pair's pick names first, as the target a count of sends
+/// takes the side's issue under ([`Engine::decode_issued`]): the decode's
+/// worker and the rank of it. `None` for a decision that picks no pair.
+pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
+    let pair = decision.pick()?.targets.first()?.pair?;
+    Some(Target {
+        id: pair.decode_id,
+        dp_rank: pair.decode_dp_rank,
+        ..Target::default()
+    })
+}
+
 /// Tells those who hear it what was `said` of a pair's lease, a side at a
 /// time, from what the lease's host lends back: a request's guard, or a
 /// controller's file of leases.
 ///
 /// - A dispatch is told on the side it names: the counts of sends, the
-///   session table, then the stages. A side its sessions rule keeps from
-///   the profile is told to the session table alone, as a single is
+///   session table, then the stages. A decode issued with its prefill or
+///   by a decode call was counted where that issue was told
+///   ([`Engine::decode_issued`]). So the counts hear nothing of its
+///   dispatch to the pick's first target. They hear a decode that stood
+///   chosen, and one that goes to another target. A side its sessions rule
+///   keeps from the profile is told to the session table alone, as a single is
 ///   ([`stages_hear`]): no count takes it, and no stage hears it or the
 ///   issue of a decode that stood chosen. The lease told is the side's as
 ///   issued, under the index the dispatch took, and the target is the
@@ -346,7 +362,11 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             // The side's own word: the rule may keep one side of a pair
             // from the profile and leave the other to its stages.
             let own = stages_hear(held.decision, dispatch.side);
-            if own {
+            // A decode sent to the pick's first target was counted where
+            // its issue was told, unless it stood chosen: this dispatch is
+            // then its issue.
+            let counted = dispatch.side == Side::Decode && !chosen && dispatch.target_index == 0;
+            if own && !counted {
                 // The test goes to the count by value, as a single's does.
                 let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
                 let listed = move || listed(id, dp_rank);

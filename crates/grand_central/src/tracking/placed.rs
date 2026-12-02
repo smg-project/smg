@@ -568,11 +568,15 @@ impl Placed {
 
     /// This answer's load guard, made ahead of its send: the worker is
     /// counted from now, under the key [`Self::guard`] counts under, and
-    /// the engine hears nothing yet. For a pair's decode, whose guard a
-    /// route makes at the selection and whose request goes out behind its
-    /// prefill. [`Self::sent`] says the send. A guard dropped unsent says
-    /// nothing: the answer's own drop lets its side go, which the engine
-    /// hears as a release.
+    /// the engine hears nothing of the guard. For a pair's decode, whose
+    /// guard a route makes at the selection and whose request goes out
+    /// behind its prefill. [`Self::sent`] says the send.
+    ///
+    /// The engine's counts of sends hold a decode issued with its prefill
+    /// from that issue. A guard dropped unsent says nothing: the answer's
+    /// own drop lets its side go, which the engine hears as a release. Its
+    /// counts of sends keep such a decode until its worker's next report
+    /// or the count's time limit.
     #[inline]
     pub fn ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);

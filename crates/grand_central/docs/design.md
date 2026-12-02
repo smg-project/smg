@@ -1382,7 +1382,8 @@ neither, as the one built from the routing settings does, puts them all under on
 A word of a lease issued under an earlier document is told by one rule, in a gateway's own process
 and on a controller: the stages kept since the lease's document hear it where they name it
 (`Lifecycle::hears`), every count of sends in force takes a dispatch, the session table hears it,
-and a stage built since hears nothing. Either
+and a stage built since hears nothing. A pair's decode was counted where its side was issued, by
+the counts then in force, and its dispatch enters none (section 6). Either
 host keeps one session table for its engine's life, so a lease's word reaches the table its claim
 was made in. On a controller the document in force at a word is the one its store's standing world
 holds, and a lease of a generation above it tells no stage (section 10.2).
@@ -2427,9 +2428,10 @@ pair's with neither side sent or ended. It remembers one for 120 seconds from th
 the last 4,096 such leases at most. A dispatch said in that time files the lease again
 (`store/memory/remembered.rs`). Each side that waited is issued again and books its worker, and
 the stages hear that issue first, dated at the read of the dispatch's frame. A pair is filed
-again by its prefill's dispatch. From there the lease lives and ends as any lease on file. Past
-either bound the dispatch names no lease, and the request runs uncounted. A release or a
-completion that names a remembered lease finds none, and ends what the file remembers of it.
+again by its prefill's dispatch, and the counts of sends take its decode at that issue
+(Decision 16). From there the lease lives and ends as any lease on file. Past either bound the
+dispatch names no lease, and the request runs uncounted. A release or a completion that names
+a remembered lease finds none, and ends what the file remembers of it.
 
 The engine stores nothing about a lease. The host keeps what it was handed and hands it back
 with each event (`DecisionEngine::say`). The crate has a guard for that, `DecisionGuard`
@@ -2480,9 +2482,16 @@ What an event does:
 
 | Event | What the stages do with it |
 |---|---|
-| Dispatched | the session's pin follows the worker the request went to, unless the dispatch is dated before the oldest date a decision read the key's current life under; every count of sends takes it, whichever profile placed the request; scorers and pickers that asked hear it. A pick a sessions rule keeps from the profile moves the pin alone. A pin at its rule's cap moved already, to the worker under the cap that the request which met the cap was placed on: where that request was decided, or for a pair's prefill side where the pair formed (decision 13). The dispatch finds the pin there, or fronts the later target the request went to. A request placed on another worker at the cap moves no pin, and neither does a request whose key a full table gave no room. A decode call's claim may stand beside the claim its pair's first decision made for the key, with neither confirmed by a dispatch: the two are one lease's, and the lease goes to one of them. A claim a later request of the key made on the first decision's worker is that request's own, and the call's claim stands beside it as beside any pin. The lease's dispatch on the call's worker takes back the first decision's claim, and the key holds the worker the request went to, alone; a request that followed the first decision's claim ahead of that dispatch and is sent there behind it puts the pin back where it stood, while no write moved the pin that stayed. The lease's dispatch on the first decision's worker by its first pick's own word, behind a call that was taken back, takes back the call's claim. Any other dispatch leaves the two as it leaves any pin and claim, and a move at the cap onto the worker that leads the key's pins, made ahead of the lease's dispatch, ends what ties the two: that dispatch then takes back neither |
+| Dispatched | the session's pin follows the worker the request went to, unless the dispatch is dated before the oldest date a decision read the key's current life under; every count of sends takes it, whichever profile placed the request, but a pair's decode the counts took at its issue (below); scorers and pickers that asked hear it. A pick a sessions rule keeps from the profile moves the pin alone. A pin at its rule's cap moved already, to the worker under the cap that the request which met the cap was placed on: where that request was decided, or for a pair's prefill side where the pair formed (decision 13). The dispatch finds the pin there, or fronts the later target the request went to. A request placed on another worker at the cap moves no pin, and neither does a request whose key a full table gave no room. A decode call's claim may stand beside the claim its pair's first decision made for the key, with neither confirmed by a dispatch: the two are one lease's, and the lease goes to one of them. A claim a later request of the key made on the first decision's worker is that request's own, and the call's claim stands beside it as beside any pin. The lease's dispatch on the call's worker takes back the first decision's claim, and the key holds the worker the request went to, alone; a request that followed the first decision's claim ahead of that dispatch and is sent there behind it puts the pin back where it stood, while no write moved the pin that stayed. The lease's dispatch on the first decision's worker by its first pick's own word, behind a call that was taken back, takes back the call's claim. Any other dispatch leaves the two as it leaves any pin and claim, and a move at the cap onto the worker that leads the key's pins, made ahead of the lease's dispatch, ends what ties the two: that dispatch then takes back neither |
 | Completed | scorers and pickers that asked hear the outcome (status, time to first token, tokens in and out, duration) |
 | Released | scorers and pickers that asked for it hear the reason. Under a sessions rule a commit that refused every target takes back the pin its decision claimed, and so does a release that says a late decision. Each does so on each side of a pair, and takes no pin a later decision claimed on the same worker. A pair's later decode, issued no lease, gives its claim back with its prefill, or with a release that names it alone: a controller's file tells that word, and a request's guard says none for a later decode its host gives up by name. On a controller's file a side a decode call issued stands in that later decode's place, and the release that ends the issued side gives the first decision's claim back as well where the call went to the decode that decision claimed |
+
+A count of sends takes a send at its dispatch. A pair's decode it takes earlier, where the side's
+issue is told: with its prefill at the pair's first decision, or at its decode call (Decision 16).
+A host can pick a pair's decode and send it one prefill later, and the pairs decided meanwhile read
+that decode in the count. A decode that stood chosen is counted at its dispatch, and so is one sent
+to another target than its pick's first. A decode that is issued and never sent stays in the count
+until one of the ends below.
 
 A count of sends holds a send until one of four ends: a load report of the worker sampled at or
 after the send (later by `sent_report_delay_ms`, where the profile sets it), the age `sent_ttl_ms`
@@ -3979,10 +3988,11 @@ request ──> route (HTTP or gRPC, any family)
   Classic's `least_load` credits the worker it picks among several with the request's work at the
   pick, until a report of that worker sampled behind the pick, and takes no pick back (`decide` in
   `model_gateway/src/policies/least_load.rs`). The engine's counts of sends take a send at its
-  dispatch. So a pair that a route refuses between its selection and its send stays in classic's
-  count and enters none of the engine's. The maintainer decided that difference on 2026-11-24
-  (decision 16): under `least_load` the engine's count stays, and a request that is never sent is
-  not counted.
+  dispatch, and a pair's decode where its side is issued. So of a pair that a route refuses
+  between its selection and its send, classic's count keeps both sides and the engine's keeps the
+  decode alone. The maintainer decided on 2026-11-24 (decision 16) that the engine's count stays,
+  and that a request that is never sent is not counted. That decision was turned for a pair's
+  decode alone.
 
   The regular HTTP router's typed route and its streamed pass-through tell the engine that end's
   outcome, through the handle of section 8.2: the status the route records on the worker, and its
@@ -5358,7 +5368,7 @@ All nineteen at a glance. An answer can be as short as the numbers with their le
 | 13 | Where a capped sessions rule moves a pair's prefill pin | (a) where the pair forms | rule 6, for a pair under a sessions rule that states a cap, and for an encode request under a sessions rule |
 | 14 | Round robin's order across deciding threads | recorded, the answer is open: (b) every pick takes one step of the counter | rule 6, for `round_robin` where several threads decide |
 | 15 | The workers a session's first request reads | recorded, the answer is open: (a) the workers its turn asks about | rule 6, for a sessions rule that leaves a new key to round robin |
-| 16 | `least_load`'s count of a request that is never sent | decided 2026-11-24: (a) the engine counts a send at its dispatch | rule 6, for `least_load` where a route refuses a request behind its selection |
+| 16 | `least_load`'s count of a request that is never sent | decided 2026-11-24: (a) the engine counts a send at its dispatch; turned for a pair's decode alone: (b) it is counted where its side is issued | rule 6, for `least_load` where a route refuses a request behind its selection |
 | 17 | The pick among workers that tie at the fewest requests | decided 2026-11-25: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load |
 | 18 | The workers a tree decision reads over a large list | decided 2026-11-26: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off |
 | 19 | A worker whose card states a context window of 0 | recorded, the answer is open: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself |
@@ -5835,6 +5845,24 @@ the worker's next report.
 
 **Decided 2026-11-24: (a).** The engine's count stays, and a request that is never sent is not
 counted.
+
+**Turned for a pair's decode alone: (b).** The decision above weighed a request that a route
+refuses. It did not weigh a pair's decode, which a route picks with its prefill and sends one
+prefill later. Under (a) that decode stood in no count between its pick and its send, and every
+pair decided meanwhile read its worker without it.
+
+That cost was measured on a pair route with session keys. Of two first turns sent within 250 ms,
+47.5 percent shared a decode worker, against 29.6 percent under classic. Where the decode was
+decided again behind its prefill, so that its pick and its count stood together, 30.1 percent did.
+The median first token read 648 ms, 570 ms and 575 ms in the same order.
+
+| A pair's decode | Before the turn | After it |
+|---|---|---|
+| Enters the counts of sends | at its dispatch, one prefill behind its pick | where its side is issued: at the pair's first decision, or at its decode call |
+| Is issued and never sent | is not counted | counts until its worker's next report or the count's time limit, as classic's pick does |
+
+Every other request stays under (a). A single request, a pair's prefill and an encode side enter
+the counts at their dispatch, and one that is never sent is not counted.
 
 ### Decision 17: the pick among workers that tie at the fewest requests
 

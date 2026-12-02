@@ -21,7 +21,7 @@ use crate::{
         view::WorkerId,
     },
     store::{MemoryStore, Sides, StoreSnapshot},
-    tracking::lease::{Lease, Said},
+    tracking::lease::{Lease, Said, Side},
 };
 
 /// Tells the engine what was said of a lease: one function of the record
@@ -61,6 +61,11 @@ use crate::{
 /// the generation in force, whichever generation issued the lease: a
 /// send is the host's, whatever document decided it
 /// ([`Engine::dispatched_sent`](crate::engine::Engine::dispatched_sent)).
+/// A pair's decode entered them where its issue was told, under the
+/// generation then in force
+/// ([`Engine::decode_issued`](crate::engine::Engine::decode_issued)): its
+/// dispatch enters none. That issue is its first with its prefill, a
+/// decode call's, or the one a late dispatch tells again.
 /// A count that does not know the rank
 /// the report names enters it only where `listed` says the worker
 /// stands at that rank. A served controller answers by its replica's
@@ -213,7 +218,8 @@ fn tell_again(
     at: Instant,
     listed: &impl Fn(WorkerId, u16) -> bool,
 ) {
-    let again = issued_again(world, issuing(world, &found.record.lease), found, at);
+    let engine = issuing(world, &found.record.lease);
+    let again = issued_again(world, engine, found, at, listed);
     tell(world, &again, said, listed);
 }
 
@@ -239,6 +245,15 @@ fn tell_again(
 /// - **The session table** hears no issue. The claim the first decision
 ///   made stands through the deadline's end, which takes none back, and
 ///   the dispatch settles it as any dispatch does.
+/// - **The counts of sends** in force take a pair's decode at this issue,
+///   as at its first
+///   ([`Engine::decode_issued`](crate::engine::Engine::decode_issued)):
+///   its dispatch enters none. They take it ahead of every stage here, so
+///   a stage that unwinds leaves it counted. `listed` answers for a rank
+///   a count does not know.
+///
+/// A count that still holds the side's first issue holds the decode twice,
+/// until its worker's next report or the count's time limit.
 ///
 /// A stage's call that unwinds here unwinds ahead of the dispatch's own
 /// telling: no count of sends takes that dispatch, and the session table
@@ -251,8 +266,24 @@ fn issued_again(
     engine: Option<Stood<'_>>,
     found: &Sides,
     at: Instant,
+    listed: &impl Fn(WorkerId, u16) -> bool,
 ) -> Sides {
     let again = found.issued_again();
+    // The counts first, whoever hears: a stage that unwinds below leaves
+    // the decode counted, and its dispatch enters no count.
+    again.with_issues(|lease, decision| {
+        if lease.side != Side::Decode || !lease_events::stages_hear(decision, Side::Decode) {
+            return;
+        }
+        if let Some(target) = lease_events::decode_target(decision) {
+            let issued = Lease {
+                issued_micros: world.micros(at),
+                ..*lease
+            };
+            let counts = world.spec().engine();
+            counts.decode_issued(&issued, &target, || listed(target.id, target.dp_rank));
+        }
+    });
     if let Some(engine) = engine {
         again.with_issues(|lease, decision| {
             if lease_events::stages_hear(decision, lease.side) {
