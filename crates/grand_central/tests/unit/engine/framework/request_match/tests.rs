@@ -929,6 +929,64 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         refused(1, "profile")
     );
 
+    // Two profiles that draw a sample are named the sample's rows. What a
+    // stage weighs its rows by is no word of the naming: a weight, the
+    // match threshold, the spill gate, the slice's share, another scorer
+    // that answers row by row. What turns the naming is: the sample's
+    // size, a stage that weighs every holder, a gate that reads every
+    // row, the source of the holders and the ruling of the warming rows.
+    let drawn = |slice: &str, prefix: &str, gate: &str, last: &str, sample: u32| {
+        let score = format!(
+            r#"{{"warmup-slice":{{{slice}}}}},{{"prefix-affinity":{{{prefix}}}}},{{"kv-pressure":{{{gate}}}}},"{last}""#
+        );
+        let pick = format!(r#"{{"best":{{"sample":{sample}}}}}"#);
+        let text = format!(r#"{{"filter":[{both}],"score":[{score}],"pick":{pick}}}"#);
+        serde_json::from_str::<ProfileSpec>(&text).expect("a profile")
+    };
+    let sampled = |first: &str, later: &str| {
+        let sized = format!(
+            r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"profile":"{first}"}}"#
+        );
+        let later = format!(r#"{{"match":{{"model":"m"}},"profile":"{later}"}}"#);
+        let mut document = document(&format!("{sized},{later}"));
+        let slice = r#""weight":2.0,"share":0.5,"divert_every":4,"miss_share":0.2"#;
+        let prefix = concat!(
+            r#""weight":3.0,"threshold":0.5,"#,
+            r#""spill":{"abs":8,"rel":2.0,"prefix_margin_tokens":64}"#
+        );
+        for (name, profile) in [
+            ("drawn", drawn("", "", "", "least-load", 16)),
+            ("weighed", drawn(slice, prefix, "", "least-requests", 16)),
+            (
+                "tempered",
+                drawn("", r#""temperature":0.5"#, "", "least-load", 16),
+            ),
+            ("decayed", drawn("", r#""decay":0.5"#, "", "least-load", 16)),
+            ("narrower", drawn("", "", "", "least-load", 8)),
+            (
+                "indexed",
+                drawn("", r#""source":"index""#, "", "least-load", 16),
+            ),
+            ("younger", drawn(r#""secs":30"#, "", "", "least-load", 16)),
+            ("gated", drawn("", "", r#""spread":0.5"#, "least-load", 16)),
+        ] {
+            document.profiles.insert(name.to_owned(), profile);
+        }
+        document.validate()
+    };
+    let engine = sampled("drawn", "weighed").expect("the document validates");
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), 16);
+    // Each of the two weighs every holder, one by a temperature and one
+    // by a decay: both are named every holder.
+    let engine = sampled("tempered", "decayed").expect("the document validates");
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    for later in [
+        "tempered", "decayed", "narrower", "indexed", "younger", "gated",
+    ] {
+        let apart = sampled("drawn", later).map(|_| ());
+        assert_eq!(apart, refused(1, "profile"), "{later}");
+    }
+
     // A rule of the document is a stage of its own, asked by a call: no
     // two profiles that hold one are known to refuse the same rows. One
     // such profile under both bindings is still one naming.
