@@ -267,18 +267,31 @@ impl LlavaProcessor {
             .map_or(kept, |(height, width)| (width, height))
     }
 
+    /// The width and height the pad mode resizes its square to: the square
+    /// of `target`, or, with the center crop off, the pair of a `size` of a
+    /// height and a width. With the crop on the square stays: this mode
+    /// applies no crop, and the reference cuts the pair to its crop.
+    fn padded_size(&self, target: u32) -> (u32, u32) {
+        if self.transforms.do_center_crop {
+            (target, target)
+        } else {
+            self.resized_size((target, target))
+        }
+    }
+
     /// The width and height of the tensor `process_one_image` makes of an
     /// image of `width` x `height`, by its own branches: the square of
     /// the pad mode, else the shortest edge resize and the center crop, which
     /// cuts a longer side and leaves a shorter one as it is; a `size` of a
-    /// height and a width is what either resize gives.
+    /// height and a width is what either resize gives, the pad mode's with
+    /// the center crop off alone.
     fn emitted_size(&self, width: u32, height: u32) -> (u32, u32) {
         let transforms = &self.transforms;
         let target = self.target_side();
         match self.aspect_ratio {
             ImageAspectRatio::Pad => {
                 if transforms.do_resize {
-                    self.resized_size((target, target))
+                    self.padded_size(target)
                 } else {
                     let side = width.max(height);
                     (side, side)
@@ -325,7 +338,7 @@ impl LlavaProcessor {
             ImageAspectRatio::Pad => {
                 // Pad mode: expand to square with mean color padding, then resize
                 let (w, h) = image.dimensions();
-                let (new_w, new_h) = self.resized_size((target_size, target_size));
+                let (new_w, new_h) = self.padded_size(target_size);
                 // On x86-64 the square of an RGB image is resized to a square
                 // without the square: the same bytes.
                 if let (DynamicImage::ImageRgb8(rgb), true, FilterType::CatmullRom) =
@@ -344,7 +357,8 @@ impl LlavaProcessor {
                     Cow::Owned(expand_to_square(image, mean_color))
                 };
 
-                // Resize to the target: its square, or the exact pair
+                // Resize to the target: its square, or the exact pair with
+                // the center crop off
                 if transforms.do_resize {
                     Cow::Owned(resize_as_reference(&squared, new_w, new_h, filter).into_owned())
                 } else {
@@ -1472,7 +1486,9 @@ mod tests {
     /// the reference's: 448 x 448 and 1,024 image tokens with the center crop
     /// off, where the height served as a shortest edge (448 x 640 and 1,440
     /// tokens for a 1000x700 image). The center crop then cuts that image,
-    /// and the pad mode resizes its square to the pair. Each digest is the
+    /// and the pad mode resizes its square to the pair with the center crop
+    /// off; with the crop on, which it does not apply, it keeps the square
+    /// of the height, as before. Each digest is the
     /// SHA-256 of the reference processor's f32 tensor on the same bytes
     /// (bicubic, which a config without `resample` gets); a row with fewer
     /// digests than images and the bilinear row hold the shape and the
@@ -1591,6 +1607,15 @@ mod tests {
                 "cac8de204083a5043c16d5171116a8060b28074b00c61a76d7fe067e40f1bc33",
                 "6ad4494662c5cebacd786aeee5e94048d13e28514c99b015942697cca80ff7bf",
             ],
+        );
+        // The pad mode applies no center crop: with the crop on it keeps
+        // the square of the height, as before.
+        read(
+            true,
+            r#""size": {"height": 336, "width": 448}"#,
+            &images[2..3],
+            [336, 336],
+            &[],
         );
         let bilinear = format!(r#"{pair}, "resample": 2"#);
         read(false, &bilinear, &images, [448, 448], &[]);
