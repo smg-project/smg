@@ -350,6 +350,59 @@ impl WorkerManager {
         }
     }
 
+    /// [`Self::start_with_sink`] for a host that knows when its workers are
+    /// next due. `first_due` is asked once for each worker the start finds
+    /// with a verdict, on the caller's thread, and answers how long from
+    /// now that worker's first probe waits. A wait past the worker's own
+    /// interval is its interval, and so is `None`: the worker is then armed
+    /// as [`Self::start_with_sink`] arms it. A worker with no verdict is
+    /// due at once and a worker that is not probed holds no time: the host
+    /// is asked of neither. From its first probe on a worker is armed from
+    /// each launch, as under every start. So is a worker registered later,
+    /// and one the loop seeds again behind a lagged subscription.
+    pub fn start_with_sink_due<G: Generation>(
+        registry: Arc<WorkerRegistry<G>>,
+        sink: Arc<dyn HealthSink>,
+        config: WorkerManagerConfig,
+        job_queue: Option<Arc<dyn WorkerJobs>>,
+        first_due: impl Fn(&WorkerId) -> Option<Duration>,
+    ) -> Self {
+        let shutdown_notify = Arc::new(Notify::new());
+        let shutdown_clone = shutdown_notify.clone();
+
+        // The steps of `start_with_sink`, in its order and for its reasons:
+        // the subscription ahead of the bootstrap, the bootstrap on the
+        // caller's thread, then the connect signals and the loop. The
+        // bootstrap alone differs: the host's word follows the standing one.
+        let events_rx = registry.subscribe_events();
+        let mut next_check: HashMap<WorkerId, tokio::time::Instant> = HashMap::new();
+        reconcile_with_first_due(&registry, &mut next_check, &config, first_due);
+        let signals = HeldSignals::take(&registry);
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "WorkerManager loop runs for the lifetime of the registry; handle is stored and abort() runs on drop"
+        )]
+        let handle = tokio::spawn(async move {
+            run_health_loop(
+                registry,
+                sink,
+                events_rx,
+                signals,
+                next_check,
+                config,
+                job_queue,
+                shutdown_clone,
+            )
+            .await;
+        });
+
+        Self {
+            handle: Some(handle),
+            shutdown_notify,
+        }
+    }
+
     /// Gracefully shut down the WorkerManager loop, awaiting the task.
     /// Prefer this over dropping when an async context is available — it
     /// lets the in-flight probe iteration finish instead of aborting. A
@@ -951,6 +1004,33 @@ fn reconcile_from_registry<G: Generation>(
         );
         let immediate = descriptor.status == WorkerStatus::Pending;
         schedule_at(next_check, descriptor.worker_id, slot, now, immediate);
+    }
+}
+
+/// The bootstrap of the start that takes a host's first due times
+/// ([`WorkerManager::start_with_sink_due`]): the standing bootstrap
+/// ([`reconcile_from_registry`]) to the letter, then the host's word on each
+/// worker that bootstrap armed past now. Such a worker carries a verdict and
+/// waits its own interval. The host brings its first probe forward, to
+/// `first_due` from now, and moves none back: a wait past the interval
+/// leaves the interval's deadline standing, and so does `None`. The host is
+/// not asked of a worker that is due at once, which has no verdict, nor of
+/// one that holds no time.
+fn reconcile_with_first_due<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
+    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    config: &WorkerManagerConfig,
+    first_due: impl Fn(&WorkerId) -> Option<Duration>,
+) {
+    reconcile_from_registry(registry, next_check, config);
+    let now = tokio::time::Instant::now();
+    let armed_out = next_check
+        .iter_mut()
+        .filter(|(_, deadline)| **deadline > now);
+    for (worker_id, deadline) in armed_out {
+        if let Some(wait) = first_due(worker_id) {
+            *deadline = (*deadline).min(deadline_after(now, wait));
+        }
     }
 }
 

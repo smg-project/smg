@@ -183,6 +183,33 @@ fn a_forgotten_frame_reads_as_none_and_tells_a_turn() {
     assert_eq!(*turns.borrow(), 3);
 }
 
+/// A forget keeps the instant it takes for its one reader: the seed of this
+/// replica's probes at a take, which runs ahead of that take's forget or
+/// behind it. The sync reads none of it.
+#[test]
+fn a_forgotten_frame_still_says_when_a_leader_was_last_heard() {
+    let (writer, lag) = Lag::new(Duration::from_secs(1));
+    assert_eq!(lag.heard(), None, "no frame yet");
+    // Whole microseconds past the lag's origin: the lag keeps no less.
+    let first = lag.origin + Duration::from_secs(5);
+    writer.applied(first);
+    assert_eq!(lag.heard(), Some(first), "ahead of the forget");
+    writer.forget();
+    assert_eq!(
+        (lag.read(first), lag.heard()),
+        (None, Some(first)),
+        "behind the forget the sync reads no frame, and the seed reads its instant"
+    );
+    // The next leader's frame is the later word, and stays it behind its
+    // own forget. A forget of nothing takes nothing.
+    let next = first + Duration::from_secs(2);
+    writer.applied(next);
+    assert_eq!(lag.heard(), Some(next));
+    writer.forget();
+    writer.forget();
+    assert_eq!(lag.heard(), Some(next));
+}
+
 #[test]
 fn a_streak_says_a_reason_once_and_starts_again_after_a_stream_that_applied() {
     let mut streak = Streak::default();

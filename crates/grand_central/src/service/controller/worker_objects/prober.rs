@@ -1,9 +1,12 @@
 //! The health probes of the replica's workers while it leads, and the
 //! replica's count of them.
 
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 use smg_worker::{
@@ -19,7 +22,10 @@ use tokio::sync::watch;
 
 use super::{ElectedLead, WorkerObjects};
 use crate::{
-    service::{controller::metrics::ProbeTotals, elector::Fence},
+    service::{
+        controller::{metrics::ProbeTotals, standby::Lag},
+        elector::Fence,
+    },
     worker_host::{HealthAdapter, Lead, Members},
 };
 
@@ -105,9 +111,16 @@ impl HealthSink for Counted {
 /// carries its row's health policy: the row sets its own interval, timeout
 /// and thresholds, and a row whose policy turns probes off is not probed.
 /// A probe removes no row: a row leaves by its maker.
+///
+/// A row keeps its probe times across a change of leader. A term's loop
+/// arms each row that carries a verdict by the row's own grid
+/// ([`first_due`]), which every replica holds, and probes at once a row
+/// whose point found no loop.
 pub(crate) struct Prober {
     workers: Arc<WorkerObjects>,
     fence: Arc<Fence>,
+    /// The standby's lag: when this replica last heard a leader.
+    lag: Arc<Lag>,
     config: WorkerManagerConfig,
     /// The probes that completed here, through every term.
     counts: Arc<ProbeCounts>,
@@ -115,11 +128,13 @@ pub(crate) struct Prober {
 
 impl Prober {
     /// The probes of `workers` under `fence`. None runs before
-    /// [`Self::run`].
-    pub(crate) fn new(workers: Arc<WorkerObjects>, fence: Arc<Fence>) -> Self {
+    /// [`Self::run`]. `lag` is the lag this replica's standby writes: a
+    /// term's loop reads in it when a leader was last heard.
+    pub(crate) fn new(workers: Arc<WorkerObjects>, fence: Arc<Fence>, lag: Arc<Lag>) -> Self {
         Self {
             workers,
             fence,
+            lag,
             config: WorkerManagerConfig {
                 // Every object carries its row's interval, so no object
                 // reads this one.
@@ -167,6 +182,9 @@ impl Prober {
             let _ = stop.wait_for(|stop| *stop).await;
         };
         tokio::pin!(stopped);
+        // When this replica's last loop ended: it served every row's grid
+        // until then.
+        let mut ended = None;
         loop {
             let term = tokio::select! {
                 biased;
@@ -175,7 +193,7 @@ impl Prober {
             };
             // No term: the word's teller is gone.
             let Some(term) = term else { break };
-            let mut probes = self.start(Arc::clone(&lead), term);
+            let mut probes = self.start(Arc::clone(&lead), term, ended);
             // `None` at the stop, else whether the word still has its
             // teller.
             let told = tokio::select! {
@@ -184,6 +202,7 @@ impl Prober {
                 told = led.wait_for(|led| *led != Some(term)) => Some(told.is_ok()),
             };
             probes.shutdown().await;
+            ended = Some(clock());
             match told {
                 None => return,
                 Some(true) => {}
@@ -197,10 +216,26 @@ impl Prober {
     /// holder's registry, with the term's adapter as its sink, behind the
     /// count. The loop reads the registry as it stands and probes at once
     /// each object that has no verdict yet.
-    fn start(&self, lead: Arc<dyn Lead>, term: u64) -> WorkerManager {
+    ///
+    /// An object that carries a verdict is armed by its row's grid
+    /// ([`first_due`]). The grid was served until the later of two
+    /// instants: when this replica last heard a leader ([`Lag::heard`]),
+    /// and `ended`, when its own last loop ended. A replica that holds
+    /// neither knows of no loop before this one, and arms each such object
+    /// one interval out, as a start that states no time does. So does an
+    /// object the holder holds no row for.
+    fn start(&self, lead: Arc<dyn Lead>, term: u64, ended: Option<Instant>) -> WorkerManager {
         let sink = self.counted(lead, term);
-        let registry = Arc::clone(self.workers.holder().registry());
-        WorkerManager::start_with_sink(registry, sink, self.config.clone(), None)
+        let holder = self.workers.holder();
+        let registry = Arc::clone(holder.registry());
+        let (now, served) = (clock(), self.lag.heard().max(ended));
+        let due = |object: &ObjectId| {
+            let row = holder.remainder(object)?;
+            let worker = holder.registry().get(object)?;
+            let interval = worker.metadata().health_config.check_interval_secs;
+            first_due(now, served?, row.admitted_at, Duration::from_secs(interval))
+        };
+        WorkerManager::start_with_sink_due(registry, sink, self.config.clone(), None, due)
     }
 
     /// The sink of `term`'s loop: the term's adapter behind the count.
@@ -222,6 +257,47 @@ impl Prober {
             term,
         ))
     }
+}
+
+/// The runtime's clock as the host's instant: the clock the worker crate's
+/// loop arms its probes on.
+fn clock() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+/// How long from `now` a row's first probe waits under a term's new loop,
+/// by the row's own grid: the instants a whole number of intervals behind
+/// `admitted`. A row is probed at once where it is admitted, and each probe
+/// that starts arms the next one interval later, so its leader's probes
+/// fell on those instants. Every replica holds a row's admitted instant and
+/// its interval: the grid crosses a change of leader with nothing told.
+///
+/// `served` is the last instant a loop is known to have served the grid. A
+/// row whose last point fell behind it was probed by no loop there, and is
+/// due at once. Every other row waits for its next point, less than one
+/// interval away. `None` for an interval of nothing, which no object
+/// counts.
+///
+/// The grid is not the leader's schedule to the instant. A loop arms each
+/// probe from its own pass, so a term drifts off the grid by its passes'
+/// delays. A row laid again in place and a probe brought forward start a
+/// leader's count from another instant, which no other replica holds.
+fn first_due(
+    now: Instant,
+    served: Instant,
+    admitted: Instant,
+    interval: Duration,
+) -> Option<Duration> {
+    let age = now.saturating_duration_since(admitted).as_nanos();
+    // How far behind the row's last point the clock stands.
+    let past = age.checked_rem(interval.as_nanos())?;
+    let past = Duration::from_nanos(u64::try_from(past).ok()?);
+    let unserved = past <= now.saturating_duration_since(served);
+    Some(if unserved {
+        Duration::ZERO
+    } else {
+        interval - past
+    })
 }
 
 #[cfg(test)]
