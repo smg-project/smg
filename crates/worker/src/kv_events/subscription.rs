@@ -857,7 +857,7 @@ impl Rounds {
                     }
                 }
             }
-            match sink.admit(id, rank, batch_facts(&batch), &batch) {
+            match admit_batch(sink, id, rank, &batch) {
                 BatchOutcome::Applied => on_batch(),
                 BatchOutcome::Skipped => {}
                 BatchOutcome::Gap { expected, received } => {
@@ -895,6 +895,55 @@ pub fn batch_rank(batch: &KvEventBatch) -> Option<u16> {
     batch
         .dp_rank
         .map_or(Some(0), |rank| u16::try_from(rank).ok())
+}
+
+/// The steps of one batch past which the sink admits it in a blocking
+/// section of the runtime, a step an event and a step a block the event
+/// names. A sink walks a batch in one synchronous call that takes time by
+/// its steps: past this count the tasks queued on the thread go on on
+/// another thread meanwhile.
+const BLOCKING_ADMIT_STEPS: usize = 32_768;
+
+/// Whether a sink's walk of `batch` takes more than `limit` steps, counted
+/// no further than the answer needs.
+fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
+    let mut steps = 0_usize;
+    batch.events.iter().any(|event| {
+        let blocks = match &event.data {
+            Some(kv_cache_event::Data::Stored(stored)) => stored.blocks.len(),
+            Some(kv_cache_event::Data::Removed(removed)) => removed.block_hashes.len(),
+            Some(kv_cache_event::Data::Cleared(_)) | None => 0,
+        };
+        steps = steps.saturating_add(1).saturating_add(blocks);
+        steps > limit
+    })
+}
+
+/// Hand `batch` to the sink and return its answer: the call, its order
+/// among the batches and what the sink is told are those of a plain call. A
+/// batch of more than [`BLOCKING_ADMIT_STEPS`] steps is admitted in a
+/// blocking section where the runtime has worker threads to take the tasks
+/// of this one; a runtime of one thread has none and admits in place.
+/// The loop that calls this runs as a spawned task of the runtime: on a
+/// runtime with worker threads one of them polls it, and there a blocking
+/// section is allowed.
+fn admit_batch<S: KvEventSink<Batch = KvEventBatch>>(
+    sink: &S,
+    id: S::Id,
+    rank: u16,
+    batch: &KvEventBatch,
+) -> BatchOutcome {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    let facts = batch_facts(batch);
+    let hands_on = takes_more_steps_than(batch, BLOCKING_ADMIT_STEPS)
+        && Handle::try_current()
+            .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if hands_on {
+        tokio::task::block_in_place(|| sink.admit(id, rank, facts, batch))
+    } else {
+        sink.admit(id, rank, facts, batch)
+    }
 }
 
 /// Count one chunk of a relay snapshot on its stream. An opening chunk has a
@@ -997,6 +1046,8 @@ mod tests {
         applied: u64,
         /// Panics inside `admit`, once the call is noted.
         admit_panics: bool,
+        /// Runs inside `admit`, once the call is noted.
+        in_admit: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl Said {
@@ -1024,6 +1075,9 @@ mod tests {
                 facts.sequence
             ));
             assert!(!self.admit_panics, "the sink panics inside admit");
+            if let Some(in_admit) = &self.in_admit {
+                in_admit();
+            }
             BatchOutcome::Applied
         }
 
@@ -2065,6 +2119,129 @@ mod tests {
             .and_then(|line| line.rsplit(' ').next())
             .and_then(|count| count.parse::<f64>().ok());
         assert_eq!(counted, Some(2.0), "{body}");
+    }
+
+    /// One batch of one stored event that names `blocks` blocks.
+    fn one_event_batch(blocks: usize) -> KvEventBatch {
+        KvEventBatch {
+            sequence_number: 1,
+            events: vec![common::KvCacheEvent {
+                event_id: 1,
+                data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                    blocks: vec![common::KvBlock::default(); blocks],
+                    ..Default::default()
+                })),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// The event stream `client` answers a subscription with.
+    async fn event_stream(client: &ScriptedEngine) -> tonic::Streaming<KvEventBatch> {
+        let (_leave, mut leaving) = oneshot::channel::<()>();
+        let Subscribed::Stream(stream) = subscribe_with_deadline(
+            client,
+            0,
+            SubscriptionKind::Events,
+            None,
+            &mut leaving,
+            Duration::from_secs(5),
+        )
+        .await
+        else {
+            panic!("the server answers with a stream");
+        };
+        stream
+    }
+
+    /// The steps of a batch are its events and the blocks they store or
+    /// remove.
+    #[test]
+    fn the_steps_of_a_batch_are_its_events_and_the_blocks_they_name() {
+        let mut batch = one_event_batch(3);
+        batch.events.push(common::KvCacheEvent {
+            event_id: 2,
+            data: Some(kv_cache_event::Data::Removed(common::KvBlocksRemoved {
+                block_hashes: vec![4, 5],
+                ..Default::default()
+            })),
+        });
+        batch.events.push(common::KvCacheEvent::default());
+        // Three events, three stored blocks and two removed ones.
+        assert!(takes_more_steps_than(&batch, 7));
+        assert!(!takes_more_steps_than(&batch, 8));
+    }
+
+    /// A batch past [`BLOCKING_ADMIT_STEPS`] is admitted in a blocking
+    /// section: on a runtime of one worker thread a task runs while the sink
+    /// holds the call. A batch at the count is admitted in place, and no
+    /// task runs meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_task_runs_while_a_batch_past_the_count_is_admitted() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        // An event is one step and each of its blocks one more.
+        for (blocks, wait, meanwhile) in [
+            (BLOCKING_ADMIT_STEPS - 1, Duration::from_millis(100), false),
+            (BLOCKING_ADMIT_STEPS, Duration::from_secs(10), true),
+        ] {
+            let (_worker, client) = connected(Script::Stream(vec![Ok(one_event_batch(blocks))]));
+            let stream = event_stream(&client).await;
+            // Inside `admit` the sink spawns a task and waits for its answer.
+            // The one worker thread is the sink's, so the task answers only
+            // from a thread the runtime handed the tasks to.
+            let ran_meanwhile = Arc::new(AtomicBool::new(false));
+            let sink = Said {
+                in_admit: Some(Box::new({
+                    let ran_meanwhile = Arc::clone(&ran_meanwhile);
+                    move || {
+                        let (answer, answered) = mpsc::channel();
+                        #[expect(
+                            clippy::disallowed_methods,
+                            reason = "the task answers the sink, which waits for it"
+                        )]
+                        tokio::spawn(async move { answer.send(()).ok() });
+                        let ran = answered.recv_timeout(wait).is_ok();
+                        ran_meanwhile.store(ran, Ordering::SeqCst);
+                    }
+                })),
+                ..Said::default()
+            };
+            // The drain is a task of the worker thread, as in a host.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the case awaits the task to its end"
+            )]
+            let drain = tokio::spawn(async move {
+                Rounds::process_stream(stream, URL, &sink, 7, &mut None, || {}, |_, _| {}).await
+            });
+            assert!(
+                matches!(drain.await, Ok(StreamResult::Ended)),
+                "{blocks} blocks: the stream ends"
+            );
+            assert_eq!(
+                ran_meanwhile.load(Ordering::SeqCst),
+                meanwhile,
+                "{blocks} blocks: whether a task ran while the sink held the call"
+            );
+        }
+    }
+
+    /// A runtime of one thread has no thread to hand its tasks to: a batch
+    /// past the count is admitted in place.
+    #[tokio::test]
+    async fn a_runtime_of_one_thread_admits_a_batch_past_the_count_in_place() {
+        let batch = one_event_batch(BLOCKING_ADMIT_STEPS);
+        let (_worker, client) = connected(Script::Stream(vec![Ok(batch)]));
+        let stream = event_stream(&client).await;
+        let sink = Said::default();
+        let ended =
+            Rounds::process_stream(stream, URL, &sink, 7, &mut None, || {}, |_, _| {}).await;
+        assert!(matches!(ended, StreamResult::Ended), "the stream ends");
+        assert_eq!(sink.calls(), ["admit 7 rank 0 seq 1"]);
     }
 
     /// A batch of a rank that fits none is read no further than its rank: a
