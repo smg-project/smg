@@ -1351,6 +1351,17 @@ fn responses_to_chat_converts_plaintext_agent_message_and_rejects_encrypted() {
 /// `k` calls with their outputs, appended as `build_next_request` appends
 /// them.
 fn tool_loop_requests(images: bool, part_bytes: usize, turns: usize) -> Vec<ResponsesRequest> {
+    tool_loop_requests_with(false, images, part_bytes, turns)
+}
+
+/// The same turns; with `system`, every request holds `instructions` and a
+/// developer item ahead of the user message.
+fn tool_loop_requests_with(
+    system: bool,
+    images: bool,
+    part_bytes: usize,
+    turns: usize,
+) -> Vec<ResponsesRequest> {
     let text = format!("data:image/jpeg;base64,{}", "A".repeat(part_bytes));
     let part = if images {
         serde_json::json!({"type": "input_image", "image_url": text})
@@ -1360,14 +1371,19 @@ fn tool_loop_requests(images: bool, part_bytes: usize, turns: usize) -> Vec<Resp
     let mut content =
         vec![serde_json::json!({"type": "input_text", "text": "What do these four show?"})];
     content.extend(vec![part; 4]);
-    let mut input =
-        vec![serde_json::json!({"type": "message", "role": "user", "content": content})];
+    let mut input = Vec::new();
+    if system {
+        input.push(serde_json::json!({"type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": "Use the lookup tool."}]}));
+    }
+    input.push(serde_json::json!({"type": "message", "role": "user", "content": content}));
     let mut requests = Vec::new();
     for turn in 0..turns {
-        requests.push(items_request(
-            "test-model",
-            serde_json::Value::Array(input.clone()),
-        ));
+        let mut request = items_request("test-model", serde_json::Value::Array(input.clone()));
+        if system {
+            request.instructions = Some("Answer in one line.".to_string());
+        }
+        requests.push(request);
         input.push(
             serde_json::json!({"type": "function_call", "call_id": format!("call_{turn}"),
             "name": "lookup", "arguments": "{}"}),
@@ -1380,11 +1396,9 @@ fn tool_loop_requests(images: bool, part_bytes: usize, turns: usize) -> Vec<Resp
 
 /// A turn of the tool loop folds the items behind those the turns before it
 /// folded: the chat request of every turn equals the one the whole conversion
-/// builds, and a turn behind the first copies no image text again.
+/// builds.
 #[test]
 fn a_tool_loop_turn_folds_the_new_items_alone() {
-    use crate::routers::grpc::testing::bytes_allocated_during;
-
     const IMAGE_TEXT: usize = 4 << 20;
     let requests = tool_loop_requests(true, IMAGE_TEXT, 5);
 
@@ -1398,6 +1412,21 @@ fn a_tool_loop_turn_folds_the_new_items_alone() {
             serde_json::to_value(&kept).expect("a chat request"),
         );
     }
+}
+
+/// A turn of the tool loop behind the first copies no image text again, by
+/// the allocator's own count of the calling thread.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_tool_loop_turn_behind_the_first_copies_no_image_text_again() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    const IMAGE_TEXT: usize = 4 << 20;
+    let requests = tool_loop_requests(true, IMAGE_TEXT, 5);
 
     for turns in [1_usize, 5] {
         let whole = bytes_allocated_during(|| {
@@ -1425,13 +1454,10 @@ fn a_tool_loop_turn_folds_the_new_items_alone() {
 }
 
 /// A tool loop over a message with no image keeps no list: the chat request
-/// of every turn equals the one the whole conversion builds, the state holds
-/// no message behind any turn, and five turns allocate what five whole
-/// conversions allocate.
+/// of every turn equals the one the whole conversion builds and the state
+/// holds no message behind any turn.
 #[test]
 fn a_tool_loop_without_an_image_keeps_no_list() {
-    use crate::routers::grpc::testing::bytes_allocated_during;
-
     let requests = tool_loop_requests(false, 1 << 20, 5);
 
     let mut folded = FoldedInput::default();
@@ -1445,6 +1471,21 @@ fn a_tool_loop_without_an_image_keeps_no_list() {
         );
         assert!(folded.messages.is_empty(), "the loop keeps a message");
     }
+}
+
+/// Five turns of a tool loop over a message with no image allocate what five
+/// whole conversions allocate, by the allocator's own count of the calling
+/// thread.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_tool_loop_without_an_image_allocates_as_whole_conversions_do() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let requests = tool_loop_requests(false, 1 << 20, 5);
 
     let whole = bytes_allocated_during(|| {
         for request in &requests {
@@ -1463,4 +1504,27 @@ fn a_tool_loop_without_an_image_keeps_no_list() {
         whole, in_loop,
         "five turns without an image allocate what five whole conversions allocate"
     );
+}
+
+/// A tool loop whose requests hold `instructions` and a developer item: the
+/// chat request of every turn opens with the system message and equals the
+/// one the whole conversion builds, so the kept list holds that message once.
+#[test]
+fn a_tool_loop_turn_with_instructions_folds_as_the_whole_conversion() {
+    let requests = tool_loop_requests_with(true, true, 1 << 10, 4);
+
+    let mut folded = FoldedInput::default();
+    for request in &requests {
+        let whole = serde_json::to_value(
+            responses_to_chat_with_tools(request, Some(&[])).expect("the whole road"),
+        )
+        .expect("a chat request");
+        let kept = serde_json::to_value(
+            responses_to_chat_in_tool_loop(request, &[], &mut folded).expect("the kept road"),
+        )
+        .expect("a chat request");
+        assert_eq!(whole["messages"][0]["role"], "system", "{whole}");
+        assert_eq!(whole, kept);
+    }
+    assert!(!folded.messages.is_empty(), "the loop kept no list");
 }
