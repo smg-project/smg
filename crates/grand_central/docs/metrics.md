@@ -77,6 +77,7 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
+| `smg_policy_shadow_decisions_total` | Shadow decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
 
 **`smg_worker_health_checks_total`.** This is the series a gateway publishes for its own probes, under the same name, description and labels.
@@ -100,6 +101,16 @@ The admin `/metrics` endpoint exports the following series. A spec source adds t
 - A stage's panic at a lease's word is held by the controller itself. It counts as `fault` where it unwinds the decision that told the word. That is the issue of a single request's or a pair's lease, or the release of a decode call's issue the decision takes back.
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them. So does one at the release of a lease a decision gives up.
 - `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep.
+
+**`smg_policy_shadow_decisions_total`.** This is the family an embedded gateway publishes, with its labels and their values. [Shadow decisions](#shadow-decisions) has them.
+
+- Each binding that names a shadow has its series from the first scrape under its spec, at zero: the four kinds, for each side it names one at.
+- A controller asks the shadow of a single request alone. So the series of a pair's sides stay at zero there.
+- Each scrape reads the engine's counts and adds what each grew by. No request reads or writes a series.
+- A new policy spec starts its counts at zero. The series do not fall: a count under the new spec is added whole.
+- What the spec before it counted after its last scrape is in no series.
+- The count is a replica's own. A standby decides no request, and a new leader counts from the time it leads.
+- The fleet's count is the sum over the replicas' endpoints.
 
 ## Plugin stats
 
@@ -216,6 +227,7 @@ Under the engine `smg_manual_policy_cache_entries` shows the session table's own
 - `kind` is `agreed`, `other-target`, `other-outcome` or `skipped`.
 - A shadow that panicked is in the engine's fault count and not here.
 - A classic gateway publishes no such family.
+- The standalone controller publishes it on its own metrics page, as [its table of series](#the-services-metrics) says.
 
 ### Faults of the engine
 

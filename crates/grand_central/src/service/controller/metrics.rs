@@ -2,8 +2,9 @@
 //! monitor's counts, the decide call's, the store's and the holder's count
 //! of the members outside a list (design 14 names the rest, which arrive
 //! with the scopes, the replication and the election), and the engine's
-//! family of the panics it held and the worker crate's count of health
-//! probes, each as a gateway names it. They live on a
+//! families of the panics it held and of its shadow decisions and the
+//! worker crate's count of health probes, each as a gateway names it.
+//! They live on a
 //! recorder of the controller's own, not the process global, so a gateway
 //! that embeds the controller keeps its recorder and two controllers in
 //! one test process keep theirs; the admin listener renders it in the
@@ -11,7 +12,9 @@
 //! crate at each render, the probes' from the prober, the decide call's
 //! from their atomics, the store's from the store and the members outside
 //! a list from the holder of the worker objects, so none carries a
-//! recorder handle and a decision writes no series.
+//! recorder handle and a decision writes no series. The engine's shadow
+//! counts are read from the store's engine at each render too, and each
+//! series is added what its count grew by.
 
 use std::{
     sync::{
@@ -36,8 +39,11 @@ use super::{
     readiness::{Sample, State},
 };
 use crate::{
-    engine::{POLICY_FAULTS_HELP, POLICY_FAULT_KINDS},
-    store::StoreStats,
+    engine::{
+        explain::shadow::{ShadowCount, ShadowsRead, POLICY_SHADOW_DECISIONS_HELP},
+        POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
+    },
+    store::{MemoryStore, StoreStats},
 };
 
 /// `1` for the controller's state (`starting`, `leader`, `syncing`,
@@ -165,6 +171,20 @@ pub const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_tot
 /// issue among them. A live decision's panic also counts as a request
 /// with no decision ([`DECIDE_NO_DECISION_TOTAL`], `fault`).
 pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
+/// Shadow decisions of the store's one engine beside live ones, by the
+/// `binding`'s place in the policy document, by the `side` the shadow is
+/// asked beside and by `kind`. It is a gateway's family of that name: the
+/// labels' texts and the description are the engine's, and the name stays
+/// a literal here, as every series this module declares. A case holds the
+/// series' text to the one a gateway's endpoint shows.
+///
+/// The counts are read from the engine at each scrape, and each series is
+/// added what its count grew by since the scrape before. A count read
+/// under another policy document is added whole: a document starts its
+/// counts at zero. Every binding that names a shadow has its series from
+/// the first scrape under its document, at zero too. The counts are this
+/// replica's own: a standby decides no request and counts none.
+pub const POLICY_SHADOW_DECISIONS_TOTAL: &str = "smg_policy_shadow_decisions_total";
 /// Health probes that completed, by `worker_type` and `result`: the worker
 /// crate's own series, under its name and its labels, as a gateway
 /// renders it. A replica counts the probes of the terms it leads. A pair
@@ -194,8 +214,10 @@ pub(crate) struct Metrics {
     /// The panics the store's engine held: `decision`, `event`, `upkeep`.
     policy_faults: [Counter; 3],
     /// Held from a scrape's sample of the state to the end of its render:
-    /// the gauges are written from one sample and read back whole.
-    scrape: Mutex<()>,
+    /// the gauges are written from one sample and read back whole. It
+    /// holds the engine's shadow counts as the scrape before read them, so
+    /// one scrape reads a count and adds its growth in one turn.
+    scrape: Mutex<ShadowsRead>,
     /// The recorder itself: the spec's series is registered on it when a
     /// spec source is bound, so a controller with none renders none.
     recorder: PrometheusRecorder,
@@ -315,18 +337,24 @@ struct DecideCounters {
 /// of the rows counts them at the scrape. The store's counts alone state
 /// no member outside a list.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Scraped {
+pub(crate) struct Scraped<'a> {
     pub(crate) store: StoreStats,
     pub(crate) outside: [u32; 2],
+    /// The store whose engine counted the shadow decisions this scrape
+    /// shows ([`POLICY_SHADOW_DECISIONS_TOTAL`]). The render reads them of
+    /// it under the scrape's lock. With none, the family is not written.
+    pub(crate) shadows: Option<&'a MemoryStore>,
 }
 
 /// The store's counts alone, for a case that reads no member outside a
 /// list. No scrape is built so: the gauge is never rendered unread.
 #[cfg(test)]
-impl From<StoreStats> for Scraped {
+impl From<StoreStats> for Scraped<'_> {
     fn from(store: StoreStats) -> Self {
-        let outside = [0; 2];
-        Self { store, outside }
+        Self {
+            store,
+            ..Self::default()
+        }
     }
 }
 
@@ -441,6 +469,11 @@ impl Metrics {
             None,
             POLICY_FAULTS_HELP.into(),
         );
+        recorder.describe_counter(
+            KeyName::from_const_str(POLICY_SHADOW_DECISIONS_TOTAL),
+            None,
+            POLICY_SHADOW_DECISIONS_HELP.into(),
+        );
         recorder.describe_gauge(
             KeyName::from_const_str(MEMBERS_OUTSIDE_LIST),
             None,
@@ -530,7 +563,7 @@ impl Metrics {
             overload_flips,
             lifecycle_faults,
             policy_faults,
-            scrape: Mutex::new(()),
+            scrape: Mutex::new(ShadowsRead::default()),
             recorder,
             spec: OnceLock::new(),
         };
@@ -575,15 +608,16 @@ impl Metrics {
     /// by `sample` and their gauges written, the load monitor's counts, the
     /// decide call's and the store's read, and the render, with no other
     /// scrape between the sample and the render. Two scrapes across a change
-    /// of role each render one state, their own.
-    pub(crate) fn render<S: Into<Sample>, C: Into<Scraped>>(
+    /// of role each render one state, their own, and a shadow count's
+    /// growth is added by one of them.
+    pub(crate) fn render<'a, S: Into<Sample>, C: Into<Scraped<'a>>>(
         &self,
         sample: impl FnOnce() -> S,
         loads: &LoadTotals,
         decides: &DecideStats,
         store: impl FnOnce() -> C,
     ) -> String {
-        let _one = self.scrape.lock();
+        let mut one = self.scrape.lock();
         let sample = sample().into();
         self.set_state(sample.state);
         self.synced.set(if sample.synced { 1.0 } else { 0.0 });
@@ -599,7 +633,7 @@ impl Metrics {
             spec.rejected.absolute(counts.rejected);
         }
         self.observe_decides(decides);
-        self.observe_store(store().into());
+        self.observe_store(store().into(), &mut one);
         self.handle.render()
     }
 
@@ -635,13 +669,17 @@ impl Metrics {
 
     /// Sets the store's series from one read of its counts, the lifecycle
     /// calls that panicked and the panics its engine held, by kind, and
-    /// the members outside a list as the scrape counted them.
+    /// the members outside a list as the scrape counted them. Then it adds
+    /// the growth of the engine's shadow counts since `last` read them
+    /// ([`Self::observe_shadows`]).
     fn observe_store(
         &self,
         Scraped {
             store: counts,
             outside,
-        }: Scraped,
+            shadows,
+        }: Scraped<'_>,
+        last: &mut ShadowsRead,
     ) {
         for (gauge, count) in self.outside.iter().zip(outside) {
             gauge.set(f64::from(count));
@@ -654,6 +692,31 @@ impl Metrics {
         for (counter, count) in self.policy_faults.iter().zip(read) {
             counter.absolute(count);
         }
+        if let Some(store) = shadows {
+            self.observe_shadows(store, last);
+        }
+    }
+
+    /// Adds each shadow count of `store`'s engine what it grew by since
+    /// `last` read it, under [`POLICY_SHADOW_DECISIONS_TOTAL`]: the
+    /// engine's own rule of a count's growth (`Loaded::shadow_growth`).
+    /// A count is told at zero too, so its series stands from the first
+    /// scrape under its document. A series is registered where its count
+    /// is first told and found again at each scrape behind it: a scrape's
+    /// work, and none of a decision's.
+    fn observe_shadows(&self, store: &MemoryStore, last: &mut ShadowsRead) {
+        let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+        store.shadow_growth(last, |count: ShadowCount, grew| {
+            let labels = vec![
+                Label::new("binding", count.binding.to_string()),
+                Label::new("side", count.side.as_str()),
+                Label::new("kind", count.kind.as_str()),
+            ];
+            let key = Key::from_parts(POLICY_SHADOW_DECISIONS_TOTAL, labels);
+            self.recorder
+                .register_counter(&key, &metadata)
+                .increment(grew);
+        });
     }
 
     /// Sets the load counters and the overload flips from one read of the
@@ -725,4 +788,4 @@ impl Metrics {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/service/controller/metrics/tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -46,7 +46,7 @@ use crate::{
     engine::{
         decision::{Decision, PairSide, ShadowKind},
         explain::{
-            shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, SHADOW_ROWS},
+            shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, ShadowsRead, SHADOW_ROWS},
             DecisionRecord, Samples,
         },
         framework::{ShadowRows, Stood, CANARIES, SHADOWS},
@@ -691,6 +691,19 @@ impl InForce {
             }
         }
         self.applied
+    }
+
+    /// Tells `each` every count of [`Self::shadow_counts`] with what it
+    /// grew by since `last` read it ([`Loaded::shadow_growth`]). `last` is
+    /// told the document's number ahead of the first count, so a count it
+    /// read under another document grew by itself whole.
+    pub(super) fn shadow_growth(
+        &self,
+        last: &mut ShadowsRead,
+        mut each: impl FnMut(ShadowCount, u64),
+    ) {
+        last.under(self.applied);
+        self.shadow_counts(|count| each(count, last.grew(count)));
     }
 }
 
