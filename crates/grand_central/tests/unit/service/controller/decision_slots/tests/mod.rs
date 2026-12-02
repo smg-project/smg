@@ -366,12 +366,25 @@ pub(crate) fn fleet(
 fn bed(
     spec: Option<AppliedSpec>,
     leads: bool,
-    (deciders, depth): (usize, usize),
+    slots: (usize, usize),
     steps: impl IntoIterator<Item = Step>,
 ) -> Bed {
     // The bed's store journals to a log of its own, as a replica's does:
     // the reader of who leads stands over that log.
-    let (store, feed) = journaled_at(&LeasePlace::Process, 0, deciders);
+    let journaled = journaled_at(&LeasePlace::Process, 0, slots.0);
+    bed_over(journaled, spec, leads, slots, steps)
+}
+
+/// [`bed`] over a journaled store the case made for its count of
+/// deciders, as the case left it: the fleet is written behind what the
+/// case did there.
+fn bed_over(
+    (store, feed): (Arc<MemoryStore>, Feed),
+    spec: Option<AppliedSpec>,
+    leads: bool,
+    (deciders, depth): (usize, usize),
+    steps: impl IntoIterator<Item = Step>,
+) -> Bed {
     let objects = holder(&store);
     let (workers, _sides) = fleet(&store, &objects);
     if let Some(spec) = spec {

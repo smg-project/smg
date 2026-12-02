@@ -86,6 +86,7 @@ Choose exactly one of `--spec-file` and `--spec-store`.
 
 - With no lease flag the lease is local to the process.
 - A controller that starts again holds no row of the run before. Its discovery registers each worker again, ready at the end of that registration. A worker that a `RegisterWorker` call registered is gone until a caller registers it again.
+- A gateway that followed the run before keeps the worker list it held until the new run's list is proven, 120 seconds at most, and decides its requests itself meanwhile. [What each call does](#what-each-call-does) says how, under `WatchWorkers`.
 - A synced standby under a shared lease holds the rows and their statuses through its leader's restart.
 - The two shared lease types, the file and the named `Lease`, are exclusive.
 - A shared lease requires `--advertise-address` when the gateway listener binds a wildcard address.
@@ -384,6 +385,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
 - A request can be answered `Busy` with an unspecified reason, and its gateway then decides it. Among the cases: a frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan.
 - A controller that holds no spec answers every request so. It sheds nothing: a shed is a spec's own word.
+- A leader that holds a watch for its unproven worker list answers every request so too, until that list is proven. Its gateways decide over the lists they kept. The `WatchWorkers` list below says when.
 - A request's tenant and priority band are the ones its frame states (`RequestFacts.tenant`, `.priority`), and a binding can [match by them](policy-spec.md#the-tenant-and-the-priority-band). The service checks no caller: a frame's tenant is what its client's own check resolved.
 - A client that states no tenant is of no tenant, and one that states no band is in band 0. A binding by a tenant takes none of its requests, and each goes to the next binding that takes it.
 - The controller pushes such a spec too. A host whose catalog does not say `stating_tenants` or `stating_priorities` refuses the push by the field's path (`apply_pushes`), and its own engine keeps the spec it ran before.
@@ -422,10 +424,22 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - Resume from a term and sequence. A position outside the retained history can require a new snapshot.
 - The service refuses `with_needs`.
+- A replica whose first take of the lead finds no row in its store leads an unproven worker list. A controller that starts again is one, and so is a standby that followed no row. Its registrations are still to come, and a row may wait for its probes.
+- That leader holds a watch that resumes from a position of another run, one its log never held. The stream stays open and silent. Its watcher keeps the list it holds.
+- A watch that resumes from a position that leader's own log passed and no longer holds follows this run. It gets `SnapshotRequired` at once, as ever, and turns nothing: the leader goes on deciding.
+- A position of a run before whose number falls among those this run's log passed reads as this run's and gets `SnapshotRequired` at once. Its odds are that count of positions in 2^48. Where the lease lives in the process two runs share a term, which rules nothing out.
+- The list is proven once a row stands, no row is pending, and no row and no status has been written for 5 seconds. It also counts as proven 120 seconds after the take, whatever its rows read. No flag sets either time.
+- The held watch then gets `SnapshotRequired`, and its watcher asks for the new list.
+- From the first watch it holds so, the leader answers each `Decide` request `Busy` with an unspecified reason, until the list is proven. A request that arrives ahead of that watch is decided as ever: a leader that holds no row for its model sheds it `NoEndpoints`.
+- A watch that asks for a snapshot is never held: it gets the list as it stands, proven or not.
+- A replica whose first take of the lead is over a row leads a proven list and holds no watch. A standby that holds its leader's rows is one, and it tells a row that still waits for its probes as pending.
+- A leader that gives its lead up and takes it again keeps what its first take found. A gateway's term floor above the leader's term makes a leader do so. An unproven list stays unproven for the rest of its 120 seconds, and its held watches are held again.
+- The leader does not know which registrations are still to come. A worker registered behind the proof arrives as an event, and so does one registered behind the 120 seconds.
+- A row whose second probe is due past the 120 seconds is told as pending. A list whose rows or statuses are written more often than every 5 seconds is held to the 120 seconds.
 - A standby serves the watch while its `Leader` answer says `synced`. It tells the leader's rows and events at the leader's positions and terms, as it applies them.
 - A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
 - A watch that resumes from a position its standby has not applied yet is held until the standby applies it. A position that standby's log cannot reach gets `SnapshotRequired`.
-- A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
+- A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head. A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
 - A watch on a standby stays open while that standby is synced with its leader. A restore that lands while it still reads synced ends the watch with `SnapshotRequired`. A standby that asks to be restored is no longer synced: its watch ends `UNAVAILABLE` ahead of the restore.
 - A standby that is no longer synced ends its open watches as it answers a new one: `UNAVAILABLE`, with the leader it knows. The watcher opens the watch again from its position, at any synced replica, and misses no event.
 - A change of leader ends a watch on a standby, and that standby's own take can end it too. A watch that finds its replica leading first stands under the new term, and ends with `ABORTED` as a leader's does. Every watch ends with `ABORTED` when its replica stops.
@@ -715,6 +729,7 @@ let end = loop {
 
 - Drop the stream before opening the watch again.
 - The watcher asks for changes after the last event it took, or for a snapshot if it has no place.
+- A controller that starts again can hold a watch that asks for changes: the stream stays silent, and the store keeps its rows, until that controller's list is proven. The watcher is then told to start from a snapshot. `WatchWorkers` under [What each call does](#what-each-call-does) says when.
 - When a link ends, the host opens its next session with `Link::redial`, which sends the reports that waited first. A completion that waited the grace period or longer goes as an expired release. A new `Link` holds none of them.
 - An ended link lets its channel go, and `Link::watch_workers` on it answers `Error::LinkEnded`.
 

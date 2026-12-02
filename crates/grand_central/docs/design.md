@@ -4738,6 +4738,21 @@ judge it from there. A record the write left or changed in place keeps its statu
 worker of the host-local wire waits for its handshake. A control call's record with its
 checks on was dialed by nobody: it is pending until a probe passes.
 
+A replica whose first take finds no record in its store leads a list that nobody has proven:
+its registrations are still to come, and a record may wait for its probes. The store holds
+one word for that list, said at the take ahead of the term's rise, and the word goes one way.
+The list is unproven from that take. It is proven once a record stands, none is pending, and
+no record and no status has been written for 5 seconds: the task that wakes the worker
+watch's streams looks once a second while the word stands. It is proven 120 seconds after
+the take whatever the records read, and each reader holds the word to that bound itself. A
+first take over a record leaves the list proven: a standby holds its leader's records and
+their statuses. A later take of the replica turns nothing. A leader that gives its lead up and
+takes it again, as one does where a gateway states a term floor above its term (section 5.3),
+proved no record by that: its list stays unproven for the rest of the first take's 120
+seconds. The leader does not know which registrations are still to come, so a worker
+registered behind the proof is told as an event. Section 11 says what a gateway sees while
+the list is unproven.
+
 The locks in their order: the object's own, then the store's membership lock. No
 holder of the store's lock takes an object's, and no decision takes one.
 
@@ -4828,10 +4843,15 @@ gateway                                           controller (leader)
   pushed, over the worker list it follows (decision 6). That list stops changing while the
   controller is gone.
 - A controller that starts again holds no record of its run before. Its discovery registers
-  its workers again, each ready at its registration's end (section 10.3), and a gateway takes
-  that list in place of the one it held. A worker that a control call registered is gone
-  until it is registered again. A synced standby that takes the lead holds the records and
-  their statuses.
+  its workers again, each ready at its registration's end (section 10.3). A gateway that
+  followed the run before takes that list in place of the one it held once the list is proven
+  (section 10.3), and not before. Until then the new leader holds the gateway's watch at its
+  start, open and silent. From the first watch it holds so, it answers each ask `Busy` with no
+  reason, and the gateway decides by itself over the list it kept, as where no answer comes in
+  time. A watch that asks for a snapshot is not held. Nor is a watch of this run that fell
+  behind the leader's log: it starts again at once, and the leader goes on deciding. A worker
+  that a control call registered is gone until it is registered again. A synced standby that
+  takes the lead holds the records and their statuses, and holds no watch.
 - A controller that holds no document decides nothing: it has no source, its spec store is
   empty, or its start's document waits for its first lead. It answers each ask `Busy` with no
   reason, and the gateway decides the request by itself, under its own start's document. A shed

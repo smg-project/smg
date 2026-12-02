@@ -99,7 +99,9 @@ pub const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 /// of a replica under a shared lease has not landed yet. Its gateway
 /// decides such a request. `no_member` is a side issued on a worker that is no
 /// member of the store: neither the decision's world nor the store's own
-/// lookup lists it, and the side got no lease.
+/// lookup lists it, and the side got no lease. A request that a leader
+/// answers so while its list of workers is unproven is none of these: the
+/// `unspecified` reason of [`DECIDE_BUSY_TOTAL`] alone counts it.
 pub const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 /// Decide requests that carried more block hashes than their generation
 /// reads of them: decided over the first ones, the rest hashed for nothing.

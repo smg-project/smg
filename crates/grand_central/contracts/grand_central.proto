@@ -692,6 +692,13 @@ message WatchWorkersRequest {
   // replay (replicas match by position and term: the replication contract's
   // rejoin check); a synced standby behind it holds the stream and delivers
   // as it applies, and ends it UNAVAILABLE where it is no longer synced.
+  // A leader whose first take found no row in its store holds that
+  // SnapshotRequired back where the position is another run's, the stream
+  // open and silent, until its list is proven: a row stands, none is
+  // pending, and no row and no status was written for 5 seconds; or 120
+  // seconds have passed since the take. The watcher keeps the list it holds
+  // meanwhile. A position that leader's own log passed and no longer holds
+  // is this run's, and is answered at once.
   // Each run of a controller starts its log at a place drawn
   // below 2^48. A later run can take a term again, at each start where the
   // lease is not shared and where a shared lease's record was lost, and the
