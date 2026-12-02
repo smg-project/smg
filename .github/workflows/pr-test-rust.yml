@@ -533,6 +533,7 @@ jobs:
           bash scripts/ci_apt_install.sh $sudo -y --no-install-recommends libturbojpeg
 
       - name: Build the Rust tests
+        id: build-rust-tests
         timeout-minutes: 40
         run: |
           source "$HOME/.cargo/env"
@@ -559,9 +560,13 @@ jobs:
       # test harness builds for a test (model_gateway/test_harness): the ones
       # of create_test_context and its siblings, and the ones of test_app.
       # Nothing is built again. The unit shard is left out: no unit test
-      # builds such a context.
+      # builds such a context. A successful build enables this pass even if
+      # the default run fails.
       - name: Run the gateway's tests with Grand Central on
-        if: startsWith(matrix.shard, 'gateway-') && matrix.shard != 'gateway-unit'
+        if: >-
+          !cancelled()
+          && matrix.shard == 'gateway-integration'
+          && steps.build-rust-tests.outcome == 'success'
         timeout-minutes: ${{ matrix.test_timeout }}
         run: |
           source "$HOME/.cargo/env"
