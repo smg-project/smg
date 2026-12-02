@@ -72,6 +72,8 @@ score:
 
 A profile can keep a *tally of sends*: what the host sent each worker since that worker's last load report. A stage reads the tally through `StageBuild::dispatch_credit`.
 
+A send enters the tally at its dispatch. A pair's decode enters earlier, at the decision that issues its side, so a pair decided meanwhile reads it. [The stages page](stages.md) gives the rule under "When a send starts counting".
+
 A send with an entry of its own leaves the tally at the first of these events, or where the far bound below lets it go:
 
 - A load report of the worker, sampled at or after the send. Where the profile sets `sent_report_delay_ms`, the sample must come at least that long after the send.

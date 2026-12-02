@@ -8904,11 +8904,13 @@ impl Engine {
     /// stage and no part of the engine's own (its session table, its
     /// record of dispatched prefixes) takes an issue, a dispatch, an end or
     /// a release, and no decision is kept to be read later
-    /// ([`Self::explain_sample`]). A count reads of a lease its dispatch
-    /// alone, and of that dispatch the rank, the instant and the size. So
-    /// under such a document a request that is decided with none made is
-    /// issued no lease: its placement owes its send, and counts it by
-    /// [`Self::sent`].
+    /// ([`Self::explain_sample`]). A count reads of a single request's
+    /// lease its dispatch alone, and of that dispatch the rank, the instant
+    /// and the size. So under such a document a single request that is
+    /// decided with none made is issued no lease: its placement owes its
+    /// send, and counts it by [`Self::sent`]. A pair keeps its lease: a
+    /// count takes its decode where that side's issue is told
+    /// ([`Self::decode_issued`]).
     ///
     /// A count that credits a send's remainder reads one thing more of a
     /// dispatch: what its decision states the worker holds
@@ -8934,7 +8936,9 @@ impl Engine {
         );
     }
 
-    /// `hears` with the dispatch a count of sends takes.
+    /// `hears` with the dispatch a count of sends takes. A count takes a
+    /// pair's decode at its issue too, under the lease that dispatch holds
+    /// the pair to (`Engine::decode_issued`).
     fn with_sends(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() {
             hears

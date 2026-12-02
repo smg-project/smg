@@ -15,13 +15,14 @@
 //! and read no clock, but for a placement that owes its send.
 //!
 //! **A send owed under no lease.** Under a document where a count of sends
-//! is all that takes a word of a lease, a count reads of a lease its
-//! dispatch alone: the rank, the instant and the size. A request the one
-//! call decides with none made is issued no lease there, and its placement
-//! owes its send ([`Placement::taken`]): [`Placement::sent`] counts it in
-//! every count of sends in force, by the function a lease's dispatch counts
-//! it by. What it keeps for that rides the pointer of its encoders, as a
-//! controller's tell does ([`Encoders`]).
+//! is all that takes a word of a lease, a count reads of a single request's
+//! lease its dispatch alone: the rank, the instant and the size. A single
+//! request the one call decides with none made is issued no lease there,
+//! and its placement owes its send ([`Placement::taken`]). That send,
+//! said by [`Placement::sent`], enters every count of sends in force, by
+//! the function a lease's dispatch counts it by. What it keeps for that
+//! rides the pointer of its encoders, as a controller's tell does
+//! ([`Encoders`]).
 //!
 //! **Who makes one.** The host contract has one call for a request, which
 //! answers a placement ([`InProcess::place`], the design's section 8.2).

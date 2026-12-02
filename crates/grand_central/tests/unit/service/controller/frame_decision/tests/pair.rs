@@ -110,6 +110,48 @@ fn a_pairs_sides_read_the_reports_of_the_snapshot_their_request_is_given() {
     assert!(firsts(&unread).len() > 1, "no report, and one pair alone");
 }
 
+/// Two pairs' frames decided and leased with no dispatch frame between
+/// them take two decodes. A controller's counts of sends take a pair's
+/// decode where its issue is told, under the store's turn, so the second
+/// decision reads the first one's decode a request heavier. A gateway
+/// sends a pair's decode behind its prefill's answer. The pairs decided
+/// meanwhile read that pick, as the classic policy's do: it credits its
+/// winner inside the pick
+/// (`model_gateway/src/policies/least_load.rs:1127-1160`, at main
+/// `57e5dd111`).
+///
+/// The first decode reports an empty queue and the second one token in
+/// its queue, under one snapshot sampled ahead of both frames.
+#[test]
+fn a_second_pairs_frame_ahead_of_the_firsts_decode_dispatch_takes_another_decode() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(least_load_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decodes = ["d0", "d1"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
+    let reports = [("p0", 0), ("d0", 0), ("d1", 1)].map(|(name, queued)| {
+        (
+            format!("http://{name}:8000"),
+            one_rank_load(queued, 0.1, 10.0),
+        )
+    });
+    let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
+    // Both frames stand behind the snapshot's sample: no report ends the
+    // first one's send.
+    let now = Instant::now() + Duration::from_millis(10);
+    let leased = |n: u8| -> (WorkerId, WorkerId) {
+        let frame = at_prefill(n, WireModes::NONE, None);
+        let (decision, ..) = leased_pair_reading(&store, &objects, frame, now, &loads);
+        *pairs_of(&decision).first().expect("a pick")
+    };
+    assert_eq!(leased(7), (prefill, decodes[0]));
+    // No dispatch frame came: the first pair's decode waits for its prefill.
+    assert_eq!(leased(8), (prefill, decodes[1]));
+}
+
 /// A hold of the asking gateway on a side's only worker sheds the pair's
 /// frame under the health filter, on either side: no rule lifts a hold,
 /// where a doubt of a side's every worker is lifted as the last resort.

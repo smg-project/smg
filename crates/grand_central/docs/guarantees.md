@@ -323,6 +323,7 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 
 - A worker list's cell keeps one value for each spec that asked the list, until the host publishes the list again. A read passes the values made ahead of its spec's: as a rule the newest spec's read passes the older ones.
 - A dispatch can be said behind a new spec for a decision made under an earlier one. Where that decision holds a lease, every tally of sends in force counts it once, whether the tally stands since that spec or was built since.
+- A pair's decode is counted where its side is issued, by every tally in force then. Its dispatch enters no tally, and a tally built since holds that send only where it carried over.
 - A decision that holds no lease tells no dispatch. A spec that takes no word of a lease gives none. A spec whose session table alone takes that word gives none to a single request the table has no word for, nor to a pair with no session key.
 - A pair whose request states a later decode holds its lease under either spec. A tally that a later spec brings does not count a decision with no lease, and a later pick that reads the tally is made without that send.
 - A dispatch told while an apply is under way can miss a tally that apply builds new.

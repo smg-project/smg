@@ -1441,16 +1441,26 @@ pub(crate) fn issue_pair(
         filed_side(store, chosen.decode_id, record.term)?;
     }
     // Each side's issue is told where its own word, as filed above, says
-    // that its stages hear: the decision is asked once a side.
+    // that its stages hear: the decision is asked once a side. The counts
+    // of sends take a decode side there too, ahead of the stages
+    // ([`Engine::decode_issued`]): its dispatch frame counts no more. A
+    // count enters a rank it does not know where the standing world lists
+    // the worker, so an issue behind a removal enters none.
     let (prefill_untold, decode_untold) = (record.untold, side.untold);
     let told = |lease: &Lease| {
         let untold = match lease.side {
             Side::Decode => decode_untold,
             Side::Single | Side::Prefill | Side::Encode => prefill_untold,
         };
-        if !untold {
-            stages.on_decision_issued(lease, decision);
+        if untold {
+            return;
         }
+        if lease.side == Side::Decode {
+            if let Some(target) = lease_events::decode_target(decision) {
+                stages.decode_issued(lease, &target, || store.lists(target.id));
+            }
+        }
+        stages.on_decision_issued(lease, decision);
     };
     let lease = store.issue_decided_pair(record, side, told)?;
     Ok(Some((lease, (!later).then(|| side.lease(&lease)))))
@@ -1739,7 +1749,23 @@ pub(crate) fn issue_decode(
         filed_decode(store, taken, lease, chosen.decode_id)?;
     }
     let told = |lease: &Lease| {
-        let Some(engine) = issuing(world, lease).filter(|_| hears) else {
+        if !hears {
+            return;
+        }
+        // The counts of sends of the engine in force take the side where
+        // its issue is told, dated as that issue is and whatever stages
+        // stand to hear it ([`Engine::decode_issued`]): its dispatch frame
+        // counts no more. A rank the count does not know is entered as a
+        // pair's first issue enters it ([`issue_pair`]).
+        if let Some(target) = lease_events::decode_target(decision) {
+            let issued = Lease {
+                issued_micros: world.micros(taken.now),
+                ..*lease
+            };
+            let counts = world.spec().engine();
+            counts.decode_issued(&issued, &target, || store.lists(target.id));
+        }
+        let Some(engine) = issuing(world, lease) else {
             return;
         };
         let heard = || issued_later(world, engine, lease, decision, taken.now);

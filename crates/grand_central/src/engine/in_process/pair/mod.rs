@@ -1460,6 +1460,10 @@ fn first_told(decision: &Decision, later: bool) -> [bool; 2] {
 /// The issue of a pair's first pick told to the stages of `engine`: the
 /// prefill side's `lease`, then the `decode` side's, each where `told`
 /// says its stages hear it ([`first_told`]).
+///
+/// The counts of sends take the decode side ahead of both, where its issue
+/// is told ([`Engine::decode_issued`]): a stage that panics at an issue
+/// costs the counts nothing. Its dispatch counts no more.
 #[inline]
 fn tell_first(
     engine: &Engine,
@@ -1468,6 +1472,11 @@ fn tell_first(
     decision: &Decision,
     [prefill_told, decode_told]: [bool; 2],
 ) {
+    if decode_told {
+        if let Some(target) = lease_events::decode_target(decision) {
+            engine.decode_issued(decode, &target, || true);
+        }
+    }
     if prefill_told {
         engine.on_decision_issued(lease, decision);
     }
@@ -1561,8 +1570,14 @@ fn first_decode(held: &Target) -> Option<(WorkerId, u16)> {
 /// asks its own pick's word of the decode side
 /// ([`lease_events::stages_hear`]).
 ///
+/// The counts of sends of `counts`, the engine in force, take the side
+/// where its stages hear it, dated the same and ahead of them
+/// ([`Engine::decode_issued`]). A send is its host's, whatever document
+/// issued the pair. The side's dispatch counts no more.
+///
 /// `None` for a decision that picks no pair.
 pub(super) fn issue_decode(
+    counts: &Engine,
     engine: impl Issuing,
     facts: &RequestFacts<'_>,
     decision: &Decision,
@@ -1575,6 +1590,9 @@ pub(super) fn issue_decode(
             issued_micros: now_micros,
             ..decode
         };
+        if let Some(target) = lease_events::decode_target(decision) {
+            counts.decode_issued(&issued, &target, || true);
+        }
         engine.decision_issued(&issued, decision);
     }
     Some(decode)
@@ -1608,6 +1626,10 @@ fn decode_side(facts: &RequestFacts<'_>, decision: &Decision, prefill: &Lease) -
 ///
 /// A panic in the decision itself is not held here: it costs the call its
 /// decision, as a first decision's does.
+///
+/// The counts of sends of the engine in force take the side inside that
+/// call, ahead of the stages ([`issue_decode`]): a stage that panics
+/// leaves the count written.
 fn issue_decode_caught(
     own: Loaded<'_, '_>,
     engine: impl Issuing,
@@ -1615,7 +1637,8 @@ fn issue_decode_caught(
     decision: &Decision,
     prefill: &Lease,
 ) -> Option<Lease> {
-    let told = own.word_caught(|| issue_decode(engine, facts, decision, prefill, facts.now_micros));
+    let (counts, now) = (own.document.spec.engine(), facts.now_micros);
+    let told = own.word_caught(|| issue_decode(counts, engine, facts, decision, prefill, now));
     told.unwrap_or_else(|| decode_side(facts, decision, prefill))
 }
 
