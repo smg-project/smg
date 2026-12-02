@@ -191,10 +191,9 @@ A host can add stages of its own in three ways:
 - A decode profile chosen by the request. The `pd-pair` bindings that can take one model's requests name one decode profile and one `overload` block. They differ in `match` and in the prefill profile.
 - A second profile with `prefix-affinity` or `warmup-slice` beside such a match. The spec can hold one, and a pair's side cannot name it.
 - A sessions rule on a `pd-pair` binding beside such a match. Every host refuses it.
-- A binding that matches on a tenant or a priority in an SMG gateway. It refuses the field, and the engine takes it from a host that states that fact. The standalone service states both.
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` under `epd`. A `canary` by `tenants` in an SMG gateway, which states no request's tenant yet.
+- A `canary` under `epd`.
 - A pair's `canary` in an SMG gateway and in the standalone service. Each refuses a spec that writes one. A host that links the library can run it, once its stage catalog says that a later decode is handed its pair's first decision.
 - A pair's `canary` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
 - `--balance-uncached-credit` in the standalone service. Its store keeps no pick's word of what a worker holds yet, so it refuses the setting. A gateway runs it under either cache index.

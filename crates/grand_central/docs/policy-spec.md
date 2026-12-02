@@ -351,11 +351,46 @@ A binding can take requests by their tenant or by their priority band. Both fiel
 
 - `match.tenant` is one tenant id, compared byte for byte. A request with no tenant matches no such binding.
 - `match.priority` is a range of priority bands. Both bounds are inclusive, and a bound left out is open. A request that states no band is in band 0.
-- The SMG gateway states neither fact yet. It refuses a spec that sets one of the two fields, and the refusal names the field's path.
 - The standalone service states both facts, as each client's frame gives them. It checks no caller: a frame's tenant is what its client's own check resolved.
 - A client of that service that states no tenant is of no tenant, and one that states no band is in band 0. A band is the number its client states. The contract names four: 200, 100, 0 and -100.
 - So a spec that matches by a tenant loads there under clients that state none, and takes none of their requests. Each goes to the next binding that takes it.
 - A host that embeds the engine says what it states on its stage catalog. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the two calls.
+
+An SMG gateway states the tenant, and the band where its priority scheduler is on. A tenant id is the gateway's own key for the caller, in one of four forms.
+
+| Form | The caller |
+|---|---|
+| `auth:<id>` | A caller with a tenant API key: the key's tenant id. A caller with the shared API key: the key's SHA-256, in hex. |
+| `header:<value>` | The value of the trusted tenant header. |
+| `ip:<address>` | A caller known by its address alone. |
+| `anonymous` | A caller the gateway knows nothing of. |
+
+A priority band is the class the priority scheduler admits the request under, by the numbers the plugin contract names. The class is the one the `x-smg-priority` header names, held under the tenant's `max_class`. So `priority: { min: 100 }` takes the interactive and the system class.
+
+| Class | Band |
+|---|---|
+| `bulk` | -100 |
+| `default` | 0 |
+| `interactive` | 100 |
+| `system` | 200 |
+
+The gateway refuses four spec values, at its start and in a spec its controller pushes. Each refusal names the field's path, its value and the reason.
+
+- A `match.tenant` in none of the four forms.
+- A `header:` key while `tenant_resolution.trust_tenant_header` is off. No request has that form then.
+- A `match.priority` while `priority_scheduler_enabled` is off. No request has a class then.
+- A `match.priority` range that holds none of the four bands.
+
+Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
+
+Six limits stand.
+
+- A tenant is compared by a 64-bit fingerprint of its key. The gateway hands the engine no text of it, and a plugin sees the fingerprint alone. Where the gateway asks its controller, the ask states that fingerprint and the band, and no text of the key.
+- The gateway reads a caller only where the spec reads it. A plugin sees a tenant's fingerprint under a spec with a `match.tenant` or a canary by `tenants`. It sees a band under one with a `match.priority`. Under any other spec it sees neither.
+- A request of a route that resolves no tenant states no caller, as a deep health probe does. It is of no tenant and in band 0.
+- A realtime session's set-up states no caller yet. It is of no tenant and in band 0, so a binding that matches by a tenant or a higher band does not take it. Give its model a binding that takes such a request, or the set-up is refused.
+- If the scheduler fails to start, the gateway admits by its plain limit. A request's band is still its header's class under its tenant's `max_class`.
+- A pair's binding takes neither field yet, in a gateway as in any host. A pair's request states no caller, and [A pair beside a match on the request](#a-pair-beside-a-match-on-the-request) lists the refusal.
 
 ### What a match on the request changes
 
@@ -835,7 +870,7 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 
 - `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`. The canary decides the requests of those tenants. An id is compared byte for byte, and an empty one is refused.
 - A request that states no tenant is decided by the binding's own profile.
-- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. The SMG gateway states none yet, and refuses the field by its path. The standalone service states it.
+- `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. An SMG gateway states it, and an id there is a tenant key, by that section's rules. The standalone service states it.
 - `header` names a header and its values, as in `canary: { profile: next, header: { name: x-canary, values: ["on"] } }`. The canary decides the requests that carry it.
 - The header is read as [`match.header`](#a-header) reads it. It is listed in `view.headers`. With no `values` its presence is enough, an empty value too.
 - A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.

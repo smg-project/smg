@@ -411,6 +411,11 @@ pub struct PlaceRequest<'a> {
     pub explain_id_header: Option<&'a str>,
     /// The tenant the request is of.
     pub tenant: Option<&'a str>,
+    /// The fingerprint of the request's tenant
+    /// ([`fingerprint`](crate::engine::fingerprint) of its id), for a host
+    /// that hands the engine no text of the tenant. Zero states none, and
+    /// `tenant` wins where both are stated.
+    pub tenant_hash: u64,
     /// The request's priority band.
     pub priority: i32,
     /// Whether the answer is streamed.
@@ -640,6 +645,7 @@ impl<'a> PlaceRequest<'a> {
             explain_id: None,
             explain_id_header: None,
             tenant: None,
+            tenant_hash: 0,
             priority: 0,
             streaming: false,
             max_output_tokens: 0,
@@ -1162,7 +1168,9 @@ impl<'r, 'a> Made<'r, 'a> {
         RequestFacts {
             model: request.model,
             phase: request.phase(),
-            tenant: request.tenant.map_or(Identity::NONE, Identity::plain),
+            tenant: request
+                .tenant
+                .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
             priority: request.priority,
             headers: self.shown_unkeyed(spec),
             prompt_tokens: prompt_tokens_of(prompt.tokens),
@@ -1716,7 +1724,11 @@ impl RequestMaker for Made<'_, '_> {
             // states the seed of a request that carries no block too.
             namespace_seed: request.prompt.seeds.partition,
             phase: request.phase(),
-            tenant: request.tenant.map_or(Identity::NONE, Identity::plain),
+            // The text where the host hands it, else the fingerprint it
+            // states: zero is the absent key's.
+            tenant: request
+                .tenant
+                .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
             priority: request.priority,
             streaming: request.streaming,
             max_output_tokens: request.max_output_tokens,

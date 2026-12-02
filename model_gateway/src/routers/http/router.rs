@@ -154,6 +154,10 @@ struct StreamRelayMode {
 /// tried list are the state the attempts share.
 struct TypedAttempt<'a, T> {
     headers: Option<&'a HeaderMap>,
+    /// The request's caller, where its route holds one: stated to Grand
+    /// Central under a spec that matches by a caller
+    /// ([`placement::stating`]), and read by no classic selection.
+    caller: Option<&'a TenantRequestMeta>,
     /// The parsed request and its routing derivatives, held until the
     /// lease's release point.
     lease: &'a RequestLease<T>,
@@ -180,6 +184,8 @@ struct TypedAttempt<'a, T> {
 /// tried list the attempts share.
 struct TranscriptionAttempt<'a> {
     headers: Option<&'a HeaderMap>,
+    /// The request's caller, as in [`TypedAttempt`].
+    caller: Option<&'a TenantRequestMeta>,
     body: &'a TranscriptionRequest,
     route: &'static str,
     /// The canonical model id, as in [`TypedAttempt`].
@@ -555,6 +561,29 @@ impl Router {
         )
     }
 
+    /// [`Self::route_typed_request_of`] for a route whose caller is the
+    /// tenant it charges, or that holds neither.
+    pub(crate) fn route_typed_request<'a, T>(
+        &'a self,
+        headers: Option<&'a HeaderMap>,
+        tenant_meta: Option<&'a TenantRequestMeta>,
+        typed_req: T,
+        route: &'static str,
+        model_id: &'a str,
+    ) -> impl Future<Output = Response> + Send + 'a
+    where
+        T: TenantCharge + serde::Serialize + Send + 'a,
+    {
+        self.route_typed_request_of(
+            headers,
+            tenant_meta,
+            tenant_meta,
+            typed_req,
+            route,
+            model_id,
+        )
+    }
+
     /// Route a typed request to a worker serving `model_id`, retried as the
     /// model's retry config allows. With `tenant_meta` (the routes that take a
     /// tenant reservation) and the tenant rate limiter on, the request
@@ -569,10 +598,16 @@ impl Router {
     /// An async fn re-binds its by-value argument and keeps that local once
     /// it has been borrowed, two copies of the request in the task beside
     /// the lease's; the block holds the lease alone.
-    pub(crate) fn route_typed_request<'a, T>(
+    ///
+    /// `caller` is the request's caller, named apart from the tenant the
+    /// route charges: a route that takes no reservation still holds one.
+    /// It is stated to Grand Central under a spec that matches by a
+    /// caller ([`placement::stating`]).
+    pub(crate) fn route_typed_request_of<'a, T>(
         &'a self,
         headers: Option<&'a HeaderMap>,
         tenant_meta: Option<&'a TenantRequestMeta>,
+        caller: Option<&'a TenantRequestMeta>,
         typed_req: T,
         route: &'static str,
         model_id: &'a str,
@@ -627,6 +662,7 @@ impl Router {
             let ledger = AttemptLedger::default();
             let attempt = TypedAttempt {
                 headers,
+                caller,
                 lease: &lease,
                 route,
                 model_id,
@@ -937,6 +973,8 @@ impl Router {
     ) -> Result<placement::Placed, placement::SingleMiss> {
         Self::with_attempt_inputs(attempt, |inputs, request| {
             let stated = move || placement::Stated::of_limit(request.max_output_tokens());
+            let (headers, caller) = (attempt.headers, attempt.caller);
+            let stated = placement::stating(&self.policy_registry, headers, caller, stated);
             self.select_worker_for_model(own, asked_under, inputs, stated)
         })
     }
@@ -960,6 +998,10 @@ impl Router {
     ) -> Result<placement::Placed, placement::SingleMiss> {
         let ask = Self::with_attempt_inputs(attempt, |inputs, request| {
             let stated = placement::Stated::of_limit(request.max_output_tokens());
+            // The ask states the caller as the gateway's own placer does:
+            // the controller and the engine behind it match by one request.
+            let callers = self.policy_registry.callers();
+            let stated = callers.states(stated, attempt.headers, attempt.caller);
             self.ask_worker(asking, model_id, &inputs, stated)
         });
         let asked = ask.await;
@@ -1412,6 +1454,7 @@ impl Router {
     async fn route_multipart_transcription(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &TranscriptionRequest,
         audio: AudioFile,
         route: &'static str,
@@ -1434,6 +1477,7 @@ impl Router {
         let ledger = AttemptLedger::default();
         let attempt = TranscriptionAttempt {
             headers,
+            caller,
             body,
             route,
             model_id,
@@ -1651,7 +1695,7 @@ impl Router {
         own: placement::OwnPlacer,
     ) -> Result<placement::Placed, Response> {
         Self::with_transcription_inputs(attempt, |inputs| {
-            self.select_transcription_worker(own, attempt.model_id, inputs)
+            self.select_transcription_worker(own, attempt.caller, attempt.model_id, inputs)
         })
     }
 
@@ -1670,6 +1714,7 @@ impl Router {
     fn select_transcription_worker(
         &self,
         own: placement::OwnPlacer,
+        caller: Option<&TenantRequestMeta>,
         model_id: &str,
         inputs: PlacementInputs<'_>,
     ) -> Result<placement::Placed, Response> {
@@ -1680,6 +1725,7 @@ impl Router {
         }
         let (workers, policies) = (&self.worker_registry, &self.policy_registry);
         let (pool, stated) = (RoutingPool::HttpRegular, placement::Stated::nothing);
+        let stated = placement::stating(policies, inputs.headers, caller, stated);
         let placed = own.select_single_of(
             workers, policies, model_id, &snapshot, pool, None, inputs, stated, None,
         );
@@ -1712,6 +1758,9 @@ impl Router {
             }
             Self::with_transcription_inputs(attempt, |inputs| {
                 let stated = placement::Stated::nothing();
+                // The ask states the caller, as the gateway's own placer does.
+                let callers = self.policy_registry.callers();
+                let stated = callers.states(stated, attempt.headers, attempt.caller);
                 asking.ask_of(model_id, &snapshot, pool, None, &inputs, stated)
             })
         };
@@ -3002,6 +3051,17 @@ impl Router {
         fleet.pool(RoutingPool::HttpRegular).first().cloned()
     }
 
+    /// What a streamed request states where the engine decides or a
+    /// controller is asked: its caller alone, off the meta its tenant
+    /// resolution left on it. The meta is looked up under a spec that
+    /// matches by a caller, and nowhere else.
+    #[inline]
+    fn streamed_caller(&self, req: &Request<Body>) -> placement::Stated {
+        let caller = || req.extensions().get::<TenantRequestMeta>();
+        let callers = self.policy_registry.callers();
+        callers.states_by(placement::Stated::nothing(), Some(req.headers()), caller)
+    }
+
     /// Streamed pass-through: select a worker from headers alone and
     /// forward the raw body verbatim (JSON validation and normalization
     /// defer to the worker). `Err` hands the request back untouched —
@@ -3070,14 +3130,19 @@ impl Router {
                 .as_deref()
                 .map_or(model_id, |worker| worker.model_id());
             match own.decider(&self.policy_registry) {
+                // Under an engine the request states its caller alone.
                 placement::Decider::Here(own) => {
+                    let stated = || self.streamed_caller(&req);
                     self.select_worker_for_model(own, served, inputs, stated)
                 }
                 // A gateway under a controller asks it, and waits for its
-                // answer here and nowhere else.
+                // answer here and nowhere else. The ask states the caller
+                // as a value: no borrow of the request's body stands across
+                // the wait.
                 placement::Decider::Controller(asking) => {
                     let (workers, policies) = (&self.worker_registry, &self.policy_registry);
-                    let ask = self.ask_worker(&asking, served, &inputs, stated());
+                    let stated = self.streamed_caller(&req);
+                    let ask = self.ask_worker(&asking, served, &inputs, stated);
                     ask.await.place(workers, policies, served, inputs)
                 }
             }
@@ -3444,11 +3509,12 @@ impl RouterTrait for Router {
     async fn route_messages_count_tokens(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        self.route_typed_request(headers, None, body, "/v1/messages/count_tokens", model_id)
+        let route = "/v1/messages/count_tokens";
+        self.route_typed_request_of(headers, None, Some(tenant_meta), body, route, model_id)
             .await
     }
 
@@ -3532,18 +3598,19 @@ impl RouterTrait for Router {
     async fn route_decisions(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: DecisionsRequest,
         model_id: &str,
     ) -> Response {
-        self.route_typed_request(headers, None, body, "/v1/decisions", model_id)
+        let route = "/v1/decisions";
+        self.route_typed_request_of(headers, None, Some(tenant_meta), body, route, model_id)
             .await
     }
 
     async fn route_systemone(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: SystemOneRequest,
         model_id: &str,
     ) -> Response {
@@ -3558,20 +3625,22 @@ impl RouterTrait for Router {
         {
             return error::model_not_found(model_id);
         }
-        self.route_typed_request(headers, None, body, "/v1/systemone", model_id)
+        let route = "/v1/systemone";
+        self.route_typed_request_of(headers, None, Some(tenant_meta), body, route, model_id)
             .await
     }
 
     async fn route_audio_transcriptions(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: &TranscriptionRequest,
         audio: AudioFile,
         model_id: &str,
     ) -> Response {
         self.route_multipart_transcription(
             headers,
+            Some(tenant_meta),
             body,
             audio,
             "/v1/audio/transcriptions",
@@ -3583,14 +3652,15 @@ impl RouterTrait for Router {
     async fn route_rerank(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: RerankRequest,
         model_id: &str,
     ) -> Response {
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let response_spec = RerankResponseSpec::from(&body);
+        let caller = Some(tenant_meta);
         let response = self
-            .route_typed_request(headers, None, body, "/v1/rerank", model_id)
+            .route_typed_request_of(headers, None, caller, body, "/v1/rerank", model_id)
             .await;
         if response.status().is_success() {
             Self::build_rerank_response(
@@ -3730,6 +3800,10 @@ impl RouterTrait for Router {
         "regular"
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/callers.rs"]
+mod callers;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/router/realtime_sessions.rs"]
@@ -3878,6 +3952,7 @@ mod tests {
         let response = router
             .route_multipart_transcription(
                 None,
+                None,
                 &body,
                 audio,
                 "/v1/audio/transcriptions",
@@ -3913,6 +3988,7 @@ mod tests {
         };
         router
             .route_multipart_transcription(
+                None,
                 None,
                 &body,
                 audio,
@@ -4113,6 +4189,7 @@ mod tests {
         let ledger = AttemptLedger::default();
         let attempt = TranscriptionAttempt {
             headers: None,
+            caller: None,
             body: &body,
             route,
             model_id: UNKNOWN_MODEL_ID,
@@ -4236,6 +4313,7 @@ mod tests {
 
         let response = router
             .route_multipart_transcription(
+                None,
                 None,
                 &body,
                 audio,
@@ -4701,7 +4779,8 @@ mod tests {
             "bindings":[{"match":{"model":"model-a","labels":["tier=gold"]},"profile":"p"},
                         {"match":{"model":"*"},"profile":"p"}]}"#;
         let document: PolicySpec = serde_json::from_str(HOLDS_MODEL_A).expect("a policy document");
-        let spec = AppliedSpec::validate_in(&document, RouterConfig::stock_stages(), &[]);
+        let stages = RouterConfig::default().stage_table(None);
+        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         engine_on(policies, spec.expect("the gateway's table holds labels"));
     }
 
@@ -5089,6 +5168,7 @@ mod tests {
         let ledger = AttemptLedger::default();
         let attempt = TypedAttempt {
             headers: None,
+            caller: None,
             lease: &lease,
             route: "/generate",
             model_id: UNKNOWN_MODEL_ID,
@@ -5777,7 +5857,7 @@ mod tests {
         }
     }
 
-    fn plain_worker(url: &str) -> BasicWorker {
+    pub(super) fn plain_worker(url: &str) -> BasicWorker {
         BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .health_config(no_health_check())

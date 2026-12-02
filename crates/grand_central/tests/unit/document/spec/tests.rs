@@ -3305,6 +3305,52 @@ fn a_hosts_judge_is_asked_ahead_of_every_check_of_the_content() {
     assert!(named.validate_in(&replaced, &[]).is_ok());
 }
 
+/// A judge handed beside another ([`StageRegistry::judged_also_by`]) keeps
+/// the one the catalog holds. That one is asked first and the new one
+/// behind it: a document both would refuse is refused in the first one's
+/// words, and one the first takes still meets the second. Over a catalog
+/// that holds no judge the new one alone is asked.
+#[test]
+fn a_judge_handed_beside_another_is_asked_behind_it() {
+    fn refusal(reason: &'static str) -> SpecError {
+        SpecError::BadField {
+            path: "generation".to_owned(),
+            value: "refused".to_owned(),
+            reason,
+        }
+    }
+    // A judge that refuses the documents numbered `numbers`, for `reason`.
+    fn refusing(
+        numbers: [u64; 2],
+        reason: &'static str,
+    ) -> impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static {
+        move |document| {
+            if numbers.contains(&document.generation) {
+                return Err(refusal(reason));
+            }
+            Ok(())
+        }
+    }
+    let answered = |catalog: &StageRegistry, generation: u64| {
+        let mut document = spec_with_binding(r#"{"match":{"model":"m"},"profile":"p"}"#);
+        document.generation = generation;
+        document.validate_in(catalog, &[]).err()
+    };
+    let (earlier, later) = ("the earlier judge's", "the later judge's");
+
+    let both = StageRegistry::builtin()
+        .judged_by(refusing([1, 2], earlier))
+        .judged_also_by(refusing([2, 3], later));
+    assert_eq!(answered(&both, 1), Some(refusal(earlier)));
+    assert_eq!(answered(&both, 2), Some(refusal(earlier)));
+    assert_eq!(answered(&both, 3), Some(refusal(later)));
+    assert_eq!(answered(&both, 4), None);
+
+    let alone = StageRegistry::builtin().judged_also_by(refusing([2, 3], later));
+    assert_eq!(answered(&alone, 1), None);
+    assert_eq!(answered(&alone, 3), Some(refusal(later)));
+}
+
 /// A binding's overload block names no number. Either one is refused by
 /// its path, with the block switched on, switched off or left as it
 /// stands, at the crate's own number too, and the refusal says where a

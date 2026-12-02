@@ -52,7 +52,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
-| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it. | `match.tenant` on a binding, and a canary by `tenants`. |
+| `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `match.labels` on a binding. |
@@ -60,7 +60,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked` and what their answers hand on. No maker of its own makes a request. | What its sum opens. Today that is what `keying_by_binding` opens. |
 | `following_first_decisions` | It asks a pair's later decode with what the pair's first decision held. `InProcess::place` does so. A host on its own lists hands that decision's seed to `Engine::decide_decode_held`. | `canary` on a `pd-pair` binding. |
 
-Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `holding_labels` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls` and `holding_labels`. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `holding_labels` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls, the second where its priority scheduler is on. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
 
 `asking_by_placing_calls` is a sum. It says each word the placing calls keep with nothing more asked of their host. Today that is `keying_by_binding` alone.
 
@@ -81,11 +81,17 @@ A catalog can carry its host's own judge of a spec: `StageRegistry::builtin().ju
 - A stored spec and a leader's generation are judged as they enter. So are `dry_run_against` and a spec a controller pushes (`service::client::apply_pushes`).
 - A refusal reads as the validator's own, in the judge's words. A door that counts a refusal counts it, and the spec in force stays.
 - The judge sees the spec as it was read, with nothing checked yet. It can be asked on any thread, and more than once a spec.
+- At the operator door, a stored spec, a rollback and a push, the spec's `generation` is the number the door wrote.
 - It is asked of the standing spec again, of a stored spec and of a rollback too.
+- A spec that lets a request name its profile is validated once more for each such profile, and the judge is asked each time.
+- A refusal there leaves that profile out of those a request may name, and the spec stands.
 - It reads the spec against its host's settings. It waits for nothing and takes no lock a request holds.
 - A judge that panics is held where a door holds a spec's fault, as a stage's check that panics is.
 - A judge builds no stage. A judged table keeps a profile's stages across specs as the same table with no judge does.
 - A later `judged_by` replaces the judge. The stock catalog judges nothing, and no request reads the catalog.
+- `judged_also_by` keeps the judge the catalog holds. That one is asked first, and the new one of a spec it took.
+- The SMG gateway's catalog carries one. It refuses a binding that matches by a caller no request of that gateway has.
+- A judge on a table its host hands the gateway stays, and is asked ahead of the gateway's.
 
 ### The example program
 

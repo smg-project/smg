@@ -46,12 +46,14 @@ use crate::{
         ManualAssignmentMode, PdPairingMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig,
     },
     mesh::adapters::TreeSyncAdapter,
+    middleware::scheduler::{settings_from_config, StaticTenantPolicyResolver},
     observability::{cache_trace, metrics::Metrics},
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::common::{
         header_utils::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
+        place_request::Callers,
         snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
     },
 };
@@ -431,6 +433,10 @@ pub struct PolicyRegistry {
     /// force ([`Labels`](super::labels::Labels)). A classic registry leaves
     /// it empty: it keeps a policy object for such a model.
     labels: Arc<super::labels::Labels>,
+    /// What a route states of a request's caller where Grand Central
+    /// decides ([`Callers`]): its two flags are stored with the engine's
+    /// spec ([`Self::read_spec_again`]). A classic registry never reads it.
+    callers: Arc<Callers>,
 }
 
 /// A sticky key with this many of its own requests already in flight on its
@@ -572,6 +578,23 @@ impl PolicyRegistry {
         let under_controller = config.grand_central_address.is_some();
         let supplied = config.policy_spec.is_some() || under_controller;
         registry.supplied_document = decides && supplied;
+        // A request's priority band is read under its tenant's highest
+        // class, by the scheduler's settings: handed where the engine
+        // decides and the scheduler is on, and to no other registry. The
+        // start's own check read the settings ahead of this read, so a
+        // failure here is a file that changed in between: no class is
+        // handed, every request is in band 0, and one line says so.
+        if decides && config.priority_scheduler_enabled {
+            match settings_from_config(config) {
+                Ok(settings) => {
+                    let classes = StaticTenantPolicyResolver::from_settings(&settings);
+                    registry.callers.set_classes(classes);
+                }
+                Err(error) => warn!(
+                    "Grand Central: every request is in priority band 0 until the gateway starts again: the priority scheduler's settings were not read: {error}"
+                ),
+            }
+        }
         // The pairing word in force is that spec's too: the engine answers
         // it there. A pair under no address reads the field it always
         // read.
@@ -634,6 +657,7 @@ impl PolicyRegistry {
             supplied_document: false,
             rings: Arc::new(KeptRings::default()),
             labels: Arc::default(),
+            callers: Arc::default(),
         }
     }
 
@@ -1013,8 +1037,9 @@ impl PolicyRegistry {
     /// text questions ([`TextNeeds::of_spec`]): the stored answer is
     /// written here, and a request reads it as before. What a pair's two
     /// decisions read is stored here too, of the engine that is taken
-    /// ([`TextNeeds::of_pairs`]). Both are stored again behind each later
-    /// spec ([`Self::read_spec_again`]).
+    /// ([`TextNeeds::of_pairs`]), and what its spec's bindings ask of a
+    /// request's caller. Each is stored again behind each later spec
+    /// ([`Self::read_spec_again`]).
     pub(crate) fn set_engine(&self, engine: &'static InProcess) {
         if self.engine.set(engine).is_err() {
             warn!("Grand Central is already set: the second one is not taken");
@@ -1024,17 +1049,27 @@ impl PolicyRegistry {
         }
     }
 
-    /// Stores again the two answers the registry keeps of the spec in
+    /// Stores again the three answers the registry keeps of the spec in
     /// force on `engine`, behind the start and behind each later spec: what
-    /// a pair's two decisions read, and the text questions' answer. Nothing
-    /// else of the spec is kept here: every other read asks the engine at
-    /// its call, the pairing word and whether the spec keeps a sample among
-    /// them (`InProcess::pairing`, `InProcess::keeps_sample`).
+    /// a pair's two decisions read, what its bindings ask of a request's
+    /// caller ([`Callers::read_spec`]), and the text questions' answer.
+    /// Nothing else of the spec is kept here: every other read asks the
+    /// engine at its call, the pairing word and whether the spec keeps a
+    /// sample among them (`InProcess::pairing`, `InProcess::keeps_sample`).
     fn read_spec_again(&self, engine: &InProcess) {
         let spec = engine.spec();
         let pairs = TextNeeds::of_pairs(spec.engine());
         self.pair_text_needs.store(pairs.0, Ordering::Release);
+        self.callers.read_spec(spec.engine());
         self.refresh_text_needs();
+    }
+
+    /// What a route states of a request's caller where Grand Central
+    /// decides: the caller's tenant and its priority band, each where the
+    /// spec in force matches by it ([`Callers::states`]).
+    #[inline]
+    pub(crate) fn callers(&self) -> &Callers {
+        &self.callers
     }
 
     /// The gateway's side of its controller, where the start set one and

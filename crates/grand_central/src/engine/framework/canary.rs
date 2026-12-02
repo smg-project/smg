@@ -126,6 +126,12 @@ impl Canary {
         [self.profile, self.decode.unwrap_or(self.profile)]
     }
 
+    /// Whether the canary names its requests by their tenants: a reader of
+    /// each request's tenant, as a binding's `match.tenant` is.
+    pub(super) const fn by_tenants(&self) -> bool {
+        matches!(self.by, CanaryBy::Tenants(_))
+    }
+
     /// Whether the canary decides the request of `facts`.
     ///
     /// By a share: the first value of the canary's stream, in a hundred,

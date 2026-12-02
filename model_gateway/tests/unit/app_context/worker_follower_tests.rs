@@ -42,7 +42,8 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use smg_grand_central::{
-    engine::{Role, WireModes},
+    document::{BindingSpec, SpecError},
+    engine::{fingerprint, Role, WireModes},
     service::{
         client::Link,
         controller::{Config, Controller, Listener, Scope, State},
@@ -77,7 +78,7 @@ use crate::{
         http::router::Router,
         RouterTrait,
     },
-    tenant::TenantKey,
+    tenant::{RouteRequestMeta, TenantKey},
 };
 
 pub(crate) const MODEL: &str = "sample-model";
@@ -161,11 +162,25 @@ async fn generate(router: &Router) -> StatusCode {
 
 /// [`generate`], for a request that names `model`.
 async fn generate_of(router: &Router, model: &str) -> StatusCode {
+    generate_by(router, None, model).await
+}
+
+/// [`generate`] for a request of `caller`.
+async fn generate_as(router: &Router, caller: Option<&RouteRequestMeta>) -> StatusCode {
+    generate_by(router, caller, MODEL).await
+}
+
+/// One `/generate` request of `caller` that names `model`.
+async fn generate_by(
+    router: &Router,
+    caller: Option<&RouteRequestMeta>,
+    model: &str,
+) -> StatusCode {
     let request: GenerateRequest =
         serde_json::from_value(serde_json::json!({ "text": "hello", "model": model }))
             .expect("a generate request");
     router
-        .route_typed_request(None, None, request, "/generate", model)
+        .route_typed_request(None, caller, request, "/generate", model)
         .await
         .status()
 }
@@ -173,6 +188,11 @@ async fn generate_of(router: &Router, model: &str) -> StatusCode {
 /// The status of one multipart transcription of [`MODEL`] through the
 /// gateway's regular HTTP router.
 async fn transcribe(router: &Router) -> StatusCode {
+    transcribe_as(router, "test-tenant").await
+}
+
+/// [`transcribe`] for a request of the caller `tenant`.
+async fn transcribe_as(router: &Router, tenant: &str) -> StatusCode {
     let body = TranscriptionRequest {
         model: MODEL.to_string(),
         ..Default::default()
@@ -182,7 +202,7 @@ async fn transcribe(router: &Router) -> StatusCode {
         file_name: "clip.wav".to_string(),
         content_type: Some("audio/wav".to_string()),
     };
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let tenant = TenantRequestMeta::new(TenantKey::new(tenant));
     router
         .route_audio_transcriptions(None, &tenant, &body, audio, MODEL)
         .await
@@ -996,6 +1016,141 @@ async fn a_gateway_under_a_controller_comes_to_run_the_spec_its_controller_pushe
     served.expect("the controller stops clean");
 }
 
+/// A spec whose first binding matches by `tenant`, with a binding behind it
+/// that takes every other request.
+fn matching_the_tenant(tenant: &str) -> String {
+    format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n- match: {{model: \"*\"}}\n  profile: default\n"
+    )
+}
+
+/// A pushed spec is checked over the table the start checks its own spec
+/// over (`RouterConfig::stage_table`). So a spec that matches by a tenant
+/// is taken from a push as a start takes it: this gateway states every
+/// request's tenant, and its registry reads the tenant of a request from
+/// then on. A spec that matches by a tenant key no request of this gateway
+/// resolves to is refused as a start refuses it, by the table's judge. The
+/// controller holds the gateway's words, and the spec before stands. The
+/// answer is one over the stock table and over a host's own.
+///
+/// A judge the host's table brought stays ahead of the gateway's: a pushed
+/// spec it refuses is refused in the host's words, and the gateway's own
+/// refusal stands behind it.
+///
+/// The controller here is the stock one: it takes such a spec from its
+/// file and pushes it.
+#[tokio::test]
+async fn a_pushed_spec_that_matches_by_a_caller_meets_the_starts_check() {
+    for own in [None, Some(StageRegistry::builtin())] {
+        a_push_meets_the_starts_check(own, false).await;
+    }
+    let judged = StageRegistry::builtin().judged_by(hosts_judge);
+    a_push_meets_the_starts_check(Some(judged), true).await;
+}
+
+/// A host's own judge: it refuses a spec that matches by the tenant
+/// `auth:held`, in words of its own.
+fn hosts_judge(spec: &PolicySpec) -> Result<(), SpecError> {
+    let held = |binding: &BindingSpec| binding.matcher.tenant.as_deref() == Some("auth:held");
+    match spec.bindings.iter().position(held) {
+        None => Ok(()),
+        Some(index) => Err(SpecError::BadField {
+            path: format!("bindings[{index}].match.tenant"),
+            value: "auth:held".to_owned(),
+            reason: "a tenant this host serves",
+        }),
+    }
+}
+
+/// The steps of the case above for a gateway started over `own`, the table
+/// a host handed it, or over the stock one. `judged` says that table holds
+/// [`hosts_judge`].
+async fn a_push_meets_the_starts_check(own: Option<StageRegistry>, judged: bool) {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), matching_the_tenant("auth:acme")).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            ..RouterConfig::default()
+        };
+        let start = AppContext::from_config_with_extensions(config, 60, None, None, None, own);
+        let app = Box::pin(start).await.expect("the gateway starts");
+        // What the registry states of a request of that tenant: nothing
+        // under the spec this gateway's flags mean, and the key's
+        // fingerprint once the pushed spec is read behind its apply.
+        let stated = || {
+            let meta = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+            let callers = app.policy_registry.callers();
+            callers.states(Stated::nothing(), None, Some(&meta)).tenant
+        };
+        until("the spec that matches by a tenant", || stated() != 0).await;
+        assert_eq!(stated(), fingerprint(b"auth:acme"));
+        let standing = in_force(&app);
+
+        // The tenant header is not trusted here, so no request resolves to
+        // a `header:` key: the judge of the gateway's table refuses the
+        // spec, and the controller holds its words.
+        std::fs::write(file.path(), matching_the_tenant("header:acme"))
+            .expect("the next spec is written");
+        let refusal = refusal_the_controller_holds(control).await;
+        assert_eq!(
+            refusal,
+            "bindings[0].match.tenant = header:acme is not a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`"
+        );
+        assert_eq!(in_force(&app), standing);
+
+        // A judge the host's table brought is asked ahead of the gateway's
+        // at a push too: the controller holds the host's words.
+        if judged {
+            std::fs::write(file.path(), matching_the_tenant("auth:held"))
+                .expect("the spec the host refuses is written");
+            let hosts = |acks: &[GatewayAckRow]| match acks {
+                [row] if !row.accepted && row.error.contains("auth:held") => {
+                    Some(row.error.clone())
+                }
+                _ => None,
+            };
+            let refusal = acks_the_controller_holds(control, "the host's refusal", hosts).await;
+            assert_eq!(
+                refusal,
+                "bindings[0].match.tenant = auth:held is not a tenant this host serves"
+            );
+            assert_eq!(in_force(&app), standing);
+        }
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
 /// A gateway that leaves its controller ends its session there. The
 /// controller lists the gateway's answer to its pushed spec while the
 /// gateway's session stands. The step the start's exit takes behind the
@@ -1481,31 +1636,37 @@ struct Placing {
 /// by the gateway's own placer or by the two halves around the route's
 /// wait, and says what the placement says of itself.
 async fn placing(app: &AppContext) -> Placing {
+    let placing = placing_stating(app, Stated::nothing()).await;
+    placing.expect("a worker for the model")
+}
+
+/// [`placing`] for a request that states `stated`: `None` where nobody
+/// places it.
+async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
     let (workers, policies) = (&app.worker_registry, &app.policy_registry);
     let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
-    let stated = Stated::nothing;
     let own = placement::OwnPlacer(policies.engine());
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let placed = match own.decider(policies) {
         placement::Decider::Here(own) => metrics::with_local_recorder(&recorder, || {
-            own.select_single(workers, policies, MODEL, pool, None, inputs, stated)
+            own.select_single(workers, policies, MODEL, pool, None, inputs, move || stated)
         }),
         placement::Decider::Controller(asking) => {
-            let ask = asking.ask(workers, MODEL, pool, None, &inputs, stated());
+            let ask = asking.ask(workers, MODEL, pool, None, &inputs, stated);
             let asked = ask.await;
             let place = || asked.place(workers, policies, MODEL, inputs);
             metrics::with_local_recorder(&recorder, place)
         }
     };
-    let tells_end = placed.expect("a worker for the model").tells_end();
+    let placed = placed.ok()?;
     let counted = recorder.handle().render();
     let mut selections = counted
         .lines()
         .filter(|line| line.starts_with("smg_worker_selection_total{"));
-    Placing {
+    Some(Placing {
         by_controller: selections.any(|line| line.contains("policy=\"controller\"")),
-        tells_end,
-    }
+        tells_end: placed.tells_end(),
+    })
 }
 
 /// Whether the controller's answer places one request of [`MODEL`]
@@ -2429,4 +2590,147 @@ async fn the_gateways_off_switch_reaches_a_followed_workers_breaker() {
     };
     let opened = Box::pin(opens_as_a_registered_workers(off)).await;
     assert_eq!(opened, None);
+}
+
+/// A spec whose one binding takes the requests of `tenant`: a request of
+/// any other caller is bound to nothing.
+pub(crate) fn binding_the_tenant_alone(tenant: &str) -> String {
+    format!(
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\nbindings:\n- match: {{tenant: \"{tenant}\"}}\n  profile: default\n"
+    )
+}
+
+/// A request the router streams through for the caller `tenant`, with the
+/// meta its tenant resolution leaves on a request: its status, or the
+/// request handed back for the buffered route.
+async fn streamed_as(router: &Router, tenant: &str) -> Result<StatusCode, Request<Body>> {
+    let body = r#"{"text":"hello"}"#;
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/generate")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len())
+        .body(Body::from(body))
+        .expect("a request");
+    let meta = RouteRequestMeta::new(TenantKey::new(tenant));
+    request.extensions_mut().insert(meta);
+    let streamed = router.route_streaming_request(request, "/generate", false);
+    streamed.await.map(|response| response.status())
+}
+
+/// A request the gateway asks its controller about states its caller, as
+/// one its own placer decides does. The controller's spec binds the tenant
+/// `auth:acme` alone, so a request is sent to the worker where that binding
+/// is found, and a request no binding takes is answered 501 or, streamed,
+/// handed back.
+///
+/// `answered` says who decides. A controller that serves finds the binding
+/// by the tenant the ask's frame states: its own answer places that
+/// tenant's request, and no other caller's. With the controller gone the
+/// ask finds no answer, and the gateway's own engine decides behind it by
+/// what the ask stated.
+async fn an_asked_request_states_its_caller(answered: bool) {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), binding_the_tenant_alone("auth:acme"))
+        .expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut stop = Some(stop);
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, sent) = counting_worker().await;
+        tell(&store, &holder, &url, Role::Single, MODEL);
+        // No body is kept for a retry, so a request with a length streams.
+        let settings = RouterConfig {
+            max_buffered_request_bytes: 0,
+            ..RouterConfig::default()
+        };
+        let app = gateway_of(settings, address, &url).await;
+        let router = Router::new(&app).await.expect("the HTTP router");
+        let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
+        let other = RouteRequestMeta::new(TenantKey::new("auth:other"));
+        let states = |caller: &RouteRequestMeta| {
+            let callers = app.policy_registry.callers();
+            callers.states(Stated::nothing(), None, Some(caller))
+        };
+        until("the spec that binds the tenant", || {
+            states(&acme).tenant != 0
+        })
+        .await;
+
+        if answered {
+            // The controller's own answer places the tenant's request, and
+            // no other caller's.
+            let theirs = async {
+                loop {
+                    let placing = placing_stating(&app, states(&acme)).await;
+                    if placing.is_some_and(|placing| placing.by_controller) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(WITHIN, theirs)
+                .await
+                .unwrap_or_else(|_| panic!("the controller never placed the tenant's request"));
+            assert!(placing_stating(&app, states(&other)).await.is_none());
+        } else if let Some(stop) = stop.take() {
+            stop.send(()).expect("the controller still serves");
+            until("the session's end", || !link(&app).stands()).await;
+        }
+        // Whoever decided, the binding takes its tenant's request alone.
+        assert!(placing_stating(&app, states(&acme)).await.is_some());
+        assert!(placing_stating(&app, states(&other)).await.is_none());
+
+        // The router's three requests that ask state their caller.
+        assert_eq!(generate_as(&router, Some(&acme)).await, StatusCode::OK);
+        for unbound in [Some(&other), None] {
+            let status = generate_as(&router, unbound).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        }
+        assert_eq!(
+            streamed_as(&router, "auth:acme").await.ok(),
+            Some(StatusCode::OK)
+        );
+        assert!(streamed_as(&router, "auth:other").await.is_err());
+        assert_eq!(transcribe_as(&router, "auth:acme").await, StatusCode::OK);
+        let unbound = transcribe_as(&router, "auth:other").await;
+        assert_eq!(unbound, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(sent.load(Ordering::SeqCst), 3);
+
+        if let Some(stop) = stop.take() {
+            stop.send(()).expect("the controller still serves");
+        }
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+#[tokio::test]
+async fn a_request_asked_of_a_controller_is_taken_by_the_binding_its_caller_names() {
+    Box::pin(an_asked_request_states_its_caller(true)).await;
+}
+
+#[tokio::test]
+async fn a_request_decided_behind_no_answer_is_taken_by_the_binding_its_caller_names() {
+    Box::pin(an_asked_request_states_its_caller(false)).await;
 }

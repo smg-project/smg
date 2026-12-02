@@ -8,11 +8,12 @@
 //! with the gateway's tenant header denied to it. No request path calls
 //! this module.
 //!
-//! The table of stages is made here too (`RouterConfig::hosted_stages`),
-//! with the gateway's three words: that it lends its ring to the engine,
-//! that it asks the engine by its placing calls alone, and that it holds a
-//! binding's requests to its labels. The settings are asked over that
-//! table, and the document is validated over it.
+//! The table of stages is made here too (`RouterConfig::stage_table`),
+//! with the gateway's words: it lends its ring to the engine, it asks the
+//! engine by its placing calls alone, it holds a binding's requests to its
+//! labels, it states a request's caller, and it judges a caller's match.
+//! The settings are asked over that table, and the document is validated
+//! over it.
 //!
 //! The routing settings are described twice: by this crate's configuration
 //! types, which the flags, the configuration file and the bindings fill, and
@@ -21,7 +22,7 @@
 //! no `..`, so a setting added to one of them does not build until the map
 //! carries it.
 
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::collections::BTreeMap;
 
 use smg_grand_central::{
     document::{
@@ -37,7 +38,23 @@ use super::{
     CacheIndexKind, GroupedDpSticky, ManualAssignmentMode, PdPairingMode, PolicyConfig,
     PowerOfTwoLoadMetric, RouterConfig, RoutingKeyOverrideConfig, RoutingMode,
 };
-use crate::policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY;
+use crate::{
+    middleware::scheduler::Class,
+    policies::cost::DEFAULT_POLICY as DEFAULT_SELECTION_POLICY,
+    tenant::{is_canonical_serving_tenant_key, is_header_tenant_key},
+};
+
+/// Why a `match.tenant` that is no tenant key is refused: the four forms
+/// the gateway's own check resolves a request to.
+const NO_TENANT_KEY: &str = "a tenant key of this gateway: `auth:` and an authenticated caller's id, `header:` and the trusted tenant header's value, `ip:` and an address, or `anonymous`";
+/// Why a `header:` key is refused while the tenant header is not trusted.
+const HEADER_KEY_UNTRUSTED: &str = "a key any request resolves to while tenant_resolution.trust_tenant_header is off: trust the header, or name an `auth:` key, an `ip:` key or `anonymous`";
+/// Why a `match.priority` is refused while the priority scheduler is off.
+const PRIORITY_WITH_NO_SCHEDULER: &str = "a band any request is in while priority_scheduler_enabled is off: a request has a class under the priority scheduler alone";
+/// Why a `match.priority` whose range holds no class's band is refused:
+/// the four bands, by the numbers the plugin contract names.
+const NO_BAND_IN_RANGE: &str =
+    "a range that holds a class's band: bulk is -100, default 0, interactive 100 and system 200";
 
 /// The overload veto's two words a gateway reads once for its process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +75,7 @@ impl RouterConfig {
     /// [`RoutingSettings::policy_document`].
     ///
     /// The settings are asked as a gateway's own process says them: over
-    /// its stock table of stages (`Self::stock_stages`), which says that
+    /// its stock table of stages ([`Self::stage_table`]), which says that
     /// the gateway lends its ring. A prefix ring then stands beside any
     /// block size. A standalone controller keeps its own ring and counts
     /// it in blocks: its check refuses a ring whose depth holds no whole
@@ -66,7 +83,7 @@ impl RouterConfig {
     /// none.
     pub fn policy_document(&self) -> Result<PolicySpec, RoutingSettingsError> {
         self.routing_settings()
-            .policy_document_in(Self::stock_stages())
+            .policy_document_in(&self.stage_table(None))
     }
 
     /// The policy document this configuration says, with a policy of its
@@ -85,7 +102,7 @@ impl RouterConfig {
         labels: &BTreeMap<String, String>,
     ) -> Result<PolicySpec, RoutingSettingsError> {
         self.routing_settings()
-            .policy_document_with_labels_in(labels, Self::stock_stages())
+            .policy_document_with_labels_in(labels, &self.stage_table(None))
     }
 
     /// The document this gateway runs. Without a supplied document, it is
@@ -94,11 +111,11 @@ impl RouterConfig {
     /// configuration's document for this mode. A conflict names the first
     /// difference and the two values.
     pub fn policy_document_in_force(&self) -> Result<PolicySpec, RoutingSettingsError> {
-        self.policy_document_in_force_over(Self::stock_stages())
+        self.policy_document_in_force_over(&self.stage_table(None))
     }
 
     /// [`Self::policy_document_in_force`] with the settings asked over
-    /// `stages`, a table of [`Self::hosted_stages`]. The start asks over
+    /// `stages`, a table of [`Self::stage_table`]. The start asks over
     /// the table it validates the document over, so the settings' planner
     /// and the check read one table.
     pub(crate) fn policy_document_in_force_over(
@@ -264,7 +281,6 @@ impl RouterConfig {
         Ok(Some(OverloadWords { protection, shed }))
     }
 
-    /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
     /// one, with the gateway's three words: that it lends its ring
     /// ([`StageRegistry::lending_rings`]), that it asks the engine by its
@@ -295,12 +311,9 @@ impl RouterConfig {
     /// typed request, a retry, a streamed body under its fleet's one
     /// model, a request under a controller, a realtime session's set-up.
     ///
-    /// Every table this process checks a document over is made here: the
-    /// start's, the one the maker of later specs keeps and the one the
-    /// launcher's print reads. The routing settings are asked over the
-    /// same table, so the planner and the check read the same words. The
-    /// test harness makes the table a test lends here too, as the start
-    /// makes a host's.
+    /// The table this gateway checks a document over is
+    /// [`Self::stage_table`]'s, which says these three words first. This
+    /// form is kept, with its answer, for a caller outside this package.
     pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
         own.unwrap_or_else(StageRegistry::builtin)
             .lending_rings()
@@ -308,11 +321,43 @@ impl RouterConfig {
             .holding_labels()
     }
 
-    /// The stock table as [`Self::hosted_stages`] makes it, built once for
-    /// the process: the table of a gateway whose host handed in none.
-    pub(crate) fn stock_stages() -> &'static StageRegistry {
-        static STOCK: LazyLock<StageRegistry> = LazyLock::new(|| RouterConfig::hosted_stages(None));
-        &STOCK
+    /// The table of stages this gateway checks a policy document over:
+    /// `own`, the table a build of the host's own handed in, or the stock
+    /// one, with the gateway's five words. It lends its ring, asks the
+    /// engine by its placing calls alone and holds a binding's requests to
+    /// its labels ([`Self::hosted_stages`]), it states a request's caller,
+    /// and it judges a caller's match.
+    ///
+    /// The gateway states every request's tenant, the key its own check of
+    /// the caller resolves ([`StageRegistry::stating_tenants`]). It states
+    /// a request's priority band where the priority scheduler is on, and
+    /// under no other configuration: a request has a class there alone
+    /// ([`StageRegistry::stating_priorities`]). A document's `match.tenant`,
+    /// its `match.priority` and a canary's `tenants` are checked over the
+    /// two.
+    ///
+    /// The table's judge refuses a binding that matches by a caller no
+    /// request of this gateway has, ahead of the document's own check
+    /// (`callers_matched`). It rides the table, so it is asked at every
+    /// check over it. A judge that `own` brought stays and is asked first,
+    /// and the gateway's behind it ([`StageRegistry::judged_also_by`]).
+    ///
+    /// Every table this process checks a document over is made here: the
+    /// start's, the one the maker of later specs keeps, the one a
+    /// controller's pushed spec is checked over and the one the launcher's
+    /// print reads. The routing settings are asked over the same table, so
+    /// the planner and the check read the same words. The test harness
+    /// makes the table a test lends here too, under the default settings.
+    pub fn stage_table(&self, own: Option<StageRegistry>) -> StageRegistry {
+        let trusted = self.tenant_resolution.trust_tenant_header;
+        let scheduler = self.priority_scheduler_enabled;
+        let stages = Self::hosted_stages(own).stating_tenants();
+        let stages = if scheduler {
+            stages.stating_priorities()
+        } else {
+            stages
+        };
+        stages.judged_also_by(move |document| Self::callers_matched(document, trusted, scheduler))
     }
 
     /// Validates the document over `stages`, with the gateway's own
@@ -328,6 +373,11 @@ impl RouterConfig {
     /// shadow of a single request's binding whose phase list is not empty
     /// and leaves out `single` would load and never run, and it is refused
     /// as not in this build ([`PolicySpec::shadows_run`]).
+    ///
+    /// Over a table of [`Self::stage_table`] a binding that matches by a
+    /// caller no request of this gateway has, or whose canary lists such a
+    /// tenant, is refused ahead of the document's own check, by the
+    /// field's path, its value and the reason: the table's judge says so.
     pub fn hosted_policy(
         &self,
         document: &PolicySpec,
@@ -336,6 +386,66 @@ impl RouterConfig {
         let applied = AppliedSpec::validate_in(document, stages, &self.denied_view_headers())?;
         document.shadows_run()?;
         Ok(applied)
+    }
+
+    /// Refuses a binding that would be taken and take no request, because
+    /// no request of this gateway has the caller it names: the judge of
+    /// this gateway's table ([`Self::stage_table`]), under its two
+    /// settings. `trusted` says the tenant header is trusted, `scheduler`
+    /// that the priority scheduler is on.
+    ///
+    /// - A `match.tenant` that is none of the four forms of a tenant key
+    ///   ([`is_canonical_serving_tenant_key`]).
+    /// - A `header:` key while the tenant header is not trusted: the rate
+    ///   limit's own rule for a key of its file ([`is_header_tenant_key`]).
+    /// - A `match.priority` while the priority scheduler is off.
+    /// - A `match.priority` whose range holds none of the four classes'
+    ///   bands ([`Class::band`]). A range whose `min` is above its `max`
+    ///   is left to the document's own check, which names the bound.
+    ///
+    /// Each tenant a binding's canary lists (`canary.tenants`) is held to
+    /// the two rules of a `match.tenant`, by its own path: the canary
+    /// would take no request of a tenant no request resolves to.
+    fn callers_matched(
+        document: &PolicySpec,
+        trusted: bool,
+        scheduler: bool,
+    ) -> Result<(), SpecError> {
+        let refused = |index: usize, field: &str, value: String, reason| SpecError::BadField {
+            path: format!("bindings[{index}].{field}"),
+            value,
+            reason,
+        };
+        for (index, binding) in document.bindings.iter().enumerate() {
+            let matcher = &binding.matcher;
+            let matched = matcher.tenant.iter().map(|id| ("match.tenant", id));
+            let canary = binding.canary.iter().flat_map(|canary| &canary.tenants);
+            for (field, tenant) in matched.chain(canary.map(|id| ("canary.tenants", id))) {
+                let reason = if !is_canonical_serving_tenant_key(tenant) {
+                    NO_TENANT_KEY
+                } else if is_header_tenant_key(tenant) && !trusted {
+                    HEADER_KEY_UNTRUSTED
+                } else {
+                    continue;
+                };
+                return Err(refused(index, field, tenant.clone(), reason));
+            }
+            let Some(bounds) = &matcher.priority else {
+                continue;
+            };
+            let range = bounds.min.unwrap_or(i32::MIN)..=bounds.max.unwrap_or(i32::MAX);
+            let holds = |class: &Class| range.contains(&class.band());
+            let reason = if !scheduler {
+                PRIORITY_WITH_NO_SCHEDULER
+            } else if !range.is_empty() && !Class::ALL.iter().any(holds) {
+                NO_BAND_IN_RANGE
+            } else {
+                continue;
+            };
+            let value = serde_json::to_string(bounds).unwrap_or_default();
+            return Err(refused(index, "match.priority", value, reason));
+        }
+        Ok(())
     }
 
     /// The checked spec this gateway hosts with a set of labels, numbered
@@ -586,6 +696,10 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
         },
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/policy_document/callers.rs"]
+mod callers;
 
 #[cfg(test)]
 mod tests {
@@ -1711,7 +1825,7 @@ mod tests {
     /// credit too, under the tree index and beside a hash index. So is a
     /// main prefix ring of any depth and over any boundary, which the stock
     /// check holds to the view's blocks: the gateway lends its ring, and
-    /// its own table of stages says so (`RouterConfig::hosted_stages`).
+    /// its own table of stages says so (`RouterConfig::stage_table`).
     /// The validator takes each configuration, and the document is checked
     /// as the start checks it, over that table. Under a main policy the
     /// check refused, the document would be the mode's three sides alone.
@@ -1805,7 +1919,7 @@ mod tests {
             let document = config
                 .policy_document_in_force()
                 .expect("the settings' document");
-            let hosted = config.hosted_policy(&document, RouterConfig::stock_stages());
+            let hosted = config.hosted_policy(&document, &config.stage_table(None));
             assert!(hosted.is_ok(), "{row}: {:?}", hosted.err());
             assert_eq!(document.bindings.len(), bindings, "{row}");
         }
@@ -1975,7 +2089,7 @@ mod tests {
         binding.matcher.labels.push("tier=gold".to_owned());
 
         let config = RouterConfig::default();
-        let stock = RouterConfig::stock_stages();
+        let stock = &config.stage_table(None);
         assert!(config.hosted_policy(&document, stock).is_ok());
         let own = RouterConfig::hosted_stages(Some(StageRegistry::builtin()));
         assert!(config.hosted_policy(&document, &own).is_ok());

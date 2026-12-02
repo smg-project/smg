@@ -426,4 +426,4 @@ bindings:
 bindings[0].match.tenant: the tenant matcher is not in this build
 ```
 
-The second refusal is the validator's over a catalog whose host does not state a request's tenant. The SMG gateway is such a host. The standalone service states the tenant and takes this spec: see [the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band).
+The second refusal is the validator's over a catalog whose host does not state a request's tenant. The standalone service states the tenant and takes this spec. An SMG gateway states it too, and refuses `acme` as none of its tenant keys: see [the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band).

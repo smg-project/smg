@@ -3,7 +3,7 @@
 //! binding the request resolves to decides it and names its kept record.
 
 use super::*;
-use crate::engine::framework::InTheWay;
+use crate::engine::{framework::InTheWay, view::fingerprint};
 
 mod sessions;
 
@@ -70,9 +70,10 @@ fn a_request_is_placed_by_the_binding_its_prompt_size_names() {
 
 /// A request is placed by the binding its tenant, its priority band or a
 /// header of it names, as its host states each one: the tenant by its
-/// text, the band by its number, and the header among the request's own.
-/// A request that states none of the three falls to the last binding. The
-/// host is one that states a tenant and a band.
+/// text, or by its fingerprint where the host holds that alone, the band
+/// by its number, and the header among the request's own. A request that
+/// states none of the three falls to the last binding. The host is one
+/// that states a tenant and a band.
 #[test]
 fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
@@ -118,6 +119,23 @@ fn a_request_is_placed_by_the_binding_its_tenant_band_or_header_names() {
     assert_eq!(placed(None, 10, &(), "band-10"), ("reserved", Some(2)));
     assert_eq!(placed(None, 9, &(), "band-9"), ("shared", Some(3)));
     assert_eq!(placed(None, 0, &(), "plain"), ("shared", Some(3)));
+
+    // A host that holds a tenant's fingerprint alone states that: the
+    // tenant's binding takes the request as it takes the text, and another
+    // fingerprint is not its. Where a request states both, the text is the
+    // one read.
+    let by_hash = |tenant: Option<&str>, tenant_hash: u64| {
+        let request = PlaceRequest {
+            tenant,
+            tenant_hash,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine.place(&request).expect("a placement").profile
+    };
+    let acme = fingerprint(b"acme");
+    assert_eq!(by_hash(None, acme), "reserved");
+    assert_eq!(by_hash(None, acme ^ 1), "shared");
+    assert_eq!(by_hash(Some("other"), acme), "shared");
 }
 
 /// One profile of a document that matches by a fact of the request may

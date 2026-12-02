@@ -33,8 +33,9 @@ use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
 /// where it asks the decode again and where it retries the request.
 ///
 /// Further facts add their fields: a host makes the record by
-/// [`Self::of_limit`] or [`Self::nothing`], since no literal of it builds
-/// outside this crate.
+/// [`Self::of_limit`] or [`Self::nothing`], and adds the request's caller
+/// by [`Self::of_caller`], since no literal of it builds outside this
+/// crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stated {
@@ -42,6 +43,12 @@ pub struct Stated {
     /// the limit: one answer's, whatever the request's count of samples or
     /// prompts. Zero states none.
     pub max_output_tokens: u32,
+    /// The request's priority band. A request of no class is in band zero.
+    pub priority: i32,
+    /// The fingerprint of the request's tenant, as the host's own check of
+    /// the caller resolved it: [`fingerprint`](crate::engine::fingerprint)
+    /// of the tenant's id. Zero states none.
+    pub tenant: u64,
 }
 
 impl Stated {
@@ -57,7 +64,36 @@ impl Stated {
     pub fn of_limit(limit: Option<u32>) -> Self {
         Self {
             max_output_tokens: limit.unwrap_or(0),
+            ..Self::default()
         }
+    }
+
+    /// The same record for a request of the tenant whose fingerprint is
+    /// `tenant` (zero: of none), in the priority band `priority`. A host
+    /// whose catalog says it states the two facts
+    /// ([`StageRegistry::stating_tenants`](crate::stages::StageRegistry::stating_tenants),
+    /// [`StageRegistry::stating_priorities`](crate::stages::StageRegistry::stating_priorities))
+    /// hands them on with its request
+    /// ([`PlaceRequest::tenant_hash`](crate::engine::PlaceRequest::tenant_hash),
+    /// [`PlaceRequest::priority`](crate::engine::PlaceRequest::priority)).
+    #[inline]
+    #[must_use]
+    pub fn of_caller(mut self, tenant: u64, priority: i32) -> Self {
+        self.tenant = tenant;
+        self.priority = priority;
+        self
+    }
+
+    /// The same record under the limit `limit`, where it is one: a route
+    /// that reads a request's limit apart from its caller states the two
+    /// together. `None` keeps the record's own limit.
+    #[inline]
+    #[must_use]
+    pub fn limited(mut self, limit: Option<u32>) -> Self {
+        if let Some(limit) = limit {
+            self.max_output_tokens = limit;
+        }
+        self
     }
 }
 
