@@ -65,7 +65,7 @@ use crate::routers::{
     grpc::{
         backend_client::{
             backend_client_if_initialized, send_sglang_encode_rpc, send_tokenspeed_encode_frame,
-            send_tokenspeed_encode_rpc, BackendClient,
+            send_tokenspeed_encode_rpc, BackendClient, EncodeDispatchFailure,
         },
         client::GrpcClient,
         context::{ClientSelection, EncodeOutputs, RequestContext, RequestType, WorkerSelection},
@@ -833,7 +833,7 @@ pub(crate) struct PreparedInputPart {
 
 impl PreparedInputPart {
     /// Dispatch the part to its assigned encoder worker while holding its load guard.
-    async fn dispatch(self, timeout: Duration) -> Result<(), String> {
+    async fn dispatch(self, timeout: Duration) -> Result<(), EncodeDispatchFailure> {
         send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout).await
     }
 }
@@ -853,7 +853,7 @@ impl PreparedInputJob {
     }
 
     /// Send all modality/chunk encode parts concurrently to their assigned SGLang encoders.
-    pub(crate) async fn dispatch(mut self) -> Result<(), String> {
+    pub(crate) async fn dispatch(mut self) -> Result<(), EncodeDispatchFailure> {
         let timeout = self.timeout;
         if self.parts.len() == 1 {
             if let Some(part) = self.parts.pop() {

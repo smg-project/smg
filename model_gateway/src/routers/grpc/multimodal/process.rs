@@ -106,6 +106,25 @@ struct Timings {
     token_expand_ms: f64,
 }
 
+/// Typed wrapper preserving [`TransformError`] through preprocessing context
+/// messages so worker-side error classification can distinguish client-side
+/// media/shape refusals from internal allocator/budget failures.
+#[derive(Debug, thiserror::Error)]
+#[error("{stage}: {source}")]
+pub(crate) struct PreprocessingError {
+    stage: &'static str,
+    #[source]
+    source: TransformError,
+}
+
+impl PreprocessingError {
+    /// Wrap a [`TransformError`] with the preprocessing stage label while
+    /// preserving the typed source in the error chain.
+    pub(crate) fn new(stage: &'static str, source: TransformError) -> Self {
+        Self { stage, source }
+    }
+}
+
 /// The refusal of an image whose size the processor's own size rule
 /// refuses, found on its header before any decode: the request's own media,
 /// refused as sent on both pipelines (a 400 under the media stage's code;
@@ -1024,7 +1043,7 @@ async fn preprocess_batch(
                 .ok_or_else(|| anyhow::anyhow!("Model did not provide an audio processor"))?;
             processor
                 .preprocess(&audios)
-                .map_err(|e| anyhow::anyhow!("Audio preprocessing failed: {e}"))
+                .map_err(|e| PreprocessingError::new("Audio preprocessing failed", e).into())
         }
     })
     .await
@@ -1080,11 +1099,13 @@ fn preprocess_clip(
         .map_err(video_preprocessing_error)
 }
 
+/// Convert a video [`TransformError`] into an `anyhow::Error` while preserving
+/// the typed error in the chain for worker-side classification.
 fn video_preprocessing_error(error: TransformError) -> anyhow::Error {
     if matches!(error, TransformError::CpuBudgetExhausted(_)) {
         error.into()
     } else {
-        anyhow::anyhow!("Video preprocessing failed: {error}")
+        PreprocessingError::new("Video preprocessing failed", error).into()
     }
 }
 
@@ -1256,7 +1277,7 @@ fn preprocess_images(
     wire_dtype
         .and_then(|dtype| processor.preprocess_wire(images, dtype))
         .unwrap_or_else(|| processor.preprocess(images))
-        .map_err(|e| anyhow::anyhow!("Image preprocessing failed: {e}"))
+        .map_err(|e| PreprocessingError::new("Image preprocessing failed", e).into())
 }
 
 struct ModalityExpansion<'a> {

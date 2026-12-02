@@ -1309,3 +1309,47 @@ async fn admit_takes_a_part_of_two_under_an_image_bound_of_one() {
         tonic::Code::InvalidArgument
     );
 }
+
+/// A preprocessing failure publishes the typed gRPC status (including media
+/// fault/code trailers) to the caller and still sends `forget` to wake early
+/// prefill waiters, leaving admission state clean.
+#[tokio::test]
+async fn preprocessing_media_fault_preserves_trailers_and_notifies_forget() {
+    let processor: EncoderProcessor = Arc::new(|_, _, _| {
+        Box::pin(async {
+            let status = smg_grpc_client::stamp_media_code(
+                smg_grpc_client::WorkerMediaFault::Client.stamp(Status::invalid_argument(
+                    "Video preprocessing failed: expected aspect ratio < 200:1",
+                )),
+                "invalid_multimodal_request",
+            );
+            Err(status)
+        })
+    });
+    let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
+    h.mark_ready().await;
+
+    let err = h
+        .runtime
+        .encode(encode_request("mm-fault-1"), Duration::from_secs(5))
+        .await
+        .expect_err("preprocessing media fault must fail encode");
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    assert!(
+        err.message().contains("expected aspect ratio < 200:1"),
+        "{err:?}"
+    );
+    assert_eq!(
+        smg_grpc_client::WorkerMediaFault::from_status(&err),
+        Some(smg_grpc_client::WorkerMediaFault::Client)
+    );
+    assert_eq!(
+        smg_grpc_client::media_code(&err),
+        Some("invalid_multimodal_request")
+    );
+
+    let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    assert_eq!(cmd["operation"], "forget");
+    assert_eq!(cmd["rid"], "mm-fault-1");
+    assert_eq!(h.runtime.loads(), (0, 0));
+}
