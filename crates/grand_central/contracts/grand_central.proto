@@ -1325,6 +1325,14 @@ message DeregisterWorkerRequest {
 // Redacted by default: URLs lose credentials, session keys and header values
 // are fingerprinted, plugin state dumps hash identifiers. A standby is
 // restored on its Replicate stream (ReplicationSnapshot), never by this call.
+//
+// A standby that is synced with its leader's log answers three slices:
+// SLICE_WORKERS and SLICE_SPEC, its leader's as the log told them, and
+// SLICE_KV_INDEX, its own. A request that names SLICE_HEALTH, SLICE_LOADS,
+// SLICE_LEASES or SLICE_GATEWAYS is refused whole, UNAVAILABLE with the
+// NotLeader that names the leader: the four are the leader's own state,
+// which no entry of the log carries. A standby that is not synced refuses
+// every request so.
 message SnapshotRequest {
   enum Slice {
     SLICE_UNSPECIFIED = 0;
@@ -1360,10 +1368,12 @@ message SnapshotRequest {
 }
 
 message Snapshot {
-  // The leader's term at the snapshot (the fencing floor), not the write term
-  // of any position: that is `replication_term`.
+  // The term of the replica that answers, at the snapshot: the one it leads
+  // (the fencing floor), or on a standby the one its log follows. Not the
+  // write term of any position: that is `replication_term`.
   uint64 term = 1;
   uint64 generation = 2;
+  // The replica that answers: the leader, or a standby.
   string controller_id = 3;
   repeated WorkerRow workers = 4;
   repeated HealthRow health = 5;
@@ -1519,11 +1529,12 @@ message PluginState {
   bool state_truncated = 9;
 }
 
-// The leader's cache index, summed: the indexes its workers' cache events
-// write, one a model. With `models`, the indexes of the models named. A
-// worker row writes the index of its first model alone, so the worker rows
-// told for a model can outnumber `workers`. The leader's own state: no
-// entry of the log carries a block. This slice never sets `truncated`.
+// The cache index of the replica that answers, summed: the indexes its
+// workers' cache events write, one a model. With `models`, the indexes of
+// the models named. A worker row writes the index of its first model alone,
+// so the worker rows told for a model can outnumber `workers`. Each
+// replica's own state, a standby's too: its own streams write its index,
+// and no entry of the log carries a block. This slice never sets `truncated`.
 // The five counts are read a row at a time: they are not one instant's.
 message KvIndexSummary {
   // The blocks the rows told hold. A block two rows hold counts twice.

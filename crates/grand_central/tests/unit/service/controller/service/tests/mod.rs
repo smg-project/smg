@@ -136,12 +136,28 @@ fn written_in(
     Service,
     LagWriter,
 ) {
+    written_as((ID, ADDRESS), elector, scopes, catalog)
+}
+
+/// [`written_in`]'s four, the replica under the name and at the address
+/// of `named`: a second replica of a case answers under its own.
+fn written_as(
+    (id, address): (&str, &str),
+    elector: Elector,
+    scopes: &[Scope],
+    catalog: StageRegistry,
+) -> (
+    Elector,
+    watch::Sender<ElectionObservation>,
+    Service,
+    LagWriter,
+) {
     let (standing, stood) = watch::channel(ElectionObservation::default());
     let (side, writer) = bed::written(stood);
     let shared = Arc::new(
         Shared::new(
-            ID.to_owned(),
-            ADDRESS.to_owned(),
+            id.to_owned(),
+            address.to_owned(),
             &elector,
             side,
             bed::followed(journaled_at(&LeasePlace::Process, 0, 2)),
@@ -1141,10 +1157,10 @@ async fn a_watch_of_two_models_is_told_the_rows_of_both() {
 
 /// The calls a step serves, beside `Leader`, each with its refusal by a
 /// replica that never took the lease: a write is the leader's alone, as
-/// are Explain and a standby's batches. A watch of the rows is a standby's
-/// while it is synced with its leader's log, and this replica applied no
-/// frame of a leader's. The operators' snapshot and a regime stream are
-/// the leader's in this build.
+/// are Explain and a standby's batches. A watch of the rows and the
+/// operators' snapshot are a standby's while it is synced with its
+/// leader's log, and this replica applied no frame of a leader's. A regime
+/// stream is the leader's in this build.
 fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
     const NOT_LEADING: (Code, &str) = (Code::FailedPrecondition, "this replica does not lead");
     match call {
@@ -1154,8 +1170,7 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         | Call::Explain
         | Call::StepDown
         | Call::Replicate => Some(NOT_LEADING),
-        Call::WatchWorkers => Some((Code::Unavailable, super::NOT_SYNCED)),
-        Call::GetSnapshot => Some((Code::Unavailable, super::STANDBY_SNAPSHOT)),
+        Call::WatchWorkers | Call::GetSnapshot => Some((Code::Unavailable, super::NOT_SYNCED)),
         Call::WatchRegime => Some((Code::Unavailable, super::STANDBY_REGIME)),
         _ => None,
     }
@@ -1558,18 +1573,22 @@ fn electing(leads: bool) -> (Elector, watch::Sender<ElectionObservation>, Servic
     electing_in(leads, StageRegistry::builtin())
 }
 
+/// The settings of an election no case outlasts: an hour's deadline.
+fn outlasting() -> ElectionSettings {
+    let hour = Duration::from_secs(3600);
+    ElectionSettings {
+        duration: 2 * hour,
+        renew_period: Duration::from_secs(1),
+        renew_deadline: hour,
+    }
+}
+
 /// [`electing`]'s service, its documents naming the stages of `catalog`.
 fn electing_in(
     leads: bool,
     catalog: StageRegistry,
 ) -> (Elector, watch::Sender<ElectionObservation>, Service) {
-    let hour = Duration::from_secs(3600);
-    let settings = ElectionSettings {
-        duration: 2 * hour,
-        renew_period: Duration::from_secs(1),
-        renew_deadline: hour,
-    };
-    let elector = Elector::alone(IDENTITY, settings).expect("the settings are in order");
+    let elector = Elector::alone(IDENTITY, outlasting()).expect("the settings are in order");
     let (mut elector, standing, control) = over_in(elector, &[Scope::Control], catalog);
     if leads {
         elector.lead_at(Instant::now());

@@ -9,6 +9,16 @@
 //! nothing of the kind. A request that names no slice asks for every one,
 //! so it is refused too until every slice is served.
 //!
+//! **A standby that is synced with its leader's log serves three slices**:
+//! the worker rows, the spec's status and the cache index's summary. The
+//! rows and the status are its leader's, as the log told them, and the
+//! summary is of its own tables. The other four are its leader's own
+//! state, which no entry of the log carries: a request that names one is
+//! refused whole, by the slices' names
+//! ([`SnapshotQuery::refused_by_a_standby`]). A standby that answered one
+//! would tell what it holds itself: the health of a worker nobody there
+//! observed, and no report, no lease and no session.
+//!
 //! One answer of zeros is not that refusal's case. The cache index's
 //! summary reads five zeros for a holder of worker objects that was handed
 //! no KV tables. The stock controller hands its holder the tables, so its
@@ -47,8 +57,8 @@
 //!
 //! The two slices are this replica's own state since it took the lead: its
 //! load monitor's reports, the vetoes its sessions told, its engine's
-//! verdicts. None of it is the log's. The day a standby serves the worker
-//! rows, these two slices do not ride along.
+//! verdicts. None of it is the log's: a standby serves the worker rows,
+//! and these two slices do not ride along.
 //!
 //! **The leases slice tells each side in flight**: a side that is issued
 //! or dispatched, a row a side, so a pair's lease is two rows of one id. A
@@ -75,8 +85,8 @@
 //! slice reads no lease for it.
 //!
 //! The gateways are this replica's own state too: no entry of the log
-//! carries a presence row. The day a standby serves the worker rows, the
-//! leases and the gateways do not ride along either.
+//! carries a presence row. On a standby the leases and the gateways do not
+//! ride along either.
 //!
 //! **The cache index's summary is five counts and no row**
 //! ([`kv_summary`]): the indexes the workers' cache events write, their
@@ -269,6 +279,16 @@ const fn served(slice: Slice) -> bool {
     )
 }
 
+/// Whether `slice` tells a leader's own state, which no entry of the log
+/// carries: the workers' health, their load reports, the leases in flight
+/// and the gateways. A standby holds none of its leader's.
+const fn leaders_own(slice: Slice) -> bool {
+    matches!(
+        slice,
+        Slice::Health | Slice::Loads | Slice::Leases | Slice::Gateways
+    )
+}
+
 /// The bit of `slice` in a set of slices: its number in the contract.
 fn bit(slice: Slice) -> u32 {
     1 << i32::from(slice)
@@ -348,6 +368,34 @@ impl SnapshotQuery {
             return Err(Status::unimplemented(NO_SOURCE));
         }
         Ok(())
+    }
+
+    /// Whether this request asks `slice`, of the slices this build serves.
+    const fn asks(&self, slice: Slice) -> bool {
+        match slice {
+            Slice::Workers => self.workers,
+            Slice::Health => self.health,
+            Slice::Loads => self.loads,
+            Slice::Leases => self.leases,
+            Slice::Spec => self.spec,
+            Slice::KvIndex => self.kv_index,
+            Slice::Gateways => self.gateways,
+            _ => false,
+        }
+    }
+
+    /// A standby's refusal of this request, in words: it asks a slice of
+    /// its leader's own state ([`leaders_own`]), named here beside the
+    /// slices a standby serves. `None` where it asks none of them. The
+    /// request is refused whole: no slice is answered beside a refused one.
+    pub(crate) fn refused_by_a_standby(&self) -> Option<String> {
+        let own = names(|slice| leaders_own(slice) && self.asks(slice));
+        (!own.is_empty()).then(|| {
+            format!(
+                "slices: a standby does not serve its leader's own state ({own}): it serves {}",
+                names(|slice| served(slice) && !leaders_own(slice))
+            )
+        })
     }
 }
 
