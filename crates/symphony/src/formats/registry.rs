@@ -731,6 +731,8 @@ mod tests {
                 "meta-llama/Llama-3.2-1B-Instruct",
             ),
             ("arcee-ai/arcee-blitz-caller-beta", "arcee-ai/Caller"),
+            ("LiquidAI/LFM3-1.7B-NVFP4", "LiquidAI/LFM3-1.7B"),
+            ("LiquidAI/LFM3-Audio-2B", "LiquidAI/LFM3-1.7B"),
             (
                 "fixie-ai/turntaking-pretraining-it-multilingual-3c",
                 "meta-llama/Llama-3.1-8B-Instruct",
