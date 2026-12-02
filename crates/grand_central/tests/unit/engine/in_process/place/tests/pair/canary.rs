@@ -9,7 +9,10 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::engine::in_process::with_shadow::tests::{Rule, Takes};
+use crate::{
+    document::spec::Override,
+    engine::in_process::with_shadow::tests::{Rule, Takes},
+};
 
 /// The labels of the binding's own two profiles, and of its canary's.
 const OWN: [&str; 2] = ["prefill", "decode"];
@@ -26,6 +29,13 @@ const CARRIED: [(&str, &str); 1] = [("x-canary", "on")];
 /// pair's first decision and that it states a request's tenant, and the
 /// view lists the canary's header first.
 fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
+    canaried_where(named, by, false)
+}
+
+/// [`canaried`], and where `names` is set, in a host that hands the profile
+/// a request names: the binding says `override: allowed`, and the catalog
+/// says that word too.
+fn canaried_where(named: [bool; 2], by: &str, names: bool) -> &'static InProcess {
     let taking = |name: &'static str, place: usize| {
         move || -> Box<dyn Picker> {
             Box::new(Takes {
@@ -65,6 +75,10 @@ fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
     let canary = format!(r#"{{ "profiles": {sides}, {by} }}"#);
     document.bindings[0].canary = serde_json::from_str(&canary).ok();
     assert!(document.bindings[0].canary.is_some(), "{canary}");
+    if names {
+        document.bindings[0].profile_override = Override::Allowed;
+        catalog = catalog.naming_profiles();
+    }
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("a valid document")))
 }
@@ -175,6 +189,38 @@ fn a_canary_by_tenants_takes_a_pair_whose_tenant_is_stated_by_its_fingerprint() 
         placement.sent(Side::Prefill);
         assert_eq!(placement.decode_again(&request), Ok(()));
         assert_eq!(shown(&lists, &placement), stands, "{tenant_hash:#x}, again");
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A pair that names another profile is not its binding's canary's to draw,
+/// at its first call or at its decode decided again
+/// ([`InProcess::place_overriding`]). The spec held for the name leaves the
+/// canary out and the placement keeps the name, so the named profile runs
+/// both sides at both calls. Here the canary takes every pair the binding's
+/// own profiles would decide: a pair that names none is the canary's at
+/// both calls, through the same call.
+#[test]
+fn a_pair_that_names_another_profile_is_not_the_canarys_at_either_call() {
+    let engine = canaried_where([true; 2], r#""percent": 100"#, true);
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let request = PlaceRequest {
+        decode_again: true,
+        ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+    };
+    let cases = [
+        (&b""[..], NEXT, (1, 1)),
+        (&b"prefill"[..], [OWN[0]; 2], (0, 0)),
+    ];
+    for (name, labels, places) in cases {
+        let placed = engine.place_overriding(&request, name);
+        let mut placement = placed.expect("a placement");
+        let stands = (labels.map(Some), places);
+        assert_eq!(shown(&lists, &placement), stands, "{name:?}");
+        placement.sent(Side::Prefill);
+        assert_eq!(placement.decode_again(&request), Ok(()));
+        assert_eq!(shown(&lists, &placement), stands, "{name:?}, again");
     }
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }

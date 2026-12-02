@@ -28,13 +28,31 @@ const STAGE: &str = "of-the-case";
 /// decode side. `decode` says when that side is picked: with the prefill,
 /// or behind it.
 fn pair_router_under(stages: &StageRegistry, decode: DecodePick) -> (PDRouter, WorkerMonitor) {
+    pair_router_with(stages, decode, None)
+}
+
+/// [`pair_router_under`], and where `canary` names a profile, under a
+/// document whose binding names a canary of every pair. The canary's decode
+/// profile bears that name and is the one [`STAGE`] ranks: the binding's
+/// own decode profile stays the stock one, which names the stage nowhere.
+fn pair_router_with(
+    stages: &StageRegistry,
+    decode: DecodePick,
+    canary: Option<&str>,
+) -> (PDRouter, WorkerMonitor) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
     document.generation = 1;
-    let side = document.profiles.get_mut("decode");
-    let side = side.expect("the decode side's profile");
+    let mut side = document.profiles["decode"].clone();
     side.score = vec![STAGE.into()];
     side.pick = "best".into();
+    let ranked = canary.unwrap_or("decode");
+    document.profiles.insert(ranked.into(), side);
+    if let Some(name) = canary {
+        let canary = json!({"profiles": {"decode": name}, "percent": 100});
+        let canary = serde_json::from_value(canary).expect("a canary");
+        document.bindings[0].canary = Some(canary);
+    }
     document.plans.pd_pair.decode = decode;
     let config = RouterConfig {
         mode: RoutingMode::PrefillDecode {
@@ -62,7 +80,7 @@ fn pair_router_under(stages: &StageRegistry, decode: DecodePick) -> (PDRouter, W
         &router.worker_registry,
         &monitor,
     )
-    .expect("the table holds the stage the document names");
+    .expect("the start takes the document over the table");
     (router, monitor)
 }
 
@@ -458,18 +476,14 @@ async fn spawn_saying(
     .await
 }
 
-/// A pair goes out prefill first under a document that picks its decode
-/// behind the prefill, and the decode side's scorer hears the request's
-/// words in one order with the two engines. The pair's first decision
-/// books the prefill alone. When the prefill has answered the route asks
-/// the decode again: the scorer is asked once more, the decode it now puts
-/// first is issued, and the prefill side's end is told then, where the
-/// route learned the prefill answered and not at the response's end. The
-/// decode's dispatch follows, the request goes to the decode decided
-/// behind the prefill and not to the one named first, and the decode's end
-/// is the response's. No side is told twice, and none is released.
-#[tokio::test]
-async fn a_decode_decided_behind_its_prefill_is_heard_behind_the_prefills_answer() {
+/// What the [`Hears`] scorer and three engines' servers say of one chat, in
+/// the order they say it, through the pair router `started` makes over the
+/// scorer's table. A prefill and two decodes stand in the registry, of the
+/// runtime whose pair goes out prefill first. Until the prefill has answered
+/// the scorer puts one decode in front, and from then on the other.
+async fn said_of_one_chat(
+    started: impl FnOnce(StageRegistry) -> (PDRouter, WorkerMonitor),
+) -> Vec<String> {
     let said = Said::default();
     let answered = Arc::new(AtomicBool::new(false));
     let prefill_url = spawn_saying(
@@ -508,7 +522,7 @@ async fn a_decode_decided_behind_its_prefill_is_heard_behind_the_prefills_answer
             later,
         })
     });
-    let (router, _monitor) = pair_router_under(&stages, DecodePick::AfterPrefill);
+    let (router, _monitor) = started(stages);
     let [prefill, named_first] = sequential_pair(prefill_url, first_url);
     let decided_later: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(later_url)
@@ -536,21 +550,86 @@ async fn a_decode_decided_behind_its_prefill_is_heard_behind_the_prefills_answer
     let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
     drop(body.expect("the decode's answer"));
 
-    let order = said.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    assert_eq!(
-        order,
-        [
-            "scored",
-            "issued Prefill",
-            "dispatched Prefill",
-            "the prefill answers",
-            "scored",
-            "issued Decode",
-            "ended Prefill",
-            "dispatched Decode",
-            "the decode decided later is asked",
-            "ended Decode",
-        ]
+    let heard = said.lock().unwrap_or_else(PoisonError::into_inner);
+    heard.clone()
+}
+
+/// What one chat says where the profile the scorer ranks decides the pair's
+/// decode side both times: at the pair's first decision, and behind the
+/// prefill's answer.
+const DECIDED_TWICE: [&str; 10] = [
+    "scored",
+    "issued Prefill",
+    "dispatched Prefill",
+    "the prefill answers",
+    "scored",
+    "issued Decode",
+    "ended Prefill",
+    "dispatched Decode",
+    "the decode decided later is asked",
+    "ended Decode",
+];
+
+/// A pair goes out prefill first under a document that picks its decode
+/// behind the prefill, and the decode side's scorer hears the request's
+/// words in one order with the two engines. The pair's first decision
+/// books the prefill alone. When the prefill has answered the route asks
+/// the decode again: the scorer is asked once more, the decode it now puts
+/// first is issued, and the prefill side's end is told then, where the
+/// route learned the prefill answered and not at the response's end. The
+/// decode's dispatch follows, the request goes to the decode decided
+/// behind the prefill and not to the one named first, and the decode's end
+/// is the response's. No side is told twice, and none is released.
+#[tokio::test]
+async fn a_decode_decided_behind_its_prefill_is_heard_behind_the_prefills_answer() {
+    let started = |stages: StageRegistry| pair_router_under(&stages, DecodePick::AfterPrefill);
+    assert_eq!(said_of_one_chat(started).await, DECIDED_TWICE);
+}
+
+/// The canary's decode profile in the case below.
+const NEXT: &str = "next-d";
+
+/// A gateway takes a canary on a pair's binding, and a pair the canary
+/// takes is the canary's at both of its decisions. The table is a host's
+/// as the gateway's start makes it (`RouterConfig::hosted_stages`): its sum
+/// of the placing calls says that a later decode is handed its pair's
+/// first decision, and without that word the start refuses the document by
+/// the canary's path. The canary takes every pair, and its decode profile
+/// alone names the case's scorer.
+///
+/// The pair's first decision is the canary's: the scorer is asked, and the
+/// decode side's one selection is counted under the canary's profile.
+/// Behind the prefill's answer the route asks the decode again of the
+/// placement that holds that decision: the scorer is asked once more, and
+/// the request goes to the decode it puts first then. A later decode
+/// handed no first decision is the binding's own profile's, which asks no
+/// scorer.
+#[test]
+fn a_pair_its_canary_takes_is_the_canarys_at_both_decisions() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::hosted_stages(Some(stages));
+        pair_router_with(&stages, DecodePick::AfterPrefill, Some(NEXT))
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let chat = || runtime.block_on(said_of_one_chat(started));
+    let said = metrics::with_local_recorder(&recorder, chat);
+    assert_eq!(said, DECIDED_TWICE);
+
+    // One selection of the decode side, counted at the pair's first
+    // decision under the canary's profile: the later decode counts none.
+    let rendered = recorder.handle().render();
+    let of_decodes = |line: &&str| {
+        line.starts_with("smg_worker_selection_total{") && line.contains("worker_type=\"decode\"")
+    };
+    let decodes: Vec<&str> = rendered.lines().filter(of_decodes).collect();
+    let under_next = format!("policy=\"{NEXT}\"");
+    assert!(
+        matches!(decodes.as_slice(), [line] if line.contains(&under_next) && line.ends_with(" 1")),
+        "{rendered}"
     );
 }
 

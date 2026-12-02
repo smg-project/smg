@@ -457,6 +457,7 @@ These calls belong to a host's own code, not to a spec.
 
 - A host says that it hands a pair's later decode the pair's first decision where it validates a spec: its catalog is `StageRegistry::builtin().following_first_decisions()`. Over any other catalog the validator refuses a `canary` on a `pd-pair` binding.
 - A host that places through `InProcess::place` keeps the word there: `Placement::decode_again` asks the decode with the decision the placement holds. A guard's own decode call does the same.
+- Each placing call keeps the word so. A host that asks the engine by them alone says their sum, `StageRegistry::asking_by_placing_calls`, and no single word. An SMG gateway does.
 - A host that decides over its own lists hands the first decision's seed to `Engine::decide_decode_held`.
 - `Engine::decide_decode` and `PairLists::decide` are handed no first decision. A pair with no key under `percent` is decided there by the binding's own decode profile, so a host on either does not say the word.
 - A pair says whether the canary decided it in its decode byte: `DecodePlacing::under_canary`. A placement labels each side by the profile that ran it, in `Placement::profile` and `Placement::decode_profile`.

@@ -194,7 +194,8 @@ A host can add stages of its own in three ways:
 - `admission` on a binding.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` under `epd`.
-- A pair's `canary` in an SMG gateway and in the standalone service. Each refuses a spec that writes one. A host that links the library can run it, once its stage catalog says that a later decode is handed its pair's first decision.
+- A pair's `canary` in the standalone service. A host takes it where its catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`). An SMG gateway says so. The standalone service takes that word off every catalog, and refuses a spec that writes one.
+- A pair's `canary` by `tenants` in an SMG gateway. Its pair routes state no request's caller yet, so it refuses a spec that writes one.
 - A pair's `canary` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
 - `--balance-uncached-credit` in the standalone service. Its store keeps no pick's word of what a worker holds yet, so it refuses the setting. A gateway runs it under either cache index.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.

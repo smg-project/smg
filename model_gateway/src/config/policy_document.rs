@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use smg_grand_central::{
     document::{
         AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
-        ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec,
+        ModeSettings, OverloadWord, Pairing, PlanName, PolicySettings, PolicySpec,
         RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, SpecError,
     },
     stages::StageRegistry,
@@ -55,6 +55,8 @@ const PRIORITY_WITH_NO_SCHEDULER: &str = "a band any request is in while priorit
 /// the four bands, by the numbers the plugin contract names.
 const NO_BAND_IN_RANGE: &str =
     "a range that holds a class's band: bulk is -100, default 0, interactive 100 and system 200";
+/// Why a pair's canary by `tenants` is refused.
+const PAIR_WITH_NO_CALLER: &str = "a tenant this gateway states of a pair's request: its pair routes state no request's caller yet, so the canary would take no pair";
 
 /// The overload veto's two words a gateway reads once for its process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,7 +305,10 @@ impl RouterConfig {
     /// gateway's makes one. The crate sums the words those calls keep by
     /// themselves, so this table gains no call for such a word. The sum
     /// opens a sessions rule in a document that matches on a fact of the
-    /// request: the call reads a request's key off its own binding.
+    /// request: the call reads a request's key off its own binding. It
+    /// opens a canary on a pair's binding too: a pair's decode decided
+    /// again is asked of the placement its first call answered, which
+    /// holds the pair's first decision.
     ///
     /// The third word is a host's own to say, and no sum says it. The
     /// gateway asks the engine over worker lists, which holds a labelled
@@ -406,6 +411,10 @@ impl RouterConfig {
     /// Each tenant a binding's canary lists (`canary.tenants`) is held to
     /// the two rules of a `match.tenant`, by its own path: the canary
     /// would take no request of a tenant no request resolves to.
+    ///
+    /// A pair binding's canary by tenants is refused whole, by the same
+    /// path and its first tenant: this gateway's pair routes state no
+    /// request's caller yet, so the canary would take no pair.
     fn callers_matched(
         document: &PolicySpec,
         trusted: bool,
@@ -429,6 +438,12 @@ impl RouterConfig {
                     continue;
                 };
                 return Err(refused(index, field, tenant.clone(), reason));
+            }
+            let pair = binding.plan == Some(PlanName::PdPair);
+            let canary = binding.canary.as_ref().filter(|_| pair);
+            if let Some(tenant) = canary.and_then(|canary| canary.tenants.first()) {
+                let reason = PAIR_WITH_NO_CALLER;
+                return Err(refused(index, "canary.tenants", tenant.clone(), reason));
             }
             let Some(bounds) = &matcher.priority else {
                 continue;

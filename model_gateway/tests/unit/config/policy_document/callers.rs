@@ -183,6 +183,43 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     );
 }
 
+/// A spec whose one binding places a pair, with a canary on its decode
+/// side that takes the pairs `by` names: the fields of a JSON object.
+fn pair_canary(by: &str) -> PolicySpec {
+    let mut spec = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    spec.generation = 1;
+    let mut next = spec.profiles["decode"].clone();
+    next.pick = "random".into();
+    spec.profiles.insert("next".to_owned(), next);
+    let canary = format!(r#"{{"profiles":{{"decode":"next"}},{by}}}"#);
+    spec.bindings[0].canary = Some(serde_json::from_str(&canary).expect("a canary"));
+    spec
+}
+
+/// A pair's canary by `tenants` is refused at the start, by the list's
+/// path and its first tenant: this gateway's pair routes state no
+/// request's caller yet, so the canary would take no pair. The two things
+/// that meet in it are taken, each by itself: a pair's canary by a share,
+/// and the canary by `tenants` of a binding of one profile.
+#[test]
+fn a_pairs_canary_by_tenants_is_refused_while_no_pair_route_states_a_caller() {
+    let config = gateway(false, false);
+    assert_eq!(hosted(&config, &pair_canary(r#""percent":10"#)), Ok(()));
+    assert_eq!(hosted(&config, &canary_of(r#"["auth:acme"]"#)), Ok(()));
+
+    let by_tenants = pair_canary(r#""tenants":["auth:acme","anonymous"]"#);
+    let answer = hosted(&config, &by_tenants);
+    let refusal = Err(SpecError::BadField {
+        path: "bindings[0].canary.tenants".to_owned(),
+        value: "auth:acme".to_owned(),
+        reason: PAIR_WITH_NO_CALLER,
+    });
+    assert_eq!(answer, refusal);
+    let said = answer.expect_err("a refusal").to_string();
+    let begins = "bindings[0].canary.tenants = auth:acme is not a tenant this gateway states of";
+    assert!(said.starts_with(begins), "{said}");
+}
+
 /// A spec that matches by no caller is checked as it was: over the stock
 /// table and over this gateway's catalog alike, with the scheduler on or
 /// off. The catalog says the gateway states a tenant always, and a band
