@@ -1718,7 +1718,8 @@ impl Loaded<'_, '_> {
     /// asks it ([`document::SingleFirst::Drawn`]).
     ///
     /// Over a list of two workers or more that stands and states no
-    /// engine's ranks, the draw alone is asked ([`records::pick_drawn`]):
+    /// engine's ranks, the draw alone is asked
+    /// ([`records::pick_drawn`](super::records::pick_drawn)):
     /// its two rows are written, scored and ordered, and no decision is
     /// made. With every row kept the draw's pick of a seed is the whole
     /// pass's at any size, so it is asked under the size a decision asks
