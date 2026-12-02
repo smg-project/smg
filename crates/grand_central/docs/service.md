@@ -305,8 +305,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A pushed spec also rules how the gateway pairs and whether its routes shed: its `plans.pd-pair.pairing` and its bindings' `shed_when_all_vetoed`. Where the bindings differ on the shed word, the routes steer.
 - A pushed `view.block_size` does not move the page of the trees the gateway lends its engine: they keep the block size they were made with. The gateway warns where a pushed spec reads those trees by another size. Give the service's spec the gateway's block size.
 - A pushed spec's shadow profile on a single request's binding, where the match leaves the `single` phase out, is loaded and never runs. A gateway's start refuses such a spec, and a push does not.
-- A pushed spec with a binding that lists labels (`match.labels`) is refused: the gateway does not hold labels yet. The service takes such a spec, and the gateway keeps the spec it has in force.
-- Under such a spec the service holds a request the gateway asks it for to the labels. A request the gateway's own engine decides is placed under the spec the gateway kept, on any worker.
+- A pushed spec with a binding that lists labels (`match.labels`) is taken: the gateway holds labels.
+- Under such a spec the service holds a request the gateway asks it for to the labels. The gateway's own engine holds one it decides itself.
 - A push that changes a model's `index` entry lets go of that model's trees of the old size or cadence. The model starts from an empty tree. Another model that keeps the old numbers keeps its trees.
 - A pushed spec can set `explain.sample`, and clear it. The gateway restates a request's id while the spec in force keeps a sample, so a kept decision stands under the id the response shows. While the spec keeps none, a client's own `x-smg-request-id` stays as it came.
 - Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.

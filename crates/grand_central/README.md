@@ -184,7 +184,7 @@ A host can add stages of its own in three ways:
 - An SMG gateway that asks a standalone service for an encode request or a gRPC pair. The pair router's token count and a pair's later decode are not asked either. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription and a pair.
 - An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt.
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
-- A binding that lists labels (`match.labels`) in an SMG gateway, and one under `pd-pair` or `epd` in any host. The standalone service takes the field, and so does a host whose stage catalog says that it holds labels.
+- A binding that lists labels (`match.labels`) under `pd-pair` or `epd` in any host. Under `single` the standalone service and the SMG gateway take the field, and so does a host whose stage catalog says that it holds labels.
 - A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.
 - A pair plan beside such a match, outside one case. A `pd-pair` binding can match on a prompt size or a header where the engine runs in its host's own process. The `epd` plan, the standalone service, and a tenant, a priority or `override: allowed` on a pair's binding stay refused.
 - A decode profile chosen by the request. The `pd-pair` bindings that can take one model's requests name one decode profile and one `overload` block. They differ in `match` and in the prefill profile.

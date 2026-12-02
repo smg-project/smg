@@ -4687,6 +4687,88 @@ mod tests {
         assert!(select_for(&router, UNKNOWN_MODEL_ID, None).is_err());
     }
 
+    /// A spec whose first binding holds the requests of `model-a` to the
+    /// workers labelled `tier=gold`, taken over the gateway's own table of
+    /// stages, which says that the gateway holds labels.
+    fn holding_model_a_to_gold(policies: &PolicyRegistry) {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::config::types::RouterConfig;
+
+        const HOLDS_MODEL_A: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"labels":["tier=gold"]},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"model-a","labels":["tier=gold"]},"profile":"p"},
+                        {"match":{"model":"*"},"profile":"p"}]}"#;
+        let document: PolicySpec = serde_json::from_str(HOLDS_MODEL_A).expect("a policy document");
+        let spec = AppliedSpec::validate_in(&document, RouterConfig::stock_stages(), &[]);
+        engine_on(policies, spec.expect("the gateway's table holds labels"));
+    }
+
+    /// A worker of `model` at `url` that carries each of `labels`.
+    fn labelled_worker(url: &str, model: &str, labels: &[(&str, &str)]) -> BasicWorker {
+        let mut worker = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new(model)]);
+        for (label, value) in labels {
+            worker = worker.label(*label, *value);
+        }
+        worker.build()
+    }
+
+    /// The gateway takes a spec that lists labels, and holds a labelled
+    /// binding's request to the workers that carry them: every typed
+    /// request of the model reaches the labelled worker, and the other
+    /// worker of the model takes none. A body streamed through unread is
+    /// asked under the one model its fleet serves, and so is a typed
+    /// request that names no model: the same binding holds each.
+    #[tokio::test]
+    async fn a_labelled_bindings_request_reaches_its_labelled_worker() {
+        let mut workers = Vec::new();
+        let mut counts = Vec::new();
+        for (model, labels) in [("model-a", &[][..]), ("model-a", &[("tier", "gold")][..])] {
+            let (url, count) = fixed_status_upstream(&["/generate"], StatusCode::OK).await;
+            workers.push(labelled_worker(&url, model, labels));
+            counts.push(count);
+        }
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
+        holding_model_a_to_gold(&router.policy_registry);
+
+        for _ in 0..4 {
+            let typed: GenerateRequest =
+                serde_json::from_value(json!({ "text": "hello" })).unwrap();
+            let response = router
+                .route_typed_request(None, None, typed, "/generate", "model-a")
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(answered_by(&counts), [0, 4], "the labelled worker alone");
+        for _ in 0..4 {
+            let streamed = router
+                .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+                .await;
+            let Ok(response) = streamed else {
+                panic!("the labelled binding did not take the streamed body");
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(answered_by(&counts), [0, 8], "the streamed bodies too");
+        for _ in 0..4 {
+            assert_eq!(typed_of_no_model(&router).await.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            answered_by(&counts),
+            [0, 12],
+            "and the requests of no model"
+        );
+        assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+    }
+
     #[tokio::test]
     async fn unavailable_workers_answer_503_with_retry_after() {
         let router = create_test_regular_router();
@@ -10204,6 +10286,42 @@ mod tests {
         shares.sort_unstable();
         assert_eq!(shares, [0, 4], "the model's profile sends the four to one");
         assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+    }
+
+    /// A labelled binding names the fleet's one model, and no worker
+    /// carries its label. A typed request that names no model is asked
+    /// under that model: the labelled binding takes it and sheds it, as it
+    /// sheds a request that names the model. A body streamed through unread
+    /// is shed under the label too, and its miss is the buffered path's,
+    /// which asks as that typed request does. So no road reaches a worker
+    /// past the label, also where a binding of every model stands behind.
+    #[tokio::test]
+    async fn a_request_of_no_model_is_shed_where_no_worker_carries_its_models_label() {
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
+        holding_model_a_to_gold(&router.policy_registry);
+
+        let named: GenerateRequest = serde_json::from_value(json!({ "text": "hello" })).unwrap();
+        let named = router
+            .route_typed_request(None, None, named, "/generate", "model-a")
+            .await;
+        assert_eq!(named.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let shed = typed_of_no_model(&router).await;
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&shed),
+            placement::NO_AVAILABLE_WORKERS_CODE
+        );
+        let body = streamed_request(&[b"{\"text\":\"hello\"}"]);
+        let streamed = router
+            .route_streaming_request(body, "/generate", false)
+            .await;
+        assert!(streamed.is_err(), "a streamed miss is the buffered path's");
+        assert_eq!(answered_by(&counts), [0, 0]);
     }
 
     /// With no engine a typed request that names no model is placed as it
