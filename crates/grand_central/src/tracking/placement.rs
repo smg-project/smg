@@ -780,6 +780,19 @@ impl Placement<'_> {
         })
     }
 
+    /// The request's items go out to their encoders from here, ahead of
+    /// its pair's send: the controller whose lease the placement holds
+    /// for the pair is told so, at `now` ([`DecisionGuard::encode_out`]).
+    /// The call that places an encode request by its controller's answer
+    /// says it, once ([`Asked::place`](crate::engine::Asked::place)). A
+    /// placement that holds no lease says nothing.
+    #[cfg(feature = "follower")]
+    pub(crate) fn encode_out(&mut self, now: Instant) {
+        if let Some(held) = self.held.guard_mut() {
+            held.encode_out(now);
+        }
+    }
+
     /// Makes this placement tell `link`'s controller each side's end: for
     /// one the host's own engine made of a request its controller was to
     /// place ([`Asked::place`](crate::engine::Asked::place)). `rows` are

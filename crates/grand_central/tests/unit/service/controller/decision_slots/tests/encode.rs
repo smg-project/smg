@@ -336,6 +336,89 @@ async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_wh
     assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
 }
 
+/// An encode request whose gateway says its encode out, as the crate's
+/// client says it where it places the request by the controller's answer,
+/// keeps its pair's lease while the encode runs. The deadline's sweep
+/// passes the lease a second past its time and ten minutes behind its
+/// issue and ends neither side: the controller counts the request on both
+/// of its workers all the while. The pair is sent at last, and each
+/// side's end is a lease's end.
+#[tokio::test]
+async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
+    use std::time::Duration;
+
+    use super::{settled, Hand};
+    use crate::{
+        service::controller::lifecycle::{
+            self,
+            tests::{a_completed, a_dispatched, completed},
+        },
+        tracking::lease::{LeaseId, DISPATCH_TTL},
+    };
+    let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
+    let member =
+        |name: &str, role| member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+    let p = member("ep0", Role::Prefill);
+    let d = member("ed0", Role::Decode);
+    member("ee0", Role::Encode);
+    let answer = bed
+        .ask(frame_of(ENCODED, 1, 1, WireModes::NONE, None))
+        .await;
+    let (_, sides) = pair_of(&answer);
+    let id = sides.first().expect("a lease a side").0;
+    assert_eq!(booked(&bed, [p, d]), [1, 1]);
+
+    // The gateway takes the answer inside the lease's time, and says the
+    // encode side's dispatch there.
+    let hand = Hand::new(GATEWAY);
+    let out = proto::Dispatched {
+        side: proto::Side::Encode.into(),
+        ..a_dispatched(id)
+    };
+    let taken = bed.script.taken + Duration::from_secs(1);
+    lifecycle::dispatched(&bed.store, &hand, &out, taken).expect("the frame reads");
+
+    // The encode outlasts the lease's time, and runs ten minutes: each
+    // sweep passes the lease, writes its deadline a span on and ends
+    // nothing, where the pair's decider rests.
+    let deadline = || {
+        let filed = bed.store.get(GATEWAY, LeaseId(id));
+        filed.map(|filed| filed.dispatch_deadline)
+    };
+    for behind in [
+        DISPATCH_TTL + Duration::from_secs(1),
+        Duration::from_secs(600),
+    ] {
+        let at = bed.script.taken + behind;
+        settled(|| {
+            drop(bed.store.expire(at));
+            deadline() == Some(at + DISPATCH_TTL)
+        })
+        .await;
+        assert_eq!(bed.store.live(GATEWAY), 1, "the pair stands on file");
+        assert_eq!(booked(&bed, [p, d]), [1, 1], "with both its counts");
+    }
+
+    // The pair is sent at last, the prefill's first, and ends.
+    let late = bed.script.taken + Duration::from_secs(601);
+    for side in [proto::Side::Prefill, proto::Side::Decode] {
+        let frame = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(id)
+        };
+        lifecycle::dispatched(&bed.store, &hand, &frame, late).expect("the frame reads");
+    }
+    for (side, served) in [(proto::Side::Prefill, p), (proto::Side::Decode, d)] {
+        let frame = proto::Completed {
+            side: side.into(),
+            ..a_completed(id, served)
+        };
+        completed(&bed.store, &hand, &frame).expect("the frame reads");
+    }
+    settled(|| booked(&bed, [p, d]) == [0, 0]).await;
+    assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
+}
+
 /// An encode request's pair is filed as a pair's is, each side under its
 /// own word: under `epd` too the service tells no stage the issue or the
 /// dispatch of a side its sessions rule keeps from the profile. A key's

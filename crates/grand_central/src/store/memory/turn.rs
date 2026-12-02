@@ -1232,10 +1232,12 @@ impl MemoryStore {
     /// - **A release or an end** says no send of it will come: the file
     ///   remembers it no more ([`Leases::forgotten`]), and nothing is told.
     ///
-    /// A word a lease on file took nothing of comes here too: one on a
-    /// side the lease does not hold, or on a side that had ended. Its
+    /// A word that moved no side of a lease on file comes here too: one on
+    /// a side the lease does not hold, or on a side that had ended. Its
     /// dispatch files nothing over that lease and tells nothing, as before
-    /// the file remembered any.
+    /// the file remembered any. What a pair's lease keeps of a dispatch
+    /// that names the encode side, its door wrote already
+    /// ([`Leases::dispatched_side`]).
     ///
     /// Cold and out of line: the frame's door reads what the file
     /// remembers here alone, so a word that found its lease pays nothing

@@ -2413,7 +2413,8 @@ decide ──> lease issued ──> Dispatched ──> Completed
                 └── never dispatched ──> Released when the host drops its guard
                                          (a controller releases one on its file 5 s after issue;
                                           a pair's decode side behind its prefill, at least 5 s
-                                          after that prefill's end)
+                                          after that prefill's end; no side of a pair while its
+                                          host's encode is out)
 ```
 
 A controller's deadline is the time to name a lease's first dispatch. A host that sends a pair's
@@ -2425,6 +2426,17 @@ The side has a whole deadline from the file's first pass behind the prefill's en
 still waits is released at the first pass past that deadline. A sweep passes over a file whose
 decider works, so neither pass has a latest time. A side a decode call issued keeps the call's
 own deadline.
+
+An encode request's host sends its items to their encoders first, and the pair when that encode
+has ended. A host can say so: a `Dispatched` that names the encode side of the pair's lease. The
+file then keeps the lease while its prefill waits, and no pass ends a side of it. That holds with
+the decode issued beside the prefill, and with the decode chosen. The word dispatches no side,
+books nothing and reaches no stage.
+
+The hold ends at the prefill's own dispatch, at a release, and with the lease's gateway. It has
+no bound of its own, as a dispatched side has none. The crate's client says the word where it
+places an encode request by its controller's answer (`Asked::place`), so its host says nothing
+more. In a host's own process no deadline runs, and nothing is said.
 
 A host can send a request later than that deadline: it waited for something ahead of its send.
 The release stands, and the file remembers a lease the deadline took whole: a single's, or a

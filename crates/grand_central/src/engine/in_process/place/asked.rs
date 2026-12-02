@@ -812,6 +812,18 @@ impl<G: Generation> Asked<'_, G> {
     /// row, and that call reads no other. A controller records a tell on
     /// the circuit breaker of the worker it names.
     ///
+    /// An encode request placed by its answer, where the placement names
+    /// an encoder, says the controller the encode side's dispatch at this
+    /// call: the request's items go out from here, ahead of its pair's
+    /// send. The controller's file keeps the pair's lease from that word
+    /// while its prefill waits for its dispatch, so an encode of any
+    /// length ends no side of it. Its host says nothing for that: the
+    /// placement's sides say the pair's words as before, and a placement
+    /// let go unsent says its release. A frame that reaches the controller
+    /// behind the lease's deadline holds nothing: the pair's own dispatch
+    /// is then counted as any dispatch said late
+    /// ([`DecisionGuard::dispatched`](crate::tracking::DecisionGuard::dispatched)).
+    ///
     /// A route's rule that panics passes its panic to the caller, and the
     /// answer's lease is given up at the unwinding, as abandoned.
     ///
@@ -925,6 +937,14 @@ impl<G: Generation> Asked<'_, G> {
             return decided_itself(engine, link, objects, request);
         };
         placement.encoders = encoders;
+        // The items of an encode request go out from here, ahead of its
+        // pair's send: the controller hears it, and keeps the pair's lease
+        // while the encode runs. A request that names no encoder says
+        // nothing, and the clock was read under the lease above.
+        let sends_items = !placement.encoders.workers().is_empty();
+        if let Some((_, now)) = read.filter(|_| sends_items) {
+            placement.encode_out(now);
+        }
         let document = engine.in_force();
         let spec = &engine.under(&document).document.spec;
         let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
