@@ -4,6 +4,7 @@
 //! says whether its name counts.
 
 use super::*;
+use crate::engine::view::fingerprint;
 
 /// A spec that matches by a prompt's size, with every decision kept as a
 /// sample: prompts of eight tokens or more under the first binding, every
@@ -247,7 +248,8 @@ fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
 /// last takes the rest and is locked. A request one of the four takes is
 /// decided by the profile it names, under that binding. A request that
 /// states none of the four falls to the last, and its name is ignored.
-/// The host is one that states a tenant and a band.
+/// The host is one that states a tenant and a band. A tenant it states by
+/// the fingerprint alone finds the tenant's binding too.
 #[test]
 fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
@@ -307,6 +309,15 @@ fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
     // None of the four takes this one: the locked binding ignores its name.
     let rest = named(Some("other"), 9, &bronze, Some(short.as_str()), "rest");
     assert_eq!(rest, ("shade", Some(4)));
+
+    // A host that holds a tenant's fingerprint alone states that: the
+    // lookup finds the tenant's binding by it, as the decision does.
+    let request = PlaceRequest {
+        tenant_hash: fingerprint(b"acme"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let placed = engine.place_overriding(&request, b"turns");
+    assert_eq!(placed.expect("a placement").profile, "turns");
 }
 
 /// The spec in force says what a named request reads, beside a match too.

@@ -244,6 +244,51 @@ fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
     assert_eq!(profile_of(&engine, &RequestFacts::default()), None);
 }
 
+/// A host reads a request's caller only where a binding asks it: the
+/// engine says whether one matches by a tenant and whether one matches by
+/// a priority band, each apart, on any binding of the document. A document
+/// that states neither field says no twice, one that matches by a prompt
+/// size among them. A canary that names its requests by their tenants
+/// reads the tenant as a match by it does, and a canary by a share reads
+/// neither.
+#[test]
+fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
+    for (bindings, asks) in [
+        (
+            r#"{"match":{"model":"*"},"profile":"first"}"#,
+            (false, false),
+        ),
+        (BY_SIZE, (false, false)),
+        (
+            r#"{"match":{"model":"*"},"profile":"first",
+                "canary":{"profile":"third","tenants":["acme"]}}"#,
+            (true, false),
+        ),
+        (
+            r#"{"match":{"model":"*"},"profile":"first",
+                "canary":{"profile":"third","percent":5}}"#,
+            (false, false),
+        ),
+        (
+            r#"{"match":{"tenant":"acme"},"profile":"first"}"#,
+            (true, false),
+        ),
+        (
+            r#"{"match":{"priority":{"min":1}},"profile":"first"}"#,
+            (false, true),
+        ),
+        (
+            r#"{"match":{"model":"chat-*","priority":{"min":1}},"profile":"first"},
+               {"match":{"model":"*","tenant":"acme"},"profile":"second"},
+               {"match":{"model":"*"},"profile":"third"}"#,
+            (true, true),
+        ),
+    ] {
+        let engine = engine_stating(bindings);
+        assert_eq!(engine.asks_of_callers(), asks, "{bindings}");
+    }
+}
+
 /// The headers `x-other` and `x-tier`, in that order, in the view of a
 /// document under `bindings`, validated over `catalog`.
 fn with_headers(bindings: &str, catalog: &StageRegistry) -> Engine {

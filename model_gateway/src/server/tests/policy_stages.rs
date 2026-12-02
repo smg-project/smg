@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
+use axum::http::{HeaderMap, HeaderValue};
 use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
 use smg_grand_central::{
     document::PolicySpec,
-    engine::{Candidate, Constraints, Filter, RequestFacts, WorkerId},
+    engine::{fingerprint, Candidate, Constraints, Filter, RequestFacts, WorkerId},
     stages::StageRegistry,
 };
 use smg_worker::identity::basic::{ConnectionMode, WorkerType};
@@ -15,6 +16,7 @@ use super::super::{build_app_context, Extensions, ServerConfig};
 use crate::{
     app_context::AppContext,
     config::RouterConfig,
+    middleware::scheduler::PRIORITY_HEADER,
     routers::{
         common::{
             placement::{select_single, PlacementInputs, Stated},
@@ -22,6 +24,7 @@ use crate::{
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
+    tenant::{RouteRequestMeta, TenantKey},
 };
 
 const MODEL: &str = "sample-model";
@@ -179,4 +182,88 @@ async fn a_refused_document_ends_the_start_ahead_of_the_stores() {
     );
     let ended = refusal(config, Extensions::new()).await;
     assert!(ended.starts_with("Grand Central: "), "{ended}");
+}
+
+/// The tenant a spec of these cases matches by, and a request's meta of it.
+const TENANT: &str = "auth:acme";
+
+/// A gateway that runs Grand Central under a supplied spec whose first
+/// binding matches by `matcher`, with its priority scheduler on or off.
+/// Under the scheduler every tenant's highest class is `system`.
+fn matching(matcher: serde_json::Value, scheduler: bool) -> RouterConfig {
+    let document: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "default": { "pick": "random" } },
+        "bindings": [
+            { "match": matcher, "profile": "default" },
+            { "match": { "model": "*" }, "profile": "default" },
+        ],
+    }))
+    .expect("a policy spec");
+    RouterConfig {
+        grand_central: true,
+        policy_spec: Some(document),
+        priority_scheduler_enabled: scheduler,
+        priority_scheduler_default_max_class: "system".to_owned(),
+        ..RouterConfig::default()
+    }
+}
+
+/// The two tables a gateway starts over: the stock one, and a host's own.
+fn tables() -> [Extensions; 2] {
+    [
+        Extensions::new(),
+        Extensions::new().policy_stages(host_stages()),
+    ]
+}
+
+/// What the registry of a started gateway states of a request of
+/// [`TENANT`] that asks for the `system` class.
+fn stated_by(app: &AppContext) -> Stated {
+    let meta = RouteRequestMeta::new(TenantKey::new(TENANT));
+    let mut headers = HeaderMap::new();
+    headers.insert(PRIORITY_HEADER, HeaderValue::from_static("system"));
+    let callers = app.policy_registry.callers();
+    callers.states(Stated::nothing(), Some(&headers), Some(&meta))
+}
+
+/// The gateway's catalog says it states a request's tenant. The start
+/// takes a spec that matches by one, over the stock table and over a
+/// host's own, and the engine it starts is told the tenant of a request
+/// and no band.
+#[tokio::test]
+async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
+    for host in tables() {
+        let config = matching(serde_json::json!({ "tenant": TENANT }), false);
+        let app = build_app_context(&ServerConfig::minimal(config), host)
+            .await
+            .expect("the gateway states a tenant");
+        let stated = stated_by(&app);
+        assert_eq!(stated.tenant, fingerprint(TENANT.as_bytes()));
+        assert_eq!(stated.priority, 0);
+    }
+}
+
+/// The catalog says the gateway states a band under its priority
+/// scheduler alone. With the scheduler off, a spec that matches by a band
+/// ends the start in the gateway's own reason, over either table. With it
+/// on, the start takes the spec, and the engine is told a request's band
+/// under the scheduler's classes.
+#[tokio::test]
+async fn the_start_takes_a_band_match_under_the_scheduler_alone() {
+    let by_band = |scheduler| matching(serde_json::json!({ "priority": { "min": 1 } }), scheduler);
+    let reason = "Grand Central: bindings[0].match.priority = {\"min\":1} is not a band any \
+                  request is in while priority_scheduler_enabled is off";
+    for host in tables() {
+        let ended = refusal(by_band(false), host).await;
+        assert!(ended.starts_with(reason), "{ended}");
+    }
+    for host in tables() {
+        let app = build_app_context(&ServerConfig::minimal(by_band(true)), host)
+            .await
+            .expect("the scheduler is on");
+        let stated = stated_by(&app);
+        assert_eq!((stated.tenant, stated.priority), (0, 200));
+    }
 }

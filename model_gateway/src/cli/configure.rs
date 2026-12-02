@@ -1607,7 +1607,7 @@ impl CliArgs {
     /// or spawned.
     ///
     /// The stock stages are this gateway's own table of them
-    /// (`RouterConfig::stock_stages`), which says that a gateway lends its
+    /// (`RouterConfig::stage_table`), which says that a gateway lends its
     /// ring: the print is the document a gateway's own process runs. A
     /// standalone controller keeps its own ring and counts it in blocks.
     /// Its check refuses a prefix ring whose depth holds no whole block of
@@ -1635,7 +1635,7 @@ impl CliArgs {
         };
         // A document this gateway's check refuses is still the one the flags
         // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, RouterConfig::stock_stages()) {
+        match config.hosted_policy(&document, &config.stage_table(None)) {
             Ok(_) => PolicySpecPrint::Document(yaml),
             Err(refusal) => PolicySpecPrint::DocumentRefused {
                 document: yaml,

@@ -23,7 +23,8 @@ const CARRIED: [(&str, &str); 1] = [("x-canary", "on")];
 /// takes the first worker of the side's list. Its canary names a profile
 /// for each side of `named`, which takes the second, and decides the pairs
 /// `by` names. The catalog says that its host hands a later decode its
-/// pair's first decision, and the view lists the canary's header first.
+/// pair's first decision and that it states a request's tenant, and the
+/// view lists the canary's header first.
 fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
     let taking = |name: &'static str, place: usize| {
         move || -> Box<dyn Picker> {
@@ -36,7 +37,8 @@ fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
             })
         }
     };
-    let mut catalog = StageRegistry::builtin().following_first_decisions();
+    let catalog = StageRegistry::builtin().following_first_decisions();
+    let mut catalog = catalog.stating_tenants();
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
@@ -142,5 +144,37 @@ fn a_placements_labels_follow_its_first_decision_to_its_decode_call() {
         (12..=52).contains(&taken),
         "{taken} of 64 requests at a share of 50"
     );
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// A canary by `tenants` takes the pair of a request whose host states the
+/// tenant by its fingerprint alone ([`PlaceRequest::tenant_hash`]): a pair's
+/// request is made as a single request's is. A decode decided again reads
+/// the tenant off its own call's request, so the host states it at both
+/// calls. A request of another tenant is the binding's own, and so is one
+/// that states none.
+#[test]
+fn a_canary_by_tenants_takes_a_pair_whose_tenant_is_stated_by_its_fingerprint() {
+    let engine = canaried([true; 2], r#""tenants": ["gold"]"#);
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let cases = [
+        (fingerprint(b"gold"), NEXT, (1, 1)),
+        (fingerprint(b"silver"), OWN, (0, 0)),
+        (0, OWN, (0, 0)),
+    ];
+    for (tenant_hash, labels, places) in cases {
+        let request = PlaceRequest {
+            decode_again: true,
+            tenant_hash,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let mut placement = engine.place(&request).expect("a placement");
+        let stands = (labels.map(Some), places);
+        assert_eq!(shown(&lists, &placement), stands, "{tenant_hash:#x}");
+        placement.sent(Side::Prefill);
+        assert_eq!(placement.decode_again(&request), Ok(()));
+        assert_eq!(shown(&lists, &placement), stands, "{tenant_hash:#x}, again");
+    }
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }

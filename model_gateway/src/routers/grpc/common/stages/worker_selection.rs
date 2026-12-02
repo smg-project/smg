@@ -655,6 +655,16 @@ impl WorkerSelectionStage {
         let sticky_key = ctx.state.sticky_key.as_deref();
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
+                // The request's caller, for Grand Central alone: a first
+                // selection states it off the request's input, where the
+                // engine decides. The call rides with two references.
+                let (policies, input) = (&self.policy_registry, &ctx.input);
+                let caller = move || {
+                    let (headers, meta) = (&input.headers, &input.tenant_request_meta);
+                    let stated = placement::Stated::nothing();
+                    let callers = policies.callers();
+                    callers.states(stated, headers.as_ref(), meta.as_ref())
+                };
                 let admits = partition
                     .any()
                     .then_some(&meets_partition as CandidateFilter<'_>);
@@ -676,6 +686,7 @@ impl WorkerSelectionStage {
                         inputs.cache_namespace,
                         wire,
                         &[],
+                        caller,
                         own,
                         None,
                     )
@@ -684,8 +695,10 @@ impl WorkerSelectionStage {
                     let answer = match &decider {
                         // Under a controller a request pinned to no wire is
                         // asked, by its plain facts and no rule of this
-                        // stage: no rule crosses in a frame. The `let` ends
-                        // every borrow of the request ahead of the wait.
+                        // stage: no rule crosses in a frame. The ask states
+                        // the request's caller, as the selection behind the
+                        // wait does. The `let` ends every borrow the ask
+                        // took of the request ahead of the wait.
                         placement::Decider::Controller(asking) if wire.is_none() => {
                             let ask = asking.ask(
                                 &self.worker_registry,
@@ -693,7 +706,7 @@ impl WorkerSelectionStage {
                                 RoutingPool::GrpcPipelineRegular,
                                 None,
                                 &inputs.placement(None),
-                                placement::Stated::of_limit(context_requirements.output_tokens()),
+                                caller().limited(context_requirements.output_tokens()),
                             );
                             let answer = ask.await;
                             // The wait can carry the request past the queue
@@ -726,6 +739,7 @@ impl WorkerSelectionStage {
                         inputs.cache_namespace,
                         wire,
                         &[],
+                        caller,
                         own,
                         answer,
                     )
@@ -976,6 +990,15 @@ impl WorkerSelectionStage {
 
         let workers = match self.mode {
             WorkerSelectionMode::Regular => {
+                // The request's caller, stated to Grand Central again off
+                // the meta the build kept, under the spec in force at this
+                // attempt. The placement makes this call only where the
+                // engine decides.
+                let (policies, caller) = (&self.policy_registry, ctx.caller.as_ref());
+                let restated = move || {
+                    let stated = placement::Stated::nothing();
+                    policies.callers().states(stated, headers, caller)
+                };
                 match self.select_regular(
                     model_id,
                     context_requirements,
@@ -989,6 +1012,7 @@ impl WorkerSelectionStage {
                     cache_namespace,
                     wire,
                     &ctx.tried,
+                    restated,
                     // A retry is pinned to its retained plan's wire, and
                     // the gateway's own placer decides it: nobody is asked.
                     placement::OwnPlacer(self.policy_registry.engine()),
@@ -2473,7 +2497,11 @@ impl WorkerSelectionStage {
     /// the attempt's own predicate: a retry's ledger and decoding rule; a
     /// first attempt has none. With no predicate, no media demand and a
     /// request every window holds, no filter is handed and the selection
-    /// runs over the pool as drawn.
+    /// runs over the pool as drawn. `restated` is what the request states
+    /// to Grand Central beside the budget its demand holds: its caller,
+    /// read off the request's input at a first attempt and off the meta
+    /// the build kept at a retry. The placement makes that call where the
+    /// engine decides, and a classic selection never makes it.
     ///
     /// `own` is the gateway's own placer, with the registry's engine as
     /// the caller read it: the engine is read once a request. `answer` is
@@ -2514,6 +2542,7 @@ impl WorkerSelectionStage {
         cache_namespace: Option<CacheNamespace>,
         wire: Option<WireConstraint>,
         tried: &[String],
+        restated: impl FnOnce() -> placement::Stated,
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
     ) -> Result<Placed, placement::SingleMiss> {
@@ -2545,7 +2574,7 @@ impl WorkerSelectionStage {
             wire,
             candidate_filter,
             tried,
-            move || placement::Stated::of_limit(context.output_tokens()),
+            move || restated().limited(context.output_tokens()),
             own,
             answer,
         )
@@ -4153,6 +4182,7 @@ impl SelectionBench {
                 None,
                 wire,
                 &[],
+                placement::Stated::nothing,
                 placement::OwnPlacer(self.stage.policy_registry.engine()),
                 None,
             )
@@ -4201,6 +4231,10 @@ impl SelectionBench {
             .map(|(encoders, prefill, ..)| (prefill, encoders.len()))
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/callers.rs"]
+mod callers;
 
 #[cfg(test)]
 mod tests {
@@ -5268,6 +5302,7 @@ mod tests {
                 None,
                 None,
                 &[],
+                placement::Stated::nothing,
                 placement::OwnPlacer(stage.policy_registry.engine()),
                 None,
             )
@@ -5290,19 +5325,29 @@ mod tests {
         use tokio::sync::oneshot;
 
         use super::*;
-        use crate::app_context::{
-            worker_follower_tests::{
-                controller_config, gateway_following, link, tell_over, until, MODEL, PUSHED,
+        use crate::{
+            app_context::{
+                worker_follower_tests::{
+                    binding_the_tenant_alone, controller_config, gateway_following, link,
+                    tell_over, until, MODEL, PUSHED,
+                },
+                AppContext,
             },
-            AppContext,
+            middleware::TenantRequestMeta,
+            tenant::TenantKey,
         };
 
-        /// A controller for these cases: bound, taking identities as told,
-        /// and holding the second of the follower's pushed specs. The file
-        /// it read the spec from is answered with it.
+        /// [`controller_holding`] the second of the follower's pushed specs.
         async fn controller_with_a_spec() -> (Controller, tempfile::NamedTempFile) {
+            controller_holding(PUSHED[1]).await
+        }
+
+        /// A controller for these cases: bound, taking identities as told,
+        /// and holding `spec`. The file it read the spec from is answered
+        /// with it.
+        async fn controller_holding(spec: &str) -> (Controller, tempfile::NamedTempFile) {
             let file = tempfile::NamedTempFile::new().expect("a spec file");
-            std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+            std::fs::write(file.path(), spec).expect("the spec is written");
             let mut controller = Controller::bind(controller_config())
                 .await
                 .expect("the controller binds");
@@ -5479,6 +5524,98 @@ mod tests {
                 let placed = selected(ctx.state.workers.take());
                 assert_eq!(placed.url(), URL);
                 assert!(!placed.tells_end());
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The stage's ask states the request's caller, as its selection
+        /// behind the wait does. The controller's spec binds the tenant
+        /// `auth:acme` alone. So the controller's own answer places that
+        /// tenant's request: a frame that stated no caller is bound to
+        /// nothing there, and the stage would answer by that. Another
+        /// tenant's request is bound to nothing, whoever decides. The
+        /// case's turns run on one thread under a recorder of its own, as
+        /// the first case's do.
+        #[test]
+        fn a_grpc_single_request_asked_of_a_controller_states_its_caller() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(asked_as_its_caller(&counted));
+            });
+        }
+
+        /// The turns of the case above, under its recorder.
+        async fn asked_as_its_caller(counted: &metrics_exporter_prometheus::PrometheusHandle) {
+            const URL: &str = "grpc://127.0.0.1:8396";
+            let spec = binding_the_tenant_alone("auth:acme");
+            let (controller, _spec) = controller_holding(&spec).await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+                let caller = |tenant: &str| TenantRequestMeta::new(TenantKey::new(tenant));
+                let ctx_of = |tenant: &str| {
+                    let mut ctx = generate_ctx(&app);
+                    ctx.input.tenant_request_meta = Some(caller(tenant));
+                    ctx
+                };
+                // The gateway's own engine takes the controller's spec, and
+                // its requests state a tenant from then on.
+                let acme = caller("auth:acme");
+                until("the spec that binds the tenant", || {
+                    let callers = app.policy_registry.callers();
+                    let stated = callers.states(placement::Stated::nothing(), None, Some(&acme));
+                    stated.tenant != 0
+                })
+                .await;
+
+                // The tenant's request is placed, whoever decides. The first
+                // turn the series counts for the controller is one its own
+                // answer placed, by the tenant the ask's frame stated.
+                let asked = async {
+                    loop {
+                        let mut ctx = ctx_of("auth:acme");
+                        stage
+                            .execute(&mut ctx)
+                            .await
+                            .expect("a worker for the tenant's request");
+                        assert_eq!(selected(ctx.state.workers.take()).url(), URL);
+                        if counted_for_the_controller(counted) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), asked)
+                    .await
+                    .expect("a placement of the controller's");
+
+                let mut ctx = ctx_of("auth:other");
+                let unbound = stage
+                    .execute(&mut ctx)
+                    .await
+                    .expect_err("no binding takes another tenant's request");
+                assert_eq!(unbound.status(), StatusCode::NOT_IMPLEMENTED);
+                assert!(ctx.state.workers.is_none());
+                stop.send(()).expect("the controller still serves");
             };
             let (served, ()) = tokio::join!(served, gateway);
             served.expect("the controller stops clean");
@@ -5920,6 +6057,7 @@ mod tests {
                     None,
                     None,
                     &[],
+                    placement::Stated::nothing,
                     placement::OwnPlacer(stage.policy_registry.engine()),
                     None,
                 )
@@ -6184,7 +6322,7 @@ mod tests {
     }
 
     /// The retained plan of a retry: one tokenized request carrying `ids`.
-    fn retained_plan(ids: &[u32]) -> ExecutionPlan {
+    pub(super) fn retained_plan(ids: &[u32]) -> ExecutionPlan {
         ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Vllm(
             Box::new(vllm::GenerateRequest {
                 request_id: "retained".to_string(),
@@ -6225,6 +6363,7 @@ mod tests {
             streaming: false,
             created: 0,
             headers: None,
+            caller: None,
             rate_limit_cell: None,
             routing: RoutingSnapshot {
                 context_requirements: ContextRequirements::default(),
@@ -12229,6 +12368,7 @@ mod tests {
                         None,
                         None,
                         &[],
+                        placement::Stated::nothing,
                         placement::OwnPlacer(stage.policy_registry.engine()),
                         None,
                     )
@@ -14130,7 +14270,7 @@ mod tests {
 
     // ---- the pre-selection queue timeout ---------------------------------------------------
 
-    fn regular_stage(registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
+    pub(super) fn regular_stage(registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
         WorkerSelectionStage::new(
             registry,
             Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
@@ -14141,7 +14281,10 @@ mod tests {
 
     /// A generate request's context, tokenized, accepted by the gateway at
     /// `accepted` (or carrying no stamp at all).
-    fn prepared_ctx(registry: Arc<WorkerRegistry>, accepted: Option<Instant>) -> RequestContext {
+    pub(super) fn prepared_ctx(
+        registry: Arc<WorkerRegistry>,
+        accepted: Option<Instant>,
+    ) -> RequestContext {
         let body = serde_json::json!({"model": "test-model", "text": "Hello"});
         prepared_ctx_of(registry, accepted, body)
     }

@@ -120,14 +120,20 @@ impl HeaderAsked {
     }
 }
 
+// `asks_nothing` and `holds` each name every field of the struct in one
+// pattern, so a field added later stops the build here until both have
+// answered for it.
 impl RequestMatch {
     /// Whether the binding asks nothing of a request: every request of its
     /// model and phase is its own.
     pub(crate) const fn asks_nothing(&self) -> bool {
-        self.prompt_size.is_none()
-            && self.tenant.is_none()
-            && self.priority.is_none()
-            && self.header.is_none()
+        let Self {
+            prompt_size,
+            tenant,
+            priority,
+            header,
+        } = self;
+        prompt_size.is_none() && tenant.is_none() && priority.is_none() && header.is_none()
     }
 
     /// Whether every field holds for the request of `facts`. The prompt's
@@ -139,11 +145,17 @@ impl RequestMatch {
     /// engine's `place` module): a field added here is stated there too.
     /// A debug build asserts at each making that the two find one binding.
     fn holds(&self, facts: &RequestFacts<'_>) -> bool {
+        let Self {
+            prompt_size,
+            tenant,
+            priority,
+            header,
+        } = self;
         let sized = |(least, most): (u32, u32)| (least..=most).contains(&facts.prompt_size());
         let banded = |(least, most): (i32, i32)| (least..=most).contains(&facts.priority);
-        let (tenant, header) = (self.tenant.as_ref(), self.header.as_ref());
-        self.prompt_size.is_none_or(sized)
-            && self.priority.is_none_or(banded)
+        let (tenant, header) = (tenant.as_ref(), header.as_ref());
+        prompt_size.is_none_or(sized)
+            && priority.is_none_or(banded)
             && tenant.is_none_or(|tenant| tenant.is(facts.tenant))
             && header.is_none_or(|header| header.carried_by(facts))
     }
@@ -720,6 +732,26 @@ impl Engine {
     pub(crate) fn matches_requests(&self) -> bool {
         let by_model = self.by_model.as_deref();
         by_model.is_some_and(|table| !table.asked.is_empty())
+    }
+
+    /// Whether the document reads a request's tenant, and whether it reads
+    /// a request's priority band. A binding reads each by its match
+    /// (`match.tenant`, `match.priority`), and a canary reads the tenant
+    /// where it names its requests by their tenants (`canary.tenants`). A
+    /// host whose catalog says it states the two facts may read each at a
+    /// cost of its own only where this says the document reads it, and
+    /// state none of it elsewhere: nothing of the document reads what such
+    /// a host leaves out. A plugin's view is the other reader of the two
+    /// facts: under such a host it shows a request's tenant, or its band,
+    /// only under a document that reads it so.
+    #[must_use]
+    pub fn asks_of_callers(&self) -> (bool, bool) {
+        let asked = self.by_model.as_deref();
+        let asked = asked.map_or(&[][..], |table| &table.asked);
+        let canary = |entry: &Entry| entry.canary.as_ref().is_some_and(super::Canary::by_tenants);
+        let tenant = asked.iter().any(|asks| asks.tenant.is_some());
+        let priority = asked.iter().any(|asks| asks.priority.is_some());
+        (tenant || self.bindings.iter().any(canary), priority)
     }
 
     /// Whether the binding at `at` asks a request field

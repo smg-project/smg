@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    document::spec::Override,
+    document::spec::{Override, SpecError},
     engine::{
         decision::PROFILE_OVERRIDE,
         in_process::{document::SingleFirst, single::ID_RUN},
@@ -142,6 +142,47 @@ fn a_name_the_binding_cannot_take_declines_the_request() {
     assert_eq!(went(&list, allowed.place(&request)), (0, "first"));
     let (_, label) = went(&list, allowed.place_overriding(&request, b"turns"));
     assert_eq!(label, "turns", "a profile the binding could name");
+}
+
+/// A host's judge is asked of each document a named profile is validated
+/// as ([`StageRegistry::judged_by`]): the spec with the binding's profile
+/// written as the named one. A judge that refuses by a binding's profile
+/// takes the spec as it is written, and a request that names the profile
+/// it refuses is declined, as one that names a profile the validator
+/// refuses is. A profile the judge takes is named as before, and the spec
+/// that writes the refused profile is refused in the judge's words.
+#[test]
+fn a_profile_the_hosts_judge_refuses_is_one_no_request_names() {
+    fn refusal() -> SpecError {
+        SpecError::BadField {
+            path: "bindings[0].profile".to_owned(),
+            value: "turns".to_owned(),
+            reason: "a profile this host binds",
+        }
+    }
+    // A host that binds no rotation.
+    let judge = |document: &PolicySpec| {
+        let mut bound = document.bindings.iter().map(|binding| &binding.profile);
+        if bound.any(|profile| profile.as_deref() == Some("turns")) {
+            return Err(refusal());
+        }
+        Ok(())
+    };
+    let catalog = StageRegistry::builtin().naming_profiles().judged_by(judge);
+    let document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
+    let taken = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let allowed = hosted(InProcess::new(taken.expect("the spec as it is written")));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let declined = allowed.place_overriding(&request, b"turns");
+    assert_eq!(declined.err(), Some(DECLINED), "the refused profile");
+    let (_, label) = went(&list, allowed.place_overriding(&request, b"shade"));
+    assert_eq!(label, "shade", "a profile the judge takes");
+    assert_eq!(went(&list, allowed.place(&request)), (0, "first"));
+    let written = spec(r#"{ "profile": "turns" }"#);
+    let refused = AppliedSpec::validate_in(&written, &catalog, &[]);
+    assert_eq!(refused.err(), Some(refusal()));
 }
 
 /// A request that names no profile its binding takes another for is placed

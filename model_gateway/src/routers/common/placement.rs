@@ -43,6 +43,7 @@ use smg_worker::{
 };
 use tracing::{debug, warn};
 
+pub(crate) use super::place_request::stating;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::policies::UnderController;
 use crate::{
@@ -10121,7 +10122,7 @@ pub(crate) mod tests {
     /// engine decides under the document the same settings mean, checked
     /// as the gateway's start checks it: over the gateway's own table of
     /// stages, which says that the gateway lends its ring
-    /// (`RouterConfig::hosted_stages`).
+    /// (`RouterConfig::stage_table`).
     fn hosted_ring_policies(
         settings: &crate::config::RouterConfig,
     ) -> (PolicyRegistry, PolicyRegistry) {
@@ -10130,8 +10131,8 @@ pub(crate) mod tests {
             settings.routing_key_override.clone(),
         );
         let document = settings.policy_document().expect("the settings' document");
-        let stages = crate::config::RouterConfig::stock_stages();
-        let spec = settings.hosted_policy(&document, stages);
+        let stages = settings.stage_table(None);
+        let spec = settings.hosted_policy(&document, &stages);
         engine_on(
             &engine,
             spec.expect("the gateway's check takes the document"),
@@ -10320,7 +10321,7 @@ pub(crate) mod tests {
     /// the classic ring does, beside any block size. The gateway lends the
     /// engine its ring, which reads a prompt's head in tokens and no
     /// block, and its table of stages says so
-    /// (`RouterConfig::hosted_stages`): the settings and the gateway's
+    /// (`RouterConfig::stage_table`): the settings and the gateway's
     /// check hold the ring to no block size. A ring of 4,112 tokens, more
     /// blocks of 16 than a request carries. A ring of 256 tokens over a
     /// boundary of 8 tokens, under one block, and over one of 8,192, past
@@ -11468,7 +11469,7 @@ pub(crate) mod tests {
             .iter()
             .all(|binding| binding.sessions.is_some()));
         let spec = config
-            .hosted_policy(&in_force, RouterConfig::stock_stages())
+            .hosted_policy(&in_force, &config.stage_table(None))
             .expect("the gateway's check takes a rule beside a match");
         let policies = PolicyRegistry::of_config(&config);
         assert!(policies.runs_supplied_document());

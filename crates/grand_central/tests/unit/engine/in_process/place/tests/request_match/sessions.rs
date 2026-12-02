@@ -73,9 +73,16 @@ impl Host {
 
     /// One request of `tokens` prompt tokens that carries `headers`.
     fn sent(&self, tokens: usize, headers: &dyn HeaderRead) -> Sent {
+        self.sent_by(0, tokens, headers)
+    }
+
+    /// [`Self::sent`] by a caller whose tenant the host states by the
+    /// fingerprint `tenant_hash` alone. Zero states no tenant.
+    fn sent_by(&self, tenant_hash: u64, tokens: usize, headers: &dyn HeaderRead) -> Sent {
         let id = format!("request-{}", self.asked.replace(self.asked.get() + 1));
         let ids = [7; 8];
         let request = PlaceRequest {
+            tenant_hash,
             prompt: Prompt {
                 tokens: Some(&ids[..tokens]),
                 ..Prompt::NONE
@@ -186,6 +193,41 @@ fn a_request_whose_binding_states_no_rule_carries_no_key() {
             "a rule on {ruled} tokens"
         );
     }
+}
+
+/// A host that holds a tenant's fingerprint alone states that, as an SMG
+/// gateway does, and the call reads the request's key off the tenant's own
+/// binding all the same: the lookup reads the tenant as the decision does.
+/// Here the tenant's binding states the rule and the last binding none, in
+/// a host that states a tenant. The tenant's keyed request goes back to
+/// its worker, under its own binding. Another tenant's carries no key,
+/// whatever its header, and takes the list's turns.
+#[test]
+fn a_tenant_stated_by_its_fingerprint_is_keyed_by_the_rule_of_its_binding() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
+        "view":{"headers":["x-talk"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","tenant":"acme"},"profile":"turns",
+           "sessions":{"sticky_header":"x-talk"}},
+          {"match":{"model":"*"},"profile":"turns"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().stating_tenants();
+    let host = Host::of(keyed_by_binding(&document, catalog));
+    let session = [("x-talk", "s-1")];
+    let (acme, other) = (fingerprint(b"acme"), fingerprint(b"other"));
+    let pinned = host.sent_by(acme, 1, &session);
+    assert_eq!((pinned.1.as_deref(), pinned.2), (Some("s-1"), Some(0)));
+    for turn in 0..4 {
+        assert_eq!(host.sent_by(acme, 1, &session), pinned, "turn {turn}");
+    }
+    let unkeyed = [(); 4].map(|()| host.sent_by(other, 1, &session));
+    assert!(moved(&unkeyed), "{unkeyed:?}");
+    for (_, key, binding) in unkeyed {
+        assert_eq!((key, binding), (None, Some(1)));
+    }
+    // The requests between them moved no pin.
+    assert_eq!(host.sent_by(acme, 1, &session), pinned);
 }
 
 /// A canary by `percent` beside such a rule draws a keyed request by its

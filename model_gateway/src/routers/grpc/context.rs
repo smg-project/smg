@@ -499,6 +499,10 @@ pub(crate) struct DispatchContext {
     /// at the edge (see `helpers::request_wall_clock`).
     pub created: u64,
     pub headers: Option<HeaderMap>,
+    /// The request's caller, as its route's meta names it, moved here at
+    /// the build: a retry's selection states it to Grand Central again,
+    /// under the spec in force at that attempt.
+    pub caller: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
     pub routing: RoutingSnapshot,
     pub wire: WireConstraint,
@@ -1484,6 +1488,7 @@ impl RequestContext {
             streaming,
             created,
             headers,
+            caller: tenant_request_meta,
             rate_limit_cell,
             routing,
             wire,

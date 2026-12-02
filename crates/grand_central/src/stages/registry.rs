@@ -524,8 +524,9 @@ impl StageRegistry {
     /// The catalog of a host that states each request's tenant. The host
     /// owes one thing for the word: the tenant its own check of the caller
     /// resolved for a request stands in the request it hands the engine
-    /// (`PlaceRequest::tenant`, or [`RequestFacts::tenant`] where the host
-    /// makes the facts itself).
+    /// (`PlaceRequest::tenant`, or its fingerprint in
+    /// `PlaceRequest::tenant_hash`, or [`RequestFacts::tenant`] where the
+    /// host makes the facts itself).
     ///
     /// The validator takes a binding that states `match.tenant` over this
     /// catalog, and a binding's canary by `tenants`. Over any other it
@@ -622,28 +623,40 @@ impl StageRegistry {
     /// The catalog of a host that judges a document itself, ahead of the
     /// validator's own checks. `judge` refuses a document for a reason of
     /// the host's own: a field no request of that host can hold, or one
-    /// its settings leave out. A later call replaces the judge.
+    /// its settings leave out. A later call replaces the judge, and
+    /// [`Self::judged_also_by`] keeps it.
     ///
     /// The validator asks the judge first, at every door that validates
     /// over this catalog, and answers a refusal as it answers its own. The
-    /// doors are a start and a relabel ([`PolicySpec::validate_in`]), the
-    /// operator door's apply, enforce, dry run and roll back, a record's
-    /// entry, the dry run of a host with no store, and a document a
-    /// controller pushes. At each one the refusal is in the judge's words
+    /// doors are a start and a later document ([`PolicySpec::validate_in`]),
+    /// the operator door's apply, enforce, dry run and roll back, a
+    /// record's entry, the dry run of a host with no store, and a document
+    /// a controller pushes. At each one the refusal is in the judge's words
     /// and the document in force stays.
     ///
+    /// Where a binding says `override: allowed`, the validator checks the
+    /// document once more for each profile a request may name, with that
+    /// binding's profile written as the named one and its canary left out.
+    /// The judge is asked of each such document too. A refusal there
+    /// leaves that profile out of those a request may name, and the
+    /// document stands.
+    ///
     /// What a judge may assume: the document is as it was read, and nothing
-    /// of it is checked yet. The judge is asked on any thread and more than
-    /// once a document: of the standing document again, of a record and of
-    /// a rollback too. It reads the document against its host's settings.
-    /// It waits for nothing and takes no lock a request holds. A judge that
-    /// panics is held where a door holds a document's fault, as a stage's
-    /// check that panics is.
+    /// of it is checked yet. At the operator door, a record's entry, a
+    /// rollback and a push, its `generation` is the number the door wrote
+    /// and not the document's own line. The judge is asked on any thread
+    /// and more than once a document: of the standing document again, of a
+    /// record and of a rollback too. It reads the document against its
+    /// host's settings. It waits for nothing and takes no lock a request
+    /// holds. A judge that panics is held where a door holds a document's
+    /// fault, as a stage's check that panics is.
     ///
     /// A judge builds no stage, so the table keeps its number: an engine
     /// keeps a profile's stages from one document to the next over a
     /// judged table as over that table with no judge. No request reads the
-    /// catalog, and a table with no judge pays one test a validation.
+    /// catalog, and a table with no judge pays one test at each pass of the
+    /// validator's entry: one a validation, and one more for each document
+    /// a named profile is checked as.
     #[must_use]
     pub fn judged_by(
         mut self,
@@ -651,6 +664,20 @@ impl StageRegistry {
     ) -> Self {
         self.judge = Some(Box::new(judge));
         self
+    }
+
+    /// [`Self::judged_by`] for a host that is handed a catalog another hand
+    /// may have judged: the judge the catalog holds stays and is asked
+    /// first, and `judge` is asked of a document that one took. A document
+    /// either refuses is refused, in the words of the one that refused it.
+    /// Over a catalog that holds no judge, `judge` alone is asked.
+    #[must_use]
+    pub fn judged_also_by(
+        mut self,
+        judge: impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static,
+    ) -> Self {
+        let earlier = self.judge.take().unwrap_or_else(|| Box::new(|_| Ok(())));
+        self.judged_by(move |document| earlier(document).and_then(|()| judge(document)))
     }
 
     /// The host's own word on `document`, where the catalog holds a judge:

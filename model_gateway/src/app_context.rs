@@ -845,9 +845,9 @@ impl AppContextBuilder {
         // listener, so a document that is refused ends the start in its own
         // words. The engine is started last, from the document that was
         // checked here. A host's table is made the gateway's first, with
-        // the word that this process lends its ring
-        // (`RouterConfig::hosted_stages`).
-        let policy_stages = policy_stages.map(|own| RouterConfig::hosted_stages(Some(own)));
+        // this gateway's own words (`RouterConfig::stage_table`): it lends
+        // its ring, states a request's caller and judges a caller's match.
+        let policy_stages = policy_stages.map(|own| router_config.stage_table(Some(own)));
         let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
@@ -1163,7 +1163,7 @@ impl AppContextBuilder {
     /// validated against `stages`. A host's table holds the stock stages and
     /// the host's own, so a supplied document may name both. With no table
     /// the document is validated against the stock one. Either table is one
-    /// `RouterConfig::hosted_stages` made, and the routing settings are
+    /// `RouterConfig::stage_table` made, and the routing settings are
     /// asked over the same table. `None` where the configuration leaves the
     /// classic policies in place.
     ///
@@ -1218,8 +1218,10 @@ impl AppContextBuilder {
             return Ok(None);
         }
         // One table for the settings' planner and for the check: the one
-        // this start was handed, or the stock one of this process.
-        let stages = stages.unwrap_or_else(|| RouterConfig::stock_stages());
+        // this start was handed, or the stock one of this gateway. The
+        // stock one is made either way: a table's making is a start's cost.
+        let stock = config.stage_table(None);
+        let stages = stages.unwrap_or(&stock);
         let document = config
             .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
@@ -1306,7 +1308,7 @@ impl AppContextBuilder {
     /// worker's `policy` label. It is checked as the start checks its own
     /// (`RouterConfig::hosted_policy_with_labels`). The maker owns a copy of
     /// the settings and `stages`, the table the start was handed, or the
-    /// stock one where it was handed none, as `RouterConfig::hosted_stages`
+    /// stock one where it was handed none, as `RouterConfig::stage_table`
     /// makes either.
     ///
     /// The registry is handed it with the engine and puts each spec it makes
@@ -1315,7 +1317,7 @@ impl AppContextBuilder {
     /// document.
     fn respec(config: &RouterConfig, stages: Option<StageRegistry>) -> crate::policies::Respec {
         let config = config.clone();
-        let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
+        let stages = stages.unwrap_or_else(|| config.stage_table(None));
         Box::new(move |labels, generation| {
             config.hosted_policy_with_labels(labels, generation, &stages)
         })
@@ -1488,7 +1490,7 @@ impl AppContextBuilder {
             let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
             // A pushed spec is checked over a table the gateway's maker
             // made, as the start's own spec is.
-            let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
+            let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             // The registry's cell is the keeper's: a request's ask of the
             // controller goes through the link, and names each worker by
@@ -1509,9 +1511,10 @@ impl AppContextBuilder {
     /// two steps, in their order and with nothing added (`policy_in_force`,
     /// then `start_engine`). It is not a second start. `stages` is
     /// the table a host would bring, where the test brings one. It is read
-    /// as the test made it: the gateway's own word is in it only where the
-    /// test made it by `RouterConfig::hosted_stages`. A configuration that
-    /// leaves Grand Central off starts nothing.
+    /// as the test made it: the gateway's own words and its judge are in
+    /// it only where the test made it by `RouterConfig::stage_table`,
+    /// and they are those of the configuration it was made by. A
+    /// configuration that leaves Grand Central off starts nothing.
     /// The engine is handed the test's worker registry and its load
     /// monitor's channel. Such a context keeps no cache-event monitor, so
     /// the engine is handed none, and the trees it is lent where its
@@ -2933,7 +2936,7 @@ mod tests {
         let left_out = |config: &RouterConfig| {
             let document = config.policy_document_in_force();
             let document = document.expect("the settings' document");
-            let left = config.left_out(&document, RouterConfig::stock_stages());
+            let left = config.left_out(&document, &config.stage_table(None));
             left.expect("the planner's answer")
         };
         // The override's headers leave the routing key header out. The
