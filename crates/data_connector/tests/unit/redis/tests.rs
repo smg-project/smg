@@ -177,6 +177,97 @@ async fn the_take_out_keeps_an_id_whose_record_stands_and_takes_one_whose_record
     conn.del::<_, ()>(&record).await.expect("the record leaves");
 }
 
+/// A response stored again under another identifier is a response of that one
+/// alone, on a live server: its id stays in the index of the first identifier,
+/// and the list and the delete by the first reach it no more; the list by the
+/// second answers it and the record reads by its id.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_response_stored_again_under_another_identifier_leaves_the_reach_of_the_first() {
+    let Ok(url) = std::env::var("DATA_CONNECTOR_TEST_REDIS_URL") else {
+        return;
+    };
+    let storage = RedisResponseStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 1,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days: None,
+        })
+        .expect("a pool is built without a connection"),
+    );
+
+    // Names of this run alone: one response, stored under a first identifier
+    // and then again under a second.
+    let mut response = StoredResponse::new(None);
+    let run = response.id.0.clone();
+    let (first, second) = (format!("sid_first_{run}"), format!("sid_second_{run}"));
+    for identifier in [&first, &second] {
+        response.safety_identifier = Some(identifier.clone());
+        storage
+            .store_response(response.clone())
+            .await
+            .expect("a store");
+    }
+    // What the stores leave: the index of the first still holds the id. The
+    // pool holds one connection, so this read gives it back before the store
+    // asks for it again.
+    let index = storage.safety_key(&first);
+    let left: Vec<String> = {
+        let mut conn = storage.conn().await.expect("connect");
+        conn.zrange(&index, 0, -1).await.expect("the index")
+    };
+    assert_eq!(
+        left,
+        [run.as_str()],
+        "the id stays in the index of the first"
+    );
+
+    let listed = storage
+        .list_identifier_responses(&first, None, None)
+        .await
+        .expect("the list by the first");
+    assert!(
+        listed.is_empty(),
+        "the list by the first answers a response of the second"
+    );
+    let went = storage
+        .delete_identifier_responses(&first, None)
+        .await
+        .expect("the delete by the first");
+    assert_eq!(
+        went, 0,
+        "the delete by the first takes a response of the second"
+    );
+    let read = storage
+        .get_response(&response.id)
+        .await
+        .expect("the read by id");
+    assert_eq!(
+        read.and_then(|stored| stored.safety_identifier),
+        Some(second.clone()),
+        "the record stands and holds the second"
+    );
+    let listed = storage
+        .list_identifier_responses(&second, None, None)
+        .await
+        .expect("the list by the second");
+    let listed: Vec<&str> = listed.iter().map(|stored| stored.id.0.as_str()).collect();
+    assert_eq!(listed, [run.as_str()], "the list by the second answers it");
+
+    // The names of this run leave the server.
+    let went = storage
+        .delete_identifier_responses(&second, None)
+        .await
+        .expect("the delete by the second");
+    assert_eq!(went, 1, "the delete by the second takes it");
+    let mut conn = storage.conn().await.expect("connect");
+    conn.del::<_, ()>(&index)
+        .await
+        .expect("the index of the first leaves");
+}
+
 /// A server error as the client reads it off the wire.
 fn server_error(line: &str) -> redis::RedisError {
     redis::parse_redis_value(format!("-{line}\r\n").as_bytes())
