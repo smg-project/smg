@@ -117,9 +117,9 @@ pub mod transcription {
     }
 
     /// One pass over `text` that drops every `<|token|>` whose token is not
-    /// empty and holds no `|`. The closer nearest behind the read position is
-    /// found once and kept for the openers ahead of it, so a pass reads the
-    /// text once.
+    /// empty and holds no `|`. The first closer at or after an opener's body is
+    /// found once and reused by every later opener whose body does not pass
+    /// it, so a pass reads the text once.
     fn strip_chatml_like_tokens(text: &str) -> String {
         let mut output = String::with_capacity(text.len());
         let mut read = 0;
