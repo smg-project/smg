@@ -18,7 +18,9 @@
 //! **Two bounds, whichever comes first.** A file remembers a lease for
 //! [`REMEMBERED_FOR`] from its end, and the last [`REMEMBERED`] ends at
 //! most. Past either, a dispatch that names the lease meets none, as it did
-//! before the file remembered any.
+//! before the file remembered any. A lease a gateway's page says was sent
+//! stands outside the second bound (`Remembered::hold`, a served
+//! controller's): its restore hands its dispatch with it.
 //!
 //! **The ways out.** A dispatch files the lease again. A release or an end
 //! that names it says no send will come, and a record filed under its key
@@ -36,9 +38,14 @@
 //! ([`Remembered::forget_aged`]): no timer runs for it. A gateway that is
 //! let go takes one pass over what its files remember.
 //!
-//! A file that remembers nothing holds no table: both are let go when the
-//! last place leaves. The file itself holds one word for them
-//! ([`Remembered`]), so a file of leases keeps its size.
+//! A file that remembers nothing holds no table, with one exception. Both
+//! are let go when the last place leaves and no held lease is left, and
+//! when a dispatch takes the last held lease of a file with no place. A
+//! held lease that leaves another way leaves them behind, empty: a word
+//! that forgets it, its age at a read, its gateway let go. They stand
+//! until the file's next place leaves, or a dispatch takes its next held
+//! lease. The file itself holds one word for them ([`Remembered`]), so a
+//! file of leases keeps its size.
 
 use std::{collections::VecDeque, time::Instant};
 
@@ -123,15 +130,41 @@ impl Remembered {
         tables.leases.get(key).map(|kept| &**kept)
     }
 
+    /// Holds the lease a gateway's page says was sent, under `key`, as
+    /// [`Self::keep`] keeps one, and in no place of the order. So the
+    /// bound of the places lets it go for no later end, and the dispatch
+    /// its restore hands in the same step finds it ([`Self::take`]). Its
+    /// age counts from `held` all the same. One the file remembers under
+    /// the key leaves its place behind, empty.
+    #[cfg(feature = "controller")]
+    pub(super) fn hold(&mut self, key: Key, sides: Sides, keyed: bool, held: Instant) {
+        let kept = Kept {
+            sides,
+            keyed,
+            ended: held,
+        };
+        let tables = self.0.get_or_insert_with(Box::default);
+        tables.leases.insert(key, Box::new(kept));
+    }
+
     /// Takes the lease remembered under `key` out, for the dispatch that
-    /// files it again. Its place stays behind, empty.
+    /// files it again. Its place stays behind, empty. A held lease stands
+    /// in no place: the last one out of a file with no place takes both
+    /// tables with it.
     pub(super) fn take(&mut self, key: &Key) -> Option<Kept> {
-        self.0.as_mut()?.leases.remove(key).map(|kept| *kept)
+        let tables = self.0.as_mut()?;
+        let kept = tables.leases.remove(key)?;
+        if tables.order.is_empty() && tables.leases.is_empty() {
+            self.clear();
+        }
+        Some(*kept)
     }
 
     /// A release or an end names `key`, or a record is filed under it: no
     /// send will come for the lease, and the file remembers it no more. A
-    /// file that remembers nothing hashes no key.
+    /// file that holds no table hashes no key. The tables are not let go
+    /// here: where the lease was a held one, the last of a file with no
+    /// place, they stand empty until the file's next place leaves.
     pub(super) fn forget(&mut self, key: &Key) {
         if let Some(tables) = &mut self.0 {
             tables.leases.remove(key);
@@ -187,7 +220,8 @@ impl Remembered {
 
     /// The first place leaves, with the lease it still names: the one kept
     /// at that place's own instant. A lease a later end kept under the
-    /// same key stands. The last place takes both tables with it.
+    /// same key stands, and so does a held one. The last place takes both
+    /// tables with it, where no held lease is left.
     fn let_first_go(&mut self) {
         let Some(tables) = &mut self.0 else {
             return;
@@ -198,7 +232,7 @@ impl Remembered {
                 leases.remove(&key);
             }
         }
-        if tables.order.is_empty() {
+        if tables.order.is_empty() && tables.leases.is_empty() {
             self.clear();
         }
     }

@@ -178,7 +178,7 @@ pub(crate) fn released(
 /// such an id. A frame under one is handed to no file: none could find a
 /// lease, and each would take a slot of a file's ring, where a full ring
 /// holds its hand.
-const fn own(lease: LeaseId) -> bool {
+pub(super) const fn own(lease: LeaseId) -> bool {
     lease.0 & LeaseId::OWN != 0
 }
 

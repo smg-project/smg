@@ -66,9 +66,9 @@ pub use journal::{Journal, Position};
 pub use leases::{
     DecodeMark, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, PickRecord, Sides,
 };
-#[cfg(feature = "controller")]
-pub(crate) use memory::DecodeIssue;
 pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreStats};
+#[cfg(feature = "controller")]
+pub(crate) use memory::{DecodeIssue, Listed};
 pub use snapshot::StoreSnapshot;
 pub use workers::{
     identity, identity_of, token, HealthPolicy, MembershipChange, Overload, ProviderKey,

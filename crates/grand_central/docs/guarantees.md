@@ -56,6 +56,10 @@ This page says what a decision books and what the service refuses. It also cover
 | The credits of a decide stream | 128 |
 | The decide streams of a gateway | 256 |
 | The wait for `Hello` | 5 seconds |
+| The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
+| The wait for all the pages of a `Hello` | 30 seconds |
+| The leases a `Hello` counts for its pages | 65,536, held until the last page in 6 MiB |
+| The pins a `Hello` counts for its pages | 65,536, none of them kept |
 | A gateway's grace after a disconnect | 10 seconds |
 | The gateways in the table | 4,096 |
 | The vetoes of a gateway | 4,096, and 8 kinds a worker |
@@ -65,6 +69,7 @@ This page says what a decision books and what the service refuses. It also cover
 | The snapshots that wait | 32 |
 | The lease rows of a snapshot | 3,000, and 1 MiB |
 | The sides a snapshot reads of one file of leases | 4,096 |
+| The leases one hold of a file reads for those a `Hello`'s pages omit | 4,096 |
 | The leases one file remembers behind their dispatch deadline | 4,096, in under 2 MiB |
 | How long a file remembers such a lease | 120 seconds from the deadline's end |
 | The gateway rows of a snapshot | 512 KiB |
@@ -205,6 +210,40 @@ Two counters tell what happened, on the admin listener's `/metrics`:
 - `stream_gone` counts an answer whose stream had ended before the answer reached its queue, or with the answer still in that queue.
 - After a stream's end a repeat can read `none`: the stream gave the lease up, or the first ask was never decided. That is no error.
 - A marked request counts under neither label where its mark is not read. Among the cases: a frame the checks refuse, a replica that does not lead, raw prompt text, and a `Busy` answered before a decider takes it.
+
+## When a gateway meets a new leader
+
+A leader keeps its leases in memory, and no standby follows them. A replica that takes the lead holds none of them. A gateway tells it the requests it still holds, on the pages behind its `Hello` (`HelloPage` in [`contracts`](../contracts)).
+
+- A `Hello` on protocol 3 that counts a lease or a pin owes its pages, and its `Welcome` follows the last. Any other frame in a page's place ends the stream.
+- Each page comes within the `Hello`'s 5 seconds of the frame before it, and all of them within 30 seconds of the `Hello`. A stream that still owes a page at either end is closed with `DEADLINE_EXCEEDED`.
+- The controller restores each single lease a page lists: one under an id a controller minted, on a worker it lists at the rank the page names. `Welcome.leases_restored` counts them.
+- A replica that does not lead reads no page. It answers `NotLeader` where a page is owed.
+- A lease the page says was dispatched is filed at once. It books its worker, and its end is counted and reaches the circuit breaker. No later lease of the pages lets it go ahead of that.
+- A lease that still waits for its dispatch is filed by its own `Dispatched` frame. Until then its file remembers it, under the two bounds of [a late dispatch](#when-a-gateway-loses-its-stream): 120 seconds, and the file's last 4,096. Such leases take places of the file's own.
+- A leader that did not issue a waiting lease holds the one worker its page names, as the first target of the lease's pick. A `Dispatched` frame at index 0 files the lease, and one at another index files nothing.
+- So a gateway lists a waiting lease on the first target of its pick: the one a `Dispatched` frame names by index 0.
+- A listed lease the controller holds already stays as it is held, and no stage hears of it. A gateway that says `Hello` again to the leader that issued its leases changes none.
+- Such a lease counts as restored, whatever worker of those the controller lists at that rank its page names. One whose page names a worker it does not list stays as held and is not counted.
+- One exception: a lease the controller holds as waiting, where the page says it was dispatched, is dispatched on the target of its pick that the page names. It waits a whole new dispatch deadline for that. Where its pick holds no such target it stays as held.
+- The leader that issued a lease can remember its whole pick behind the lease's dispatch deadline. The lease is then filed on the target of that pick that the page names. A page that names a worker the remembered pick does not hold restores nothing.
+- Of the gateway's single leases that its pages do not list, each that was dispatched is released as expired. One that waits for its dispatch is left to its five seconds, and a pair's lease stays.
+- That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two. A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
+
+**What a restored lease carries.**
+
+- Its id, its worker and rank, its request's id, its session key and the tokens its request stated.
+- Its pick is that one worker. The pick's other targets are not on a page.
+- It is dated at the restore, whatever age its page states, and stands under the spec in force then.
+- It states nothing of what its decision did with a session key. It counts for its key's requests in flight, and the session table takes no word of it.
+- A page says no more of its request: no tenant, no profile, and nothing a stage kept of its decision.
+- No stage of this controller decided it. The stages hear its issue and its dispatch at the restore, as they hear any lease's. A count of sends keeps the dispatch for its time limit from there, and `bucket` books the stated tokens on its worker.
+
+**What is not restored yet.**
+
+- A session's pin, idle or of a request in flight. Behind a change of leader a session is placed anew at its next request.
+- A pair's two sides, a chosen decode side, an encode request's lease and a lease the gateway's own engine minted.
+- The reference client sends no page. A gateway that follows a controller through this crate restores nothing yet.
 
 ## Updating a spec
 
