@@ -99,7 +99,7 @@ pub async fn handle_non_streaming_response(mut ctx: RequestContext) -> Response 
         let mut session = McpToolSession::new_with_headers(
             &mcp_orchestrator,
             mcp_servers,
-            &session_request_id,
+            session_request_id,
             forwarded_headers,
         );
         if let Some(tools) = original_body.tools.as_deref() {
