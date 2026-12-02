@@ -426,6 +426,24 @@ fn thought_named(names: &ModelNames<'_>, model: &str) -> Option<Arc<Format>> {
     })
 }
 
+/// Whether `read` is the table a reasoning name set for the model reads the thought alone
+/// with ([`read_for_the_thought`]), the labels' name or the flags': the table itself, kept
+/// once per table and start, so its address tells it. It stands in the place of a legacy
+/// reasoning parser, under which no table gave a JSON answer a tag, and preparation gives
+/// such an answer none (`stages::reading::prepare`). Not the whole table of a name that
+/// gives way ([`thought_named`]), nor the table that reads a model no reasoning name is
+/// set for.
+pub(crate) fn reads_the_thought_alone(names: &ModelNames<'_>, read: &Reading) -> bool {
+    let Reading::Table(format, false) = read else {
+        return false;
+    };
+    let kept = |name: Option<&str>| {
+        name.and_then(read_for_the_thought)
+            .is_some_and(|table| Arc::ptr_eq(&table, format))
+    };
+    kept(names.labels.reasoning.as_deref()) || kept(names.flags.reasoning.as_deref())
+}
+
 /// What one source's names decide for `model` ahead of the registry ([`decision`]): the response
 /// template, or a table, the registry's own format of it where the registry gives `model` the
 /// same table, so the model keeps its own turn opener; `None` when they select nothing, which

@@ -2926,7 +2926,7 @@ const MOVED: &[(&str, usize)] = &[
     ("N f->u", 10),
     ("N f->x", 12),
     ("N n->a", 47),
-    ("N n->t", 124),
+    ("N n->t", 70),
     ("N t->a", 60),
     ("N t->n", 174),
     ("P f->r", 53),
@@ -3074,9 +3074,11 @@ fn every_pair_of_legacy_names_and_parts_reads_the_thought_as_the_legacy_parsers_
             .map(|(_, text)| *text)
     }
 
-    // Whether a table tells the thought of a text apart, fed whole as the parse route feeds it.
+    // Whether a table tells the thought of a text apart, fed whole behind what a request with
+    // its thinking switch off replays: the prompt guessed for the text, seeded as a request
+    // seeds its reader, so a table that takes its start from the switch begins outside.
     fn by_table(format: &Arc<Format>, text: &str) -> bool {
-        let prompt = format.unprompted(text);
+        let prompt = format.seed(&format.unprompted(text), || false).to_owned();
         let mut engine = Engine::shared(Arc::clone(format), Declared::default());
         let mut events = Events::new();
         if !prompt.is_empty() {

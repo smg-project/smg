@@ -176,6 +176,14 @@ pub(crate) fn prepare(
     // of where its reader starts (`symphony::PromptThought::begun`).
     let prompt_thought = prompt_thought.map(|thought| thought.decided(reasoning));
     let from_the_table = reading.as_ref().map_err(Clone::clone).and_then(|read| {
+        // A reasoning name read alone stands in the place of a legacy reasoning
+        // parser, under which no table gave a JSON answer a tag: the answer
+        // takes none of the name's table either, wherever a worker's engine
+        // starts its grammar, and the request's own schema goes out as where
+        // no table reads.
+        if asks.answers_in_json(tools) && symphony::reads_the_thought_alone(&names, read) {
+            return Ok(symphony::Prepared::None);
+        }
         symphony::constraint_for(
             read,
             asks,
@@ -2623,6 +2631,183 @@ mod tests {
                 calls.kept().is_empty(),
                 "{request}: no tag of the table to keep"
             );
+        }
+    }
+
+    /// A reasoning name read alone whose legacy parser began outside its thought (`base`
+    /// beside `passthrough`): the request's thinking switch alone marks the thought as begun,
+    /// and the reader hears of it through the decision preparation takes and keeps with the
+    /// replay, which the assignment asks of the table. With the switch on the reader starts
+    /// inside the thought; with it off, outside, as that parser did.
+    #[test]
+    fn a_reasoning_name_read_alone_starts_its_reader_by_the_decision_preparation_kept() {
+        const LISTED: &str = "meta-llama/Llama-4-Scout-17B-16E-Instruct";
+        const UNOPENED: &str = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(
+                json!({"model": LISTED, "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .expect("chat request"),
+        );
+        let tools = chat.tools.clone().unwrap_or_default();
+        // Whether the assignment replays a prompt, and the reasoning and the content the
+        // reader takes from an output that closes a thought it never opened.
+        let read_under = |switch: bool| {
+            let card = ModelCard::new(LISTED)
+                .with_tool_parser("passthrough")
+                .with_reasoning_parser("base");
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                LISTED.into(),
+                pool_of(card, &[]),
+            );
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
+            let asks = Asks::Chat(&chat);
+            let prepared = prepare(
+                &ctx, asks, &tools, None, UNOPENED, switch, &tokenizer, "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            ctx.state.parser_names = Some(prepared.names);
+            ctx.state.prompt_thought = Some(prepared.prompt_thought);
+            let decided = decide(
+                &mut ctx,
+                asks,
+                &tools,
+                UNOPENED,
+                prepared.constraint,
+                |_| panic!("no call is asked: no auto tag"),
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            let assignment = decided.assignment.expect("the table reads the response");
+            let mut delta = symphony::Delta::default();
+            let mut events = ::symphony::Events::new();
+            let mut reader = symphony::Reader::new(&assignment, Arc::clone(&tools), &mut events)
+                .expect("a reader");
+            reader
+                .tail("plan</think>answer".to_string(), &mut delta, &mut events)
+                .expect("read");
+            let who = symphony::telemetry::Who {
+                request_id: "test",
+                model: LISTED,
+                choice: 0,
+            };
+            reader
+                .end(::symphony::EngineFinish::Stop, who, &mut events)
+                .expect("ended");
+            let mut reasoning = String::new();
+            let mut content = String::new();
+            for event in events.as_slice() {
+                match event {
+                    ::symphony::Event::Reasoning(text) => reasoning.push_str(&text.text),
+                    ::symphony::Event::Content(text) => content.push_str(&text.text),
+                    _ => {}
+                }
+            }
+            (!assignment.prompt.is_empty(), reasoning, content)
+        };
+        assert_eq!(
+            read_under(true),
+            (true, "plan".to_string(), "answer".to_string())
+        );
+        assert_eq!(
+            read_under(false),
+            (false, String::new(), "plan</think>answer".to_string())
+        );
+    }
+
+    /// A JSON answer under a legacy reasoning name read alone takes no tag of the table: the
+    /// request's own schema goes out, as before a table read the name, wherever a worker's
+    /// engine starts its grammar, whatever the prompt holds and whatever the request's
+    /// thinking switch says. A name that gives way reads with its table whole and a card that
+    /// names no reasoning parser is read by the plain table: their answer stays the table's.
+    #[test]
+    fn a_json_answer_under_a_reasoning_name_read_alone_takes_no_tag() {
+        const LISTED: &str = "meta-llama/Llama-4-Scout-17B-16E-Instruct";
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let prompts = [
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n",
+        ];
+        let found = |card: ModelCard, model: &str, prompt: &str, switch: bool| {
+            let chat: Arc<ChatCompletionRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "response_format": {"type": "json_schema", "json_schema": {
+                        "name": "city",
+                        "schema": {"type": "object", "properties": {"city": {"type": "string"}},
+                            "required": ["city"]},
+                    }},
+                }))
+                .expect("chat request"),
+            );
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(&chat), None, model.into(), pool_of(card, &[]));
+            ctx.state.parser = Some(ParserChoice::Symphony);
+            ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
+            prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &[],
+                None,
+                prompt,
+                switch,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused")
+            .constraint
+            .expect("no refusal of the table")
+        };
+        for name in [
+            "step3",
+            "deepseek_r1",
+            "qwen3_thinking",
+            "base",
+            "glm45",
+            "nano_v3",
+        ] {
+            for (model, passthrough) in [(SERVED, false), (LISTED, true)] {
+                for prompt in prompts {
+                    for switch in [false, true] {
+                        for start in [
+                            ::symphony::GrammarStart::FirstToken,
+                            ::symphony::GrammarStart::Either,
+                            ::symphony::GrammarStart::AfterReasoning,
+                            ::symphony::GrammarStart::Unknown,
+                        ] {
+                            let card = ModelCard::new(model).with_reasoning_parser(name);
+                            let card = if passthrough {
+                                card.with_tool_parser("passthrough")
+                            } else {
+                                card
+                            };
+                            let derived = found(card, model, prompt, switch)
+                                .for_start(start, Default::default())
+                                .expect("derived");
+                            assert!(
+                                derived.is_none(),
+                                "{name}, {model}, {switch}, {start:?}, {prompt:?}: {derived:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for card in [
+            ModelCard::new(SERVED).with_reasoning_parser("kimi"),
+            ModelCard::new(SERVED),
+        ] {
+            assert!(matches!(
+                found(card, SERVED, prompts[0], true),
+                symphony::Prepared::Answer(_)
+            ));
         }
     }
 }

@@ -48,6 +48,7 @@ const RE_EXPORTS: [(&str, &[&str]); 9] = [
             "Emits",
             "ForcedCall",
             "Format",
+            "ThoughtStart",
             "Whitespace",
         ],
     ),
