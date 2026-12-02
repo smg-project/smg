@@ -205,7 +205,7 @@ A batch, ids as decimal text, the header's road and the realtime selection state
 
 - **With no limit written**, no instruction more: that is the bar. A model under a limit takes the engine's whole decision for every request, as under a hold. A host that asks for one pick of a picker gets none for that model.
 - **A request under a limit** pays at its first decision alone: one lookup of its counter for each limit, then the refill, two compares and two subtractions. A counter is an 8-byte fingerprint, and two 8-byte numbers and a 16-byte time at the gateway bucket's widths: 40 bytes.
-- **A host's counters.** A limit holds 65,536 at most. [The admission step](admission.md) bounds a spec at 16 admissions, each of four limits: 4,194,304 counters. At 40 bytes that is 167,772,160 bytes, about 168 MB, before the table's overhead. Build piece 6 states the built counter's bytes and its table's.
+- **A host's counters.** A limit holds 65,536 at most, and an admission four limits. [The admission step](admission.md) bounds a spec at 16 admissions: 4,194,304 counters. At 40 bytes that is 167,772,160 bytes, about 168 MB, before the table's overhead. Build piece 6 states the built counter's bytes and its table's.
 - **What a limit makes a gateway state.** By tenant, each request's tenant: one fingerprint of a key that the gateway already holds. Of tokens, each body's size: the gateway reads a body that a routing header lets main pass unread, as its own limiter does.
 - **The cells to count**, head against parent: the `in_process` cells with no limit, and `asked_answered` under a controller with a limit. New cells show a charge by admission, one by tenant, and one pick against the whole decision.
 
@@ -236,7 +236,7 @@ Each piece lands alone. The first four are what main lacks today, and they can s
 3. **The gateway answers a limit's refusal.** Its routes read a shed's name and its retry hint, and send the 429. That read is one with the admission step's: a limit adds a name to it.
 4. **The routes report use.** A lease's end states its tokens in and out.
 5. **The list's shape.** The fields, their checks and the schema, with the admission page's rows turned. An admission that is on and states a limit is still refused.
-6. **The counter, log-only**, in a host's own process: both keys and the series. `enforce` is still refused.
+6. **The counter, log-only**, in a host's own process: both keys and the series. The piece states the built counter's bytes and its table's. `enforce` is still refused.
 7. **Enforce in a host's own process.** The shed and its hint, the one charge a request, and the reason's docs and the contract's comment widened to a budget.
 8. **Under a controller.** The door's name, the controller's count, and a gateway alone.
 9. **The true-up**, on piece 4.
