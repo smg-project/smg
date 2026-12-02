@@ -2353,30 +2353,132 @@ fn a_sampled_draw_stands_under_a_filter_that_refuses_half_of_the_pool() {
     assert!(got.pick().is_none());
 }
 
+/// What a read of the best scores leaves in `K` slots, each score by its
+/// bits, and the count it answers. A slot the read left alone keeps the
+/// place and the score no row has.
+fn best_bits<const K: usize>(
+    read: impl Fn(&[f32], &mut [(usize, f32); K]) -> usize,
+    scores: &[f32],
+) -> ([(usize, u32); K], usize) {
+    let mut top = [(usize::MAX, f32::NEG_INFINITY); K];
+    let len = read(scores, &mut top);
+    (top.map(|(i, score)| (i, score.to_bits())), len)
+}
+
+/// The pass's law over a list that grows, a row at a time. A row past a
+/// full list enters only where it beats the last row kept, which then
+/// leaves. It stands above each kept row it strictly beats, from the last
+/// one up, and under the first it does not.
+fn a_row_at_a_time<const K: usize>(scores: &[f32], top: &mut [(usize, f32); K]) -> usize {
+    let mut kept: Vec<(usize, f32)> = Vec::with_capacity(K);
+    for (i, &score) in scores.iter().enumerate() {
+        if kept.len() == K {
+            if score <= kept[K - 1].1 {
+                continue;
+            }
+            kept.pop();
+        }
+        let mut at = kept.len();
+        while at > 0 && score > kept[at - 1].1 {
+            at -= 1;
+        }
+        kept.insert(at, (i, score));
+    }
+    top[..kept.len()].copy_from_slice(&kept);
+    kept.len()
+}
+
+/// The pass keeps the rows a read of one row at a time keeps, slot for
+/// slot and score for score by its bits, under the trace's count of slots
+/// and the ranked push's five. The lists are of every length around those
+/// counts and far past them, with ties, scores under zero and scores
+/// without an order. They rise, fall and stand level, and one row that
+/// differs stands at each place of a level list.
+#[test]
+fn the_pass_keeps_the_rows_a_read_of_one_row_at_a_time_keeps() {
+    fn held<const K: usize>(scores: &[f32]) {
+        assert_eq!(
+            best_bits(top_pass::<K>, scores),
+            best_bits(a_row_at_a_time::<K>, scores),
+            "{K} slots over {scores:?}"
+        );
+    }
+    fn held_at_every_count(scores: &[f32]) {
+        held::<1>(scores);
+        held::<TRACE_TOP>(scores);
+        held::<5>(scores);
+    }
+    let values = [
+        0.0f32,
+        -0.0,
+        0.25,
+        0.5,
+        0.5,
+        0.75,
+        1.0,
+        -1.0e-40,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize
+    };
+    for round in 0..3_000usize {
+        // Every tenth list is long: most of its rows beat nobody kept.
+        let rows = if round % 10 == 9 {
+            64 + next() % 600
+        } else {
+            round % 41
+        };
+        // Every third list holds three values alone, so its ties run
+        // long. Of the others every second holds no score without an
+        // order.
+        let among = if round % 3 == 0 {
+            3
+        } else {
+            values.len() - round % 2
+        };
+        let scores: Vec<f32> = (0..rows).map(|_| values[next() % among]).collect();
+        held_at_every_count(&scores);
+    }
+    for rows in [0usize, 1, 4, 5, 6, 7, 8, 9, 16, 17, 64, 512] {
+        // Rising, every row enters. Falling, none behind the slots does.
+        let rising: Vec<f32> = (0..rows).map(|row| row as f32).collect();
+        let falling: Vec<f32> = rising.iter().rev().copied().collect();
+        held_at_every_count(&rising);
+        held_at_every_count(&falling);
+        held_at_every_count(&vec![0.5; rows]);
+        for place in 0..rows.min(40) {
+            for odd in [1.0f32, 0.25, f32::NAN] {
+                let mut scores = vec![0.5f32; rows];
+                scores[place] = odd;
+                held_at_every_count(&scores);
+            }
+        }
+    }
+}
+
 /// A draw's read of the best scores is the whole pass's, slot for slot:
 /// ties, scores under zero, scores without an order and every count of
 /// rows around the count kept. The keys' own read is held to the pass's
 /// at every count, under the count a draw reads by keys too.
 #[test]
 fn the_best_scores_of_a_draw_are_the_best_scores_of_a_pass() {
-    fn bits<const K: usize>(
-        read: impl Fn(&[f32], &mut [(usize, f32); K]) -> usize,
-        scores: &[f32],
-    ) -> ([(usize, u32); K], usize) {
-        let mut top = [(usize::MAX, f32::NEG_INFINITY); K];
-        let len = read(scores, &mut top);
-        (top.map(|(i, score)| (i, score.to_bits())), len)
-    }
     fn held<const K: usize>(scores: &[f32]) {
         assert_eq!(
-            bits(top_drawn::<K>, scores),
-            bits(top_pass::<K>, scores),
+            best_bits(top_drawn::<K>, scores),
+            best_bits(top_pass::<K>, scores),
             "{scores:?}"
         );
         if !scores.iter().any(|score| score.is_nan()) {
             assert_eq!(
-                bits(top_keyed::<K>, scores),
-                bits(top_pass::<K>, scores),
+                best_bits(top_keyed::<K>, scores),
+                best_bits(top_pass::<K>, scores),
                 "{scores:?}"
             );
         }
