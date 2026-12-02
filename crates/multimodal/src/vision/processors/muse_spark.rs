@@ -368,7 +368,8 @@ fn patchify_group(
                             .as_chunks::<CHANNELS>()
                             .0;
                         // The released patch size is known here, so its line
-                        // is split as fixed arrays and not by a loop.
+                        // is split over fixed arrays, in a loop of constant
+                        // length; the other sizes go over slices.
                         if let (Ok(pixels), Ok(r), Ok(g), Ok(b)) = (
                             <&[[u8; CHANNELS]; DEFAULT_PATCH_SIZE]>::try_from(pixels),
                             <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *r),
@@ -1041,6 +1042,50 @@ mod tests {
             let (r, b) = (values[[index, 255]], values[[index, 767]]);
             let red = index % 4 < 2;
             assert_eq!((r > 0.0, b > 0.0), (red, !red), "row {index}");
+        }
+    }
+
+    /// Every value of every row is the byte of its own pixel and channel, at
+    /// the released patch size (the fixed line) and at another (the plain
+    /// copy): no pixel of the image equals its neighbours, so a line, a
+    /// column or a channel out of place changes a value.
+    #[test]
+    fn every_value_of_a_row_is_the_byte_of_its_own_pixel() {
+        let norm = |byte: u8| (f32::from(byte) - 127.5) / 127.5;
+        let pixel = |x: u32, y: u32| {
+            Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 5 + y * 11) % 256) as u8,
+                ((x + y * 2) % 256) as u8,
+            ])
+        };
+        for patch in [14_usize, 16] {
+            // Four patch columns by two patch rows: the image keeps its size.
+            let side = patch as u32;
+            let image = RgbImage::from_fn(4 * side, 2 * side, pixel);
+            let config =
+                PreProcessorConfig::from_json(&format!(r#"{{"patch_size": {patch}}}"#)).unwrap();
+            let output = MuseSparkVisionProcessor::from_preprocessor_config(&config)
+                .preprocess(&[&DynamicImage::ImageRgb8(image)])
+                .unwrap();
+            let block = patch * patch;
+            let features = 2 * CHANNELS * block;
+            assert_eq!(output.encoder_input.shape(), &[8, features]);
+            let values = output.encoder_input.as_f32().into_owned();
+            for row in 0..8 {
+                for index in 0..features {
+                    // A row is its temporal slots (the image fills both), each
+                    // slot its channels, each channel the lines of the patch.
+                    let channel = index / block % CHANNELS;
+                    let x = (row % 4 * patch + index % patch) as u32;
+                    let y = (row / 4 * patch + index / patch % patch) as u32;
+                    assert_eq!(
+                        values[[row, index]],
+                        norm(pixel(x, y)[channel]),
+                        "patch {patch} row {row} value {index}"
+                    );
+                }
+            }
         }
     }
 
