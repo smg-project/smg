@@ -1080,13 +1080,12 @@ impl PolicyRegistry {
     /// things a label's spec cannot do are met behind its apply. It can
     /// write a model's `index` entry anew: the stores of trees it names no
     /// more are let go with their timers, and a store that stays is
-    /// emptied of a model that left it ([`LentTrees::retire`]). And a spec
-    /// that reads the prefixes sent to each worker can have another block
-    /// size than the lent trees were made with: they keep their page, and
-    /// one warning says so. A spec that reads none is told nothing: no
-    /// tree is read under it. The retirement is the call's last step,
-    /// behind the three: a request reads the registry's stored answers
-    /// while it runs.
+    /// emptied of a model that left it ([`LentTrees::retire`]). And it can
+    /// state another block size: the lent trees' page moves with the
+    /// document they follow, and the stores of the page before are let go
+    /// the same way, so a model's next tree has the pushed page and holds
+    /// no prompt. The retirement is the call's last step, behind the
+    /// three: a request reads the registry's stored answers while it runs.
     ///
     /// Two words a start reads once follow the document that took force.
     /// Its pairing word is the engine's to answer, and turns at the apply
@@ -1119,7 +1118,6 @@ impl PolicyRegistry {
         // Read here: the lent trees take the document.
         let shed = RouterConfig::shed_word_of(&document);
         let trees = &self.lent_trees;
-        let (block_size, reads) = (spec.block_size(), spec.needs().sent_prefixes);
         let followed = super::labels::trees_under(trees, workers, document, &spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
@@ -1136,12 +1134,6 @@ impl PolicyRegistry {
         // it walks each tree it empties, and a request reads the answers
         // stored above meanwhile.
         if let Some(owner) = trees.get() {
-            if reads && !owner.pages_by(block_size) {
-                warn!(
-                    block_size,
-                    "The pushed policy spec's block size is not the one the lent trees were made with: the trees keep their page until the gateway starts again, and a prompt's overlap is read by that page"
-                );
-            }
             owner.retire();
         }
         Ok(())
