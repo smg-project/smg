@@ -718,9 +718,10 @@ pub(crate) fn reads_through(
 }
 
 /// The program for `pattern` and its `ends`: the pattern, then each end in turn, its consumed part,
-/// the mark, the part looked ahead at and the match.
+/// the mark, the part looked ahead at and the match. Its instructions are counted first, so the
+/// program is written into room asked for once.
 fn compile<'p>(pattern: &'p Pattern, ends: &'p [End]) -> Vec<Op<'p>> {
-    let mut program = Vec::new();
+    let mut program = Vec::with_capacity(length(pattern, ends));
     emit(&mut program, &pattern.0);
     if ends.is_empty() {
         program.extend([Op::Mark, Op::Done(None)]);
@@ -740,6 +741,42 @@ fn compile<'p>(pattern: &'p Pattern, ends: &'p [End]) -> Vec<Op<'p>> {
         }
     }
     program
+}
+
+/// How many instructions [`compile`] writes for `pattern` and its `ends`.
+fn length(pattern: &Pattern, ends: &[End]) -> usize {
+    let closing = match ends.len() {
+        // The mark and the match.
+        0 => 2,
+        // The mark and the match of each end, and the split before every end but the last.
+        ends => 3 * ends - 1,
+    };
+    let ends: usize = ends
+        .iter()
+        .map(|end| emitted(&end.consume.0) + emitted(&end.ahead.0))
+        .sum();
+    emitted(&pattern.0) + ends + closing
+}
+
+/// How many instructions [`emit`] writes for `atoms`.
+fn emitted(atoms: &[Atom]) -> usize {
+    atoms
+        .iter()
+        .map(|atom| match atom {
+            Atom::Lit(text) => text.chars().count(),
+            Atom::Maybe(text) => 1 + text.chars().count(),
+            Atom::Boundary => 1,
+            Atom::Run {
+                min, max, capture, ..
+            } => {
+                let more = match max {
+                    None => 3,
+                    Some(max) => 2 * usize::from(max.saturating_sub(*min)),
+                };
+                usize::from(*min) + more + 2 * usize::from(capture.is_some())
+            }
+        })
+        .sum()
 }
 
 fn emit<'p>(program: &mut Vec<Op<'p>>, atoms: &'p [Atom]) {
@@ -779,15 +816,11 @@ fn emit<'p>(program: &mut Vec<Op<'p>>, atoms: &'p [Atom]) {
                         program[split] = choose(split + 1, program.len());
                     }
                     Some(max) => {
-                        let splits: Vec<usize> = (*min..*max)
-                            .map(|_| {
-                                program.extend([Op::Jump(0), Op::Class(class)]);
-                                program.len() - 2
-                            })
-                            .collect();
-                        let after = program.len();
-                        for split in splits {
-                            program[split] = choose(split + 1, after);
+                        // Where the run is left is known before its choices are written.
+                        let after = program.len() + 2 * usize::from(max.saturating_sub(*min));
+                        for _ in *min..*max {
+                            let split = program.len();
+                            program.extend([choose(split + 1, after), Op::Class(class)]);
                         }
                     }
                 }
@@ -1200,6 +1233,45 @@ mod tests {
         let mut matcher = Matcher::new(&empty, &[], &word, None);
         assert_eq!(matched(matcher.feed("")).end(), 0);
         assert_eq!(matched(verdict(&empty, &[], None, "abc")).end(), 0);
+    }
+
+    #[test]
+    fn a_program_holds_as_many_instructions_as_were_counted_for_it() {
+        let name = word();
+        let gap = space();
+        let patterns = [
+            Pattern::default(),
+            pattern([lit("<call é"), Atom::Maybe("né".into()), Atom::Boundary]),
+            pattern([run(&gap, 0, None, true), run(&gap, 2, None, false)]),
+            pattern([
+                run(&gap, 0, Some(1), true),
+                run(&gap, 2, Some(5), false),
+                run(&gap, 3, Some(3), true),
+                run(&gap, 4, Some(1), true),
+            ]),
+            pattern([
+                captured(Slot::Name, &name, 1, None, true),
+                captured(Slot::Key, &name, 0, Some(3), false),
+            ]),
+        ];
+        let lists = [
+            vec![],
+            vec![end([lit(">")], [])],
+            vec![
+                end([run(&gap, 0, None, true), lit("</v>")], []),
+                end([], [lit("<v")]),
+                end([lit("é")], [run(&gap, 1, Some(2), true)]),
+            ],
+        ];
+        for pattern in &patterns {
+            for ends in &lists {
+                assert_eq!(
+                    compile(pattern, ends).len(),
+                    length(pattern, ends),
+                    "{pattern:?} followed by {ends:?}"
+                );
+            }
+        }
     }
 
     /// The start a search gives for `text` fed whole, cut once at every place, and a character at
