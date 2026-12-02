@@ -58,7 +58,8 @@ const ENTRY_SEPARATOR_BYTE: u8 = 0x1f;
 /// is never compacted.
 const COMPACTED_ABOVE: usize = 2048;
 
-/// The most keys a span has: a callsite declares at most 32 fields.
+/// The keys a span's entry lists are sized for. A hint, not a bound: a span
+/// with more keys regrows them.
 const MOST_KEYS: usize = 32;
 
 /// The timestamp of every line: [`TIME_FORMAT`] of the UTC clock, written
@@ -340,28 +341,9 @@ fn keep_last_entries(stored: &mut String) {
     *stored = compact;
 }
 
-/// Where the last separator before `end` stands in `text`, read eight bytes
-/// at a step while that many are left.
-fn last_separator(text: &[u8], mut end: usize) -> Option<usize> {
-    const LOW_SEVEN_BITS: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    const SEPARATORS: u64 = u64::from_ne_bytes([ENTRY_SEPARATOR_BYTE; 8]);
-    while let Some(start) = end.checked_sub(8) {
-        let Some(&bytes) = text[start..end].first_chunk::<8>() else {
-            break;
-        };
-        // A byte of `other` is zero where a separator stands. The sum sets
-        // the top bit of every byte with a low bit set and carries nothing
-        // into the next byte, so `found` marks the separators and no more.
-        let other = u64::from_le_bytes(bytes) ^ SEPARATORS;
-        let found = !(((other & LOW_SEVEN_BITS) + LOW_SEVEN_BITS) | other | LOW_SEVEN_BITS);
-        if found != 0 {
-            return Some(end - 1 - found.leading_zeros() as usize / 8);
-        }
-        end = start;
-    }
-    text[..end]
-        .iter()
-        .rposition(|&byte| byte == ENTRY_SEPARATOR_BYTE)
+/// Where the last separator before `end` stands in `text`.
+fn last_separator(text: &[u8], end: usize) -> Option<usize> {
+    memchr::memrchr(ENTRY_SEPARATOR_BYTE, &text[..end])
 }
 
 /// `value` as JSON, through the same serializer and escaping as the stock
