@@ -32,10 +32,19 @@
 //! reads a head's live holders and writes the worker it picked, and nothing
 //! else.
 //!
+//! A pair's sides have token trees of their own: one of the prompts sent
+//! to a model's prefills and one of those sent to its decodes. A store
+//! keeps a map of trees for each side beside its own, of the same store
+//! type and under the same keys, and makes it at the side's first ask. The
+//! pass, the task that follows the registry and a retirement go over each
+//! map that was made. What a host keeps of a tree's size by its model's
+//! name is then written by the pass over the map that ran last.
+//!
 //! The engine is handed one object for what its host's process knows of
 //! the workers' caches ([`EngineCaches`]): the host's indexes of cache
-//! events, these trees and these maps, each to a single request's decision
-//! alone.
+//! events, these trees and these maps. A single request's decision is lent
+//! its model's two trees or its placement map. A side of a pair is lent
+//! its token tree and nothing else, and the encode phase is lent nothing.
 //!
 //! WHAT THE OWNER STARTS. The engine starts nothing: its one task is handed
 //! to its host, which spawns it. The owner starts three things for its
@@ -86,11 +95,14 @@ use crate::{
 /// inside the store's walk of its trees. So the host calls nothing of the
 /// owner from an answer.
 pub trait TreeHost: Send + Sync + 'static {
-    /// One pass over every tree of `trees`, a store of the owner's: each
-    /// token tree is held to `max_size` tokens and each string tree to
-    /// that size in its own unit. It is the pass the host's classic policy
-    /// runs over its own trees, so what the host keeps of a tree's size is
-    /// written here, in one place for both keepers.
+    /// One pass over every tree of `trees`, a map of trees of one of the
+    /// owner's stores: each token tree is held to `max_size` tokens and
+    /// each string tree to that size in its own unit. It is the pass the
+    /// host's classic policy runs over its own trees, so what the host
+    /// keeps of a tree's size is written here, in one place for both
+    /// keepers. A store's timer calls it for the store's own map and then
+    /// for each side's map that was made: a host that keeps a size by the
+    /// model's name alone reads the map called last.
     fn hold_to_size(&self, trees: &ModelTrees, max_size: usize);
 
     /// One sweep over every placement map of `maps`, a store of the
@@ -106,7 +118,9 @@ pub trait TreeHost: Send + Sync + 'static {
     /// nothing writes what the host keeps of that tree's size again: the
     /// host sets it to nothing here. The call carries the tree's kind, so
     /// a host that keeps a series a kind writes none for a kind the model
-    /// never had.
+    /// never had. A tree of a side of the model's pair is told as the
+    /// model's token tree, by the model's name alone: a model whose sides
+    /// had trees in that store is told once for each tree.
     fn tree_let_go(&self, model: &str, tree: LentTree);
 
     /// A retirement let go of the store that kept `model`'s placement map:
@@ -192,7 +206,8 @@ pub enum TreeWord<'a> {
 }
 
 /// The owner of the trees the engine is lent: a token tree and a string
-/// tree a model, and a placement map for a model under a hash index. It is
+/// tree a model, a token tree for each side of a model's pair, and a
+/// placement map for a model under a hash index. It is
 /// a host's own: the host makes it, holds it and lends through it, over
 /// what the owner asks of it ([`TreeHost`]). The engine holds nothing of
 /// it, and reads what it lends through the one object the host hands it
@@ -264,6 +279,43 @@ impl TimedPlacements {
     }
 }
 
+/// The token trees a store keeps for the two sides of a pair, beside its
+/// own map of trees: a map for the prefills and one for the decodes, each
+/// of the store's own type and under the store's own keys. A side's map is
+/// made at the side's first ask, so a store no side asked holds neither,
+/// and no pass goes over one.
+#[derive(Debug, Default)]
+struct SideTrees {
+    prefills: OnceLock<ModelTrees>,
+    decodes: OnceLock<ModelTrees>,
+}
+
+impl SideTrees {
+    /// The sides' maps that were made, the prefills' first.
+    fn made(&self) -> impl Iterator<Item = &ModelTrees> {
+        [&self.prefills, &self.decodes]
+            .into_iter()
+            .filter_map(OnceLock::get)
+    }
+}
+
+/// Each map of trees a store keeps: its own, then each side's that was
+/// made. The pass, a purge and a retirement walk a store by it.
+fn each_map<'a>(own: &'a ModelTrees, sides: &'a SideTrees) -> impl Iterator<Item = &'a ModelTrees> {
+    std::iter::once(own).chain(sides.made())
+}
+
+/// Which of a store's maps of trees a token tree is asked from.
+#[derive(Clone, Copy, Debug)]
+enum Kept {
+    /// The store's own: the trees of the single requests' models.
+    Own,
+    /// The trees of the prompts sent to the prefills of a pair.
+    Prefills,
+    /// The trees of the prompts sent to the decodes of a pair.
+    Decodes,
+}
+
 /// The trees of the models whose `index` entries state one size and one
 /// cadence, with the pass that holds them to it.
 #[derive(Debug)]
@@ -271,6 +323,8 @@ struct SizedTrees {
     max_size: u64,
     sweep_s: u32,
     trees: Arc<ModelTrees>,
+    /// The token trees of a pair's two sides, a map a side.
+    sides: Arc<SideTrees>,
     /// Whether the word of a size no pass holds is still owed: the store's
     /// first token tree takes it ([`LentTrees::token_tree_of`]).
     unsaid: bool,
@@ -279,6 +333,13 @@ struct SizedTrees {
 }
 
 impl SizedTrees {
+    /// The store's own map of trees and its sides', as handles of their
+    /// own: a caller takes them under the lock of the stores and walks
+    /// them with the lock let go.
+    fn maps(&self) -> (Arc<ModelTrees>, Arc<SideTrees>) {
+        (Arc::clone(&self.trees), Arc::clone(&self.sides))
+    }
+
     /// A store of trees, a token tree of `page` tokens a page, each held to
     /// `max_size` by `host`'s pass every `sweep_s` seconds
     /// ([`TreeHost::hold_to_size`]): a token tree to that many tokens, a
@@ -286,20 +347,26 @@ impl SizedTrees {
     /// each node). The document's longest cadence spawns no pass: the
     /// routing settings' interval of zero is written as that cadence, and
     /// the classic policy runs no pass at that interval. A store with no
-    /// pass holds its trees to no size, whatever `max_size` reads.
+    /// pass holds its trees to no size, whatever `max_size` reads. The pass
+    /// goes over the store's own map and over each side's map that was
+    /// made by then, each a call of the host's.
     fn new<H: TreeHost>(host: &Arc<H>, page: usize, max_size: u64, sweep_s: u32) -> Self {
         let trees = Arc::new(ModelTrees::new(page));
+        let sides = Arc::new(SideTrees::default());
         let size_pass = (sweep_s != u32::MAX).then(|| {
-            let (host, trees) = (Arc::clone(host), Arc::clone(&trees));
+            let (host, trees, sides) = (Arc::clone(host), Arc::clone(&trees), Arc::clone(&sides));
             let max_size = usize::try_from(max_size).unwrap_or(usize::MAX);
             PeriodicTask::spawn(u64::from(sweep_s), "Eviction", move || {
-                host.hold_to_size(&trees, max_size);
+                for map in each_map(&trees, &sides) {
+                    host.hold_to_size(map, max_size);
+                }
             })
         });
         Self {
             max_size,
             sweep_s,
             trees,
+            sides,
             unsaid: size_pass.is_none() && max_size != u64::MAX,
             _size_pass: size_pass,
         }
@@ -466,9 +533,10 @@ impl<H: TreeHost> LentTrees<H> {
     ///
     /// A store that stays, for another model's entry, is emptied of what it
     /// holds for a model that left it: one whose own entry states other
-    /// numbers now. The model's two trees are emptied by the size pass's
-    /// own call at no size ([`TokenTree::evict_tenant_by_size`]), as a
-    /// purge empties a tree, and its placement map loses every holder. So
+    /// numbers now. The model's two trees, and the tree of each side of
+    /// its pair, are emptied by the size pass's own call at no size
+    /// ([`TokenTree::evict_tenant_by_size`]), as a purge empties a tree,
+    /// and its placement map loses every holder. So
     /// what a model keeps stands in one store of each kind: the one its
     /// entry names. The emptied tree and map stay under the model's name,
     /// since a store takes no model out. A table the engine read before the
@@ -506,7 +574,7 @@ impl<H: TreeHost> LentTrees<H> {
                 .partition(|store| sized.contains(&(store.max_size, store.sweep_s)));
             let lent: Vec<_> = kept
                 .iter()
-                .map(|store| ((store.max_size, store.sweep_s), Arc::clone(&store.trees)))
+                .map(|store| ((store.max_size, store.sweep_s), store.maps()))
                 .collect();
             *stores = kept;
             (lent, left)
@@ -514,32 +582,40 @@ impl<H: TreeHost> LentTrees<H> {
         // A store that is let go sets its models' gauges no more: its pass
         // ends with it. They are set to nothing behind the drop, where no
         // pass of the store writes them again. A store's walk by name is
-        // its size pass's own: at the largest size it evicts nothing.
-        let gone: Vec<_> = left.iter().map(|store| Arc::clone(&store.trees)).collect();
+        // its size pass's own: at the largest size it evicts nothing. A
+        // side's map holds token trees alone, and its model is told as the
+        // store's own is.
+        let gone: Vec<_> = left.iter().map(SizedTrees::maps).collect();
         drop(left);
-        for trees in gone {
-            trees.evict_token_trees(usize::MAX, |model, _| {
-                self.host.tree_let_go(model, LentTree::Token);
-            });
-            trees.evict_string_trees(usize::MAX, |model, _| {
-                self.host.tree_let_go(model, LentTree::String);
-            });
+        for (trees, sides) in &gone {
+            for map in each_map(trees, sides) {
+                map.evict_token_trees(usize::MAX, |model, _| {
+                    self.host.tree_let_go(model, LentTree::Token);
+                });
+                map.evict_string_trees(usize::MAX, |model, _| {
+                    self.host.tree_let_go(model, LentTree::String);
+                });
+            }
         }
-        for (numbers, trees) in kept {
+        for (numbers, (trees, sides)) in &kept {
             let mut models = BTreeSet::new();
-            trees.evict_token_trees(usize::MAX, |model, _| {
-                models.insert(model.to_owned());
-            });
-            trees.evict_string_trees(usize::MAX, |model, _| {
-                models.insert(model.to_owned());
-            });
-            let stays = |entry: &IndexSpec| (entry.max_size, entry.sweep_s) == numbers;
+            for map in each_map(trees, sides) {
+                map.evict_token_trees(usize::MAX, |model, _| {
+                    models.insert(model.to_owned());
+                });
+                map.evict_string_trees(usize::MAX, |model, _| {
+                    models.insert(model.to_owned());
+                });
+            }
+            let stays = |entry: &IndexSpec| (entry.max_size, entry.sweep_s) == *numbers;
             for model in models.iter().filter(|model| !self.takes(model, stays)) {
-                if let Some(tree) = trees.token_tree(model) {
-                    tree.evict_tenant_by_size(0);
-                }
-                if let Some(tree) = trees.string_tree(model) {
-                    tree.evict_tenant_by_size(0);
+                for map in each_map(trees, sides) {
+                    if let Some(tree) = map.token_tree(model) {
+                        tree.evict_tenant_by_size(0);
+                    }
+                    if let Some(tree) = map.string_tree(model) {
+                        tree.evict_tenant_by_size(0);
+                    }
                 }
             }
         }
@@ -621,11 +697,19 @@ impl<H: TreeHost> LentTrees<H> {
         self.stores.lock()
     }
 
+    /// How many maps of trees the stores made for a pair's sides, one at a
+    /// side's first ask: for a case that reads which sides asked.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn side_maps(&self) -> usize {
+        let stores = self.stores.lock();
+        stores.iter().map(|store| store.sides.made().count()).sum()
+    }
+
     /// The token tree of `model`, as the engine is lent it: for a case that
     /// reads or fills a lent tree.
     #[cfg(any(test, feature = "test-util"))]
     pub fn token_tree(&self, model: &str) -> Arc<TokenTree> {
-        self.token_tree_of(model)
+        self.token_tree_of(model, Kept::Own)
     }
 
     /// The string tree of `model`, as the engine is lent it: for a case
@@ -711,10 +795,14 @@ impl<H: TreeHost> LentTrees<H> {
         map
     }
 
-    /// The token tree of `model`, made at its first ask: every later ask
-    /// under the same `index` entry is handed the same tree. It stands with
-    /// the trees of its size and its cadence ([`Self::store_of`]). The
-    /// engine asks when it builds a model's table, not for a request.
+    /// The token tree of `model` in the map `kept` names, made at its
+    /// first ask: every later ask under the same `index` entry is handed
+    /// the same tree. It stands with the trees of its size and its cadence
+    /// ([`Self::store_of`]). A side's tree stands in the side's own map of
+    /// that store, which its first ask makes: a single request's tree and
+    /// the two sides' are three trees, each held to the store's size on its
+    /// own. The engine asks when it builds a model's table, not for a
+    /// request.
     ///
     /// The first token tree of a size under the largest that no pass holds
     /// ([`SizedTrees::new`]) is lent with one word to the host that says so
@@ -722,17 +810,26 @@ impl<H: TreeHost> LentTrees<H> {
     /// the tree kind that state that size and that cadence in the document
     /// in force when it is said: under an entry of the hash kind no tree is
     /// asked for.
-    fn token_tree_of(&self, model: &str) -> Arc<TokenTree> {
+    fn token_tree_of(&self, model: &str, kept: Kept) -> Arc<TokenTree> {
         let mut store = self.store_of(model);
         let (max_size, sweep_s) = (store.max_size, store.sweep_s);
         // The store's first token tree takes the word the store owes.
         let unheld = std::mem::take(&mut store.unsaid);
-        let trees = Arc::clone(&store.trees);
+        let (trees, sides) = store.maps();
         // The tree is looked up and the word is said with the lock let
         // go: a decision that builds a model's table asks for its tree
         // under it.
         drop(store);
-        let tree = trees.token_tree_or_new(self.key_of(model));
+        let side = match kept {
+            Kept::Own => None,
+            Kept::Prefills => Some(&sides.prefills),
+            Kept::Decodes => Some(&sides.decodes),
+        };
+        // A side's map is made here, of the store's page.
+        let map = side.map_or(&*trees, |side| {
+            side.get_or_init(|| ModelTrees::new(self.page))
+        });
+        let tree = map.token_tree_or_new(self.key_of(model));
         if unheld {
             // Entries of one size and one cadence share the store, and a
             // tree is asked for under the tree kind alone: an entry of the
@@ -910,19 +1007,20 @@ impl<H: TreeHost> LentTrees<H> {
         // purge: a purge makes up to three passes over a tree for every
         // worker that left, and a decision that builds a model's table asks
         // for its tree under this lock.
-        let stores: Vec<Arc<ModelTrees>> = self
-            .stores
-            .lock()
-            .iter()
-            .map(|store| Arc::clone(&store.trees))
-            .collect();
-        for tree in stores.iter().flat_map(|trees| trees.token_trees()) {
+        let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
+        // Each store's own map, and each side's map that was made.
+        let maps = || {
+            stores
+                .iter()
+                .flat_map(|(trees, sides)| each_map(trees, sides))
+        };
+        for tree in maps().flat_map(ModelTrees::token_trees) {
             left.purge(
                 || tree.evict_tenant_by_size(0),
                 |worker| tree.remove_tenant_all(worker),
             );
         }
-        for tree in stores.iter().flat_map(|trees| trees.string_trees()) {
+        for tree in maps().flat_map(ModelTrees::string_trees) {
             left.purge(
                 || tree.evict_tenant_by_size(0),
                 |worker| tree.remove_tenant_all(worker),
@@ -1033,18 +1131,25 @@ impl<E: CacheIndexes, H: TreeHost> CacheIndexes for EngineCaches<E, H> {
         CacheIndexes::block_size(self.events.as_deref()?, model)
     }
 
-    /// The tree of a single request's model. This owner lends a pair's
-    /// sides none.
+    /// The tree of the prompts sent to the workers that serve the model at
+    /// the phase: a single request's model's tree, and for each side of a
+    /// pair a tree of the side's own, of the prompts sent to the model's
+    /// prefills or to its decodes. The three are apart: no side reads the
+    /// single requests' tree or the other side's. The encode phase is lent
+    /// none.
     fn token_tree(&self, model: &str, phase: Phase) -> Option<Arc<TokenTree>> {
-        match phase {
-            Phase::Single => Some(self.trees.get()?.token_tree_of(model)),
-            Phase::Prefill | Phase::Decode | Phase::Encode => None,
-        }
+        let kept = match phase {
+            Phase::Single => Kept::Own,
+            Phase::Prefill => Kept::Prefills,
+            Phase::Decode => Kept::Decodes,
+            Phase::Encode => return None,
+        };
+        Some(self.trees.get()?.token_tree_of(model, kept))
     }
 
     /// The string tree of a single request's model, for a request the
-    /// host holds as text. A pair's sides are lent none, as they are lent
-    /// no token tree.
+    /// host holds as text. A pair's sides are lent none: a side walks no
+    /// string tree.
     fn string_tree(&self, model: &str, phase: Phase) -> Option<Arc<StringTree>> {
         match phase {
             Phase::Single => Some(self.trees.get()?.string_tree_of(model)),
@@ -1053,8 +1158,8 @@ impl<E: CacheIndexes, H: TreeHost> CacheIndexes for EngineCaches<E, H> {
     }
 
     /// The placement map of a single request's model. The engine asks for
-    /// it under a hash index alone. A pair's sides are lent none, as they
-    /// are lent no tree.
+    /// it under a hash index alone, at the single phase alone: a pair's
+    /// sides are lent none.
     fn placement_map(&self, model: &str, phase: Phase) -> Option<Arc<PlacementMap>> {
         match phase {
             Phase::Single => Some(self.trees.get()?.placement_map_of(model)),
@@ -1065,4 +1170,4 @@ impl<E: CacheIndexes, H: TreeHost> CacheIndexes for EngineCaches<E, H> {
 
 #[cfg(test)]
 #[path = "../../../tests/unit/engine/in_process/lent_trees/tests.rs"]
-mod tests;
+pub(super) mod tests;
