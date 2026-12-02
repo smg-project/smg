@@ -245,9 +245,9 @@ impl InProcess {
 }
 ```
 
-At its turn the request is placed again by the same call, with a new field `PlaceRequest::ticket` set. No public name goes: `Unplaced::Queued` stays the answer a host that cannot hold reads.
+At its turn the request is placed again by the same call, with a new field `PlaceRequest::ticket` set. No public name goes: `Unplaced::Queued` stays the answer a host that cannot hold reads. Neither `Unplaced::Held` nor the new field stops a host's build: both types bear `#[non_exhaustive]` on main.
 
-The two shed names, `admission` and `admission-closed`, become public constants among the names the engine keeps for its own refusals, as `binding` is. So a spec that names a host's own stage of either name is refused from then on. That is this design's fourth break, beside the oldest protocol number, the frame's new case and the request's new field. A shed reason of the hold's own would need no kept name, but `ShedReason` is closed, and every host that answers each reason would break.
+The two shed names, `admission` and `admission-closed`, become public constants among the names the engine keeps for its own refusals, as `binding` is. So a spec that names a host's own stage of either name is refused from then on. That is this design's fourth break, beside the oldest protocol number, the frame's new case and `DecideRequest`'s new field. Main's doc of `refuses_under` already says that a later release may keep more names. A shed reason of the hold's own would need no kept name, but `ShedReason` is closed, and every host that answers each reason would break.
 
 ## Under a controller
 
@@ -262,12 +262,14 @@ The two shed names, `admission` and `admission-closed`, become public constants 
 | The ticket on an ask | Nothing: `DecideRequest` names no ticket. | New: one field. The ask is that ticket's request, decided again. |
 | A protocol number | 1 and 2. A controller speaks its own and the one before it. | New: the next one says that a gateway holds tickets. It ends the oldest one. |
 
-- A controller issues no ticket over an older session. It sheds the request where it would hold it, as at the cap.
+- The cap's shed crosses the wire by its name. The client's door reads every name outside a short list as `controller` today, so that list takes `admission`, as it holds `binding`.
+- A controller issues no ticket over an older session. It sheds the request where it would hold it, as at the cap. An older gateway's door reads that shed under `controller`, and the gateway answers by the pool's state, as today: 503 `no_available_workers`, or the overload shed's 503.
 - The controller drops a gateway's tickets when it lets the gateway go, one grace period after its session ends.
 - A gateway behind its own close gives up a ticket that its controller still answers, and refuses that request as it refuses the held ones.
+- `admission-closed` crosses no wire: a controller closes no step. At its shutdown it stops leading first, as on main, and answers each ask `Busy`.
 - Tickets are not replicated. A ticket's number holds the term that minted it, as a lease's id does.
 - A turn that no ask follows within a lease's dispatch deadline ends as abandoned. The controller frees its booking, and a later ask with that ticket is a new arrival.
-- Each new word adds to a generated public type. A host that matches the controller's frame whole, or writes a `DecideRequest` as a literal, builds again.
+- Each new word adds to a generated public type. A host that matches the controller's frame whole, or writes a `DecideRequest` as a literal, no longer builds as it is.
 
 **Late, gone, or a new leader.** Only the controller places a request of a held band. For those bands that changes the design's decision 6, which lets a gateway decide by itself.
 
