@@ -502,6 +502,16 @@ struct Links {
     full: bool,
 }
 
+/// What the index tells of the links that share a cursor's score.
+#[derive(Default)]
+struct Tied {
+    /// How many links share the score, the cursor among them: none where the index does
+    /// not hold the cursor.
+    links: usize,
+    /// How many of them read before the cursor.
+    before: usize,
+}
+
 /// The reads of the store behind a list read, so that a test drives [`list_walk`]
 /// against a scripted index.
 trait LinkReads {
@@ -517,9 +527,9 @@ trait LinkReads {
         skip: usize,
     ) -> impl Future<Output = ConversationItemResult<Links>> + Send;
 
-    /// How many links of the index share the score of `after`, itself among them: none
-    /// where the index does not hold it.
-    fn tied(&mut self, after: &str) -> impl Future<Output = ConversationItemResult<usize>> + Send;
+    /// The links of the index that share the score of `after`: how many, itself among
+    /// them, and how many of them read before it. None where the index does not hold it.
+    fn tied(&mut self, after: &str) -> impl Future<Output = ConversationItemResult<Tied>> + Send;
 
     /// Appends the rows of `ids` that are still there, none past `limit` rows in `items`,
     /// and answers how many were there.
@@ -533,7 +543,9 @@ trait LinkReads {
 
 /// The ids a list read keeps of one read of the index, `count` at most behind the
 /// cursor, and whether the index may hold more behind them: it answered every id asked
-/// for, or the cut dropped ids behind the kept ones.
+/// for, the cut dropped ids behind the kept ones, or the read does not hold the cursor
+/// its score read found (the link left the index between the two commands of the
+/// read), which tells nothing of what stands behind the cursor.
 fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) {
     let Links {
         mut ids,
@@ -544,11 +556,9 @@ fn cut(links: Links, cursor: Option<&str>, count: usize) -> (Vec<String>, bool) 
         ids.truncate(count);
         return (ids, full);
     };
-    let behind = ids
-        .iter()
-        .position(|id| id == cursor)
-        .map_or(ids.len(), |at| at + 1);
-    let more = full || ids.len() - behind > count;
+    let at = ids.iter().position(|id| id == cursor);
+    let behind = at.map_or(ids.len(), |at| at + 1);
+    let more = full || at.is_none() || ids.len() - behind > count;
     (ids.into_iter().skip(behind).take(count).collect(), more)
 }
 
@@ -569,12 +579,17 @@ fn holds_none_behind(links: &Links, cursor: &str) -> bool {
 /// read starts at the first link that shares the cursor's score, so with `count + 31`
 /// such links or more before the cursor a full read ends at the cursor or before it,
 /// and the list read would keep none of it over live rows. Each further read of the
-/// same range starts at the last link read, so a cursor that ended one read stands
-/// first in the next, and none starts past the links that share the cursor's score:
-/// the index counts them once, so a link that leaves it meanwhile cannot send the read
-/// through the whole index. With `T` such links before the cursor that is one count and
-/// `T / (count + 31)` further reads, rounded down; a read that holds a link behind its
-/// cursor, or that the index did not fill, asks nothing more.
+/// same range starts a whole number of steps in, a step being a full read less its last
+/// link, so a cursor that ended one read stands first in the next. The index tells once
+/// how many links share the cursor's score and how many of them read before it
+/// ([`Tied`]), and the first further read starts at the step that holds the cursor's
+/// place: with no link moving meanwhile that is one count and one further read, however
+/// many links read before the cursor. Where that read does not hold the cursor with a
+/// link behind it, a link moved meanwhile, and the further reads take every step from
+/// the first: a read that holds a link behind its cursor, or that the index did not
+/// fill, asks nothing more, and none starts past the links that share the cursor's
+/// score, so a link that leaves the index meanwhile cannot send the read through the
+/// whole index.
 ///
 /// A further read is the answer only where it holds the cursor. One that does not (a
 /// link before the cursor left the index meanwhile, or the cursor itself did) tells
@@ -590,8 +605,23 @@ async fn read_on_to_cursor<R: LinkReads + Send>(
         return Ok(links);
     }
     let tied = reads.tied(cursor).await?;
-    let mut skip = links.ids.len().saturating_sub(1);
-    while skip < tied {
+    // A full read less its last link, which stands first in the next read.
+    let step = links.ids.len().saturating_sub(1);
+    // The step that holds the cursor's place, the first step at least: the read that a
+    // walk of every step from the first ends on.
+    let place = tied
+        .before
+        .checked_rem(step)
+        .map_or(step, |past| (tied.before - past).max(step));
+    if place > step {
+        let on = reads.links(Some(cursor), count, place).await?;
+        if !holds_none_behind(&on, cursor) && on.ids.iter().any(|id| id == cursor) {
+            return Ok(on);
+        }
+        // A link moved meanwhile and the cursor left that step: every step from the first.
+    }
+    let mut skip = step;
+    while skip < tied.links {
         let on = reads.links(Some(cursor), count, skip).await?;
         if !holds_none_behind(&on, cursor) {
             let holds_cursor = on.ids.iter().any(|id| id == cursor);
@@ -763,19 +793,36 @@ impl LinkReads for IndexReads<'_> {
         })
     }
 
-    async fn tied(&mut self, after: &str) -> ConversationItemResult<usize> {
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<Tied> {
         let score: Option<f64> = self
             .conn
             .zscore(&self.key, after)
             .await
             .map_err(ConversationItemStorageError::from_redis)?;
         let Some(score) = score.map(|s| s.to_string()) else {
-            return Ok(0);
+            return Ok(Tied::default());
         };
-        self.conn
-            .zcount(&self.key, &score, &score)
+        // One state of the index: the links of the score, the place of the cursor in the
+        // order of the read and the links of the scores that read before its own.
+        let open = format!("({score}");
+        let mut pipe = redis::pipe();
+        pipe.atomic().zcount(&self.key, &score, &score);
+        match self.order {
+            SortOrder::Asc => pipe
+                .zrank(&self.key, after)
+                .zcount(&self.key, "-inf", &open),
+            SortOrder::Desc => pipe
+                .zrevrank(&self.key, after)
+                .zcount(&self.key, &open, "+inf"),
+        };
+        let (links, rank, ahead): (usize, Option<usize>, usize) = pipe
+            .query_async(&mut self.conn)
             .await
-            .map_err(ConversationItemStorageError::from_redis)
+            .map_err(ConversationItemStorageError::from_redis)?;
+        // A cursor that left the index behind the score read has no place: the further
+        // reads then start at the first step.
+        let before = rank.map_or(0, |rank| rank.saturating_sub(ahead));
+        Ok(Tied { links, before })
     }
 
     async fn rows(

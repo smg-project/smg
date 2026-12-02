@@ -1,4 +1,10 @@
-use std::{collections::HashMap, future::Future, panic::AssertUnwindSafe, sync::Arc};
+use std::{
+    collections::{hash_map::Entry, HashMap},
+    future::Future,
+    hash::Hash,
+    panic::AssertUnwindSafe,
+    sync::Arc,
+};
 
 use futures::FutureExt;
 use tokio::task::JoinHandle;
@@ -112,7 +118,7 @@ struct Bucket {
     compared: Vec<Compared>,
     /// Later distinct payloads, kept as their digest only: nothing compares
     /// their bytes again, so the table does not hold them past their fetch.
-    hashed: Vec<Hashed>,
+    hashed: FirstSlots<[u8; 32]>,
 }
 
 struct Compared {
@@ -120,9 +126,33 @@ struct Compared {
     slot: usize,
 }
 
-struct Hashed {
-    digest: [u8; 32],
-    slot: usize,
+/// The slot first kept for each key, told by one hashed lookup however many
+/// keys are kept: a request full of distinct same-length payloads matches
+/// each part without a scan of every digest kept before it.
+struct FirstSlots<K> {
+    slots: HashMap<K, usize>,
+}
+
+impl<K> Default for FirstSlots<K> {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Eq + Hash> FirstSlots<K> {
+    /// The slot an earlier call kept for `key`; otherwise `next` is kept for
+    /// it and the answer is `None`.
+    fn first_or_keep(&mut self, key: K, next: usize) -> Option<usize> {
+        match self.slots.entry(key) {
+            Entry::Occupied(first) => Some(*first.get()),
+            Entry::Vacant(free) => {
+                free.insert(next);
+                None
+            }
+        }
+    }
 }
 
 /// Where a fetched item's bytes come from, for a [`FetchReport`].
@@ -496,16 +526,7 @@ impl AsyncMultiModalTracker {
         }
         // Past them the bucket is matched by digest: one pass over this
         // payload, and only its digest is kept.
-        let digest = source.digest();
-        if let Some(first) = bucket
-            .hashed
-            .iter()
-            .find(|candidate| candidate.digest == digest)
-        {
-            return Some(first.slot);
-        }
-        bucket.hashed.push(Hashed { digest, slot: next });
-        None
+        bucket.hashed.first_or_keep(source.digest(), next)
     }
 
     fn enqueue_image(
@@ -915,6 +936,8 @@ mod video_param_tests {
 
 #[cfg(test)]
 mod repeat_tests {
+
+    use std::{cell::Cell, hash::Hasher};
 
     use super::*;
     use crate::{
@@ -1455,10 +1478,13 @@ mod repeat_tests {
         let bucket = tracker
             .first_slot
             .values()
-            .find(|bucket| !bucket.hashed.is_empty())
+            .find(|bucket| !bucket.hashed.slots.is_empty())
             .expect("one bucket: same modality, settings, kind and length");
         assert_eq!(bucket.compared.len(), COMPARE_CANDIDATES);
-        assert_eq!(bucket.hashed.len(), sources.len() - COMPARE_CANDIDATES);
+        assert_eq!(
+            bucket.hashed.slots.len(),
+            sources.len() - COMPARE_CANDIDATES
+        );
         for (i, source) in sources.iter().enumerate() {
             let expected = if i < COMPARE_CANDIDATES { 2 } else { 1 };
             assert_eq!(
@@ -1478,8 +1504,75 @@ mod repeat_tests {
             .values()
             .find(|bucket| bucket.compared.len() == 1)
             .expect("its own bucket");
-        assert!(lone_bucket.hashed.is_empty());
+        assert!(lone_bucket.hashed.slots.is_empty());
         assert_eq!(Arc::strong_count(&lone), 2);
+    }
+
+    /// A key that counts every comparison made of it, so a case bounds the
+    /// work of a lookup by a count.
+    #[derive(Clone, Copy)]
+    struct CountedKey<'a> {
+        id: usize,
+        compares: &'a Cell<u64>,
+    }
+
+    impl PartialEq for CountedKey<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.compares.set(self.compares.get() + 1);
+            self.id == other.id
+        }
+    }
+
+    impl Eq for CountedKey<'_> {}
+
+    impl Hash for CountedKey<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    #[test]
+    fn a_key_keeps_the_slot_it_was_first_given() {
+        let mut slots = FirstSlots::default();
+        assert_eq!(slots.first_or_keep("a", 0), None);
+        assert_eq!(slots.first_or_keep("b", 1), None);
+        assert_eq!(
+            slots.first_or_keep("a", 2),
+            Some(0),
+            "a repeat reads its first slot"
+        );
+        assert_eq!(slots.first_or_keep("b", 3), Some(1));
+        assert_eq!(
+            slots.first_or_keep("c", 2),
+            None,
+            "a slot offered to a repeat was not kept"
+        );
+        assert_eq!(slots.first_or_keep("c", 5), Some(2));
+    }
+
+    #[test]
+    fn the_slots_of_many_keys_are_told_in_a_linear_count_of_compares() {
+        const KEYS: usize = 8192;
+        let compares = Cell::new(0_u64);
+        let key = |id| CountedKey {
+            id,
+            compares: &compares,
+        };
+        let mut slots = FirstSlots::default();
+        for id in 0..KEYS {
+            assert_eq!(slots.first_or_keep(key(id), id), None);
+        }
+        for id in 0..KEYS {
+            assert_eq!(slots.first_or_keep(key(id), usize::MAX), Some(id));
+        }
+        // A scan of the kept keys reads KEYS * KEYS compares over the two loops
+        // (67,108,864); a hashed lookup reads about one a call.
+        let calls = u64::try_from(2 * KEYS).expect("a small count");
+        assert!(
+            compares.get() <= 4 * calls,
+            "{} compares for {calls} lookups",
+            compares.get()
+        );
     }
 
     /// One image pushed as a data URL and again as a base64 source is one

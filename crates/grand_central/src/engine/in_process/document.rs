@@ -101,6 +101,14 @@ pub(in crate::engine) struct InForce {
     /// where its worker reads ready a second time
     /// ([`Self::hears_beside_table`]).
     pub(super) leases_or_samples: bool,
+    /// Whether a count of sends is all that takes a word of a lease under
+    /// the document, which keeps no sample
+    /// ([`Engine::owes_sends_alone`](crate::engine::Engine::owes_sends_alone)),
+    /// read once, here. A request decided with none made is then issued no
+    /// lease ([`super::single::issued_bare`]): its placement owes its send,
+    /// which each count takes as it takes a lease's dispatch
+    /// ([`Placement::sent`](crate::tracking::Placement::sent)).
+    pub(super) owes_sends_alone: bool,
     /// What the one call for a request asks first for a single request over
     /// a list ([`SingleFirst`]), read once, here: that call tests this word
     /// and no other of the document ahead of its first ask.
@@ -327,6 +335,7 @@ impl InForce {
             && !samples
             && !hears.contains(EventKind::Issued);
         let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
+        let owes_sends_alone = engine.owes_sends_alone();
         let single_first = if spec.names_target() {
             SingleFirst::Target
         } else if !leases_or_samples && engine.singles_alone() {
@@ -338,6 +347,7 @@ impl InForce {
             hears,
             hears_beside_table,
             leases_or_samples,
+            owes_sends_alone,
             single_first,
             labels: labels::of(&spec),
             signals: needs.signal_cells,

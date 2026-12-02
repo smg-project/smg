@@ -426,10 +426,13 @@ impl LinkReads for ScriptedIndex {
         })
     }
 
-    async fn tied(&mut self, after: &str) -> ConversationItemResult<usize> {
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<Tied> {
         self.counted += 1;
         let cursor = self.links.iter().position(|(id, _)| id == after);
-        Ok(cursor.map_or(0, |at| at.min(self.ties) + 1))
+        Ok(cursor.map_or_else(Tied::default, |at| Tied {
+            links: at.min(self.ties) + 1,
+            before: at.min(self.ties),
+        }))
     }
 
     async fn rows(
@@ -971,6 +974,90 @@ async fn a_list_read_says_the_list_ended_only_behind_its_last_link() {
     }
 }
 
+/// A scripted index whose cursor leaves it between the two commands of one read: the
+/// score read of read `under` finds the cursor and its range read no longer holds it.
+struct LosesItsCursorUnderARead {
+    index: ScriptedIndex,
+    under: usize,
+}
+
+impl LinkReads for LosesItsCursorUnderARead {
+    fn newest_first(&self) -> bool {
+        self.index.newest_first()
+    }
+
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
+        let nth = self.index.asked.len();
+        let mut links = self.index.links(after, count, skip).await?;
+        if let Some(cursor) = after.filter(|_| nth == self.under) {
+            // The range read answers every link from the cursor's score on but the cursor.
+            assert!(
+                links.behind_cursor && !links.full,
+                "the script: a short read"
+            );
+            links.ids.retain(|id| id != cursor);
+            self.index.links.retain(|(id, _)| id != cursor);
+        }
+        Ok(links)
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<Tied> {
+        self.index.tied(after).await
+    }
+
+    async fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> ConversationItemResult<usize> {
+        self.index.rows(ids, items, limit).await
+    }
+}
+
+/// A read that finds its cursor by the score and comes back without it (the link left
+/// the index between the two commands of the read) tells nothing of what stands behind
+/// the cursor: the list read keeps none of its links and does not say the list ended,
+/// behind the caller's cursor and behind its own in a further batch.
+#[tokio::test]
+async fn a_list_read_whose_cursor_leaves_under_a_read_does_not_end_the_list() {
+    let live = |id: &str| (id.to_string(), true);
+    let expired = |id: &str| (id.to_string(), false);
+    let mut said = Vec::new();
+    for (links, after, under) in [
+        // The caller's cursor K leaves under the first read: A and B stand behind it.
+        (vec![live("K"), live("A"), live("B")], Some("K"), 0),
+        // The first batch is short by X and lists A; A leaves under the read behind it:
+        // B and C stand behind it.
+        (vec![expired("X"), live("A"), live("B"), live("C")], None, 1),
+    ] {
+        let mut reads = LosesItsCursorUnderARead {
+            index: ScriptedIndex {
+                links,
+                ties: 0,
+                leaves: None,
+                moves: None,
+                newer: 0,
+                newest_first: false,
+                asked: Vec::new(),
+                counted: 0,
+            },
+            under,
+        };
+        let (items, ended) = list_walk(&mut reads, after.map(str::to_string), 2)
+            .await
+            .unwrap();
+        let listed: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+        said.push((listed.join(" "), ended));
+    }
+    assert_eq!(said, [(String::new(), false), ("A".to_string(), false)]);
+}
+
 /// The list walk as it stood before it answered whether the list ended, over an index
 /// that holds no link written again: the rows a read lists are pinned to it.
 async fn walk_by_batches(
@@ -1171,19 +1258,13 @@ async fn a_list_read_reads_on_only_where_a_full_read_holds_no_link_behind_its_cu
                     // holds this many links behind the cursor at most.
                     let held = limit + 31 - (ties - further * (limit + 31));
                     if held >= limit || behind < held {
-                        assert_eq!(
-                            (asked, index.counted),
-                            (vec![limit; 1 + further], 1),
-                            "{case:?}"
-                        );
+                        assert_eq!((asked, index.counted), (vec![limit; 2], 1), "{case:?}");
                         assert_eq!(ended, listed == behind && behind < held, "{case:?}");
                     } else {
-                        assert_eq!(asked[..=further], vec![limit; 1 + further], "{case:?}");
-                        assert!(asked.len() > 1 + further, "{case:?}");
+                        assert_eq!(asked[..2], vec![limit; 2], "{case:?}");
+                        assert!(asked.len() > 2, "{case:?}");
                         assert!(
-                            asked[1 + further..]
-                                .iter()
-                                .all(|&count| count == EXPIRED_STRIDE),
+                            asked[2..].iter().all(|&count| count == EXPIRED_STRIDE),
                             "{case:?}"
                         );
                     }
@@ -1281,9 +1362,213 @@ async fn a_list_read_reads_on_behind_its_own_cursor_too() {
         .unwrap();
     let ids: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
     assert_eq!((ids, ended), (vec!["A"], true));
-    // Behind K: a full read, one that ends at K, one from K on; behind the expired row:
-    // a full read that ends before it, one from K on.
-    assert_eq!((index.asked, index.counted), (vec![1, 1, 1, 32, 32], 2));
+    // Behind K: a full read, then the one from K on, the step that holds its place;
+    // behind the expired row: a full read that ends before it, one from K on.
+    assert_eq!((index.asked, index.counted), (vec![1, 1, 32, 32], 2));
+}
+
+/// The further reads as a walk of every step from the first: what a read that is read on
+/// must hold.
+async fn read_on_by_every_step(
+    reads: &mut ScriptedIndex,
+    links: Links,
+    cursor: &str,
+    count: usize,
+) -> Links {
+    if !holds_none_behind(&links, cursor) {
+        return links;
+    }
+    let tied = reads.tied(cursor).await.unwrap().links;
+    let mut skip = links.ids.len().saturating_sub(1);
+    while skip < tied {
+        let on = reads.links(Some(cursor), count, skip).await.unwrap();
+        if !holds_none_behind(&on, cursor) {
+            let holds_cursor = on.ids.iter().any(|id| id == cursor);
+            return if holds_cursor { on } else { links };
+        }
+        skip += on.ids.len().saturating_sub(1).max(1);
+    }
+    links
+}
+
+/// A read that is read on starts at the step that holds the cursor's place. Over many
+/// layouts it holds the very links a walk of every step from the first ends on, and it
+/// asks the index for them once, however many links read before the cursor.
+#[tokio::test]
+async fn a_read_on_holds_what_a_walk_of_every_step_ends_on() {
+    let index = |ties: usize, behind: usize| {
+        let mut links: Vec<(String, bool)> = (0..ties).map(|i| (format!("S{i}"), true)).collect();
+        links.push(("K".to_string(), true));
+        links.extend((0..behind).map(|i| (format!("A{i}"), true)));
+        ScriptedIndex {
+            links,
+            ties,
+            leaves: None,
+            moves: None,
+            newer: 0,
+            newest_first: false,
+            asked: Vec::new(),
+            counted: 0,
+        }
+    };
+    let mut walked_many_steps = 0;
+    for ties in 0..=420_usize {
+        for behind in [0_usize, 1, 7, 40] {
+            for count in [1_usize, 2, 20] {
+                let case = (ties, behind, count);
+                let mut by_place = index(ties, behind);
+                let first = by_place.links(Some("K"), count, 0).await.unwrap();
+                let on = read_on_to_cursor(&mut by_place, first, "K", count)
+                    .await
+                    .unwrap();
+                let mut by_steps = index(ties, behind);
+                let first = by_steps.links(Some("K"), count, 0).await.unwrap();
+                let stepped = read_on_by_every_step(&mut by_steps, first, "K", count).await;
+                assert_eq!(
+                    (&on.ids, on.full, on.behind_cursor),
+                    (&stepped.ids, stepped.full, stepped.behind_cursor),
+                    "{case:?}"
+                );
+                assert!(by_place.asked.len() <= 2, "{case:?}");
+                assert_eq!(by_place.counted, by_steps.counted, "{case:?}");
+                if by_steps.asked.len() > 2 {
+                    walked_many_steps += 1;
+                }
+            }
+        }
+    }
+    assert!(walked_many_steps > 3_000, "{walked_many_steps}");
+}
+
+/// A page behind a cursor that 3,376 links of its score read before asks the index for
+/// links twice and counts the links of the score once: the first read, then the one at
+/// the step that holds the cursor's place. A walk of every step from the first would
+/// ask 66 further reads: 3,376 over the 51 of a step, rounded down.
+#[tokio::test]
+async fn a_page_behind_a_cursor_deep_among_tied_links_asks_one_further_read() {
+    let mut links: Vec<(String, bool)> = (0..3_376).map(|i| (format!("S{i}"), true)).collect();
+    links.push(("K".to_string(), true));
+    links.extend((0..200).map(|i| (format!("A{i}"), true)));
+    let mut index = ScriptedIndex {
+        links,
+        ties: 3_376,
+        leaves: None,
+        moves: None,
+        newer: 0,
+        newest_first: false,
+        asked: Vec::new(),
+        counted: 0,
+    };
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 20)
+        .await
+        .unwrap();
+    let rows: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    let expected: Vec<String> = (0..20).map(|i| format!("A{i}")).collect();
+    assert_eq!(rows, expected);
+    assert!(!ended);
+    assert_eq!((index.asked, index.counted), (vec![20, 20], 1));
+}
+
+/// A link before the cursor that leaves the index behind the count of its score moves
+/// the cursor out of the step its place named: the read at that step does not hold it,
+/// and the further reads take every step from the first, so the page lists the row a
+/// walk of every step lists.
+#[tokio::test]
+async fn a_read_on_whose_cursor_left_its_step_takes_every_step_from_the_first() {
+    // 64 links that share the score of K and read before it, K, then three rows.
+    let mut links: Vec<_> = (0..64).map(|i| (format!("S{i}"), true)).collect();
+    links.push(("K".to_string(), true));
+    links.extend((0..3).map(|i| (format!("A{i}"), true)));
+    let mut index = ScriptedIndex {
+        links,
+        ties: 64,
+        leaves: Some("S0"),
+        moves: None,
+        newer: 0,
+        newest_first: false,
+        asked: Vec::new(),
+        counted: 0,
+    };
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let rows: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!((rows, ended), (vec!["A0"], false));
+    // The first read, the one at the step of the place, then the first step.
+    assert_eq!((index.asked, index.counted), (vec![1, 1, 1], 1));
+}
+
+/// The place the index tells, on a live server and in both orders: of five links that
+/// share a score, with one link of an earlier score and one of a later beside them, it
+/// tells five links and how many of them read before the cursor in the order of the
+/// read. A read behind the cursor that leaves out that many links starts at the cursor
+/// itself: the read [`read_on_to_cursor`] asks at the cursor's place. A cursor the index
+/// does not hold has no place.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn the_index_tells_the_place_of_a_cursor_among_the_links_of_its_score_in_both_orders() {
+    let Ok(url) = std::env::var("DATA_CONNECTOR_TEST_REDIS_URL") else {
+        return;
+    };
+    let storage = RedisConversationItemStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 1,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days: None,
+        })
+        .expect("a pool is built without a connection"),
+    );
+
+    // An index of this run alone: a link of an earlier score, five of one score, a link
+    // of a later score.
+    let run = StoredResponse::new(None).id.0;
+    let mut reads = IndexReads {
+        storage: &storage,
+        conn: storage.conn().await.expect("connect"),
+        key: storage.conv_items_key(&format!("conv_place_{run}")),
+        order: SortOrder::Asc,
+    };
+    let mut layout = redis::pipe();
+    layout.zadd(&reads.key, "early", 1);
+    for id in ["t0", "t1", "t2", "t3", "t4"] {
+        layout.zadd(&reads.key, id, 2);
+    }
+    layout.zadd(&reads.key, "late", 3);
+    layout
+        .query_async::<()>(&mut reads.conn)
+        .await
+        .expect("the layout");
+
+    for (order, tied_in_order) in [
+        (SortOrder::Asc, ["t0", "t1", "t2", "t3", "t4"]),
+        (SortOrder::Desc, ["t4", "t3", "t2", "t1", "t0"]),
+    ] {
+        reads.order = order;
+        for (before, cursor) in tied_in_order.into_iter().enumerate() {
+            let tied = reads.tied(cursor).await.expect("the place");
+            assert_eq!((tied.links, tied.before), (5, before), "{order:?} {cursor}");
+            let on = reads
+                .links(Some(cursor), 1, tied.before)
+                .await
+                .expect("the read at the place");
+            assert_eq!(
+                on.ids.first().map(String::as_str),
+                Some(cursor),
+                "{order:?} {cursor}"
+            );
+        }
+        let gone = reads.tied("gone").await.expect("no place");
+        assert_eq!((gone.links, gone.before), (0, 0), "{order:?}");
+    }
+
+    let key = reads.key.clone();
+    reads
+        .conn
+        .del::<_, ()>(&key)
+        .await
+        .expect("the index of this run leaves");
 }
 
 /// A page behind a cursor lists its count while rows follow it, also where 32 links

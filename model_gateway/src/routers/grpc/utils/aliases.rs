@@ -105,10 +105,14 @@ pub const UNANSWERED: [(&str, &str); 2] = [
 /// nothing else reads the model, the table here reads its thought and hands its calls on
 /// unread, in the content as written, in the place of the legacy reasoning parser of the name,
 /// which read no call either; over a served name whose longest part marks no row its thought
-/// is laid on the table that reads the calls of that part (`sarashina`'s). The table begins in
-/// the thought where the prompt ends on its opener; the legacy
-/// parsers of `deepseek_r1` and `qwen3_thinking` began there whatever the prompt held, so an
-/// answer with no closing marker, on a prompt that opens no thought, is content now.
+/// is laid on the table that reads the calls of that part (`sarashina`'s). Read alone, the
+/// table begins as the name's legacy parser began, which took no prompt: inside the thought
+/// under `deepseek_r1` and `qwen3_thinking`, outside it under the other names unless the
+/// request's thinking switch says the output begins inside it; no text of the prompt decides
+/// it (`symphony::ThoughtStart`). Laid on a table that reads the calls, the thought begins
+/// where the replay of the prompt leaves the turn: there an answer with no closing marker,
+/// on a prompt that opens no thought, is content, where the legacy parsers of `deepseek_r1`
+/// and `qwen3_thinking` read it as the thought.
 pub(crate) const THOUGHT_ONLY: [(&str, Table); 5] = [
     ("base", Table::Qwen3),
     ("qwen3_thinking", Table::Qwen3),

@@ -179,15 +179,6 @@ fn messages(max_tokens: u32) -> RequestType {
     ))
 }
 
-fn responses(max_output_tokens: u32) -> RequestType {
-    RequestType::Responses(Arc::new(
-        serde_json::from_value(serde_json::json!({
-            "model": MODEL, "input": "hi", "max_output_tokens": max_output_tokens
-        }))
-        .expect("responses request deserializes"),
-    ))
-}
-
 fn generate(max_new_tokens: u32) -> RequestType {
     RequestType::Generate(Arc::new(
         serde_json::from_value(serde_json::json!({
@@ -295,10 +286,9 @@ type Budgeted = fn(u32) -> RequestType;
 /// without one names nothing to bound.
 #[test]
 fn every_route_that_names_a_budget_is_bounded_by_the_window() {
-    let routes: [(&str, Budgeted); 4] = [
+    let routes: [(&str, Budgeted); 3] = [
         ("completion", completion),
         ("messages", messages),
-        ("responses", responses),
         ("generate", generate),
     ];
     for (route, request) in routes {

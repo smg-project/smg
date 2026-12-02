@@ -137,11 +137,17 @@ pub struct Answer {
     /// wire ends the call with it, behind the frames the call's answers
     /// hold. Beside the finish reason `error` (what a line with a status
     /// reads when it states none) the engine left the choice open: its
-    /// frames are sent and no completion.
+    /// frames are sent and no completion, unless the line counts the ids of
+    /// a completion that came (`recorded.complete_ids`).
     pub status: Option<Refusal>,
     /// The gRPC wire a recorded line was read off (`recorded.wire`): the
     /// count the line states is that wire's ([`Answer::counted_on`]).
     pub(crate) recorded_wire: Option<SchedulerWire>,
+    /// Whether a recorded line counts the ids of the choice's completion
+    /// (`recorded.complete_ids`; the recorder writes null where none came):
+    /// that completion came, whatever reason it stated, so the engine did
+    /// not leave the choice open.
+    pub(crate) recorded_complete: bool,
 }
 
 /// The status an engine refused a request with, as a recorded line keeps it.
@@ -298,7 +304,8 @@ impl Answer {
             "status",
             // What a recorded line says beside its answer (the recorder's
             // facts of the exchange): `asked` joins the key, `wire` says
-            // whose count the line states, the rest is for people and tools.
+            // whose count the line states, `complete_ids` that the choice's
+            // completion came, the rest is for people and tools.
             "recorded",
         ];
         if let Some(unknown) = object.keys().find(|k| !known.contains(&k.as_str())) {
@@ -340,6 +347,10 @@ impl Answer {
             ),
             Some(other) => return Err(format!("recorded.wire: expected a string, got {other}")),
         };
+        let recorded_complete = object
+            .get("recorded")
+            .and_then(|r| r.get("complete_ids"))
+            .is_some_and(Value::is_u64);
         let prompt_contains = match object.get("prompt_contains") {
             None | Some(Value::Null) => None,
             Some(Value::String(text)) if text.is_empty() => {
@@ -585,6 +596,7 @@ impl Answer {
                 chunks,
                 status,
                 recorded_wire,
+                recorded_complete,
             },
         })
     }
@@ -674,9 +686,10 @@ impl Answer {
     }
 
     /// Whether the engine left this choice open: the call ended with a
-    /// status ahead of the choice's completion.
+    /// status ahead of the choice's completion (a recorded line counts the
+    /// ids of one that came).
     pub(crate) fn left_open(&self) -> bool {
-        self.status.is_some() && self.finish_reason == "error"
+        self.status.is_some() && self.finish_reason == "error" && !self.recorded_complete
     }
 
     /// The prompt tokens to report for a prompt of `prompt_len` ids.
@@ -2522,6 +2535,43 @@ mod tests {
         );
     }
 
+    /// Alternatives need one logprob a position: a list of logprobs of
+    /// another length than the ids, or than the pieces, gives none, and so
+    /// does a `k` of 0.
+    #[test]
+    fn alternatives_need_one_logprob_a_position() {
+        let answer = parse(r#"{"output_ids": [4, 5], "output_text": "hello world"}"#)
+            .expect("answer")
+            .answer;
+        assert_eq!(answer.top_logprobs(&[4, 5], &[-0.5, -1.0], 2).len(), 2);
+        assert!(answer.top_logprobs(&[4, 5], &[-0.5], 2).is_empty());
+        assert!(answer.top_logprobs(&[4], &[-0.5, -1.0], 2).is_empty());
+        assert!(answer.top_logprobs(&[4, 5], &[-0.5, -1.0], 0).is_empty());
+
+        let pieces = ["hello".to_string(), " world".to_string()];
+        assert_eq!(answer.top_pieces(&pieces, &[-0.5, -1.0], 2).len(), 2);
+        assert!(answer.top_pieces(&pieces, &[-0.5], 2).is_empty());
+        assert!(answer.top_pieces(&pieces[..1], &[-0.5, -1.0], 2).is_empty());
+        assert!(answer.top_pieces(&pieces, &[-0.5, -1.0], 0).is_empty());
+    }
+
+    /// The made-up logprobs of a sampled answer are eight values, repeating:
+    /// the second eight ids read the values of the first eight, in order.
+    #[test]
+    fn sampled_logprobs_repeat_after_eight_values() {
+        use llm_tokenizer::MockTokenizer;
+        let ids: Vec<u32> = (1..=16).collect();
+        let sampled = parse(&format!(
+            r#"{{"output_ids": {ids:?}, "logprobs": "sampled"}}"#
+        ))
+        .expect("answer")
+        .answer
+        .encoded_with(&MockTokenizer::new())
+        .expect("encoded");
+        let cycle = [-0.125_f32, -0.25, -0.375, -0.5, -0.625, -0.75, -0.875, -1.0];
+        assert_eq!(sampled.logprobs, Some([cycle, cycle].concat()));
+    }
+
     #[test]
     fn a_text_only_answer_takes_its_ids_from_the_tokenizer() {
         use llm_tokenizer::{traits::Encoder, MockTokenizer};
@@ -2822,6 +2872,30 @@ mod tests {
     }
 
     #[test]
+    fn a_choice_is_left_open_by_a_status_whose_line_states_no_completion() {
+        // A status with no stated finish reason, or beside a stated `error`,
+        // ended the call ahead of the choice's completion. A line that says
+        // how the choice completed ahead of the status holds no open choice,
+        // and neither does a finish reason of `error` with no status.
+        for (line, open) in [
+            (r#"{"output_ids": [1], "status": {"code": 14}}"#, true),
+            (
+                r#"{"output_ids": [1], "status": {"code": 14}, "finish_reason": "error"}"#,
+                true,
+            ),
+            (
+                r#"{"output_ids": [1], "status": {"code": 14}, "finish_reason": "stop"}"#,
+                false,
+            ),
+            (r#"{"output_ids": [1], "finish_reason": "error"}"#, false),
+            (r#"{"output_ids": [1]}"#, false),
+        ] {
+            let answer = parse(line).expect("answer").answer;
+            assert_eq!(answer.left_open(), open, "{line}");
+        }
+    }
+
+    #[test]
     fn a_status_states_the_code_of_a_failure() {
         // OK ends no call ahead of its answer and a number past the last
         // code names none: a line that states either is refused.
@@ -2839,6 +2913,26 @@ mod tests {
         for code in [1, 16] {
             let status = stating(code).expect("the code of a failure").answer.status;
             assert_eq!(status.map(|status| status.code), Some(code));
+        }
+    }
+
+    #[test]
+    fn a_recorded_count_of_complete_ids_holds_a_completed_choice() {
+        // A count holds a completed choice, zero too; null and a value that
+        // is no count hold none.
+        for (complete_ids, open) in [
+            (json!(2), false),
+            (json!(0), false),
+            (Value::Null, true),
+            (json!("2"), true),
+            (json!(-1), true),
+        ] {
+            let line = json!({
+                "output_ids": [1], "status": {"code": 14}, "finish_reason": "error",
+                "recorded": {"complete_ids": complete_ids},
+            });
+            let answer = Answer::parse(&line).expect("answer").answer;
+            assert_eq!(answer.left_open(), open, "{line}");
         }
     }
 

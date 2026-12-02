@@ -2140,12 +2140,17 @@ fn a_name_past_a_callers_bound_stops_the_leases_at_their_bytes() {
     );
 }
 
-/// The leases slice alone takes the turn of a file of leases. A take of
-/// every other served slice takes none, and a take of the leases takes
-/// each file's once.
+/// The leases and the gateways slices alone take the turn of a file of
+/// leases. A take of every other served slice takes none. A take of the
+/// leases takes each file's once, and so does a take of the gateways, for
+/// its counts: a take of both takes it twice. Where the table holds no
+/// gateway, the gateways take none.
 #[test]
-fn the_leases_slice_alone_takes_a_files_turn() {
+fn the_leases_and_the_gateways_slices_alone_take_a_files_turn() {
     let (_elector, store, gateways, t0) = leading(GRACE);
+    let _seat = gateways
+        .welcome(GatewayId(11), "gateway-a", 1, t0)
+        .expect("the table takes the Hello");
     let objects = holder();
     let (worker, _) = ready(&objects, &store, &url(1), "model-a");
     store
@@ -2156,12 +2161,12 @@ fn the_leases_slice_alone_takes_a_files_turn() {
     generations
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let take = |asked: &SnapshotQuery| {
+    let take = |asked: &SnapshotQuery, gateways: &Gateways| {
         let held = Held {
             objects: &objects,
             store: &store,
             loads: &loads,
-            gateways: &gateways,
+            gateways,
             streams: &NO_STREAM,
         };
         let read = || Rows::Shared(Arc::new(objects.checkpoint(&store)));
@@ -2174,7 +2179,7 @@ fn the_leases_slice_alone_takes_a_files_turn() {
         ..three(usize::MAX)
     };
     let before = store.turn_takes();
-    let answer = take(&others);
+    let answer = take(&others, &gateways);
     assert_eq!(
         (
             answer.workers.len(),
@@ -2184,11 +2189,35 @@ fn the_leases_slice_alone_takes_a_files_turn() {
         (1, 1, 1)
     );
     assert!(answer.spec.is_some() && answer.leases.is_empty());
-    assert_eq!(store.turn_takes(), before, "no lease asked, no turn taken");
+    assert_eq!(
+        store.turn_takes(),
+        before,
+        "no lease and no gateway asked, no turn taken"
+    );
 
-    let answer = take(&leases(&["model-a"], usize::MAX));
+    let answer = take(&leases(&["model-a"], usize::MAX), &gateways);
     assert_eq!(lease_ids(&answer), [1]);
     assert_eq!(store.turn_takes(), before + 1, "the one file's turn, once");
+
+    let every = gateways_alone(&[], usize::MAX);
+    let answer = take(&every, &gateways);
+    assert_eq!(answer.gateways[0].leases, 1);
+    assert_eq!(store.turn_takes(), before + 2, "the one file's turn, once");
+
+    // A table that holds no gateway: no count to read.
+    assert!(take(&every, &NO_GATEWAY).gateways.is_empty());
+    assert_eq!(store.turn_takes(), before + 2, "no gateway, no turn taken");
+
+    let both = SnapshotQuery {
+        leases: true,
+        ..every
+    };
+    let answer = take(&both, &gateways);
+    assert_eq!(
+        (lease_ids(&answer), answer.gateways[0].leases),
+        (vec![1], 1)
+    );
+    assert_eq!(store.turn_takes(), before + 4, "a pass a slice asked");
 }
 
 /// The gateways slice alone: `limit` rows at most, with `models` named.
@@ -2243,7 +2272,7 @@ fn spec_answer(generation: u64, accepted: bool) -> SpecAnswer {
 ///
 /// A gateway whose session ended tells its idle time since that end and no
 /// stream, until its grace period is over. A zone over 256 bytes reads
-/// empty, and `leases` reads 0 on every row.
+/// empty, and `leases` reads 0: neither gateway holds a lease.
 #[test]
 fn the_gateways_slice_tells_each_gateway_the_table_holds() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -2337,6 +2366,101 @@ fn the_gateways_come_by_name_and_a_limit_keeps_the_first() {
         (by_name.to_vec(), false),
         "a model names no gateway"
     );
+}
+
+/// A pair's decode side on `worker`, issued.
+fn decode_on(worker: WorkerId) -> DecodeSide {
+    DecodeSide {
+        target: worker,
+        picked: PickRecord::default(),
+        session: Session::NONE,
+        session_verdict: SessionVerdict::None,
+        state: LeaseState::ISSUED,
+        tokens: 0,
+        target_index: 0,
+        untold: false,
+    }
+}
+
+/// A gateway row's `leases` counts the gateway's leases on file with a
+/// side in flight. A single counts one, and so does a pair, which the
+/// leases slice tells as two rows of one id. A lease that ended is not
+/// counted, and a gateway with none reads 0. A lease of a gateway with no
+/// row in the table is counted nowhere. Models name no gateway: the count
+/// is of every worker's leases.
+#[test]
+fn a_gateway_row_counts_its_leases_in_flight_and_a_pair_once() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let (busy, idle, absent) = (GatewayId(0xa), GatewayId(0xb), GatewayId(0xc));
+    let seats = [(busy, "gateway-a"), (idle, "gateway-b")]
+        .map(|(key, name)| gateways.welcome(key, name, 1, t0));
+    assert!(
+        seats.iter().all(Result::is_ok),
+        "the table takes each Hello"
+    );
+    // A single, a single that ended, and a pair.
+    let filed = store.issue(lease_on(busy, 1, WorkerId(7), t0));
+    filed.expect("filed");
+    let filed = store.issue(lease_on(busy, 2, WorkerId(7), t0));
+    filed.expect("filed");
+    assert!(store.released(busy, LeaseId(2), None, ReleaseReason::ClientGone));
+    let mut prefill = lease_on(busy, 3, WorkerId(8), t0);
+    prefill.lease.side = Side::Prefill;
+    let filed = store.issue_pair(prefill, decode_on(WorkerId(9)));
+    filed.expect("filed");
+    let filed = store.issue(lease_on(absent, 4, WorkerId(7), t0));
+    filed.expect("filed");
+    let streams = Streams::new(MAX_STREAMS);
+    let take =
+        |asked: &SnapshotQuery| gateways_at(asked, (&store, &gateways), &streams, t0 + SECOND);
+    let counts = |answer: &proto::Snapshot| {
+        let rows = answer.gateways.iter();
+        let counts = rows.map(|row| (row.gateway_id.clone(), row.leases));
+        counts.collect::<Vec<_>>()
+    };
+    let told = [("gateway-a".to_owned(), 2), ("gateway-b".to_owned(), 0)];
+    let alone = take(&gateways_alone(&[], usize::MAX));
+    assert_eq!((counts(&alone), alone.truncated), (told.to_vec(), false));
+    let of_a_model = take(&gateways_alone(&["model-a"], usize::MAX));
+    assert_eq!(counts(&of_a_model), told, "a model names no gateway");
+    // Both slices of one answer: the pair is two rows of one id there.
+    let both = SnapshotQuery {
+        leases: true,
+        ..gateways_alone(&[], usize::MAX)
+    };
+    let answer = take(&both);
+    assert_eq!(lease_ids(&answer), [1, 3, 3, 4]);
+    assert_eq!(counts(&answer), told);
+}
+
+/// A gateway's count is whole past the bound of one pass, and cuts
+/// nothing: the file keeps it, and no lease is read for it. One lease more
+/// than a pass reads is counted, and the answer says no `truncated`. With
+/// the leases asked too, the answer says `truncated` for them, and the
+/// count is whole all the same.
+#[test]
+fn a_gateways_count_is_whole_past_the_bound_of_a_pass_and_cuts_nothing() {
+    let (_elector, store, gateways, t0) = leading(GRACE);
+    let gateway = GatewayId(11);
+    let _seat = gateways
+        .welcome(gateway, "gateway-a", 1, t0)
+        .expect("the table takes the Hello");
+    let streams = Streams::new(MAX_STREAMS);
+    let take = |asked: &SnapshotQuery| {
+        let answer = gateways_at(asked, (&store, &gateways), &streams, t0 + SECOND);
+        (answer.gateways[0].leases, answer.truncated)
+    };
+    for id in 1..=4_097 {
+        let filed = store.issue(lease_on(gateway, id, WorkerId(7), t0));
+        filed.expect("filed");
+    }
+    let alone = gateways_alone(&[], usize::MAX);
+    assert_eq!(take(&alone), (4_097, false), "counted whole, nothing cut");
+    let both = SnapshotQuery {
+        leases: true,
+        ..gateways_alone(&[], usize::MAX)
+    };
+    assert_eq!(take(&both), (4_097, true), "the leases alone are cut");
 }
 
 /// Gateway rows at their largest stop short of the slice's bytes, and the

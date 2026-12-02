@@ -261,6 +261,7 @@ impl ForcedChat {
             self.prompt,
             ProviderProfile::for_model(MODEL),
             || GrammarStart::Unknown,
+            || false,
         )
     }
 }

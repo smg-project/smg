@@ -278,12 +278,20 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - `--grand-central-address HOST:PORT` puts the SMG gateway under the service. It needs `--grand-central on`.
 - The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
+- Its `--model-alias` names a followed worker's model as it names a registered worker's: a request that names an alias finds the worker.
+- It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
 - Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. It waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
+- Its HTTP pair router asks the service for both workers of a pair at once, with the same wait. It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there. Each side's dispatch and end are reported on the session.
+- A pair the service refused, by a shed or a queue, is answered there and takes no place in that queue. A pick is placed where a target holds and its prefill has a slot.
+- A pair that must wait for a prefill's slot is the gateway's own. The service's pick is given up as a failed commit, and the gateway's own engine decides the pair at the queue's head. That pair tells the service nothing.
+- A pair that arrives while another waits finds the admission's capacity hidden, so no pick holds for it. While a queue stands, every pair the service picks for costs it one decision and one release.
+- Under `plans.pd-pair.decode: after-prefill` the pair states its later decode, and the service issues the prefill's lease alone. The gateway does not ask the service for that decode again yet. It sends the decode the answer named, and the service books it at that send.
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
-- A pair, an encode request, a request on the gRPC routes and the pair router's token count are not asked yet. The gateway's own engine decides each.
+- An encode request, a request on the gRPC routes and the pair router's token count are not asked yet. The gateway's own engine decides each. So it does the pair of the pair router's deep health probe.
+- A realtime session's set-up is not asked either. The gateway's own engine places it as a `single` request of its model. The service holds no lease of it and counts no send of it.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
 - One reader takes the pushes. If it ends, the gateway logs one error and runs the spec in force until it starts again.
@@ -297,6 +305,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A pushed spec can set `explain.sample`, and clear it. The gateway restates a request's id while the spec in force keeps a sample, so a kept decision stands under the id the response shows. While the spec keeps none, a client's own `x-smg-request-id` stays as it came.
 - Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
 - A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
+- An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`. A request such a worker does not answer inside the request timeout ends in 504.
+- The gateway presents no client certificate to a worker of the list and calls it with no key. `--client-cert-path` and `--client-key-path` reach no such worker, and `--api-key` is no such worker's key.
+- A worker of the list on a clear-text URL is dialed over HTTP/1.1, also under `--upstream-http2`. The list states no HTTP version, and the gateway probes none.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.
 - Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place".
 
@@ -356,7 +367,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - It accepts single decisions, a pair at its prefill, and a decode call that names the pair's lease.
 - It accepts an encode request that carries its items (`DecideRequest.encode`).
 - It accepts a prefill or a decode request that its plan pairs no side of.
-- A frame's model is read as the worker registry reads a request's. The wildcard `unknown` names every model's workers: a host states it for a request that names no model, or whose body it does not read. A frame whose name nobody serves is shed `NoEndpoints`.
+- A frame's model is read as the worker registry reads a request's. The wildcard `unknown` names every model's workers: a host states it for a request that names no model. A frame whose name nobody serves is shed `NoEndpoints`.
+- For a body it streams through unread, an SMG gateway states the one model its workers name, and the wildcard where they name none.
 - A `single` binding's canary decides its requests there too, by the key, the seed, the tenant and the headers the frame carries: see [a canary profile](policy-spec.md#a-canary-profile).
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
@@ -431,7 +443,10 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The gateways slice tells each gateway the controller holds: one whose session stands, and one inside its grace period. The rows come by name, and a cut keeps the first: `limit` rows, and 512 KiB whatever is asked.
 - A gateway row tells the generation its latest session last accepted, and 0 before the first. A refusal moves nothing: `GetPolicySpec` tells it.
 - It tells the decide streams the gateway holds open at this replica, and the zone and the protocol version its latest `Hello` stated.
-- Its `idle_ms` counts from the end of the gateway's last session, and reads 0 while one stands. A new leadership term starts a gone gateway's time anew. Its `leases` reads 0: the leases slice names each lease's gateway.
+- Its `idle_ms` counts from the end of the gateway's last session, and reads 0 while one stands. A new leadership term starts a gone gateway's time anew.
+- Its `leases` counts the gateway's leases on file at this replica with a side in flight. A pair's lease counts one there, where the leases slice tells it as two rows of one id.
+- The count is kept as leases are filed and end: reading the gateways reads no lease, and the count is whole whatever the files hold. The read holds each deciding thread's file for one lookup a gateway it tells, 4,096 gateways a hold at most.
+- A call that asks the leases and the gateways takes each file's turn twice, one after the other. The two slices are read at two instants: a lease that ends between them stands in one and not in the other. Ask neither on a timer.
 - The health, the loads, the leases and the gateways are the leader's own state since it took the lead, and none of the log's.
 - The cache index's summary is five counts and no row. It sums the indexes the workers' cache events write, one a model, and with models named it sums theirs alone.
 - It counts the blocks the rows hold, a block two rows hold counted twice. Its `workers` are the rows that publish cache events: a rank of a data-parallel engine is a row. An index holds 1,024 rows, and a row stated past that is in no count.
@@ -638,10 +653,13 @@ placement.decode_placed(asked, &request)?;
 **With no decode taken.** The placement keeps the first decision's decode, and the host sends it.
 
 - The frame did not leave, the controller refused the call, or its decision placed nobody. The decode then stands chosen again, and its send books it.
+- A controller takes a call only once it has read the prefill's dispatch. The dispatch rides the session and the call the decide stream, so a call sent right behind the dispatch can come first. It is then refused, and the host may ask again.
 - The frame left and no answer was read, or none of the answer's decodes holds. The side is then given up: the send says nothing, and the controller counts no request on that worker.
 - The answer is past its dispatch deadline at the second half. The side is given up the same way, and its release says abandoned. The deadline counts the answer's span from the instant the call's frame was written.
 - A session that ends under the call gives the side up too. Its frame may not have left: the link cannot say which.
 - A `DecodeAsked` that is dropped unplaced gives the side up the same way. Another placement refuses it by name, and it is then dropped.
+- `decode_placed_saying` is `decode_placed` with a word beside its answer, on both holders, for a pick given up. `GivenUp::NoTargetHeld`: none of its decodes holds. `GivenUp::PastDeadline`: it is past its deadline. A host counts or logs by it.
+- Every other answer says `None`: a decode taken, a frame that did not leave, a refusal, a decision that placed nobody and a lost answer. A call refused by name says `None` too, though what its answer issued is given back.
 - The order is `decode_again`'s, for the two halves together. On a pair's sides, a prefill's end still waits for the decode side's send, for a side given up too. One that comes behind that send is said when it comes.
 
 ## Following a controller's workers
@@ -707,13 +725,20 @@ For example, the watch may start again while a request is running. Its lease sta
 - The wait starts again at 250 ms once the watch tells an event at a place. A quiet fleet tells none, so a session opened again with no change keeps the last wait.
 - A watch that fails while the session stands opens again on that session, behind the same wait. The asks the session carries go on.
 - `has_first_snapshot()` turns true at the first snapshot's last page and stays true.
+- `under_controller(objects)` hands a cell with what the host's requests ask through: the keeper's link and the host's `Objects`. A request takes its own from the cell with `get()` and keeps it until its last report.
 - `read_pushes()` starts the reader of [a pushed policy spec](#a-pushed-policy-spec) on a blocking thread, with what `apply_pushes` takes. Call it once: a second call starts no reader, drops its function and logs one warning.
-- `stop()` ends that reader first and waits for it, for one push at most: a push that waits behind that one is not read. Then it ends the task. A session that stands ends with the link's last clone, so a request in flight still reports its end.
-- A keeper that is dropped without `stop()` ends both without the wait. The reader does not hold a runtime that ends.
+- `stop()` is the host's one call at its leave, and it keeps this order. It empties each cell first, so a request behind it asks no controller and its host decides it.
+- Then it ends that reader and waits for it, for one push at most: a push that waits behind that one is not read. Then it ends the task.
+- A session that stands ends with the link's last clone, so a request in flight still reports its end. A clone of `link()` that the host keeps for long holds the session up past the stop: the cell is the clone that goes there.
+- A keeper that is dropped without `stop()` empties its cells and ends both without the wait. The reader does not hold a runtime that ends.
 
 ## Worker credentials
 
 A worker object built from a membership row carries no credential, and no row, log or watch holds one.
 
-- The one exception is the stock controller's own. It hands the object of each row its discovery made [the worker key](#the-worker-key) of its start.
+- There are three exceptions, and each is a host's own.
+- The stock controller hands the object of each row its discovery made [the worker key](#the-worker-key) of its start.
+- It hands the same objects a client that presents [the client identity](#the-client-identity) of its start.
+- A host can hand the holder its own HTTP clients, with `Objects::with_http_clients`. Each object that dials over HTTP takes its client from them, whoever made its row.
+- Where the host built those clients with a client certificate, every such worker is presented it. The SMG gateway builds them with none: it did not write the list it follows.
 - A host built with `worker-host` has no door that gives its worker objects a key. Its registration line, `worker_host::registration_into_store`, keeps none.

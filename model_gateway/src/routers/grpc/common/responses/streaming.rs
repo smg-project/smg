@@ -39,7 +39,7 @@ use crate::{
             sse::{SseEncodeError, SseEncoder, SseReceiver, SseSender},
         },
         error,
-        grpc::{context::LoadGuards, harmony::responses::ToolResult, regular::symphony},
+        grpc::{context::LoadGuards, regular::symphony},
     },
 };
 
@@ -389,9 +389,6 @@ pub(crate) struct ResponseStreamEventEmitter {
     /// The response runs in the background: `response.created` reports it
     /// `queued`, `response.queued` follows, and the objects echo the flag.
     background: bool,
-    /// The error of the last `error` event sent, for the runner of a
-    /// background stream that ends without a terminal object.
-    last_error: Option<serde_json::Value>,
     /// Frames every event of the stream but the text deltas (see
     /// `delta_frames`) through one reusable buffer.
     encoder: SseEncoder,
@@ -477,11 +474,6 @@ impl ChatChunkParts for ChatCompletionStreamResponse {
 }
 
 impl ResponseStreamEventEmitter {
-    /// The model label the response's events carry.
-    pub(crate) fn model(&self) -> &str {
-        &self.model
-    }
-
     pub fn new(response_id: String, model: String, created_at: u64) -> Self {
         Self {
             sequence_number: 0,
@@ -502,7 +494,6 @@ impl ResponseStreamEventEmitter {
             finish_reason: None,
             cut_call: false,
             background: false,
-            last_error: None,
             encoder: SseEncoder::new(),
             delta_frames: BytesMut::with_capacity(TEXT_DELTA_BLOCK),
             abandoned: false,
@@ -546,44 +537,6 @@ impl ResponseStreamEventEmitter {
     /// response the client will come back for.
     pub(crate) fn abandon(&mut self) {
         self.abandoned = true;
-    }
-
-    /// Update tool call output items with tool execution results.
-    ///
-    /// Replaces each matched item's stored payload with the authoritative
-    /// `ResponseOutputItem` produced by `ResponseTransformer::transform`
-    /// (carried on `ToolResult::output_item`). That transformer is the
-    /// single source of truth for per-tool shape — e.g. `mcp_call`
-    /// receives `output: string`, `web_search_call` receives
-    /// `{status, action, ...}`, and `image_generation_call` receives
-    /// `result: base64`. The streaming emitter's initial
-    /// `output_item.added` carries a partial stub (tool-call id + arguments);
-    /// this call overwrites that stub once the MCP result is in hand, so
-    /// `response.completed.response.output` sees the same item a
-    /// non-streaming response would emit.
-    ///
-    /// Matching is by the original `call_id` the stub stored, since that
-    /// is the only identifier common to every tool-call item type.
-    pub(crate) fn update_mcp_call_outputs(&mut self, tool_results: &[ToolResult]) {
-        for tool_result in tool_results {
-            let Ok(item_value) = serde_json::to_value(&tool_result.output_item) else {
-                warn!(
-                    call_id = %tool_result.call_id,
-                    "Failed to serialize transformed tool output item; keeping streaming stub"
-                );
-                continue;
-            };
-            for item_state in &mut self.output_items {
-                if let Some(ref mut item_data) = item_state.item_data {
-                    if item_data.get("call_id").and_then(|c| c.as_str())
-                        == Some(&tool_result.call_id)
-                    {
-                        *item_data = item_value;
-                        break;
-                    }
-                }
-            }
-        }
     }
 
     fn next_sequence(&mut self) -> u64 {
@@ -750,18 +703,6 @@ impl ResponseStreamEventEmitter {
         .await
     }
 
-    /// The outcome of a send for the streams that log a failed send instead
-    /// of ending on it: `true` when the event went out.
-    pub fn sent(result: Result<(), String>) -> bool {
-        match result {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::debug!("Failed to send event (likely client disconnect): {}", e);
-                false
-            }
-        }
-    }
-
     /// The stream's terminal event, the one the finish reason gives, and the
     /// encoder that writes it; `error` is that of a response its caller failed.
     // INVARIANT: this method is terminal — it drains internal state via `take()`
@@ -888,31 +829,6 @@ impl ResponseStreamEventEmitter {
             Metrics::record_responses_stream_failure(&self.model, failure_reason(error));
         }
         Ok(())
-    }
-
-    /// The terminal of a run whose items the stream processor has already
-    /// closed: `response.completed` with the usage, or `response.failed` when
-    /// the record could not be stored. Sent best-effort, since nothing follows;
-    /// the failure is counted only once the terminal reached the client, as
-    /// [`emit_terminal`](Self::emit_terminal) counts. Unlike `emit_terminal`
-    /// it closes no item, so an item left open stays as the processor left it.
-    pub async fn finish_stream(
-        &mut self,
-        usage: Option<&ResponseUsage>,
-        not_stored: Option<&serde_json::Value>,
-        tx: &SseSender,
-    ) {
-        let usage_json = usage.map(|usage| json!(usage));
-        if not_stored.is_some() {
-            self.finish_reason = Some("failed".into());
-        }
-        let abandoned = self.abandoned;
-        let (event, encoder) = self.terminal(usage_json, not_stored);
-        let delivered = !abandoned
-            && Self::sent(Self::send_frame(encoder, abandoned, event.kind, &event, tx).await);
-        if delivered && not_stored.is_some() {
-            Metrics::record_responses_stream_failure(&self.model, failure_reason(not_stored));
-        }
     }
 
     /// Convert tool entries to JSON values using the shared bridge builder.
@@ -1357,45 +1273,6 @@ impl ResponseStreamEventEmitter {
         response.error = Some(error);
         response.incomplete_details = None;
         response
-    }
-
-    /// Emit reasoning item wrapper events (added + done)
-    ///
-    /// Reasoning items in OpenAI format are simple placeholders emitted between tool iterations.
-    /// They don't have streaming content - just wrapper events with empty/null content.
-    pub async fn emit_reasoning_item(
-        &mut self,
-        tx: &SseSender,
-        reasoning_content: Option<String>,
-    ) -> Result<(), String> {
-        // Allocate output index and generate ID
-        let (output_index, item_id) = self.allocate_output_index(OutputItemKind::Reasoning);
-
-        // Build reasoning item structure. `content` is an array of typed
-        // parts on the wire (a bare string breaks clients walking the
-        // content list).
-        let item = json!({
-            "id": item_id,
-            "type": "reasoning",
-            "summary": [],
-            "content": reasoning_content
-                .map(|text| json!([{ "type": "reasoning_text", "text": text }]))
-                .unwrap_or(json!([])),
-            "encrypted_content": null,
-            "status": null
-        });
-
-        // Emit output_item.added
-        self.send_output_item_added(output_index, &item, tx).await?;
-
-        // Immediately emit output_item.done (no streaming for reasoning)
-        self.send_output_item_done(output_index, item, RETAIN_OUTPUT_ITEM, tx)
-            .await?;
-
-        // Mark as completed
-        self.complete_output_item(output_index);
-
-        Ok(())
     }
 
     fn include_encrypted_reasoning(&self) -> bool {
@@ -1972,50 +1849,6 @@ impl ResponseStreamEventEmitter {
         Ok(())
     }
 
-    /// The `response.output_text.delta` event of one token, sent as
-    /// [`TextDelta`]; the text accumulates as it did under the map.
-    pub async fn send_text_delta(
-        &mut self,
-        delta: &str,
-        output_index: usize,
-        item_id: &str,
-        content_index: usize,
-        tx: &SseSender,
-    ) -> Result<(), String> {
-        self.accumulated_text.push_str(delta);
-        let event = TextDelta {
-            head: OUTPUT_TEXT_DELTA_HEAD,
-            sequence_number: self.next_sequence(),
-            output_index,
-            item_id,
-            content_index,
-            delta,
-        };
-        Self::send_text_delta_frame(&mut self.delta_frames, self.abandoned, &event, tx).await
-    }
-
-    /// [`Self::send_text_delta`] for the streams that log a failed send
-    /// instead of ending on it; `true` when the event went out.
-    pub async fn send_text_delta_best_effort(
-        &mut self,
-        delta: &str,
-        output_index: usize,
-        item_id: &str,
-        content_index: usize,
-        tx: &SseSender,
-    ) -> bool {
-        match self
-            .send_text_delta(delta, output_index, item_id, content_index, tx)
-            .await
-        {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::debug!("Failed to send event (likely client disconnect): {}", e);
-                false
-            }
-        }
-    }
-
     /// One fragment of a call's arguments under `kind` (a function call's
     /// event name or an MCP call's), sent as [`ArgumentsDelta`].
     pub async fn send_arguments_delta(
@@ -2034,66 +1867,6 @@ impl ResponseStreamEventEmitter {
             delta,
         };
         self.send_typed(kind, &event, tx).await
-    }
-
-    /// [`Self::send_arguments_delta`] for the streams that log a failed send
-    /// instead of ending on it.
-    pub async fn send_arguments_delta_best_effort(
-        &mut self,
-        kind: &'static str,
-        delta: &str,
-        output_index: usize,
-        item_id: &str,
-        tx: &SseSender,
-    ) {
-        if let Err(e) = self
-            .send_arguments_delta(kind, delta, output_index, item_id, tx)
-            .await
-        {
-            tracing::debug!("Failed to send event (likely client disconnect): {}", e);
-        }
-    }
-
-    /// Send event and log any errors (typically client disconnect)
-    ///
-    /// This is a convenience method for streaming scenarios where client
-    /// disconnection is expected and should be logged but not fail the operation.
-    /// Returns true if sent successfully, false if client disconnected (or
-    /// the stream was abandoned: nothing is delivered then).
-    pub async fn send_event_best_effort(
-        &mut self,
-        event: &serde_json::Value,
-        tx: &SseSender,
-    ) -> bool {
-        if self.abandoned {
-            return false;
-        }
-        match self.send_event(event, tx).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::debug!("Failed to send event (likely client disconnect): {}", e);
-                false
-            }
-        }
-    }
-
-    /// Emit the `error` event that ends the stream: the one frame every
-    /// router writes for a failure of its own
-    /// ([`SseEncoder::encode_responses_error`]), at the stream's next
-    /// sequence number. Use this for terminal errors that abort the stream.
-    pub async fn emit_error(&mut self, error_msg: &str, error_code: Option<&str>, tx: &SseSender) {
-        let code = error_code.unwrap_or("internal_error");
-        self.last_error = Some(json!({ "code": code, "message": error_msg }));
-        let sequence_number = self.next_sequence();
-        let frame = self
-            .encoder
-            .encode_responses_error(code, error_msg, sequence_number);
-        let _ = tx.send(Ok(frame)).await;
-    }
-
-    /// The error of the last `error` event this emitter sent, if any.
-    pub fn take_error(&mut self) -> Option<serde_json::Value> {
-        self.last_error.take()
     }
 
     /// Emit the full mcp_list_tools output-item sequence.
@@ -2171,8 +1944,7 @@ impl ResponseStreamEventEmitter {
 }
 
 /// The `x-smg-parser` value of the chat answer a Responses stream relays,
-/// which the stream's own answer carries; `None` where no parser read it
-/// (the Harmony path).
+/// which the stream's own answer carries; `None` where no parser read it.
 pub(crate) type StreamParser = Option<HeaderValue>;
 
 /// One-shot signal used by streaming `/v1/responses` handlers to avoid

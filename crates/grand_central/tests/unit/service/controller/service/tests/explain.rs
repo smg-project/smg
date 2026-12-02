@@ -227,7 +227,9 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_header() {
 /// states no band is in band zero: each passes to the next binding that
 /// takes it. Over the stock table alone, which says neither word, the
 /// same document is refused at the first such field. A canary by tenants
-/// is refused there too, at its tenants, and taken here.
+/// is refused there too, at its tenants, and taken here. A sessions rule
+/// beside a match on the request is refused over both, at the rule's
+/// path: neither says that its host keys a request by its own binding.
 #[tokio::test]
 async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_band() {
     use proto::identity::Form;
@@ -311,6 +313,28 @@ async fn explain_names_the_binding_a_request_resolved_to_by_its_tenant_and_its_b
         .generations
         .apply(canary.as_bytes().to_vec(), Format::Yaml)
         .expect("a controller takes a canary by tenants");
+
+    // A sessions rule beside a match on a fact of the request: a controller
+    // does not say that a client read its frame's key off the request's own
+    // binding. So its catalog refuses the rule by its path, as the stock
+    // table does.
+    let ruled = "apiVersion: smg.policy/v1\nview: {headers: [x-talk]}\nprofiles:\n  \
+                 named: {pick: random}\nbindings:\n  \
+                 - match: {prompt_tokens: {min: 8}}\n    profile: named\n    \
+                 sessions: {sticky_header: x-talk}\n  - profile: named";
+    for (host, served) in [("a controller", &control), ("the stock table", &stock)] {
+        let refused = served
+            .shared
+            .generations
+            .apply(ruled.as_bytes().to_vec(), Format::Yaml)
+            .expect_err(host);
+        assert_eq!(
+            refused.to_string(),
+            "bindings[0].sessions: a sessions rule in a document that matches by a fact of \
+             the request is not in this build",
+            "{host}"
+        );
+    }
 }
 
 #[tokio::test]

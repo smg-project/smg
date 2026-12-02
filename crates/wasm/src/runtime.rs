@@ -138,8 +138,14 @@ impl WasmThreadPool {
             let config = config.clone();
 
             let worker = std::thread::spawn(move || {
-                // create independent tokio runtime for this thread
-                let rt = match tokio::runtime::Runtime::new() {
+                // An independent runtime for this thread. The worker loop runs on this thread
+                // itself; the runtime keeps one thread of its own for the epoch ticker, which
+                // must run while a guest holds this one. The default would keep one a core.
+                let rt = match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                {
                     Ok(rt) => rt,
                     Err(e) => {
                         error!(

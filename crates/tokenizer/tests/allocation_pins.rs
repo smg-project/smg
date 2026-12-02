@@ -866,3 +866,71 @@ fn a_token_more_costs_the_load_of_a_rank_file_no_allocator_call() {
         "a load of 200 tokens more makes {many} allocator calls against {few}"
     );
 }
+
+/// A tokenizer over `tokens` words that no table reads, with one more word
+/// far past the others where `gap` is set: a word model behind a `Fuse`
+/// decoder built in memory, or, where `from_file` is set, a byte-pair model
+/// behind a bare `ByteFallback` decoder loaded from a file (the folder is
+/// returned to keep the file).
+fn untabled(
+    tokens: u32,
+    gap: bool,
+    from_file: bool,
+) -> (Option<tempfile::TempDir>, Arc<dyn Tokenizer>) {
+    let mut vocab: serde_json::Map<String, serde_json::Value> = (0..tokens)
+        .map(|id| (format!("w{id}"), id.into()))
+        .collect();
+    if gap {
+        vocab.insert("far".to_owned(), (tokens + 1_000).into());
+    }
+    let (model, decoder) = if from_file {
+        (
+            serde_json::json!({"type": "BPE", "vocab": vocab, "merges": []}),
+            serde_json::json!({"type": "ByteFallback"}),
+        )
+    } else {
+        (
+            serde_json::json!({"type": "WordLevel", "unk_token": "w0", "vocab": vocab}),
+            serde_json::json!({"type": "Fuse"}),
+        )
+    };
+    let definition = serde_json::json!({
+        "version": "1.0", "added_tokens": [], "model": model, "decoder": decoder
+    });
+    let definition = serde_json::to_vec(&definition).expect("the definition");
+    if from_file {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let file = dir.path().join("tokenizer.json");
+        std::fs::write(&file, definition).expect("the file");
+        let file = file.to_str().expect("a path");
+        let tokenizer = HuggingFaceTokenizer::from_file(file).expect("the load");
+        (Some(dir), Arc::new(tokenizer))
+    } else {
+        let native = HfTokenizer::from_bytes(definition).expect("the tokenizer");
+        (None, Arc::new(HuggingFaceTokenizer::from_tokenizer(native)))
+    }
+}
+
+#[test]
+fn the_first_step_over_a_vocabulary_no_table_reads_copies_none_of_it() {
+    // The first step of a tokenizer's first stream asks whether the model
+    // has a token for its id. A copy of the vocabulary, for its largest id
+    // or for a set of its ids, makes an allocator call for every token's
+    // text: 4,096 here. The step asks the model for the one id instead,
+    // with and without a gap among the ids, built in memory and loaded from
+    // a file.
+    const TOKENS: u32 = 4_096;
+    for (gap, from_file) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (_dir, tokenizer) = untabled(TOKENS, gap, from_file);
+        let mut decoder = StopSequenceDecoder::new(tokenizer, StopSequenceConfig::default(), true);
+        let (step, calls) = allocations_during(|| decoder.process_token(1));
+        assert!(
+            step.is_ok(),
+            "gap={gap} from_file={from_file}: the first step"
+        );
+        assert!(
+            calls < TOKENS as usize / 8,
+            "gap={gap} from_file={from_file}: the first step made {calls} allocator calls"
+        );
+    }
+}

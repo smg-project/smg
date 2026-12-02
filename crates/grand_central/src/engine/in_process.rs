@@ -124,7 +124,10 @@ use crate::{
     policies::round_robin::RoundRobin,
     stages::Lifecycle,
     store::GatewayId,
-    tracking::lease::{EventKind, LeaseId, Membership, Said, Side},
+    tracking::{
+        lease::{EventKind, LeaseId, Membership, Said, Side},
+        rank_credit::RankSend,
+    },
 };
 
 /// How many documents the engines of this process took so far.
@@ -312,8 +315,9 @@ impl LendsLists for Request<'_> {}
 type ShadowWord = (u32, ShadowRows);
 
 /// The document's word of the single place of a list's model
-/// ([`Engine::alone_for`]): the profile one pick decides it by, and what
-/// the short path asks a request's maker ahead of that pick.
+/// ([`Engine::alone_for`]): the profile one pick decides it by, or the one
+/// whose decision reads no request made, and what the short path asks
+/// ahead of that decision ([`AloneAsks`]).
 type AloneWord = (AloneProfile, AloneAsks);
 
 /// The document's word of the second profile a binding names.
@@ -714,6 +718,20 @@ impl InProcess {
             Side::Decode | Side::Encode => {}
         };
         self.word_caught(tell);
+    }
+
+    /// A send that no lease states: the send of a placement that owes it
+    /// under no lease ([`Placement::sent`](crate::tracking::Placement::sent)).
+    /// Every count of sends of the document in force takes it, as each
+    /// takes a lease's dispatch whatever document decided the request
+    /// ([`DecisionEngine::say`]), under the catch of a word
+    /// ([`Self::word_caught`]). No lease is lent back and no stage is
+    /// asked what it takes: the placement owes its send so only where a
+    /// count alone took a lease's word when it was decided
+    /// ([`lease_events::sent_of_host`]).
+    pub(crate) fn sent(&self, sent: RankSend) {
+        let document = self.in_force();
+        self.word_caught(|| lease_events::sent_of_host(document.spec.engine(), sent));
     }
 
     /// [`Self::told_of`] for a lease an earlier document than `document`
@@ -1583,7 +1601,10 @@ impl Loaded<'_, '_> {
     /// the bare facts of the request ([`Made::bare`]), written into
     /// `whole`. It is the decision the request made is given at that seed
     /// and instant ([`Self::decide_made`]): the same pick, the same lease,
-    /// and the same word to each stage that takes one. It states no later
+    /// and the same word to each stage that takes one. Under a document
+    /// where a count of sends is all that takes a word of a lease, the
+    /// pick is the same and no lease is issued: the placement owes its
+    /// send ([`single::issued_bare`]). It states no later
     /// decode, as a single request over one list states none, and it steps
     /// toward a sample as every whole decision does ([`sample::whole`]).
     ///
@@ -1623,7 +1644,7 @@ impl Loaded<'_, '_> {
         let (loads, late) = (read.snapshot(), Some(made));
         let unmade = single::Unmade;
         let decision = single::decide(self, &mut request, members, made, late, loads, now, unmade);
-        *whole = Some((single::issued(self, decision, &request, now), false));
+        *whole = Some((single::issued_bare(self, decision, &request, now), false));
         sample::whole(self, made, &request, now, whole.as_ref(), None);
     }
 

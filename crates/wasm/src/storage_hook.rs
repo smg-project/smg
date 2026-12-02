@@ -26,7 +26,7 @@ use crate::storage_spec::{
     smg::storage::storage_hook_types::{
         BeforeResult as WitBeforeResult, ContextEntry, ExtraColumn, Operation as WitOperation,
     },
-    StorageHook as StorageHookBindings,
+    StorageHook as StorageHookBindings, StorageHookPre,
 };
 
 /// How often the hook's engine epoch advances: the unit a call's execution
@@ -68,8 +68,11 @@ type StoreLimits = wasmtime::StoreLimits;
 /// [`HookError::Internal`].
 pub struct WasmStorageHook {
     engine: Engine,
-    component: Component,
-    linker: Linker<StorageHookWasiState>,
+    /// The component linked against the hook's imports, with the exports a
+    /// call uses resolved: built once in `new` and instantiated by every
+    /// call. `Err` holds why the component does not link; every call fails
+    /// with it.
+    linked: Result<StorageHookPre<StorageHookWasiState>, String>,
     _epoch_ticker: EpochTicker,
 }
 
@@ -78,6 +81,11 @@ impl WasmStorageHook {
     ///
     /// The bytes must be a valid WASM component (not a core module).
     /// Use `wasm-tools component new` to wrap a core module if needed.
+    ///
+    /// The component is linked here, once; a call instantiates the result.
+    /// A component that compiles but does not link (an import the hook does
+    /// not provide, a hook export it lacks) is still accepted: every call
+    /// fails with the reason.
     ///
     /// Also starts the thread that advances the engine's epoch every
     /// `EPOCH_INTERVAL_MS` for as long as the hook lives; dropping the hook
@@ -95,13 +103,14 @@ impl WasmStorageHook {
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)
             .map_err(|e| format!("WASI linker setup failed: {e}"))?;
 
+        let linked = link(&linker, &component);
+
         let epoch_ticker = EpochTicker::start(engine.clone())
             .map_err(|e| format!("epoch ticker spawn failed: {e}"))?;
 
         Ok(Self {
             engine,
-            component,
-            linker,
+            linked,
             _epoch_ticker: epoch_ticker,
         })
     }
@@ -133,13 +142,40 @@ impl WasmStorageHook {
     async fn instantiate(
         &self,
     ) -> Result<(Store<StorageHookWasiState>, StorageHookBindings), HookError> {
+        let linked = self
+            .linked
+            .as_ref()
+            .map_err(|e| HookError::Internal(format!("WASM instantiation failed: {e}")))?;
         let mut store = self.new_store();
-        let bindings =
-            StorageHookBindings::instantiate_async(&mut store, &self.component, &self.linker)
-                .await
-                .map_err(|e| HookError::Internal(format!("WASM instantiation failed: {e}")))?;
+        let bindings = linked
+            .instantiate_async(&mut store)
+            .await
+            .map_err(|e| HookError::Internal(format!("WASM instantiation failed: {e}")))?;
         Ok((store, bindings))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many components this thread has linked: a test reads it around
+    /// its own calls.
+    static LINK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Link `component` against the hook's imports and resolve the exports a call
+/// uses, so that a call only instantiates. The error is kept as text: the
+/// hook tells it at every call.
+fn link(
+    linker: &Linker<StorageHookWasiState>,
+    component: &Component,
+) -> Result<StorageHookPre<StorageHookWasiState>, String> {
+    #[cfg(test)]
+    LINK_PASSES.with(|passes| passes.set(passes.get() + 1));
+
+    linker
+        .instantiate_pre(component)
+        .and_then(StorageHookPre::new)
+        .map_err(|e| e.to_string())
 }
 
 /// The epoch deadline, in ticks of `interval_ms`, that gives a store

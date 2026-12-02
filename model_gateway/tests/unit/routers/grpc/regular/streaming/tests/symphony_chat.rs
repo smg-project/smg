@@ -2684,6 +2684,7 @@ fn spec_under_the_schema(
         prompt,
         ProviderProfile::for_model(&request.model),
         || start,
+        || false,
     );
     assert!(spec.symphony.is_some(), "{} reads", table.name());
     spec
@@ -3166,6 +3167,7 @@ async fn a_message_reads_the_thought_and_then_the_tool_a_json_schema_forces() {
         "<|im_start|>assistant\n<think>\n",
         ProviderProfile::for_model(&request.model),
         || GrammarStart::Unknown,
+        || false,
     );
     assert_eq!(
         spec.symphony
@@ -3222,6 +3224,7 @@ async fn a_message_whose_required_tools_the_token_limit_cut_has_no_text_block() 
             "<|im_start|>assistant\n<think>\n",
             ProviderProfile::for_model(&request.model),
             || GrammarStart::Unknown,
+            || false,
         );
         assert_eq!(
             spec.symphony.as_ref().map(Assignment::table),
@@ -3271,6 +3274,7 @@ async fn a_frame_that_ends_one_forced_call_and_holds_the_next_delivers_both() {
         "",
         ProviderProfile::for_model(&request.model),
         || GrammarStart::Unknown,
+        || false,
     );
     let frames = vec![
         chunk(0, r#"[{"name":"lookup","parameters":{"q":"a"#),

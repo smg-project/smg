@@ -12,12 +12,12 @@ use http::{header::HeaderName, HeaderMap};
 use openai_protocol::UNKNOWN_MODEL_ID;
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxBuildHasher;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use smg_grand_central::service::worker_follower::{self, UnderControllerCell};
 use smg_grand_central::{
     document::{AppliedSpec, Needs, PolicySpec},
     engine::{Engine, InProcess, Phase},
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::{service::client::Link, worker_host::Objects};
 use smg_worker::{
     identity::{
         basic::{RequestCompletionSink, Worker, WorkerType},
@@ -58,15 +58,10 @@ use crate::{
 
 /// What a gateway under a controller asks its controller through: the one
 /// link the gateway holds, and the holder of the worker objects the
-/// controller's list lays, which names each followed worker's record.
+/// controller's list lays, which names each followed worker's record. It
+/// is the crate's record, which the link's keeper hands in a cell.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) struct UnderController {
-    /// The gateway's one link to its controller: its asks and its reports
-    /// ride it.
-    pub(crate) link: Link,
-    /// The holder of the followed worker objects.
-    pub(crate) objects: Arc<Objects<ModelWorkerSnapshot>>,
-}
+pub(crate) type UnderController = worker_follower::UnderController<ModelWorkerSnapshot>;
 
 /// A side of a pair deployment: the place of one of the registry's side
 /// policies ([`PolicyRegistry::set_side_policy`]).
@@ -370,19 +365,19 @@ pub struct PolicyRegistry {
     engine: Arc<OnceLock<&'static InProcess>>,
 
     /// The gateway's side of its controller, where the gateway is under one
-    /// (`grand_central_address`): set once at start
-    /// ([`Self::set_controller`]), where the gateway's one link is dialed,
-    /// and emptied once, where the gateway leaves its controller
-    /// ([`Self::leave_controller`]). A request's ask of the controller goes
+    /// (`grand_central_address`): the cell the link's keeper hands, set
+    /// once at start ([`Self::set_controller`]), where the gateway's one
+    /// link is dialed. The keeper empties it once, where the gateway
+    /// leaves its controller. A request's ask of the controller goes
     /// through it. Never set, it costs a request the read of one word.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    controller: Arc<OnceLock<RwLock<Option<Arc<UnderController>>>>>,
+    controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
 
     /// The trees Grand Central is lent, in their cell: filled where a
     /// document put in force first reads sent prefixes, at the start
     /// ([`Self::lend_trees`]) or behind a worker's label
     /// ([`LentTrees::under`]). A worker the registry lost is taken out of
-    /// them by their own task ([`LentTrees::follow_removals`]).
+    /// them by a task their owner starts ([`LentTrees`]).
     lent_trees: Arc<OnceLock<Arc<LentTrees>>>,
 
     /// Shared sticky selector for the routing-key override. `Some` when the
@@ -1046,32 +1041,23 @@ impl PolicyRegistry {
     /// the gateway has not left it: the gateway is under a controller's
     /// address. `None` for every other gateway, which reads one word for
     /// it. The caller keeps the answer for as long as it asks through it:
-    /// the registry lets go of its own at the gateway's leave.
+    /// the keeper's cell lets go of its own at the gateway's leave
+    /// ([`crate::server::leave_the_controller`]). A request behind that
+    /// asks no controller: the gateway's own engine decides it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[inline]
     pub(crate) fn controller(&self) -> Option<Arc<UnderController>> {
-        self.controller.get()?.read().clone()
+        self.controller.get()?.get()
     }
 
-    /// Hands the registry the gateway's side of its controller, once, where
-    /// the start dials the gateway's one link: a second one is not taken.
+    /// Hands the registry the cell of the gateway's side of its controller,
+    /// once, where the start dials the gateway's one link: a second one is
+    /// not taken.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn set_controller(&self, under: UnderController) {
-        let cell = RwLock::new(Some(Arc::new(under)));
+    pub(crate) fn set_controller(&self, cell: UnderControllerCell<ModelWorkerSnapshot>) {
         if self.controller.set(cell).is_err() {
             warn!("A controller's link is already set: the second one is not taken");
         }
-    }
-
-    /// Lets go of the gateway's side of its controller, where the gateway
-    /// leaves it ([`crate::server::leave_the_controller`]). A request
-    /// behind this call asks no controller: the gateway's own engine
-    /// decides it. The registry's clone of the link goes here, or with the
-    /// last request that still asks through it, so the session can end.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn leave_controller(&self) {
-        // Dropped outside the cell's lock.
-        let _left = self.controller.get().and_then(|cell| cell.write().take());
     }
 
     /// Puts in force a spec this gateway's controller pushed: `spec`, the

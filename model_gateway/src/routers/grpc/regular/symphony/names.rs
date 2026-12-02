@@ -13,11 +13,11 @@ use symphony::{
         for_model_shared, sarashina, table_for, table_for_name_part, thought_table_for_name_part,
         NamePart, Table,
     },
-    Format,
+    Emits, Format, ThoughtStart,
 };
 
 use super::{
-    reader::{asked, paired},
+    reader::{asked, paired, thought_read_alone},
     telemetry,
     template::Templates,
     SymphonyError,
@@ -211,6 +211,31 @@ fn thought_alone(name: &str) -> Option<Table> {
     }
 }
 
+/// The legacy reasoning names whose parser began inside the thought whatever the prompt held
+/// and whatever the request's thinking switch said ([`ThoughtStart::Inside`]); the parser of
+/// every other name [`thought_alone`] reads for (`base`, `glm45`, `nano_v3`) began outside it
+/// unless the switch marked the thought as begun ([`ThoughtStart::BySwitch`]).
+const BEGINS_INSIDE: [&str; 3] = [STEP3, "deepseek_r1", "qwen3_thinking"];
+
+/// The table that reads the thought alone under `name` ([`thought_alone`]) as the reader of a
+/// whole output, in the place of the name's legacy reasoning parser, which took no prompt:
+/// without its calls, handed on unread in the content as written, and beginning as that
+/// parser began ([`BEGINS_INSIDE`]), so no text of a prompt decides where the thought starts
+/// (an opener an earlier message quotes opens none). Kept once per table and start
+/// ([`thought_read_alone`]).
+fn read_for_the_thought(name: &str) -> Option<Arc<Format>> {
+    let table = thought_alone(name)?;
+    let inside = BEGINS_INSIDE
+        .iter()
+        .any(|legacy| is_named(Some(name), legacy));
+    let starts = if inside {
+        ThoughtStart::Inside
+    } else {
+        ThoughtStart::BySwitch
+    };
+    Some(thought_read_alone(table.shared(), starts))
+}
+
 /// Whether `names`, one source's, select nothing (no name at all, or a reasoning name alone that no
 /// table answers to, or that gives way, or `passthrough` and no other name), so that [`decision`]
 /// passes them over for the next source: a worker labeled so is read by the registry's table, as
@@ -263,8 +288,8 @@ pub(super) fn decision(names: &ModelNames<'_>, model: &str) -> Decision {
     if unread.thought {
         return Decision::Table(Table::Plain.shared());
     }
-    if let Some(table) = reasoning_in_force(names).and_then(thought_alone) {
-        return Decision::Table(asked(table.shared(), true, false));
+    if let Some(format) = reasoning_in_force(names).and_then(read_for_the_thought) {
+        return Decision::Table(format);
     }
     match decided(names, model) {
         Decision::Table(format) => Decision::Table(asked(format, true, false)),
@@ -306,13 +331,8 @@ fn decided(names: &ModelNames<'_>, model: &str) -> Decision {
     if let Some(table) = names.labels.table {
         return Decision::Table(format_of(table, model));
     }
-    if let Some(decided) = decided_by(&names.labels, names, model) {
+    if let Some(decided) = named(names, model) {
         return decided;
-    }
-    if flags_read_first(names.flags) {
-        if let Some(decided) = decided_by(names.flags, names, model) {
-            return decided;
-        }
     }
     match for_model_shared(model) {
         Some(format) => Decision::Table(format),
@@ -327,6 +347,31 @@ fn decided(names: &ModelNames<'_>, model: &str) -> Decision {
             ),
         },
     }
+}
+
+/// What the names decide for `model` ahead of the registry ([`decision`]): the labels', else the
+/// flags' where they read first ([`flags_read_first`]); `None` when neither selects anything,
+/// which leaves the decision to the registry.
+fn named(names: &ModelNames<'_>, model: &str) -> Option<Decision> {
+    if let Some(decided) = decided_by(&names.labels, names, model) {
+        return Some(decided);
+    }
+    if flags_read_first(names.flags) {
+        return decided_by(names.flags, names, model);
+    }
+    None
+}
+
+/// Whether `model` itself marks the table [`decision`] reads it with: the facts of its cards
+/// mark one, or no name of the labels or the flags decides ([`named`]) and the registry knows
+/// the model by its name. `false` where a name decides, the name of the same table too, and
+/// where the registry does not know the model's name, so that a name's table, the table of an
+/// alias, the table a part of the name marks or the plain table reads it
+/// ([`thought_named`], [`by_name_part`]). Request building asks it for a table that names stop
+/// tokens: the ids of the format's own encoding stand in only for a model that marks the table
+/// (`helpers::table_stop_ids`).
+pub(crate) fn marked_by_the_model(names: &ModelNames<'_>, model: &str) -> bool {
+    names.labels.table.is_some() || (named(names, model).is_none() && table_for(model).is_some())
 }
 
 /// The table that reads a model nothing else reads ([`decided`]: the registry does not know the
@@ -377,7 +422,7 @@ fn thought_named(names: &ModelNames<'_>, model: &str) -> Option<Arc<Format>> {
     Some(match table_for_name_part(model) {
         Some(NamePart::Whole(calls)) => paired(calls.shared(), table),
         Some(NamePart::NoRow) => paired(Arc::clone(&SARASHINA_TABLE), table),
-        Some(NamePart::Thought(_)) | None => asked(table.shared(), true, false),
+        Some(NamePart::Thought(_)) | None => read_for_the_thought(name)?,
     })
 }
 
@@ -455,17 +500,29 @@ pub(crate) enum Reading {
     Legacy,
 }
 
-/// What reads `model`'s responses under `parser`: the legacy parsers under `legacy`; else what
-/// [`decision`] gives, the response template's table compiled for the model (an error when the
-/// model has none that compiles, which refuses the request, since the names ask for what the
-/// model cannot give), or another table.
+/// Whether the `legacy` choice gives a model to the legacy parsers: it does, except for a model
+/// whose cards mark a table. One rule for what reads a request ([`reading`]) and for the table
+/// whose series a registration publishes (`workflow::steps::local::check_local_worker`).
+pub(crate) fn legacy_choice_reads(parser: ParserChoice, names: &ModelNames<'_>) -> bool {
+    parser != ParserChoice::Symphony && names.labels.table.is_none()
+}
+
+/// What reads `model`'s responses under `parser`. Under `legacy` the legacy parsers, except for a
+/// model whose cards mark a table (`symphony::formats::table_for_card`): no legacy parser reads
+/// such a model's format, so its table reads it under either choice. Else what [`decision`]
+/// gives, the response template's table compiled for the model (an error when the model has none
+/// that compiles, which refuses the request, since the names ask for what the model cannot
+/// give), or another table.
 pub(crate) fn reading(
     parser: ParserChoice,
     names: &ModelNames<'_>,
     model: &str,
     templates: &Templates,
 ) -> Result<Reading, SymphonyError> {
-    if parser != ParserChoice::Symphony {
+    // The table the facts of the model's cards mark stands ahead of the choice as it stands
+    // ahead of every name ([`decision`]): the legacy parsers would hand the model's thought
+    // and calls on as content.
+    if legacy_choice_reads(parser, names) {
         return Ok(Reading::Legacy);
     }
     Ok(match decision(names, model) {
@@ -482,7 +539,8 @@ pub(crate) fn reading(
 }
 
 /// The table that reads `model`'s responses under `parser`, if one does ([`reading`]), and whether
-/// it is the response template's. `None` under `legacy`.
+/// it is the response template's. `None` when the legacy parsers read the response, by the
+/// `legacy` choice.
 pub(super) fn table_reading(
     parser: ParserChoice,
     names: &ModelNames<'_>,
@@ -497,7 +555,7 @@ pub(super) fn table_reading(
 
 /// The table that reads `model`'s responses under `parser`, if one does: the response template's,
 /// the registry's, or the one the parser names select, by the precedence [`decision`] states; `None`
-/// under `legacy`, and when the legacy parsers read the response. What a request asks of the
+/// when the legacy parsers read the response ([`reading`]). What a request asks of the
 /// channels takes a variant of the table ([`assign_for`](super::reader::assign_for)). Preparation
 /// decides through [`reading`] once and carries the decision; the `auto` tag decides with this
 /// predicate for the selected worker. The table comes shared, built once for every request and
@@ -743,7 +801,7 @@ pub(crate) fn reasoning_open(
     prompt: &str,
 ) -> Option<PromptThought> {
     match reading(parser, names, model, templates) {
-        // No JSON answer's tag is built from this replay, so the answer's state is not asked.
+        // No tag is built from this replay, so the answer's state is not asked.
         Ok(read) => reasoning_open_for(&read, prompt, false),
         Err(_) => None,
     }
@@ -751,14 +809,17 @@ pub(crate) fn reasoning_open(
 
 /// [`reasoning_open`] over the table decision already read for the request (`read`): the
 /// thought's state in `prompt` where a table reads the response, `None` where none does.
-/// `json_answer` says the table's tag holds the request's answer to a JSON schema
-/// ([`Asks::answers_in_json`](super::constraint::Asks::answers_in_json)): only then is the
-/// prompt asked whether it opened the answer ([`PromptThought::answer_opened`]), so a request
-/// with no such answer pays nothing for the question.
+/// `answer_asked` says a tag of the request reads where the answer stands: the table's tag
+/// holds its answer to a JSON schema
+/// ([`Asks::answers_in_json`](super::constraint::Asks::answers_in_json)) or the request owes a
+/// call ([`Asks::owes_a_call`](super::constraint::Asks::owes_a_call)). Only then is the prompt
+/// asked whether it opened the answer ([`PromptThought::answer_opened`]), by the one replay
+/// that reads its thought ([`Format::left_inside`]), so a request with no such tag pays
+/// nothing for the question.
 pub(crate) fn reasoning_open_for(
     read: &Reading,
     prompt: &str,
-    json_answer: bool,
+    answer_asked: bool,
 ) -> Option<PromptThought> {
     match read {
         // The registry's Gemma 4 table carries the rule; a Gemma 4 model read through its own
@@ -768,13 +829,19 @@ pub(crate) fn reasoning_open_for(
         // tokenizer ships a response template today.
         // A pair takes the rule with the thought laid on it: it goes with the thought read.
         Reading::Table(format, _) => {
-            let open = format.reasoning_open(prompt);
+            // The prompt ends in one state, so one replay says the thought and the answer; a
+            // request that does not ask about the answer asks the thought alone, as before.
+            let inside = if answer_asked {
+                format.left_inside(prompt)
+            } else {
+                format.reasoning_open(prompt).then_some(Emits::Reasoning)
+            };
             Some(PromptThought {
-                open,
+                open: inside == Some(Emits::Reasoning),
                 closed: format.thought_closed(prompt),
                 alone: format.thought_is_by_prompt_alone(),
-                // The prompt ends in one state: inside its thought, it is not inside the answer.
-                answer_opened: json_answer && !open && format.answer_opened(prompt),
+                answer_opened: inside == Some(Emits::Content),
+                begun: false,
             })
         }
         Reading::Legacy => None,
@@ -799,10 +866,17 @@ pub(crate) struct PromptThought {
     /// The prompt opened the answer itself and leaves the model inside it (a template that writes
     /// the opener of the answer's region, thinking switched off: [`Format::answer_opened`]): the
     /// model is past the thought whatever the request's thinking switch says, and a JSON answer
-    /// owes the schema and the answer's end alone, from the first token. Asked only for a
-    /// request whose answer the table's tag holds to a JSON schema ([`reasoning_open_for`]);
-    /// `false` for every other request, which keeps the switch's answer.
+    /// owes the schema and the answer's end alone, from the first token, where a call the
+    /// request owes starts inside that answer. Asked only for a request whose answer the
+    /// table's tag holds to a JSON schema or that owes a call ([`reasoning_open_for`]); `false`
+    /// for every other request, which keeps the switch's answer.
     pub answer_opened: bool,
+    /// The decision preparation took over this replay and the request's thinking switch
+    /// ([`Self::or_switch`]): the output begins inside the thought. Request building's
+    /// assignment hands it to the table's own question of where its reader starts
+    /// (`Format::seed`), which asks it for a table that begins by the switch alone
+    /// ([`ThoughtStart::BySwitch`]). `false` until preparation decides ([`Self::decided`]).
+    pub begun: bool,
 }
 
 /// A table's replay of a rendered prompt ([`reasoning_open`]'s answer): the thought's state where
@@ -818,6 +892,13 @@ impl PromptThought {
     /// thinking. So is a prompt that opened the answer: no thought follows inside it.
     pub fn or_switch(self, switch: impl FnOnce() -> bool) -> bool {
         !self.closed && !self.answer_opened && (self.open || (!self.alone && switch()))
+    }
+
+    /// The replay with the decision taken over it (`begun`: [`Self::or_switch`]'s answer for
+    /// the request), kept for the assignment ([`Self::begun`]).
+    #[must_use]
+    pub fn decided(self, begun: bool) -> Self {
+        Self { begun, ..self }
     }
 }
 

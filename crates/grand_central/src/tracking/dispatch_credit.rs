@@ -7,6 +7,8 @@ use std::{
 
 use arc_swap::Guard;
 
+#[cfg(feature = "in-process")]
+use crate::tracking::rank_credit::RankSend;
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
@@ -213,6 +215,19 @@ impl DispatchCredit {
             present,
             |since, at_micros, size| since.record(at_micros, size),
         );
+    }
+
+    /// Counts one send that no lease states: the send of a placement that
+    /// owes it under no lease
+    /// ([`Placement::sent`](super::Placement::sent)). It enters the count
+    /// by the function a lease's dispatch enters it by ([`Credits::sent`]),
+    /// and `present` is asked as [`Self::dispatched`] asks it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+        self.credits()
+            .sent(sent, present, |since, at_micros, size| {
+                since.record(at_micros, size);
+            });
     }
 
     pub(crate) fn membership(&self, change: &Membership<'_>) {

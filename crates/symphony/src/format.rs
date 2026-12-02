@@ -342,6 +342,21 @@ pub enum ForcedCall {
     List,
 }
 
+/// How the output begins under a table that reads a thought in the place of a reader that
+/// took no prompt ([`Format::thought_starts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ThoughtStart {
+    /// Where the replay of the prompt leaves the turn: every table as it is defined.
+    #[default]
+    ByPrompt,
+    /// Inside the thought, whatever the prompt holds and whatever the request's thinking
+    /// switch says.
+    Inside,
+    /// Outside the thought, unless the request's thinking switch says the output begins
+    /// inside it; the prompt's text decides nothing.
+    BySwitch,
+}
+
 /// Where a call's id comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CallId {
@@ -420,12 +435,20 @@ pub struct Format {
     structural_tokens: Vec<String>,
     /// The texts of the tokens the engine stops on that are terminals.
     stop_tokens: Vec<String>,
+    /// The stop tokens a request under the table sends the engine: each text with the id the
+    /// format's own encoding holds it under.
+    engine_stops: Vec<(String, u32)>,
     /// How a shaped call's values read.
     values: Values,
     thinks_first: bool,
     /// Whether the prompt alone says that the thought is open
     /// ([`Self::thought_is_by_prompt_alone`]).
     prompt_alone: bool,
+    /// How the output begins where the table reads no prompt text ([`Self::thought_starts`]).
+    thought_start: ThoughtStart,
+    /// The text of the table's own that leaves the turn inside its thought, kept with
+    /// [`Self::thought_starts`]: what [`Self::seed`] hands a reader that begins there.
+    thought_seed: String,
     /// The opener of a thought laid on this table beside an opener of its own, both standing
     /// as turn anchors ([`Self::with_thought_of`]): what [`Self::unprompted`] writes for the
     /// turn's opener of such a pair.
@@ -438,6 +461,15 @@ pub struct Format {
     /// Whether the table reads a call where the request declares no tool
     /// ([`Self::reads_calls_without_tools`]).
     reads_undeclared_calls: bool,
+    /// The key under which the model's chat template reads the thought of an assistant turn
+    /// that holds calls ([`Self::thought_key_beside_calls`]).
+    thought_key_beside_calls: Option<&'static str>,
+    /// Whether the model's chat template joins the description of every declared tool to a
+    /// text ([`Self::needs_tool_descriptions`]).
+    needs_tool_descriptions: bool,
+    /// Whether the model's chat template writes the first call of an assistant message and no
+    /// other ([`Self::one_call_a_message`]).
+    one_call_a_message: bool,
     /// Whether the JSON of a call's arguments, as the layout writes it, holds none of the
     /// terminals that leave the call ([`Self::keeps_exits_out_of_json`]).
     keeps_exits_out_of_json: bool,
@@ -491,6 +523,10 @@ struct State {
     /// The state held a call of one JSON value that the variant hands on to a reader of calls
     /// ([`Format::without_calls_as_written`]).
     json_handed: bool,
+    /// The state was the thought of a table that reads the thought of another in its place
+    /// ([`Format::with_thought_of`], which alone sets it): its text is content where the
+    /// model wrote it and no answer is written in it ([`Format::is_replaced`]).
+    replaced: bool,
 }
 
 /// What the replay of a prompt leaves ([`Format::replayed`]): the state the output starts in,
@@ -561,13 +597,19 @@ impl Format {
             unopened: None,
             structural_tokens: Vec::new(),
             stop_tokens: Vec::new(),
+            engine_stops: Vec::new(),
             values: Values::Inferred,
             thinks_first: false,
             prompt_alone: false,
+            thought_start: ThoughtStart::ByPrompt,
+            thought_seed: String::new(),
             paired_opener: None,
             addressed_messages: false,
             close_ends_every_message: false,
             reads_undeclared_calls: false,
+            thought_key_beside_calls: None,
+            needs_tool_descriptions: false,
+            one_call_a_message: false,
             keeps_exits_out_of_json: false,
             marker_tokens: Vec::new(),
             layout: None,
@@ -642,6 +684,7 @@ impl Format {
             closes_at_stop: false,
             remade: false,
             json_handed: false,
+            replaced: false,
         });
         self
     }
@@ -803,6 +846,34 @@ impl Format {
         &self.stop_tokens
     }
 
+    /// The stop tokens a request under the table sends the engine as stop token ids, in the
+    /// order given ([`Self::engine_stops`]), each with the id the format's own encoding holds
+    /// it under: the engine ends a turn at them whatever end ids the checkpoint's own files
+    /// list.
+    #[must_use]
+    pub(crate) fn stops_the_engine_at<'t>(
+        mut self,
+        stops: impl IntoIterator<Item = (&'t str, u32)>,
+    ) -> Self {
+        self.engine_stops = stops
+            .into_iter()
+            .map(|(text, id)| (text.to_string(), id))
+            .collect();
+        self
+    }
+
+    /// The stop tokens a request under the table sends the engine as stop token ids, in the
+    /// order the table gives them; empty where the table names none. Each is its text and the
+    /// id the format's own encoding holds it under: a caller sends the id the tokenizer its
+    /// worker serves holds the text under. Where that tokenizer holds the text as no single
+    /// token, the id given here stands in only for a model that marks the table itself (by its
+    /// cards, or by its name in the registry where no parser name decides); any other model
+    /// the table reads is sent no id for that stop, since the id given here may be some other
+    /// token of its vocabulary.
+    pub fn engine_stops(&self) -> &[(String, u32)] {
+        &self.engine_stops
+    }
+
     /// The table's shaped calls read their values with `reader`: a tagged value's text by the
     /// shape's parser, typed by the parameter's schema; a member of JSON arguments held and typed
     /// where the reader says; a key written twice as it says. Without the row they read as the
@@ -923,6 +994,32 @@ impl Format {
     #[must_use]
     pub(crate) fn reads_undeclared_calls(mut self) -> Self {
         self.reads_undeclared_calls = true;
+        self
+    }
+
+    /// The model's chat template reads the thought of an assistant turn that holds calls under
+    /// `key`, and under no key a caller writes for every template
+    /// ([`Self::thought_key_beside_calls`]).
+    #[must_use]
+    pub(crate) fn reads_thought_beside_calls_under(mut self, key: &'static str) -> Self {
+        self.thought_key_beside_calls = Some(key);
+        self
+    }
+
+    /// The model's chat template joins the description of every declared tool to a text, and
+    /// renders no tool that holds none ([`Self::needs_tool_descriptions`]).
+    #[must_use]
+    pub(crate) fn joins_every_tool_description(mut self) -> Self {
+        self.needs_tool_descriptions = true;
+        self
+    }
+
+    /// The model's chat template writes the first call of an assistant message and no other,
+    /// so a turn of several calls reaches it as one message a call
+    /// ([`Self::one_call_a_message`]).
+    #[must_use]
+    pub(crate) fn writes_the_first_call_alone(mut self) -> Self {
+        self.one_call_a_message = true;
         self
     }
 
@@ -1135,9 +1232,76 @@ impl Format {
     }
 
     /// Whether the replay of the prompt alone tells that the model is inside its thought,
-    /// without the request's thinking switch ([`Self::thought_by_prompt_alone`]).
+    /// without the request's thinking switch ([`Self::thought_by_prompt_alone`]). So it is
+    /// for a table whose output begins inside its thought whatever the request says
+    /// ([`ThoughtStart::Inside`]).
     pub fn thought_is_by_prompt_alone(&self) -> bool {
-        self.prompt_alone
+        self.prompt_alone || self.thought_start == ThoughtStart::Inside
+    }
+
+    /// The table read in the place of a reader of thoughts that took no prompt: `start` says
+    /// how the output begins, and no text of a prompt decides it. [`Self::replay`] keeps
+    /// nothing of a prompt; [`Self::reasoning_open`] answers `start` itself (inside the
+    /// thought: yes; by the switch: no, which leaves the request's thinking switch to
+    /// decide); and no prompt closed the thought or opened the answer
+    /// ([`Self::thought_closed`], `Self::answer_opened`). A reader takes its start from
+    /// [`Self::seed`]. The thought's opener read inside the thought is dropped, by a row of
+    /// the parser alone where the table has none of its own there: an output that begins
+    /// inside its thought and writes the opener all the same keeps none of it in the
+    /// thought. [`ThoughtStart::ByPrompt`], a table without a thought and one that knows no
+    /// text that leaves the turn inside its thought stay as they are.
+    #[must_use]
+    pub fn thought_starts(mut self, start: ThoughtStart) -> Self {
+        let thinks = |state: &State| state.emits == Emits::Reasoning;
+        let thought = self.states.iter().position(thinks);
+        let Some(thought) = thought.filter(|_| start != ThoughtStart::ByPrompt) else {
+            return self;
+        };
+        // Asked while the table still reads a prompt: the walk of its own text.
+        let Some(seed) = self.replay_into(thought) else {
+            return self;
+        };
+        self.thought_seed = seed;
+        self.thought_start = start;
+        let mut openers: Vec<usize> = self
+            .transitions
+            .iter()
+            .filter(|row| row.to == thought && !thinks(&self.states[row.from]))
+            .map(|row| row.on)
+            .collect();
+        openers.dedup();
+        for on in openers {
+            let read = |row: &Transition| row.from == thought && row.on == on;
+            let rows = self.transitions.iter().chain(&self.leading_transitions);
+            if !rows.chain(&self.recovery_transitions).any(read) {
+                self.recovery_transitions.push(Transition {
+                    from: thought,
+                    on,
+                    to: thought,
+                });
+            }
+        }
+        self
+    }
+
+    /// The text a reader of the response replays ahead of the output: the part of `prompt`
+    /// the engine replays ([`Self::replay`]); for a table that reads no prompt text
+    /// ([`Self::thought_starts`]), the table's own text that leaves the turn inside its
+    /// thought where the output begins there (always, or where `thinking`, the request's
+    /// decision on the thought, says so) and nothing where it begins outside. `thinking` is
+    /// asked for [`ThoughtStart::BySwitch`] alone.
+    pub fn seed<'a>(&'a self, prompt: &'a str, thinking: impl FnOnce() -> bool) -> &'a str {
+        match self.thought_start {
+            ThoughtStart::ByPrompt => self.replay(prompt),
+            ThoughtStart::Inside => &self.thought_seed,
+            ThoughtStart::BySwitch if thinking() => &self.thought_seed,
+            ThoughtStart::BySwitch => "",
+        }
+    }
+
+    /// Whether no text of a prompt decides where the output begins ([`Self::thought_starts`]).
+    pub(crate) fn reads_no_prompt(&self) -> bool {
+        self.thought_start != ThoughtStart::ByPrompt
     }
 
     /// The table for a pair of names, one that picks the reading of the calls and one that picks
@@ -1185,10 +1349,17 @@ impl Format {
         if self.thought_side() == side {
             return self;
         }
-        let bare = self.without_reasoning();
+        let thinks = |state: &State| state.emits == Emits::Reasoning;
+        let own: Vec<bool> = self.states.iter().map(thinks).collect();
+        let mut bare = self.without_reasoning();
         if side.is_none() {
             // A table that reads no thought lays none: this table without its own.
             return bare;
+        }
+        // The thought of `other` stands in the place of this table's own, whose former states
+        // are content where the model wrote them: no answer is written in one.
+        for (state, was_thought) in bare.states.iter_mut().zip(own) {
+            state.replaced = was_thought;
         }
         bare.laid_with(other)
     }
@@ -1539,6 +1710,7 @@ impl Format {
             closes_at_stop: false,
             remade: false,
             json_handed: false,
+            replaced: false,
         }];
         // Where each state of the table stands in the variant: a thought's state after the
         // arguments state, in the table's order, every other state at the arguments state.
@@ -1756,6 +1928,17 @@ impl Format {
     /// caller that keeps the prompt for a later `Input::Prompt` need keep only this: replayed
     /// again, it gives itself.
     pub fn replay<'p>(&self, prompt: &'p str) -> &'p str {
+        if self.thought_start != ThoughtStart::ByPrompt {
+            // No text of a prompt decides where the output begins ([`Self::thought_starts`]).
+            return &prompt[prompt.len()..];
+        }
+        self.replayed_part(prompt)
+    }
+
+    /// [`Self::replay`]'s part of a text by the table's rows alone, as the walk of a text
+    /// takes it ([`Self::turn`]): the table's own seed is walked so too ([`Self::seed`]),
+    /// where the table keeps nothing of a request's prompt.
+    fn replayed_part<'p>(&self, prompt: &'p str) -> &'p str {
         if let Some(unopened) = self.ends_unopened(prompt) {
             return &prompt[prompt.len() - unopened.end.len()..];
         }
@@ -1785,7 +1968,7 @@ impl Format {
     /// state.
     pub(crate) fn turn<'p>(&self, prompt: &'p str) -> (&'p str, usize) {
         if self.anchors.is_empty() {
-            return (self.replay(prompt), 0);
+            return (self.replayed_part(prompt), 0);
         }
         match self.last_anchor(prompt) {
             Some((at, anchor)) => (&prompt[at + anchor.text.len()..], anchor.state),
@@ -2084,7 +2267,14 @@ impl Format {
     /// opener: Qwen 3.5's and DeepSeek's templates open the thought there, and a template with
     /// thinking turned off opens and closes it there.
     pub fn reasoning_open(&self, prompt: &str) -> bool {
-        self.emits(self.prompt_state(prompt)) == Emits::Reasoning
+        let thinks = |prompt: &str| self.emits(self.prompt_state(prompt)) == Emits::Reasoning;
+        match self.thought_start {
+            ThoughtStart::ByPrompt => thinks(prompt),
+            // Where the reader's seed leaves the turn ([`Self::seed`]): inside the thought,
+            // while the table reads one.
+            ThoughtStart::Inside => thinks(&self.thought_seed),
+            ThoughtStart::BySwitch => false,
+        }
     }
 
     /// The prompt to replay in the place of the one a caller does not have, for a whole `text`
@@ -2213,6 +2403,10 @@ impl Format {
     /// whose every generation prompt ends with the close of the message before the turn and the
     /// turn's opener).
     pub fn thought_closed(&self, prompt: &str) -> bool {
+        if self.thought_start != ThoughtStart::ByPrompt {
+            // No prompt closed the thought of a table that reads no prompt text.
+            return false;
+        }
         match self.layout().and_then(|layout| layout.thought.as_ref()) {
             Some(thought) if !thought.after.is_empty() => {
                 !self.close_ends_every_message
@@ -2233,6 +2427,36 @@ impl Format {
     /// calls answers `false`.
     pub fn reads_calls_without_tools(&self) -> bool {
         self.reads_undeclared_calls
+    }
+
+    /// The key under which the model's chat template reads the thought of an assistant turn
+    /// that holds calls, where the template reads it under a key of its own. A caller that
+    /// renders a conversation for the template writes the thought of such a turn under this
+    /// key where the turn holds no content, or the prompt loses the thought the model called
+    /// on. `None` for a table whose template takes the key the caller writes for every model.
+    /// The variants answer as their table: the key is a fact of the prompt, whatever a request
+    /// asks of the response's channels.
+    pub fn thought_key_beside_calls(&self) -> Option<&'static str> {
+        self.thought_key_beside_calls
+    }
+
+    /// Whether the model's chat template joins the description of every declared tool to a
+    /// text, so that it renders no tool declared without one. A caller that renders a
+    /// conversation for the template hands such a tool with an empty description, which the
+    /// template writes as an empty comment. `false` for a table whose template takes a tool
+    /// as it is declared. The variants answer as their table: the fact is one of the prompt.
+    pub fn needs_tool_descriptions(&self) -> bool {
+        self.needs_tool_descriptions
+    }
+
+    /// Whether the model's chat template writes the first call of an assistant message and no
+    /// other. A caller that renders a conversation for the template hands a turn that holds
+    /// several calls as one message a call, in the order of the calls, each followed by the
+    /// results of its call, or the prompt loses every call but the first and their results
+    /// follow no call. `false` for a table whose template writes every call of a message. The
+    /// variants answer as their table: the fact is one of the prompt.
+    pub fn one_call_a_message(&self) -> bool {
+        self.one_call_a_message
     }
 
     /// The format's name.
@@ -2408,6 +2632,13 @@ impl Format {
     /// counted none: a thought's marker is the thought's text, a call's header the call's.
     pub(crate) fn is_remade(&self, index: usize) -> bool {
         self.states[index].remade
+    }
+
+    /// Whether state `index` was the thought of a table that reads the thought of another in
+    /// its place ([`Self::with_thought_of`]): content as written, and not where the pair's
+    /// answer is written, which is where the table alone writes it.
+    pub(crate) fn is_replaced(&self, index: usize) -> bool {
+        self.states[index].replaced
     }
 
     /// Whether state `index` held a call of one JSON value that the variant hands on
@@ -3126,6 +3357,132 @@ mod tests {
     }
 
     #[test]
+    fn the_gpt_oss_table_alone_names_a_key_for_a_thought_beside_calls() {
+        // Its model's chat template reads the thought of an assistant turn with calls under a
+        // key of its own, so the table names it, and a caller that renders such a turn writes
+        // the thought there. No other table of the registry names a key, and the variants
+        // answer as the table: the key is a fact of the prompt, whatever a request asks of
+        // the channels.
+        let own = crate::formats::gpt_oss();
+        assert_eq!(own.thought_key_beside_calls(), Some("thinking"));
+        assert_eq!(
+            own.clone().without_calls().thought_key_beside_calls(),
+            Some("thinking")
+        );
+        assert_eq!(
+            own.clone().without_reasoning().thought_key_beside_calls(),
+            Some("thinking")
+        );
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert_eq!(
+                table.format().thought_key_beside_calls(),
+                None,
+                "{} names a key for a thought beside calls",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(read > 0, "the registry lists no other table");
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_needs_a_description_of_every_tool() {
+        // Its model's chat template joins the description of every declared tool to a text
+        // and renders no tool that holds none, so the table says so, and a caller hands such
+        // a tool with an empty description. No other table of the registry says it, and the
+        // variants answer as the table.
+        let own = crate::formats::gpt_oss();
+        assert!(own.needs_tool_descriptions());
+        assert!(own.clone().without_calls().needs_tool_descriptions());
+        assert!(own.clone().without_reasoning().needs_tool_descriptions());
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                !table.format().needs_tool_descriptions(),
+                "{} needs a description of every tool",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "the registry lists no other table that takes a tool as declared"
+        );
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_names_engine_stops() {
+        // A request under the table carries the two stop tokens of the format, so a turn ends
+        // at a call whatever end ids the checkpoint's files list. The variants answer as the
+        // table; no other table of the registry names any, so no other model's request
+        // gains a stop id.
+        let own = crate::formats::gpt_oss();
+        assert_eq!(
+            own.engine_stops(),
+            [
+                ("<|call|>".to_string(), 200_012),
+                ("<|return|>".to_string(), 200_002)
+            ]
+        );
+        assert_eq!(
+            own.clone().without_calls().engine_stops(),
+            own.engine_stops()
+        );
+        assert_eq!(
+            own.clone().without_reasoning().engine_stops(),
+            own.engine_stops()
+        );
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                table.format().engine_stops().is_empty(),
+                "{} names engine stops",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(read > 0, "no other table was read");
+    }
+
+    #[test]
+    fn the_gpt_oss_table_alone_takes_one_call_a_message() {
+        // Its model's chat template writes the first call of an assistant message and no
+        // other, so the table says so, and a caller hands a turn of several calls as one
+        // message a call. No other table of the registry says it, and the variants answer as
+        // the table.
+        let own = crate::formats::gpt_oss();
+        assert!(own.one_call_a_message());
+        assert!(own.clone().without_calls().one_call_a_message());
+        assert!(own.clone().without_reasoning().one_call_a_message());
+        let mut read = 0;
+        for table in crate::formats::Table::ALL {
+            if table.name() == own.name() {
+                continue;
+            }
+            assert!(
+                !table.format().one_call_a_message(),
+                "{} takes one call a message",
+                table.name()
+            );
+            read += 1;
+        }
+        assert!(
+            read > 0,
+            "the registry lists no other table that takes every call of a message"
+        );
+    }
+
+    #[test]
     fn without_calls_inklings_space_between_messages_is_the_templates_with_or_without_tools() {
         // Whitespace after a message's close and before the next opener, or after the last close,
         // is dropped by the full table; the variant keeps the ended message a wrapper, so it
@@ -3556,6 +3913,65 @@ mod tests {
     }
 
     #[test]
+    fn thought_starts_takes_the_start_from_the_table_and_no_text_of_a_prompt() {
+        // A table read in the place of a reader of thoughts that took no prompt: where the
+        // output begins is the table's word, inside the thought or by the request's switch,
+        // whatever the prompt holds. A table as built begins where its prompt leaves it.
+        let table = || thinks("[THINK]", "[/THINK]", "<|turn|>");
+        let opened = "<|user|>hi<|turn|>[THINK]";
+        let unopened = "<|user|>hi<|turn|>";
+        let built = table();
+        assert!(built.reasoning_open(opened) && !built.reasoning_open(unopened));
+        assert_eq!(built.left_inside(opened), Some(Emits::Reasoning));
+        assert_eq!(built.left_inside(unopened), None);
+        assert_eq!(built.seed(opened, || false), built.replay(opened));
+        assert_eq!(built.clone().thought_starts(ThoughtStart::ByPrompt), built);
+        for (start, inside) in [
+            (ThoughtStart::Inside, true),
+            (ThoughtStart::BySwitch, false),
+        ] {
+            let alone = table().thought_starts(start);
+            assert_eq!(alone.validate(), Ok(()), "{start:?}");
+            assert_eq!(alone.thought_is_by_prompt_alone(), inside, "{start:?}");
+            for prompt in [opened, unopened] {
+                assert_eq!(alone.replay(prompt), "", "{start:?}");
+                assert_eq!(alone.reasoning_open(prompt), inside, "{start:?}");
+                assert_eq!(
+                    alone.left_inside(prompt),
+                    inside.then_some(Emits::Reasoning),
+                    "{start:?}"
+                );
+                assert!(!alone.answer_opened(prompt), "{start:?}");
+                assert!(!alone.thought_closed(prompt), "{start:?}");
+                // The reader's start: the table's own text that leaves the turn inside its
+                // thought where the output begins there, by the table or by the switch.
+                for thinking in [false, true] {
+                    let seed = alone.seed(prompt, || thinking).to_owned();
+                    assert_eq!(seed.is_empty(), !(inside || thinking), "{start:?}");
+                    let read = |output: &str| {
+                        let (content, reasoning, _) = said(&events(alone.clone(), &seed, output));
+                        (reasoning, content)
+                    };
+                    let (plan, answer) = ("plan".to_string(), "answer".to_string());
+                    if inside || thinking {
+                        // An opener the output writes inside its thought is not kept in it.
+                        for output in ["plan[/THINK]answer", "[THINK]plan[/THINK]answer"] {
+                            assert_eq!(read(output), (plan.clone(), answer.clone()), "{start:?}");
+                        }
+                    } else {
+                        assert_eq!(read("answer"), (String::new(), answer.clone()), "{start:?}");
+                        assert_eq!(
+                            read("[THINK]plan[/THINK]answer"),
+                            (plan.clone(), answer.clone()),
+                            "{start:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn with_thought_of_takes_the_prompt_alone_rule_with_the_thought() {
         let thought = || thinks("[THINK]", "[/THINK]", "<|turn|>");
         let alone = with_calls().with_thought_of(&thought().thought_by_prompt_alone());
@@ -3564,6 +3980,24 @@ mod tests {
             .thought_by_prompt_alone()
             .with_thought_of(&thought());
         assert!(!heard.thought_is_by_prompt_alone());
+    }
+
+    #[test]
+    fn with_thought_of_tells_an_opened_answer_as_the_receiver_alone_does() {
+        // Laying another table's thought moves no answer: a prompt that opened the receiver's
+        // answer, one that opened its thought and one that opened neither read as they do
+        // under the receiver alone.
+        let alone = crate::formats::kimi_k3();
+        let pair = crate::formats::kimi_k3().with_thought_of(&crate::formats::deepseek_v3());
+        let opener = "<|open|>message role=\"assistant\"<|sep|>";
+        let wrong: Vec<&str> = ["<|open|>response<|sep|>", "<|open|>think<|sep|>", ""]
+            .into_iter()
+            .filter(|tail| {
+                let prompt = format!("{opener}{tail}");
+                pair.answer_opened(&prompt) != alone.answer_opened(&prompt)
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]
@@ -3722,6 +4156,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every table of the registry that tells where a turn the prompt leaves unopened starts
+    /// (DeepSeek V4: in its thought; Inkling 2: where a message ended), laid as the thought on
+    /// every table: the pair and the variants a request makes of it, the forced ones too, are
+    /// tables the engine accepts; a prompt that ends on either table's opener opens the turn
+    /// and is replayed from that opener; and every replay, replayed again, gives itself and
+    /// the state the prompt gave.
+    #[test]
+    fn every_table_takes_the_thought_of_a_table_that_tells_an_unopened_turn() {
+        use crate::formats::registry::Table;
+        let rowed: Vec<Table> = Table::ALL
+            .into_iter()
+            .filter(|table| table.shared().unopened_start().is_some())
+            .collect();
+        assert_eq!(
+            rowed.iter().map(|table| table.name()).collect::<Vec<_>>(),
+            ["deepseek_v4", "inkling2"]
+        );
+        let mut wrong = Vec::new();
+        for receiver in Table::ALL {
+            for other in &rowed {
+                let other = other.shared();
+                let laid = receiver.format().with_thought_of(&other);
+                let pair = format!("{} with the thought of {}", receiver.name(), other.name());
+                assert_eq!(laid.validate(), Ok(()), "{pair}");
+                for written in [ForcedCall::Arguments, ForcedCall::List] {
+                    assert_eq!(
+                        laid.clone().with_forced_call(written).validate(),
+                        Ok(()),
+                        "{pair}, forced"
+                    );
+                }
+                let openers: Vec<String> = [receiver.shared().turn_opener(), other.turn_opener()]
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_owned)
+                    .collect();
+                for opener in &openers {
+                    let prompt = format!("a question{opener}");
+                    if laid.replay(&prompt) != opener.as_str() {
+                        wrong.push(format!(
+                            "{pair}: {prompt:?} is replayed as {:?}",
+                            laid.replay(&prompt)
+                        ));
+                    }
+                }
+                let closed = format!("a question{}", openers.concat());
+                for prompt in openers
+                    .iter()
+                    .map(String::as_str)
+                    .chain(["a question", closed.as_str()])
+                {
+                    let replay = laid.replay(prompt);
+                    if laid.replay(replay) != replay
+                        || laid.prompt_state(replay) != laid.prompt_state(prompt)
+                    {
+                        wrong.push(format!("{pair}: the replay of {prompt:?} moves"));
+                    }
+                }
+            }
+        }
+        wrong.truncate(12);
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

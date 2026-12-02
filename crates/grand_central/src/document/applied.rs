@@ -27,7 +27,7 @@ use crate::{
     },
     engine::{
         framework::Engine,
-        view::{blocks_within, HashKind, Phase},
+        view::{blocks_within, HashKind, Phase, RequestFacts},
     },
     load::signals::SignalColumn,
     policies::cache_aware::Gates,
@@ -129,6 +129,10 @@ pub struct AppliedSpec {
     /// document; none where a binding names none
     /// ([`AppliedSpec::key_sources_for`]).
     key_sources: Box<[Option<KeySources>]>,
+    /// Whether a binding names a key source at all
+    /// ([`AppliedSpec::names_key_source`]).
+    #[cfg(feature = "in-process")]
+    names_key_source: bool,
     /// Whether a binding names a target source
     /// ([`AppliedSpec::names_target`]).
     names_target: bool,
@@ -256,6 +260,8 @@ impl AppliedSpec {
                 .flatten()
                 .all(KeySources::hands_values_whole),
             overload_switch: OverloadSwitch::of(&document.bindings),
+            #[cfg(feature = "in-process")]
+            names_key_source: key_sources.iter().any(Option::is_some),
             key_sources,
         }
     }
@@ -372,6 +378,8 @@ impl AppliedSpec {
             lists: ViewLists::default(),
             view_headers: Box::default(),
             key_sources: Box::default(),
+            #[cfg(feature = "in-process")]
+            names_key_source: false,
             names_target: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
@@ -657,10 +665,58 @@ impl AppliedSpec {
     /// ([`RequestFacts::session_key`](crate::engine::RequestFacts::session_key)).
     /// `None` where no binding matches or the binding names no source: the
     /// request carries no key.
+    ///
+    /// Under a document a binding of which matches by a fact of the
+    /// request, no one binding answers for a model whose first binding
+    /// asks such a fact. The answer is `None` for that model, whatever its
+    /// bindings name. [`Self::key_sources_of`] answers for a request there.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         let at = self.engine.binding_position(model, phase)?;
+        self.key_sources_at(at)
+    }
+
+    /// [`Self::key_sources_for`] by a request: the sources of the binding
+    /// the request of `facts` resolves to at its phase, as its decision
+    /// finds that binding. Under a document a binding of which matches by a
+    /// fact of the request, that is the first binding of the request's
+    /// model and phase whose every field holds for it.
+    ///
+    /// It reads of `facts` what a binding's match reads: the model, the
+    /// phase, the prompt's sizes
+    /// ([`RequestFacts::prompt_size`](crate::engine::RequestFacts::prompt_size)),
+    /// the tenant, the priority band and the headers the view shows. It
+    /// reads no key. So a host that makes its facts itself states those
+    /// first, asks here, derives the request's key by the answer and
+    /// writes the key into the same facts.
+    ///
+    /// `None` where no binding takes the request or its binding names no
+    /// source: the request carries no key. Under a document that states no
+    /// request field the answer is [`Self::key_sources_for`]'s, for every
+    /// model and phase.
+    ///
+    /// A host that derives its keys by this call says so on its catalog
+    /// ([`StageRegistry::keying_by_binding`]). The validator takes a
+    /// sessions rule beside such a match over that catalog alone.
+    #[must_use]
+    pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
+        let at = self.engine.binding_position_of(facts, facts.phase)?;
+        self.key_sources_at(at)
+    }
+
+    /// The sources the binding at `at` names, by its place in the
+    /// document: `None` where it names none.
+    pub(crate) fn key_sources_at(&self, at: u32) -> Option<&KeySources> {
         self.key_sources.get(usize::try_from(at).ok()?)?.as_ref()
+    }
+
+    /// Whether a binding of this generation names a key source at all,
+    /// decided when the document was applied. Under a generation where none
+    /// does, no request carries a key: the engine's own placing call asks
+    /// this first and looks no binding up for a request's sources.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn names_key_source(&self) -> bool {
+        self.names_key_source
     }
 
     /// Whether a binding of this generation takes a routing key from the

@@ -672,6 +672,48 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
     assert_eq!(forced.forcing.as_deref(), Some("lookup"));
 }
 
+/// A call the request owes on the DeepSeek V3.1 table, on a prompt that left the thought open,
+/// for a worker that runs the grammar from the first token: the tag's lead takes the thought and
+/// its close, and what stands behind the lead names the close nowhere, so the block opens from
+/// its opener alone and the close stands once.
+#[test]
+fn an_owed_call_behind_the_open_thought_takes_the_close_once_from_the_first_token() {
+    let deepseek = names(Some("deepseek31"), Some("deepseek_v31"));
+    for tool_choice in [
+        json!({"type": "function", "function": {"name": "lookup"}}),
+        json!("required"),
+    ] {
+        let asked = request(json!({
+            "model": "deepseek-ai/DeepSeek-V3.1",
+            "tool_choice": tool_choice,
+        }));
+        let Ok(Prepared::Constraint {
+            constraint: ToolConstraint::StructuralTag(tag),
+            ..
+        }) = super::constraint(
+            ParserChoice::Symphony,
+            &deepseek,
+            Asks::Chat(&asked),
+            &tools(),
+            true,
+            false,
+            symphony::GrammarStart::FirstToken,
+            TagVocabulary::Current,
+            &templates(),
+        )
+        else {
+            panic!("the table's tag, not the older registry's schema");
+        };
+        let format = serde_json::from_str::<Value>(&tag).expect("JSON");
+        let elements = format["format"]["elements"]
+            .as_array()
+            .expect("the lead, then the calls");
+        assert_eq!(elements[0]["end"], "</think>", "{format}");
+        let behind = Value::Array(elements[1..].to_vec()).to_string();
+        assert!(!behind.contains("</think>"), "{behind}");
+    }
+}
+
 /// Several required calls on the DeepSeek V3 table, whose layout says what its template writes
 /// between two calls: the tag takes the blocks alone, with no trigger, so no free text stands
 /// after a block, and the template's newline stands inside the block before every call after
@@ -715,14 +757,15 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_t
     assert_eq!(more["elements"][0]["value"], "\n");
 }
 
-/// Several required calls on the Hy V3 and Hy4 tables, whose layouts say what their templates
-/// write between two calls: the tag takes the blocks alone, back to back, with no trigger, so no
-/// free text stands after a block or between two.
+/// Several required calls on the Hy V3, Hy4 and K2-Horizon tables, whose layouts say what their
+/// templates write between two calls: the tag takes the blocks alone, back to back, with no
+/// trigger, so no free text stands after a block or between two.
 #[test]
-fn several_required_calls_on_the_hy_tables_take_their_blocks_and_no_free_text() {
+fn several_required_calls_on_the_keyed_block_tables_take_their_blocks_and_no_free_text() {
     for (table, begin, end) in [
         ("hy_v3", "<tool_calls>", "</tool_calls>"),
         ("hy4", "<tool_calls:opensource>", "</tool_calls:opensource>"),
+        ("k2_horizon", "<ifm|tool_calls>", "</ifm|tool_calls>"),
     ] {
         let Ok(Prepared::Constraint {
             constraint: ToolConstraint::StructuralTag(tag),
@@ -3230,6 +3273,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
             start: parts.start,
             vocabulary: parts.vocabulary,
             continues: false,
+            answer_opened: false,
         };
         (told(&built), key)
     };
@@ -3362,6 +3406,62 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
         "planted",
         "the request reads the kept text"
     );
+}
+
+/// A forced call's tag from inside the answer a prompt opened is kept apart from the tag of the
+/// turn: over one kept set and the same other parts, each request reads its own tag, the one
+/// built anew for it past the set, owed from the first token for the answer's alone, and the
+/// set keeps both.
+#[test]
+fn a_kept_forced_call_from_inside_the_answer_is_kept_apart_from_the_turns() {
+    use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+    const MODEL: &str = "acme/thinker-1";
+    let _serial = PREPARED_TOOLS_SERIAL
+        .lock()
+        .expect("the table's tests run one at a time");
+    let tools: Vec<Tool> = serde_json::from_value(json!([
+        {"type": "function", "function": {
+            "name": "kept_opened_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        }},
+    ]))
+    .expect("tools");
+    prepare_tools(&tools).expect("prepared");
+    let chat = request(json!({"model": MODEL, "tool_choice": "required"}));
+    let read = reading(
+        ParserChoice::Symphony,
+        &names(Some("kimi_k3"), Some("kimi_k3")),
+        MODEL,
+        &templates(),
+    )
+    .expect("a table reads");
+    let asked = |answer_opened: bool, through_the_set: bool| -> Told {
+        let calls = forced_calls(&tools).expect("the template's preparation kept the set");
+        told(
+            &constraint_for(
+                &read,
+                Asks::Chat(&chat),
+                &tools,
+                through_the_set.then_some(&*calls),
+                false,
+                false,
+                answer_opened,
+                symphony::GrammarStart::Unknown,
+                TagVocabulary::Current,
+            )
+            .expect("a tag"),
+        )
+    };
+    let (inside, turn) = (asked(true, false), asked(false, false));
+    assert_ne!(inside, turn);
+    // Through the set twice: the first request keeps its tag, the second reads it.
+    for _ in 0..2 {
+        assert_eq!(asked(true, true), inside);
+        assert_eq!(asked(false, true), turn);
+    }
+    let calls = forced_calls(&tools).expect("the template's preparation kept the set");
+    assert_eq!(calls.kept().len(), 2);
 }
 
 /// What a kept set gives back is what `calls_tag` built, in each shape its type can take: a

@@ -23,7 +23,7 @@ use super::{
 use crate::{
     engine::{
         decision::KEPT,
-        framework::{Binding, CanaryBy, Engine, HeaderAsked, Plan, Profile, RequestMatch, Tenant},
+        framework::{Binding, CanaryBy, Engine, HeaderAsked, Plan, RequestMatch, Tenant},
         sticky_sessions::{SessionRule, SessionSides},
         view::MAX_LOAD_REPORT_AGE_MS,
     },
@@ -537,7 +537,6 @@ struct BindingContext<'a> {
     /// Profile name to its position in the document's map.
     profiles: &'a BTreeMap<&'a str, u16>,
     live_profiles: &'a BTreeSet<&'a str>,
-    scoped_stages: &'a BTreeMap<&'a str, &'static str>,
     /// The profiles whose built picker leaves the placement to a sessions
     /// rule ([`Picker::by_assignment`](crate::engine::Picker::by_assignment)), by name.
     by_assignment: &'a [&'a str],
@@ -546,6 +545,10 @@ struct BindingContext<'a> {
     /// Whether a binding of the document matches by a fact of the request
     /// ([`matches_requests`]).
     matches_requests: bool,
+    /// Whether the host keys a request by the request's own binding
+    /// ([`StageRegistry::keying_by_binding`]). One that does not say so
+    /// may key it by its model alone.
+    keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`StageRegistry::naming_profiles`).
     names_profiles: bool,
@@ -757,15 +760,29 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// whose bindings matches by a fact of the request. Such a document's
 /// engine finds a request's binding by the request where it decides. What
 /// a host reads of a binding ahead of the request's facts is still asked
-/// of the model alone: a pair's lists, a routing key's sources, a sessions
-/// rule's pin and a shadow's word. So each of the four is refused there, by
-/// its own path, on every binding of the document. A canary is taken: the
-/// engine asks it of a request where the decision finds the request's
-/// binding. The binding a named profile stands in is found by the request
-/// too, where the call that takes a name places it
-/// (`InProcess::place_overriding`), so a binding may let a request name
-/// its profile beside a match.
-fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) {
+/// of the model alone: a pair's lists, a routing key's sources and a
+/// shadow's word. So each of the three is refused there, by its own path,
+/// on every binding of the document. A canary is taken: the engine asks it
+/// of a request where the decision finds the request's binding. The
+/// binding a named profile stands in is found by the request too, where
+/// the call that takes a name places it (`InProcess::place_overriding`),
+/// so a binding may let a request name its profile beside a match.
+///
+/// A sessions rule is taken under a host that says it keys a request by
+/// the request's own binding (`keys_by_binding`, the catalog's word:
+/// [`StageRegistry::keying_by_binding`]). The engine reads the rule's pin
+/// where the decision finds the request's binding, and such a host reads
+/// the sources of the request's key off that binding too
+/// (`AppliedSpec::key_sources_of`). A host that does not say the word may
+/// key a request by its model alone, and would pin no such request of a
+/// model whose first binding asks a fact: the rule is refused there, by
+/// its own path.
+fn note_beside_request_match(
+    b: &BindingSpec,
+    at: &At,
+    keys_by_binding: bool,
+    deferred: &mut Deferred,
+) {
     let beside = [
         (
             "plan",
@@ -779,7 +796,7 @@ fn note_beside_request_match(b: &BindingSpec, at: &At, deferred: &mut Deferred) 
         ),
         (
             "sessions",
-            b.sessions.is_some(),
+            b.sessions.is_some() && !keys_by_binding,
             SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
@@ -1046,34 +1063,10 @@ fn canary_lacks(
     None
 }
 
-/// The first stage that needs to open a decision scope, in stage order.
-fn scoped_stage(profile: &Profile) -> Option<&'static str> {
-    profile
-        .filters
-        .iter()
-        .find_map(|stage| stage.scope().map(|_| stage.name()))
-        .or_else(|| {
-            profile
-                .scorers
-                .iter()
-                .find_map(|stage| stage.scorer.scope().map(|_| stage.scorer.name()))
-        })
-        .or_else(|| profile.picker.scope().map(|_| profile.picker.name()))
-}
-
-/// What a pair's side shadow that holds a plugin stage is refused as. A
-/// single's shadow profile may hold one.
-const SIDE_SHADOW_WITH_A_PLUGIN: &str = "a pair's shadow profile that holds a plugin stage";
-
 /// The position of the shadow profile `name`, written at `at`: a
-/// single's, or under `side` that of a side of a pair.
-fn resolve_shadow_profile(
-    name: &str,
-    at: At,
-    cx: &BindingContext<'_>,
-    deferred: &mut Deferred,
-    side: bool,
-) -> Result<u16, SpecError> {
+/// single's, or that of a side of a pair. Either may hold a plugin stage:
+/// the engine opens a shadow's scope for its run.
+fn resolve_shadow_profile(name: &str, at: At, cx: &BindingContext<'_>) -> Result<u16, SpecError> {
     let Some(&position) = cx.profiles.get(name) else {
         return Err(SpecError::UnknownProfileAt {
             path: at.0,
@@ -1089,11 +1082,6 @@ fn resolve_shadow_profile(
             reason: "a profile unused by live decisions",
         });
     }
-    // A side of a pair is shadowed by a profile that shows its rows to no
-    // plugin: the engine opens no scope for a side's shadow yet.
-    if side && cx.scoped_stages.contains_key(name) {
-        deferred.note(at.0, SIDE_SHADOW_WITH_A_PLUGIN);
-    }
     Ok(position)
 }
 
@@ -1106,12 +1094,11 @@ fn check_shadow(
     plan: PlanName,
     cx: &BindingContext<'_>,
     at: &At,
-    deferred: &mut Deferred,
 ) -> Result<[Option<u16>; 2], SpecError> {
     let shadow_at = at.sub("shadow");
     match shadow {
         ShadowSpec::Profile(name) if plan == PlanName::Single => {
-            let single = resolve_shadow_profile(name, shadow_at, cx, deferred, false)?;
+            let single = resolve_shadow_profile(name, shadow_at, cx)?;
             Ok([Some(single), None])
         }
         ShadowSpec::Profile(name) => {
@@ -1140,7 +1127,7 @@ fn check_shadow(
                     }
                 };
                 let side_at = shadow_at.sub(side);
-                let profile = resolve_shadow_profile(name, side_at, cx, deferred, true)?;
+                let profile = resolve_shadow_profile(name, side_at, cx)?;
                 by_side[place] = Some(profile);
             }
             Ok(by_side)
@@ -1171,7 +1158,7 @@ fn check_binding_rules(
         }
     }
     let shadow = match &b.shadow {
-        Some(shadow) => check_shadow(shadow, b.plan.unwrap_or_default(), cx, at, deferred)?,
+        Some(shadow) => check_shadow(shadow, b.plan.unwrap_or_default(), cx, at)?,
         None => [None; 2],
     };
     if let Some(canary) = &b.canary {
@@ -1312,7 +1299,7 @@ fn check_binding(
     held.push(check_labels(b, cx, &at, deferred)?);
     let shadow = check_binding_rules(b, cx, &at, deferred)?;
     if cx.matches_requests {
-        note_beside_request_match(b, &at, deferred);
+        note_beside_request_match(b, &at, cx.keys_by_binding, deferred);
     }
     let mut built = resolve_plan(b, cx, shadow)?;
     // A picker that leaves the placement to a sessions rule places a side
@@ -1540,7 +1527,6 @@ impl PolicySpec {
         let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
         let stated = Stated::by(catalog);
         let matches_requests = matches_requests(&self.bindings, stated);
-        let mut scoped_stages = BTreeMap::new();
         // Noted by name: the built vector lines up with the document's
         // positions only once nothing is deferred.
         let mut by_assignment = Vec::new();
@@ -1575,11 +1561,6 @@ impl PolicySpec {
                 |settings| build.sent_under(settings),
             )?;
             if let Some((built, by_key, asked)) = built {
-                if has_shadows {
-                    if let Some(stage) = scoped_stage(&built) {
-                        scoped_stages.insert(name.as_str(), stage);
-                    }
-                }
                 // A host states a request's place on a lent ring by what it
                 // asks of the request's model alone: beside a binding that
                 // matches by a fact of the request, no profile that reads a
@@ -1649,10 +1630,10 @@ impl PolicySpec {
                 denied: denied_headers,
                 profiles: &positions,
                 live_profiles: &live_profiles,
-                scoped_stages: &scoped_stages,
                 by_assignment: &by_assignment,
                 stated,
                 matches_requests,
+                keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
                 holds_labels: catalog.holds_labels(),
             };

@@ -79,6 +79,12 @@
 //! and a request is placed as a pair: by the classic pair placement over
 //! its two side policies, or by the engine, whose document plans the pair
 //! alone. `--not-ready` and `--ready` then hold for each side.
+//! `--route http` places a pair cell's request as the HTTP pair router
+//! does: it reads who decides the pair, and its one selection is handed
+//! the slot of a controller's answer. A pair cell's gateway is under no
+//! controller, so nobody is asked and the slot is empty: the cell counts
+//! what that costs such a request. Its fleet stays on the gRPC wire, and
+//! it takes no `--end`.
 //!
 //! `--encode-side true` makes a pair cell's gateway a three-sided one: its
 //! settings name the encode mode, so the engine's document plans an encode
@@ -251,8 +257,9 @@ use smg::{
     routers::{
         common::{
             bench_support::{
-                attach_loads, route_classic, route_classic_ended, route_pair, route_pair_ended,
-                route_ruled, set_pair_sides, thread_allocated_bytes, Ended, Route,
+                attach_loads, route_classic, route_classic_ended, route_pair, route_pair_asked,
+                route_pair_ended, route_ruled, set_pair_sides, thread_allocated_bytes, Ended,
+                Route,
             },
             snapshot::WorkerRegistry,
         },
@@ -992,6 +999,10 @@ fn under_controller(cell: &Cell) -> Built {
     }
     let handle = runtime.handle().clone();
     let routing: Routing = Box::new(move |tokens, turn| {
+        // The whole context is this call's, not two fields of it: the
+        // link's keeper lives in the context, and a keeper that is dropped
+        // empties the cell a request asks its controller through.
+        let app = &app;
         let model = &models[(turn % models.len() as u64) as usize];
         let (registry, policies) = (&app.worker_registry, &app.policy_registry);
         handle.block_on(route_asked(registry, policies, model, Some(tokens), None))
@@ -1267,6 +1278,23 @@ fn build(cell: &Cell) -> Built {
                 let model = &models[(turn % models.len() as u64) as usize];
                 route_ruled(&registry, &policies, model, route, Some(tokens), None)
             }),
+            feed,
+            runtime,
+        };
+    }
+    if pair && route == Route::Http {
+        assert!(
+            end.is_none(),
+            "a pair cell on the HTTP route takes no --end"
+        );
+        // A closure of its own: a pair cell on the gRPC route runs the code
+        // it ran before this route's.
+        let routing: Routing = Box::new(move |tokens, turn| {
+            let model = &models[(turn % models.len() as u64) as usize];
+            route_pair_asked(&registry, &policies, model, Some(tokens))
+        });
+        return Built {
+            routing,
             feed,
             runtime,
         };

@@ -11,7 +11,10 @@
 //!   document's binding names, read in the caller's headers and in the
 //!   request's own id ([`AppliedSpec::key_sources_for`]), with where the
 //!   value stands on the hash ring the caller lends
-//!   ([`PlaceRequest::ring`]);
+//!   ([`PlaceRequest::ring`]). Under a document a binding of which matches
+//!   by a fact of the request, the binding is the request's own, found by
+//!   what a match reads of it ahead of its keys
+//!   ([`AppliedSpec::key_sources_of`]);
 //! - the seed is one no other request of the thread was given
 //!   ([`fresh_seed`]);
 //! - the prompt's blocks are hashed under its cache partition, at the first
@@ -126,7 +129,7 @@ use crate::{
     document::{
         routing_key::{KeptName, SourceRead},
         spec::{AppliedSpec, DecodePick},
-        DerivedKey, DerivedKeys, KeySource,
+        DerivedKey, DerivedKeys, KeySource, KeySources,
     },
     engine::{
         decision::{
@@ -153,7 +156,10 @@ use crate::{
         prefix_hash::HeadRule,
     },
     store::GatewayId,
-    tracking::{lease::ReleaseReason, DecisionGuard, Placement},
+    tracking::{
+        lease::ReleaseReason, placement::Unleased, rank_credit::SendSize, DecisionGuard, Encoders,
+        Placement,
+    },
 };
 
 /// A request's headers, as its caller holds them.
@@ -518,7 +524,16 @@ pub struct PlaceRequest<'a> {
     /// every worker of the list, once a call, and the call decides again
     /// among the workers it takes ([`InProcess::place`]): those of a
     /// single request's list, and those of each of a pair's two, among the
-    /// places its caller states for that side. A first call may ask the
+    /// places its caller states for that side. Under the crate's own
+    /// `passthrough`, which picks in the list's order, a single request
+    /// whose one pick the rule refuses is not decided again: the rule is
+    /// asked on of the list in that order, of a worker ready or not, and
+    /// the first worker it takes that is eligible is the request's. It
+    /// is asked of no worker behind that one, and of each worker once.
+    /// A document that keeps a sample of its decisions or takes a word on
+    /// a lease, a host's own picker and a call that holds places already
+    /// decide again, as above.
+    /// A first call may ask the
     /// rule of any worker
     /// of its lists, picked or not. A pick it is asked of is ready. A
     /// worker of a list it is asked of may not be: it answers for a worker
@@ -1077,6 +1092,40 @@ impl<'r, 'a> Made<'r, 'a> {
         whole.as_ref()
     }
 
+    /// The sources of the request's key in `spec`, for its making: those
+    /// of the binding the request resolves to. Under a document none of
+    /// whose bindings names a source there are none, and no binding is
+    /// looked up ([`AppliedSpec::names_key_source`]). Else the model's own
+    /// lookup answers first, as [`AppliedSpec::key_sources_for`] asks it,
+    /// and a lookup that finds its binding runs nothing else. Where it
+    /// finds none, under a document that matches on a fact of the request,
+    /// the binding is found by the request ([`Self::sources_by_request`]):
+    /// no one binding answers for a model whose first binding asks such a
+    /// fact.
+    #[inline(always)]
+    fn sources<'s>(&self, spec: &'s AppliedSpec) -> Option<&'s KeySources> {
+        if !spec.names_key_source() {
+            return None;
+        }
+        let (engine, request) = (spec.engine(), self.request);
+        match engine.binding_position(request.model, request.phase()) {
+            Some(at) => spec.key_sources_at(at),
+            None if engine.matches_requests() => self.sources_by_request(spec),
+            None => None,
+        }
+    }
+
+    /// [`Self::sources`] where no one binding answers for the request's
+    /// model: the sources of the binding that takes the request, found by
+    /// what a binding's match reads of it ([`Self::matched`],
+    /// [`AppliedSpec::key_sources_of`]). Cold and out of line: a request
+    /// whose model one binding takes whole never comes here.
+    #[cold]
+    #[inline(never)]
+    fn sources_by_request<'s>(&self, spec: &'s AppliedSpec) -> Option<&'s KeySources> {
+        spec.key_sources_of(&self.matched(spec))
+    }
+
     /// What a binding's match reads of the request, in facts that hold
     /// nothing else: its model, its phase, its tenant, its priority band,
     /// the headers the view shows and the prompt's size. Each is stated as
@@ -1086,7 +1135,9 @@ impl<'r, 'a> Made<'r, 'a> {
     /// block is hashed and no character of a text is counted: no match
     /// reads either. So the binding these facts find is the one the
     /// request's decision finds by the facts made, with no request made
-    /// for the lookup.
+    /// for the lookup. A match reads no key and nothing a key changes, so
+    /// the facts are stated ahead of the request's keys too
+    /// ([`Self::sources_by_request`]).
     fn matched(&self, spec: &AppliedSpec) -> RequestFacts<'_> {
         let request = self.request;
         let prompt = request.prompt;
@@ -1119,6 +1170,12 @@ impl<'r, 'a> Made<'r, 'a> {
     /// a fact of the request: the two statements of one request agree. A
     /// debug build asserts it at each making, so a fact a match comes to
     /// read is stated in both places.
+    ///
+    /// The check reads the header list this making built, not a second
+    /// one. Where that list states a header by a key's text, it agrees
+    /// with the list read off the request by the document's own word: the
+    /// text is that header's whole value
+    /// ([`AppliedSpec::hands_keys_whole`]).
     fn found_alike(&self, spec: &AppliedSpec, facts: &RequestFacts<'_>) -> bool {
         let engine = spec.engine();
         if !engine.matches_requests() {
@@ -1171,7 +1228,7 @@ impl<'r, 'a> Made<'r, 'a> {
             (Some(None), Some(client)) => return DerivedKeys::of_client(client, place),
             _ => {}
         }
-        let sources = spec.key_sources_for(request.model, request.phase());
+        let sources = self.sources(spec);
         let unkeyed = || self.of_call.is_some_and(|call| call.unkeyed);
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();
@@ -1566,6 +1623,34 @@ fn plain_of(
     })
 }
 
+/// The send a placement of `request` owes under no lease
+/// ([`Placement::taken`]), behind the pointer of its encoders
+/// ([`Encoders::owing`]): `engine`'s door, the `rank` of the target taken,
+/// and what the request states of the send at `now`, the decision's
+/// instant. That is the size a lease of the request's bare facts states
+/// ([`Made::bare`]: its tokens, and its text's bytes where it states
+/// none), and `now` on the engine's clock, the instant such a lease is
+/// issued at: a count of sends is so handed what the lease's dispatch
+/// would hand it. It reads the request and nothing of its making: the walk
+/// asks it while the call's record of its misses is lent. Out of line, in
+/// one call: the ask of a request whose placement owes no send keeps its
+/// body.
+#[inline(never)]
+fn owing(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
+    now: Instant,
+    rank: (WorkerId, u16),
+) -> Encoders {
+    let prompt = request.prompt;
+    let tokens = prompt_tokens_of(prompt.tokens);
+    let stated = Unleased {
+        size: SendSize::stating(tokens, prompt_bytes_of(prompt.tokens, prompt.text)),
+        issued_micros: engine.clock.micros(now),
+    };
+    Encoders::owing(engine.object, rank, stated, now)
+}
+
 impl RequestMaker for Made<'_, '_> {
     fn model(&self) -> &str {
         self.request.model
@@ -1944,22 +2029,33 @@ impl Made<'_, '_> {
     }
 }
 
-/// Why a placing call gave a controller's answer up
-/// ([`InProcess::place_by`], and `Asked::place_saying` under the feature
-/// `follower`): the answer picked, and the host's own engine decided the
-/// request all the same. More words may be added.
+/// Why a call gave a controller's answer up: the answer picked, and the
+/// call did not take what it picked. More words may be added.
+///
+/// - A placing call says it ([`InProcess::place_by`], and
+///   `Asked::place_saying` under the feature `follower`): the host's own
+///   engine decided the request all the same.
+/// - A pair's decode call says it, under the feature `follower`
+///   (`Placement::decode_placed_saying`, and the same on a pair's decode
+///   side): what was given up is the side the call issued, and the first
+///   decision's decode is sent. A call refused by name says no word,
+///   though what its answer issued is given back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GivenUp {
     /// The answer was held past its lease's dispatch deadline at the
-    /// call. Its lease was given up as abandoned.
+    /// call. Its lease was given up as abandoned. For a decode call the
+    /// deadline is the one of the side the call issued, read at the
+    /// second half, and that side was given up as abandoned.
     PastDeadline,
     /// None of the answer's targets held at the call, by the rule
     /// `Asked::place` reads: for a pair, both its workers and what its
     /// host states beside the lists; for an encode request, its encoders
     /// too. None holds for an encode request whose tables turned across
     /// the wait. A lease the answer carried was given up as a commit that
-    /// failed.
+    /// failed. For a decode call, none of the answer's decodes held, by
+    /// the rule `Placement::decode_placed` reads, and the side the call
+    /// issued was given up as a commit that failed.
     NoTargetHeld,
 }
 
@@ -2222,6 +2318,13 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 /// caller: a walk leaves no lease behind. A decision that is not leased
 /// owes nothing, and its targets are asked with nothing between.
 ///
+/// `owes` answers the placement's encoders for the rank of the target
+/// taken ([`Placement::taken`]): the send it owes under no lease
+/// ([`owing`]), and no encoder for a decision of which nothing is owed. It
+/// is asked once, where a target is taken of a decision that is not
+/// leased, and never of one that is: a leased walk pays nothing for it. A
+/// walk that takes no target owes none: nothing was sent.
+///
 /// # Errors
 ///
 /// The decision's shed or its queue ([`picked`]).
@@ -2232,9 +2335,10 @@ pub(super) fn walk<'a>(
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
+    owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    walk_naming_side(engine, decided, later, now, missed, None, sides)
+    walk_naming_side(engine, decided, later, now, missed, None, owes, sides)
 }
 
 /// [`walk`], which names a side too. Where no target holds, `unsent` is
@@ -2248,6 +2352,10 @@ pub(super) fn walk<'a>(
 ///
 /// The decision's shed or its queue ([`picked`]).
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a decision as its call holds it, the call's records of a miss and what the placement owes under no lease"
+)]
 pub(super) fn walk_naming_side<'a>(
     engine: Loaded<'static, '_>,
     decided: DecideOutcome,
@@ -2255,6 +2363,7 @@ pub(super) fn walk_naming_side<'a>(
     now: Instant,
     missed: &mut Vec<WorkerId>,
     unsent: Option<&mut Option<PairSide>>,
+    owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
     let pick = picked(&decided.decision)?;
@@ -2303,7 +2412,7 @@ pub(super) fn walk_naming_side<'a>(
         return Ok(None);
     };
     Ok(Placement::taken(
-        engine, decided, later, now, index, worker, decode,
+        engine, decided, later, now, index, worker, decode, owes,
     ))
 }
 
@@ -2406,6 +2515,92 @@ const fn shed_under_admits() -> Unplaced {
         retry_after_secs: 1,
         side: None,
     }
+}
+
+/// Whether the rule that refused a pick is asked on of the pick's list
+/// ([`asked_on`]): under the crate's own `passthrough`
+/// ([`Engine::picks_in_order`](crate::engine::framework::Engine::picks_in_order)),
+/// under a document that keeps no sample and takes no word on a lease, and
+/// for a call that holds no places. The call goes on as before under any
+/// other picker, under a host's own picker in an engine built in code,
+/// under a document that keeps a sample or takes a word on a lease, whose
+/// record of the pick stands, and for a call that holds places already. In
+/// line: a pick refused under another picker pays this test and no call.
+#[inline]
+fn asks_on(engine: Loaded<'static, '_>, pick: AlonePick, call: &Call) -> bool {
+    let document = engine.document;
+    document.spec.engine().picks_in_order(pick.profile)
+        && !document.leases_or_samples
+        && call.admitted.is_none()
+}
+
+/// Behind a pick its route's rule refused ([`ask`]), where the rule is
+/// asked on ([`asks_on`]): the rule asked on of `list` in its order, from
+/// the place behind the pick. The first worker it takes whose read is
+/// eligible is the request's place. It is the worker the call's next
+/// decision would name: held to the rule's workers, that decision takes
+/// the first row of the list's order that its filters keep, and a place
+/// one pick decides has no filter but a worker's own test of its health.
+/// No hold is kept for such a request, and no decision is made again.
+///
+/// The rule is asked ahead of a worker's read, of a worker ready or not,
+/// as the hold asks it ([`hold_to_rule`]). Where it takes no worker that
+/// is eligible, what it answered here is that hold: the places it took are
+/// kept in the call ([`Call::admitted`]) behind the ones ahead of the
+/// pick, which are asked then, and the call decides again among them as
+/// before. So the rule is asked of each worker of the list once.
+///
+/// `None` where the rule takes no worker that is eligible: the call holds
+/// the places it took and goes on as before.
+///
+/// A rule that panics here leaves no lease behind: a place holds none. Out
+/// of line: a request whose pick its rule admits runs none of it.
+///
+/// The time the rule takes is the request's. A request that states a
+/// budget has it counted where a worker is found, as the call's next ask
+/// counted it ([`Call::left`]).
+///
+/// # Errors
+///
+/// The shed of a request whose rule takes no worker of the list
+/// ([`shed_under_admits`]), as [`hold_to_rule`] answers it. The shed of a
+/// request none of whose budget is left behind the rule
+/// ([`ShedReason::Deadline`], under `budget`).
+#[cold]
+#[inline(never)]
+fn asked_on<'l>(
+    request: &PlaceRequest<'_>,
+    list: LentList<'l>,
+    pick: AlonePick,
+    call: &mut Call,
+) -> Result<Option<&'l Arc<dyn Worker>>, Unplaced> {
+    let workers = &list.workers[..];
+    let refused = pick.place as usize;
+    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
+    // The places behind the pick whose worker the rule takes and the read
+    // does not: the hold's, where the walk finds nobody.
+    let mut behind = Vec::new();
+    for (place, worker) in (pick.place + 1..).zip(workers.iter().skip(refused + 1)) {
+        if takes(worker) {
+            if worker.routing_state().eligible() {
+                // The time the rule took is the request's, as it was the
+                // call's next ask's to count.
+                call.left(request)?;
+                return Ok(Some(worker));
+            }
+            behind.push(place);
+        }
+    }
+    let ahead = (0..).zip(workers.iter().take(refused));
+    let mut places: Vec<u32> = ahead
+        .filter_map(|(place, worker)| takes(worker).then_some(place))
+        .collect();
+    places.append(&mut behind);
+    if places.is_empty() {
+        return Err(shed_under_admits());
+    }
+    call.admitted = Some(places);
+    Ok(None)
 }
 
 /// [`hold_to_rule`] ahead of a single request's first ask ([`ruled`]):
@@ -2878,7 +3073,10 @@ fn behind_pick<'a>(
 /// targets join the ones the call's next ask leaves out
 /// ([`Call::missed`]), and the call's next ask answers ([`Call::again`]).
 /// The later asks of a request that states a rule are held to the
-/// workers the rule takes ([`hold_to_rule`]).
+/// workers the rule takes ([`hold_to_rule`]). A place the rule refuses
+/// under the crate's own `passthrough` is answered here, by the next
+/// worker of the list's order that the rule takes and that is eligible
+/// ([`asked_on`]): the call asks no second time for it.
 ///
 /// `RULE` says whether the request may state a rule. The call's first
 /// ask of a request that states none is the instance that asks no rule
@@ -2924,12 +3122,30 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
         Some(pick) => {
             let worker = worker_picked(engine, list, pick).ok_or(Unplaced::NoWorkers)?;
             if RULE && !admitted(request, worker.as_ref()) {
-                let id = named(engine, list, pick.place).ok_or(Unplaced::NoWorkers)?;
-                call.missed.push(id);
-                // The pick read the worker ready, and a place holds no
-                // decision: the rule is asked of the list at once.
-                hold_to_rule(request, list, None, &mut call.admitted)?;
-                return call.again(|call| ask::<RULE, false>(engine, request, list, call));
+                // Under the crate's own `passthrough` the rule is asked on
+                // of the list in its order: the first worker it takes
+                // that is eligible is the request's place, as the call's
+                // next decision would name it. The request's key is read
+                // ahead of it: the walk writes in the call.
+                let on = match list {
+                    Some(list) if asks_on(engine, pick, call) => {
+                        let key = made.key();
+                        asked_on(request, list, pick, call)?.map(|next| (next, key))
+                    }
+                    _ => None,
+                };
+                let Some((next, key)) = on else {
+                    let id = named(engine, list, pick.place).ok_or(Unplaced::NoWorkers)?;
+                    call.missed.push(id);
+                    // The pick read the worker ready, and a place holds no
+                    // decision: the rule is asked of the list at once.
+                    hold_to_rule(request, list, None, &mut call.admitted)?;
+                    return call.again(|call| ask::<RULE, false>(engine, request, list, call));
+                };
+                let mut placement =
+                    Placement::alone(Arc::clone(next), engine.label_at(pick.profile));
+                placement.routing_key = key;
+                return Ok(placement);
             }
             let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(pick.profile));
             placement.routing_key = made.key();
@@ -2943,7 +3159,19 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
             };
             let (key, sent) = (made.key(), made.sent.get());
             let now = dated.unwrap_or_else(Instant::now);
-            let taken = walk(engine, decided, later, now, &mut call.missed, |target| {
+            // A pick that was issued no lease under a document whose counts
+            // of sends take a lease's dispatch owes them its send. The walk
+            // asks behind its own test of the lease: a leased decision
+            // reads nothing here.
+            let owes = |rank| {
+                if engine.document.owes_sends_alone {
+                    owing(engine, request, now, rank)
+                } else {
+                    Encoders::default()
+                }
+            };
+            let missed = &mut call.missed;
+            let taken = walk(engine, decided, later, now, missed, owes, |target| {
                 let worker = at(target.position);
                 // The lookup's answer stands for a target it asked.
                 let sendable = sent.answer(target.position).unwrap_or_else(|| {
@@ -3119,6 +3347,12 @@ impl InProcess {
     /// binding's rule for a list wholly over them, and one an earlier
     /// attempt tried is handed again where no other is left. The call's
     /// two later decisions are made among them: three decisions a call.
+    /// Under the crate's own `passthrough` a single request whose one
+    /// pick the rule refuses is not decided again: the rule is asked on
+    /// of the list in its order, and the first worker it takes that is
+    /// eligible is the request's place, the worker that second decision
+    /// would name. Where it takes none that is eligible, the call goes
+    /// on as above, among the workers the rule took.
     /// A request whose rule takes no worker of a list is shed
     /// with no endpoint, under `admits`. A pair whose first decision shed
     /// it with no endpoint keeps that shed there but in the last case
@@ -3363,6 +3597,14 @@ impl InProcess {
     /// ([`Placement::id`]), the id a next attempt states as tried. A debug
     /// build fails a request placed on a worker its list's records name
     /// otherwise.
+    ///
+    /// A placement holds the lease of its decision where one was issued,
+    /// and says what its host still owes of it
+    /// ([`Placement::owes_events`]). Under a document where a count of
+    /// sends is all that takes a word of a lease, and no sample is kept, a
+    /// plain single request the call decides with no request made is
+    /// issued no lease. Its placement owes its send, and counts it where
+    /// the send is said ([`Placement::sent`]).
     ///
     /// Every decision of one call runs under the document in force where
     /// the call began. A document put in force during the call decides

@@ -34,7 +34,7 @@ pub(super) fn beside(mine: &str, other: &str) -> PolicySpec {
 fn counts_read() -> [u32; 2] {
     BUFFERS.with_borrow(|buffers| {
         let read = |rows: &[Candidate]| rows.iter().map(|row| row.in_flight).sum();
-        [read(&buffers.rows[0]), read(&buffers.rows[1])]
+        [read(buffers.rows[0].rows()), read(buffers.rows[1].rows())]
     })
 }
 
@@ -102,7 +102,7 @@ fn a_pair_under_an_encode_side_that_scores_is_decided_at_rest() {
 
 /// The pair of the hash ring on both sides, each side's ring bounded by
 /// `bound`: by no rule, as the preset states it, or by the rule handed.
-fn ring_pair(bound: Option<BoundedLoadParams>) -> PolicySpec {
+pub(super) fn ring_pair(bound: Option<BoundedLoadParams>) -> PolicySpec {
     let pair = PolicySpec::pair_presets("consistent_hashing", "consistent_hashing");
     let mut document = pair.expect("the pair presets");
     for profile in document.profiles.values_mut() {
@@ -117,7 +117,7 @@ fn ring_pair(bound: Option<BoundedLoadParams>) -> PolicySpec {
 
 /// The ring a case's caller lends: the four prefills and the four decodes
 /// of its host, in one order.
-fn lent_ring() -> InOrder {
+pub(super) fn lent_ring() -> InOrder {
     let address = |at: &str| format!("grpc://{at}:9000");
     let model = "decode-1 prefill-2 decode-0 prefill-3 prefill-0 decode-3 prefill-1 decode-2";
     InOrder(model.split(' ').map(address).collect())
@@ -125,7 +125,7 @@ fn lent_ring() -> InOrder {
 
 /// One decision of `host` for a request that states `stated`, every pair
 /// open and no place masked.
-fn decision_of(host: &Host, stated: RequestFacts<'_>) -> Decision {
+pub(super) fn decision_of(host: &Host, stated: RequestFacts<'_>) -> Decision {
     let unmasked = [[&[][..]; 2]; 2];
     let open = Constraints::default();
     host.decide_stated(&OPEN, (stated, None), open, [None, None], unmasked)

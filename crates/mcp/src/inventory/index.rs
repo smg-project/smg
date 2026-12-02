@@ -250,6 +250,11 @@ impl ToolInventory {
         self.tools_by_qualified.contains_key(&qualified)
     }
 
+    /// Whether a tool stands under `name`, read without building a name.
+    pub(crate) fn holds(&self, name: &QualifiedToolName) -> bool {
+        self.tools_by_qualified.contains_key(name)
+    }
+
     /// List all tools with their qualified names.
     pub fn list_tools_qualified(&self) -> Vec<(QualifiedToolName, Tool)> {
         self.tools_by_qualified

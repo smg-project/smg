@@ -32,16 +32,18 @@ use crate::{
     word_cache::{token_of, Listing},
 };
 
-/// What an id contributes to a decode.
+/// What an id contributes to a decode. The kind a decode always reads
+/// stands ahead of the two it can skip: the skip test a window step asks of
+/// every id is then one compare of the kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Token {
-    /// Not in the vocabulary: the decode skips it.
-    Absent,
     /// A token with text.
     Text,
     /// A special added token: text when kept, nothing when
     /// `skip_special_tokens` strips it.
     Special,
+    /// Not in the vocabulary: the decode skips it.
+    Absent,
 }
 
 /// Per-id text, as the first token decoded and as a later one, for a
@@ -240,15 +242,18 @@ impl TokenTextTable {
         }
     }
 
-    /// Whether `id` is a special token the decode strips under
-    /// `skip_special_tokens`: [`Self::render`] reads nothing for it, wherever
-    /// it stands among the ids.
+    /// Whether [`Self::render`] reads nothing for `id`, wherever it stands
+    /// among the ids: a special token the decode strips under
+    /// `skip_special_tokens`, or an id the vocabulary has no token for.
     pub(crate) fn skips(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
-        skip_special_tokens
-            && usize::try_from(id)
-                .ok()
-                .and_then(|index| self.token.get(index))
-                .is_some_and(|token| matches!(token, Token::Special))
+        let token = usize::try_from(id)
+            .ok()
+            .and_then(|index| self.token.get(index));
+        match token {
+            None | Some(Token::Absent) => true,
+            Some(Token::Special) => skip_special_tokens,
+            Some(Token::Text) => false,
+        }
     }
 
     /// Whether the text [`Self::render`] gives ends in a replacement

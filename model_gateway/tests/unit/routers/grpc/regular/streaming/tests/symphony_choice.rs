@@ -150,6 +150,7 @@ fn chat_spec_of(
         family.prompt,
         ProviderProfile::for_model(&request.model),
         || GrammarStart::Unknown,
+        || false,
     );
     assert!(spec.symphony.is_some(), "a table reads");
     spec
@@ -508,6 +509,7 @@ fn message_spec_of(family: &Family, tools: &[&str], choice: Value) -> MessagesRe
         family.prompt,
         ProviderProfile::for_model(&request.model),
         || GrammarStart::Unknown,
+        || false,
     );
     assert!(spec.symphony.is_some(), "a table reads");
     spec

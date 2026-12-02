@@ -43,17 +43,12 @@ fn golden(endpoint: Endpoint, mode: Mode) -> (String, &'static str) {
         Endpoint::Completion => {
             format!("CompletionRequestBuildingStage(inject_pd_metadata={inject}, {plan})")
         }
-        Endpoint::Harmony => {
-            format!("HarmonyRequestBuildingStage(inject_pd_metadata={inject}, {plan})")
-        }
         Endpoint::Embeddings | Endpoint::Classify => {
             "EmbeddingRequestBuildingStage".to_string()
         }
         Endpoint::Transcription => "TranscriptionRequestBuildingStage".to_string(),
         Endpoint::Decisions => "DecisionsRequestBuildingStage".to_string(),
     };
-    // Harmony never carries the encode stage.
-    let encode = encode && !matches!(endpoint, Endpoint::Harmony);
     (
         format!("WorkerSelectionStage({selection})|encode={encode}|{build}"),
         backend,
@@ -89,13 +84,6 @@ fn build_matches_frozen_goldens() {
             assert_parity(endpoint, mode, &deps);
         }
     }
-
-    assert!(
-        RequestPipeline::build(Endpoint::Harmony, Mode::EncodePrefillDecode, &deps).is_none(),
-        "Harmony EPD must be invalid"
-    );
-    assert_parity(Endpoint::Harmony, Mode::Regular, &deps);
-    assert_parity(Endpoint::Harmony, Mode::PrefillDecode, &deps);
 
     for endpoint in [
         Endpoint::Embeddings,

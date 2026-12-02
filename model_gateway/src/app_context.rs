@@ -39,8 +39,6 @@ use tokio::sync::broadcast::error::RecvError;
 use tool_parser::ParserFactory as ToolParserFactory;
 use tracing::{debug, info};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::policies::UnderController;
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
@@ -124,7 +122,8 @@ pub(crate) struct ListFollower(parking_lot::Mutex<Option<LinkKeeper>>);
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ListFollower {
     /// Ends the gateway's side of its controller and waits for it
-    /// ([`LinkKeeper::stop`]): the reader of the pushed specs first, on its
+    /// ([`LinkKeeper::stop`]): the cell the gateway's requests ask through
+    /// is emptied first, then the reader of the pushed specs ends, on its
     /// blocking thread, then the keeper's task. The link's last clone goes
     /// with them, so the session ends here, and the controller reads its
     /// end. The start's exit calls this behind the drain: the worker list
@@ -1400,9 +1399,15 @@ impl AppContextBuilder {
     /// writes the controller's worker list into this process's own
     /// registry, through the crate's holder of worker objects over that
     /// registry. Each object is handed this context's connector, as a
-    /// worker this gateway registers is. The engine decides over that list
-    /// as over one this gateway registered, and under the spec the
-    /// controller pushes over the link.
+    /// worker this gateway registers is, and its card the gateway's model
+    /// aliases. The engine decides over that list as over one this gateway
+    /// registered, and under the spec the controller pushes over the link.
+    ///
+    /// An object that dials over HTTP takes its client from a cache made
+    /// here of this gateway's settings, as a worker this gateway registers
+    /// takes one of the gateway's own cache. That cache holds no client
+    /// certificate ([`RouterConfig::followed_worker_http_client_settings`]),
+    /// and no object is handed the gateway's key for its workers.
     ///
     /// The keeper reads those pushes too ([`LinkKeeper::read_pushes`]),
     /// over `stages`, the table the start was handed, or the stock one, and
@@ -1452,8 +1457,16 @@ impl AppContextBuilder {
                 .policy_registry
                 .as_ref()
                 .ok_or_else(|| unset("policy_registry"))?;
+            // The gateway's own names for models reach each followed worker's
+            // card, as its registration settings reach a registered one's.
+            // A followed worker that dials over HTTP takes its client from a
+            // cache of this gateway's settings, less its client certificate.
             let objects = Objects::new(Arc::clone(registry))
-                .with_connector(Arc::clone(&self.engine_connector));
+                .with_connector(Arc::clone(&self.engine_connector))
+                .with_model_aliases(config.model_aliases.clone())
+                .with_http_clients(Arc::new(WorkerHttpClientCache::new(
+                    config.followed_worker_http_client_settings(),
+                )));
             let objects = Arc::new(objects);
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
             info!(
@@ -1469,12 +1482,10 @@ impl AppContextBuilder {
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
             let denied = config.denied_view_headers().map(str::to_owned);
-            // The registry's cell: a request's ask of the controller goes
-            // through the link, and names each worker by the holder's record.
-            policies.set_controller(UnderController {
-                link: keeper.link().clone(),
-                objects,
-            });
+            // The registry's cell is the keeper's: a request's ask of the
+            // controller goes through the link, and names each worker by
+            // the holder's record. The keeper empties it where it stops.
+            policies.set_controller(keeper.under_controller(objects));
             let (policies, workers) = (Arc::clone(policies), Arc::clone(registry));
             keeper.read_pushes(engine, stages, denied.into(), move |document, spec| {
                 policies.put_pushed(engine, &workers, document, spec)

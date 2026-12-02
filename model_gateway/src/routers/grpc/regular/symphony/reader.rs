@@ -12,7 +12,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use symphony::{
     formats::Table, grammar::GrammarStart, Declared, DropReason, Engine, EngineFinish, Event,
-    Events, ForcedCall, Format, Input, Parser as _, Text, TokenSpan,
+    Events, ForcedCall, Format, Input, Parser as _, Text, ThoughtStart, TokenSpan,
 };
 use tracing::{debug, Span};
 
@@ -89,19 +89,19 @@ impl Assignment {
     }
 }
 
-/// The assignment of `format` to a response, with the part of `prompt` the engine replays,
-/// under the span current here: the request's.
+/// The assignment of `format` to a response, with the text its reader replays ahead of the
+/// output (`prompt`: [`Format::seed`]'s answer, or nothing), under the span current here: the
+/// request's.
 pub(super) fn assignment(
     format: Arc<Format>,
     model: &str,
-    prompt: &str,
+    prompt: String,
     forbids_calls: Forbids,
     past_the_end: bool,
     forcing: Option<String>,
     forced_ids: Option<(CallIdFamily, usize)>,
 ) -> Assignment {
     debug!(model, table = format.name(), "Symphony reads the response");
-    let prompt = format.replay(prompt).to_string();
     Assignment {
         format,
         prompt,
@@ -134,6 +134,22 @@ pub(crate) fn asked(format: Arc<Format>, no_calls: bool, no_reasoning: bool) -> 
         Ask {
             calls: if no_calls { Calls::None } else { Calls::Read },
             no_reasoning,
+            starts: ThoughtStart::ByPrompt,
+        },
+    )
+}
+
+/// `format` read for its thought alone, in the place of a legacy reasoning parser that took no
+/// prompt: without its calls, which are handed on unread, and beginning as `starts` says
+/// ([`Format::thought_starts`]), whatever text the prompt holds. Kept per table and start as
+/// [`asked`]'s variants are.
+pub(crate) fn thought_read_alone(format: Arc<Format>, starts: ThoughtStart) -> Arc<Format> {
+    variant(
+        format,
+        Ask {
+            calls: Calls::None,
+            no_reasoning: false,
+            starts,
         },
     )
 }
@@ -150,6 +166,7 @@ pub(super) fn forced(format: Arc<Format>, written: ForcedCall, no_reasoning: boo
         Ask {
             calls: Calls::Forced(written),
             no_reasoning,
+            starts: ThoughtStart::ByPrompt,
         },
     )
 }
@@ -164,6 +181,7 @@ pub(crate) fn handing_on(format: Arc<Format>) -> Arc<Format> {
         Ask {
             calls: Calls::NoneAsWritten,
             no_reasoning: false,
+            starts: ThoughtStart::ByPrompt,
         },
     )
 }
@@ -228,6 +246,9 @@ enum Calls {
 struct Ask {
     calls: Calls,
     no_reasoning: bool,
+    /// How the output begins, where the table reads a thought alone in the place of a legacy
+    /// reasoning parser ([`thought_read_alone`]).
+    starts: ThoughtStart,
 }
 
 /// The variant of `format` that `ask` makes, kept per shared table.
@@ -274,7 +295,7 @@ fn variant_of(mut format: Format, ask: Ask) -> Format {
     if ask.no_reasoning {
         format = format.without_reasoning();
     }
-    format
+    format.thought_starts(ask.starts)
 }
 
 /// The variants [`asked`], [`handing_on`] and [`forced`] made of the shared tables, by the
@@ -329,6 +350,7 @@ pub(crate) fn assign(
         prompt,
         ProviderProfile::for_model(asks.model()),
         || GrammarStart::Unknown,
+        || false,
     ))
 }
 
@@ -378,6 +400,10 @@ pub(crate) fn assign(
 /// decides the reader. `provider` is the model's provider profile as the preparation stage derived
 /// it once per request; request building passes it. The tests ask through `assign`, which reads
 /// the decision and derives the profile first.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one fact of the request each, read once"
+)]
 pub(crate) fn assign_for(
     read: Reading,
     thought_unread: bool,
@@ -386,6 +412,7 @@ pub(crate) fn assign_for(
     prompt: &str,
     provider: ProviderProfile,
     pool_start: impl FnOnce() -> GrammarStart,
+    thinking: impl FnOnce() -> bool,
 ) -> Option<Assignment> {
     let format = match read {
         Reading::Table(format, _) => format,
@@ -430,23 +457,32 @@ pub(crate) fn assign_for(
         .map(|family| (family, asks.history_tool_calls_count()));
     // Where the reader of the forced call starts: in the call, after the prompt's replay, or
     // where the output's first bytes say, the JSON's own opener standing for the call.
-    let (prompt, opener) = match is_forced.then(|| ForcedStart::of(pool_start())) {
-        Some(ForcedStart::InTheCall) => ("", None),
+    let (replayed, opener) = match is_forced.then(|| ForcedStart::of(pool_start())) {
+        Some(ForcedStart::InTheCall) => (false, None),
         Some(ForcedStart::ByTheFirstBytes) => match &forcing {
             // The required call's list opens with its bracket: the schema's root is the
             // gateway's own.
-            None => (prompt, Some(b'[')),
+            None => (true, Some(b'[')),
             // Kept in the content, arguments that may open with any byte: no byte tells that
             // JSON from a thought, and read as a thought it is content and no call.
             Some(_)
                 if no_reasoning
                     && !constraint.is_some_and(|(_, schema)| holds_to_an_object(schema)) =>
             {
-                ("", None)
+                (false, None)
             }
-            Some(_) => (prompt, Some(b'{')),
+            Some(_) => (true, Some(b'{')),
         },
-        Some(ForcedStart::AfterTheReplay) | None => (prompt, None),
+        Some(ForcedStart::AfterTheReplay) | None => (true, None),
+    };
+    // What the reader replays ahead of the output: the table's word on the prompt, or its own
+    // start where it reads no prompt text (`Format::seed`, which asks the request's decision
+    // on the thought for a table that begins by the switch alone); nothing for a start in
+    // the call.
+    let seed = if replayed {
+        format.seed(prompt, thinking).to_string()
+    } else {
+        String::new()
     };
     Some(Assignment {
         opener,
@@ -454,7 +490,7 @@ pub(crate) fn assign_for(
         ..assignment(
             format,
             asks.model(),
-            prompt,
+            seed,
             asks.forbids_for(provider, table_reads),
             asks.past_the_end(),
             forcing,

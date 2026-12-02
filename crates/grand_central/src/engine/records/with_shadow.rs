@@ -19,7 +19,7 @@ use std::{
 
 use smg_worker::identity::basic::Worker;
 
-use super::{with_buffers, Buffers, Live, PoolRecords};
+use super::{with_buffers, Buffers, DecisionClock, Live, PoolRecords};
 use crate::{
     engine::{
         decision::{Decision, ShadowKind},
@@ -171,7 +171,7 @@ fn decide_as<const APART: bool>(
         // decision, and asked under the word of the rows it reads.
         let behind;
         let (reads, facts) = if APART && reads.shown() {
-            behind = left_behind(live, facts);
+            behind = left_behind(live.clock, live.now_micros, facts);
             (reads.plain(), &behind)
         } else {
             (reads, facts)
@@ -237,8 +237,9 @@ fn decide_as<const APART: bool>(
 }
 
 /// `facts` as a shadow profile that shows its rows to a plugin is stated
-/// them ([`ShadowRows::SameShown`], [`ShadowRows::UnnamedShown`]): with
-/// what the request has left behind its live decision.
+/// them ([`ShadowRows::SameShown`], [`ShadowRows::UnnamedShown`], and a
+/// pair's side of that kind): with what the request has left behind its
+/// live decision, whose instant on `clock` is `decided_micros`.
 ///
 /// The engine asks such a shadow only of a request that has its plugins'
 /// frames left, by the budget it is handed ([`Engine::shadow`]). The budget
@@ -251,11 +252,12 @@ fn decide_as<const APART: bool>(
 /// shadow profile that shows its rows to no plugin never comes here.
 #[cold]
 #[inline(never)]
-fn left_behind<'a>(live: &Live<'_>, facts: &RequestFacts<'a>) -> RequestFacts<'a> {
-    let spent = live
-        .clock
-        .micros(Instant::now())
-        .saturating_sub(live.now_micros);
+pub(crate) fn left_behind<'a>(
+    clock: &DecisionClock,
+    decided_micros: u64,
+    facts: &RequestFacts<'a>,
+) -> RequestFacts<'a> {
+    let spent = clock.micros(Instant::now()).saturating_sub(decided_micros);
     let left = u64::from(facts.budget_micros).saturating_sub(spent);
     RequestFacts {
         budget_micros: u32::try_from(left).unwrap_or(u32::MAX),

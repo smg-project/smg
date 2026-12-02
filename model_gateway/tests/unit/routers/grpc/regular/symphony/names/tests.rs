@@ -1438,7 +1438,8 @@ fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() 
     // The reasoning name in force is the labels' before the flags': a name of theirs that no
     // table answers to keeps the thought read under the flags' `passthrough`; under the flags'
     // `passthrough` tool-call name that name's table reads the model without its calls: the
-    // calls are handed on as written and the thought is read by that name.
+    // calls are handed on as written and the thought is read by that name, beginning inside
+    // the thought as the legacy parser of that name began.
     let r1 = pair(None, Some("deepseek_r1"));
     assert!(Arc::ptr_eq(
         &read(&labeled(r1.clone(), &reasoning), known),
@@ -1446,19 +1447,18 @@ fn passthrough_leaves_its_channel_unread_under_the_table_the_precedence_gives() 
     ));
     assert!(Arc::ptr_eq(
         &read(&labeled(r1.clone(), &both), known),
-        &asked(
+        &thought_read_alone(
             thought_only("deepseek_r1")
                 .expect("a table reads its thought")
                 .shared(),
-            true,
-            false
+            ThoughtStart::Inside
         )
     ));
-    // For a model nothing else reads, the table that reads the thought for that name reads,
-    // without its calls.
+    // For a model nothing else reads, the table that reads the thought for that name reads
+    // so too.
     assert!(Arc::ptr_eq(
         &read(&labeled(r1, &reasoning), unknown),
-        &asked(Table::DeepSeekV3.shared(), true, false)
+        &thought_read_alone(Table::DeepSeekV3.shared(), ThoughtStart::Inside)
     ));
 
     // What preparation keeps for the request: a table in each case, the plain table without
@@ -1787,21 +1787,74 @@ fn the_table_the_cards_mark_reads_over_the_labels_the_flags_and_the_registry() {
 }
 
 #[test]
-fn under_the_legacy_parser_choice_a_table_the_cards_mark_reads_nothing() {
-    // The legacy choice is asked before any name or mark: the legacy parsers read the model.
+fn under_the_legacy_parser_choice_a_table_the_cards_mark_still_reads() {
+    // No legacy parser reads the format of a table the cards mark: the mark stands ahead of the
+    // legacy choice as it stands ahead of every name. With no mark the choice is asked before
+    // any name: the legacy parsers read the model, one the registry knows too.
     let no_flags = Names::default();
-    let names = ModelNames {
-        labels: Names {
-            table: Some(Table::GptOss),
-            ..pair(Some("mistral_v13"), None)
-        },
-        flags: &no_flags,
-        by_alias: &[],
+    let labels = pair(Some("mistral_v13"), None);
+    let read = |table: Option<Table>, model: &str| {
+        let names = ModelNames {
+            labels: Names {
+                table,
+                ..labels.clone()
+            },
+            flags: &no_flags,
+            by_alias: &[],
+        };
+        reads(ParserChoice::Legacy, &names, model, &templates())
+            .map(|format| format.map(|format| format.name().to_string()))
     };
     for model in ["acme/served-name", "Qwen/Qwen3-8B"] {
-        let read = reads(ParserChoice::Legacy, &names, model, &templates())
-            .map(|format| format.map(|format| format.name().to_string()));
-        assert_eq!(read, Ok(None), "{model}");
+        assert_eq!(
+            read(Some(Table::GptOss), model),
+            Ok(Some("gpt_oss".to_string())),
+            "{model}"
+        );
+        assert_eq!(read(None, model), Ok(None), "{model}");
+    }
+}
+
+/// A model marks its table itself by its cards or by its name in the registry, and by nothing
+/// else: a name of the labels or the flags that decides, the name of the same table too, is no
+/// mark of the model's.
+#[test]
+fn a_model_marks_its_table_by_its_cards_or_by_its_name_and_by_no_parser_name() {
+    let known = "Qwen/Qwen3-8B";
+    let unknown = "acme/served-name";
+    assert_eq!(table_for(known), Some(Table::Qwen3));
+    assert_eq!(table_for(unknown), None);
+    let none = Names::default();
+    let named = pair(Some("gpt_oss"), None);
+    let same = pair(Some("qwen3"), None);
+    let marked = Names {
+        table: Some(Table::GptOss),
+        ..Names::default()
+    };
+    fn labeled<'a>(labels: &Names, flags: &'a Names) -> ModelNames<'a> {
+        ModelNames {
+            labels: labels.clone(),
+            flags,
+            by_alias: &[],
+        }
+    }
+    for (way, labels, flags, model, marks) in [
+        ("the cards", &marked, &none, unknown, true),
+        ("the cards over a flag", &marked, &named, unknown, true),
+        ("the registry", &none, &none, known, true),
+        ("a label", &named, &none, unknown, false),
+        ("a label over the registry", &named, &none, known, false),
+        ("a label of its table", &same, &none, known, false),
+        ("a flag", &none, &named, unknown, false),
+        ("a flag over the registry", &none, &named, known, false),
+        ("a flag of its table", &none, &same, known, false),
+        ("no table", &none, &none, unknown, false),
+    ] {
+        assert_eq!(
+            marked_by_the_model(&labeled(labels, flags), model),
+            marks,
+            "{way}"
+        );
     }
 }
 
@@ -2142,7 +2195,9 @@ fn a_name_a_group_lists_is_read_by_its_group_whatever_part_it_holds() {
 
 /// A reasoning name a table reads the thought for (`THOUGHT_ONLY`), alone, in the labels as in
 /// the flags: for a model nothing else reads, the name's table reads the thought and hands the
-/// calls on unread (the variant kept for the table without its calls); a served name with a
+/// calls on unread (the variant kept for the table read for its thought alone, which begins
+/// as the legacy parser of the name began: inside the thought under `deepseek_r1` and
+/// `qwen3_thinking`, by the request's thinking switch under the others); a served name with a
 /// part that marks a table whole, or whose longest part marks no row, is read by the table of
 /// the calls with the name's thought laid on it (`paired`), as that part's legacy rule read
 /// the calls beside the named reasoning parser, and the registry's table reads a model it
@@ -2151,7 +2206,6 @@ fn a_name_a_group_lists_is_read_by_its_group_whatever_part_it_holds() {
 /// asked.
 #[test]
 fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_reads() {
-    use crate::routers::grpc::regular::symphony::reader::asked;
     let unknown = "acme/served-name";
     let marked = "acme/qwen3.5-tune";
     let known = "Qwen/Qwen3-8B";
@@ -2167,7 +2221,11 @@ fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_rea
         Decision::Table(format) => format,
         Decision::Template(_) => panic!("a table reads {model}"),
     };
-    let cut = |table: Table| asked(table.shared(), true, false);
+    let cut = |table: Table, starts: ThoughtStart| thought_read_alone(table.shared(), starts);
+    let starts = |name: &str| match name {
+        "deepseek_r1" | "qwen3_thinking" => ThoughtStart::Inside,
+        _ => ThoughtStart::BySwitch,
+    };
     let registry = for_model_shared(known).expect("the registry's table");
     assert_eq!(
         THOUGHT_ONLY.map(|(name, table)| (name, table.name())),
@@ -2185,7 +2243,10 @@ fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_rea
             ModelNames::labeled(alone.clone()),
             ModelNames::flagged(&alone),
         ] {
-            assert!(Arc::ptr_eq(&read(&names, unknown), &cut(table)), "{name}");
+            assert!(
+                Arc::ptr_eq(&read(&names, unknown), &cut(table, starts(name))),
+                "{name}"
+            );
             let calls = match table_for_name_part(marked) {
                 Some(NamePart::Whole(part)) => part.shared(),
                 _ => Arc::clone(&SARASHINA_TABLE),
@@ -2220,10 +2281,13 @@ fn a_reasoning_name_a_table_reads_the_thought_for_reads_a_model_nothing_else_rea
         Decision::Table(format) => Ok(format),
         Decision::Template(_) => Err(()),
     };
-    assert!(labeled(&r1, &glm).is_ok_and(|format| Arc::ptr_eq(&format, &cut(Table::DeepSeekV3))));
-    assert!(labeled(&glm, &r1).is_ok_and(|format| Arc::ptr_eq(&format, &cut(Table::Glm4))));
-    // `step3` in the labels is in force too: its table reads the thought, without its calls.
-    assert!(labeled(&step3, &r1).is_ok_and(|format| Arc::ptr_eq(&format, &cut(Table::Steptml))));
+    let inside = |table: Table| cut(table, ThoughtStart::Inside);
+    assert!(labeled(&r1, &glm).is_ok_and(|format| Arc::ptr_eq(&format, &inside(Table::DeepSeekV3))));
+    assert!(labeled(&glm, &r1)
+        .is_ok_and(|format| Arc::ptr_eq(&format, &cut(Table::Glm4, ThoughtStart::BySwitch))));
+    // `step3` in the labels is in force too: its table reads the thought, without its calls,
+    // and begins inside it.
+    assert!(labeled(&step3, &r1).is_ok_and(|format| Arc::ptr_eq(&format, &inside(Table::Steptml))));
     // Beside a tool-call name the reasoning name is not asked: that name's table reads, whole.
     assert!(Arc::ptr_eq(
         &read(&names(Some("qwen"), Some("deepseek_r1")), unknown),
@@ -2405,8 +2469,6 @@ fn a_table_that_reads_no_thought_reads_the_calls_where_the_thought_has_a_reader(
 /// the name's table without its calls where no part marks one.
 #[test]
 fn the_reasoning_name_step3_alone_leaves_the_calls_to_their_reader() {
-    use crate::routers::grpc::regular::symphony::reader::asked;
-
     let step3 = || pair(None, Some("step3"));
     let none = Names::default;
     let read = |labels: Names, flags: Names, model: &str| match decision(
@@ -2448,7 +2510,8 @@ fn the_reasoning_name_step3_alone_leaves_the_calls_to_their_reader() {
 
     // Alone over a served name the registry does not know: the part's table reads the calls
     // and the name's thought is laid on it; with no part the name's table reads the thought
-    // and hands the calls on unread.
+    // and hands the calls on unread, beginning inside the thought as the legacy `step3`
+    // reasoning parser began.
     for model in parts {
         assert_eq!(table_for(model), None, "{model}");
         let Some(NamePart::Whole(calls)) = table_for_name_part(model) else {
@@ -2464,7 +2527,7 @@ fn the_reasoning_name_step3_alone_leaves_the_calls_to_their_reader() {
             "{model}"
         );
     }
-    let cut = asked(Table::Steptml.shared(), true, false);
+    let cut = thought_read_alone(Table::Steptml.shared(), ThoughtStart::Inside);
     assert!(Arc::ptr_eq(&read(step3(), none(), plain), &cut));
     assert!(Arc::ptr_eq(&read(none(), step3(), plain), &cut));
 }
@@ -2477,8 +2540,6 @@ fn the_reasoning_name_step3_alone_leaves_the_calls_to_their_reader() {
 #[test]
 fn a_passthrough_tool_name_beside_step3_reads_the_thought_of_every_model() {
     use symphony::{adapt, Declared, Engine, EngineFinish, Events, Input, Parser as _};
-
-    use crate::routers::grpc::regular::symphony::reader::asked;
 
     let none = Names::default;
     let both = || pair(Some("passthrough"), Some("step3"));
@@ -2495,7 +2556,7 @@ fn a_passthrough_tool_name_beside_step3_reads_the_thought_of_every_model() {
     };
     let thoughtless = "meta-llama/Llama-4-Scout-17B-16E-Instruct";
     assert_eq!(table_for(thoughtless), Some(Table::Llama4));
-    let cut = asked(Table::Steptml.shared(), true, false);
+    let cut = thought_read_alone(Table::Steptml.shared(), ThoughtStart::Inside);
     for model in [
         "Qwen/Qwen3-8B",
         thoughtless,
@@ -2650,6 +2711,7 @@ async fn a_thought_name_over_a_part_that_marks_no_row_is_laid_on_the_table_of_it
 #[test]
 fn a_part_of_the_third_kind_reads_the_thought_and_hands_the_calls_on_unread() {
     let cut = |table: Table| asked(table.shared(), true, false);
+    let named = thought_read_alone(Table::DeepSeekV3.shared(), ThoughtStart::Inside);
     let read = |names: &ModelNames<'_>, model: &str| match decision(names, model) {
         Decision::Table(format) => format,
         Decision::Template(_) => panic!("a table reads {model}"),
@@ -2693,12 +2755,10 @@ fn a_part_of_the_third_kind_reads_the_thought_and_hands_the_calls_on_unread() {
             telemetry::table_label(cut(table).name()),
             "{model}"
         );
-        // The name in force reads the thought by its own table, not by the part's.
+        // The name in force reads the thought by its own table, not by the part's, and
+        // begins as the legacy parser of the name began.
         for names in [ModelNames::labeled(r1.clone()), ModelNames::flagged(&r1)] {
-            assert!(
-                Arc::ptr_eq(&read(&names, model), &cut(Table::DeepSeekV3)),
-                "{model}"
-            );
+            assert!(Arc::ptr_eq(&read(&names, model), &named), "{model}");
         }
         // `passthrough` as the tool-call name leaves the calls unread, which the part's table
         // without its calls does already: the variant of that variant reads as it, kept once.
@@ -3260,4 +3320,169 @@ fn named_table(names: &Names) -> Option<Table> {
         .as_deref()
         .or(names.reasoning.as_deref())
         .and_then(answering_to)
+}
+
+/// A legacy reasoning name that a table reads the thought alone for, beside a `passthrough`
+/// tool-call name over a listed model or alone over a served name nothing else reads, reads
+/// every output as the name's legacy reasoning parser read it, which took no prompt: under
+/// `step3`, `deepseek_r1` and `qwen3_thinking` the output begins inside the thought whatever
+/// the request's thinking switch says; under `base`, `glm45` and `nano_v3` it begins outside
+/// unless the switch marks the thought as begun, and a close with no opener is then content
+/// as written; an opener the output writes inside its thought is not kept in the thought.
+/// No text of the prompt decides it: a conversation that quotes the opener in an earlier
+/// message, a prompt that ends on the opener and one that holds none read alike.
+#[test]
+fn a_reasoning_name_read_alone_begins_as_its_legacy_parser_did_whatever_the_prompt_holds() {
+    use symphony::{adapt, Declared, Engine, EngineFinish, Events, Input, Parser as _};
+
+    let listed = "meta-llama/Llama-4-Scout-17B-16E-Instruct";
+    assert_eq!(table_for(listed), Some(Table::Llama4));
+    let unlisted = "acme/own-model-7";
+    assert_eq!(table_for(unlisted), None);
+    let table_of = |tool: Option<&str>, reasoning: &str, model: &str| {
+        let flags = pair(tool, Some(reasoning));
+        let names = ModelNames {
+            labels: Names::default(),
+            flags: &flags,
+            by_alias: &[],
+        };
+        match decision(&names, model) {
+            Decision::Table(format) => format,
+            Decision::Template(_) => panic!("a table reads {model}"),
+        }
+    };
+    let prompts = [
+        // Its first user message quotes an opener; the turn opens no thought.
+        "<|begin_of_text|><|header_start|>user<|header_end|>\n\nWhat does <think> do?<|eot|>\
+         <|header_start|>assistant<|header_end|>\n\n",
+        // The template ends the prompt on the opener.
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        // No opener at all.
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n",
+    ];
+    let read = |format: &Arc<Format>, prompt: &str, marked: bool, text: &str| {
+        let mut engine = Engine::shared(Arc::clone(format), Declared::default());
+        let mut events = Events::new();
+        let seed = Input::Prompt {
+            token_ids: &[],
+            text: format.seed(prompt, || marked),
+        };
+        engine
+            .feed(seed, &mut events)
+            .expect("the seed is replayed");
+        let delta = Input::Delta {
+            token_ids: &[],
+            text,
+            spans: &[],
+        };
+        engine.feed(delta, &mut events).expect("the text is read");
+        let end = Input::End {
+            finish: EngineFinish::Stop,
+        };
+        engine.feed(end, &mut events).expect("the turn ends");
+        let message = adapt::chat::message(0, &events).message;
+        (
+            message.reasoning_content.unwrap_or_default(),
+            message.content.unwrap_or_default(),
+        )
+    };
+    let told = |thought: &str, answer: &str| (thought.to_owned(), answer.to_owned());
+    // The rows of the legacy reasoning parsers: (the name, whether it begins inside its
+    // thought whatever the switch says).
+    let names = [
+        ("step3", true),
+        ("deepseek_r1", true),
+        ("qwen3_thinking", true),
+        ("base", false),
+        ("glm45", false),
+        ("nano_v3", false),
+    ];
+    let mut wrong = Vec::new();
+    for (reasoning, inside) in names {
+        for (tool, model) in [(Some("passthrough"), listed), (None, unlisted)] {
+            let format = table_of(tool, reasoning, model);
+            for marked in [false, true] {
+                let rows = if inside || marked {
+                    [
+                        ("answer", told("answer", "")),
+                        ("<think>plan</think>answer", told("plan", "answer")),
+                        ("plan</think>answer", told("plan", "answer")),
+                    ]
+                } else {
+                    [
+                        ("answer", told("", "answer")),
+                        ("<think>plan</think>answer", told("plan", "answer")),
+                        ("plan</think>answer", told("", "plan</think>answer")),
+                    ]
+                };
+                for (text, reads) in rows {
+                    for (at, prompt) in prompts.iter().enumerate() {
+                        let read = read(&format, prompt, marked, text);
+                        if read != reads {
+                            wrong.push(format!(
+                                "{reasoning} over {model}, marked {marked}, prompt {at}, \
+                                 {text:?}: {read:?}, the legacy parser read {reads:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            // The prompt's text decides nothing, and the request's switch alone decides for
+            // a name whose parser began outside the thought.
+            for prompt in prompts {
+                assert_eq!(format.replay(prompt), "", "{reasoning} over {model}");
+                assert_eq!(format.reasoning_open(prompt), inside, "{reasoning}");
+                // One replay for the thought and the answer says the same.
+                assert_eq!(
+                    format.left_inside(prompt),
+                    inside.then_some(Emits::Reasoning),
+                    "{reasoning}"
+                );
+                assert_eq!(format.thought_is_by_prompt_alone(), inside, "{reasoning}");
+                assert!(!format.thought_closed(prompt), "{reasoning} over {model}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A reasoning name a table reads the thought for, alone, over a served name with a part that
+/// marks a table whole: the pair (the part's table reads the calls, the name's thought is
+/// laid on it) tells a prompt that opened the answer as the part's table alone tells it, so
+/// the tag of a JSON answer takes the same region under both. Asked as a request with a JSON
+/// answer asks it, over a prompt that opened the answer, one that opened the thought of the
+/// part's table, and one that opened neither.
+#[test]
+fn a_pair_under_a_reasoning_name_tells_an_opened_answer_as_the_parts_table_alone() {
+    let served = "acme/kimi-k3-tune";
+    assert_eq!(table_for(served), None);
+    assert_eq!(
+        table_for_name_part(served),
+        Some(NamePart::Whole(Table::KimiK3))
+    );
+    let set = names(None, Some("deepseek_r1"));
+    let pair = reading(ParserChoice::Symphony, &set, served, &templates());
+    let Ok(Reading::Table(format, _)) = &pair else {
+        panic!("a table reads {served}");
+    };
+    assert!(Arc::ptr_eq(
+        format,
+        &paired(Table::KimiK3.shared(), Table::DeepSeekV3)
+    ));
+    let pair = Reading::Table(Arc::clone(format), false);
+    let alone = Reading::Table(Table::KimiK3.shared(), false);
+    let opener = "<|open|>message role=\"assistant\"<|sep|>";
+    let answer = |read: &Reading, tail: &str| {
+        reasoning_open_for(read, &format!("{opener}{tail}"), true)
+            .expect("a table reads")
+            .answer_opened
+    };
+    for (tail, opened) in [
+        ("<|open|>response<|sep|>", true),
+        ("<|open|>think<|sep|>", false),
+        ("", false),
+    ] {
+        assert_eq!(answer(&alone, tail), opened, "the table alone, {tail:?}");
+        assert_eq!(answer(&pair, tail), opened, "the pair, {tail:?}");
+    }
 }

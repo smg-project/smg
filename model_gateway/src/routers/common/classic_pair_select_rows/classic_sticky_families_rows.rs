@@ -302,6 +302,7 @@ impl Families {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 match bed.answer(&placed) {
                     Answer::Pair(prefill, decode) => Some(Went::Pair(prefill, decode)),

@@ -11,7 +11,16 @@
 //! same streamed and not, zero where the engine's frames carry none, a
 //! reasoning count above the completion count as the completion count.
 
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Mutex,
+};
+
 use futures::stream;
+use llm_tokenizer::{
+    traits::{Decoder, Encoder, Encoding, TokenIdType},
+    SpecialTokens,
+};
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatCompletionResponse},
     common::StringOrArray,
@@ -35,7 +44,7 @@ use super::{
         mock_worker_endpoint, processor, response_processor, runtime, scripted_stream,
         trailers_frame, CharacterTokenizer,
     },
-    symphony_chat::assigned_message,
+    symphony_chat::{assigned, assigned_message},
 };
 use crate::{
     rate_limit::{test_support::RecordingBackend, UsageSettlement},
@@ -163,7 +172,7 @@ fn one_choice_overshoots(texts: &[&str], counters: Counters) -> Vec<scheduler::G
 
 /// [`scheduler_frames`] as a scripted stream of the scheduler proto, owned
 /// by a scheduler client as a worker stream that was never dispatched.
-async fn scheduler_stream(frames: Vec<scheduler::GenerateResponse>) -> Scripted {
+pub(super) async fn scheduler_stream(frames: Vec<scheduler::GenerateResponse>) -> Scripted {
     let body: Vec<Result<_, tonic::Status>> = frames
         .iter()
         .map(|frame| Ok(data_frame(frame)))
@@ -232,10 +241,18 @@ async fn streamed_chat_usage(
 
 /// The non-streamed chat answer with the engine's counters it was built from.
 async fn non_streamed_chat(
-    (stream, server): Scripted,
+    scripted: Scripted,
     request: &ChatCompletionRequest,
 ) -> (ChatCompletionResponse, TokenCounts) {
-    let tokenizer = tokenizer();
+    non_streamed_chat_of(scripted, ChatResponseSpec::from(request), tokenizer()).await
+}
+
+/// [`non_streamed_chat`] under `spec`, decoded by `tokenizer`.
+async fn non_streamed_chat_of(
+    (stream, server): Scripted,
+    spec: ChatResponseSpec,
+    tokenizer: Arc<dyn Tokenizer>,
+) -> (ChatCompletionResponse, TokenCounts) {
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
     let answer = response_processor()
         .process_non_streaming_chat_response(
@@ -243,7 +260,7 @@ async fn non_streamed_chat(
                 stream,
                 dispatch_start: Instant::now(),
             },
-            ChatResponseSpec::from(request),
+            spec,
             dispatch(),
             tokenizer,
             &mut decoder,
@@ -305,10 +322,18 @@ async fn streamed_completion_events(
 }
 
 async fn non_streamed_completion(
-    (stream, server): Scripted,
+    scripted: Scripted,
     request: &CompletionRequest,
 ) -> CompletionResponse {
-    let tokenizer = tokenizer();
+    non_streamed_completion_with(scripted, request, tokenizer()).await
+}
+
+/// [`non_streamed_completion`] decoded by `tokenizer`.
+async fn non_streamed_completion_with(
+    (stream, server): Scripted,
+    request: &CompletionRequest,
+    tokenizer: Arc<dyn Tokenizer>,
+) -> CompletionResponse {
     let mut decoder = utils::create_stop_decoder(&tokenizer, None, None, false, false, false);
     let response = response_processor()
         .process_non_streaming_completion_response(
@@ -2522,4 +2547,254 @@ async fn collected_regular_membership_and_proposal_controls() {
             }
         }
     }
+}
+
+/// The frames of one choice of 1,025 tokens (four chunks of positions and one
+/// more) and the scores of its terminal frame: every position with three
+/// candidates, the sampled token, then `x` and `y`, which the text never
+/// holds.
+fn scored_frames() -> (Vec<proto::GenerateResponse>, proto::OutputLogProbs) {
+    let text = "abcde".repeat(205);
+    let ids: Vec<u32> = text.chars().map(u32::from).collect();
+    let scored = proto::OutputLogProbs {
+        token_logprobs: vec![-0.25; ids.len()],
+        token_ids: ids.clone(),
+        top_logprobs: ids
+            .iter()
+            .map(|id| proto::TopLogProbs {
+                values: vec![-0.25, -1.5, -2.5],
+                token_ids: vec![*id, u32::from('x'), u32::from('y')],
+            })
+            .collect(),
+    };
+    let counters = Counters {
+        prompt: 3,
+        cached: 0,
+        spec_accepted: 0,
+        spec_drafted: 0,
+    };
+    let mut frames = choice_frames(0, &[&text], counters);
+    let terminal = frames.last_mut().and_then(|frame| frame.response.as_mut());
+    let Some(GenerationEvent::Complete(complete)) = terminal else {
+        panic!("the terminal frame of the choice");
+    };
+    complete.output_logprobs = Some(scored.clone());
+    (frames, scored)
+}
+
+/// A collected completion that asked for logprobs carries, for an answer of
+/// four chunks of positions and one more, the rows that one conversion of
+/// the terminal frame builds: the tokens, their logprobs, each position's
+/// candidates and the offsets. The processor builds them a chunk at a time;
+/// the yield between two chunks is pinned on the conversion itself, since the
+/// turns of a served stream are no fixed count.
+#[tokio::test]
+async fn a_long_collected_completion_carries_the_logprob_rows_of_one_conversion() {
+    let (frames, scored) = scored_frames();
+    let request: CompletionRequest =
+        serde_json::from_value(json!({"model": "eof-test", "prompt": "hi", "logprobs": 2}))
+            .expect("a completion request");
+
+    let response = non_streamed_completion(engine_stream(frames).await, &request).await;
+
+    let rows = response.choices[0]
+        .logprobs
+        .as_ref()
+        .expect("the logprobs of the choice");
+    let view = ProtoOutputLogProbs::Vllm(&scored);
+    let one = utils::convert_proto_to_completion_logprobs(view, &tokenizer(), 2, &mut 0);
+    assert_eq!(rows.tokens.len(), 1025);
+    assert_eq!(
+        (
+            &rows.tokens,
+            &rows.token_logprobs,
+            &rows.top_logprobs,
+            &rows.text_offset
+        ),
+        (
+            &one.tokens,
+            &one.token_logprobs,
+            &one.top_logprobs,
+            &one.text_offset
+        ),
+    );
+}
+
+/// The character tokenizer that notes, at each decode of the candidate `x`
+/// alone, the turns another task of the runtime has had: decodes that share
+/// a count ran with no yield between them. The text of [`scored_frames`]
+/// never holds `x`, so the logprob rows alone decode it, once a position.
+struct NotesTurns {
+    inner: CharacterTokenizer,
+    turns: Arc<AtomicUsize>,
+    noted: Mutex<Vec<usize>>,
+}
+
+impl NotesTurns {
+    /// The lengths of the stretches of row decodes with no yield inside.
+    fn stretches(&self) -> Vec<usize> {
+        let noted = self.noted.lock().expect("the notes");
+        noted.chunk_by(|a, b| a == b).map(<[usize]>::len).collect()
+    }
+}
+
+impl Encoder for NotesTurns {
+    fn encode(&self, text: &str, add_special_tokens: bool) -> anyhow::Result<Encoding> {
+        self.inner.encode(text, add_special_tokens)
+    }
+
+    fn encode_batch(
+        &self,
+        texts: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<Encoding>> {
+        self.inner.encode_batch(texts, add_special_tokens)
+    }
+}
+
+impl Decoder for NotesTurns {
+    fn decode(&self, ids: &[TokenIdType], skip_special_tokens: bool) -> anyhow::Result<String> {
+        if ids == [u32::from('x')] {
+            self.noted
+                .lock()
+                .expect("the notes")
+                .push(self.turns.load(Ordering::Relaxed));
+        }
+        self.inner.decode(ids, skip_special_tokens)
+    }
+
+    fn uses_byte_fallback(&self) -> bool {
+        self.inner.uses_byte_fallback()
+    }
+
+    fn decode_step(
+        &self,
+        token_id: TokenIdType,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+    ) -> anyhow::Result<Option<String>> {
+        self.inner
+            .decode_step(token_id, ids, prefix, prefix_index, skip_special_tokens)
+    }
+
+    fn decode_step_eager(
+        &self,
+        token_id: TokenIdType,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+    ) -> anyhow::Result<Option<String>> {
+        self.inner
+            .decode_step_eager(token_id, ids, prefix, prefix_index, skip_special_tokens)
+    }
+}
+
+impl Tokenizer for NotesTurns {
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn get_special_tokens(&self) -> &SpecialTokens {
+        self.inner.get_special_tokens()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
+        self.inner.token_to_id(token)
+    }
+
+    fn id_to_token(&self, id: TokenIdType) -> Option<String> {
+        self.inner.id_to_token(id)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A [`NotesTurns`] and the other task whose turns it notes: the task counts
+/// its own turns until the case aborts it.
+fn noting() -> (Arc<NotesTurns>, JoinHandle<()>) {
+    let turns = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&turns);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case aborts the task before it ends"
+    )]
+    let other = tokio::spawn(async move {
+        loop {
+            counted.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+    let tokenizer = NotesTurns {
+        inner: CharacterTokenizer::default(),
+        turns,
+        noted: Mutex::default(),
+    };
+    (Arc::new(tokenizer), other)
+}
+
+/// The row decodes of [`scored_frames`] built a chunk at a time: four chunks
+/// and one more, no yield inside a chunk and one before the next. Built in
+/// one call they fall in one stretch of 1,025.
+const STRETCHES: [usize; 5] = [256, 256, 256, 256, 1];
+
+/// A collected completion that asked for logprobs builds the rows of a long
+/// answer a chunk at a time on a runtime of one thread: another task has a
+/// turn between two chunks of row decodes.
+#[tokio::test(flavor = "current_thread")]
+async fn a_collected_completion_builds_its_logprob_rows_a_chunk_between_two_yields() {
+    let (tokenizer, other) = noting();
+    let (frames, _) = scored_frames();
+    let request: CompletionRequest =
+        serde_json::from_value(json!({"model": "eof-test", "prompt": "hi", "logprobs": 2}))
+            .expect("a completion request");
+    let scripted = engine_stream(frames).await;
+    let response = non_streamed_completion_with(scripted, &request, tokenizer.clone()).await;
+    other.abort();
+    assert!(response.choices[0].logprobs.is_some());
+    assert_eq!(tokenizer.stretches(), STRETCHES);
+}
+
+/// The stretches of row decodes of a collected chat answer under `spec`,
+/// which asks for two candidates a position.
+async fn chat_row_stretches(spec: ChatResponseSpec) -> Vec<usize> {
+    let (tokenizer, other) = noting();
+    let (frames, _) = scored_frames();
+    let scripted = engine_stream(frames).await;
+    let (response, _) = non_streamed_chat_of(scripted, spec, tokenizer.clone()).await;
+    other.abort();
+    assert!(response.choices[0].logprobs.is_some());
+    tokenizer.stretches()
+}
+
+/// A chat request that asks for the logprobs of two candidates a position.
+fn scored_chat_spec() -> ChatResponseSpec {
+    let request: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "eof-test", "messages": [{"role": "user", "content": "hi"}],
+        "logprobs": true, "top_logprobs": 2
+    }))
+    .expect("a chat request");
+    ChatResponseSpec::from(&request)
+}
+
+/// A collected chat answer builds its logprob rows a chunk at a time as the
+/// completion does, on the reading of the parsers.
+#[tokio::test(flavor = "current_thread")]
+async fn a_collected_chat_answer_builds_its_logprob_rows_a_chunk_between_two_yields() {
+    assert_eq!(chat_row_stretches(scored_chat_spec()).await, STRETCHES);
+}
+
+/// And on Symphony's reading, which converts the rows at its own call site.
+#[tokio::test(flavor = "current_thread")]
+async fn a_collected_symphony_answer_builds_its_logprob_rows_a_chunk_between_two_yields() {
+    let spec = assigned(
+        scored_chat_spec(),
+        qwen3(CallSyntax::Json),
+        "<|im_start|>assistant\n",
+    );
+    assert_eq!(chat_row_stretches(spec).await, STRETCHES);
 }

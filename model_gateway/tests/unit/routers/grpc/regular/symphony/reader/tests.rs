@@ -1098,6 +1098,7 @@ fn the_calls_stay_where_the_table_reads_them_without_tools() {
             PROMPT,
             provider,
             || GrammarStart::Unknown,
+            || false,
         )
         .expect("a table decision is an assignment")
     };
@@ -1462,6 +1463,7 @@ fn forced_events(
         PROMPT,
         ProviderProfile::for_model(&forced.model),
         || start,
+        || false,
     )
     .expect("the model's table reads the forced call");
     let mut replayed = Events::new();
@@ -1914,6 +1916,7 @@ fn a_forced_call_whose_output_never_decides_ends_after_the_prompts_replay() {
                 PROMPT,
                 ProviderProfile::for_model(&forced.model),
                 || start,
+                || false,
             )
             .expect("the model's table reads the forced call");
             let mut replayed = Events::new();
@@ -2110,6 +2113,7 @@ fn read_stopping(
         PROMPT,
         ProviderProfile::for_model(&forced.model),
         || start,
+        || false,
     )
     .expect("the model's table reads the forced call");
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
@@ -2244,6 +2248,7 @@ fn every_table_is_assigned_its_forced_variant_under_the_schema() {
                 PROMPT,
                 ProviderProfile::for_model(&forced.model),
                 || GrammarStart::Unknown,
+                || false,
             )
             .expect("a table reads");
             assert_eq!(
@@ -2317,6 +2322,7 @@ fn a_call_kept_after_a_dropped_one_takes_the_familys_id_of_its_place() {
                 "",
                 ProviderProfile::for_model(&forced.model),
                 || GrammarStart::Unknown,
+                || false,
             )
             .expect("the table reads the forced call");
             let mut replayed = Events::new();
@@ -2359,6 +2365,7 @@ fn two_calls_kept_after_a_dropped_one_take_the_familys_ids_of_their_places() {
             "",
             ProviderProfile::for_model(&forced.model),
             || GrammarStart::Unknown,
+            || false,
         )
         .expect("the table reads the forced call");
         let mut replayed = Events::new();
@@ -2392,6 +2399,7 @@ fn the_calls_of_a_table_that_gives_way_take_the_familys_id() {
         "",
         ProviderProfile::for_model(&asked.model),
         || GrammarStart::Unknown,
+        || false,
     )
     .expect("the table reads the call");
     let mut replayed = Events::new();
@@ -2452,6 +2460,7 @@ fn a_forced_call_takes_the_familys_id_where_the_family_numbers_its_ids() {
                 "",
                 ProviderProfile::for_model(&forced.model),
                 || GrammarStart::Unknown,
+                || false,
             )
             .expect("the table reads the forced call");
             let mut replayed = Events::new();
@@ -2544,6 +2553,7 @@ fn every_table_reads_the_json_a_schema_forces_as_the_older_arm_does() {
                 "",
                 ProviderProfile::for_model(&forced.model),
                 || GrammarStart::Unknown,
+                || false,
             )
             .expect("a table reads");
             for cut in output
@@ -2803,7 +2813,7 @@ fn an_assignment_carries_the_span_current_where_it_is_made_and_a_failed_output_m
             assignment(
                 Arc::new(qwen3(CallSyntax::Json)),
                 "Qwen/Qwen3-8B",
-                PROMPT,
+                PROMPT.to_string(),
                 Forbids::Nothing,
                 false,
                 None,
@@ -2855,7 +2865,7 @@ fn one_assignment_marks_the_span_once_and_writes_its_line_inside_the_span() {
             assignment(
                 Arc::new(symphony::formats::qwen2_5()),
                 "Qwen/Qwen2.5-7B-Instruct",
-                "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+                "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n".to_string(),
                 Forbids::Nothing,
                 false,
                 None,
@@ -3843,36 +3853,45 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
     );
 }
 
-/// The two reasoning names whose legacy parser begins in the thought whatever the prompt holds
-/// (`deepseek_r1`, `qwen3_thinking`), alone, for a model nothing else reads: the table that
-/// reads the thought for the name begins in the thought where the prompt ends on its opener,
-/// as every table does. Four answers a name, each beside what the legacy parser of the name
-/// reads of the same text: on a prompt that opens the thought the two read alike; on a prompt
-/// that opens none, an answer with no marker is content (the legacy parser: the thought, whole,
-/// and no content), an answer that holds the closing marker alone is content as written
-/// (the legacy parser: the thought before the marker, the content behind it), and an answer
-/// that opens and closes its thought itself reads alike again.
+/// A legacy reasoning name a table reads the thought alone for, alone, for a model nothing
+/// else reads, through the assignment and the reader: every output reads as the legacy
+/// parser of the name read it, which took no prompt. Under `step3`, `deepseek_r1` and
+/// `qwen3_thinking` the output begins inside the thought whatever the request's decision on
+/// the thought says; under `base`, `glm45` and `nano_v3` it begins inside where the decision
+/// says so (the legacy parser: its start marked) and outside otherwise, where an answer with
+/// no marker is content and one that holds the closing marker alone is content as written.
+/// No text of the prompt decides: a prompt that ends on an opener and one that holds none
+/// read alike.
 #[test]
-fn a_thought_name_alone_begins_in_the_thought_only_where_the_prompt_opens_it() {
+fn a_thought_name_alone_begins_as_its_legacy_parser_did_whatever_the_prompt_holds() {
     let legacy = reasoning_parser::ParserFactory::new();
-    let old = |name: &str, output: &str| {
+    let old = |name: &str, marked: bool, output: &str| {
         let mut parser = legacy
             .registry()
             .create_parser(name)
             .expect("a legacy reasoning parser");
+        if marked {
+            parser.mark_reasoning_started();
+        }
         let read = parser
             .detect_and_parse_reasoning(output)
             .expect("a legacy read");
         (read.reasoning_text, read.normal_text)
     };
-    let new = |name: &str, prompt: &str, output: &str| {
-        let unknown = request(json!({"model": "acme/served-name"}));
-        let assignment = assign(
-            ParserChoice::Symphony,
-            &names(None, Some(name)),
-            &unknown,
+    let served = "acme/served-name";
+    let new = |name: &str, thinking: bool, prompt: &str, output: &str| {
+        let unknown = request(json!({"model": served}));
+        let set = names(None, Some(name));
+        let read = reading(ParserChoice::Symphony, &set, served, &templates()).expect("no hf");
+        let assignment = assign_for(
+            read,
+            thought_left_unread(&set),
+            Asks::Chat(&unknown),
             None,
             prompt,
+            ProviderProfile::for_model(served),
+            || GrammarStart::Unknown,
+            || thinking,
         )
         .expect("the name's table reads");
         let mut out = Events::new();
@@ -3885,93 +3904,55 @@ fn a_thought_name_alone_begins_in_the_thought_only_where_the_prompt_opens_it() {
         )
     };
     let own = |text: &str| text.to_string();
-    let mut read = Vec::new();
-    for (name, opened, plain) in [
-        ("deepseek_r1", "<｜Assistant｜><think>\n", "<｜Assistant｜>"),
-        (
-            "qwen3_thinking",
-            "<|im_start|>assistant\n<think>\n",
-            "<|im_start|>assistant\n",
-        ),
+    let prompts = [
+        "<｜Assistant｜><think>\n",
+        "<|im_start|>assistant\n<think>\n",
+        "<|im_start|>assistant\n",
+    ];
+    let mut wrong = Vec::new();
+    // The name, its table, and whether its legacy parser began inside the thought unmarked.
+    for (name, table, inside) in [
+        ("step3", Table::Steptml, true),
+        ("deepseek_r1", Table::DeepSeekV3, true),
+        ("qwen3_thinking", Table::Qwen3, true),
+        ("base", Table::Qwen3, false),
+        ("glm45", Table::Glm4, false),
+        ("nano_v3", Table::Qwen3Tagged, false),
     ] {
-        for (prompt, output) in [
-            (opened, "plan</think>answer"),
-            (plain, "answer"),
-            (plain, "plan</think>answer"),
-            (plain, "<think>plan</think>answer"),
-        ] {
-            read.push((
-                name,
-                prompt == opened,
-                output,
-                old(name, output),
-                new(name, prompt, output),
-            ));
+        // What the legacy parser read where its start was not marked: the two rows that
+        // tell the names apart.
+        let (bare, closed) = if inside {
+            ((own("answer"), own("")), (own("plan"), own("answer")))
+        } else {
+            (
+                (own(""), own("answer")),
+                (own(""), own("plan</think>answer")),
+            )
+        };
+        assert_eq!(old(name, false, "answer"), bare, "{name}");
+        assert_eq!(old(name, false, "plan</think>answer"), closed, "{name}");
+        assert_eq!(
+            old(name, true, "answer"),
+            (own("answer"), own("")),
+            "{name}"
+        );
+        for thinking in [false, true] {
+            for output in ["answer", "<think>plan</think>answer", "plan</think>answer"] {
+                let (thought, content) = old(name, thinking, output);
+                for prompt in prompts {
+                    let read = new(name, thinking, prompt, output);
+                    let reads = (own(table.shared().name()), thought.clone(), content.clone());
+                    if read != reads {
+                        wrong.push(format!(
+                            "{name}, the thought begun: {thinking}, {prompt:?}, {output:?}: \
+                             {read:?}, the legacy parser read {thought:?} and {content:?}"
+                        ));
+                    }
+                }
+            }
         }
     }
-    let both = |thought: &str, content: &str| (own(thought), own(content));
-    let table = |name: &str, thought: &str, content: &str| (own(name), own(thought), own(content));
-    assert_eq!(
-        read,
-        [
-            (
-                "deepseek_r1",
-                true,
-                "plan</think>answer",
-                both("plan", "answer"),
-                table("deepseek_v3", "plan", "answer"),
-            ),
-            (
-                "deepseek_r1",
-                false,
-                "answer",
-                both("answer", ""),
-                table("deepseek_v3", "", "answer"),
-            ),
-            (
-                "deepseek_r1",
-                false,
-                "plan</think>answer",
-                both("plan", "answer"),
-                table("deepseek_v3", "", "plan</think>answer"),
-            ),
-            (
-                "deepseek_r1",
-                false,
-                "<think>plan</think>answer",
-                both("plan", "answer"),
-                table("deepseek_v3", "plan", "answer"),
-            ),
-            (
-                "qwen3_thinking",
-                true,
-                "plan</think>answer",
-                both("plan", "answer"),
-                table("qwen3", "plan", "answer"),
-            ),
-            (
-                "qwen3_thinking",
-                false,
-                "answer",
-                both("answer", ""),
-                table("qwen3", "", "answer"),
-            ),
-            (
-                "qwen3_thinking",
-                false,
-                "plan</think>answer",
-                both("plan", "answer"),
-                table("qwen3", "", "plan</think>answer"),
-            ),
-            (
-                "qwen3_thinking",
-                false,
-                "<think>plan</think>answer",
-                both("plan", "answer"),
-                table("qwen3", "plan", "answer"),
-            ),
-        ]
-    );
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A served name a part of the third kind marks (`symphony::formats::NamePart::Thought`), one

@@ -124,7 +124,9 @@
 //!   a controller. It keeps the gateway's one link dialed, waits and dials
 //!   it again in place after a session's end, and goes to the leader a
 //!   replica names. On the link's channel it keeps the watcher's watch
-//!   open, under one session of the gateway's name.
+//!   open, under one session of the gateway's name. It hands the gateway
+//!   the cell its requests ask the controller through, and empties it
+//!   where it stops (`LinkKeeper::under_controller`).
 //!   `service::worker_follower::WorkerFollower` is that keeper under its
 //!   older name, with the link kept to itself.
 //! - Behind the `worker-host` feature, a replica's worker objects

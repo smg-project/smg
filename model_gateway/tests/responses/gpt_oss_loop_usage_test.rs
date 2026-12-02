@@ -1,8 +1,8 @@
-//! A Responses request the Harmony tool loop serves with two model calls
-//! reports the usage of both, in the plain and the streamed form, in the
-//! answer and in the stored object.
+//! A Responses request of a model the `gpt_oss` table reads, served by the
+//! tool loop with two model calls, reports the usage of both, in the plain
+//! and the streamed form, in the answer and in the stored object.
 
-use super::harmony_loop_harness::{serve, token_ids, End, Served, Turn, ANSWER};
+use super::gpt_oss_loop_harness::{serve, token_ids, End, Served, Turn, ANSWER};
 
 /// The first generation calls the mock tool server's search tool, the second
 /// answers.
@@ -13,7 +13,7 @@ const SERVER_CALL: &str = "<|channel|>commentary to=functions.brave_web_search <
 const PROMPT_TOKENS: [u32; 2] = [11, 23];
 
 #[tokio::test]
-async fn harmony_mcp_usage_includes_every_model_call_in_both_modes() {
+async fn gpt_oss_mcp_usage_includes_every_model_call_in_both_modes() {
     let turns: Vec<Turn> = token_ids(&[SERVER_CALL, ANSWER])
         .into_iter()
         .zip(PROMPT_TOKENS)

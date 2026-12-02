@@ -14,6 +14,9 @@
 //! names the rule's workers is taken at once, and asks the rule of no
 //! list. A single request under a picker that takes turns is the
 //! exception: its rule is asked of its list ahead of its first decision.
+//! So is one under `passthrough`: the rule is asked on of the list in its
+//! order behind the pick it refused, as far as the last worker, which is
+//! the request's place, and no decision is made again.
 //!
 //! `--entry place_but_first`: the one call asked with a rule that refuses
 //! the first worker of each list and no other. Under a picker that takes
@@ -22,7 +25,9 @@
 //! of them is read once. What a rule that refuses one worker costs such a
 //! request is this entry's count less the `place` entry's. Under a picker
 //! that keeps no order the rule is asked of the pick, and of the list
-//! where the pick is the worker it refuses.
+//! where the pick is the worker it refuses. Under `passthrough` the pick
+//! is the list's first worker: the rule is asked of it and of the next
+//! one, which is the request's place.
 //!
 //! A single request's cell, a pair's and an encode request's take both
 //! entries. An encode request's rule is its pair's: it is asked of the

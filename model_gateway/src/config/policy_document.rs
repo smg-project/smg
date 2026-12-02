@@ -9,9 +9,9 @@
 //! this module.
 //!
 //! The table of stages is made here too (`RouterConfig::hosted_stages`),
-//! with the gateway's word that it lends its ring to the engine. The
-//! settings are asked over that table, and the document is validated over
-//! it.
+//! with the gateway's two words: that it lends its ring to the engine, and
+//! that it asks the engine by its placing calls alone. The settings are
+//! asked over that table, and the document is validated over it.
 //!
 //! The routing settings are described twice: by this crate's configuration
 //! types, which the flags, the configuration file and the bindings fill, and
@@ -285,10 +285,12 @@ impl RouterConfig {
 
     /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's word that it lends its ring
-    /// ([`StageRegistry::lending_rings`]).
+    /// one, with the gateway's two words: that it lends its ring
+    /// ([`StageRegistry::lending_rings`]), and that it asks the engine by
+    /// its placing calls alone
+    /// ([`StageRegistry::asking_by_placing_calls`]).
     ///
-    /// The word is the gateway's to say. It hands the engine the model's
+    /// The first word is the gateway's to say. It hands the engine the model's
     /// hash ring with every request whose decision places by a ring (the
     /// placement's `ModelRing`): a single request's, a pair's and three
     /// sides', a later attempt's too. A prefix ring of its document then
@@ -297,14 +299,24 @@ impl RouterConfig {
     /// block size, in a profile the lent ring places
     /// ([`StageRegistry::lending_rings`]).
     ///
+    /// The second word is the gateway's to say too. A request it asks the
+    /// engine for goes through the engine's own placing calls, in its own
+    /// process and where it asks a controller, and no maker of the
+    /// gateway's makes one. The crate sums the words those calls keep by
+    /// themselves, so this table gains no call for such a word. The sum
+    /// opens a sessions rule in a document that matches on a fact of the
+    /// request: the call reads a request's key off its own binding.
+    ///
     /// Every table this process checks a document over is made here: the
     /// start's, the one the maker of later specs keeps and the one the
     /// launcher's print reads. The routing settings are asked over the
-    /// same table, so the planner and the check read one word. The test
-    /// harness makes the table a test lends here too, as the start makes
-    /// a host's.
+    /// same table, so the planner and the check read the same words. The
+    /// test harness makes the table a test lends here too, as the start
+    /// makes a host's.
     pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
-        own.unwrap_or_else(StageRegistry::builtin).lending_rings()
+        own.unwrap_or_else(StageRegistry::builtin)
+            .lending_rings()
+            .asking_by_placing_calls()
     }
 
     /// The stock table as [`Self::hosted_stages`] makes it, built once for
