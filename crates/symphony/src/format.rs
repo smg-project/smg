@@ -1616,11 +1616,10 @@ impl Format {
     /// alone, where a generation prompt holds its anchor. No match crosses a place that no
     /// anchor the scan would take crosses, so the scan starts at such a place at or before the
     /// one found and its matches are the whole scan's. A prompt whose last anchor stands behind
-    /// more places of the anchors' one byte than the passes from its start would cost is
-    /// scanned from its start, as is one whose tail holds none of the anchors
-    /// that start with different bytes: each anchor's next occurrence is searched for again only
-    /// once the matches have passed it, so the prompt costs one pass per anchor. An anchor with
-    /// no text never matches.
+    /// more places of the anchors' one byte than the passes from its start would cost is scanned
+    /// from its start, as is one whose tail holds none of the anchors that start with different
+    /// bytes: each anchor's next occurrence is searched for again only once the matches have
+    /// passed it, so the prompt costs one pass per anchor. An anchor with no text never matches.
     fn last_anchor(&self, prompt: &str) -> Option<(usize, &Anchor)> {
         let bytes = prompt.as_bytes();
         let anchors = || self.anchors.iter().filter(|anchor| !anchor.text.is_empty());
@@ -3382,7 +3381,10 @@ mod tests {
             &["aab", "aba", "a"],
         ];
         // Frames that hold no anchor, some of characters of several bytes, and one dense in the
-        // letter most anchors start with.
+        // letter most anchors start with. Behind the long head the walk from the prompt's end
+        // reads several places of that letter before it yields: it passes the three of the one
+        // tail and finds the anchor in the text, and yields among the fourteen of the other.
+        let long = "-".repeat(1536);
         let frames = [
             ("", ""),
             ("", "-----"),
@@ -3390,6 +3392,8 @@ mod tests {
             ("｜", "｜｜｜｜"),
             ("", "｜｜｜｜｜｜｜｜｜｜｜"),
             ("a-", "-a-a-a-a-a-a-a-a-"),
+            (long.as_str(), "-a-a-a-"),
+            (long.as_str(), "-a-a-a-a-a-a-a-a-a-a-a-a-a-a-"),
         ];
         for anchors in tables {
             let format = anchors.iter().fold(
