@@ -349,8 +349,8 @@ type LinkKey = (DateTime<Utc>, String);
 /// lock ordering inversions between the maps.
 #[derive(Default)]
 struct ConversationItemInner {
-    /// All items indexed by ID
-    items: HashMap<ConversationItemId, ConversationItem>,
+    /// All items indexed by ID; shared, so a read copies an item behind the lock
+    items: HashMap<ConversationItemId, Arc<ConversationItem>>,
     /// Per-conversation sorted links: (added_at, item_id_str) -> ConversationItemId
     links: HashMap<ConversationId, BTreeMap<LinkKey, ConversationItemId>>,
     /// Per-conversation reverse index: item_id_str -> (added_at, item_id_str)
@@ -505,7 +505,7 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             .clone()
             .unwrap_or_else(|| make_item_id(&new_item.item_type));
         let created_at = Utc::now();
-        let item = ConversationItem {
+        let item = Arc::new(ConversationItem {
             id: id.clone(),
             response_id: new_item.response_id,
             item_type: new_item.item_type,
@@ -514,17 +514,26 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             status: new_item.status,
             created_at,
             tenant: new_item.tenant,
+        });
+        // The lock covers the lookup, the insert with the eviction pass of the
+        // bounds, and one reference count: the copy the caller gets is made
+        // behind it.
+        let stored = {
+            let mut store = self.inner.write();
+            // An id already stored answers its item, untouched (the contract of
+            // [`ConversationItemStorage::create_item`]); a replace rewrote it.
+            if let Some(stored) = store.items.get(&id) {
+                Arc::clone(stored)
+            } else {
+                store.items.insert(id.clone(), Arc::clone(&item));
+                store.order.push(created_at, id);
+                store.evict(&self.bounds, created_at);
+                item
+            }
         };
-        let mut store = self.inner.write();
-        // An id already stored answers its item, untouched (the contract of
-        // [`ConversationItemStorage::create_item`]); a replace rewrote it.
-        if let Some(stored) = store.items.get(&id) {
-            return Ok(stored.clone());
-        }
-        store.items.insert(id.clone(), item.clone());
-        store.order.push(created_at, id);
-        store.evict(&self.bounds, created_at);
-        Ok(item)
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        Ok(Arc::unwrap_or_clone(stored))
     }
 
     async fn link_item(
@@ -575,14 +584,16 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         };
 
         let take = params.limit;
-        let mut results: Vec<ConversationItem> = Vec::new();
+        // The lock covers the walk and one reference count an item: the copies
+        // the caller gets are made behind it, so a write does not wait for them.
+        let mut shared: Vec<Arc<ConversationItem>> = Vec::with_capacity(take.min(map.len()));
 
         use std::ops::Bound::{Excluded, Unbounded};
 
         let mut push_item = |key: &ConversationItemId| -> bool {
             if let Some(it) = store.items.get(key) {
-                results.push(it.clone());
-                if results.len() == take {
+                shared.push(Arc::clone(it));
+                if shared.len() == take {
                     return true;
                 }
             }
@@ -620,14 +631,20 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             }
         }
 
-        Ok(results)
+        drop(store);
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        Ok(shared.into_iter().map(Arc::unwrap_or_clone).collect())
     }
 
     async fn get_item(
         &self,
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<Option<ConversationItem>> {
-        Ok(self.inner.read().items.get(item_id).cloned())
+        let shared = self.inner.read().items.get(item_id).cloned();
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        Ok(shared.map(Arc::unwrap_or_clone))
     }
 
     async fn is_item_linked(
@@ -820,8 +837,9 @@ fn listed_ids_read() -> u64 {
 
 #[cfg(test)]
 thread_local! {
-    /// Whether the store's write lock was free when this thread last copied a
-    /// record it looked up: what a unit test reads of the lock a lookup holds.
+    /// Whether a store's write lock was free when this thread last copied a
+    /// record or an item it looked up: what a unit test reads of the lock a
+    /// lookup holds.
     static LOCK_FREE_AT_COPY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
