@@ -76,6 +76,25 @@ impl Engine {
         entry.map_or(0, |entry| entry.labels)
     }
 
+    /// The mask every request of `model` is held to at `phase`: that of
+    /// the binding that takes them all ([`Self::binding`]). `None` where
+    /// that binding lists no label, and where no one binding takes the
+    /// model's every request: its first asks a fact of the request, or
+    /// none names the model. `None` too at a phase the binding's plan
+    /// places no request of: a pair's phase under a single binding, the
+    /// single phase under a pair's. Under a document that holds no binding
+    /// to labels it is one read of a flag.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn labels_for(&self, model: &str, phase: Phase) -> Option<u64> {
+        if !self.holds_labels() {
+            return None;
+        }
+        let entry = self.entry(model, phase)?;
+        let plan = entry.binding.plan;
+        let placed = plan.pairs(phase) || (plan == super::Plan::Single && phase == Phase::Single);
+        (placed && entry.labels != 0).then_some(entry.labels)
+    }
+
     /// Whether a binding of the document holds its workers to labels.
     #[cfg(feature = "in-process")]
     pub(crate) fn holds_labels(&self) -> bool {
