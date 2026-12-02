@@ -521,3 +521,379 @@ fn a_keyless_request_under_a_rule_is_decided_among_the_labelled_workers() {
     // `tier=gold` stands at 0, 1 and 4.
     assert_eq!(shares(held), [4, 4, 0, 0, 4, 0]);
 }
+
+/// Two bindings that list labels and ask nothing else, under the crate's
+/// own rotation `live`: places one pick decides among the labelled
+/// workers. The requests of `zoned-*` are held to `tier=gold` and a `zone`,
+/// and those of every other model to `tier=gold`. With `sampled`, every
+/// decision is kept as a sample.
+fn turned_among_gold(sampled: bool) -> &'static InProcess {
+    let explain = if sampled {
+        r#""explain":{"sample":1},"#
+    } else {
+        ""
+    };
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,{explain}
+            "view":{{"labels":["tier=gold","zone"]}},
+            "profiles":{{"live":{{"filter":["healthy","not-overloaded","not-tried"],
+                                  "pick":"round-robin"}}}},
+            "bindings":[
+              {{"match":{{"model":"zoned-*","labels":["zone","tier=gold"]}},"profile":"live"}},
+              {{"match":{{"model":"*","labels":["tier=gold"]}},"profile":"live"}}]}}"#
+    );
+    holding(&serde_json::from_str(&text).expect("a well-formed document"))
+}
+
+/// The labelled place the engine's value of `members` finds for a single
+/// request of `model` under `engine`: the place of its binding's mask
+/// among the document's masks, where one pick among the labelled workers
+/// decides it. The short path's own word of such a place is `None`.
+fn labelled_over(engine: &'static InProcess, members: &PublishedList, model: &str) -> Option<u8> {
+    let loaded = engine.loaded();
+    let own = loaded.members_of(members.lent());
+    let spec = &loaded.document.spec;
+    let labelled = own.labelled(spec, model);
+    assert!(labelled.is_none() || own.alone(spec, model).is_none());
+    labelled.map(|(_, at)| at)
+}
+
+/// A binding that asks nothing but its labels, under the crate's own
+/// rotation, is decided by one pick among the workers that carry them: no
+/// request is made. The pick takes the next turn of the cut's rotation,
+/// which a whole decision held to those workers turns too while it keeps
+/// them all. Here a first attempt is picked, and a later attempt that
+/// tried no worker is a request made: the two take the turns of one
+/// rotation, round the three labelled workers.
+///
+/// Each place reads its own cut of the list. The word names the place of
+/// its binding's mask among the document's two, and the requests of the
+/// binding that lists a second label turn round the two workers that
+/// carry both.
+///
+/// What a host reads of a placement is the same by both roads: the
+/// profile's label, no routing key, no overlap, and nothing owed. Neither
+/// keeps a record under a document that keeps none.
+#[test]
+fn a_labelled_place_under_the_rotation_takes_one_pick_among_its_workers() {
+    use crate::engine::decision::Overlap;
+
+    let engine = turned_among_gold(false);
+    let list = six();
+    let members = PublishedList::new(Arc::clone(&list));
+    // `tier=gold` is the first of the document's masks, ascending, and
+    // the two labels together the second.
+    let labelled = |model| labelled_over(engine, &members, model);
+    assert_eq!(labelled(MODEL), Some(0));
+    assert_eq!(labelled(ZONED), Some(1));
+
+    let lists = WorkerLists::Single(members.lent());
+    let mut took = Vec::new();
+    let mut zoned = Vec::new();
+    for turn in 0..12_u8 {
+        let id = format!("turn-{turn}");
+        let request = PlaceRequest {
+            request_id: Some(id.as_str()),
+            attempt: turn % 2,
+            ..PlaceRequest::of(MODEL, lists)
+        };
+        let both = PlaceRequest {
+            attempt: turn % 2,
+            ..PlaceRequest::of(ZONED, lists)
+        };
+        zoned.push(went(&list, engine.place(&both)).0);
+        let placed = engine.place(&request).expect("a placement");
+        assert_eq!(placed.profile, "live", "{id}");
+        assert_eq!(
+            (placed.routing_key, placed.overlap),
+            (None, Overlap::NONE),
+            "{id}"
+        );
+        assert!(placed.decode.is_none() && placed.decode_profile.is_none());
+        assert!(!placed.owes_events(), "{id}");
+        assert!(engine.explained(id.as_bytes()).is_none(), "{id}");
+        let at = list
+            .iter()
+            .position(|worker| Arc::ptr_eq(worker, &placed.worker));
+        took.push(at.expect("a worker of the list"));
+    }
+    // `tier=gold` stands at 0, 1 and 4: each three turns in a row take the
+    // three, whichever road took each.
+    for turns in took.chunks(3) {
+        let turns = BTreeSet::from_iter(turns.iter().copied());
+        assert_eq!(turns, BTreeSet::from([0, 1, 4]), "{took:?}");
+    }
+    // Both labels stand at 0 and 4.
+    for turns in zoned.chunks(2) {
+        let turns = BTreeSet::from_iter(turns.iter().copied());
+        assert_eq!(turns, BTreeSet::from([0, 4]), "{zoned:?}");
+    }
+    // A host's own maker makes its request of a labelled place, as
+    // before: the pick ahead of a request's making is the placing call's
+    // alone. Its whole decision names a worker that carries the label.
+    let plain = PlaceRequest::of(MODEL, lists);
+    let handed = engine.decide_at(&Made::new(engine, &plain, &[]), Instant::now);
+    let (handed, _) = handed
+        .ok()
+        .and_then(Decided::whole)
+        .expect("a whole decision");
+    let pick = handed.decision.pick().expect("a pick");
+    let first = pick.targets.first().map(|target| target.position);
+    assert!(matches!(first, Some(0 | 1 | 4)), "{first:?}");
+}
+
+/// A turn of the cut that lands on a worker out of service is left to the
+/// pass over the cut: the workers that pass take turns by the rotation of
+/// their own set, which a request made turns among them too. One of the
+/// three labelled workers is not ready here, and no request reaches it.
+///
+/// Six picks take two turns of the cut. Two of the six land on the worker
+/// out of service, and the survivors' rotation places one on each of the
+/// other two: three each. Twelve requests, picked and made by turns, go
+/// six to each: the six made turn the survivors' rotation alone. It is one
+/// rotation: the pass and a request made, by turns, take both survivors.
+///
+/// A host's own maker's request is made in this state, as before: its
+/// order is the survivors' rotation alone.
+#[test]
+fn a_turn_that_lands_on_a_labelled_worker_out_of_service_is_passed_on() {
+    let shares = |attempts: [u8; 2], requests: u8| {
+        let engine = turned_among_gold(false);
+        let list = six();
+        list[1].set_status(WorkerStatus::NotReady);
+        let members = PublishedList::new(Arc::clone(&list));
+        let lists = WorkerLists::Single(members.lent());
+        let mut shares = [0_u32; 6];
+        for turn in 0..requests {
+            let request = PlaceRequest {
+                attempt: attempts[usize::from(turn % 2)],
+                ..PlaceRequest::of(MODEL, lists)
+            };
+            shares[went(&list, engine.place(&request)).0] += 1;
+        }
+        shares
+    };
+    // `tier=gold` stands at 0, 1 and 4, and the worker at 1 is out of
+    // service: no request lands on it, and none outside the label.
+    let (picked, mixed) = (shares([0, 0], 6), shares([0, 1], 12));
+    for shares in [picked, mixed] {
+        assert_eq!([shares[1], shares[2], shares[3], shares[5]], [0; 4]);
+    }
+    assert_eq!(picked, [3, 0, 0, 0, 3, 0]);
+    assert_eq!(mixed, [6, 0, 0, 0, 6, 0]);
+
+    // The pass behind a missed turn and a request made turn one rotation,
+    // the survivors': by turns, the two take both survivors each time.
+    let engine = turned_among_gold(false);
+    let list = six();
+    list[1].set_status(WorkerStatus::NotReady);
+    let members = PublishedList::new(Arc::clone(&list));
+    let loaded = engine.loaded();
+    let own = loaded.members_of(members.lent());
+    let spec = &loaded.document.spec;
+    let (profile, at) = own.labelled(spec, MODEL).expect("a labelled place");
+    let (cut, _) = own
+        .records(spec, &loaded.clock)
+        .cut_at(at)
+        .expect("its cut");
+    let made = PlaceRequest {
+        attempt: 1,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    for _ in 0..4 {
+        let passed = loaded.pick_held(profile, own, cut, |state| state.eligible());
+        let both = [
+            passed.expect("a survivor"),
+            went(&list, engine.place(&made)).0,
+        ];
+        assert_eq!(BTreeSet::from(both), BTreeSet::from([0, 4]));
+    }
+
+    // A host's own maker's request reads what it read before in this
+    // state: it is made, and four in a row take the survivors' rotation
+    // alone, turn for turn.
+    let plain = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+    let handed = |_| {
+        let handed = engine.decide_at(&Made::new(engine, &plain, &[]), Instant::now);
+        let (handed, _) = handed
+            .ok()
+            .and_then(Decided::whole)
+            .expect("a whole decision");
+        let pick = handed.decision.pick().expect("a pick");
+        pick.targets.first().map(|target| target.position)
+    };
+    let turns: Vec<_> = (0..4).map(handed).collect();
+    let first = BTreeSet::from_iter(turns.iter().take(2).copied());
+    assert_eq!(first, BTreeSet::from([Some(0), Some(4)]), "{turns:?}");
+    assert_eq!(turns[..2], turns[2..], "{turns:?}");
+}
+
+/// The pick leaves the made road what is the made road's. A list none of
+/// whose workers carries the labels, and one whose labelled workers are
+/// all not ready, read what a request made reads there: the document that
+/// keeps a sample makes every request, and answers the same.
+///
+/// No kept decision is a pick's. Under the document that keeps a sample, a
+/// plain request, which one pick decides under the other document, is
+/// made, as a request that states a demand is. The two records read alike
+/// in every field but the turn taken, the seed and the instant: the
+/// binding, the profile's names, the three workers the labels left, one
+/// target and no shadow. A request that states its route's rule is the
+/// made road's too.
+#[test]
+fn one_pick_of_a_labelled_place_leaves_the_made_road_its_sheds_and_its_records() {
+    let (picked, made) = (turned_among_gold(false), turned_among_gold(true));
+
+    let bare = PublishedList::new(pool(4));
+    let lists = WorkerLists::Single(bare.lent());
+    for engine in [picked, made] {
+        let shed = engine.place(&PlaceRequest::of(MODEL, lists)).err();
+        assert_eq!(shed, Some(NONE_CARRIES));
+    }
+
+    let list = six();
+    for at in [0, 1, 4] {
+        list[at].set_status(WorkerStatus::NotReady);
+    }
+    let down = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(down.lent());
+    let by_pick = picked.place(&PlaceRequest::of(MODEL, lists)).err();
+    let by_making = made.place(&PlaceRequest::of(MODEL, lists)).err();
+    assert!(by_pick.is_some(), "no labelled worker is ready");
+    assert_eq!(by_pick, by_making);
+
+    let list = six();
+    let members = PublishedList::new(Arc::clone(&list));
+    let rules = made.standing_spec().engine();
+    let kept = |id: &'static str, input_window: u32| {
+        let request = PlaceRequest {
+            request_id: Some(id),
+            demands: Demands {
+                input_window,
+                ..Demands::default()
+            },
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let (at, profile) = went(&list, made.place(&request));
+        assert!([0, 1, 4].contains(&at) && profile == "live", "{id}");
+        let record = made.explained(id.as_bytes());
+        let record = record.expect("the decision is kept");
+        let pick = record.decision.pick().expect("a pick");
+        let trace = pick.trace;
+        (
+            (record.binding, record.shadow, record.shadow_target),
+            (record.decode_shadow, record.decode_shadow_target),
+            (trace.made_under(), trace.survivors.get(), trace.generation),
+            (trace.lifted, trace.top_len, pick.targets.len()),
+            (pick.session_verdict, pick.overlap(), pick.placed_by()),
+            record.names(rules),
+        )
+    };
+    let (plain, asked) = (kept("kept-plain", 0), kept("kept-asked", 1));
+    assert_eq!(plain, asked);
+    // The binding, the document's second, and the three workers its
+    // labels left: a whole decision counted them, where a pick's record
+    // counts none.
+    assert_eq!((plain.0 .0, plain.2 .1), (Some(1), Some(3)));
+    let names = plain.5.expect("the generation's names");
+    assert_eq!(
+        (names.profile.as_str(), names.picker.as_str()),
+        ("live", "round-robin")
+    );
+
+    // A route's rule beside the labels: the call is held to the rule's
+    // workers ahead of its first ask, and the made road meets the two.
+    let refused = worker_id(list[0].as_ref());
+    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let mut shares = [0_u32; 6];
+    for _ in 0..8 {
+        shares[went(&list, picked.place(&request)).0] += 1;
+    }
+    assert_eq!(shares, [0, 4, 0, 0, 4, 0]);
+}
+
+/// What a caller of picks alone reads does not move. It is still told
+/// that the labels stand in the way: its pick would be made over every
+/// worker it hands. The document names that place, and not
+/// every single place of it is picked alone. Under another picker the
+/// short path is told nothing, and the request is made as before.
+#[test]
+fn the_labels_still_stand_in_the_way_of_a_callers_own_pick() {
+    use crate::engine::framework::{InTheWay, Place};
+
+    let engine = turned_among_gold(false);
+    let rules = engine.standing_spec().engine();
+    let place = rules.place_for(MODEL, Phase::Single);
+    assert!(
+        matches!(
+            place,
+            Place::NotAlone {
+                profile: "live",
+                in_the_way: InTheWay::Labels
+            }
+        ),
+        "{place:?}"
+    );
+    let named = rules.not_alone().expect("the labelled place is named");
+    assert_eq!(
+        (named.profile, named.in_the_way),
+        ("live", InTheWay::Labels)
+    );
+    assert!(!rules.singles_alone());
+    // The document says once whether one pick decides a labelled place of
+    // it. One that keeps a sample names the place and says no: its
+    // requests are made.
+    assert!(rules.picks_labelled() && engine.loaded().document.picks_labelled);
+    let sampled = turned_among_gold(true);
+    assert!(sampled.standing_spec().engine().picks_labelled());
+    assert!(!sampled.loaded().document.picks_labelled);
+
+    let mut drawn = PolicySpec::preset("random").expect("a built-in preset");
+    drawn.generation = 1;
+    drawn.view.labels = vec!["tier=gold".to_owned()];
+    drawn.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    let drawn = holding(&drawn);
+    let members = PublishedList::new(six());
+    assert_eq!(labelled_over(drawn, &members, MODEL), None);
+    assert!(!drawn.standing_spec().engine().picks_labelled());
+    assert!(!drawn.loaded().document.picks_labelled);
+}
+
+/// Under `passthrough` a pick its route's rule refused is asked on of the
+/// list in its order, and that walk reads no label. No labelled request
+/// reaches it. Under `passthrough` a labelled place is no pick's: its
+/// request is made, and held to the meet of its labels and its rule. Under
+/// the rotation a labelled place is one pick's, and no rule is asked on
+/// behind a rotation's pick.
+///
+/// Here the rule refuses the first two labelled workers. Every request
+/// lands on the third, past two workers that the rule takes and the labels
+/// leave out.
+#[test]
+fn a_rule_that_refuses_a_labelled_pick_is_not_asked_on_past_the_labels() {
+    let mut document = PolicySpec::preset("passthrough").expect("a built-in preset");
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    let in_order = holding(&document);
+    let list = six();
+    let members = PublishedList::new(Arc::clone(&list));
+    assert_eq!(labelled_over(in_order, &members, MODEL), None);
+
+    // `tier=gold` stands at 0, 1 and 4. The rule takes 2, 3, 4 and 5.
+    let refused = [0, 1].map(|at| worker_id(list[at].as_ref()));
+    let admits = |worker: &dyn Worker| !refused.contains(&worker_id(worker));
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    for engine in [in_order, turned_among_gold(false)] {
+        for _ in 0..8 {
+            assert_eq!(went(&list, engine.place(&request)).0, 4);
+        }
+    }
+}
