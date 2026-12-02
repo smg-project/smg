@@ -3184,9 +3184,9 @@ impl Router {
                     let stated = self.streamed_caller(&req);
                     let ask = self.ask_worker(&asking, served, &inputs, stated);
                     let asked = ask.await;
-                    // The selection states the same caller again where it
-                    // places the answer.
-                    let stated = move || stated;
+                    // The selection states the caller again where it places
+                    // the answer, under the spec in force behind the wait.
+                    let stated = || self.streamed_caller(&req);
                     self.select_asked_worker_for_model(own, asked, served, inputs, stated)
                 }
             }
