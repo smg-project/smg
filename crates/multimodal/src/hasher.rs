@@ -114,7 +114,7 @@ pub fn hash_video_with_sampling(
 /// moves the picks of [`FrameSampling::UpTo`], so its 8 bytes join the digest
 /// there. With none stated, and under every other placement, the digest is
 /// the one [`hash_video_with_sampling`] gives.
-pub(crate) fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -> String {
+pub fn hash_video_with_config(raw_bytes: &[u8], cfg: &VideoFetchConfig) -> String {
     const DEFAULT_SAMPLE_FPS: f64 = 2.0;
     let VideoFetchConfig {
         sample_fps,

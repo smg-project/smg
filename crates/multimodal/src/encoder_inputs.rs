@@ -248,7 +248,7 @@ impl EncoderInput {
     }
 
     /// Elements in all.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.shape().iter().product()
     }
 
@@ -350,7 +350,7 @@ impl EncoderInput {
     }
 
     /// The input as normalized `f32`, owned: a move for floats.
-    pub(crate) fn into_f32(self) -> ArrayD<f32> {
+    pub fn into_f32(self) -> ArrayD<f32> {
         match self {
             Self::F32(array) => array,
             other => other.as_f32().into_owned(),
@@ -1219,6 +1219,15 @@ pub enum ModelSpecificValue {
 }
 
 impl ModelSpecificValue {
+    /// Create a 1D unsigned int tensor from a vector.
+    pub fn uint_1d(data: Vec<u32>) -> Self {
+        let len = data.len();
+        Self::UintTensor {
+            data,
+            shape: vec![len],
+        }
+    }
+
     /// Create a 1D int tensor from a vector.
     pub fn int_1d(data: Vec<i64>) -> Self {
         let len = data.len();

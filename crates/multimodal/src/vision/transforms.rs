@@ -595,7 +595,7 @@ pub(crate) fn to_tensor_then_normalize_table(mean: &[f64; 3], std: &[f64; 3]) ->
 /// (`12.5 -> 12`, `13.5 -> 14`), unlike Rust's `f64::round()` which rounds
 /// half away from zero.
 #[inline]
-pub(crate) fn round_half_to_even(x: f64) -> f64 {
+pub fn round_half_to_even(x: f64) -> f64 {
     let rounded = x.round();
     // Check if we're exactly at a .5 case
     if (x - x.floor() - 0.5).abs() < 1e-9 {
@@ -4302,11 +4302,7 @@ fn trails_generic(avx2_rows: bool, grey: bool, pixels: u64) -> bool {
 
 /// The torchvision `uint8` BICUBIC resize of [`resize_bicubic_torch_aa_rgb`]
 /// for a decoded image.
-pub(crate) fn resize_bicubic_torch_aa(
-    image: &DynamicImage,
-    out_w: u32,
-    out_h: u32,
-) -> DynamicImage {
+pub fn resize_bicubic_torch_aa(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
     let (in_w, in_h, data) = rgb_bytes(image);
     let output = resize_torch_uint8_rgb(
         &data,
@@ -5198,7 +5194,7 @@ pub(crate) fn pad_to_size_pil_rgb(
 /// Stack multiple [C, H, W] tensors into [B, C, H, W].
 ///
 /// All tensors must have the same shape.
-pub(crate) fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
+pub fn stack_batch(tensors: &[Array3<f32>]) -> Result<Array4<f32>> {
     TransformError::if_empty(tensors)?;
 
     let shape = tensors[0].shape();
