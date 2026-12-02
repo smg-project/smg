@@ -233,6 +233,28 @@ consul provider has a TLS Secret.
 {{- end }}
 
 {{/*
+The root of the controller's certificate -- the name of the existing Secret
+router.grandCentralCaCert names, and empty when it names none: the router
+then dials its controller in clear. The router pod mounts the Secret's one
+key as /etc/smg/grand-central-ca/ca.crt, and smg.routerArgs passes that
+path. Refused at render: a root with no router.grandCentralAddress, which
+the gateway refuses at its start, and a Secret named with no key. The value
+is absent when an upgrade reuses the values of a release from before it.
+*/}}
+{{- define "smg.grandCentralCaSecret" -}}
+{{- $root := .Values.router.grandCentralCaCert | default dict -}}
+{{- with $root.existingSecret -}}
+{{- if not $.Values.router.grandCentralAddress -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralAddress: the root proves a controller's certificate, and the gateway refuses it with no controller's address" -}}
+{{- end -}}
+{{- if not $root.secretKey -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralCaCert.secretKey: the key of that Secret which holds the root as a PEM file" -}}
+{{- end -}}
+{{- . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Router CLI arguments -- builds the full args list from values.
 Called from the router Deployment template.
 */}}
@@ -281,6 +303,13 @@ Called from the router Deployment template.
 - "on"
 - "--grand-central-address"
 - {{ . | quote }}
+{{- end }}
+{{- /* The root of that controller's certificate, where an existing Secret
+     holds one: the file the pod mounts its key as. With none the dial to
+     the controller is plain. */}}
+{{- if include "smg.grandCentralCaSecret" . }}
+- "--grand-central-ca-cert-path"
+- "/etc/smg/grand-central-ca/ca.crt"
 {{- end }}
 {{- with .Values.router.disaggregation }}
 {{- $mode := .mode | default "" }}

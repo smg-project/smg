@@ -204,6 +204,11 @@ spec:
               mountPath: /etc/smg/consul-tls
               readOnly: true
             {{- end }}
+            {{- if include "smg.grandCentralCaSecret" . }}
+            - name: grand-central-ca
+              mountPath: /etc/smg/grand-central-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
@@ -258,6 +263,17 @@ spec:
               - key: {{ .key }}
                 path: {{ .path }}
               {{- end }}
+        {{- end }}
+        {{- /* The one key of the Secret that holds the root of the
+             controller's certificate, under the file name the router's
+             argument states. */}}
+        {{- with include "smg.grandCentralCaSecret" . }}
+        - name: grand-central-ca
+          secret:
+            secretName: {{ . }}
+            items:
+              - key: {{ $.Values.router.grandCentralCaCert.secretKey }}
+                path: ca.crt
         {{- end }}
       {{- with .Values.router.nodeSelector }}
       nodeSelector:

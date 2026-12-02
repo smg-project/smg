@@ -1185,6 +1185,100 @@ def test_the_address_names_the_service_the_chart_renders_for_the_controller():
     assert f"{service['metadata']['name']}:{port}" == CONTROLLER_ADDRESS
 
 
+# The file the router pod mounts the root of its controller's certificate as.
+CONTROLLER_ROOT = "/etc/smg/grand-central-ca/ca.crt"
+
+
+@needs_helm
+def test_a_secrets_key_is_mounted_as_the_root_of_the_controllers_certificate():
+    """``router.grandCentralCaCert`` names an existing Secret and its key:
+    the router pod mounts that one key read-only, under the file name the
+    chart passes as ``--grand-central-ca-cert-path`` behind the address. The
+    launcher reads the path as given."""
+    _, documents = render(
+        f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+        "router.grandCentralCaCert.existingSecret=controller-ca",
+        "router.grandCentralCaCert.secretKey=root.pem",
+    )
+    pod = router_pod(documents)
+    container = pod["spec"]["containers"][0]
+    args = container["args"]
+    at = args.index("--grand-central-address")
+    assert args[at : at + 4] == [
+        "--grand-central-address",
+        CONTROLLER_ADDRESS,
+        "--grand-central-ca-cert-path",
+        CONTROLLER_ROOT,
+    ]
+    assert launcher_args(args).grand_central_ca_cert_path == CONTROLLER_ROOT
+    assert named(pod["spec"]["volumes"], "grand-central-ca")["secret"] == {
+        "secretName": "controller-ca",
+        "items": [{"key": "root.pem", "path": "ca.crt"}],
+    }
+    assert named(container["volumeMounts"], "grand-central-ca") == {
+        "name": "grand-central-ca",
+        "mountPath": "/etc/smg/grand-central-ca",
+        "readOnly": True,
+    }
+
+
+@needs_helm
+def test_the_roots_key_is_ca_crt_where_none_is_named():
+    _, documents = render(
+        f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+        "router.grandCentralCaCert.existingSecret=controller-ca",
+    )
+    volume = named(router_pod(documents)["spec"]["volumes"], "grand-central-ca")
+    assert volume["secret"]["items"] == [{"key": "ca.crt", "path": "ca.crt"}]
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    "settings",
+    [
+        (),
+        ("router.grandCentralCaCert.existingSecret=",),
+        ("router.grandCentralCaCert=null",),
+    ],
+)
+def test_without_a_root_the_router_dials_its_controller_as_before(settings):
+    """No Secret, an empty name and a null value each leave the dial plain:
+    under a controller's address the router is passed no root and mounts
+    none, and the launcher keeps its own default."""
+    _, documents = render(f"router.grandCentralAddress={CONTROLLER_ADDRESS}", *settings)
+    pod = router_pod(documents)
+    container = pod["spec"]["containers"][0]
+    assert "--grand-central-ca-cert-path" not in container["args"]
+    assert launcher_args(container["args"]).grand_central_ca_cert_path is None
+    assert "grand-central-ca" not in {volume["name"] for volume in pod["spec"]["volumes"]}
+    assert "grand-central-ca" not in {mount["name"] for mount in container["volumeMounts"]}
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        (
+            ("router.grandCentralCaCert.existingSecret=controller-ca",),
+            "needs router.grandCentralAddress",
+        ),
+        (
+            (
+                f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+                "router.grandCentralCaCert.existingSecret=controller-ca",
+                "router.grandCentralCaCert.secretKey=",
+            ),
+            "needs router.grandCentralCaCert.secretKey",
+        ),
+    ],
+)
+def test_a_root_the_gateway_would_refuse_is_refused_at_render(settings, message):
+    """The gateway refuses a root with no controller's address at its start,
+    and a Secret named with no key mounts no file: the chart refuses each at
+    render, by the value's name."""
+    assert message in render_error(*settings)
+
+
 @needs_helm
 @pytest.mark.parametrize("settle", [None, 0, 5, 30])
 def test_shutdown_settle_window(settle):
