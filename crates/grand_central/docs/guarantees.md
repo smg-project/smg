@@ -103,7 +103,7 @@ This page says what a decision books and what the service refuses. It also cover
 
 ### A gateway's session
 
-- The session expects `Hello` as its first frame, with a matching principal and protocol 1 or 2 in range.
+- The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range. A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
 - A gateway can keep one current session.
 - A `Hello` veto count must match the list. A `Hello` is refused with over 4,096 vetoes listed, spent ones among them, with a veto of kind 0, or with over 8 live kinds on one worker.
 - A later veto frame ends the session where its kind is 0, or where it would stand a ninth kind on a worker or a gateway's 4,097th veto.

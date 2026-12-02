@@ -78,6 +78,9 @@ fn the_wires_row_tells_every_fact_of_the_stores_row() {
         }),
         priority: -5,
         drain_settle_secs: Some(45),
+        // The contract declares both, and no writer states either yet.
+        wire_number: 0,
+        http_version: proto::HttpVersion::Unspecified as i32,
     };
     assert_eq!(told, expected);
 }

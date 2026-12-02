@@ -392,29 +392,40 @@ async fn a_welcome_tells_the_grace_period_of_its_sessions_table() {
 /// and a range that shares none has no version to speak. A gateway
 /// that offers the older version alone is welcomed on it, by the
 /// welcome a hello of this build's own version reads but for that
-/// number.
+/// number. The version before the older one is spoken no more: a range
+/// that ends at it shares none.
 #[tokio::test]
 async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_build() {
-    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (1, 2));
+    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (2, 3));
     let ranges = [
-        (1, 1, 1),
-        (1, 2, 2),
         (2, 2, 2),
-        (2, 9, 2),
-        (0, 1, 1),
-        (0, 9, 2),
+        (2, 3, 3),
+        (3, 3, 3),
+        (3, 9, 3),
+        (0, 2, 2),
+        (1, 2, 2),
+        (0, 9, 3),
     ];
     for (min, max, chosen) in ranges {
         assert_eq!(spoken(min, max), Some(chosen), "{min} to {max}");
     }
-    for (min, max) in [(0, 0), (3, 4), (3, 1), (2, 1), (u32::MAX, u32::MAX)] {
+    let none = [
+        (0, 0),
+        (1, 1),
+        (0, 1),
+        (4, 5),
+        (4, 2),
+        (3, 2),
+        (u32::MAX, u32::MAX),
+    ];
+    for (min, max) in none {
         assert_eq!(spoken(min, max), None, "{min} to {max}");
     }
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
     let mut welcomes = Vec::new();
-    for (min, max) in [(2, 2), (1, 1), (1, 2)] {
+    for (min, max) in [(3, 3), (2, 2), (2, 3)] {
         let mut session = open(bed.addr).await;
         let mut offered = hello(GATEWAY);
         if let Some(Frame::Hello(hello)) = offered.frame.as_mut() {
@@ -430,7 +441,7 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let [own, older, both] = &welcomes[..] else {
         panic!("three welcomes");
     };
-    assert_eq!((own.protocol, older.protocol, both.protocol), (2, 1, 2));
+    assert_eq!((own.protocol, older.protocol, both.protocol), (3, 2, 3));
     let numbered = proto::Welcome {
         protocol: own.protocol,
         ..older.clone()
@@ -485,7 +496,24 @@ async fn a_stream_begins_with_a_hello_of_its_own_gateway_in_a_version_this_build
         session.status().await,
         (
             Code::FailedPrecondition,
-            "no protocol version in common: the gateway speaks 3 to 4, this controller 1 to 2"
+            "no protocol version in common: the gateway speaks 4 to 5, this controller 2 to 3"
+                .to_owned()
+        )
+    );
+
+    // The version this build spoke two numbers ago: a gateway that offers
+    // it alone upgrades before its controller.
+    let mut session = open(bed.addr).await;
+    let mut behind = hello(GATEWAY);
+    if let Some(Frame::Hello(hello)) = behind.frame.as_mut() {
+        (hello.protocol_min, hello.protocol_max) = (1, 1);
+    }
+    session.send(behind).await;
+    assert_eq!(
+        session.status().await,
+        (
+            Code::FailedPrecondition,
+            "no protocol version in common: the gateway speaks 1 to 1, this controller 2 to 3"
                 .to_owned()
         )
     );

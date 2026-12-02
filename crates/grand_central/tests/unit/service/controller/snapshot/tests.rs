@@ -341,6 +341,7 @@ fn a_requests_fields_are_read_in_the_contracts_order() {
         models: vec![String::new()],
         plain_identifiers: true,
         limit: 0,
+        session_keys: Vec::new(),
     };
     let refused = asked(request.clone()).expect_err("refused");
     assert_eq!(refused.message(), "slices: 11 names no slice");

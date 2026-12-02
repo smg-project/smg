@@ -118,8 +118,8 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .into_inner();
     let hello = Hello {
         gateway_id: "gateway-a".to_owned(),
-        protocol_min: 1,
-        protocol_max: 1,
+        protocol_min: 2,
+        protocol_max: 2,
         ..Hello::default()
     };
     frames

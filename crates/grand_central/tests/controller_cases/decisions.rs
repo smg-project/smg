@@ -101,8 +101,8 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         frames
@@ -276,8 +276,8 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         frames
@@ -500,8 +500,9 @@ async fn encoded(
 /// states nothing. Two prefills are added beside them, each on one of the
 /// two runtimes.
 ///
-/// A gateway that speaks protocol 1 alone reads a `Leader` range of 1 to
-/// 2 and is welcomed on 1. A demand its frame states is read all the same.
+/// A gateway that speaks protocol 2 alone reads a `Leader` range of 2 to
+/// 3 and is welcomed on 2: the older version this build speaks. A demand
+/// its frame states is read there as on the newer one.
 /// Every pick of a demand names workers that meet it and no other. A
 /// demand no worker meets is shed with no endpoint, under that demand's
 /// own stage. So is a demand for vision, until one more single worker's
@@ -559,14 +560,14 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         let mut operator = GrandCentralClient::connect(format!("http://{control}"))
             .await
             .expect("the listener accepts");
-        // What a peer that speaks protocol 1 alone sees of this build: a
+        // What a peer that speaks protocol 2 alone sees of this build: a
         // range that holds its number, and a Welcome on it.
         let leader = client
             .leader(LeaderRequest::default())
             .await
             .expect("Leader asks for no principal")
             .into_inner();
-        assert_eq!((leader.protocol_min, leader.protocol_max), (1, 2));
+        assert_eq!((leader.protocol_min, leader.protocol_max), (2, 3));
         let (frames, sent) = mpsc::channel(4);
         let mut session = client
             .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
@@ -575,8 +576,8 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         frames
@@ -598,8 +599,8 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         };
         assert_eq!(
             welcomed,
-            Some(1),
-            "a peer that offers 1 alone is welcomed on 1"
+            Some(2),
+            "a peer that offers 2 alone is welcomed on 2"
         );
         let (requests, sent) = mpsc::channel(4);
         let mut answers = client
@@ -1312,8 +1313,8 @@ async fn a_served_dispatch_feeds_a_registered_scorer_without_lifecycle_hooks() {
                     .send(GatewayFrame {
                         frame: Some(gateway_frame::Frame::Hello(Hello {
                             gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 1,
-                            protocol_max: 1,
+                            protocol_min: 2,
+                            protocol_max: 2,
                             ..Hello::default()
                         })),
                         ..GatewayFrame::default()
@@ -1489,8 +1490,8 @@ async fn a_frames_tenant_and_band_find_its_binding_on_a_stock_controller() {
                     .send(GatewayFrame {
                         frame: Some(gateway_frame::Frame::Hello(Hello {
                             gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 1,
-                            protocol_max: 1,
+                            protocol_min: 2,
+                            protocol_max: 2,
                             ..Hello::default()
                         })),
                         ..GatewayFrame::default()
@@ -1646,8 +1647,8 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
                 .into_inner();
             let hello = Hello {
                 gateway_id: GATEWAY.to_owned(),
-                protocol_min: 1,
-                protocol_max: 1,
+                protocol_min: 2,
+                protocol_max: 2,
                 ..Hello::default()
             };
             frames
@@ -1781,8 +1782,8 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             locality: Some(Locality {
                 zone: "zone-s".to_owned(),
                 ..Locality::default()
@@ -1906,7 +1907,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
         };
         assert_eq!(
             (row.gateway_id.as_str(), row.zone.as_str(), row.protocol),
-            (GATEWAY, "zone-s", 1),
+            (GATEWAY, "zone-s", 2),
             "{row:?}"
         );
         assert_eq!(

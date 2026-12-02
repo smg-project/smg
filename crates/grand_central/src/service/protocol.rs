@@ -20,7 +20,11 @@ pub(crate) mod told_rows;
 /// it. The rule binds from the first shipped release that carries the
 /// contract, as the contract's header says. Version 2 is the first whose
 /// frames state a request's hard demands (`DecideRequest.demands`).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Version 3 is the first whose sessions take four words the contract
+/// declares: a request's named profile and its ticket, a ticket's turn and
+/// the pages of a `Hello`. The contract's comment on each says whether a
+/// build states, tells or reads it.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The oldest protocol version this build speaks, the bottom of the same
 /// two ranges: a controller speaks its own version and the one before it,
@@ -37,3 +41,7 @@ pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
 /// `ABORTED` for other ends too, in other words.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took this one's place";
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/protocol/tests.rs"]
+mod tests;

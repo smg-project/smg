@@ -120,6 +120,10 @@ pub(crate) fn request(
         encode: None,
         named_worker: named.map(|number| number.unwrap_or(u32::MAX)),
         demands: stated_demands(constraints.demands),
+        // Declared by the contract: no frame states it yet.
+        named_profile: Vec::new(),
+        // Declared by the contract: no frame states it yet.
+        ticket: None,
     };
     (asked, facts.block_hashes.len() - held)
 }
