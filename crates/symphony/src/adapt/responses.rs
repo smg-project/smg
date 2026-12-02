@@ -1521,10 +1521,37 @@ mod tests {
             finish(FinishReason::Stop, 2),
         ];
         assert_eq!(
-            said(&output("resp_3", &ahead)),
+            said(&output("resp_4", &ahead)),
             [
                 row("call_1", "get_weather", r#"{"city":"Paris"}"#),
                 row("call_1", "get_time", ""),
+            ]
+        );
+        // One index started three times, at no place it names: the whole answer keeps the first
+        // of them, the stream the first that is still open.
+        let thrice = [
+            call(7, "get_weather"),
+            call(7, "get_time"),
+            call(7, "get_date"),
+            end(7),
+            arguments(7, r#"{"city":"Paris"}"#),
+            end(7),
+            finish(FinishReason::Stop, 3),
+        ];
+        assert_eq!(
+            said(&output("resp_5", &thrice)),
+            [
+                row("call_7", "get_weather", r#"{"city":"Paris"}"#),
+                row("call_7", "get_time", ""),
+                row("call_7", "get_date", ""),
+            ]
+        );
+        assert_eq!(
+            said(&stream("resp_5", &thrice).1.expect("an output")),
+            [
+                row("call_7", "get_weather", ""),
+                row("call_7", "get_time", r#"{"city":"Paris"}"#),
+                row("call_7", "get_date", ""),
             ]
         );
 
