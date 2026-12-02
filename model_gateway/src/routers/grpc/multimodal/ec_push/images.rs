@@ -1,22 +1,16 @@
 //! Image-only fan-out, retaining the original prompt outside image anchors.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::hash_map::Entry, sync::Arc};
 
 use smg_grpc_client::{common_proto::Modality, vllm_proto as vllm};
 use smg_worker::identity::basic::Worker;
 
 use crate::routers::grpc::{context::EncodeWorkerAssignment, proto_wrapper::ProtoGenerateRequest};
 
-/// Up to this many batched keys a merge walks the list for a tensor key: a
-/// walk of a short list costs less than a set. A longer list is read through
-/// a set built once.
-const WALKED_KEYS: usize = 32;
-
 #[cfg(test)]
 thread_local! {
-    /// The steps of the key test of a merge on this thread, a batched key
-    /// compared with a tensor key or one lookup in the set: the count a merge
-    /// case reads.
+    /// The batched keys a merge read on this thread, one step a key of the
+    /// list: the count a merge case reads.
     static KEY_TEST_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -201,29 +195,24 @@ pub(super) fn merge(
     mm.mm_hashes.clear();
     mm.mm_placeholders.clear();
     mm.model_specific_tensors.clear();
-    let batched: Option<HashSet<&str>> = (first.batched_keys.len() > WALKED_KEYS)
-        .then(|| first.batched_keys.iter().map(String::as_str).collect());
-    for (key, template) in &first.model_specific_tensors {
-        let listed = batched.as_ref().map_or_else(
-            || {
-                first.batched_keys.iter().any(|batched| {
-                    #[cfg(test)]
-                    KEY_TEST_STEPS.set(KEY_TEST_STEPS.get() + 1);
-                    batched == key
-                })
-            },
-            |batched| {
-                #[cfg(test)]
-                KEY_TEST_STEPS.set(KEY_TEST_STEPS.get() + 1);
-                batched.contains(key.as_str())
-            },
-        );
-        if !listed {
-            return None;
-        }
+    for key in &first.batched_keys {
+        #[cfg(test)]
+        KEY_TEST_STEPS.set(KEY_TEST_STEPS.get() + 1);
+        // A key the list repeats is merged once.
+        let Entry::Vacant(slot) = mm.model_specific_tensors.entry(key.clone()) else {
+            continue;
+        };
         let mut data = Vec::new();
+        let mut template = None;
         for &(batch, local, _) in &images {
-            let tensor = batch.model_specific_tensors.get(key)?;
+            let Some(tensor) = batch.model_specific_tensors.get(key) else {
+                if template.is_none() {
+                    // The list names a key that holds no tensor.
+                    break;
+                }
+                return None;
+            };
+            let template = *template.get_or_insert(tensor);
             let Some(vllm::tensor_data::Payload::Inline(bytes)) = &tensor.payload else {
                 return None;
             };
@@ -238,10 +227,17 @@ pub(super) fn merge(
             let stride = bytes.len() / rows;
             data.extend_from_slice(bytes.get(local * stride..(local + 1) * stride)?);
         }
+        let Some(template) = template else {
+            continue;
+        };
         let mut tensor = template.clone();
         tensor.shape[0] = count.try_into().ok()?;
         tensor.payload = Some(vllm::tensor_data::Payload::Inline(data.into()));
-        mm.model_specific_tensors.insert(key.clone(), tensor);
+        slot.insert(tensor);
+    }
+    // A tensor key the list does not name declines the merge.
+    if mm.model_specific_tensors.len() != first.model_specific_tensors.len() {
+        return None;
     }
     let mut expanded = Vec::new();
     let mut index = 0;
