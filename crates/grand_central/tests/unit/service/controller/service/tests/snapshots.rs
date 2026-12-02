@@ -428,6 +428,55 @@ async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     served.await.expect("the leader serves its own state");
 }
 
+/// The sessions' pins are a leader's own state too: no entry of the log
+/// carries one, and a standby's table holds none of its leader's. So a
+/// synced standby refuses a request that asks keys of the sessions slice,
+/// whole and by the slice's name, and its leader answers the same request.
+/// The request's own rule comes first there too: the slice asked with no
+/// key is refused by `session_keys`, in the leader's words.
+#[tokio::test]
+async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
+    use proto::snapshot_request::Slice;
+
+    let pair = Pair::new(true);
+    pair.follow();
+    let asking = |slices: &[Slice]| {
+        let keyed = proto::SnapshotRequest {
+            session_keys: vec![7],
+            ..snapshot(slices).into_inner()
+        };
+        from("operator-a", keyed)
+    };
+    let cases: [(&[Slice], &str); 3] = [
+        (&[Slice::Sessions], "SLICE_SESSIONS"),
+        // Beside a slice a standby serves: the request is refused whole.
+        (&[Slice::Workers, Slice::Sessions], "SLICE_SESSIONS"),
+        // Beside another slice of its leader's, in the contract's order.
+        (
+            &[Slice::Sessions, Slice::Health],
+            "SLICE_HEALTH, SLICE_SESSIONS",
+        ),
+    ];
+    for (slices, own) in cases {
+        let refused = pair.standby.get_snapshot(asking(slices));
+        let refused = refused.await.expect_err("refused");
+        let words = format!(
+            "slices: a standby does not serve its leader's own state ({own}): it serves SLICE_WORKERS, SLICE_SPEC, SLICE_KV_INDEX"
+        );
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (Code::Unavailable, words.as_str()),
+            "{slices:?}"
+        );
+        assert_eq!(holder(&refused), "10.0.0.8:30100");
+    }
+    let unkeyed = pair.standby.get_snapshot(snapshot(&[Slice::Sessions]));
+    let unkeyed = unkeyed.await.expect_err("refused");
+    assert_eq!(unkeyed.code(), Code::InvalidArgument, "{unkeyed:?}");
+    let served = pair.leader.get_snapshot(asking(&[Slice::Sessions]));
+    served.await.expect("the leader tells the sessions asked");
+}
+
 /// A synced standby reads the request's own rules first, as a leader
 /// does, and answers each in the leader's words: a request that names no
 /// slice, a slice this build does not serve, identifiers in clear, and
@@ -451,10 +500,10 @@ async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
         every.starts_with("slices: none named is every slice"),
         "{every}"
     );
-    let sessions = refused(snapshot(&[Slice::Health, Slice::Sessions])).await;
+    let plugins = refused(snapshot(&[Slice::Health, Slice::Plugins])).await;
     assert!(
-        sessions.starts_with("slices: this build does not serve SLICE_SESSIONS: "),
-        "{sessions}"
+        plugins.starts_with("slices: this build does not serve SLICE_PLUGINS: "),
+        "{plugins}"
     );
     let plain = proto::SnapshotRequest {
         plain_identifiers: true,
@@ -488,8 +537,8 @@ async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
 
 /// On the leader a snapshot is refused by its request's fields: one
 /// that names no slice, a slice this build does not serve, identifiers
-/// in clear. A leader with no spec source serves its rows, and refuses
-/// the spec slice by its name.
+/// in clear, the sessions slice with no key. A leader with no spec source
+/// serves its rows, and refuses the spec slice by its name.
 #[tokio::test]
 async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
     use proto::snapshot_request::Slice;
@@ -505,6 +554,17 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
         "{}",
         refused.message()
     );
+    let plugins = control
+        .get_snapshot(snapshot(&[Slice::Workers, Slice::Plugins]))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        (plugins.code(), plugins.message()),
+        (
+            Code::Unimplemented,
+            "slices: this build does not serve SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
+        )
+    );
     let sessions = control
         .get_snapshot(snapshot(&[Slice::Workers, Slice::Sessions]))
         .await
@@ -512,8 +572,8 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
     assert_eq!(
         (sessions.code(), sessions.message()),
         (
-            Code::Unimplemented,
-            "slices: this build does not serve SLICE_SESSIONS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
+            Code::InvalidArgument,
+            "session_keys: SLICE_SESSIONS tells where the keys asked are pinned, and none is asked"
         )
     );
     let plain = proto::SnapshotRequest {
@@ -552,6 +612,60 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
     assert_eq!(rows.spec, None);
 }
 
+/// The leader's snapshot tells where an asked session is pinned, by the
+/// session table of its store's engine: one row for the key's pin, and
+/// none for a key that table does not hold. The rows alone are told.
+#[tokio::test]
+async fn the_leader_tells_where_an_asked_session_is_pinned() {
+    use proto::snapshot_request::Slice;
+
+    use crate::{
+        document::spec::{Assignment, Recovery, RulePlaced},
+        engine::{
+            sticky_sessions::{SessionRule, SessionSides, SessionVerdict},
+            view::{Session, WorkerId},
+        },
+    };
+
+    let (_elector, _standing, control) = electing(true);
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 2,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: SessionSides::Any,
+    };
+    // A decision reads key 7, and its request is served on worker 5.
+    let store = &control.shared.store;
+    let read_at = store.micros(Instant::now());
+    store.deciding(|world| {
+        let table = world.spec().engine().sessions();
+        table.lookup(Session::from_raw(7), read_at, &rule);
+        table.dispatched(Session::from_raw(7), SessionVerdict::Pinned, WorkerId(5), 0);
+    });
+
+    let asking = proto::SnapshotRequest {
+        session_keys: vec![9, 7],
+        ..snapshot(&[Slice::Sessions]).into_inner()
+    };
+    let answer = control
+        .get_snapshot(from("operator-a", asking))
+        .await
+        .expect("the sessions")
+        .into_inner();
+    let pins: Vec<_> = answer.sessions.iter().collect();
+    let [pin] = pins.as_slice() else {
+        panic!("one row, of the key that is pinned: {pins:?}");
+    };
+    assert_eq!((pin.key, pin.worker_id, pin.dp_rank), (7, 5, 0));
+    assert!(pin.model.is_empty(), "{pin:?}");
+    assert!(pin.idle_ms < 60_000, "{pin:?}");
+    assert_eq!(answer.term, 1);
+    assert!(answer.workers.is_empty() && !answer.truncated);
+}
+
 /// One snapshot is taken at a time, and no more calls are let in than
 /// the turn has places: the call past them is told to ask again. A call
 /// refused by the lead or by its request's field takes no place.
@@ -574,11 +688,16 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
         )
     );
     // A request refused by its field is refused by it, with no place.
+    let plugins = control
+        .get_snapshot(snapshot(&[Slice::Plugins]))
+        .await
+        .expect_err("refused");
+    assert_eq!(plugins.code(), Code::Unimplemented);
     let sessions = control
         .get_snapshot(snapshot(&[Slice::Sessions]))
         .await
         .expect_err("refused");
-    assert_eq!(sessions.code(), Code::Unimplemented);
+    assert_eq!(sessions.code(), Code::InvalidArgument);
     // So is the spec slice of a controller with no spec source: the
     // source is read ahead of the turn.
     let spec = control

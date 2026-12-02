@@ -22,7 +22,7 @@ use tonic::Code;
 use super::{
     asked, gateway_name, health_row, in_turn, lease_row, records, served, stands, taken, Held,
     Readers, Rows, SnapshotQuery, WorkerRowsQuery, GATEWAYS_BYTES, LEASES_BYTES, LEASE_ROWS,
-    SLICES, SNAPSHOTS_WAITING,
+    SESSION_KEYS, SLICES, SNAPSHOTS_WAITING,
 };
 use crate::{
     address::UNPARSABLE,
@@ -53,6 +53,8 @@ use crate::{
     worker_host::{tests::stored_chain, KvTables, Members, Objects},
 };
 
+mod sessions;
+
 /// The rows slice alone: every model, no limit.
 const ROWS: SnapshotQuery = SnapshotQuery {
     workers: true,
@@ -62,6 +64,7 @@ const ROWS: SnapshotQuery = SnapshotQuery {
     spec: false,
     gateways: false,
     kv_index: false,
+    sessions: Vec::new(),
     rows: WorkerRowsQuery {
         models: Vec::new(),
         limit: usize::MAX,
@@ -194,36 +197,32 @@ fn the_table_holds_every_slice_of_the_contract_in_its_order() {
 }
 
 /// A slice this build does not serve is refused by its name, alone or
-/// beside a served one. A request that names no slice asks for every
-/// one, and is refused by the names of the two not served.
+/// beside a served one, and named once however often it is asked. A
+/// request that names no slice asks for every one, and is refused by the
+/// name of the one not served.
 #[test]
 fn a_slice_this_build_does_not_serve_is_refused_by_its_name() {
+    const SERVED: &str = "it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS";
     let unserved: Vec<Slice> = SLICES.into_iter().filter(|slice| !served(*slice)).collect();
-    assert_eq!(unserved.len(), 2);
-    for slice in unserved {
-        for request in [naming(&[slice]), naming(&[Slice::Workers, slice])] {
-            let refused = asked(request).expect_err("refused");
-            assert_eq!(refused.code(), Code::Unimplemented, "{slice:?}");
-            assert_eq!(
-                refused.message(),
-                format!(
-                    "slices: this build does not serve {}: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS",
-                    slice.as_str_name()
-                )
-            );
-        }
+    assert_eq!(unserved, [Slice::Plugins]);
+    let plugins = format!("slices: this build does not serve SLICE_PLUGINS: {SERVED}");
+    let requests = [
+        naming(&[Slice::Plugins]),
+        naming(&[Slice::Workers, Slice::Plugins]),
+        naming(&[Slice::Plugins, Slice::Spec, Slice::Plugins]),
+    ];
+    for request in requests {
+        let refused = asked(request).expect_err("refused");
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (Code::Unimplemented, plugins.as_str())
+        );
     }
-    // Two of them, in the contract's order whatever the request's.
-    let two = asked(naming(&[Slice::Plugins, Slice::Spec, Slice::Sessions])).expect_err("refused");
-    assert_eq!(
-        two.message(),
-        "slices: this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
-    );
     let every = asked(proto::SnapshotRequest::default()).expect_err("refused");
     assert_eq!(every.code(), Code::Unimplemented);
     assert_eq!(
         every.message(),
-        "slices: none named is every slice, and this build does not serve SLICE_SESSIONS, SLICE_PLUGINS: it serves SLICE_WORKERS, SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_SPEC, SLICE_KV_INDEX, SLICE_GATEWAYS"
+        format!("slices: none named is every slice, and this build does not serve SLICE_PLUGINS: {SERVED}")
     );
 }
 
@@ -333,7 +332,7 @@ fn a_snapshots_models_are_held_to_a_watchs_bounds() {
 }
 
 /// A request's fields are read in the contract's order: the slices, the
-/// models, then the identifiers.
+/// models, the identifiers, then the session keys.
 #[test]
 fn a_requests_fields_are_read_in_the_contracts_order() {
     let mut request = proto::SnapshotRequest {
@@ -341,14 +340,14 @@ fn a_requests_fields_are_read_in_the_contracts_order() {
         models: vec![String::new()],
         plain_identifiers: true,
         limit: 0,
-        session_keys: Vec::new(),
+        session_keys: vec![0],
     };
     let refused = asked(request.clone()).expect_err("refused");
     assert_eq!(refused.message(), "slices: 11 names no slice");
-    request.slices = vec![Slice::Sessions.into()];
+    request.slices = vec![Slice::Plugins.into()];
     let refused = asked(request.clone()).expect_err("refused");
     assert!(refused.message().starts_with("slices: "), "{refused:?}");
-    request.slices = vec![Slice::Workers.into()];
+    request.slices = vec![Slice::Sessions.into()];
     let refused = asked(request.clone()).expect_err("refused");
     assert!(refused.message().starts_with("models: "), "{refused:?}");
     request.models.clear();
@@ -358,6 +357,12 @@ fn a_requests_fields_are_read_in_the_contracts_order() {
         "{refused:?}"
     );
     request.plain_identifiers = false;
+    let refused = asked(request.clone()).expect_err("refused");
+    assert!(
+        refused.message().starts_with("session_keys: "),
+        "{refused:?}"
+    );
+    request.session_keys = vec![7];
     assert!(asked(request).is_ok());
 }
 
@@ -1046,6 +1051,7 @@ fn three(limit: usize) -> SnapshotQuery {
         spec: false,
         gateways: false,
         kv_index: false,
+        sessions: Vec::new(),
         rows: WorkerRowsQuery {
             models: vec!["model-a".to_owned()],
             limit,
@@ -2032,6 +2038,7 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
             spec: true,
             gateways: true,
             kv_index: false,
+            sessions: Vec::new(),
             rows: WorkerRowsQuery {
                 models: Vec::new(),
                 limit: usize::MAX,

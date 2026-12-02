@@ -522,8 +522,9 @@ impl Session {
         std::str::from_utf8(buffer).unwrap_or_default()
     }
 
-    /// A session from the scoped value a lease carries on the wire.
-    #[cfg(any(test, feature = "follower"))]
+    /// A session from the scoped value the wire carries: a lease's, and a
+    /// key a snapshot's request asks.
+    #[cfg(any(test, feature = "follower", feature = "controller"))]
     pub(crate) const fn from_raw(value: u64) -> Self {
         Self(value)
     }

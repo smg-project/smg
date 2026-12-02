@@ -389,6 +389,31 @@ fn a_keys_pins_are_read_as_they_stand_with_nothing_written() {
     assert_eq!(table.pins_at(s(3), 50), [WorkerId(0); 2]);
 }
 
+/// An operator's read tells a key's pins as a decision at that instant
+/// finds them, and how long ago a decision last read the key. It tells
+/// nothing of a key the table never read, of one that holds no pin and of
+/// one from its end on. It makes no key, renews nothing and forgets
+/// nothing.
+#[test]
+fn an_operators_read_tells_a_keys_pins_and_its_idle_time_with_nothing_written() {
+    let table = SessionTable::new(RULE.sweep_micros);
+    assert_eq!(table.told_at(s(1), 50), None);
+    assert!(table.is_empty(), "the read makes no key");
+    table.lookup(s(1), 50, &RULE);
+    assert_eq!(table.told_at(s(1), 60), None, "a key with no pin");
+    table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(7), 0);
+    table.lookup(s(1), 80, &RULE);
+    table.dispatched(s(1), SessionVerdict::Pinned, WorkerId(9), 0);
+    let held = table.held(s(1));
+    let pins = [WorkerId(9), WorkerId(7)];
+    assert_eq!(table.told_at(s(1), 80), Some((pins, 0)));
+    assert_eq!(table.told_at(s(1), 1_099), Some((pins, 1_019)));
+    assert_eq!(table.told_at(s(1), 1_100), None, "its end");
+    assert_eq!(table.told_at(s(1), u64::MAX), None);
+    assert_eq!(table.held(s(1)), held, "nothing renewed or forgotten");
+    assert_eq!(table.len(), 1);
+}
+
 /// A key past its end is forgotten at its next lookup even when no
 /// sweep ran since: the compare is the key's own, the walk only reclaims.
 #[test]

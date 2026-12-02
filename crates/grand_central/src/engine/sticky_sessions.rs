@@ -1975,6 +1975,25 @@ impl SessionTable {
         }
     }
 
+    /// What an operator's read tells of `key` at `now_micros`: the pins a
+    /// decision at that instant finds ([`Self::pins_at`]), and how long
+    /// ago a decision last read the key, in microseconds. None where the
+    /// key holds no pin there: a key the table does not hold, one past its
+    /// end, and one whose two slots are empty. Nothing is written, as at
+    /// [`Self::pins_at`]: the key's idle time is not renewed, no entry is
+    /// made and no sweep runs. One hold of the key's shard, for one lookup.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn told_at(&self, key: Session, now_micros: u64) -> Option<(SessionPins, u64)> {
+        let key = key.get();
+        let shard = self.shard(key).lock();
+        let entry = shard.get(&key)?;
+        let pinned = entry.expires_at_micros > now_micros && entry.pins != [WorkerId(0); 2];
+        pinned.then(|| {
+            let idle = now_micros.saturating_sub(entry.touched_at_micros);
+            (entry.pins, idle)
+        })
+    }
+
     /// The pins of `key` for a decision at `now_micros` that follows one of
     /// them, under one lock: a key that holds a pin and is not past its end
     /// is touched as at [`Self::lookup`]. Of any other key nothing is
