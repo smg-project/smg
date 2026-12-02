@@ -974,6 +974,13 @@ fn names_an_ask(key: &str) -> bool {
     key.contains('/')
 }
 
+/// The prompt's key of a key that names what its request asked
+/// ([`asked_key`]): what stands ahead of its slash. `None` for the key of
+/// a prompt alone.
+fn asked_prompt(key: &str) -> Option<&str> {
+    key.split_once('/').map(|(prompt, _)| prompt)
+}
+
 /// A logprob as a line states it: a number, or one of the three values JSON
 /// has no number for as the recorder writes them (`"NaN"`, `"inf"`, `"-inf"`).
 fn logprob(value: &Value) -> Option<f32> {
@@ -1081,6 +1088,10 @@ struct Store {
     /// lines in file order, served in turn and from the first again (a
     /// recorded request sent many times).
     keyed: HashMap<String, (Vec<Answer>, usize)>,
+    /// The prompts' keys of the recorded lines in `keyed` ([`asked_prompt`]),
+    /// which a miss asks ([`Store::holds_prompt`]). No key leaves `keyed`,
+    /// so none leaves this set.
+    recorded_prompts: HashSet<String>,
     /// Whether a recording was ever loaded: a recorded line, or a record
     /// file with no line beside its recorder's info file. A gRPC worker
     /// fails a request that finds nothing from then on ([`not_recorded`]).
@@ -1154,7 +1165,8 @@ impl Store {
         let count = answers.len();
         self.loaded.insert(path.to_path_buf(), count);
         for (key, answer) in answers {
-            if names_an_ask(&key) {
+            if let Some(prompt) = asked_prompt(&key) {
+                self.keep_prompt(prompt);
                 self.keyed.entry(key).or_default().0.push(answer);
                 self.recorded = true;
                 RECORDED.store(true, Ordering::Release);
@@ -1296,12 +1308,29 @@ impl Store {
         worker == ALL || self.workers.contains(worker)
     }
 
+    /// Keep `prompt`, the prompt's key of a recorded line ([`asked_prompt`]),
+    /// once however many lines the prompt has.
+    fn keep_prompt(&mut self, prompt: &str) {
+        if !self.recorded_prompts.contains(prompt) {
+            self.recorded_prompts.insert(prompt.to_string());
+        }
+    }
+
+    /// Whether a recorded line of the prompt under `key` is held, whatever
+    /// its request asked: one lookup, however many lines the store holds.
+    fn holds_prompt(&self, key: &str) -> bool {
+        #[cfg(test)]
+        HELD_KEYS_READ.with(|read| read.set(read.get() + 1));
+        self.recorded_prompts.contains(key)
+    }
+
     fn enqueue(&mut self, worker: &str, answers: Vec<Scripted>) {
         self.activate();
         for scripted in answers {
             match (scripted.key, scripted.prompt_contains) {
                 (Some(key), _) => {
-                    if names_an_ask(&key) {
+                    if let Some(prompt) = asked_prompt(&key) {
+                        self.keep_prompt(prompt);
                         self.recorded = true;
                         RECORDED.store(true, Ordering::Release);
                     }
@@ -1372,6 +1401,14 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// the lock: until then a gRPC wire does not read what a request asks.
 static RECORDED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    /// Held keys a miss read on this thread to tell whether its prompt is
+    /// recorded ([`Store::holds_prompt`]). A test reads it to pin that a
+    /// miss reads one, however many lines the store holds.
+    static HELD_KEYS_READ: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The process-wide store every worker and the admin API share.
 fn store() -> std::sync::MutexGuard<'static, Store> {
     STORE
@@ -1429,15 +1466,16 @@ pub(crate) fn recorded_fetch(call: &str) -> Option<Result<Bytes, tonic::Status>>
 /// the store holds no recording: the request goes on to the engine.
 #[cold]
 pub(crate) fn not_recorded(prompt_ids: &[u32], ask: u64) -> Option<(String, bool)> {
-    let store = store();
+    not_recorded_in(&store(), prompt_ids, ask)
+}
+
+/// [`not_recorded`] in `store`, whose lock is the caller's.
+fn not_recorded_in(store: &Store, prompt_ids: &[u32], ask: u64) -> Option<(String, bool)> {
     if !store.recorded {
         return None;
     }
     let key = script_key(prompt_ids);
-    let prompt = store.keyed.keys().any(|held| {
-        held.strip_prefix(key.as_str())
-            .is_some_and(|ask| ask.starts_with('/'))
-    });
+    let prompt = store.holds_prompt(&key);
     let why = format!(
         "mock-worker: no recorded answer under the key {}: {}",
         asked_key(&key, ask),
@@ -3043,5 +3081,53 @@ mod tests {
             .answer;
         assert_eq!(scored.logprobs, Some(vec![f32::NEG_INFINITY, -0.5]));
         assert!(parse(r#"{"output_ids": [1], "logprobs": ["-0.5"]}"#).is_err());
+    }
+
+    #[test]
+    fn a_miss_asks_the_recorded_prompts_once_however_many_lines_are_held() {
+        // One recorded line a prompt, by enqueue; then two misses on the
+        // path of production: of a prompt that is not recorded, the one
+        // that read every held key, and of a recorded prompt asked otherwise.
+        let recorded = |prompt: u32| {
+            let line = json!({
+                "input_ids": [prompt],
+                "output_ids": [1],
+                "recorded": {"asked": {"stream": true}},
+            });
+            parse(&line.to_string()).expect("a recorded line")
+        };
+        let miss = |store: &Store, prompt: u32| {
+            HELD_KEYS_READ.with(|read| read.set(0));
+            let (_, held) =
+                not_recorded_in(store, &[prompt], 7).expect("the store holds a recording");
+            (held, HELD_KEYS_READ.with(Cell::get))
+        };
+        let (mut absent, mut asked_otherwise) = (Vec::new(), Vec::new());
+        for lines in [1_u32, 10, 100] {
+            let mut store = Store::default();
+            store.enqueue(ALL, (0..lines).map(recorded).collect());
+            absent.push(miss(&store, lines));
+            asked_otherwise.push(miss(&store, 0));
+        }
+        assert_eq!(
+            absent,
+            [(false, 1); 3],
+            "recorded or not, and the held keys read, at 1, 10 and 100 lines"
+        );
+        assert_eq!(asked_otherwise, [(true, 1); 3]);
+
+        // A key written by hand with slashes of its own is told by what
+        // stands ahead of the first. The prompt held under its own key
+        // alone, which begins that key, is not recorded.
+        let mut store = Store::default();
+        store.enqueue(
+            ALL,
+            vec![
+                parse(r#"{"key": "1:70/a/b", "output_ids": [1]}"#).expect("a key with slashes"),
+                parse(r#"{"input_ids": [7], "output_ids": [1]}"#).expect("a prompt alone"),
+            ],
+        );
+        assert_eq!(miss(&store, 70), (true, 1));
+        assert_eq!(miss(&store, 7), (false, 1));
     }
 }
