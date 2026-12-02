@@ -729,8 +729,9 @@ fn merge_message_content(a: MessageContent, b: MessageContent) -> MessageContent
             a.push_str(&b);
             MessageContent::Text(a)
         }
-        // The parts `a` holds stay where they stand: each merge of a turn
-        // of many items adds its own parts and moves none of the others.
+        // Add the parts of `b` to the list `a` already holds instead of
+        // building a new list from both: the parts held move only when the
+        // list grows, not at every merge of a turn of many items.
         (a, b) => {
             let mut parts = match a {
                 MessageContent::Text(text) => vec![ContentPart::Text { text }],

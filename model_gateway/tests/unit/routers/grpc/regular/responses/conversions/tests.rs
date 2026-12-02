@@ -1354,7 +1354,7 @@ fn a_merge_keeps_what_both_sides_hold_in_their_order() {
 }
 
 /// A merge onto a content that holds parts adds the new parts behind them
-/// and leaves the held ones where they stand, however many they are.
+/// and, while the list has room, leaves the held ones where they stand.
 #[test]
 fn a_merge_leaves_the_parts_it_holds_where_they_stand() {
     fn held_at(content: &MessageContent) -> *const ContentPart {
@@ -1367,27 +1367,23 @@ fn a_merge_leaves_the_parts_it_holds_where_they_stand() {
         text: text.to_string(),
     };
 
-    let mut moved = Vec::new();
-    for merges in [512_usize, 4_096, 32_768] {
-        let mut held = Vec::with_capacity(merges + 1);
-        held.push(part("a"));
-        let mut content = MessageContent::Parts(held);
-        let mut moves = 0_usize;
-        for _ in 0..merges {
-            let before = held_at(&content);
-            content = merge_message_content(content, MessageContent::Parts(vec![part("b")]));
-            moves += usize::from(held_at(&content) != before);
-        }
-        assert!(
-            matches!(&content, MessageContent::Parts(parts) if parts.len() == merges + 1),
-            "every merge added its part"
-        );
-        moved.push(moves);
+    let merges = 32_768_usize;
+    let mut held = Vec::with_capacity(merges + 1);
+    held.push(part("a"));
+    let mut content = MessageContent::Parts(held);
+    let mut moves = 0_usize;
+    for _ in 0..merges {
+        let before = held_at(&content);
+        content = merge_message_content(content, MessageContent::Parts(vec![part("b")]));
+        moves += usize::from(held_at(&content) != before);
     }
+    assert!(
+        matches!(&content, MessageContent::Parts(parts) if parts.len() == merges + 1),
+        "every merge added its part"
+    );
     assert_eq!(
-        moved,
-        [0, 0, 0],
-        "merges that moved the parts held so far, of 512, 4096 and 32768 merges onto a content with room for them"
+        moves, 0,
+        "merges that moved the parts held so far, of 32768 merges onto a content with room for them"
     );
 }
 
