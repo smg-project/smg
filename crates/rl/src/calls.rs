@@ -70,6 +70,35 @@ fn search_step() {
 pub(crate) fn route_answer(replies: &[RankReply]) -> (u16, Value) {
     let success = replies.iter().all(|reply| reply.success);
     let mut messages: Vec<&str> = Vec::new();
+    if replies.len() <= WALKED_MESSAGES {
+        // So few replies never need the set: each walks the kept messages.
+        for reply in replies.iter().filter(|reply| success || !reply.success) {
+            let message = reply.message.as_str();
+            if !message.is_empty()
+                && !messages
+                    .iter()
+                    .inspect(|_| search_step())
+                    .any(|earlier| *earlier == message)
+            {
+                messages.push(message);
+            }
+        }
+    } else {
+        keep_bounded(&mut messages, replies, success);
+    }
+    let status = if success { 200 } else { 400 };
+    (
+        status,
+        json!({"success": success, "message": messages.join("; ")}),
+    )
+}
+
+/// The distinct messages of more replies than `WALKED_MESSAGES`, in the order
+/// of the ranks: searched by a walk while fewer than `WALKED_MESSAGES` are
+/// kept, in a set of the kept messages from there. Out of line, so that an
+/// answer of few replies pays nothing for the set.
+#[inline(never)]
+fn keep_bounded<'a>(messages: &mut Vec<&'a str>, replies: &'a [RankReply], success: bool) {
     // The kept messages as a set, made when the list is `WALKED_MESSAGES` long.
     let mut kept: Option<HashSet<&str>> = None;
     for reply in replies.iter().filter(|reply| success || !reply.success) {
@@ -97,11 +126,6 @@ pub(crate) fn route_answer(replies: &[RankReply]) -> (u16, Value) {
             messages.push(message);
         }
     }
-    let status = if success { 200 } else { 400 };
-    (
-        status,
-        json!({"success": success, "message": messages.join("; ")}),
-    )
 }
 
 #[cfg(test)]
