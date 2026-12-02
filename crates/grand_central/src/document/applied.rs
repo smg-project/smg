@@ -550,6 +550,25 @@ impl AppliedSpec {
         usize::try_from(self.max_block_hashes).unwrap_or(usize::MAX)
     }
 
+    /// The document's `view.boundaries` that lie past the blocks a request
+    /// is hashed to, ascending, as the view states them. A boundary is past
+    /// where its count of blocks at the document's block size is over
+    /// [`Self::max_block_hashes`]. A block size of 0 counts as 1.
+    ///
+    /// It reads no index entry: its caller asks where a hash entry stands.
+    /// The boundaries are kept in an `in-process` build alone.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn boundaries_past_hashes(&self) -> Vec<u32> {
+        let block = self.block_size().max(1);
+        let most = u32::try_from(self.max_block_hashes()).unwrap_or(u32::MAX);
+        self.boundaries()
+            .iter()
+            .copied()
+            .filter(|boundary| boundary / block > most)
+            .collect()
+    }
+
     /// How many of a request's prefix block hashes a decision under this
     /// generation reads, for a request counted in `kind` by blocks of
     /// `block_size`, `0` for the view's size. The generation's depth is in

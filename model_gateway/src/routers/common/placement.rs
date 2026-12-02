@@ -26,9 +26,9 @@ pub(crate) use smg_grand_central::tracking::{
 };
 use smg_grand_central::{
     engine::{
-        DecisionEngine, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, PairAdmission,
-        PairLists, PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced, WorkerLists,
-        BINDING, TARGET_WORKER,
+        EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, PairAdmission, PairLists,
+        PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced, WorkerLists, BINDING,
+        TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -463,28 +463,10 @@ enum ModelRing<'a> {
 }
 
 impl<'a> ModelRing<'a> {
-    /// Whether some decision of one of `phases` places by a ring under the
-    /// document in force
-    /// ([`needs_for_phase`](smg_grand_central::engine::Engine::needs_for_phase)).
-    /// A request names the phases it is decided in: a ring that another
-    /// phase's profile alone walks is not read for it, as the encode side's
-    /// is not for a pair. The whole document's word is read first: where no
-    /// profile places by a ring it is the one read, and no phase is asked.
-    /// Each is one word, read with no counted reference of the document.
-    fn walked_in(engine: &InProcess, phases: &[Phase]) -> bool {
-        engine.with_spec(|spec| {
-            if !spec.needs().ring {
-                return false;
-            }
-            let engine = spec.engine();
-            phases
-                .iter()
-                .any(|&phase| engine.needs_for_phase(phase).ring)
-        })
-    }
-
     /// The ring for a request of `model_id` decided in `phases`, whose list
-    /// is read from `generation`.
+    /// is read from `generation`. No ring is read where no decision of one
+    /// of `phases` places by one under the document in force
+    /// ([`InProcess::needs_ring`]).
     fn of(
         engine: &InProcess,
         policies: &PolicyRegistry,
@@ -492,7 +474,7 @@ impl<'a> ModelRing<'a> {
         generation: &'a ModelWorkerSnapshot,
         phases: &[Phase],
     ) -> Self {
-        if !Self::walked_in(engine, phases) {
+        if !engine.needs_ring(phases) {
             return Self::Unread;
         }
         match generation.hash_ring() {
@@ -511,7 +493,7 @@ impl<'a> ModelRing<'a> {
         model_id: &str,
         phases: &[Phase],
     ) -> Self {
-        if !Self::walked_in(engine, phases) {
+        if !engine.needs_ring(phases) {
             return Self::Unread;
         }
         Self::standing(policies.hash_ring(registry, model_id))
