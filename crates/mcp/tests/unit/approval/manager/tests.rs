@@ -141,3 +141,67 @@ fn test_evict_expired() {
     manager.evict_expired();
     assert_eq!(manager.pending_count(), 0);
 }
+
+/// With pending approvals that nobody decides and none of them expired, an
+/// eviction reads one head of the creation queue at either size, and every
+/// approval stays.
+#[tokio::test]
+async fn eviction_reads_one_head_at_either_size() {
+    let tenant = TenantContext::new("test");
+    let hints = ToolAnnotations::new();
+    for pending in [64_usize, 512] {
+        let manager = test_manager();
+        let mut held = Vec::with_capacity(pending);
+        for i in 0..pending {
+            let elicitation = format!("elicit-{i}");
+            let mut params = approval_params("tool", "Allow?", &hints, &tenant);
+            params.elicitation_id = &elicitation;
+            held.push(
+                manager
+                    .handle_approval(ApprovalMode::Interactive, params)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(manager.evict_expired_heads(), 1, "{pending} pending");
+        assert_eq!(manager.pending_count(), pending);
+        assert_eq!(held.len(), pending);
+    }
+}
+
+/// A decided approval leaves the creation queue at the next eviction, and
+/// an expired one leaves the pending map and the queue there.
+#[tokio::test]
+async fn decided_and_expired_approvals_leave_the_queue() {
+    let tenant = TenantContext::new("test");
+    let hints = ToolAnnotations::new();
+    for timeout in [DEFAULT_APPROVAL_TIMEOUT, Duration::ZERO] {
+        let manager = test_manager().with_timeout(timeout);
+        let mut held = Vec::with_capacity(64);
+        for i in 0..64 {
+            let elicitation = format!("elicit-{i}");
+            let mut params = approval_params("tool", "Allow?", &hints, &tenant);
+            params.elicitation_id = &elicitation;
+            held.push(
+                manager
+                    .handle_approval(ApprovalMode::Interactive, params)
+                    .await
+                    .unwrap(),
+            );
+            if timeout != Duration::ZERO {
+                manager
+                    .resolve("req-1", "server", &elicitation, true, None, &tenant)
+                    .await
+                    .unwrap();
+            }
+        }
+        manager.evict_expired();
+        assert_eq!(manager.pending_count(), 0, "timeout {timeout:?}");
+        assert_eq!(
+            manager.creation_order.lock().len(),
+            0,
+            "timeout {timeout:?}"
+        );
+        assert_eq!(held.len(), 64);
+    }
+}
