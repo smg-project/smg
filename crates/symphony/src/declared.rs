@@ -112,27 +112,23 @@ impl Declared {
     /// property may be named `item` too, so the schema's shape decides, not the segment). Nothing
     /// when the path leads nowhere in the schema.
     pub(crate) fn kind_at(&self, function: &str, path: &[&str]) -> Option<Kind> {
-        let (root, schema) = self.schema_at(function, path)?;
-        Kind::of(root, schema)
-    }
-
-    /// Whether `function` declares a value at `path` below its parameters, whatever its kind,
-    /// read as [`Self::kind_at`] reads a path: a parameter, or a property of an object inside
-    /// one.
-    pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
-        self.schema_at(function, path).is_some()
-    }
-
-    /// The schema `function` declares at `path` below its parameters, with the parameters'
-    /// root its `$ref`s point into, walked as [`Self::kind_at`] says.
-    #[inline]
-    fn schema_at(&self, function: &str, path: &[&str]) -> Option<(&Value, &Value)> {
         let root = self.schema(function)?;
         let mut schema = root;
         for segment in path {
             schema = below(root, schema, segment)?;
         }
-        Some((root, schema))
+        Kind::of(root, schema)
+    }
+
+    /// Whether `function` declares a value at `path` below its parameters, whatever its kind,
+    /// read as [`Self::kind_at`] reads a path: a parameter, or a property of an object inside
+    /// one. Its own fold, so `kind_at`, asked at every element, stays as it is.
+    pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
+        self.schema(function).is_some_and(|root| {
+            path.iter()
+                .try_fold(root, |schema, segment| below(root, schema, segment))
+                .is_some()
+        })
     }
 }
 
