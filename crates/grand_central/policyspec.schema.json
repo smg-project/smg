@@ -1339,7 +1339,7 @@
           },
           "maxItems": 4
         },
-        "max_wait_ms": {
+        "queue_timeout_ms": {
           "description": "The longest a ticket waits, from its request's first decision, in\nmilliseconds: from 1 to 3599999. An admission that leaves it out is\nrefused.",
           "type": [
             "integer",
@@ -1349,7 +1349,7 @@
           "minimum": 1,
           "maximum": 3599999
         },
-        "max_held": {
+        "queue_size": {
           "description": "The most tickets the admission holds in one host: from 1 to 65535.\nAn admission that leaves it out is refused.",
           "type": [
             "integer",

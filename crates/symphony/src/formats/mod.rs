@@ -57,6 +57,7 @@ pub mod sarashina;
 pub mod seed_oss;
 pub mod steptml;
 pub mod xlam;
+pub mod zaya;
 
 pub use command::command;
 pub use deepseek_v3::deepseek_v3;
@@ -102,6 +103,7 @@ pub use sarashina::sarashina;
 pub use seed_oss::seed_oss;
 pub use steptml::steptml;
 pub use xlam::xlam;
+pub use zaya::zaya;
 
 /// The parts of its chat template's layout a registry table that thinks carries: the thought
 /// closed by `close`, `after` written after the close before the content or the first call

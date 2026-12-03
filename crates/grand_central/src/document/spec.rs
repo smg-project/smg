@@ -1580,12 +1580,12 @@ pub struct Admission {
     /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS))]
-    pub max_wait_ms: Option<u32>,
+    pub queue_timeout_ms: Option<u32>,
     /// The most tickets the admission holds in one host: from 1 to 65535.
     /// An admission that leaves it out is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1))]
-    pub max_held: Option<u16>,
+    pub queue_size: Option<u16>,
     /// The range a refusal's retry hint is drawn from, in seconds: `min`
     /// and `max`, each from 1 to 65535, `min` at or under `max`. An
     /// admission that leaves it out is refused.

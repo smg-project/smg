@@ -260,8 +260,8 @@ An *admission* is a hold that bindings name. `admissions` lists up to 16 of them
 | `mode` | `log-only` judges and counts. `enforce` also holds. | `log-only` |
 | `priority` | The priority bands the admission may hold, from `min` to `max`. Write one bound or both. | `{ max: -1 }` |
 | `lines` | The pressure lines, from 1 to 4. | Required |
-| `max_wait_ms` | The longest a held request waits, from 1 to 3599999. | Required |
-| `max_held` | The most requests the admission holds in one host, from 1 to 65535. | Required |
+| `queue_timeout_ms` | The longest a held request waits, from 1 to 3599999. | Required |
+| `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
 | `share` | The part of a line's room one host may use: above 0, at most 1. | `1` |
 | `limits` | Reserved. A list with an entry is refused, and an empty list reads as left out. | Unset |
@@ -301,8 +301,8 @@ admissions:
     lines:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
-    max_wait_ms: 60000
-    max_held: 500
+    queue_timeout_ms: 60000
+    queue_size: 500
     retry_after_s: { min: 10, max: 30 }
 bindings:
   - match: { model: "*" }
@@ -330,8 +330,8 @@ admissions:
     lines:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
-    max_wait_ms: 60000
-    max_held: 500
+    queue_timeout_ms: 60000
+    queue_size: 500
     retry_after_s: { min: 10, max: 30 }
 bindings:
   - match: { model: "*" }
@@ -489,7 +489,7 @@ Six limits stand.
 - The gateway reads a caller only where the spec reads it. A plugin sees a tenant's fingerprint under a spec with a `match.tenant` or a canary by `tenants`. It sees a band under one with a `match.priority`. Under any other spec it sees neither.
 - A request of a route that resolves no tenant states no caller, as a deep health probe does. It is of no tenant and in band 0.
 - A realtime session's set-up states no caller yet. It is of no tenant and in band 0, so a binding that matches by a tenant or a higher band does not take it. Give its model a binding that takes such a request, or the set-up is refused.
-- An encode request states no caller yet. Neither does a token count on the HTTP pair router, which takes one prefill worker. Each is of no tenant and in band 0.
+- An encode request states no caller yet. Neither does a token count on the HTTP pair router, which takes one prefill worker. Each is of no tenant and in band 0. So a binding under `epd` takes neither field yet: [the refusals](#a-pair-beside-a-match-on-the-request).
 - If the scheduler fails to start, the gateway admits by its plain limit. A request's band is still its header's class under its tenant's `max_class`.
 
 ### What a match on the request changes
@@ -503,7 +503,6 @@ In this build a spec that states one of the four is refused where it also holds 
 
 | Beside the field | The refusal names |
 |---|---|
-| A binding under `epd`. | `bindings[N].plan` |
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
 | A binding with `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
@@ -535,7 +534,7 @@ A binding of such a spec can state a `sessions` rule in a host whose catalog say
 
 ### A pair beside a match on the request
 
-A binding under `pd-pair` can state any of the four request fields, where the engine runs in its host's own process. `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
+A binding under `pd-pair` can state any of the four request fields, where the engine runs in its host's own process. `match.tenant` and `match.priority` need a host that states the fact, as under `single`. A binding under `epd` can state `match.prompt_tokens` or `match.header` there.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -563,23 +562,28 @@ bindings:
 Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `long`. Every other `chat-` pair picks its prefill by `short`. Both pick their decode by `decode`.
 
 - Each of a pair's decisions is made under the first binding that takes its request: the first one, and a decode picked after its prefill.
-- The bindings that can take one model's requests state the same plan. Under `pd-pair` they also name the same `profiles.decode`, state the same `overload` block and list the same `match.labels`.
-- So such bindings differ in what `match` asks of a request, in `profiles.prefill` and in `sessions` alone. No fact of a request chooses its decode profile or its labels yet.
+- So is the decision of a request with encode items under `epd`. That binding's `profiles.encode` places each item, and its pair is picked under it.
+- The bindings that can take one model's requests state the same plan. Under `pd-pair` and `epd` they also name the same `profiles.decode`, state the same `overload` block and list the same `match.labels`. Under `epd` they name the same `profiles.encode` too.
+- So such bindings differ in what `match` asks of a request, in `profiles.prefill` and in `sessions` alone. No fact of a request chooses its decode profile, its encode profile or its labels yet.
 - A decode picked after its prefill runs that one decode profile, whatever size its call states. Where no binding takes the request its call states, the first binding that names the model decides it.
+- An SMG gateway states an encode request's prompt size and headers, and no caller. So a binding under `epd` matches on those two there.
 
 In this build such a spec is refused where it holds one of these:
 
 | What the spec holds | The refusal names |
 |---|---|
-| A `pd-pair` binding, in the standalone service. | `bindings[N].plan` |
-| A `pd-pair` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill` or `bindings[N].profiles.decode` |
-| A `pd-pair` binding that says `override: allowed`. | `bindings[N].override` |
-| A `pd-pair` binding with a `canary`, in any host. | `bindings[N].canary` |
+| A `pd-pair` or `epd` binding, in the standalone service. | `bindings[N].plan` |
+| An `epd` binding that states `match.tenant` or `match.priority`. | `bindings[N].match.tenant` or `bindings[N].match.priority` |
+| A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
+| A `pd-pair` or `epd` binding that says `override: allowed`. | `bindings[N].override` |
+| An `epd` binding with `sessions`, in any host. | `bindings[N].sessions` |
+| A `pd-pair` binding with a `canary`, in any host. An `epd` binding takes no canary in any spec. | `bindings[N].canary` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
-| Two such `pd-pair` bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
-| Two such `pd-pair` bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
+| Two such bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
+| Two such `epd` bindings with two encode profiles. | `bindings[N].profiles.encode`, the later binding's |
+| Two such bindings with two `overload` blocks. | `bindings[N].overload`, the later binding's |
 
-The last three refusals also name the earlier binding, the one the field differs from.
+The last four refusals also name the earlier binding, the one the field differs from.
 
 ### The workers' labels
 

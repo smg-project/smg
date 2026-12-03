@@ -54,8 +54,8 @@ use std::ops::Range;
 
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed, reason_of,
-    run_profile, shed, Buffers, ClassBits, Engine, PairPools, PairSide, PairTable, Plan, Profile,
-    Scratch, Set, ShedOver,
+    run_profile, shed, AllVetoed, Buffers, ClassBits, Engine, PairPools, PairSide, PairTable, Plan,
+    Profile, Scratch, Set, ShedOver,
 };
 use crate::{
     engine::{
@@ -1383,13 +1383,18 @@ impl Engine {
         };
         // The prefill's lookup names the plan: a binding of another plan
         // declines, as a pair decision under a single binding is declined.
+        // The lookup is by the request's own facts where a binding asks
+        // one, as the pair's is below ([`Self::decide_pair`]): one binding
+        // names the encode profile and both sides of the pair. Its word
+        // for a pool the overload veto empties is kept from the same
+        // lookup, for the encoders below.
         let epd = self
-            .binding(facts.model, Phase::Prefill)
-            .and_then(|binding| match binding.plan {
-                Plan::Epd { encode } => Some(encode),
+            .entry_of(facts, Phase::Prefill)
+            .and_then(|entry| match entry.binding.plan {
+                Plan::Epd { encode } => Some((encode, entry.vetoed)),
                 Plan::Single | Plan::PdPair => None,
             });
-        let Some(index) = epd else {
+        let Some((index, vetoed)) = epd else {
             return turned_away(ShedReason::PolicyDeclined, BINDING, unbound);
         };
         let Some(profile) = self.profiles.get(usize::from(index)) else {
@@ -1539,9 +1544,10 @@ impl Engine {
                 };
                 // Encoders the overload veto left none of are a saturated
                 // fleet where the binding sheds a pool the veto empties, and
-                // the shed says so. The binding's word is read here alone,
-                // off every decision that places an item.
-                if !self.steers_all_vetoed(facts.model) {
+                // the shed says so. The word is the one the pass's lookup
+                // kept: that of the binding the request takes, which names
+                // the encode profile too.
+                if vetoed != AllVetoed::Steer {
                     // The pair is not decided, and the decision says so to
                     // its caller.
                     scratch.shed_over = Some(ShedOver::Encoders);

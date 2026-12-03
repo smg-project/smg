@@ -551,6 +551,7 @@ fn backend_name(client: &BackendClient) -> &'static str {
 
 /// Bounded handoff budget for E encode, P layout export, and D admission; once D is
 /// submitted, total decode duration (streaming or buffered) follows `--grpc-request-timeout-secs`.
+/// Grand Central's `tracking::lease::REMEMBERED_FOR` follows this budget: raise the two together.
 const PREPARED_INPUT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Maximum total media reference bytes accepted ahead of encoder dispatch (256 MiB encoder

@@ -177,6 +177,44 @@ fn the_controllers_address_reaches_the_router_configuration() {
     );
 }
 
+/// `--grand-central-ca-cert-path` reaches the router configuration as it
+/// was typed, and a line without it names no root: the dial to the
+/// controller stays plain. The binary reads no file here: the gateway's
+/// start does. It refuses the root on a line that names no controller,
+/// under the root's own field.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_root_of_the_controllers_dial_reaches_the_router_configuration() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+        "--grand-central-ca-cert-path",
+        "/etc/smg/controller/ca.crt",
+    ];
+    let config = router_config(&line(&under)).expect("the binary takes the line");
+    assert_eq!(
+        config.grand_central_ca_cert_path.as_deref(),
+        Some("/etc/smg/controller/ca.crt")
+    );
+    let config = router_config(&line(&under[..4])).expect("the binary takes the line");
+    assert_eq!(config.grand_central_ca_cert_path, None);
+
+    let alone = [&under[..2], &under[4..]].concat();
+    let alone = router_config(&line(&alone)).expect_err("a root and no controller");
+    assert!(
+        alone.contains("grand_central_ca_cert_path") && alone.contains("--grand-central-address"),
+        "{alone}"
+    );
+}
+
 /// A line that states the address and none of the settings the address's
 /// warning watches is warned of nothing: the command line's own default of
 /// each watched setting is the configuration's. The warning compares with
@@ -623,6 +661,17 @@ const ROUTING_FLAGS: &[Row] = &[
         &["--grand-central", "on"],
         &["controller:30100"],
         "it names the controller that supplies the workers and moves none of the document",
+    ),
+    kept(
+        "grand-central-ca-cert-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+        ],
+        &["/etc/smg/controller/ca.crt"],
+        "it names the root that proves the controller's certificate and moves none of the document",
     ),
     kept(
         "print-policy-spec",

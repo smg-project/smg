@@ -141,6 +141,7 @@ const PLAIN: &[&str] = &[
     "grand_central",
     "policy_spec_path",
     "grand_central_address",
+    "grand_central_ca_cert_path",
 ];
 
 /// The fields `redacted` rewrites before they leave, as the classification

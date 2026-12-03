@@ -1393,3 +1393,14 @@ templates write a call. This checkpoint's template writes the object compact and
 (`<ctrl3>{"name":NAME,"arguments":{…}}<ctrl4>`), and the table's layout says so: its call writes
 the header `{"name":NAME,"arguments":` and the trailer `}`, and the tag takes both. The table
 reads both spellings the same; its unit tests hold the tag and a turn in the template's spelling.
+
+## ZAYA1 (`zaya`)
+
+The turn is Qwen 3.5's under the tagged syntax: a thought between `<think>` and `</think>`, and
+each tool call in the tags `<function=NAME>` and `<parameter=KEY>`, each value on a line of its
+own. Where Qwen writes `<tool_call>` and `</tool_call>` around a call, the family writes
+`<zyphra_tool_call>` and `</zyphra_tool_call>`, and Qwen's own markers are text to it.
+
+The table is `qwen3`'s under the tagged syntax with those two markers in place of Qwen's, built
+by the same function, so everything else reads and writes as under `qwen3`. The checkpoints'
+template ends the generation prompt inside an open thought, as Qwen 3.5's does.

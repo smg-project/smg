@@ -105,16 +105,12 @@ pub(in crate::engine) struct InForce {
     /// the document, which keeps no sample
     /// ([`Engine::owes_sends_alone`](crate::engine::Engine::owes_sends_alone)),
     /// read once, here. A request decided with none made is then issued no
-    /// lease ([`super::single::issued_bare`]): its placement owes its send,
-    /// which each count takes as it takes a lease's dispatch
+    /// lease ([`super::single::issued_bare`]), and neither is a single
+    /// request the engine's own call made ([`super::single::unleased`]):
+    /// its placement owes its send, which each count takes as it takes a
+    /// lease's dispatch
     /// ([`Placement::sent`](crate::tracking::Placement::sent)).
     pub(super) owes_sends_alone: bool,
-    /// Whether a single request the engine's own call made is issued no
-    /// lease either ([`super::single::unleased`]): the word above, under a
-    /// document none of whose counts credits a send's remainder
-    /// ([`Engine::owes_made_sends`](crate::engine::Engine::owes_made_sends)),
-    /// read once, here.
-    pub(super) owes_made_sends: bool,
     /// What the one call for a request asks first for a single request over
     /// a list ([`SingleFirst`]), read once, here: that call tests this word
     /// and no other of the document ahead of its first ask.
@@ -366,7 +362,6 @@ impl InForce {
             && !hears.contains(EventKind::Issued);
         let leases_or_samples = hears.intersects(EventSet::LEASE) || samples;
         let owes_sends_alone = engine.owes_sends_alone();
-        let owes_made_sends = engine.owes_made_sends();
         let single_first = if spec.names_target() {
             SingleFirst::Target
         } else if !leases_or_samples && engine.singles_alone() {
@@ -381,7 +376,6 @@ impl InForce {
             hears_beside_table,
             leases_or_samples,
             owes_sends_alone,
-            owes_made_sends,
             single_first,
             labels: labels::of(&spec),
             signals: needs.signal_cells,

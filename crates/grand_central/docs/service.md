@@ -305,9 +305,13 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A gRPC pair's later decode is not asked again. Behind the prefill's answer the gRPC route sends the decode the first answer named.
 - A pair is asked under the request's own id, the body's `rid`, and so is a decode asked again. The gateway's own engine is stated the same id where it decides the pair. So a spec that reads `rid: true` keys a pair as it keys a single request.
 - A pair's ask states the caller as a single request's does, in the same two fields. The service takes no pair plan in a spec that matches on the request, so no binding there reads them for a pair.
+- Its gRPC encode stage asks the service for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait. It asks ahead of the stage's prefill admission, as the pair router does.
+- An encode request's ask states no caller. Every host refuses an `epd` binding that matches by a tenant or a priority, so no binding would read one.
+- A shed or a queue of the service is that request's answer. Where the gateway's own engine decides the request and places nobody, the stage may ask that engine once more. The service is asked once a request.
+- An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it and is not asked. Nor is one that names its worker. A retry selects its pair alone, and the gateway's own engine decides it.
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
-- An encode request is not asked yet. The gateway's own engine decides it. So it does the pair of the pair router's deep health probe.
+- An encode request with no item is not asked: it is its pair alone, and the gateway's own engine decides it. So it does the pair of the pair router's deep health probe.
 - The pair router's token count is not asked. It is a single request over the prefill workers. A `Decide` frame names no worker list, and the service would read the model's `single` workers for it. The gateway's own engine places it, and the service holds no lease of it.
 - On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring. The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
 - A realtime session's set-up is not asked either. The gateway's own engine places it as a `single` request of its model. The service holds no lease of it and counts no send of it.
@@ -324,7 +328,10 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Under such a spec the service holds a request the gateway asks it for to the labels. The gateway's own engine holds one it decides itself.
 - A push that changes a model's `index` entry lets go of that model's trees of the old size or cadence. The model starts from an empty tree. Another model that keeps the old numbers keeps its trees.
 - A pushed spec can set `explain.sample`, and clear it. The gateway restates a request's id while the spec in force keeps a sample, so a kept decision stands under the id the response shows. While the spec keeps none, a client's own `x-smg-request-id` stays as it came.
-- Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
+- Its dial is plain by default. Start the service without `--tls-cert` for it, and name the gateway listener in `--identity-as-told`.
+- With `--grand-central-ca-cert-path` its dial is TLS and never plain. The flag names the PEM file of the root that proves the service's certificate. The gateway trusts that root alone and holds the certificate to the address's host.
+- For such a gateway start the service with `--tls-cert` and `--tls-key`, and name the gateway listener in `--identity-as-told` still: the gateway presents no certificate of its own.
+- The gateway's start reads the root file as its dial does. A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start. A certificate that does not parse is passed over beside one that does.
 - A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`. A request such a worker does not answer inside the request timeout ends in 504.
 - A worker of the list takes the gateway's own breaker settings, as a worker it registers does: `--cb-failure-threshold`, `--cb-success-threshold`, `--cb-timeout-duration-secs`, `--cb-window-duration-secs` and `--disable-circuit-breaker`. With none stated, 10 failures in a row open its breaker for 60 seconds.

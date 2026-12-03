@@ -33,11 +33,22 @@ use crate::{
 /// (MiMo) without the thought layout, whose two newlines after the close that template does not
 /// write, and with nothing between two calls, as that template writes them.
 pub fn qwen3(syntax: CallSyntax) -> Format {
-    let format = Format::new("qwen3")
+    under_call_markers("qwen3", "<tool_call>", "</tool_call>", syntax)
+}
+
+/// The table of [`qwen3()`] under a name and a pair of call markers of its own: what a family
+/// takes that writes Qwen3's turn between other call markers ([`zaya()`](super::zaya())).
+pub(super) fn under_call_markers(
+    name: &str,
+    call_open: &str,
+    call_close: &str,
+    syntax: CallSyntax,
+) -> Format {
+    let format = Format::new(name)
         .terminal("think_open", "<think>")
         .terminal("think_close", "</think>")
-        .terminal("call_open", "<tool_call>")
-        .terminal("call_close", "</tool_call>")
+        .terminal("call_open", call_open)
+        .terminal("call_close", call_close)
         .state("content", Emits::Content)
         .state("reasoning", Emits::Reasoning)
         .state("calls", Emits::Arguments)

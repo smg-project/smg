@@ -710,6 +710,12 @@ pub struct RouterConfig {
     /// Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_address: Option<String>,
+    /// The PEM file of the root that proves that controller's certificate.
+    /// With it the gateway dials its controller under TLS and trusts that
+    /// root alone. With none the dial is plain. Requires
+    /// `grand_central_address`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_ca_cert_path: Option<String>,
 }
 
 /// Capacity threshold for one PD role.
@@ -2137,6 +2143,7 @@ impl Default for RouterConfig {
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
+            grand_central_ca_cert_path: None,
             server_cert: None,
             server_key: None,
             server_key_path: None,

@@ -16,8 +16,8 @@ use crate::{
 fn least() -> Value {
     json!({
         "lines": [{ "used": { "sent.requests": 1.0 }, "capacity": 4.0 }],
-        "max_wait_ms": 1000,
-        "max_held": 8,
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
         "retry_after_s": { "min": 1, "max": 2 }
     })
 }
@@ -141,10 +141,10 @@ fn an_admission_that_is_on_is_refused_by_name() {
     let told = lacks("admissions.held.enabled", ADMISSION_ON);
     assert_eq!(refused(&on("log-only"), &bands), told);
     // A fault of shape outranks what the build lacks.
-    let misshapen = holding(admission(json!({ "enabled": true, "max_held": 0 })));
+    let misshapen = holding(admission(json!({ "enabled": true, "queue_size": 0 })));
     assert_eq!(
         refused_field(&misshapen),
-        bad("admissions.held.max_held", "0")
+        bad("admissions.held.queue_size", "0")
     );
 }
 
@@ -181,15 +181,19 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
         ),
         (json!({ "lines": [] }), "lines", "[]"),
         (json!({ "lines": five }), "lines", "5 lines"),
-        (json!({ "max_wait_ms": null }), "max_wait_ms", "unset"),
-        (json!({ "max_wait_ms": 0 }), "max_wait_ms", "0"),
         (
-            json!({ "max_wait_ms": 3_600_000 }),
-            "max_wait_ms",
+            json!({ "queue_timeout_ms": null }),
+            "queue_timeout_ms",
+            "unset",
+        ),
+        (json!({ "queue_timeout_ms": 0 }), "queue_timeout_ms", "0"),
+        (
+            json!({ "queue_timeout_ms": 3_600_000 }),
+            "queue_timeout_ms",
             "3600000",
         ),
-        (json!({ "max_held": null }), "max_held", "unset"),
-        (json!({ "max_held": 0 }), "max_held", "0"),
+        (json!({ "queue_size": null }), "queue_size", "unset"),
+        (json!({ "queue_size": 0 }), "queue_size", "0"),
         (json!({ "retry_after_s": null }), "retry_after_s", "unset"),
         (json!({ "retry_after_s": {} }), "retry_after_s", "{}"),
         (
@@ -229,8 +233,8 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
     // under it is: no field of an admission is missing where it is read.
     for (field, value) in [
         ("lines", "[]"),
-        ("max_wait_ms", "unset"),
-        ("max_held", "unset"),
+        ("queue_timeout_ms", "unset"),
+        ("queue_size", "unset"),
         ("retry_after_s", "unset"),
     ] {
         let mut lacking = least();
@@ -245,10 +249,10 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
         json!({ "priority": { "min": -5 } }),
         json!({ "priority": { "min": 0, "max": 0 } }),
         json!({ "lines": four }),
-        json!({ "max_wait_ms": 1 }),
-        json!({ "max_wait_ms": 3_599_999 }),
-        json!({ "max_held": 1 }),
-        json!({ "max_held": 65_535 }),
+        json!({ "queue_timeout_ms": 1 }),
+        json!({ "queue_timeout_ms": 3_599_999 }),
+        json!({ "queue_size": 1 }),
+        json!({ "queue_size": 65_535 }),
         json!({ "retry_after_s": { "min": 1, "max": 1 } }),
         json!({ "retry_after_s": { "min": 65_535, "max": 65_535 } }),
         json!({ "share": 1.0 }),

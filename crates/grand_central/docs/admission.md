@@ -25,10 +25,10 @@ flowchart TD
     B -- no --> P[The profile places it, as today]
     B -- yes --> C{Does it fit, with no line crossed and no ticket ahead?}
     C -- yes --> P
-    C -- no --> D{Do max_held tickets wait?}
+    C -- no --> D{Do queue_size tickets wait?}
     D -- yes --> F[Refused: the hold is full]
     D -- no --> T[A queue ticket: the host keeps the request]
-    T --> U{Does its turn come before max_wait_ms?}
+    T --> U{Does its turn come before queue_timeout_ms?}
     U -- yes --> P
     U -- no --> W[Refused: it waited too long]
 ```
@@ -111,8 +111,8 @@ A spec lists its admissions at the top, by name, as it lists its profiles. A bin
 | `lines[].capacity` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
 | `lines[].headroom` | The share of the capacity kept free. | 0 to under 1. | 0 |
 | `lines[].reopen` | The share of the limit at which a crossed line clears. | Above 0, at most 1. | 0.9 |
-| `max_wait_ms` | The longest a ticket waits, from its request's first decision. | 1 to 3599999. | Required |
-| `max_held` | The most tickets the admission holds in one host. | 1 to 65535. | Required |
+| `queue_timeout_ms` | The longest a ticket waits, from its request's first decision. | 1 to 3599999. | Required |
+| `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
 | `share` | The part of a line's room one host may use, where several hosts decide alone. | Above 0, at most 1. | 1 |
 | `limits` | Reserved for a rate limit: see [Where a rate limit fits](#where-a-rate-limit-fits). | Refused when written. | Unset |
@@ -164,8 +164,8 @@ admissions:
     lines:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
-    max_wait_ms: 60000
-    max_held: 500
+    queue_timeout_ms: 60000
+    queue_size: 500
     retry_after_s: { min: 10, max: 30 }
 bindings:
   - match: { model: "*" }
@@ -203,8 +203,8 @@ admissions:
         used: { load.active_kv_permille: 1 }
         capacity: 750
         reopen: 0.95
-    max_wait_ms: 120000
-    max_held: 1000
+    queue_timeout_ms: 120000
+    queue_size: 1000
     retry_after_s: { min: 20, max: 60 }
 bindings:
   - match: { model: "*" }
@@ -226,8 +226,8 @@ This section is a host's own process. [Under a controller](#under-a-controller) 
 - **Pacing.** A turn books its request's part at once, and the tally counts the send behind it. So a report's room is never handed out twice, and no timer paces a release.
 - **Turn.** A turn is a decision, never a send. The host asks the engine again with the ticket, and the profile places the request or sheds it.
 - **A turn nobody takes up.** A turn has the bound a lease has for its dispatch, five seconds on main. Past it the ticket ends as abandoned, and its booking with it. A host that drops its wait gives the ticket up at once.
-- **Longest wait.** A ticket past `max_wait_ms` ends. Its host refuses the request, with a retry hint drawn from `retry_after_s` by the request's seed.
-- **Cap.** At `max_held` tickets a new request that would take a ticket is shed at once, a high band's too: `FlowLimit`, under the name `admission`. No held ticket is put out for it, and no shed reason is new.
+- **Longest wait.** A ticket past `queue_timeout_ms` ends. Its host refuses the request, with a retry hint drawn from `retry_after_s` by the request's seed.
+- **Cap.** At `queue_size` tickets a new request that would take a ticket is shed at once, a high band's too: `FlowLimit`, under the name `admission`. No held ticket is put out for it, and no shed reason is new.
 - **Workers that leave.** Tickets belong to an admission and a model, not to a set of workers. Replaced workers only move the sums. A pool left with no worker gives every ticket its turn at once, and each is shed with no endpoint.
 - **Shutdown.** A host closes the step as the first act of its shutdown. Every ticket ends at once, and the host refuses each request with the retry hint. Behind the close a request that would take a ticket is shed `PolicyDeclined` under the name `admission-closed`, with the retry hint.
 - **A request that had its turn** is not held again. A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
@@ -237,7 +237,7 @@ This section is a host's own process. [Under a controller](#under-a-controller) 
 | What the later spec does | What a waiting ticket does |
 |---|---|
 | It keeps the name, which still holds the ticket's band under `enforce`. Its lines may change. | It keeps its place. The later lines decide its turn. |
-| It changes `max_wait_ms`, `max_held` or `retry_after_s`. | It keeps the wait it was told, and the cap puts no ticket out. A refusal draws from the later range. |
+| It changes `queue_timeout_ms`, `queue_size` or `retry_after_s`. | It keeps the wait it was told, and the cap puts no ticket out. A refusal draws from the later range. |
 | It holds the band no more: by a changed range, `log-only` or `enabled: false`. | Its turn comes at once. So a push that ends a hold releases what it held. |
 | The name leaves, or no binding names it for the ticket's model. | Its turn comes at once. The later spec decides the request and does not hold it again. |
 
@@ -277,10 +277,10 @@ Three shed names become public constants among the names the engine keeps, as `b
 | A class, by `X-SMG-Priority`. | `priority`: the entry's bands, `min` and `max`, as `match.priority` reads them. The header stays the host's. | Inside the admission's `priority`. No band stands in two entries. | Required |
 | `queue_size` | `queue_size`: the most tickets of the entry's bands in one host. | 1 to the admission's `queue_size`. | The admission's |
 | `queue_timeout_secs` | `queue_timeout_ms`: the longest a ticket of those bands waits. | 1 to 3599999. | The admission's |
-| `reserved_floor`, `reserved_per_slot` | `reserved_share`: the share of every line's limit that lower bands leave free. | 0 to under 1. An admission's shares sum under 1. | 0 |
+| `reserved_floor`, `reserved_per_slot` | `reserved_share`: the share of every line's limit that lower bands leave free, but for a starved ticket. | 0 to under 1. An admission's shares sum under 1. | 0 |
 | `starvation_threshold_secs` | `starvation_threshold_ms`: the age at which the entry's first ticket is tried first. | 1 to under the entry's `queue_timeout_ms`. | Unset: no ageing |
 | `can_preempt` | None: decision 34. | | |
-| `tenant_policies`, and the default class bound | `tenants.NAME.max_priority`, in a section at the spec's top: that tenant's highest band. | A band. At most 1,024 names. `"*"` names every other tenant. | Unset: no bound |
+| `tenant_policies`, and the default class bound | `tenants.ID.max_priority`, in a section at the spec's top: that tenant's highest band. A key is a tenant id, as `match.tenant` reads one. | A band. At most 1,024 ids. `"*"` is every other request. | Unset: no bound |
 
 | Word | What the engine keeps | What a request pays | What a controller does for a fleet |
 |---|---|---|---|
@@ -288,13 +288,14 @@ Three shed names become public constants among the names the engine keeps, as `b
 | `queue_size`, `queue_timeout_ms` | A count of tickets by entry. A ticket states its wait already. | One compare where a ticket is issued. | It keeps one count for the fleet, and the wait runs on the gateway's clock. With no controller each gateway counts alone. |
 | `reserved_share` | One limit for each line and entry, restated where the line's limit moves. | Nothing more: it reads its entry's limit where it read the line's. | A band's limit is one number for the fleet. With no controller each gateway takes it inside its `share`. |
 | `starvation_threshold_ms` | Nothing more: a ticket keeps its arrival. | One compare an entry, where a turn is chosen. | It ages a ticket by its own clock, from the ticket's filing. |
-| `max_priority` | A map from a tenant's name to its band. | One lookup by tenant, where the section is written. | It cuts the band of each ask, by one table for the fleet. |
+| `max_priority` | A map from a tenant's id to its band. | One lookup by tenant, where the section is written. | It cuts the band of each ask, by one table for the fleet. |
 
 - **A band with no entry** reads the admission's own `queue_size` and `queue_timeout_ms`. It reserves nothing and does not age. The admission's `queue_size` still bounds all its tickets together.
 - **Reserved room.** A band's limit on a line is the line's limit, less the `reserved_share` of every entry above it. A request fits under its band's limit, and a line is crossed and clears for a band by that limit. `headroom` stays what every held band leaves free.
-- **A reserve is kept whole.** The scheduler holds back only what a class has not used of its reserve: it counts each class's slots, and it can preempt. A pool's reports state no band, and the engine puts no request out. So a share stays free whoever fills the rest.
+- **A reserve is kept whole.** The scheduler holds back only a reserve's unused part: it counts each class's slots, and it can preempt. A pool's reports state no band, and the engine puts no request out. So a share stays free whoever fills the rest, but for a starved ticket.
 - **Ageing.** A band's first ticket past its threshold is starved. Where room opens, starved tickets are tried first, the lowest band's before the others, each against the line's whole limit. One that fits goes ahead of every higher band. Where none fits, the order goes on without them.
-- **A tenant's highest band.** The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match. A spec with the section asks its host for each request's tenant. The gateway's own bound stays, so the lower of the two holds.
+- **A tenant's highest band.** The engine cuts the band that a request states to its tenant's `max_priority`, ahead of every match. An id is compared byte for byte, and an empty one is refused. An SMG gateway holds each to its two rules for an id, as a canary's `tenants`.
+- **Who is bound.** `"*"` bounds every request that no id names, one of no tenant too: a caller lifts no bound by leaving a fact out. Only a host that states tenants and bands takes the section. The gateway's own bound stays, so the lower of the two holds.
 - **Preemption.** The scheduler cancels a lower class's request that has sent no byte. Here that needs the wire's reserved `Preempt`, a host's word that no byte was sent, a worker's cancel and a refusal of its own. Decision 34 recommends later.
 
 No build reads the lines below. They give three bands numbers of the scheduler's defaults, in an admission that holds every band up to 100.
@@ -358,7 +359,7 @@ No build reads the lines below. They give three bands numbers of the scheduler's
 
 - The order holds inside one gateway. A low band can take its turn at one gateway while a higher band waits at another.
 - No gateway sees another's sends before the workers' next reports. Set `share` to one over the number of gateways, or together they can pass that many times the room.
-- Under `share`, a gateway with nothing held leaves its part unused. And `max_held` bounds each gateway, not the fleet.
+- Under `share`, a gateway with nothing held leaves its part unused. And `queue_size` bounds each gateway, not the fleet.
 
 ## The SMG gateway
 
@@ -379,7 +380,7 @@ No build reads the lines below. They give three bands numbers of the scheduler's
 
 - A tenant's charge falls in its request's route, ahead of its ticket. So the limiter bounds what a tenant sends, and the lines guard the pool.
 - Write a line that closes before the prefill slots are full. A request that waits for a slot stands in that gate's one queue, with every other band.
-- The start refuses a spec whose admissions' `max_held` sum is not under `--max-concurrent-requests`, where that bound is on.
+- The start refuses a spec whose admissions' `queue_size` sum is not under `--max-concurrent-requests`, where that bound is on.
 - On main the gateway states a band only where its priority scheduler is on. This design refuses a holding spec beside that scheduler, so it needs the band with the scheduler off.
 - The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant. Each is then read with the scheduler off, and the contract's "0 without a scheduler" changes.
 
@@ -399,14 +400,14 @@ No build reads the lines below. They give three bands numbers of the scheduler's
 
 | Decision | The gate and its flags | The spec's word | What the word cannot do yet | Recommended |
 |---|---|---|---|---|
-| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission that holds every band, with `bands`, and the section `tenants`. | A floor. Preemption. A request parked with its body unread. More than 1,024 named tenants. | Step 1 with build piece 3, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 a release behind. |
+| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission that holds every band, with `bands`, and the section `tenants`. | A floor. Preemption. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 by decision 18, where a gateway first holds. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
 | 38 | The request queue: `--queue-size`, and the first job of `--queue-timeout-secs`. | None. The queue waits for a permit of one process. | | It stays, beside `--max-concurrent-requests`. |
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. `queue_timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no line reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
-| 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`: a minute's budget. | A second's rate with a burst, for one process. | It stays. |
+| 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget. | A second's rate with a burst, for one process. | It stays. |
 | 41 | The tenant rate limiter: `--tenant-rate-limit-enabled` and `--tenant-rate-limit-config`. | An admission's `limits`. | Amounts of their own for any number of tenants. A model's rule on a tenant's budget. | It stays. The row is put again once the spec's limit has run beside it. |
 | 42 | The prefill admission: `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` and `--prefill-queue-timeout-secs`. | The filter `has-capacity` reads it, and a line bounds the pool. | Bound each worker: a line sums a pool. Hold a request for one worker's slot. | It stays until a line can bound one worker, which is a design of its own. |
 | 43 | A decode worker's rooms: `--pd-admission-wait-secs`. | The filter `has-room` reads them. | Claim a room, and wait for one. | It stays, with the row above. |
-| 44 | The overload switches: `--worker-overload-protection`, `--disable-worker-overload-protection` and `--worker-overload-shed`. | A binding's `overload.enabled` and `overload.shed_when_all_vetoed`, built. | Nothing: under a supplied spec its words are in force today. | Step 2 as soon as the row is decided, and step 3 a release behind. The two threshold flags stay: no spec states a threshold. |
+| 44 | The overload switches: `--worker-overload-protection`, `--disable-worker-overload-protection` and `--worker-overload-shed`. | A binding's `overload.enabled` and `overload.shed_when_all_vetoed`, built. | Nothing. Under a supplied spec its words are in force today. With none, the flags set the two words of the spec that the gateway builds. | Step 1 is on main beside `--policy-spec`. Step 2 once the row is decided. Step 3 once no engine-off gateway needs them. The threshold flags stay: no spec states one. |
 | 45 | One process's guards: `--max-concurrent-requests`, `--max-connections`, `--max-payload-size`, `--multimodal-max-inflight-bytes` and `--max-background-responses`. | None. A spec is a fleet's word, and each of these guards one process. | | They stay flags. |
 
 - **Three clocks, one behind the other.** A request waits for a permit, then inside the gRPC router ahead of worker selection, then on a ticket. No clock counts another's time: decision 20 takes a ticket's time out of the second.
@@ -466,7 +467,7 @@ Log lines come at an edge, and none at a request:
 | A reserve is set too high, and a pool idles while low bands wait. | Log-only comes first. `line_use_ratio` then stands under one less the reserves, while `would-hold` counts the low bands. |
 | Refused requests retry together. | Each refusal draws its retry hint from a range, by its request's seed. A client that ignores the hint is not held back by it. |
 | A held stream distorts first-token figures. | The wait has its own series. The gateway's first-token clock for a held request is a decision. |
-| Held requests fill a gateway. | Each takes a connection, memory and a permit. `max_held` bounds an admission's, and the start keeps their sum under the gateway's concurrency bound. |
+| Held requests fill a gateway. | Each takes a connection, memory and a permit. `queue_size` bounds an admission's, and the start keeps their sum under the gateway's concurrency bound. |
 | Work that nobody marked floods the pool. | Not answered. A request with no band is in band 0, and the default does not hold it. |
 | A line is set too low or too high. | Log-only comes first. `line_use_ratio` shows where the pool stands against the line. |
 | One request is larger than a line's whole limit. | It fits at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait too. |
@@ -475,7 +476,7 @@ Log lines come at an edge, and none at a request:
 | The controller is late, gone or replaced. | Only the controller places a held band. The gateway holds such a request and asks again. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
-| A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `max_wait_ms` under that proxy's idle time. |
+| A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `queue_timeout_ms` under that proxy's idle time. |
 
 ## Cost
 
@@ -510,14 +511,14 @@ The cells to count, head against parent:
 9. How a line avoids flapping. Recommended: the `reopen` mark, and no window.
 10. The order of release. Recommended: strict among bands, bounded by the longest wait. Decision 32 proposes ageing, and decisions 35 and 36 the order inside a band.
 11. A full hold. Recommended: it refuses each new request that would take a ticket, and puts no ticket out.
-12. An admission's new fields: `mode`, `priority`, `lines`, `max_wait_ms`, `max_held`, `retry_after_s` and `share`. Recommended: as [The spec](#the-spec) lists them.
+12. An admission's new fields: `mode`, `priority`, `lines`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `share`. Recommended: as [The spec](#the-spec) lists them.
 13. Each default: `mode: log-only`, `priority: { max: -1 }`, `headroom: 0`, `reopen: 0.9` and `share: 1`. Recommended: these. The longest wait, the cap and the retry range have none: they are an operator's promises.
 14. The HTTP answer of a full hold and of a wait that ran out. Recommended: 429 with `Retry-After`, under two codes: `policy_hold_full` and `policy_hold_timeout`. The gateway's own queues answer 503 at a timeout.
 15. The answer to a held request at a shutdown, and to one refused behind the close. Main answers a request that waits at its drain's end 503, `server_shutting_down`. Recommended: that answer, sent at the close with `Retry-After`. A code of the hold's own gives one event two answers.
 16. The six series and the five log lines of [What an operator sees](#what-an-operator-sees), the series labelled by the admission's name. Recommended: all of them, the series read at a scrape. The shed's names `admission` and `admission-closed` are new too, wherever a shed's stage is counted: decision 24 has their cost.
 17. A `model` label on the two line gauges. Recommended: yes. Without it an admission of many models shows no one pool. The cost: the crate's first model label, and a series for each model.
 18. The start refuses a holding spec beside `--priority-scheduler-enabled`. Recommended: yes.
-19. The start refuses a spec whose admissions' `max_held` sum is not under `--max-concurrent-requests`. Recommended: yes.
+19. The start refuses a spec whose admissions' `queue_size` sum is not under `--max-concurrent-requests`. Recommended: yes.
 20. The time on a ticket leaves the gRPC routes' read of `--queue-timeout-secs`. Recommended: yes.
 21. The first-token clock of a held request. Recommended: it starts at the turn, and the wait has its own series.
 22. A new flag. Recommended: none. The spec switches the step.
@@ -529,9 +530,9 @@ The cells to count, head against parent:
 28. The word `limits`, reserved beside `lines` for [a rate limit](#where-a-rate-limit-fits). Recommended: reserve it now and refuse it when written. Bindings that share one budget name one admission. The limit's design is a page of its own, and the gateway's own limiter stays.
 29. An admission's list `bands`: at most four entries, each for a range of bands inside `priority`. Recommended: yes. It is where an admission keeps the scheduler's words by class, and a plan's bindings still name one admission.
 30. A band's own `queue_size` and `queue_timeout_ms`. Recommended: yes. The admission's two are the default of every band, and its `queue_size` bounds them all together.
-31. A band's reserve, `reserved_share`. Recommended: a share of every line's limit, kept free at every moment, and no floor: a line's limit is no count of slots. The scheduler's road holds back only a reserve's unused part: it needs a count by band of requests in flight, and preemption.
+31. A band's reserve, `reserved_share`. Recommended: a share of every line's limit, kept free but for a starved ticket, and no floor: a line's limit is no count of slots. The scheduler's road holds back only a reserve's unused part: it needs requests in flight counted by band, and preemption.
 32. Ageing, `starvation_threshold_ms`. Recommended: yes, as the scheduler's threshold does it, with a ticket's end `aged` on the tickets' counter. A band that states none does not age.
-33. The home of a tenant's highest band. Recommended: a section `tenants` at the spec's top, at most 1,024 names, cut by the engine ahead of every match, with one counter of cut requests. Decision 8 stands beside it until the last step of decision 37.
+33. A tenant's highest band. Recommended: a section `tenants` at the spec's top, at most 1,024 ids, cut by the engine ahead of every match, with one counter of cut requests. `"*"` bounds a request of no tenant too. Decision 8 stands beside it until decision 37's last step.
 34. Preemption before the first byte. Recommended: later, on evidence that reserves and ageing do not serve a high band. It needs the wire's reserved `Preempt`, a host's word that no byte was sent, and a refusal of its own.
 35. The word `queue_order`, in an entry of `bands`. Recommended: yes, with `fifo` as its default.
 36. The orders that are built. Recommended: `fifo`, then `first-fit` with a reach of 32 tickets. `best-fit`, `smallest-first` and `tenant-fair` are listed, and the word refuses each until evidence asks for it. Every order but `fifo` requires a threshold.

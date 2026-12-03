@@ -85,6 +85,7 @@ async fn an_empty_upstream_chunk_is_no_frame_toward_the_client() {
 
     let hook = Box::new(|bytes: Bytes| ChunkStep {
         last: bytes.as_ref() == b"data: [DONE]\n\n",
+        rest: Vec::new(),
         bytes,
     });
     let hooked = frames_through(chunks, ChunkMode::Hook(hook)).await;
@@ -96,6 +97,7 @@ async fn an_empty_upstream_chunk_is_no_frame_toward_the_client() {
 async fn the_hooks_last_chunk_ends_the_relay() {
     let hook = Box::new(|bytes: Bytes| ChunkStep {
         last: bytes.as_ref() == b"data: [DONE]\n\n",
+        rest: Vec::new(),
         bytes,
     });
     let frames = frames_through(
@@ -112,6 +114,33 @@ async fn the_hooks_last_chunk_ends_the_relay() {
     );
 }
 
+/// What follows a step's bytes is sent behind them in order, each piece a
+/// frame of its own, and an empty piece is no frame.
+#[tokio::test]
+async fn a_steps_rest_follows_its_bytes_in_order() {
+    let hook = Box::new(|bytes: Bytes| ChunkStep {
+        last: false,
+        rest: vec![
+            Bytes::from_static(b"b"),
+            Bytes::new(),
+            Bytes::from_static(b"c\n\n"),
+        ],
+        bytes,
+    });
+    let frames = frames_through(vec![b"data: a", b"data: d"], ChunkMode::Hook(hook)).await;
+    assert_eq!(
+        frames,
+        [
+            Bytes::from_static(b"data: a"),
+            Bytes::from_static(b"b"),
+            Bytes::from_static(b"c\n\n"),
+            Bytes::from_static(b"data: d"),
+            Bytes::from_static(b"b"),
+            Bytes::from_static(b"c\n\n")
+        ]
+    );
+}
+
 /// A hook that holds every chunk back for the next one: what a frame
 /// cut across chunks needs. Its `finish` is the held chunk.
 struct HoldsOne(Option<Bytes>);
@@ -120,6 +149,7 @@ impl ChunkHook for HoldsOne {
     fn step(&mut self, chunk: Bytes) -> ChunkStep {
         ChunkStep {
             bytes: self.0.replace(chunk).unwrap_or_default(),
+            rest: Vec::new(),
             last: false,
         }
     }

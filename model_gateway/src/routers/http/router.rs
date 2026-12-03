@@ -9872,6 +9872,7 @@ mod tests {
         let guard = placed.guard(None);
         let hook = Box::new(|bytes: Bytes| ChunkStep {
             last: bytes.as_ref() == b"data: [DONE]\n\n",
+            rest: Vec::new(),
             bytes,
         });
         // The upstream stays open behind the chunk the hook ends at.

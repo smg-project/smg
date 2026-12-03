@@ -563,7 +563,8 @@ impl EncodeLists<'_> {
             // veto beside any. A request the encode side lays no pass for
             // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
             // no stage of the encode profile, and is asked the pair's word.
-            // The engine asks which only where a binding answers. The word
+            // The engine asks which only where a binding answers: the one
+            // the request takes, as its decision finds it. The word
             // the lists were asked under is kept for the encoders, which
             // are written behind the host's admission. A request the pass
             // may spread is read from the objects all the same: it states
@@ -571,7 +572,7 @@ impl EncodeLists<'_> {
             // spread takes the encoders by their count of requests under
             // every profile, and a row filled so states no count.
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
-            let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let stands = spec.engine().rows_stand_under(facts, laid);
             let mut asked_under = 0;
             let prepared =
                 |of: &EncoderFacts| of.handoff == crate::store::EncodeHandoff::PreparedInput;

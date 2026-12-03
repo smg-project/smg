@@ -39,8 +39,22 @@ fn assert_retried_as_decided(
     unread: bool,
     at: &str,
 ) {
+    assert_retried_over(document, &fleet(size), shape, tried, cx, unread, at);
+}
+
+/// [`assert_retried_as_decided`] over `workers`, a fleet its caller made:
+/// one whose engines hold several workers each, for one.
+fn assert_retried_over(
+    document: &PolicySpec,
+    workers: &[Arc<dyn Worker>],
+    shape: (Fleet, usize),
+    tried: &[WorkerId],
+    cx: &Constraints<'_>,
+    unread: bool,
+    at: &str,
+) {
     let (state, reported) = shape;
-    let workers = fleet(size);
+    let size = workers.len();
     let queued: Vec<i32> = (0..reported)
         .map(|place| ((place * 37 + 11) % 97) as i32 * 40)
         .collect();
@@ -58,8 +72,8 @@ fn assert_retried_as_decided(
     }
     let (turning, drawing) = (applied_of(document.clone()), applied_of(document.clone()));
     let clock = DecisionClock::new();
-    let turned_pool = PoolRecords::new(&workers, &turning, &clock);
-    let drawn_pool = PoolRecords::new(&workers, &drawing, &clock);
+    let turned_pool = PoolRecords::new(workers, &turning, &clock);
+    let drawn_pool = PoolRecords::new(workers, &drawing, &clock);
     let moved = &workers[size / 2];
     for retry in 0..RETRIES {
         if matches!(state, Fleet::Moves) {
@@ -78,7 +92,7 @@ fn assert_retried_as_decided(
         let retried = decide_retried(
             turning.engine(),
             &turned_pool,
-            &workers,
+            workers,
             &live,
             &mut facts,
             cx,
@@ -89,7 +103,7 @@ fn assert_retried_as_decided(
         let decided = decide(
             drawing.engine(),
             &drawn_pool,
-            &workers,
+            workers,
             &live,
             &mut facts,
             cx,
@@ -244,6 +258,125 @@ fn a_retry_under_a_word_of_its_host_is_decided_as_before() {
             for state in [Fleet::Rests, Fleet::Differs] {
                 let at = format!("{size} workers, {state:?}, {word}");
                 assert_retried_as_decided(&document, size, (state, 0), &tried, cx, false, &at);
+            }
+        }
+    }
+}
+
+/// The `manual` preset with the crate's own rotation as each profile's
+/// picker, under its sessions rule, which assigns a new key as
+/// `assignment` says where one is named: a request that names no key is
+/// the rotation's.
+fn rotation_under_a_sessions_rule(assignment: Option<Assignment>) -> PolicySpec {
+    let mut document = PolicySpec::preset("manual").expect("a built-in preset");
+    for profile in document.profiles.values_mut() {
+        profile.pick = PickSpec::from("round-robin");
+    }
+    if let Some(assignment) = assignment {
+        for binding in &mut document.bindings {
+            let rule = binding.sessions.as_mut().expect("the preset's rule");
+            rule.assignment = assignment;
+        }
+    }
+    document
+}
+
+/// A retry that names no session key is decided as [`decide`] decides it
+/// under a sessions rule too, on both roads, the retry's form beside the
+/// plain decision: under a document whose binding states a sessions rule
+/// and whose picker is the rotation, with a new key assigned as the preset
+/// says, to the fewest requests, to the fewest keys and by the profile's
+/// stages. The fleets rest, differ worker by worker, and move between two
+/// rests, under and over the size a draw is asked from.
+#[test]
+fn a_keyless_retry_under_a_sessions_rule_is_decided_as_before() {
+    let assignments = [
+        None,
+        Some(Assignment::MinLoad),
+        Some(Assignment::MinGroup),
+        Some(Assignment::Delegate),
+    ];
+    let id = |at: usize| WorkerId::from_address(&url(at));
+    let free = Constraints::default();
+    for size in [3, 8, DRAW_FROM, 4 * DRAW_FROM] {
+        let tried = [vec![id(0)], vec![id(1), id(size - 2)]];
+        for assignment in assignments {
+            let document = rotation_under_a_sessions_rule(assignment);
+            for state in [Fleet::Rests, Fleet::Differs, Fleet::Moves] {
+                for tried in &tried {
+                    for unread in [false, true] {
+                        let at = format!(
+                            "{assignment:?}, {size} workers, {state:?}, tried {}, unread {unread}",
+                            tried.len()
+                        );
+                        let shape = (state, 0);
+                        assert_retried_as_decided(
+                            &document, size, shape, tried, &free, unread, &at,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A fleet of `engines` engines that hold `ranks` workers each, an
+/// engine's ranks side by side.
+fn ranked_fleet(engines: usize, ranks: usize) -> Vec<Arc<dyn Worker>> {
+    let rank = |engine: usize, rank: usize| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(format!("grpc://engine-{engine}:9000"))
+                .dp_config(rank, ranks)
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+    (0..engines)
+        .flat_map(|engine| (0..ranks).map(move |at| rank(engine, at)))
+        .collect()
+}
+
+/// A retry over a list where an engine holds several workers takes the
+/// retry's form under every document, and is decided as [`decide`]
+/// decides it under a document of another kind than the rotation's too:
+/// under each preset that draws first, under the one that reads loads and
+/// under the rotation behind a scorer, beside the rotation itself. The
+/// fleets hold engines of two ranks and of three, under and over the size
+/// a draw is asked from, and a retry names one rank of an engine or every
+/// rank of one.
+#[test]
+fn a_retry_over_ranks_is_decided_as_before_under_every_kind_of_document() {
+    let presets = [
+        "random",
+        "power_of_two",
+        "passthrough",
+        "least_load",
+        "round_robin",
+    ];
+    let mut documents: Vec<(&str, PolicySpec)> = presets
+        .into_iter()
+        .map(|name| (name, PolicySpec::preset(name).expect("a built-in preset")))
+        .collect();
+    documents.push(("round-robin behind a scorer", rotation_behind_a_scorer()));
+    let free = Constraints::default();
+    for (engines, ranks) in [(2, 2), (3, 3), (DRAW_FROM, 2), (DRAW_FROM, 3)] {
+        let listed = ranked_fleet(engines, ranks);
+        let spec = applied("round_robin");
+        let pool = PoolRecords::new(&listed, &spec, &DecisionClock::new());
+        assert!(pool.has_ranks(), "{engines} engines of {ranks}: ranks");
+        for state in [Fleet::Rests, Fleet::Differs, Fleet::Moves] {
+            for (name, document) in &documents {
+                let workers = ranked_fleet(engines, ranks);
+                let id = |place: usize| worker_id(workers[place].as_ref());
+                let tried = [
+                    ("one rank", vec![id(1)]),
+                    ("an engine's ranks", (0..ranks).map(id).collect()),
+                ];
+                for (named, tried) in &tried {
+                    let at =
+                        format!("{name}, {engines} engines of {ranks}, {state:?}, tried {named}");
+                    assert_retried_over(document, &workers, (state, 0), tried, &free, false, &at);
+                }
             }
         }
     }

@@ -4,7 +4,10 @@
 //! with the item it carries or with none.
 
 use super::{
-    super::pair::rows::{partners, stated, Answer, SATURATED},
+    super::pair::{
+        rows::{partners, stated, Answer, SATURATED},
+        turns::{by_size, LONG, SHORT},
+    },
     *,
 };
 
@@ -27,6 +30,18 @@ fn placed_under(
     item: bool,
     refused: Option<WorkerId>,
 ) -> [usize; 2] {
+    placed_sized(engine, three, item, None, refused)
+}
+
+/// [`placed_under`] for a request whose prompt is `tokens`, where it states
+/// one.
+fn placed_sized(
+    engine: &'static InProcess,
+    three: &Three,
+    item: bool,
+    tokens: Option<&[u32]>,
+    refused: Option<WorkerId>,
+) -> [usize; 2] {
     let admits = |worker: &dyn Worker| Some(worker_id(worker)) != refused;
     let rule: Option<WorkerRule<'_>> = refused.is_some().then_some(&admits);
     let keys = [Identity::plain("item")];
@@ -38,6 +53,10 @@ fn placed_under(
     let request = PlaceRequest {
         admits: rule,
         encode: item.then_some(items),
+        prompt: Prompt {
+            tokens,
+            ..Prompt::NONE
+        },
         ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
     };
     let placement = engine.place(&request).expect("a placement");
@@ -92,6 +111,42 @@ fn a_ruled_encode_request_takes_no_turn_of_the_list_its_rule_narrows() {
                     |ruled: bool| placed_under(engine, &three, item, ruled.then_some(rule));
                 let case = format!("{kind}, list {list}, {refused} refused");
                 holds_no_turn_of_the_narrowed_list(&case, list, refused, placed);
+            }
+        }
+    }
+}
+
+/// [`turning`] under two bindings by a prompt's size, which name the same
+/// three profiles ([`by_size`]): the model's first binding asks a fact of
+/// the request.
+fn turning_by_size() -> &'static InProcess {
+    let preset = "round_robin";
+    let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
+    document.generation = 1;
+    by_size(&mut document);
+    hosted(engine_of(&document))
+}
+
+/// An encode request that states a route's rule is held ahead where its
+/// request's facts choose among its model's `epd` bindings, as a pair is,
+/// with an item or with none: the hold is its pair's, and reads the
+/// pickers of every pair binding the model's requests can take. Whichever
+/// binding its prompt's size names and whichever prefill or decode the
+/// rule refuses, the request takes its turn on each of its pair's two
+/// lists among the workers the rule takes there.
+#[test]
+fn a_ruled_encode_request_is_held_ahead_where_its_facts_choose_its_binding() {
+    for (kind, item) in KINDS {
+        for (size, tokens) in [("long", LONG), ("short", SHORT)] {
+            for list in 0..2 {
+                for refused in 0..3 {
+                    let engine = turning_by_size();
+                    let three = Three::of([3, 3, 2], |_, _| false);
+                    let rule = Some(three.id(list, refused));
+                    let placed = || placed_sized(engine, &three, item, Some(tokens), rule);
+                    let case = format!("{kind}, a {size} prompt, list {list}, {refused} refused");
+                    holds_the_turn_among_the_rules_workers(&case, list, refused, placed);
+                }
             }
         }
     }
