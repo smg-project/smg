@@ -216,10 +216,9 @@ impl Phi3VisionProcessor {
         let padded = self.padding_336(resized.into_rgb8());
 
         // Transpose back if needed (transpose is self-inverse). The image has
-        // then been read for the last time and its buffer is offered to the
-        // pool. A padded canvas came from the pool; an image that needed no
-        // padding still has the resize's buffer, which the pool frees unless
-        // it is of one of its classes.
+        // then been read for the last time and its buffer is offered back to
+        // the pool it came from: a padded canvas, or the resize's own buffer
+        // for an image that needed no padding.
         DynamicImage::ImageRgb8(if transposed {
             let turned = transforms::transpose_rgb(&padded);
             buffer_pool::recycle(padded.into_raw());
@@ -466,22 +465,27 @@ mod tests {
     use crate::test_support::{create_test_image, lcg_bytes};
 
     /// The HD resize takes its buffers from the pool, which hands back the
-    /// bytes of a previous request: every byte is written, so an image resized
-    /// on buffers primed with the sentinel equals one resized on fresh ones.
+    /// bytes of a previous request (and fills a fresh one with the sentinel in
+    /// a debug build): every byte is written, so an image resized on buffers
+    /// primed with the sentinel equals the one the unpooled resize writes on
+    /// zeroed buffers.
     #[test]
     fn the_hd_resize_writes_every_byte_of_a_pooled_buffer() {
-        use crate::buffer_pool::{with_pool, BufferPool, SENTINEL, SMALLEST};
-        let processor = Phi3VisionProcessor::new();
+        use crate::{
+            buffer_pool::{with_pool, BufferPool, SENTINEL, SMALLEST},
+            vision::execution::on_caller,
+        };
         let image = DynamicImage::ImageRgb8(RgbImage::from_fn(500, 300, |x, y| {
             Rgb([x as u8, y as u8, (x ^ y) as u8])
         }));
-        let fresh: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
-        let expected = with_pool(fresh, || processor.hd_transform(&image));
+        let expected = transforms::resize_bilinear_pil(&image, 1344, 806);
         let primed: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
         for class in 0..8 {
             primed.recycle(vec![SENTINEL; SMALLEST << class]);
         }
-        let resized = with_pool(primed, || processor.hd_transform(&image));
+        let resized = with_pool(primed, || {
+            on_caller(|| transforms::resize_bilinear_pil_pooled(&image, 1344, 806))
+        });
         assert!(
             resized.to_rgb8().as_raw() == expected.to_rgb8().as_raw(),
             "a byte of a pooled buffer was left unwritten"
@@ -907,6 +911,7 @@ mod tests {
     /// the resized image, which also comes from the pool.
     #[test]
     fn the_padded_canvas_is_taken_from_the_pool_and_returned_to_it() {
+        use crate::vision::execution::on_caller;
         static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
         buffer_pool::with_pool(&POOL, || {
             let processor = Phi3VisionProcessor::with_config(4);
@@ -930,15 +935,17 @@ mod tests {
                     "round {round}: the canvas is idle in the pool"
                 );
             }
+            // On the caller's thread every band of the resize takes and returns its buffer here,
+            // so what the pool holds does not depend on how the resize is split across threads.
             for (width, height) in [(1920, 1080), (1080, 1920)] {
                 let image = create_test_image(width, height, Rgb([90, 120, 150]));
-                processor.preprocess(&[&image]).expect("a photo");
+                on_caller(|| processor.preprocess(&[&image])).expect("a photo");
                 let held = POOL.held();
                 assert!(
                     held > class,
                     "{width}x{height}: the request returned the canvas and the resized image"
                 );
-                processor.preprocess(&[&image]).expect("a photo again");
+                on_caller(|| processor.preprocess(&[&image])).expect("a photo again");
                 assert_eq!(
                     POOL.held(),
                     held,
