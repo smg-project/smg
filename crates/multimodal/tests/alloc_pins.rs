@@ -753,8 +753,9 @@ fn floats(inputs: &PreprocessedEncoderInputs) -> &[f32] {
 /// A call takes the storage of the tensor a sent request returned: against a call that
 /// finds none it allocates one buffer less, the tensor's own, and it writes the same
 /// values into the storage it took. Every road of a processor that appends its tensor,
-/// and one view and a batch of several views written back to back: the batch allocates
-/// less than two tensors beside the storage it took, so no view is copied into it.
+/// and one view, a batch of several views written back to back and a batch whose wide
+/// images add crops beside their views. The batch of views alone allocates less than two
+/// tensors beside the storage it took, so no view is copied into it.
 #[test]
 fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let _window = window();
@@ -785,6 +786,10 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
+    // Wide enough that each image adds crops beside its view.
+    let wide = DynamicImage::ImageRgb8(RgbImage::from_fn(1000, 600, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
     let frames = [vec![10_u8; 64 * 64 * 3], vec![240_u8; 64 * 64 * 3]];
     let frames = frames.each_ref().map(|data| RgbFrameRef {
         width: 64,
@@ -797,7 +802,7 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         frame_indices: vec![0, 15],
     };
     type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
-    let roads: [Road<'_>; 7] = [
+    let roads: [Road<'_>; 8] = [
         (
             "packed image",
             Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
@@ -833,6 +838,10 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         (
             "two views in one batch",
             Box::new(|| step3.preprocess(&[&image, &image]).expect("preprocess")),
+        ),
+        (
+            "two views and their crops in one batch",
+            Box::new(|| step3.preprocess(&[&wide, &wide]).expect("preprocess")),
         ),
     ];
     let mut failures = Vec::new();
@@ -876,6 +885,52 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         "a call does not take the storage a sent tensor returned:\n{}",
         failures.join("\n")
     );
+}
+
+/// A batch whose crops outweigh its views, behind a sent batch whose returned storage holds
+/// either buffer, gives that storage to its crops: against a call that finds none it
+/// allocates one buffer less, the crops' own, so the buffer it allocates is the smaller.
+#[test]
+fn a_batch_gives_the_storage_a_sent_request_returned_to_its_larger_buffer() {
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let step3 = Step3VLProcessor::new();
+    let pixels = |width, height| {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+        }))
+    };
+    let small = pixels(640, 480);
+    // The views of the small images sent first return storage that holds the crops of
+    // the next image, four or eight crops of 504 x 504 beside its one view.
+    for (sent_images, width, height, crops) in [(2, 1024, 768, 4), (4, 1920, 1080, 8)] {
+        // Nothing on the float pool's shelf ahead of the sent batch.
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        let next = pixels(width, height);
+        let crops_bytes = crops * 3 * 504 * 504 * size_of::<f32>();
+        let batch = vec![&small; sent_images];
+        sent(step3.preprocess(&batch).expect("preprocess"));
+        let (with_storage, with) = counted(|| step3.preprocess(&[&next]).expect("preprocess"));
+        // `with_storage` holds the storage until it drops: the next call finds none.
+        let (without_storage, without) =
+            counted(|| step3.preprocess(&[&next]).expect("preprocess"));
+        let views_bytes = size_of_val(floats(&with_storage));
+        drop((with_storage, without_storage));
+        assert!(
+            crops_bytes > views_bytes,
+            "{width}x{height}: its crops outweigh its views"
+        );
+        assert_eq!(
+            (without.calls, without.bytes),
+            (with.calls + 1, with.bytes + crops_bytes),
+            "{width}x{height} behind {sent_images} sent views: the call allocates its crops of \
+             {crops_bytes} bytes beside the returned storage, not its views of {views_bytes}"
+        );
+    }
 }
 
 /// The Inkling2 processor reads an RGBA8 image where it stands: against the same pixels

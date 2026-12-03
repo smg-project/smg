@@ -16,6 +16,7 @@ use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
+use crate::{document::routing_key::ISSUED_BYTES, engine::IssuedSession};
 
 /// What a route states of its request for the engine alone: the
 /// facts no classic policy reads, which the host's own inputs do not hold.
@@ -419,10 +420,12 @@ struct ByEngine {
     /// that reports nothing through its answer.
     end: Mutex<SideEnd>,
     /// The routing value the engine names for the request, which the guard
-    /// counts it under. `None` where the engine names none: a value it
-    /// keeps as a fingerprint alone, a document that reads no value. The
-    /// guard then counts under its route's key.
-    routing_key: Option<Box<str>>,
+    /// counts it under ([`Named::key`]). None where the engine names none:
+    /// a value it keeps as a fingerprint alone, a document that reads no
+    /// value. The guard then counts under its route's key. The session id
+    /// the request was issued stands here too, where its host said one
+    /// ([`Placed::issuing`]).
+    named: Named,
     /// What the request stated for the engine alone at the decision that
     /// made this answer, kept by the answer of a pair's decode. Asked again
     /// behind its prefill, that decode states it again from here: its
@@ -430,6 +433,83 @@ struct ByEngine {
     /// reads it too ([`Placed::stated`]), so the decode a request moved to
     /// keeps what the first one kept.
     stated: Stated,
+}
+
+/// The session id an answer's request was issued, and the header the id
+/// goes back under ([`Placed::issuing`]).
+#[derive(Clone, Debug)]
+struct IssuedId {
+    id: [u8; ISSUED_BYTES],
+    under: Box<str>,
+}
+
+/// The routing value the engine names for a request, as its answer keeps
+/// it, and the session id the request was issued where its host said one.
+///
+/// Two forms, in the room the value's text alone took: an answer that was
+/// issued no id is as large as it was. The text stands in place, empty
+/// where the engine names no value. A rare answer keeps its own in a box:
+/// one that was issued an id, and one whose value is the empty text,
+/// which no engine names.
+#[derive(Debug)]
+enum Named {
+    /// The value's text, empty where the engine names none.
+    Key(Box<str>),
+    /// An answer that was issued an id, or whose value is the empty text.
+    Rare(Box<Rare>),
+}
+
+/// What a rare answer keeps ([`Named::Rare`]): its routing value, and the
+/// id its request was issued.
+#[derive(Debug)]
+struct Rare {
+    key: Option<Box<str>>,
+    issued: Option<IssuedId>,
+}
+
+impl Named {
+    /// The form of `key`, the routing value the engine names.
+    fn of(key: Option<&str>) -> Self {
+        match key {
+            None => Self::Key(Box::default()),
+            Some("") => Self::Rare(Box::new(Rare {
+                key: Some(Box::default()),
+                issued: None,
+            })),
+            Some(key) => Self::Key(key.into()),
+        }
+    }
+
+    /// The routing value the engine names: `None` where it names none.
+    #[inline]
+    fn key(&self) -> Option<&str> {
+        match self {
+            Self::Key(key) => (!key.is_empty()).then_some(&**key),
+            Self::Rare(rare) => rare.key.as_deref(),
+        }
+    }
+
+    /// The id the answer's request was issued, where its host said one.
+    fn issued(&self) -> Option<&IssuedId> {
+        match self {
+            Self::Key(_) => None,
+            Self::Rare(rare) => rare.issued.as_ref(),
+        }
+    }
+
+    /// Keeps `issued` beside the routing value, which stands as it stood.
+    fn issue(&mut self, issued: IssuedId) {
+        match self {
+            Self::Rare(rare) => rare.issued = Some(issued),
+            Self::Key(key) => {
+                let key = std::mem::take(key);
+                *self = Self::Rare(Box::new(Rare {
+                    key: (!key.is_empty()).then_some(key),
+                    issued: Some(issued),
+                }));
+            }
+        }
+    }
 }
 
 impl From<Arc<dyn Worker>> for Placed {
@@ -472,7 +552,6 @@ impl Placed {
         side: Option<Box<PlacementSide>>,
         routing_key: Option<&str>,
     ) -> Self {
-        let routing_key = routing_key.map(Box::from);
         if side.is_none() && routing_key.is_none() {
             return Self::from(worker);
         }
@@ -481,7 +560,7 @@ impl Placed {
             engine: Some(Box::new(ByEngine {
                 side: Mutex::new(side),
                 end: Mutex::default(),
-                routing_key,
+                named: Named::of(routing_key),
                 // A single worker's answer is asked nothing again.
                 stated: Stated::nothing(),
             })),
@@ -502,7 +581,7 @@ impl Placed {
             engine: Some(Box::new(ByEngine {
                 side: Mutex::new(None),
                 end: Mutex::default(),
-                routing_key: routing_key.map(Box::from),
+                named: Named::of(routing_key),
                 stated,
             })),
         }
@@ -525,7 +604,7 @@ impl Placed {
             engine: Some(Box::new(ByEngine {
                 side: Mutex::new(Some(side)),
                 end: Mutex::default(),
-                routing_key: routing_key.map(Box::from),
+                named: Named::of(routing_key),
                 stated,
             })),
         }
@@ -550,6 +629,64 @@ impl Placed {
         self.engine
             .as_ref()
             .map_or_else(Stated::nothing, |engine| engine.stated)
+    }
+
+    /// This answer, with the session id its request was issued: for a
+    /// host that lent the request `issued` at the call that made the
+    /// answer
+    /// ([`PlaceRequest::issued_session`](crate::engine::PlaceRequest::issued_session)).
+    /// The answer keeps the id that call was answered and the header the
+    /// id goes back under, which the call's own ask named
+    /// ([`IssuedSession`]). The host reads both where it writes its
+    /// response ([`Self::issued_session`],
+    /// [`Self::issued_session_header`]). A value that was asked no id
+    /// leaves the answer as it stands: the request brought a key, its
+    /// binding issues none, or it bears no own id.
+    ///
+    /// For a pair a host says it on the decode's answer, the one it keeps
+    /// to its response. An answer that a decode moved to
+    /// ([`Self::decode_again`]) says the id of the answer it moved from.
+    #[must_use]
+    pub fn issuing(mut self, issued: &IssuedSession<'_>) -> Self {
+        let Some((id, under)) = issued.issued() else {
+            return self;
+        };
+        let issued = IssuedId {
+            id: *id,
+            under: under.into(),
+        };
+        match self.engine.as_mut() {
+            Some(engine) => engine.named.issue(issued),
+            None => {
+                let mut named = Named::of(None);
+                named.issue(issued);
+                self.engine = Some(Box::new(ByEngine {
+                    side: Mutex::new(None),
+                    end: Mutex::default(),
+                    named,
+                    stated: Stated::nothing(),
+                }));
+            }
+        }
+        self
+    }
+
+    /// The session id this answer's request was issued, as its host said
+    /// it ([`Self::issuing`]): thirty-two lowercase hex digits. `None` for
+    /// an answer whose host said none.
+    #[must_use]
+    pub fn issued_session(&self) -> Option<&str> {
+        let issued = self.engine.as_ref()?.named.issued()?;
+        std::str::from_utf8(&issued.id).ok()
+    }
+
+    /// The header the issued id goes back under: the one the request's
+    /// binding reads the id from, as the call that issued it named the
+    /// header. `None` where [`Self::issued_session`] is.
+    #[must_use]
+    pub fn issued_session_header(&self) -> Option<&str> {
+        let issued = self.engine.as_ref()?.named.issued()?;
+        Some(&issued.under)
     }
 
     /// The request's load guard on the placed worker: it raises the worker's
@@ -751,7 +888,7 @@ impl Unsent {
     /// of line: a classic answer leaves nothing unsent.
     #[inline(never)]
     pub fn sent(self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        let guard = match self.0.routing_key.as_deref() {
+        let guard = match self.0.named.key() {
             Some(key) => guard.under_key(key),
             None => guard,
         };
@@ -763,7 +900,7 @@ impl ByEngine {
     /// The key a guard of this answer counts under: the routing value the
     /// engine names, and the route's own `key` where it names none.
     fn key<'a>(&'a self, key: Option<&'a str>) -> Option<&'a str> {
-        self.routing_key.as_deref().or(key)
+        self.named.key().or(key)
     }
 
     /// The load guard of a request the engine placed, out of line:
@@ -899,8 +1036,13 @@ impl ByEngine {
         // engine decides a pair's decode again once. Its answer keeps what
         // the request stated all the same, for a retry that states it
         // again off the answer of the attempt before ([`Placed::stated`]).
-        let routing_key = key.as_deref().or(self.routing_key.as_deref());
-        let moved = Placed::by_side(worker, side, routing_key, self.stated);
+        let routing_key = key.as_deref().or_else(|| self.named.key());
+        let mut moved = Placed::by_side(worker, side, routing_key, self.stated);
+        // The id the request was issued moves with it: its host hands the
+        // id on from the answer it holds at its response.
+        if let (Some(issued), Some(engine)) = (self.named.issued(), moved.engine.as_mut()) {
+            engine.named.issue(issued.clone());
+        }
         (Some(moved), guard)
     }
 

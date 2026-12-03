@@ -158,8 +158,8 @@ The binary then takes the gateway's worker discovery flags, under the same names
 | `--service-discovery` | off | The older spelling of `--discovery-provider kubernetes`. Give one of the two, not both. |
 | `--discovery-check-interval-secs` | 30 | Seconds between periodic passes, positive. A start that failed is tried again after it. The second pass over the found rows' cache-event word runs after it too. |
 | `--worker-startup-timeout-secs` | 1800 | Seconds a found worker that is still starting is polled before its registration fails, positive. |
-| `--worker-startup-delay` | 0 | Seconds a found worker is left alone before its first startup check. |
-| `--worker-startup-check-interval` | 30 | Seconds between two startup checks of a found worker, positive. |
+| `--worker-startup-delay` | 0 | Seconds a found worker is left alone before its first startup check, at most 31,536,000: one year. |
+| `--worker-startup-check-interval` | 30 | Seconds between two startup checks of a found worker, positive and at most 31,536,000: one year. |
 | `--api-key`, `--api-key-file` | `SMG_API_KEY`, `SMG_API_KEY_FILE` | The key the controller calls discovered workers with, or a file that holds it alone: see [the worker key](#the-worker-key). |
 | `--client-cert-path`, `--client-key-path`, `--ca-cert-paths` | none | A client certificate, its key and CA certificates, as PEM files, for the dial of discovered workers: see [the client identity](#the-client-identity). |
 | `--encode-selector`, `--prefill-selector`, `--decode-selector` | none | Kubernetes: the label selectors of encode, prefill and decode pods. Under any provider they select the roles too. |
@@ -251,6 +251,7 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - A replica that does not lead runs no pass. A write is refused where the replica does not lead when it is made, and what its job wrote before stays: a drain, or a registration's earlier ranks.
 - A registration waits for a worker that is still starting as a gateway's does, under the gateway's three flags: `--worker-startup-timeout-secs`, `--worker-startup-delay` and `--worker-startup-check-interval`. With none of them it takes a gateway's defaults: no delay, 30 seconds between two probes, and a timeout of 1800 seconds.
 - A timeout or a check interval of 0 is refused at the start, under its flag. A delay of 0 probes a found worker at once.
+- A delay or a check interval over one year, 31,536,000 seconds, is refused at the start too, under its flag. A gateway takes such a value under the same flag: the controller differs from it there. The timeout keeps its range.
 - A found worker's row states the worker crate's default health checks.
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them. The spec is asked for the worker's first model, in the phase of the worker's role.
 - Behind a spec applied later, the leader's discovery states that word again for the rows it made. A row whose word moved is written once in place, with its id. Each replica then starts the worker's stream again: with its cache events, or with its load records alone.
@@ -288,7 +289,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The gateway follows the service's worker list. It registers, discovers and probes no worker of its own.
 - Its `--model-alias` names a followed worker's model as it names a registered worker's: a request that names an alias finds the worker.
 - It opens no cache-event stream and no load stream to a followed worker: that data goes to the service alone.
-- Its `/loads` and `/get_loads` answer their usual object with no load in it: `loads` is empty and `dp_rank_count` is 0. This gateway polls no worker's load.
+- Its `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: this gateway polls no worker's load. A parent gateway that registered it as a worker counts each load poll of it as failed.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
 - Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so. The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
@@ -301,17 +302,23 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A pair that arrives while another waits finds the admission's capacity hidden, so no pick holds for it. While a queue stands, every pair the service picks for costs it one decision and one release.
 - Under `plans.pd-pair.decode: after-prefill` the pair states its later decode, and the service issues the prefill's lease alone. Behind the prefill's answer the HTTP pair router asks the service for that decode again, with the same wait, and sends the decode the answer names.
 - That router asks once. Where the call takes no decode, it sends the decode the first answer named. A call that reaches the service ahead of the prefill's dispatch report is refused so, and the service books that decode at its send.
-- A gRPC pair's later decode is not asked again. Behind the prefill's answer the gRPC route sends the decode the first answer named.
+- The gRPC pair route asks for that decode again too, behind the prefill's answer and with the same wait. Its call states no runtime and no transport. The route holds each decode the answer names to the request it built, and sends the first decode where none holds.
 - A pair is asked under the request's own id, the body's `rid`, and so is a decode asked again. The gateway's own engine is stated the same id where it decides the pair. So a spec that reads `rid: true` keys a pair as it keys a single request.
-- A pair's ask states no tenant and no band: no spec with a pair plan matches by a caller.
+- A pair's ask states the caller as a single request's does, in the same two fields. The service takes no pair plan in a spec that matches on the request, so no binding there reads them for a pair.
+- Its gRPC encode stage asks the service for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait. It asks ahead of the stage's prefill admission, as the pair router does.
+- An encode request's ask states no caller. Every host refuses an `epd` binding that matches by a tenant or a priority, so no binding would read one.
+- A shed or a queue of the service is that request's answer. Where the gateway's own engine decides the request and places nobody, the stage may ask that engine once more. The service is asked once a request.
+- An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it and is not asked. Nor is one that names its worker. A retry selects its pair alone, and the gateway's own engine decides it.
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
-- An encode request is not asked yet. The gateway's own engine decides it. So it does the pair of the pair router's deep health probe.
+- An encode request with no item is not asked: it is its pair alone, and the gateway's own engine decides it. So it does the pair of the pair router's deep health probe.
 - The pair router's token count is not asked. It is a single request over the prefill workers. A `Decide` frame names no worker list, and the service would read the model's `single` workers for it. The gateway's own engine places it, and the service holds no lease of it.
 - On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring. The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
+- A pair's decode asked again is the one exception. Its call states no hold, and the gateway holds the answer to the pair's runtime itself.
 - A realtime session's set-up is not asked either. The gateway's own engine places it as a `single` request of its model. The service holds no lease of it and counts no send of it.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
+- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`. The gateway takes it as it takes every pushed spec.
 - One reader takes the pushes. If it ends, the gateway logs one error and runs the spec in force until it starts again.
 - At its shutdown the gateway leaves the service behind its drain. It ends its reader and its link and waits for both, so the service reads the session's end then.
 - A pushed spec also rules how the gateway pairs and whether its routes shed: its `plans.pd-pair.pairing` and its bindings' `shed_when_all_vetoed`. Where the bindings differ on the shed word, the routes steer.
@@ -322,7 +329,10 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Under such a spec the service holds a request the gateway asks it for to the labels. The gateway's own engine holds one it decides itself.
 - A push that changes a model's `index` entry lets go of that model's trees of the old size or cadence. The model starts from an empty tree. Another model that keeps the old numbers keeps its trees.
 - A pushed spec can set `explain.sample`, and clear it. The gateway restates a request's id while the spec in force keeps a sample, so a kept decision stands under the id the response shows. While the spec keeps none, a client's own `x-smg-request-id` stays as it came.
-- Its dial is plain. Start the service without `--tls-cert`, and name the gateway listener in `--identity-as-told`.
+- Its dial is plain by default. Start the service without `--tls-cert` for it, and name the gateway listener in `--identity-as-told`.
+- With `--grand-central-ca-cert-path` its dial is TLS and never plain. The flag names the PEM file of the root that proves the service's certificate. The gateway trusts that root alone and holds the certificate to the address's host.
+- For such a gateway start the service with `--tls-cert` and `--tls-key`, and name the gateway listener in `--identity-as-told` still: the gateway presents no certificate of its own.
+- The gateway's start reads the root file as its dial does. A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start. A certificate that does not parse is passed over beside one that does.
 - A gRPC worker of the list gets its tokenizer from its row's `tokenizer_path` or `model_path` label, else from the gateway's `--tokenizer-path` or `--model-path`.
 - An HTTP worker of the list is dialed with the gateway's own client settings, as a worker it registers is: `--request-timeout-secs`, `--upstream-pool-idle-timeout-secs` and `--ca-cert-paths`. A request such a worker does not answer inside the request timeout ends in 504.
 - A worker of the list takes the gateway's own breaker settings, as a worker it registers does: `--cb-failure-threshold`, `--cb-success-threshold`, `--cb-timeout-duration-secs`, `--cb-window-duration-secs` and `--disable-circuit-breaker`. With none stated, 10 failures in a row open its breaker for 60 seconds.
@@ -381,7 +391,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A new session replaces the earlier one for that gateway. Hello can restore vetoes.
 - The controller pushes its policy spec behind every `Welcome` where it holds one, and again at each generation that enters. A session welcomed ahead of the spec's bytes is pushed them when they arrive. It waits for no `SpecAck`.
 - A `SpecAck` ends nothing. The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
-- Lease and pin restoration via `HelloPage` is unserved.
+- A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`. The controller restores the single leases they list, and `Welcome.leases_restored` counts them.
+- No pin is restored, and no pair's lease. [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
+- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3.
 
 **`Decide`.**
 
@@ -594,7 +606,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 **A pair's later decode.**
 
-- A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or later.
+- A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
 - The controller then issues the prefill's lease alone. `decode_chosen` answers `true`, and `dispatched_decode` books the decode at its send. A decode never sent leaves with its prefill.
 - Over a session welcomed outside the range its hello offered, the frame states none, and a controller that predates the word reads none. Either issues both sides. `decode_chosen` answers `false` for both, and the handle does not tell them apart.
 - The word is the host's own to state. A single request that states it is held as a single.
@@ -675,7 +687,7 @@ let placement = asked.place(&request)?;
 - One call asks the controller once. The route's own rule crosses in no frame.
 - The call asks for a single request, for a pair and for an encode request. The host's engine decides an encode request that names its worker.
 - A request with items beside facts or classes of another length than their list is not asked. The host's engine declines it. Where they turn so across the wait, the answer is given up, whatever it says.
-- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or later. Its decode then stands chosen, and the controller books it at its send.
+- A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill. The session must be of protocol 2 or 3. Its decode then stands chosen, and the controller books it at its send.
 - A handle its host asks by itself states its request's own word over such a session: [Holding a decision](#holding-a-decision) has its rule.
 - Its decode call stands in two halves too. The next section has it.
 - An `Asked` that is dropped unplaced releases the answer's lease.

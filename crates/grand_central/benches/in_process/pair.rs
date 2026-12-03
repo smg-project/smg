@@ -879,7 +879,8 @@ pub(super) fn runs(run: &Run) -> bool {
             binding.overload = Some(overload);
         }
     }
-    let spec = validated(&document);
+    super::admitted::named(run, &mut document);
+    let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     // Every prefill pairs with every decode: one partner class a side.

@@ -7,7 +7,10 @@
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 
-use crate::format::{CallSyntax, Emits, Format};
+use crate::{
+    format::{CallSyntax, Emits, Format},
+    shape::{CallLayout, Layout, Segment, Slot, Written},
+};
 
 /// The Ergo table.
 pub fn ergo() -> Format {
@@ -26,7 +29,28 @@ pub fn ergo() -> Format {
         .transition("calls", "call_open", "calls")
         .calls(CallSyntax::Json)
         .opens_turn("Assistant<ctrl0>")
-        .with_layout(super::thought_layout("<ctrl2>", "", ""))
+        .with_layout(layout())
+}
+
+/// What the template writes: nothing after the thought's closer, nothing between two calls, and
+/// a call's object compact, `{"name":"NAME","arguments":` before the arguments and `}` after.
+fn layout() -> Layout {
+    let piece = |text: &str| Segment::Lit(text.into());
+    Layout {
+        call: CallLayout {
+            header: Written(
+                [
+                    piece("{\"name\":\""),
+                    Segment::Slot(Slot::Name),
+                    piece("\",\"arguments\":"),
+                ]
+                .into(),
+            ),
+            trailer: "}".into(),
+            ..CallLayout::default()
+        },
+        ..super::thought_layout("<ctrl2>", "", "")
+    }
 }
 
 #[cfg(test)]
@@ -38,6 +62,7 @@ mod tests {
         event::{Event, Events},
         input::{EngineFinish, Input},
         parser::Parser,
+        shape::LayoutError,
         testing::{bytes, weather_tools},
         Declared,
     };
@@ -189,22 +214,50 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The tag of a forced call is the JSON family's, the same for every table under the JSON
-    /// syntax: the opener, a newline, the object spaced as the Qwen templates write it, a newline,
-    /// the closer. This template writes the object compact and with no newline (the compact row
-    /// of the case above), so inside the markers the tag is not the template's text:
-    /// `docs/tables.md` says so, and this case holds the tag as it stands.
+    /// The tag of a forced call writes the template's text inside the markers: the object compact
+    /// and with no newline (the compact row of the case above), as the table's layout gives the
+    /// call's header and trailer. The layout fits the table; one whose header does not hold the
+    /// name, or that names a close, does not; and one that does not fit shapes nothing, the tag
+    /// then being the family's.
     #[test]
-    fn a_forced_calls_tag_is_the_json_familys() {
+    fn a_forced_calls_tag_is_the_templates() {
         let grammar = ergo()
             .grammar(&weather_tools(), true, false)
             .expect("a grammar");
         let payload = grammar.payload().to_string();
         for text in [
-            r#""begin":"<ctrl3>\n{\"name\": \"get_weather\", \"arguments\": ""#,
-            r#""end":"}\n<ctrl4>""#,
+            r#""begin":"<ctrl3>{\"name\":\"get_weather\",\"arguments\":""#,
+            r#""end":"}<ctrl4>""#,
         ] {
             assert!(payload.contains(text), "{text} is not in {payload}");
         }
+        assert_eq!(layout().check(&ergo()), Ok(()));
+        let mut unnamed = layout();
+        unnamed.call.header = Written::literal("{\"name\":");
+        assert_eq!(unnamed.check(&ergo()), Err(LayoutError::Places("header")));
+        let mut closed = layout();
+        closed.call.close = Some("<ctrl2>".into());
+        assert_eq!(
+            closed.check(&ergo()),
+            Err(LayoutError::Close("call's close"))
+        );
+        let mut valued = layout();
+        valued.call.header = Written(
+            [
+                Segment::Lit("{\"name\":\"".into()),
+                Segment::Slot(Slot::Name),
+                Segment::Slot(Slot::Value),
+            ]
+            .into(),
+        );
+        assert_eq!(valued.check(&ergo()), Err(LayoutError::Places("header")));
+        let unshaped = ergo()
+            .with_layout(valued)
+            .grammar(&weather_tools(), true, false)
+            .expect("a grammar")
+            .payload()
+            .to_string();
+        let family = r#""begin":"<ctrl3>\n{\"name\": \"get_weather\", \"arguments\": ""#;
+        assert!(unshaped.contains(family), "{family} is not in {unshaped}");
     }
 }

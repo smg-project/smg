@@ -11,6 +11,7 @@ use smg_worker::identity::basic::WorkerLoadGuard;
 use super::*;
 use crate::{
     document::spec::Bounds,
+    engine::view::fingerprint,
     tracking::{Placed, PlacedPair, Stated},
 };
 
@@ -79,6 +80,76 @@ fn a_pair_is_placed_by_the_binding_its_prompt_size_names() {
         ("prefill", decode, Some(1))
     );
     assert_eq!(placed_by(None, "none"), ("prefill", decode, Some(1)));
+}
+
+/// The stock pair document stated by three bindings, in the engine of a
+/// host that states a request's tenant and its priority band. The first
+/// takes the pairs of the tenant `acme` under the prefill profile `tenants`,
+/// the second the pairs of band 100 and above under `banded`, and the third
+/// every other pair under `prefill`. The three name the one decode profile,
+/// and every decision is kept as a sample.
+fn pairs_by_caller() -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.generation = 1;
+    document.explain.sample = 1;
+    let prefill = document.profiles["prefill"].clone();
+    let mut by_tenant = document.bindings[0].clone();
+    by_tenant.matcher.tenant = Some("acme".to_owned());
+    let mut by_band = document.bindings[0].clone();
+    by_band.matcher.priority = Some(Bounds {
+        min: Some(100),
+        max: None,
+    });
+    for (binding, name) in [(&mut by_tenant, "tenants"), (&mut by_band, "banded")] {
+        document.profiles.insert(name.to_owned(), prefill.clone());
+        binding
+            .profiles
+            .insert("prefill".to_owned(), name.to_owned());
+    }
+    document.bindings.insert(0, by_band);
+    document.bindings.insert(0, by_tenant);
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(spec.expect("the document validates")))
+}
+
+/// A pair is placed by the binding its caller names among its model's pair
+/// bindings, under a host that states the caller. A tenant is matched by
+/// its text and by its fingerprint alike, and a band by its number. The
+/// first binding that takes the request decides it, so the tenant's pair in
+/// a high band stays the tenant's. A pair that states no caller is of no
+/// tenant and in band zero, and the last binding takes it.
+#[test]
+fn a_pair_is_placed_by_the_binding_its_caller_names() {
+    let engine = pairs_by_caller();
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    let acme = fingerprint(b"acme");
+    let placed_by = |tenant: Option<&'static str>, hash: u64, band: i32, id: &'static str| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        (request.tenant, request.tenant_hash, request.priority) = (tenant, hash, band);
+        request.request_id = Some(id);
+        let placement = engine.place(&request).expect("a placement");
+        let record = engine
+            .explained(id.as_bytes())
+            .expect("the decision is kept");
+        (placement.profile, record.binding)
+    };
+    assert_eq!(placed_by(Some("acme"), 0, 0, "text"), ("tenants", Some(0)));
+    assert_eq!(placed_by(None, acme, 0, "print"), ("tenants", Some(0)));
+    assert_eq!(placed_by(None, acme, 200, "both"), ("tenants", Some(0)));
+    assert_eq!(
+        placed_by(Some("other"), 0, 100, "band"),
+        ("banded", Some(1))
+    );
+    assert_eq!(
+        placed_by(Some("other"), 0, 99, "under"),
+        ("prefill", Some(2))
+    );
+    assert_eq!(placed_by(None, 0, 0, "none"), ("prefill", Some(2)));
 }
 
 /// A pair's request that names a profile is placed as one that names none,

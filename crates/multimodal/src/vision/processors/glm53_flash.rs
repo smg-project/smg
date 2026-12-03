@@ -940,6 +940,24 @@ mod tests {
         }
     }
 
+    /// The resize filter follows the resampling filter of the config (the
+    /// `resample` key): 3, and a config without one, keep bicubic; another
+    /// value takes its own filter.
+    #[test]
+    fn the_resize_filter_follows_the_resample_key() {
+        let filter = |resample: Option<usize>| {
+            let mut config = config(MAX_IMAGE_TOKENS);
+            config.resampling = resample;
+            let params = Params::from_config(&config, false).unwrap();
+            Pixels::from_config(&config, params).unwrap().filter
+        };
+
+        assert_eq!(filter(Some(3)), FilterType::CatmullRom);
+        assert_eq!(filter(None), FilterType::CatmullRom);
+        assert_eq!(filter(Some(2)), FilterType::Triangle);
+        assert_eq!(filter(Some(0)), FilterType::Nearest);
+    }
+
     /// A processor is built for images or video; any other modality is
     /// refused when it is built rather than on every call.
     #[test]

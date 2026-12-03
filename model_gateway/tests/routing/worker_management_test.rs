@@ -1211,4 +1211,83 @@ mod under_a_controller_tests {
         let (status, answer) = send(&keyed, "POST", "/workers", Some(worker)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {answer}");
     }
+
+    /// A gateway under a controller (`--grand-central-address`) polls no
+    /// worker's load, and its two loads routes say so: `GET /loads` and its
+    /// alias `GET /get_loads` answer 409 `LOADS_CONTROLLER_OWNED` in the
+    /// worker routes' error body, with a query or with none. The public
+    /// route answers a caller that shows no key. The alias is an admin
+    /// route: its refusal stands behind the routes' authentication.
+    #[tokio::test]
+    async fn a_gateway_under_a_controller_refuses_a_read_of_the_loads() {
+        // Nothing listens at the address: the follower dials and waits.
+        let unserved = RefusedAddress::reserve();
+        let refusal = json!({
+            "error": "This gateway is under a Grand Central controller \
+                      (--grand-central-address): it polls no worker's load.",
+            "code": "LOADS_CONTROLLER_OWNED"
+        });
+        let (app, _context) = under_a_controller(&unserved, None).await;
+        for uri in [
+            "/loads",
+            "/get_loads",
+            "/loads?model=a-model",
+            "/get_loads?no=such",
+        ] {
+            let (status, answer) = send(&app, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{uri}: {answer}");
+            assert_eq!(answer, refusal, "{uri}");
+        }
+
+        let (keyed, _context) = under_a_controller(&unserved, Some("admin-key")).await;
+        let (status, answer) = send(&keyed, "GET", "/loads", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "the public route: {answer}");
+        assert_eq!(answer, refusal, "the public route, no key");
+        let (status, answer) = send(&keyed, "GET", "/get_loads", None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the alias, no key: {answer}"
+        );
+        let with_key = Request::builder()
+            .uri("/get_loads")
+            .header("authorization", "Bearer admin-key")
+            .body(Body::empty())
+            .unwrap();
+        let response = keyed.clone().oneshot(with_key).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "the alias, keyed");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer, refusal, "the alias, keyed");
+    }
+
+    /// The refusal is the follower's alone. A classic gateway, and one with
+    /// Grand Central in its own process (`--grand-central on` and no
+    /// controller's address), answer both loads routes with their usual
+    /// object, as before: here with no worker polled, so with no load in it.
+    #[tokio::test]
+    async fn a_gateway_under_no_controller_answers_the_loads_as_before() {
+        for grand_central in [false, true] {
+            let config = RouterConfig {
+                grand_central,
+                ..Default::default()
+            };
+            let context = AppContext::from_config(config, 10, None, None)
+                .await
+                .unwrap();
+            let context = Arc::new(context);
+            let router = Arc::new(HttpRouter::new(&context).await.unwrap());
+            let app = create_test_app_with_context(router, Arc::clone(&context));
+            for uri in ["/loads", "/get_loads"] {
+                let body = json_of(&app, uri).await;
+                let at = format!("the option {grand_central}, {uri}: {body}");
+                assert_eq!(body["loads"], json!([]), "{at}");
+                assert_eq!(body["dp_rank_count"], json!(0), "{at}");
+                let version = concat!("smg-", env!("CARGO_PKG_VERSION"));
+                assert_eq!(body["version"], json!(version), "{at}");
+            }
+        }
+    }
 }

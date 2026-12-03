@@ -88,13 +88,13 @@ fn busy(worker: Arc<dyn Worker>) -> WorkerLoadGuard {
 /// The URL of the worker a set-up of [`MODEL`] lands on. Its handle is let
 /// go here: the session ends at once.
 async fn set_up(router: &Router) -> String {
-    let handle = router.select_realtime_worker(MODEL, None).await;
+    let handle = router.select_realtime_worker(MODEL, None, || None).await;
     handle.expect("a realtime worker").url().to_owned()
 }
 
 /// The refusal a set-up of `model` is answered.
 async fn refusal(router: &Router, model: &str) -> Response {
-    let handle = router.select_realtime_worker(model, None).await;
+    let handle = router.select_realtime_worker(model, None, || None).await;
     handle.expect_err("a refusal")
 }
 
@@ -111,7 +111,7 @@ async fn with_no_engine_a_set_up_takes_the_least_loaded_realtime_worker() {
     }
 
     let b = at(&router, B);
-    let handle = router.select_realtime_worker(MODEL, None).await;
+    let handle = router.select_realtime_worker(MODEL, None, || None).await;
     let handle = handle.expect("a realtime worker");
     assert_eq!(b.load(), 0, "the handle alone counts nothing");
     let hold = handle.hold_load(None);
@@ -245,7 +245,7 @@ async fn a_set_up_nobody_can_take_is_answered_by_the_front_under_the_engine() {
     assert_eq!(unserved.status(), StatusCode::NOT_FOUND);
 
     let router = two_realtime_and_one_plain();
-    let placed = router.select_realtime_worker(MODEL, None).await;
+    let placed = router.select_realtime_worker(MODEL, None, || None).await;
     assert!(placed.is_ok(), "with no engine no spec is read");
     Refusing::Unbound.single_on(&router.policy_registry);
     let unbound = refusal(&router, MODEL).await;
@@ -275,7 +275,9 @@ async fn a_worker_with_no_model_cards_takes_its_own_models_set_ups_under_the_eng
     preset_on(&router, "round_robin");
     let other = refusal(&router, MODEL).await;
     assert_eq!(other.status(), StatusCode::NOT_FOUND);
-    let own = router.select_realtime_worker(UNKNOWN_MODEL_ID, None).await;
+    let own = router
+        .select_realtime_worker(UNKNOWN_MODEL_ID, None, || None)
+        .await;
     assert_eq!(own.expect("a set-up of its own model").url(), A);
 }
 
@@ -296,12 +298,12 @@ async fn a_set_up_that_names_an_alias_is_placed_over_its_models_list() {
         router(vec![worker.build()])
     };
     let off = aliased();
-    let handle = off.select_realtime_worker(ALIAS, None).await;
+    let handle = off.select_realtime_worker(ALIAS, None, || None).await;
     assert_eq!(handle.expect("a realtime worker").url(), A);
 
     let on = aliased();
     the_models_binding_on(&on);
-    let handle = on.select_realtime_worker(ALIAS, None).await;
+    let handle = on.select_realtime_worker(ALIAS, None, || None).await;
     assert_eq!(handle.expect("a realtime worker").url(), A);
 }
 
@@ -342,7 +344,7 @@ async fn a_set_up_of_an_overloaded_pool_is_shed_with_no_engine_and_under_the_eng
 #[tokio::test]
 async fn a_set_up_the_engine_refuses_to_decide_is_a_500_under_its_own_code() {
     let router = two_realtime_and_one_plain();
-    let placed = router.select_realtime_worker(MODEL, None).await;
+    let placed = router.select_realtime_worker(MODEL, None, || None).await;
     assert!(placed.is_ok(), "with no engine nothing refuses");
     Refusing::Faulted.single_on(&router.policy_registry);
     let faulted = refusal(&router, MODEL).await;
@@ -422,7 +424,7 @@ async fn a_session_keeps_its_placement_to_its_handles_end() {
     let a = at(&router, A);
 
     // A session that asks its hold.
-    let handle = router.select_realtime_worker(MODEL, None).await;
+    let handle = router.select_realtime_worker(MODEL, None, || None).await;
     let handle = handle.expect("a realtime worker");
     assert_eq!(heard(), ["issued", "dispatched Single"]);
     assert_eq!(a.load(), 1, "the handle counts the session");
@@ -436,7 +438,7 @@ async fn a_session_keeps_its_placement_to_its_handles_end() {
     assert_eq!(heard(), whole, "an end nobody reported, and no release");
 
     // A session that asks none.
-    let handle = router.select_realtime_worker(MODEL, None).await;
+    let handle = router.select_realtime_worker(MODEL, None, || None).await;
     let handle = handle.expect("a realtime worker");
     assert_eq!((a.load(), heard().len()), (1, 5));
     drop(handle);

@@ -433,6 +433,8 @@ impl SglangScheduler for MockScheduler {
                     .return_logprob
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 score_ids: req.token_ids_logprob.clone(),
+                named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
+                named_score_ids: req.token_ids_logprob.clone(),
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(media),
@@ -1220,6 +1222,48 @@ mod tests {
             })
             .collect();
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
+    }
+
+    /// A call that takes a scripted answer leaves what it asked under its
+    /// worker ([`script::asked`]): the request id, the prompt ids, the
+    /// choices as the request names them (none here: 0), the token limit,
+    /// the stream flag, the top logprobs as the request names them (-1
+    /// here, where the worker serves no alternative) and the ids to score.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_473);
+        assert_eq!(script::asked(&service.name), Some(Vec::new()));
+        script::enqueue(
+            &service.name,
+            vec![
+                Answer::parse(&json!({"output_text": "", "token_id_logprobs": [-0.1, -2.3]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("sw-asked", &[1, 2, 3, 4], false);
+        req.sampling_params = Some(sg::SamplingParams {
+            max_new_tokens: Some(0),
+            ..Default::default()
+        });
+        req.return_logprob = true;
+        req.top_logprobs_num = -1;
+        req.token_ids_logprob = vec![42, 5];
+        let frames = read_frames(&service, req).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "sw-asked",
+                "prompt_ids": [1, 2, 3, 4],
+                "n": 0,
+                "max_new_tokens": 0,
+                "stream": false,
+                "logprobs": -1,
+                "score_ids": [42, 5],
+            })])
+        );
     }
 
     /// A prefill-only scoring request (no new tokens, `token_ids_logprob` set)

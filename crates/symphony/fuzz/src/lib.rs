@@ -717,9 +717,10 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
     let mut finished = false;
     // Whether the last event was the word of a call, or a string in it, that the stream's stop
     // closed (`Malformed { OpenAtTheStop }`, of no bytes), or of a string the call's closing
-    // marker closed (`Malformed { OpenAtTheMarker }`): the fragment right after it may close the
-    // string with no byte of the output behind it, since the model's own end of output, or of
-    // the call, is what closed it.
+    // marker closed (`Malformed { OpenAtTheMarker }`) or the tag of a parameter declared beside
+    // it closed (`Malformed { OpenAtASiblingsTag }`): the fragment right after it may close the
+    // string with no byte of the output behind it, since the model's own end of output, of the
+    // call, or of the value is what closed it, its bytes the call's or the next parameter's.
     let mut after_the_stops_word = false;
     for (at, event) in replayed.events.iter().enumerate() {
         let place = || format!("{} ({which}), event {at}: {event:?}", describe(case));
@@ -750,9 +751,10 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
                     // A fragment that closes a string the arguments so far left open carries the
                     // bytes that closed it, the model's quote, closing tag or token: a closing
                     // quote with no byte of the output behind it (none, or whitespace alone) is
-                    // one the reader made up for a value the model never closed. The one
-                    // exception is the model's own end of output: the stop has no bytes, and the
-                    // word right before the fragment says the stop closed the string.
+                    // one the reader made up for a value the model never closed. The exception
+                    // is a string the model's own end closed (of output, of the call, or of the
+                    // value at a sibling's tag), whose bytes are no byte of the string: the word
+                    // right before the fragment says so.
                     breach(
                         "made-up-quote",
                         !closes_an_open_string(so_far, json)
@@ -883,12 +885,15 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
             }
             Event::Malformed { text, why } => {
                 // The word of a call, or a string in it, that the stream's stop closed, or of a
-                // string the call's closing marker closed: the fragment right after it may close
-                // the string with no bytes behind it, and the call's arguments at its end are
-                // whole JSON, which the end checks as for a call no word was said about.
+                // string the call's closing marker or a sibling parameter's tag closed: the
+                // fragment right after it may close the string with no bytes behind it, and the
+                // call's arguments at its end are whole JSON, which the end checks as for a call
+                // no word was said about.
                 let stops_word = matches!(
                     why,
-                    MalformedReason::OpenAtTheStop | MalformedReason::OpenAtTheMarker
+                    MalformedReason::OpenAtTheStop
+                        | MalformedReason::OpenAtTheMarker
+                        | MalformedReason::OpenAtASiblingsTag
                 ) && text.text.is_empty();
                 after_the_stops_word = stops_word;
                 // A word of a reading that costs the call nothing (a closing tag that names
@@ -1482,6 +1487,21 @@ mod tests {
             finish(1),
         ]);
         assert_eq!(breach_in(Table::Qwen3Tagged, closed), None);
+        // A string the tag of a parameter declared beside it closed: the word of no bytes right
+        // before the quote says so, and the tag's bytes go with the parameter it opens.
+        let mut at_a_sibling = open();
+        at_a_sibling.extend([
+            Event::Malformed {
+                text: Text::uncounted(""),
+                why: MalformedReason::OpenAtASiblingsTag,
+            },
+            arguments(0, "\"", ""),
+            arguments(0, ", \"days\": 3", "<days>3</days>"),
+            arguments(0, "}", ""),
+            end(0, "</invoke>"),
+            finish(1),
+        ]);
+        assert_eq!(breach_in(Table::MinimaxM3, at_a_sibling), None);
         assert!(closes_an_open_string("{\"a\": \"x", "\""));
         assert!(closes_an_open_string("{\"a\": \"x\\\"", "y\""));
         assert!(!closes_an_open_string("{\"a\": \"x\"", "}"));

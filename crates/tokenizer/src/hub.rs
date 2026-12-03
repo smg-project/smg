@@ -8,6 +8,8 @@ use hf_hub::{
     Cache, Repo, RepoType,
 };
 
+use crate::factory::Readings;
+
 /// Environment variable for HuggingFace token
 /// Note: The hf-hub crate's from_env() doesn't read HF_TOKEN directly,
 /// it only reads from the token file. We explicitly read this env var
@@ -76,7 +78,11 @@ fn is_chat_template_file(filename: &str) -> bool {
 /// Attempt to download tokenizer files from Hugging Face
 /// Returns the directory containing the downloaded tokenizer files
 pub async fn download_tokenizer_from_hf(model_id: impl AsRef<Path>) -> anyhow::Result<PathBuf> {
-    Ok(download_tokenizer_snapshot(model_id.as_ref()).await?.dir)
+    Ok(
+        download_tokenizer_snapshot(model_id.as_ref(), Readings::Released)
+            .await?
+            .dir,
+    )
 }
 
 /// The tokenizer files and code come from the same Hub commit. Keep the
@@ -109,6 +115,7 @@ impl TokenizerSnapshot {
 
 pub(crate) async fn download_tokenizer_snapshot(
     model_id: &Path,
+    readings: Readings,
 ) -> anyhow::Result<TokenizerSnapshot> {
     let api = build_api()?;
     let model_name = model_id.display().to_string();
@@ -162,7 +169,7 @@ pub(crate) async fn download_tokenizer_snapshot(
     }
 
     // Download all tokenizer files
-    for sib in tokenizer_files {
+    for sib in &tokenizer_files {
         match snapshot_file(&repo, cached_snapshot.as_deref(), &sib.rfilename).await {
             Ok(path) => {
                 if cache_dir.is_none() {
@@ -207,11 +214,48 @@ pub(crate) async fn download_tokenizer_snapshot(
 
     let dir = cache_dir
         .ok_or_else(|| anyhow::anyhow!("Invalid HF cache path for model '{model_name}'"))?;
+    let dir = tokenizer_dir(
+        dir,
+        tokenizer_files.iter().map(|sib| sib.rfilename.as_str()),
+        readings,
+    );
     Ok(TokenizerSnapshot {
         dir,
         repo,
         files: info.siblings,
     })
+}
+
+/// The folder the loaders read: the snapshot `root`. A load with
+/// [`Readings::Released`] whose `root` holds neither `tokenizer.json` nor
+/// `tokenizer_config.json` reads the folder of the first listed file that is
+/// not a chat template instead (the folder above it where that one is
+/// `original`), as the release did for a repository that keeps its tokenizer
+/// files in a subfolder.
+fn tokenizer_dir<'a>(
+    root: PathBuf,
+    listed: impl IntoIterator<Item = &'a str>,
+    readings: Readings,
+) -> PathBuf {
+    if readings == Readings::Current
+        || ["tokenizer.json", "tokenizer_config.json"]
+            .iter()
+            .any(|name| root.join(name).exists())
+    {
+        return root;
+    }
+    let folder = listed
+        .into_iter()
+        .find(|name| !is_chat_template_file(name))
+        .and_then(|name| Path::new(name).parent())
+        .map(|folder| match folder.file_name() {
+            Some(name) if name == "original" => folder.parent().unwrap_or(folder),
+            _ => folder,
+        });
+    match folder {
+        Some(folder) if !folder.as_os_str().is_empty() => root.join(folder),
+        _ => root,
+    }
 }
 
 async fn snapshot_file(
@@ -279,7 +323,10 @@ mod tests {
 
     use hf_hub::api::tokio::ApiError;
 
-    use super::{describe, is_absent, is_chat_template_file, is_tokenizer_file, is_weight_file};
+    use super::{
+        describe, is_absent, is_chat_template_file, is_tokenizer_file, is_weight_file,
+        tokenizer_dir, Readings,
+    };
 
     /// The error `repo.get` returns when the Hub answers `status` to the
     /// file's request (hf-hub runs `error_for_status` on the answer).
@@ -400,5 +447,90 @@ mod tests {
         assert!(is_weight_file("pytorch_model.bin"));
         assert!(!is_weight_file("tokenizer.json"));
         assert!(!is_weight_file("config.json"));
+    }
+
+    /// A snapshot folder holding these files, all empty.
+    fn snapshot(files: &[&str]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        for file in files {
+            let path = root.path().join(file);
+            std::fs::create_dir_all(path.parent().expect("a file has a folder"))
+                .expect("the folders of the snapshot");
+            std::fs::write(&path, "").expect("a file of the snapshot");
+        }
+        root
+    }
+
+    #[test]
+    fn a_repository_with_its_tokenizer_in_a_subfolder_is_read_from_that_folder() {
+        let listed = [
+            "tokenizer/chat_template.jinja",
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+        ];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root.join("tokenizer")
+        );
+    }
+
+    /// A load with remote code reads the snapshot root of such a repository,
+    /// as before; the folder rule is the reading of a load without it.
+    #[test]
+    fn a_load_with_remote_code_reads_the_snapshot_root_of_a_subfolder_repository() {
+        let listed = [
+            "tokenizer/tokenizer.json",
+            "tokenizer/tokenizer_config.json",
+        ];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(tokenizer_dir(root.clone(), listed, Readings::Current), root);
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root.join("tokenizer")
+        );
+    }
+
+    #[test]
+    fn a_nested_template_listed_first_leaves_the_snapshot_root() {
+        let listed = ["additional_chat_templates/tool_use.jinja", "tokenizer.json"];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root
+        );
+    }
+
+    #[test]
+    fn a_nested_template_listed_first_beside_a_root_model_file_leaves_the_root() {
+        let listed = [
+            "additional_chat_templates/tool_use.jinja",
+            "tokenizer.model",
+        ];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root
+        );
+    }
+
+    #[test]
+    fn a_tokenizer_under_original_is_read_from_the_folder_above() {
+        let listed = ["original/tokenizer.model"];
+        let snapshot = snapshot(&listed);
+        let root = snapshot.path().to_path_buf();
+
+        assert_eq!(
+            tokenizer_dir(root.clone(), listed, Readings::Released),
+            root
+        );
     }
 }

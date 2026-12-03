@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use super::*;
 use crate::middleware::scheduler::{ClassConfig, PrioritySchedulerYaml};
@@ -9,6 +9,15 @@ fn default_settings() -> SchedulerSettings {
 
 fn rid(s: &str) -> RequestId {
     RequestId(s.to_string())
+}
+
+/// Whether the registry holds a request with this id, in any class.
+fn registered(scheduler: &PriorityScheduler, id: &RequestId) -> bool {
+    scheduler
+        .inflight_registry
+        .read()
+        .iter()
+        .any(|class| class.newest_first().any(|handle| handle.request_id() == id))
 }
 
 #[test]
@@ -89,9 +98,9 @@ async fn test_registry_inserts_on_acquire_and_removes_on_drop() {
     let permit = scheduler
         .acquire_inflight(Class::Default, id.clone())
         .expect("admitted");
-    assert!(scheduler.inflight_registry.read().contains_key(&id));
+    assert!(registered(&scheduler, &id));
     drop(permit);
-    assert!(!scheduler.inflight_registry.read().contains_key(&id));
+    assert!(!registered(&scheduler, &id));
 }
 
 // ── admit ────────────────────────────────────────────────────────
@@ -305,9 +314,8 @@ async fn test_send_to_head_skips_waiters_with_closed_receivers() {
     let permit = live_rx.try_recv().expect("live permit delivered");
     assert_eq!(permit.handle().request_id().0, "live");
     // Registry should hold only the live request — never the dead one.
-    let registry = scheduler.inflight_registry.read();
-    assert!(registry.contains_key(&rid("live")));
-    assert!(!registry.contains_key(&rid("dead")));
+    assert!(registered(&scheduler, &rid("live")));
+    assert!(!registered(&scheduler, &rid("dead")));
 }
 
 #[test]
@@ -1111,25 +1119,151 @@ fn test_find_victim_walks_no_handle_when_no_lower_class_is_in_flight() {
 }
 
 #[test]
-fn test_find_victim_still_walks_when_a_lower_request_is_ahead_of_its_first_byte() {
+fn test_find_victim_stops_at_the_newest_request_ahead_of_its_first_byte() {
     let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
     let streaming = sched
         .acquire_inflight(Class::Bulk, rid("streaming"))
         .unwrap();
     assert!(streaming.try_mark_first_byte());
-    let _waiting = sched
-        .acquire_inflight(Class::Default, rid("waiting"))
+    let _older = sched
+        .acquire_inflight(Class::Default, rid("older"))
+        .unwrap();
+    let _newer = sched
+        .acquire_inflight(Class::Default, rid("newer"))
         .unwrap();
     victim_walk::take();
     let victim = sched
         .find_preemption_victim(Class::Interactive)
-        .expect("the request ahead of its first byte is a victim");
-    assert_eq!(victim.request_id().0, "waiting");
+        .expect("a request ahead of its first byte is a victim");
+    assert_eq!(victim.request_id().0, "newer");
     assert_eq!(
         victim_walk::take(),
-        2,
-        "the walk reads every handle in flight"
+        1,
+        "the walk stops at the newest request of the lowest class that holds one"
     );
+}
+
+#[test]
+fn test_find_victim_passes_a_request_marked_on_its_handle_once() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let streaming: Vec<_> = (0..6)
+        .map(|i| {
+            let permit = sched
+                .acquire_inflight(Class::Bulk, rid(&format!("bulk-{i}")))
+                .unwrap();
+            // Marked on the handle, the request stays counted ahead of its
+            // first byte, so the walk still reads its class.
+            assert!(permit.handle().try_mark_first_byte(1));
+            permit
+        })
+        .collect();
+    victim_walk::take();
+    assert!(sched.find_preemption_victim(Class::Interactive).is_none());
+    assert_eq!(victim_walk::take(), 6, "the first walk passes each request");
+    assert!(sched.find_preemption_victim(Class::Interactive).is_none());
+    assert_eq!(
+        victim_walk::take(),
+        0,
+        "a request the walk passed is not inspected again"
+    );
+    drop(streaming);
+    let _waiting = sched.acquire_inflight(Class::Bulk, rid("waiting")).unwrap();
+    let victim = sched
+        .find_preemption_victim(Class::Interactive)
+        .expect("a request admitted behind the releases is a victim");
+    assert_eq!(victim.request_id().0, "waiting");
+    assert_eq!(victim_walk::take(), 1);
+}
+
+#[test]
+fn test_find_victim_over_a_run_of_preemptions_passes_each_request_twice_at_most() {
+    const REQUESTS: u16 = 32;
+    let sched = PriorityScheduler::new(&preempt_settings(), 2 * REQUESTS).unwrap();
+    let _admitted: Vec<_> = (0..REQUESTS)
+        .map(|i| {
+            sched
+                .acquire_inflight(Class::Default, rid(&format!("default-{i}")))
+                .unwrap()
+        })
+        .collect();
+    victim_walk::take();
+    // What `admit` does with a victim: it marks the request, which stays in
+    // flight until its handler unwinds.
+    let mut preempted = 0;
+    while let Some(victim) = sched.find_preemption_victim(Class::Interactive) {
+        assert!(victim.try_mark_preempted());
+        sched.leave_ahead_count(&victim);
+        preempted += 1;
+    }
+    assert_eq!(preempted, REQUESTS);
+    assert!(
+        victim_walk::take() <= 2 * u64::from(REQUESTS),
+        "a marked victim still in flight is passed once more, not at every walk"
+    );
+}
+
+/// The victim by the rule itself, read from the permits in the order the
+/// test admitted them: the lowest class under `waiter` that holds a request
+/// ahead of its first byte, and of that class the one admitted last.
+fn victim_by_rule(admitted: &[SchedulerPermit], waiter: Class) -> Option<&Arc<InflightHandle>> {
+    Class::ALL
+        .into_iter()
+        .filter(|class| *class < waiter)
+        .find_map(|class| {
+            admitted
+                .iter()
+                .rev()
+                .map(SchedulerPermit::handle)
+                .find(|handle| handle.class() == class && handle.is_preemptible())
+        })
+}
+
+#[test]
+fn test_find_victim_is_the_newest_of_the_lowest_class_over_mixed_admissions_and_releases() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 64).unwrap();
+    let mut admitted: Vec<SchedulerPermit> = Vec::new();
+    // A fixed sequence of admissions of every class, first bytes, preemptions
+    // and releases out of admission order, so released places are used again.
+    let mut state = 0x9e37_79b9_u32;
+    let mut next = |bound: usize| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) as usize % bound
+    };
+    for step in 0..600 {
+        match next(5) {
+            0 if !admitted.is_empty() => {
+                let at = next(admitted.len());
+                drop(admitted.remove(at));
+            }
+            1 if !admitted.is_empty() => {
+                let at = next(admitted.len());
+                let _ = admitted[at].try_mark_first_byte();
+            }
+            2 => {
+                if let Some(victim) = sched.find_preemption_victim(Class::System) {
+                    assert!(victim.try_mark_preempted());
+                    sched.leave_ahead_count(&victim);
+                }
+            }
+            _ if admitted.len() < 48 => {
+                let class = Class::ALL[next(4)];
+                let permit = sched
+                    .acquire_inflight(class, rid(&format!("r{step}")))
+                    .expect("under capacity");
+                admitted.push(permit);
+            }
+            _ => {}
+        }
+        for waiter in Class::ALL {
+            let found = sched.find_preemption_victim(waiter);
+            let expected = victim_by_rule(&admitted, waiter);
+            assert_eq!(
+                found.map(|handle| handle.request_id().0.clone()),
+                expected.map(|handle| handle.request_id().0.clone()),
+                "step {step}, waiter {waiter:?}"
+            );
+        }
+    }
 }
 
 #[test]

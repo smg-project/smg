@@ -1575,4 +1575,40 @@ mod tests {
         });
         assert_eq!(compared, [(8, 24, 24), (64, 192, 192), (512, 1536, 1536)]);
     }
+
+    #[test]
+    fn a_call_that_starts_behind_an_open_call_of_its_index_takes_none_of_its_fragments() {
+        // The lone call ends while a call beside it stays open: a call of that index that starts
+        // then opened behind it, and the stream gives their fragment to the first open one.
+        let events = [
+            call(0, "get_weather"),
+            call(1, "get_time"),
+            end(0),
+            call(1, "get_date"),
+            arguments(1, r#"{"zone":"CET"}"#),
+            end(1),
+            end(1),
+            finish(FinishReason::Stop, 3),
+        ];
+        let items = wire(&stream("resp_6", &events).1.expect("an output").items);
+        let read: Vec<(&str, &str)> = items
+            .as_array()
+            .expect("an array")
+            .iter()
+            .map(|item| {
+                (
+                    item["name"].as_str().expect("a name"),
+                    item["arguments"].as_str().expect("arguments"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("get_weather", ""),
+                ("get_time", r#"{"zone":"CET"}"#),
+                ("get_date", "")
+            ]
+        );
+    }
 }

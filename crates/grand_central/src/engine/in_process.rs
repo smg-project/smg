@@ -51,6 +51,7 @@
 //! that read who holds a prompt, the record of the prefixes it sent
 //! ([`overlap`]).
 
+mod admitted;
 mod binding_labels;
 mod budget;
 mod by_canary;
@@ -203,11 +204,12 @@ pub struct InProcess {
     /// last ([`Self::in_force`]). Written behind the document where a new
     /// one is put in force ([`Self::apply`]).
     applied: AtomicU64,
-    /// Two words of the document in force, in one byte
-    /// ([`InForce::words`]): its pairing ([`Self::pairing`]) and whether it
-    /// keeps a sample ([`Self::keeps_sample`]). Written behind the number
-    /// where a document is put in force ([`Self::apply`]), and nowhere
-    /// else: a host reads either word by one load.
+    /// Three words of the document in force, in one byte
+    /// ([`InForce::words`]): its pairing ([`Self::pairing`]), whether it
+    /// keeps a sample ([`Self::keeps_sample`]) and whether a binding of it
+    /// issues a session id ([`Self::issues_session_ids`]). Written behind
+    /// the number where a document is put in force ([`Self::apply`]), and
+    /// nowhere else: a host reads each word by one load.
     words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
@@ -405,6 +407,11 @@ pub(crate) struct PoolMembers {
     /// ([`Self::affinity`]): read at the list's first such decision, and by
     /// no other.
     affinity: PoolAffinity,
+    /// The model of the list's first request under a document that turns
+    /// an admission on, and that model's pressure lines where a binding of
+    /// it names one ([`Self::lines`]): a word for each pool of a plan the
+    /// list may stand in, since one list may be both of a pair's.
+    lines: [OnceLock<(Box<str>, admitted::LinesWord)>; 2],
 }
 
 /// A word every pick over a pool writes, on cache lines of its own: what
@@ -893,6 +900,18 @@ impl InProcess {
         document::samples_of(self.words.load(Ordering::Acquire))
     }
 
+    /// Whether a binding of the document in force issues a session id: its
+    /// sessions rule says `issue_session_id`. One load, and the word turns
+    /// where [`Self::pairing`] turns. Under any other document no request
+    /// is asked an id: the value a host lends a request
+    /// ([`PlaceRequest::issued_session`](crate::engine::PlaceRequest::issued_session))
+    /// is read nowhere. A host that writes its own id onto a request for
+    /// the word alone asks it here first.
+    #[must_use]
+    pub fn issues_session_ids(&self) -> bool {
+        document::issues_of(self.words.load(Ordering::Acquire))
+    }
+
     /// Whether some decision of one of `phases` places by a ring under the
     /// document in force
     /// ([`needs_for_phase`](crate::engine::Engine::needs_for_phase)): for a
@@ -951,6 +970,7 @@ impl InProcess {
             labelled: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
+            lines: Default::default(),
         }
     }
 }
@@ -1126,6 +1146,34 @@ impl Loaded<'_, '_> {
             Some((workers.get(place)?, at, rows.get(place)?))
         });
         among_listed(picker, listed, RoundRobin::name_of, admits)
+    }
+
+    /// [`Self::pick_held`] among the workers at `places` whose read says
+    /// eligible, for a call's held request ([`single::alone_among`]), with
+    /// no worker read where the list rests and the places are a third of
+    /// it or more ([`set_at_rest`]).
+    ///
+    /// Every worker of a list at rest would answer its read eligible, so
+    /// the pass would keep every place and name their set by their rows'
+    /// names, folded in the list's order. That key is folded here from the
+    /// rows alone, and the pick is one step of the set's rotation: the turn
+    /// the pass would take. Where the list does not rest, and for fewer
+    /// places than that share, the pass over the places decides, as
+    /// before, and no turn is taken ahead of it.
+    #[inline]
+    pub(super) fn pick_eligible(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        places: &[u32],
+    ) -> Option<usize> {
+        let Some(set) = set_at_rest(members, places) else {
+            let eligible = |state: RoutingState| state.eligible();
+            return self.pick_held(profile, members, places, eligible);
+        };
+        let picker = self.picker_of(profile)?;
+        let turn = picker.pick_among(set, places.len());
+        places.get(turn).map(|&place| place as usize)
     }
 
     /// One pick under `profile` among the workers of `members` at `places`,
@@ -1890,8 +1938,7 @@ impl Loaded<'_, '_> {
     ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
-    /// all that takes a word of a lease and none credits a send's
-    /// remainder: its placement owes its send.
+    /// all that takes a word of a lease: its placement owes its send.
     fn placed_or(
         self,
         maker: &impl LendsLists,
@@ -2031,11 +2078,12 @@ impl Loaded<'_, '_> {
                 // The decision of a request the engine's own call made
                 // (`late`) goes into a placement and nowhere else, as the
                 // decision over its bare facts does. Where a count of
-                // sends is all that takes a word of a lease, and none
-                // credits a send's remainder, it is issued no lease: the
-                // placement owes its send. A host's own maker holds the
+                // sends is all that takes a word of a lease, it is issued
+                // no lease: the placement owes its send, and states what
+                // the decision says its worker holds to a count that
+                // credits a send's remainder. A host's own maker holds the
                 // decision and no placement: its pick keeps its lease.
-                if late.is_some() && self.document.owes_made_sends {
+                if late.is_some() && self.document.owes_sends_alone {
                     single::unleased(decision, later, whole);
                 } else {
                     single::issued_into(self, decision, &request, now, later, whole);
@@ -2056,11 +2104,6 @@ impl Loaded<'_, '_> {
                 let counted = || maker.session_counted_under();
                 let spec = &self.document.spec;
                 let lends = |shadow| maker.shadow_ring(spec, shadow);
-                // The engine's own call made the request (`late`): its
-                // decision is kept behind a placement, so the best rows of
-                // its trace are read under a document that keeps a sample
-                // or takes the issue, and under no other.
-                let unread = late.is_some() && !self.document.reads_best_rows();
                 let decided = pair::decided(
                     self,
                     &lists,
@@ -2073,7 +2116,12 @@ impl Loaded<'_, '_> {
                     sends_to,
                     counted,
                     &lends,
-                    unread,
+                    // The engine's own call made the request (`late`): its
+                    // decision is kept behind a placement, so the best rows
+                    // of its trace are read under a document that keeps a
+                    // sample or takes the issue, and under no other. The
+                    // call says by it whether the decision is its first ask.
+                    late,
                 );
                 *whole = Some((decided, later));
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
@@ -2175,11 +2223,26 @@ impl InProcess {
                     let counted = || maker.session_counted_under();
                     let spec = &own.document.spec;
                     let lends = |shadow| maker.shadow_ring(spec, shadow);
+                    // The first decision as the pair's decision reads it:
+                    // itself, or a copy that states the key the holder of
+                    // the host's guard says ([`pair::counted_as`]). The
+                    // copy is made here, where a key is said: a pair's
+                    // first decision shares the body below and pays for
+                    // none.
+                    let (first, key) = held;
+                    let keyed;
+                    let lent = match key {
+                        Some(hash) => {
+                            keyed = pair::counted_as(first, &request.facts, hash);
+                            &keyed
+                        }
+                        None => first,
+                    };
                     pair::decided(
                         own,
                         &lists,
                         &mut request,
-                        Some(held),
+                        Some((first, lent)),
                         loads,
                         now,
                         |page| maker.token_key(page),
@@ -2189,7 +2252,7 @@ impl InProcess {
                         counted,
                         &lends,
                         // Its trace is its guard's, which may hand it out.
-                        false,
+                        None,
                     )
                 }
                 _ => single::issued(own, single::over_none(own, &request), &request, now),
@@ -2240,6 +2303,7 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
+        self.admitted_swept(now);
     }
 
     fn with_spec<R>(&self, read: impl FnOnce(&AppliedSpec) -> R) -> R {
@@ -2332,6 +2396,67 @@ fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
     Some(rows)
 }
 
+/// How many times over the places a request is held to must hold their
+/// list's workers for the request to ask the list whether it rests
+/// ([`resting_rows`]): three, so places that are a third of the list or
+/// more ask. Behind a published state that moved the question asks every
+/// worker of the list once, each at about a quarter of what a pass's read
+/// of a worker costs. From that share on it costs a request less than the
+/// reads its answer saves the same request.
+const ASKS_ITS_LIST: usize = 3;
+
+/// The rows of `members` ([`rows_of`]) where the list rests, for a
+/// request held to `places` of its workers: its records are made, and
+/// every worker of it publishes its routing state available. Such a
+/// worker answers its read eligible with no read of its facts, so a pass
+/// over any places of the list would keep them all.
+///
+/// Places that are a third of the list or more ask it
+/// ([`PoolRecords::stands`], [`ASKS_ITS_LIST`]): one load where no
+/// published state moved, and one question of every worker behind a state
+/// that did. Fewer places ask nothing, and read no record of the list: a
+/// rule that takes one worker of many reads that worker, as it did.
+///
+/// `None` for fewer places than that share, for a list no decision made
+/// records of, and for one that does not rest: a worker that publishes a
+/// veto, or one that publishes no state.
+#[inline]
+fn resting_rows(members: &PoolMembers, places: usize) -> Option<&[Candidate]> {
+    let workers = &members.workers;
+    if places.saturating_mul(ASKS_ITS_LIST) < workers.len() {
+        return None;
+    }
+    let records = members.records.get()?;
+    let rows = records.fixed();
+    if rows.len() != workers.len() {
+        return None;
+    }
+    records
+        .stands(workers, smg_worker::runtime::published_word())
+        .then_some(rows)
+}
+
+/// The key of the set of the workers of `members` at `places`, where the
+/// list rests ([`resting_rows`]): the names of their rows, folded in the
+/// order of the places ([`RoundRobin::key_with`]). It is the key a pass
+/// over those places folds where every worker there passes
+/// ([`among_listed`]), and no worker is read for it.
+///
+/// `None` for a list that does not rest, for no place, and where a place
+/// names no row: the pass decides those. So it does for places that are
+/// under a third of their list ([`ASKS_ITS_LIST`]).
+#[inline]
+fn set_at_rest(members: &PoolMembers, places: &[u32]) -> Option<u64> {
+    if places.is_empty() {
+        return None;
+    }
+    let rows = resting_rows(members, places.len())?;
+    places.iter().try_fold(RoundRobin::KEY_OF_NONE, |key, &at| {
+        let row = rows.get(at as usize)?;
+        Some(RoundRobin::key_with(key, RoundRobin::name_of(row)))
+    })
+}
+
 /// The pass behind a pick that left its pool open ([`pick_by`]): over
 /// every worker of `members`, each named by its row of the list's records
 /// ([`among_listed`], [`rows_of`]). The rows are read here and nowhere
@@ -2413,6 +2538,8 @@ fn pass_listed<'w, N>(
     passed.clear();
     let mut set = RoundRobin::KEY_OF_NONE;
     for (worker, at, name) in listed {
+        #[cfg(test)]
+        PASS_READS.with(|reads| reads.set(reads.get() + 1));
         if admits(worker.routing_state()) {
             passed.push(at);
             set = RoundRobin::key_with(set, named(name));
@@ -2430,6 +2557,14 @@ thread_local! {
     /// calling thread's own list, so a pass allocates nothing after a
     /// thread's first picks.
     static PASSED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many workers the passes of this thread read ([`pass_listed`]):
+    /// a case reads it to tell a pick by a set's turn from one by the
+    /// pass.
+    pub(super) static PASS_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;

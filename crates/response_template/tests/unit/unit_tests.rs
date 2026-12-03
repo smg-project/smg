@@ -12,7 +12,7 @@ use crate::{
     load_response_template, py,
     pyre::{
         self,
-        parse::{ReadError, Regex, NAME_STEPS, NUMBER_STEPS, WALKED_NAMES},
+        parse::{ReadError, Regex, NAME_CHARS, NAME_STEPS, NUMBER_STEPS, WALKED_NAMES},
         Found, Match, Memo, Pattern, Role,
     },
     response_parser::{coerce, schema_types},
@@ -520,6 +520,39 @@ fn a_transform_is_checked_in_a_bounded_number_of_steps() {
     assert!(alone.is_ok());
 }
 
+/// The first sets of a pattern are gathered in a bounded number of steps: a
+/// new set is compared with the first sets of the list alone, and the sets
+/// behind those are found by one search. The sizes stand on both sides of
+/// that switch: the last list that is walked whole, the first with one set
+/// behind it, and a large one. The pattern still finds a character of a set
+/// among the first, in the middle and at the end of the list.
+#[test]
+fn the_first_sets_of_a_pattern_are_gathered_in_a_bounded_number_of_steps() {
+    let member = |i: usize| char::from_u32(0x4e00 + u32::try_from(i).unwrap()).unwrap();
+    for classes in [pyre::WALKED_SETS, pyre::WALKED_SETS + 1, 1_024] {
+        // Every alternative starts with a class of its own, and each class comes twice.
+        let source: Vec<String> = (0..classes)
+            .chain(0..classes)
+            .map(|i| format!("[a{}]", member(i)))
+            .collect();
+        pyre::SET_STEPS.with(|steps| steps.set(0));
+        let pattern = Pattern::new(&source.join("|"), Role::Finditer).unwrap();
+        let steps = pyre::SET_STEPS.with(std::cell::Cell::get);
+        assert!(
+            (classes..=2 * classes * pyre::WALKED_SETS).contains(&steps),
+            "{classes} classes: {steps} steps"
+        );
+        for i in [0, classes / 2, classes - 1] {
+            let hay = format!("-{}", member(i));
+            assert!(
+                pattern.search(&hay, 0, &mut Memo::default()).is_some(),
+                "class {i}"
+            );
+        }
+        assert!(pattern.search("-b", 0, &mut Memo::default()).is_none());
+    }
+}
+
 /// Parse errors name the field and what failed, never the model output:
 /// callers log them.
 #[test]
@@ -536,6 +569,41 @@ fn parse_errors_do_not_quote_the_output() {
         region.len()
     );
     assert_eq!(error.to_string(), expected);
+}
+
+/// A reference the reader refuses is the letter `g`, and what stands behind
+/// it is read again as pattern. A name is read no further than the first
+/// character no name holds; the first refused name of a pattern is read on to
+/// its closing mark and a table made once says which refusal each later one
+/// gets: the names of a pattern cost a number of characters bound by its
+/// length, in a plain pattern and in a verbose one, however many refused
+/// references it holds, and a later name is refused as the read to its mark
+/// would refuse it.
+#[test]
+fn a_refused_group_name_is_read_no_further_than_its_first_other_character() {
+    for (flag, reference) in [("", "\\g<-"), ("(?x)", "\\g<- ")] {
+        for references in [16, 128, 1_024] {
+            let source = format!("{flag}{}", reference.repeat(references));
+            NAME_CHARS.with(|chars| chars.set(0));
+            let regex = Regex::parse(&source).unwrap();
+            let passed = NAME_CHARS.with(std::cell::Cell::get);
+            let node = format!("{:?}", regex.node);
+            assert_eq!(node.matches("Char('g')").count(), references);
+            assert!(
+                passed <= 2 * source.len(),
+                "{references} references: {passed} characters"
+            );
+        }
+    }
+    for (source, outside) in [
+        ("\\g<->\\g<-\u{e9}>", true),
+        ("\\g<->\\g<-e>", false),
+        ("(?x)\\g<->\\g<- \u{e9}>", true),
+        ("(?x)\\g<->\\g<- #\u{e9}\n>", false),
+    ] {
+        let not_read = matches!(Regex::parse(source), Err(ReadError::NotRead(_)));
+        assert_eq!(not_read, outside, "{source:?}");
+    }
 }
 
 /// Characters the `regex` module reads as literals where they start nothing

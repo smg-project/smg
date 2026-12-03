@@ -6,6 +6,8 @@ mod kept_stages;
 // The rule a guard's lease is told by.
 mod lease_on_file;
 mod pair_on_file;
+// What a restore of a gateway's pages files and tells.
+mod restored;
 
 use std::{
     cell::RefCell,
@@ -22,7 +24,7 @@ use super::{
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
-        decision::{Pair, Target, Targets},
+        decision::{Decision, Pair, Target, Targets},
         framework::{Picker, TieBand},
         sticky_sessions::SessionVerdict,
         view::{Candidate, Health, Phase, RequestFacts, Role, Session, WireModes, WorkerId},
@@ -572,23 +574,20 @@ fn a_dispatch_on_another_target_of_the_pick_is_told_on_that_target() {
     assert_eq!(filed.target_at(1), Some((WorkerId(9), 2)));
 }
 
-/// The worker the bucket stage leads a request of `tokens` with, beside
-/// the two workers of its view as a first pick ordered them, after a
-/// lease of that size was issued on that pick's first target and its
-/// gateway dispatched on the pick's second: the other worker, or
-/// `another_rank` of the first target's own.
-fn led_after_a_dispatch_on_the_second_target(
-    tokens: u32,
-    another_rank: bool,
-) -> (WorkerId, [WorkerId; 2]) {
+/// A store whose standing spec is the `bucket` preset, as generation 1.
+fn under_bucket() -> MemoryStore {
     let store = MemoryStore::new();
-    let t0 = Instant::now();
     let mut document = PolicySpec::preset("bucket").expect("a preset of this build");
     document.generation = 1;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     store.apply(spec).expect("a later generation");
-    // Two workers of one model, as a view shows them, and a prefill
-    // request decided by the standing engine.
+    store
+}
+
+/// The standing engine's decision of a prefill request of `tokens` at
+/// `now_micros`, over two workers of one model as a view shows them:
+/// workers 7 and 9.
+fn decided(store: &MemoryStore, tokens: u32, seed: u64, now_micros: u64) -> Decision {
     let view: Vec<Candidate> = [7, 9]
         .iter()
         .zip(0..)
@@ -602,27 +601,38 @@ fn led_after_a_dispatch_on_the_second_target(
             ..Candidate::default()
         })
         .collect();
-    let mut scratch = Scratch::new();
-    let mut decide = |seed: u64| {
-        let facts = RequestFacts {
-            model: "m",
-            phase: Phase::Prefill,
-            prompt_tokens: tokens,
-            seed,
-            now_micros: 1_000_000,
-            ..RequestFacts::default()
-        };
-        let pool = PoolFacts {
-            pool_size: 2,
-            generation: 1,
-            ..PoolFacts::default()
-        };
-        store.with_snapshot(|world| {
-            let engine = world.spec().engine();
-            engine.decide(&facts, &pool, &view, &Constraints::default(), &mut scratch)
-        })
+    let facts = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        prompt_tokens: tokens,
+        seed,
+        now_micros,
+        ..RequestFacts::default()
     };
-    let decision = decide(1);
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    store.with_snapshot(|world| {
+        let engine = world.spec().engine();
+        engine.decide(&facts, &pool, &view, &Constraints::default(), &mut scratch)
+    })
+}
+
+/// The worker the bucket stage leads a request of `tokens` with, beside
+/// the two workers of its view as a first pick ordered them, after a
+/// lease of that size was issued on that pick's first target and its
+/// gateway dispatched on the pick's second: the other worker, or
+/// `another_rank` of the first target's own.
+fn led_after_a_dispatch_on_the_second_target(
+    tokens: u32,
+    another_rank: bool,
+) -> (WorkerId, [WorkerId; 2]) {
+    let store = under_bucket();
+    let t0 = Instant::now();
+    let decision = decided(&store, tokens, 1, 1_000_000);
     let pick = decision.pick().expect("a pick");
     let [owner, other] = [0, 1].map(|at| pick.targets.as_slice()[at].id);
     assert_ne!(owner, other);
@@ -660,7 +670,7 @@ fn led_after_a_dispatch_on_the_second_target(
     let mut second_target = a_dispatched(1);
     second_target.target_index = 1;
     dispatched(&store, &open(&store, A), &second_target, t0).expect("the frame reads");
-    let next = decide(2);
+    let next = decided(&store, tokens, 2, 1_000_000);
     let led = next.pick().expect("a pick").targets.as_slice()[0].id;
     (led, [owner, other])
 }

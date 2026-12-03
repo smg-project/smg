@@ -196,28 +196,35 @@ fn pair_canary(by: &str) -> PolicySpec {
     spec
 }
 
-/// A pair's canary by `tenants` is refused at the start, by the list's
-/// path and its first tenant: this gateway's pair routes state no
-/// request's caller yet, so the canary would take no pair. The two things
-/// that meet in it are taken, each by itself: a pair's canary by a share,
-/// and the canary by `tenants` of a binding of one profile.
+/// A pair's canary by `tenants` is checked as a single binding's is: this
+/// gateway's pair routes state their request's caller too. The start takes
+/// one whose ids are tenant keys, as it takes a pair's canary by a share,
+/// and the engine says the spec reads the tenant. An id no request
+/// resolves to is refused by the canary's own path, by the two rules of a
+/// `match.tenant`.
 #[test]
-fn a_pairs_canary_by_tenants_is_refused_while_no_pair_route_states_a_caller() {
+fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let config = gateway(false, false);
     assert_eq!(hosted(&config, &pair_canary(r#""percent":10"#)), Ok(()));
-    assert_eq!(hosted(&config, &canary_of(r#"["auth:acme"]"#)), Ok(()));
 
-    let by_tenants = pair_canary(r#""tenants":["auth:acme","anonymous"]"#);
-    let answer = hosted(&config, &by_tenants);
-    let refusal = Err(SpecError::BadField {
-        path: "bindings[0].canary.tenants".to_owned(),
-        value: "auth:acme".to_owned(),
-        reason: PAIR_WITH_NO_CALLER,
-    });
-    assert_eq!(answer, refusal);
-    let said = answer.expect_err("a refusal").to_string();
-    let begins = "bindings[0].canary.tenants = auth:acme is not a tenant this gateway states of";
-    assert!(said.starts_with(begins), "{said}");
+    let stages = config.stage_table(None);
+    let by_keys = pair_canary(r#""tenants":["auth:acme","anonymous"]"#);
+    let taken = config.hosted_policy(&by_keys, &stages);
+    let taken = taken.expect("a pair's canary by tenant keys");
+    assert_eq!(taken.engine().asks_of_callers(), (true, false));
+
+    for (ids, id, reason) in [
+        (r#"["auth:acme","acme"]"#, "acme", NO_TENANT_KEY),
+        (r#"["header:acme"]"#, "header:acme", HEADER_KEY_UNTRUSTED),
+    ] {
+        let refusal = Err(SpecError::BadField {
+            path: "bindings[0].canary.tenants".to_owned(),
+            value: id.to_owned(),
+            reason,
+        });
+        let by_ids = pair_canary(&format!(r#""tenants":{ids}"#));
+        assert_eq!(hosted(&config, &by_ids), refusal, "{ids}");
+    }
 }
 
 /// A spec that matches by no caller is checked as it was: over the stock
@@ -296,9 +303,10 @@ fn a_hosts_own_judge_is_asked_ahead_of_the_gateways() {
 }
 
 /// A gateway's spec can hold a pair's plan beside a binding that matches
-/// by a tenant: a pair's request states no caller, and no binding of a
-/// pair asks for one. A tenant on a pair's own binding is left to the
-/// document's own check, which refuses it by the field's path.
+/// by a tenant, and a pair's own binding can match by one: a pair's
+/// request states its caller as a single request does. The gateway's check
+/// of a caller reads a pair's binding too: a tenant no request resolves to
+/// is refused there, by the field's path.
 #[test]
 fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
     let spec = |pairs: &str| -> PolicySpec {
@@ -314,9 +322,13 @@ fn a_pairs_plan_stands_beside_a_single_binding_that_matches_by_a_tenant() {
     };
     let config = gateway(false, false);
     assert_eq!(hosted(&config, &spec("")), Ok(()));
+    assert_eq!(hosted(&config, &spec(r#","tenant":"auth:acme""#)), Ok(()));
 
-    let said = hosted(&config, &spec(r#","tenant":"auth:acme""#))
-        .expect_err("a tenant on a pair's own binding")
-        .to_string();
-    assert!(said.contains("bindings[2].match.tenant"), "{said}");
+    let refusal = SpecError::BadField {
+        path: "bindings[2].match.tenant".to_owned(),
+        value: "acme".to_owned(),
+        reason: NO_TENANT_KEY,
+    };
+    let unresolved = hosted(&config, &spec(r#","tenant":"acme""#));
+    assert_eq!(unresolved, Err(refusal));
 }

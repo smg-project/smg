@@ -563,7 +563,8 @@ impl EncodeLists<'_> {
             // veto beside any. A request the encode side lays no pass for
             // is its pair's alone ([`EncodeItems::lays_a_pass`]): it runs
             // no stage of the encode profile, and is asked the pair's word.
-            // The engine asks which only where a binding answers. The word
+            // The engine asks which only where a binding answers: the one
+            // the request takes, as its decision finds it. The word
             // the lists were asked under is kept for the encoders, which
             // are written behind the host's admission. A request the pass
             // may spread is read from the objects all the same: it states
@@ -571,7 +572,7 @@ impl EncodeLists<'_> {
             // spread takes the encoders by their count of requests under
             // every profile, and a row filled so states no count.
             let laid = || items.lays_a_pass(facts.media.holds_pixels());
-            let stands = spec.engine().rows_stand_under(facts.model, laid);
+            let stands = spec.engine().rows_stand_under(facts, laid);
             let mut asked_under = 0;
             let prepared =
                 |of: &EncoderFacts| of.handoff == crate::store::EncodeHandoff::PreparedInput;
@@ -631,13 +632,15 @@ impl EncodeLists<'_> {
             // the places they left. Under a document a stage of which reads
             // a named signal, each of the three sides that reads one is
             // lent its list's cells for this call. A document that asks
-            // neither leaves by the one test with nothing made, and what
-            // follows is then a request's path as it stood under any
-            // document.
+            // neither and names no admission that is on leaves by the one
+            // test with nothing made, and what follows is then a request's
+            // path as it stood under any document.
             let held;
             let lent = if engine.document.asks_ahead {
                 // A document that asks a word ahead and lists no label
-                // reads a named signal: that one is asked no second word.
+                // reads a named signal, or names an admission that is on.
+                // Neither is asked a second word: a side that reads no
+                // signal is lent nothing.
                 let labelled = engine.document.holds_labels;
                 held = if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
                     let carries = !items.keys.is_empty();

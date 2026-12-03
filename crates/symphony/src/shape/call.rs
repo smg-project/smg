@@ -320,7 +320,10 @@ impl Assembler {
         let header = &held[..end];
         let before = header.chars().next_back().or(self.before);
         let shape = self.shape;
-        if let Arguments::Envelope { .. } = &shape.arguments {
+        if let Arguments::Envelope {
+            name, arguments, ..
+        } = &shape.arguments
+        {
             if !header.is_empty() {
                 out.push(Event::Dropped {
                     text: Text::uncounted(header.to_owned()),
@@ -331,8 +334,12 @@ impl Assembler {
             // arguments refused as JSON, or its outline stopped short of the close) and the trailer
             // reads what follows; without one, the region's terminal closes the call wherever the
             // object stands, and the object's bytes after a break stay the call's fragments, the
-            // break said once.
-            let assembler = json::Assembler::new(self.index, self.id.clone());
+            // break said once. The name and the arguments are read at the shape's keys alone,
+            // one key at the top each by the shape's check.
+            let mut assembler = json::Assembler::new(self.index, self.id.clone());
+            if let ([name], [arguments]) = (&*name.0, &*arguments.0) {
+                assembler = assembler.keyed(name, arguments);
+            }
             let reader = JsonReader::Envelope(if shape.trailer.0.is_empty() {
                 assembler
             } else {

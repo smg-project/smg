@@ -16,7 +16,11 @@ use super::*;
 use crate::{
     app_context::AppContextBuilder,
     config::{RouterConfig, RoutingMode},
-    routers::common::snapshot::WorkerMonitor,
+    middleware::scheduler::{Class, StaticTenantPolicyResolver},
+    routers::common::{
+        place_request::callers::{asking, OWN_TENANT},
+        snapshot::WorkerMonitor,
+    },
 };
 
 /// The case's stage, as its table and its document name it.
@@ -32,13 +36,15 @@ fn pair_router_under(stages: &StageRegistry, decode: DecodePick) -> (PDRouter, W
 }
 
 /// [`pair_router_under`], and where `canary` names a profile, under a
-/// document whose binding names a canary of every pair. The canary's decode
-/// profile bears that name and is the one [`STAGE`] ranks: the binding's
-/// own decode profile stays the stock one, which names the stage nowhere.
+/// document whose binding names a canary. The canary's decode profile
+/// bears that name and is the one [`STAGE`] ranks: the binding's own decode
+/// profile stays the stock one, which names the stage nowhere. Beside the
+/// name stands what the canary takes its pairs by, the field of a JSON
+/// object: a share, or its tenants.
 fn pair_router_with(
     stages: &StageRegistry,
     decode: DecodePick,
-    canary: Option<&str>,
+    canary: Option<(&str, Value)>,
 ) -> (PDRouter, WorkerMonitor) {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
@@ -46,15 +52,21 @@ fn pair_router_with(
     let mut side = document.profiles["decode"].clone();
     side.score = vec![STAGE.into()];
     side.pick = "best".into();
-    let ranked = canary.unwrap_or("decode");
+    let ranked = canary.as_ref().map_or("decode", |(name, _)| *name);
     document.profiles.insert(ranked.into(), side);
-    if let Some(name) = canary {
-        let canary = json!({"profiles": {"decode": name}, "percent": 100});
+    if let Some((name, mut canary)) = canary {
+        canary["profiles"] = json!({"decode": name});
         let canary = serde_json::from_value(canary).expect("a canary");
         document.bindings[0].canary = Some(canary);
     }
     document.plans.pd_pair.decode = decode;
-    let config = RouterConfig {
+    pair_router_started(&pair_config(document, false), stages)
+}
+
+/// The configuration of a pair gateway that runs Grand Central under
+/// `document`, with the priority scheduler on where `scheduler`.
+fn pair_config(document: PolicySpec, scheduler: bool) -> RouterConfig {
+    RouterConfig {
         mode: RoutingMode::PrefillDecode {
             prefill_urls: Vec::new(),
             decode_urls: Vec::new(),
@@ -63,8 +75,15 @@ fn pair_router_with(
         },
         grand_central: true,
         policy_spec: Some(document),
+        priority_scheduler_enabled: scheduler,
         ..RouterConfig::default()
-    };
+    }
+}
+
+/// A pair router of the gateway `config` describes, and the load monitor
+/// its engine reads. The gateway's own start builds the engine over
+/// `stages`, under the configuration's document.
+fn pair_router_started(config: &RouterConfig, stages: &StageRegistry) -> (PDRouter, WorkerMonitor) {
     let router = create_test_pd_router();
     let monitor = WorkerMonitor::new(
         Arc::clone(&router.worker_registry),
@@ -74,7 +93,7 @@ fn pair_router_with(
         true,
     );
     AppContextBuilder::start_engine_by_hand(
-        &config,
+        config,
         Some(stages),
         &router.policy_registry,
         &router.worker_registry,
@@ -484,6 +503,14 @@ async fn spawn_saying(
 async fn said_of_one_chat(
     started: impl FnOnce(StageRegistry) -> (PDRouter, WorkerMonitor),
 ) -> Vec<String> {
+    said_of_one_chat_as("test-tenant", started).await
+}
+
+/// [`said_of_one_chat`] for a chat of the tenant whose key is `tenant`.
+async fn said_of_one_chat_as(
+    tenant: &str,
+    started: impl FnOnce(StageRegistry) -> (PDRouter, WorkerMonitor),
+) -> Vec<String> {
     let said = Said::default();
     let answered = Arc::new(AtomicBool::new(false));
     let prefill_url = spawn_saying(
@@ -534,7 +561,7 @@ async fn said_of_one_chat(
     for worker in [prefill, named_first, decided_later] {
         router.worker_registry.register_or_replace(worker);
     }
-    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let tenant = TenantRequestMeta::new(TenantKey::new(tenant));
 
     let chat: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "m",
@@ -608,7 +635,8 @@ const NEXT: &str = "next-d";
 fn a_pair_its_canary_takes_is_the_canarys_at_both_decisions() {
     let started = |stages: StageRegistry| {
         let stages = RouterConfig::hosted_stages(Some(stages));
-        pair_router_with(&stages, DecodePick::AfterPrefill, Some(NEXT))
+        let every = json!({"percent": 100});
+        pair_router_with(&stages, DecodePick::AfterPrefill, Some((NEXT, every)))
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -631,6 +659,36 @@ fn a_pair_its_canary_takes_is_the_canarys_at_both_decisions() {
         matches!(decodes.as_slice(), [line] if line.contains(&under_next) && line.ends_with(" 1")),
         "{rendered}"
     );
+}
+
+/// A pair's canary by `tenants` takes its tenants' pairs through the pair
+/// router, and no other tenant's: the route states its request's caller
+/// where the engine decides. The table is this gateway's own
+/// (`RouterConfig::stage_table`), which says it states a request's tenant.
+/// The canary lists one tenant, and its decode profile alone names the
+/// case's scorer.
+///
+/// A chat of that tenant is the canary's at both decisions. The scorer is
+/// asked at the pair's first decision, and once more behind the prefill's
+/// answer: the decode's answer keeps what the route stated, and states it
+/// again. A chat of another tenant is the binding's own at both: nobody
+/// asks the scorer, and one decode is sent the request.
+#[tokio::test]
+async fn a_pairs_canary_by_tenants_takes_its_tenants_pairs_and_no_others() {
+    let started = |stages: StageRegistry| {
+        let stages = RouterConfig::default().stage_table(Some(stages));
+        let listed = json!({"tenants": [OWN_TENANT]});
+        pair_router_with(&stages, DecodePick::AfterPrefill, Some((NEXT, listed)))
+    };
+    assert_eq!(
+        said_of_one_chat_as(OWN_TENANT, started).await,
+        DECIDED_TWICE
+    );
+
+    let said = said_of_one_chat_as("auth:other", started).await;
+    let asked = |word: &&String| word.ends_with("is asked");
+    assert!(!said.iter().any(|word| word == "scored"), "{said:?}");
+    assert_eq!(said.iter().filter(asked).count(), 1, "{said:?}");
 }
 
 // ---- the ask keeps the shape the two sides were built for ----------------------------------
@@ -877,6 +935,186 @@ async fn the_engine_reads_the_output_limit_a_retried_attempt_states() {
             assert!(!limits.is_empty(), "{order:?}");
             assert!(limits.iter().all(|word| *word == "limit 50"), "{order:?}");
         }
+    }
+}
+
+// ---- the request's caller ------------------------------------------------------------------
+
+/// The prefill profiles of [`callers_pair_router`]'s document, each named
+/// as its own scorer is.
+const PROFILES: [&str; 3] = ["own", "high", "rest"];
+
+/// A scorer that ranks every worker alike and says its profile's name for
+/// each request it is shown.
+#[derive(Debug)]
+struct SaysProfile(Said, &'static str);
+
+impl Lifecycle for SaysProfile {}
+
+impl Scorer for SaysProfile {
+    fn name(&self) -> &'static str {
+        self.1
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        say(&self.0, self.1);
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+}
+
+/// A pair router whose engine finds a pair's binding by the pair's caller,
+/// over two prefills and the decodes at `decode_urls`. The stock pair
+/// document is stated by three bindings that differ in their prefill
+/// profile: the pairs of [`OWN_TENANT`] go to `own`, every other pair in
+/// the band of `interactive` or over it to `high`, and the rest to `rest`.
+/// Each profile's scorer says its name into `said`. The table is this
+/// gateway's own with its priority scheduler on, which says it states a
+/// request's tenant and its band, and every tenant's highest class is
+/// `system`. Each prefill says `the prefill answers`.
+async fn callers_pair_router(said: &Said, decode_urls: Vec<String>) -> PDRouter {
+    let document = PolicySpec::pair_presets("round_robin", "round_robin");
+    let mut document = document.expect("the pair presets");
+    document.generation = 1;
+    let prefill = document.profiles.remove("prefill");
+    let prefill = prefill.expect("the prefill side's profile");
+    let plain = serde_json::to_value(&document.bindings[0]).expect("a binding");
+    document.bindings.clear();
+    let mut own = StageRegistry::builtin();
+    let matchers = [
+        json!({"tenant": OWN_TENANT}),
+        json!({"priority": {"min": 1}}),
+        json!({}),
+    ];
+    for (word, matcher) in PROFILES.into_iter().zip(matchers) {
+        let heard = Arc::clone(said);
+        let says = move || -> Box<dyn Scorer> { Box::new(SaysProfile(Arc::clone(&heard), word)) };
+        own.scorer(word, says).expect("a free name");
+        let mut profile = prefill.clone();
+        profile.score = vec![word.into()];
+        profile.pick = "best".into();
+        document.profiles.insert(word.into(), profile);
+        let mut binding = plain.clone();
+        binding["profiles"]["prefill"] = json!(word);
+        for (field, value) in matcher.as_object().expect("a matcher's fields") {
+            binding["match"][field] = value.clone();
+        }
+        let binding = serde_json::from_value(binding).expect("a binding");
+        document.bindings.push(binding);
+    }
+    let config = pair_config(document, true);
+    let stages = config.stage_table(Some(own));
+    let (router, _monitor) = pair_router_started(&config, &stages);
+    let classes = StaticTenantPolicyResolver::with_default(Class::System);
+    router.policy_registry.callers().set_classes(classes);
+
+    let handoff = r#"{"kv_transfer_params":{"remote_engine_id":"eng0","remote_block_ids":[1,2]}}"#;
+    for _ in 0..2 {
+        let url = spawn_saying(said, "the prefill answers", handoff, None).await;
+        let prefill = sequential_row(&url, WorkerType::Prefill, None, 1);
+        router.worker_registry.register_or_replace(prefill);
+    }
+    for url in decode_urls {
+        let decode = sequential_row(&url, WorkerType::Decode, None, 1);
+        router.worker_registry.register_or_replace(decode);
+    }
+    router
+}
+
+/// One chat of the tenant whose key is `tenant` through the pair route,
+/// under `headers`, answered whole.
+async fn chat_as(router: &PDRouter, tenant: &str, headers: Option<&HeaderMap>) {
+    let tenant = TenantRequestMeta::new(TenantKey::new(tenant));
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "hi"}],
+    }))
+    .expect("valid chat request");
+    let response = router
+        .route_chat(headers, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    drop(body.expect("the decode's answer"));
+}
+
+/// What was said since the last read, taken out.
+fn said_since(said: &Said) -> Vec<String> {
+    std::mem::take(&mut *said.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// The profiles among `words`, a name once where it stands in a row: how
+/// often one decision asks its scorer is the engine's own.
+fn profiles_of(words: &[String]) -> Vec<&str> {
+    let named = words.iter().map(String::as_str);
+    let mut profiles: Vec<&str> = named.filter(|word| PROFILES.contains(word)).collect();
+    profiles.dedup();
+    profiles
+}
+
+/// The pair route states its request's caller to the engine, and a pair is
+/// decided by the binding its caller names. The tenant's own profile takes
+/// the pairs of its tenant and no other's, in any band. The bands' profile
+/// takes another tenant's pair in a band over `default`, and the last
+/// binding every other pair. A rerank charges no tenant, and states its
+/// caller all the same: the tenant's profile takes it.
+#[tokio::test]
+async fn a_pair_is_decided_by_the_binding_its_caller_names() {
+    let said = Said::default();
+    let chat_completion = r#"{"object":"chat.completion"}"#;
+    let mut decodes = Vec::new();
+    for _ in 0..2 {
+        decodes.push(spawn_saying(&said, "a decode is asked", chat_completion, None).await);
+    }
+    let router = callers_pair_router(&said, decodes).await;
+    let interactive = asking("interactive");
+    for (tenant, headers, profile) in [
+        (OWN_TENANT, None, "own"),
+        ("auth:other", None, "rest"),
+        ("auth:other", Some(&interactive), "high"),
+        (OWN_TENANT, Some(&interactive), "own"),
+    ] {
+        chat_as(&router, tenant, headers).await;
+        assert_eq!(profiles_of(&said_since(&said)), [profile], "{tenant}");
+    }
+
+    let rerank: RerankRequest = serde_json::from_value(json!({
+        "model": "m",
+        "query": "q",
+        "documents": ["d"],
+    }))
+    .expect("a rerank request");
+    let own = TenantRequestMeta::new(TenantKey::new(OWN_TENANT));
+    let reranked = router.route_rerank(None, &own, rerank, UNKNOWN_MODEL_ID);
+    drop(reranked.await);
+    assert_eq!(profiles_of(&said_since(&said)), ["own"]);
+}
+
+/// A retried attempt states the caller again. The decode the first attempt
+/// is sent to answers a 500 of its own, so the route sends the pair once
+/// more. Each attempt reads the caller where it is made, so the tenant's
+/// own profile decides the first attempt and the one behind it, and no
+/// other profile is asked.
+#[tokio::test]
+async fn a_pairs_retry_is_decided_by_the_binding_its_caller_names() {
+    let said = Said::default();
+    let refuses = Arc::new(AtomicBool::new(true));
+    let mut decodes = Vec::new();
+    for _ in 0..3 {
+        decodes.push(spawn_decode_refusing_once(&said, &refuses).await);
+    }
+    let router = callers_pair_router(&said, decodes).await;
+
+    chat_as(&router, OWN_TENANT, None).await;
+
+    let order = said_since(&said);
+    // An attempt's words run from its first decision to its decode's request.
+    let attempts: Vec<&[String]> = order
+        .split_inclusive(|word| word == "a decode is asked")
+        .collect();
+    assert_eq!(attempts.len(), 2, "{order:?}");
+    for attempt in attempts {
+        assert_eq!(profiles_of(attempt), ["own"], "{order:?}");
     }
 }
 

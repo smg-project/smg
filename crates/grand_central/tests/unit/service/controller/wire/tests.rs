@@ -69,6 +69,7 @@ fn plain_spec_answers_keep_each_wire_field() {
         applied: Some(applied),
         retained: vec![2, 4],
         writable: true,
+        audit: false,
     });
     assert_eq!(
         status.encode_to_vec(),
@@ -88,6 +89,7 @@ fn plain_spec_answers_keep_each_wire_field() {
         applied: None,
         retained: Vec::new(),
         writable: false,
+        audit: false,
     });
     assert_eq!(
         empty,
@@ -102,7 +104,32 @@ fn plain_spec_answers_keep_each_wire_field() {
         document: b"the source's bytes\n".to_vec(),
         format: Format::Yaml,
         applied,
+        audit: false,
     });
+    // A generation whose document is an audit's says so in the three
+    // places that state a mode: the status, the read call's document and
+    // the event a standby is sent.
+    let audited = || Document {
+        generation: 8,
+        digest,
+        document: b"an audit's bytes\n".to_vec(),
+        format: Format::Yaml,
+        applied,
+        audit: true,
+    };
+    let audit = i32::from(proto::ApplyMode::Audit);
+    let status = super::spec_status(Status {
+        generation: 8,
+        digest: Some(digest),
+        applied: Some(applied),
+        retained: Vec::new(),
+        writable: true,
+        audit: true,
+    });
+    assert_eq!(status.mode, audit);
+    assert_eq!(super::spec_document(audited()).mode, audit);
+    let event = super::generation_event(audited());
+    assert_eq!(event.status.map(|status| status.mode), Some(audit));
     assert_eq!(
         document.encode_to_vec(),
         proto::PolicySpecDocument {

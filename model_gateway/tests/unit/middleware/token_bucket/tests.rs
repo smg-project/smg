@@ -313,6 +313,54 @@ async fn a_waiter_that_leaves_a_long_queue_reads_a_bounded_count_of_ids() {
     assert_eq!(front, 1, "the front waiter read {front} ids");
 }
 
+/// Waiters that leave a long queue from its middle empty their places where
+/// they stand: the places the queue passes over to drop the empty ones grow
+/// with the waiters, not with their square.
+#[tokio::test(start_paused = true)]
+async fn waiters_that_leave_from_the_middle_move_a_bounded_count_of_places() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    use crate::middleware::fifo::SETTLED_PLACES;
+
+    let mut context = Context::from_waker(Waker::noop());
+    for queued in [512_usize, 4_096, 32_768] {
+        let bucket = TokenBucket::new(1, 0);
+        assert!(bucket.try_acquire(1.0).is_ok());
+        let mut waiters = Vec::with_capacity(queued);
+        for _ in 0..queued {
+            let mut waiter = Box::pin(bucket.acquire(1.0));
+            assert!(waiter.as_mut().poll(&mut context).is_pending());
+            waiters.push(Some(waiter));
+        }
+        assert_eq!(bucket.waiter_count(), queued);
+
+        // Every waiter leaves from the middle of those that still wait: the
+        // places beside the middle, one above, one below, outward.
+        let before = SETTLED_PLACES.get();
+        let (mut below, mut above) = (queued / 2, queued / 2);
+        while below > 0 || above < queued {
+            if above < queued {
+                waiters[above] = None;
+                above += 1;
+            }
+            if below > 0 {
+                below -= 1;
+                waiters[below] = None;
+            }
+        }
+        let settled = SETTLED_PLACES.get() - before;
+
+        assert_eq!(bucket.waiter_count(), 0);
+        assert!(
+            settled <= 2 * queued,
+            "{queued} waiters left from the middle: {settled} places passed over"
+        );
+    }
+}
+
 /// The place found is the place a walk of the whole queue finds: within the
 /// walked places and past them, behind waiters that left and in a queue
 /// that wraps around the end of its buffer; and no place for an id the
@@ -321,12 +369,14 @@ async fn a_waiter_that_leaves_a_long_queue_reads_a_bounded_count_of_ids() {
 fn the_place_of_a_waiter_is_the_one_a_walk_finds() {
     let mut queue = VecDeque::with_capacity(4 * WALKED_PLACES);
     let mut next_id = 0;
-    let mut join = |queue: &mut VecDeque<Waiter>| {
-        queue.push_back(Waiter {
-            id: next_id,
-            tokens: 1.0,
-            notify: Arc::new(Notify::new()),
-        });
+    let mut join = |queue: &mut VecDeque<(u64, Option<Waiter>)>| {
+        queue.push_back((
+            next_id,
+            Some(Waiter {
+                tokens: 1.0,
+                notify: Arc::new(Notify::new()),
+            }),
+        ));
         next_id += 1;
     };
     // Fill the buffer, serve half of it and fill it again: the queue now
@@ -355,7 +405,7 @@ fn the_place_of_a_waiter_is_the_one_a_walk_finds() {
     for id in 0..=next_id {
         assert_eq!(
             waiter_position(&queue, id),
-            queue.iter().position(|waiter| waiter.id == id),
+            queue.iter().position(|(place, _)| *place == id),
             "waiter {id}"
         );
     }

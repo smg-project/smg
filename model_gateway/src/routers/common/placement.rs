@@ -20,15 +20,15 @@ use axum::{
 };
 use rand::RngExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::engine::{Asked, DecodeAsked};
+use smg_grand_central::engine::DecodeAsked;
 pub(crate) use smg_grand_central::tracking::{
     Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
 };
 use smg_grand_central::{
     engine::{
-        EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource, PairAdmission,
-        PairLists, PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced, WorkerLists,
-        BINDING, TARGET_WORKER,
+        Asked, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource,
+        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced,
+        WorkerLists, BINDING, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -758,7 +758,9 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// `answer` is what the gateway's controller answered for the request,
 /// where the route asked it ([`Asking::ask`]) and holds the answer. The
 /// request is then placed by that answer, over the request as it is
-/// stated here ([`AskedSingle::placed`]). No other place knows who
+/// stated here: the crate's one placing call takes the answer, or none
+/// ([`InProcess::place_by`]). Its word on an answer that was given up is
+/// dropped: no line and no series tell it. No other place knows who
 /// answers. The answer is one pointer wide ([`AskedSingle`]): a selection
 /// that may hold one is handed one word, and pays one test of it where its
 /// two roads part ([`OwnPlacer::select_single_of`]).
@@ -791,12 +793,17 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
         let seen = cache_trace::observe(lent.workers);
         let held: Option<AskedSingle<'k>> = answer.into();
-        // Each arm hands its placement straight on: a copy of this body
-        // built for one arm moves no answer between its two calls.
-        match held {
-            Some(asked) => placed_of::<COUNTED>(policies, model_id, seen, asked.placed(request)),
-            None => placed_of::<COUNTED>(policies, model_id, seen, engine.place(request)),
-        }
+        // The carrier's one pointer is the crate's answer. On a target that
+        // builds no client of the controller the carrier has no value, and
+        // no request runs that closure.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let held = held.map(|asked| *asked.0);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let held: Option<smg_grand_central::engine::Asked<'k, ModelWorkerSnapshot>> =
+            held.map(|asked| match asked.0 {});
+        // The placement goes straight on: a copy of this body built with no
+        // answer holds the engine's own call alone.
+        placed_of::<COUNTED>(policies, model_id, seen, engine.place_by(request, held).0)
     })
 }
 
@@ -1013,9 +1020,10 @@ pub(crate) struct OwnPlacer(pub(crate) Option<&'static InProcess>);
 impl OwnPlacer {
     /// Who decides a request this placer would place, a single request or
     /// a pair: the gateway's controller where the gateway runs an engine
-    /// and is under a controller it has not left, else this placer. A
-    /// pair's route asks this of the pair, and again of a decode it asks
-    /// behind the prefill's answer.
+    /// and is under a controller it has not left, else this placer. The
+    /// HTTP pair route asks this of the pair, and again of a decode it asks
+    /// behind the prefill's answer. The gRPC pair stage asks it of a pair
+    /// pinned to no wire.
     ///
     /// A route makes the placer of the registry's engine, read once as
     /// [`select_single`] reads it, and asks this under an engine alone. With
@@ -1069,10 +1077,10 @@ impl OwnPlacer {
     /// engine alone: the engine places it as any single request of the
     /// model, and the answer writes no row of the selection metric
     /// ([`placed_of`]). It runs the engine's arm of that front, the same
-    /// function under the other word of its count, and states nothing more
-    /// of the request. With no engine it answers nothing: the route then
-    /// runs the selection it ran before the engine, which is not a placement
-    /// of this file.
+    /// function under the other word of its count, and states what the
+    /// route's call states of the set-up: its caller. With no engine it
+    /// answers nothing and makes no call: the route then runs the selection
+    /// it ran before the engine, which is not a placement of this file.
     #[inline(always)]
     pub(crate) fn select_single_uncounted(
         self,
@@ -1081,17 +1089,11 @@ impl OwnPlacer {
         model_id: &str,
         pool: RoutingPool,
         inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
     ) -> Option<Result<Placed, SingleMiss>> {
         let engine = self.0?;
         Some(single_by_engine::<false>(
-            engine,
-            registry,
-            policies,
-            model_id,
-            pool,
-            None,
-            inputs,
-            Stated::nothing,
+            engine, registry, policies, model_id, pool, None, inputs, stated,
         ))
     }
 
@@ -1181,7 +1183,8 @@ pub(crate) enum Decider {
     Here(OwnPlacer),
     /// The gateway's controller: the route asks it, waits for its answer
     /// and places the request by it. A single request goes by
-    /// [`Asking::ask`] and [`AskedSingle::place`], a pair by
+    /// [`Asking::ask`] and the route's own selection, which is handed the
+    /// answer ([`OwnPlacer::select_single_of`]), a pair by
     /// [`Asking::ask_pair`] and the pair placement, which is handed the
     /// answer, and a pair's decode again by [`Asking::ask_decode`] and
     /// [`Asking::decode_placed`].
@@ -1220,7 +1223,9 @@ impl Asking {
     /// worker of a single request, over the pool's list of the model's
     /// snapshot as it stands now, and answers the wait ([`single_ask`]).
     /// The route waits with nothing of its request borrowed, and states the
-    /// request again where the answer is placed ([`AskedSingle::place`]).
+    /// request again where the answer is placed: its own selection, over
+    /// the snapshot it reads behind the wait
+    /// ([`OwnPlacer::select_single_of`]).
     pub(crate) fn ask(
         &self,
         registry: &WorkerRegistry,
@@ -1235,9 +1240,9 @@ impl Asking {
     }
 
     /// [`Self::ask`] over `pool` of a snapshot the caller read something
-    /// else from too ([`OwnPlacer::select_single_of`]). The route places the answer
-    /// over the snapshot it reads behind the wait
-    /// ([`AskedSingle::place_of`]).
+    /// else from too ([`OwnPlacer::select_single_of`]). The route's
+    /// selection places the answer over the snapshot the route reads behind
+    /// the wait.
     pub(crate) fn ask_of(
         &self,
         model_id: &str,
@@ -1301,124 +1306,31 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
 }
 
 /// A controller's answer for one single request, waited for and not placed
-/// yet, with what the first half stated of the request beside its inputs:
-/// the pool, the wire and the route's own statement.
+/// yet: the crate's answer and no more. The route hands it to its own
+/// selection behind the wait ([`OwnPlacer::select_single_of`]), which
+/// states the request again, and the one body of a single placement places
+/// the request by it ([`placed_by_engine`]).
+///
+/// The first of the controller's targets that holds is taken: the
+/// gateway's own object of that worker stands in the list, is ready and
+/// passes the route's own rule. The request's reports then ride the
+/// placement to the controller over the link. Where the controller gave no
+/// answer in time, or none of its targets holds, the gateway's own engine
+/// decides over the same list, on the model's ring. The answer is counted
+/// and traced as the engine's own is ([`placed_of`]): a controller's
+/// placement under the profile `controller`.
 ///
 /// The value is one pointer wide: the ask makes one box where it ends. An
 /// answer goes on by value down a route's selection, and most requests
 /// hold none: an option of it is one word, and a request that holds none
 /// pays one test of it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) struct AskedSingle<'k>(Box<Answered<'k>>);
-
-/// What an answer's carrier keeps behind its one pointer
-/// ([`AskedSingle`]).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-struct Answered<'k> {
-    asked: Asked<'k, ModelWorkerSnapshot>,
-    engine: &'static InProcess,
-    pool: RoutingPool,
-    wire: Option<WireConstraint>,
-    stated: Stated,
-}
+pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 
 /// No value of this type exists on a target that builds no client of the
 /// controller.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-impl AskedSingle<'_> {
-    /// Never called: there is no answer to place.
-    pub(crate) fn place(
-        self,
-        _: &WorkerRegistry,
-        _: &PolicyRegistry,
-        _: &str,
-        _: PlacementInputs<'_>,
-    ) -> Result<Placed, SingleMiss> {
-        match self.0 {}
-    }
-
-    /// Never called: there is no answer to place.
-    pub(crate) fn place_of(
-        self,
-        _: &PolicyRegistry,
-        _: &str,
-        _: &ModelWorkerSnapshot,
-        _: PlacementInputs<'_>,
-    ) -> Result<Placed, SingleMiss> {
-        match self.0 {}
-    }
-
-    /// Never called: there is no answer to place.
-    fn placed<'a>(self, _: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        match self.0 {}
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl AskedSingle<'_> {
-    /// The request placed by the controller's answer, over `request`: the
-    /// request as the route's own selection states it behind the wait. It
-    /// is the crate's second half on the answer this carries
-    /// ([`smg_grand_central::engine::Asked::place`]), for the one body of a
-    /// single placement ([`placed_by_engine`]). What the first half stated
-    /// beside its inputs is not read here: the selection states it again.
-    fn placed<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        self.0.asked.place(request)
-    }
-
-    /// Places the request the controller was asked about, over the pool's
-    /// list of the model's snapshot as it stands now: the second half of
-    /// the asked placement ([`Asking::ask`]). `inputs` state the request
-    /// again.
-    pub(crate) fn place(
-        self,
-        registry: &WorkerRegistry,
-        policies: &PolicyRegistry,
-        model_id: &str,
-        inputs: PlacementInputs<'_>,
-    ) -> Result<Placed, SingleMiss> {
-        let snapshot = registry.get_routing_snapshot(model_id);
-        self.place_of(policies, model_id, &snapshot, inputs)
-    }
-
-    /// [`Self::place`] over `snapshot`, the model's snapshot as its caller
-    /// read it: [`Self::place`] reads it anew behind the wait.
-    ///
-    /// The first of the controller's targets that holds is taken: the
-    /// gateway's own object of that worker stands in the list, is ready and
-    /// passes the route's own rule. The request's reports then ride the
-    /// placement to the controller over the link. Where the controller gave
-    /// no answer in time, or none of its targets holds, the gateway's own
-    /// engine decides over the same list, on the model's ring
-    /// ([`smg_grand_central::engine::Asked::place`]). The answer is counted
-    /// and traced as the engine's own is ([`placed_of`]): a controller's
-    /// placement under the profile `controller`.
-    pub(crate) fn place_of(
-        self,
-        policies: &PolicyRegistry,
-        model_id: &str,
-        snapshot: &ModelWorkerSnapshot,
-        inputs: PlacementInputs<'_>,
-    ) -> Result<Placed, SingleMiss> {
-        let Answered {
-            asked,
-            engine,
-            pool,
-            wire,
-            stated,
-        } = *self.0;
-        let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
-        let lent = snapshot.lent(pool);
-        let ring = ring.lent();
-        with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
-            let seen = cache_trace::observe(lent.workers);
-            placed_of::<true>(policies, model_id, seen, asked.place(request))
-        })
-    }
-}
 
 /// Asks the controller this gateway is under for a single request's worker:
 /// the request is made over the pool's list of `snapshot` and its frame
@@ -1444,15 +1356,7 @@ fn single_ask<'k>(
     let ask = with_single_request(model_id, lent, None, wire, inputs, stated, |request| {
         engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT)
     });
-    Box::pin(async move {
-        AskedSingle(Box::new(Answered {
-            asked: ask.await,
-            engine,
-            pool,
-            wire,
-            stated,
-        }))
-    })
+    Box::pin(async move { AskedSingle(Box::new(ask.await)) })
 }
 
 /// [`OwnPlacer::select_single_of`] by the classic policies, out of line: a
@@ -2531,10 +2435,10 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// have the prefill's capacity and the decode's room. Each side's dispatch
 /// and end then ride the placement to the controller over the link. Where
 /// the controller gave no answer in time, or no target holds, the
-/// gateway's own engine decides over the same lists
-/// ([`smg_grand_central::engine::Asked::place`]): no second fallback
-/// stands here. A controller's pair is counted under the profile
-/// `controller` on both sides.
+/// gateway's own engine decides over the same lists, inside the crate's
+/// one placing call ([`InProcess::place_by`]): no second fallback stands
+/// here. A controller's pair is counted under the profile `controller`
+/// on both sides.
 ///
 /// Under a document that picks the decode with its prefill, the decode
 /// of a controller's pair does not stand chosen, and a route's ask behind
@@ -2553,28 +2457,21 @@ pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send 
 /// while another waits: no target holds then, the answer's lease is given
 /// up as a commit that failed, and the pair is the gateway's own from
 /// there.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+///
+/// The crate declares its answer on every build, with no value where no
+/// client of a controller is built: so this type stands on every target
+/// and has no value there.
 pub(crate) struct AskedPair<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
 
-/// No value of this type exists on a target that builds no client of the
-/// controller.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) struct AskedPair<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
-
 impl AskedPair<'_> {
-    /// The request placed by the controller's answer, and by the gateway's
-    /// own engine behind an answer that places nobody: the crate's call on
-    /// the answer held. The pair's body calls it where its route holds an
-    /// answer, and the engine's own call where it holds none.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn placed<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        self.0.place(request)
-    }
-
-    /// Never called: there is no answer to place.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn placed<'a>(self, _: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        match self.0 {}
+    /// Whether the controller's answer is its own refusal of the request,
+    /// its shed or its queue ([`smg_grand_central::engine::Asked::refused`]).
+    /// A route that asks its own engine once more behind a miss reads this
+    /// ahead of the placing ([`pair_and_encoders_by_engine`]): a
+    /// controller's refusal is the request's answer, and no second ask goes
+    /// out behind it.
+    pub(crate) fn refused(&self) -> bool {
+        self.0.refused()
     }
 }
 
@@ -2600,13 +2497,18 @@ impl Asking {
     /// ahead of the admission, with no admission read and no claim, and
     /// the admission's first selection places the answer, as the pair
     /// arrives there. The host's lists, its vetoes, its pair classes and
-    /// its admission cross in no frame: each is read where the answer is
-    /// placed.
+    /// its admission cross in no frame of the ask: each is read where the
+    /// answer is placed.
+    ///
+    /// `encode` is what an encode request with items adds ([`EncodeAsk`]):
+    /// the controller is then asked for the pair and each item's encoder
+    /// in the one frame. A pair's own request states `None` of the type
+    /// with no value ([`NoEncode`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair placement's own arguments, behind the gateway's side of its controller"
     )]
-    pub(crate) fn ask_pair(
+    pub(crate) fn ask_pair<'e>(
         &self,
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -2615,6 +2517,7 @@ impl Asking {
         wire: Option<WireConstraint>,
         inputs: PlacementInputs<'_>,
         stated: Stated,
+        encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ) -> Option<AskPair<'_>> {
         if !pairs.can_pair() {
             return None;
@@ -2631,7 +2534,7 @@ impl Asking {
             None,
             inputs,
             stated,
-            None::<NoEncode>,
+            encode,
             |request| engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT),
         );
         Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
@@ -2645,7 +2548,7 @@ impl Asking {
         clippy::too_many_arguments,
         reason = "the twin of the ask a target with a client builds"
     )]
-    pub(crate) fn ask_pair(
+    pub(crate) fn ask_pair<'e>(
         &self,
         _: &WorkerRegistry,
         _: &PolicyRegistry,
@@ -2654,6 +2557,7 @@ impl Asking {
         _: Option<WireConstraint>,
         _: PlacementInputs<'_>,
         _: Stated,
+        _: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ) -> Option<AskPair<'_>> {
         match self.0 {}
     }
@@ -3208,13 +3112,12 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         stated,
         encode,
         |request| {
-            // Who answers: the controller's answer where the route holds
-            // one, on the gateway's own objects of its workers, and the
-            // gateway's own engine where it holds none.
-            let answered = match answer {
-                Some(asked) => asked.placed(request),
-                None => engine.place(request),
-            };
+            // Who answers: the crate's one placing call. It places by the
+            // controller's answer where the route holds one, on the
+            // gateway's own objects of its workers, and by the gateway's own
+            // engine where it holds none. Why an answer was given up is let
+            // go: no series and no log line reads it.
+            let (answered, _) = engine.place_by(request, answer.map(|asked| *asked.0));
             answered.map(|placement| {
                 let labels = (
                     placement.profile,

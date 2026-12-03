@@ -872,10 +872,20 @@ pub(super) fn snapshot_row(row: &crate::store::WorkerRow, now: Instant) -> proto
     told
 }
 
+/// The mode a generation runs in, as the contract names it: an audit's
+/// where its document bears an audit's mark, an enforce's otherwise.
+const fn mode_of(audit: bool) -> proto::ApplyMode {
+    if audit {
+        proto::ApplyMode::Audit
+    } else {
+        proto::ApplyMode::Enforce
+    }
+}
+
 /// The operator's status in the contract's form.
 pub(super) fn spec_status(status: Status) -> proto::SpecStatus {
     let mode = if status.applied.is_some() {
-        proto::ApplyMode::Enforce
+        mode_of(status.audit)
     } else {
         proto::ApplyMode::Unspecified
     };
@@ -899,7 +909,7 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
         document: document.document,
         format: document.format.as_str().to_owned(),
         applied_unix_micros: unix_micros(document.applied),
-        mode: proto::ApplyMode::Enforce.into(),
+        mode: mode_of(document.audit).into(),
         acks: Vec::new(),
     }
 }
@@ -930,14 +940,14 @@ pub(super) fn spec_push(document: Document) -> proto::SpecPush {
 
 /// The source's document and its status as a standby is sent them.
 pub(super) fn generation_event(document: Document) -> proto::GenerationEvent {
-    let applied = unix_micros(document.applied);
+    let (applied, mode) = (unix_micros(document.applied), mode_of(document.audit));
     let push = spec_push(document);
     proto::GenerationEvent {
         status: Some(proto::SpecStatus {
             generation: push.generation,
             digest: push.digest.clone(),
             applied_unix_micros: applied,
-            mode: proto::ApplyMode::Enforce.into(),
+            mode: mode.into(),
             ..proto::SpecStatus::default()
         }),
         document: Some(push),

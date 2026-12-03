@@ -438,6 +438,12 @@ fn labelled_alone(
 /// same workers and turns among them too. The place picked is answered as
 /// a plain request's is ([`alone`]).
 ///
+/// Over a list that rests, where the places are a third of it or more,
+/// no worker is read for the pick ([`Loaded::pick_eligible`]): the pass
+/// would keep every place there, so the key of their set is folded from
+/// the list's rows and its turn is taken. Over a list that does not
+/// rest, and for fewer places, the pass picks.
+///
 /// At a place where a request's key decides ([`AloneAsks::SessionKey`],
 /// [`AloneAsks::RingKey`]) the whole pass decides: the hold is a picker's
 /// that takes turns, and such a place's one pick is a draw. So it does at
@@ -463,7 +469,7 @@ pub(super) fn alone_among(
     let (profile, AloneAsks::Nothing) = members.alone(spec, model)? else {
         return None;
     };
-    let position = own.pick_held(profile, members, places, |state| state.eligible())?;
+    let position = own.pick_eligible(profile, members, places)?;
     Some(AlonePick {
         place: u32::try_from(position).ok()?,
         profile: profile.0,
@@ -473,7 +479,9 @@ pub(super) fn alone_among(
 
 /// Whether the worker at the place `pick` names reads ready now
 /// ([`super::place::ready`]): the second read of it, behind the one that
-/// found it eligible, as a noted pick's target has at its walk. Under a
+/// found it eligible, as a noted pick's target has at its walk. Behind a
+/// pick that read no worker, over a list every worker of which publishes
+/// its state available, it is the first read. Under a
 /// document whose session table alone takes a word on a lease a place is
 /// the whole answer where this holds. A pick whose worker turned not
 /// ready between the two reads is noted ([`noted`]) and takes its lease,
@@ -1418,16 +1426,17 @@ pub(super) fn issued_bare(
 /// A decision written into `whole` beside `later` with no lease, where
 /// the placement it goes into owes its send: the one over a request's
 /// bare facts ([`issued_bare`]), and the one over the single request the
-/// engine's own call made ([`Loaded::placed_or`]) under a document none
-/// of whose counts credits a send's remainder
-/// ([`InForce::owes_made_sends`]). A request made states in its facts the
+/// engine's own call made ([`Loaded::placed_or`]), under a document where
+/// a count of sends is all that takes a word of a lease
+/// ([`InForce::owes_sends_alone`]). A request made states in its facts the
 /// instant and the size its placement states at its send, which its lease
 /// would carry. The decision states what the worker holds, which a lease's
-/// dispatch reads of it: the placement keeps that share for its send. No
+/// dispatch reads of it: the placement keeps that share for its send, and
+/// a count that credits a send's remainder takes the send less it. No
 /// binding of such a document states a sessions rule: one makes the
 /// engine's session table take a lease's words.
 ///
-/// [`InForce::owes_made_sends`]: super::document::InForce
+/// [`InForce::owes_sends_alone`]: super::document::InForce
 #[inline(always)]
 pub(super) fn unleased(decision: Decision, later: bool, whole: &mut Option<(DecideOutcome, bool)>) {
     debug_assert!(

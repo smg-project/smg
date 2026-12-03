@@ -56,6 +56,10 @@ This page says what a decision books and what the service refuses. It also cover
 | The credits of a decide stream | 128 |
 | The decide streams of a gateway | 256 |
 | The wait for `Hello` | 5 seconds |
+| The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
+| The wait for all the pages of a `Hello` | 30 seconds |
+| The leases a `Hello` counts for its pages | 65,536, held until the last page in 6 MiB |
+| The pins a `Hello` counts for its pages | 65,536, none of them kept |
 | A gateway's grace after a disconnect | 10 seconds |
 | The gateways in the table | 4,096 |
 | The vetoes of a gateway | 4,096, and 8 kinds a worker |
@@ -65,6 +69,7 @@ This page says what a decision books and what the service refuses. It also cover
 | The snapshots that wait | 32 |
 | The lease rows of a snapshot | 3,000, and 1 MiB |
 | The sides a snapshot reads of one file of leases | 4,096 |
+| The leases one hold of a file reads for those a `Hello`'s pages omit | 4,096 |
 | The leases one file remembers behind their dispatch deadline | 4,096, in under 2 MiB |
 | How long a file remembers such a lease | 120 seconds from the deadline's end |
 | The gateway rows of a snapshot | 512 KiB |
@@ -76,7 +81,7 @@ This page says what a decision books and what the service refuses. It also cover
 - A gateway's decide streams are counted at each replica.
 - A gateway's grace runs up to 20 seconds while a session it replaced still runs. A new leadership term starts it anew.
 - A watch page's first row passes at any size.
-- A file remembers a lease that its dispatch deadline gave up whole. The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first. [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
+- A file remembers a lease that its dispatch deadline took off the file. The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first. [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
 - A controller keeps one file of leases for each deciding thread.
 
 ### The decide stream
@@ -172,8 +177,11 @@ A gateway asks the stock controller for decisions on a stream. A pick carries a 
 - As a rule a side that no dispatch names within five seconds is given up.
 - A pair's decode side that was issued with its prefill is held while that prefill is dispatched. Once the prefill has ended, the side has at least five seconds to be dispatched.
 - A pair whose gateway says that the request's encode is out is held while its prefill waits. It is held until the prefill's dispatch, a release, or the end of the gateway. The crate's client says so for an encode request that its controller placed.
-- A lease given up whole is remembered for 120 seconds: a single's, or a pair's with neither side sent or ended. A dispatch said in that time files it again, for a pair its prefill's dispatch.
+- A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight. A dispatch said in that time files it again.
+- A pair is filed again by its prefill's dispatch. One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 - Each side that waited then books its worker again, and the request is counted until its end.
+- A pair with a side in flight stays on file, and the side given up there takes no later dispatch. That is a decode a call issued, or a prefill whose decode was sent first: sent later, it runs uncounted.
+- A pair with a side its gateway released as abandoned is not remembered.
 - Past 120 seconds, or behind 4,096 newer leases given up on the same file, a dispatch names no lease. The request then runs uncounted: no count of requests in flight reads it, and its end reaches no circuit breaker and no stage.
 - A release or a completion that names a remembered lease finds none, and the lease is remembered no more.
 
@@ -205,6 +213,50 @@ Two counters tell what happened, on the admin listener's `/metrics`:
 - `stream_gone` counts an answer whose stream had ended before the answer reached its queue, or with the answer still in that queue.
 - After a stream's end a repeat can read `none`: the stream gave the lease up, or the first ask was never decided. That is no error.
 - A marked request counts under neither label where its mark is not read. Among the cases: a frame the checks refuse, a replica that does not lead, raw prompt text, and a `Busy` answered before a decider takes it.
+
+## When a gateway meets a new leader
+
+A leader keeps its leases in memory, and no standby follows them. A replica that takes the lead holds none of them. A gateway tells it the requests it still holds, on the pages behind its `Hello` (`HelloPage` in [`contracts`](../contracts)).
+
+- A `Hello` on protocol 3 that counts a lease or a pin owes its pages, and its `Welcome` follows the last. Any other frame in a page's place ends the stream.
+- Each page comes within the `Hello`'s 5 seconds of the frame before it, and all of them within 30 seconds of the `Hello`. A stream that still owes a page at either end is closed with `DEADLINE_EXCEEDED`.
+- The controller restores each single lease a page lists: one under an id a controller minted, on a worker it lists at the rank the page names. `Welcome.leases_restored` counts them.
+- A replica that does not lead reads no page. It answers `NotLeader` where a page is owed.
+- A lease the page says was dispatched is filed at once. It books its worker, and its end is counted and reaches the circuit breaker. No later lease of the pages lets it go ahead of that.
+- A lease that still waits for its dispatch is filed by its own `Dispatched` frame. Until then its file remembers it, under the two bounds of [a late dispatch](#when-a-gateway-loses-its-stream): 120 seconds, and the file's last 4,096. Such leases take places of the file's own.
+- A leader that did not issue a waiting lease holds the one worker its page names, as the first target of the lease's pick. A `Dispatched` frame at index 0 files the lease, and one at another index files nothing.
+- So a gateway lists a waiting lease on the first target of its pick: the one a `Dispatched` frame names by index 0.
+- A listed lease the controller holds already stays as it is held, and no stage hears of it. A gateway that says `Hello` again to the leader that issued its leases changes none.
+- Such a lease counts as restored, whatever worker of those the controller lists at that rank its page names. One whose page names a worker it does not list stays as held and is not counted.
+- One exception: a lease the controller holds as waiting, where the page says it was dispatched, is dispatched on the target of its pick that the page names. It waits a whole new dispatch deadline for that. Where its pick holds no such target it stays as held.
+- The leader that issued a lease can remember its whole pick behind the lease's dispatch deadline. The lease is then filed on the target of that pick that the page names. A page that names a worker the remembered pick does not hold restores nothing.
+- Of the gateway's single leases that its pages do not list, each that was dispatched is released as expired. One that waits for its dispatch is left to its five seconds, and a pair's lease stays.
+- That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two. A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
+
+**What a restored lease carries.**
+
+- Its id, its worker and rank, its request's id, its session key and the tokens its request stated.
+- Its pick is that one worker. The pick's other targets are not on a page.
+- It is dated at the restore, whatever age its page states, and stands under the spec in force then.
+- It states nothing of what its decision did with a session key. It counts for its key's requests in flight, and the session table takes no word of it.
+- A page says no more of its request: no tenant, no profile, and nothing a stage kept of its decision.
+- No stage of this controller decided it. The stages hear its issue and its dispatch at the restore, as they hear any lease's. A count of sends keeps the dispatch for its time limit from there, and `bucket` books the stated tokens on its worker.
+
+**What a gateway that follows a controller through this crate lists.**
+
+- Its link keeps each single request's lease, from the answer the request took until the report of the lease's end leaves the link. Each `Hello` to a replica whose `Leader` answer offers protocol 3 counts them, and its pages list them.
+- A lease whose dispatch the gateway reported is listed as dispatched, on the worker that report named. Any other is listed as waiting, on the first target of its pick.
+- A lease whose end still waits for a session stays listed. Its controller holds it when the report comes behind the `Welcome`.
+- A link that holds no such lease sends no page, so its controller releases nothing. A link that holds more than 65,536 lists none. A lease no dispatch was reported of leaves the list 120 seconds past its dispatch deadline.
+- A controller that refuses the pages names the page: `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin `HelloPage`. One that reads no page says so behind its `Welcome`. The next `Hello` then sends no page, and the one after it pages again.
+- A replica that answers that it does not lead changes nothing here. Neither does a refusal behind the pages that names none, nor a dial that reads no `Welcome` in time. The next `Hello` pages again, and a lease the first one restored stays on file.
+- A session can lose a lease's `Dispatched` frame. Its controller then holds the lease as waiting, and the next page turns it: the lease is listed as dispatched.
+- A lease listed as waiting can then be sent to another target of its pick. A leader that did not issue the lease files nothing for that `Dispatched` frame.
+
+**What is not restored yet.**
+
+- A session's pin, idle or of a request in flight. Behind a change of leader a session is placed anew at its next request.
+- A pair's two sides, a chosen decode side, an encode request's lease and a lease the gateway's own engine minted. The link lists none of them.
 
 ## Updating a spec
 
@@ -242,16 +294,59 @@ Two counters tell what happened, on the admin listener's `/metrics`:
 ### The three calls
 
 - `ApplyPolicySpec` requires a mode. Use `yaml` or `json` for the spec's format.
-- `DRY_RUN` on either source checks the candidate under that source's rules. `ENFORCE` writes only under a store.
+- `DRY_RUN` on either source checks the candidate under that source's rules. `ENFORCE` writes only under a store. `AUDIT` runs under either source, and writes only under a store.
 - Both can take the current `expected_digest` as a guard.
 - A verdict can include before and after needs, or one issue with a field path when one applies.
-- `AUDIT` is unserved.
+- `AUDIT` runs the spec it is handed as shadows of the standing one: see [An audit](#an-audit).
 - `GetPolicySpec` returns this replica's standing spec, or a generation by number if held. It returns `NOT_FOUND` when none is held.
 - A controller with no spec source and no spec held serves none of the three calls: each returns `UNIMPLEMENTED`. A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, the other two where it leads.
 - `RollbackPolicySpec` under a store reapplies a named retained generation using a new number. A rollback to the spec that stands changes nothing.
-- Enforce and rollback under a file return `read_only` before the spec is validated.
+- Enforce and rollback under a file return `read_only` before the spec is validated. An audit there is taken: see [An audit under a file](#an-audit-under-a-file).
+- A replica built with no source takes no audit. `AUDIT` there returns `read_only` as `ENFORCE` does: it has no file whose next spec would end one.
 - Each dry-run and write queue has room for up to 32 waiting.
 - Both use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
+
+### An audit
+
+- `AUDIT` hands over a spec that serves no request. Its profiles run as [shadows](policy-spec.md#a-shadow-profile) beside the standing spec's bindings.
+- The controller composes one spec of the two and applies it as the next generation. It is the standing spec, with each audited profile copied in under `audit/` and its own name.
+- A binding of the audited spec stands at its standing binding's place. It states that binding's fields as they stand and differs in its profiles alone.
+- A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
+- The two specs state every other block alike: `view`, `index`, `signals`, `admissions`, `plans`, `explain`, and each `plugins` entry both name. A `plugins` entry is added where a copied profile names it.
+- A binding takes a shadow where its audited profile states something else than its standing one. A pair names its shadows by side, and its encode side takes none.
+- A profile the audited spec states unlike the standing one, or adds, is one a binding names for its live decisions. One that no binding names so, or that a canary or a shadow names, refuses the audit by its name.
+- An audit that would change anything else is refused, by the first path that differs. So is one that differs in no profile, and one that is due beside a shadow the standing binding names itself.
+- The composed spec passes the validator as every spec does. What a shadow cannot do in a build, an audit cannot.
+- The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
+- `GetPolicySpec` answers those bytes with the mode `AUDIT`, under their own digest. They hold no comment and no layout of the standing spec's.
+- The status says `AUDIT` while the audit stands. Under a store an `ENFORCE` ends it. A second `AUDIT` replaces it and holds nothing of the first.
+- The same audit sent again changes nothing, whether its spec writes no `generation`, the standing one or the next.
+- Under a store, a rollback to an audited generation runs it again as an audit, and a start reads the mark off the newest file.
+- No spec handed to a host's door writes a profile under `audit/`. A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
+- A spec store of an older build can hold a spec whose binding names a profile under `audit/` as its shadow. This build answers `AUDIT` for it until another spec is enforced, and the next audit replaces that shadow.
+- A gateway that follows is pushed the composed spec. One that refuses it keeps its spec, and the audit then runs at the controller alone.
+- An audit's agreement is read in the shadow counts, by the standing binding's place.
+- A request that names its profile under `override: allowed` is decided by the standing spec's profile of that name. An audit's shadow runs at the binding that names the profile for its own decisions.
+- Not built: a dry run of an audit. `DRY_RUN` checks a spec as an enforce's.
+- A pair's audit counts nothing through a served controller, which asks no pair side's shadow. Zeros there are no agreement.
+
+### An audit under a file
+
+- Under a file `AUDIT` is taken as under a store, and nothing is written. The composed spec enters as the next generation, in memory.
+- The answer is accepted, with the composed spec's number and digest. It reads `read_only`: the source takes no write.
+- The file then states the audit's base, and not what runs. `GetPolicySpec` answers what runs.
+- The audit takes the next number, which no line of the file states. A file that then states that number is refused as changed under its line.
+- A write of the file ends the audit: an `ENFORCE` and a rollback stay `read_only`. Write the next spec with no `generation` line, or with a number above the audit's.
+- Two moves of the file end an audit through a take-over: a changed spec, and a `generation` line above the audit's number.
+- The same bytes written again end it at the look of the replica that leads, where the file states no number. A standby holds that file as stood, so a take-over ahead of that look keeps the audit.
+- A take-over ends no audit. A standby follows the audit's generation and says `AUDIT`, one that starts beside it too.
+- A standby holds its own file as stood where the file is the audit's base, under no number or a lower one. Its take then reads no file.
+- The base is the file with its bindings as written. A file of one profile is the base with its one binding written out, and with none.
+- A standby says nothing of its file while an audit stands, as at any time. No status line, count or readiness word reads it.
+- A restart of every replica ends an audit: each starts from its file, and the audit is on no file.
+- The call is checked as under a store. A format nobody names returns `INVALID_ARGUMENT`, and a stale `expected_digest` returns `FAILED_PRECONDITION`.
+- A full write queue returns `RESOURCE_EXHAUSTED`, and a leader that holds no spec returns `NOT_FOUND`.
+- An audit whose replica stops leading under the call enters nothing, and the call answers `UNAVAILABLE`.
 
 ### In a host's process
 

@@ -290,6 +290,21 @@ mod tests {
         );
     }
 
+    /// The image bounds and the merge size follow the config: each of
+    /// `min_pixels`, `max_pixels` and `merge_size` moves away from its default.
+    #[test]
+    fn image_bounds_and_merge_size_follow_the_config() {
+        let config = PreProcessorConfig::from_json(
+            r#"{"min_pixels":65536,"max_pixels":1048576,"merge_size":4}"#,
+        )
+        .unwrap();
+        let processor = Qwen3OmniVisionProcessor::from_config_for(&config, Modality::Image);
+
+        assert_eq!(processor.inner.min_pixels(), 65_536);
+        assert_eq!(processor.inner.max_pixels(), 1_048_576);
+        assert_eq!(processor.inner.merge_size(), 4);
+    }
+
     #[test]
     fn empty_config_uses_omni_half_normalization() {
         let image = DynamicImage::ImageRgb8(RgbImage::new(32, 32));

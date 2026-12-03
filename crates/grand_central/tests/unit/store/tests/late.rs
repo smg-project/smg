@@ -339,12 +339,15 @@ fn a_chosen_decode_stands_chosen_in_a_pair_filed_again() {
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
 }
 
-/// A pair one side of which was sent or had ended is not remembered. A
-/// decode issued with its prefill and ended by its own deadline behind
-/// that prefill's end meets no lease at its late send. Nor does the
-/// prefill of a pair whose decode side its host had released alone.
+/// A pair one side of which had ended leaves the file at the deadline's end
+/// of its other side, and is remembered. A decode issued with its prefill
+/// and ended by its own deadline behind that prefill's end is filed again
+/// by its own late dispatch. So is the prefill of a pair whose decode side
+/// its host had released alone. Each books its worker again, and the side
+/// that had ended stands as it ended. A dispatch on that side files
+/// nothing, and the lease stays remembered.
 #[test]
-fn a_pair_one_side_of_which_was_sent_or_had_ended_is_not_remembered() {
+fn a_pair_one_side_of_which_had_ended_is_filed_again_by_the_side_that_waited() {
     let store = hosted(MemoryStore::new());
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
     let t0 = Instant::now();
@@ -368,9 +371,168 @@ fn a_pair_one_side_of_which_was_sent_or_had_ended_is_not_remembered() {
         1,
         "the decode behind its prefill"
     );
+    assert_eq!((store.live(GATEWAY), store.remembered()), (0, (2, 2)));
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+
+    // The side that had ended takes no dispatch: nothing is filed.
+    assert!(!store.dispatched(GATEWAY, sent, on(Side::Prefill, 0), second));
+    assert!(!store.dispatched(GATEWAY, given_up, on(Side::Decode, 0), second));
+    assert_eq!(booked(&store, &[p, d]), [0, 0], "nothing is booked");
+    assert_eq!(store.remembered().0, 2, "both stay remembered");
+
+    assert!(store.dispatched(GATEWAY, sent, on(Side::Decode, 0), second));
+    assert_eq!(booked(&store, &[p, d]), [0, 1], "the decode that waited");
+    let sides = store.sides(GATEWAY, sent).expect("on file again");
+    assert_eq!(sides.record.state, LeaseState::Completed);
+    let decode = sides.decode.map(|decode| decode.state);
+    assert_eq!(decode, Some(LeaseState::Dispatched { at: second }));
+
+    assert!(store.dispatched(GATEWAY, given_up, on(Side::Prefill, 0), second));
+    assert_eq!(booked(&store, &[p, d]), [1, 1], "the prefill that waited");
+    let sides = store.sides(GATEWAY, given_up).expect("on file again");
+    assert_eq!(sides.record.state, LeaseState::Dispatched { at: second });
+    let decode = sides.decode.map(|decode| decode.state);
+    assert_eq!(decode, Some(LeaseState::Released(gone)));
+
+    // From there each is a pair on file: its one side in flight ends it.
+    assert!(store.completed(GATEWAY, sent, &done(Side::Decode)));
+    assert!(store.completed(GATEWAY, given_up, &done(Side::Prefill)));
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+    assert_eq!((store.live(GATEWAY), store.remembered().0), (0, 0));
+}
+
+/// A decode a call issued, which its deadline ended behind its prefill's
+/// end, is filed again by its own late dispatch at a target of its own
+/// pick. The call's side holds one target where the pair's first pick
+/// holds two. A dispatch at the second index names no target of the side:
+/// it files nothing, and the lease stays remembered.
+#[test]
+fn a_decodes_late_dispatch_names_a_target_of_the_decodes_own_pick() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let e = ready(&store, "http://e:1");
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    issue_pair(&store, chosen_pair(id.0, p, &[d, e], t0)).expect("the key is free");
+    assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), t0));
+    assert_eq!(store.issue_decode(GATEWAY, id, decode_side(e), t0), Ok(()));
+    assert!(store.completed(GATEWAY, id, &done(Side::Prefill)));
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 1, "the decode the call issued");
+    assert_eq!((store.live(GATEWAY), store.remembered()), (0, (1, 1)));
+
+    assert!(!store.dispatched(GATEWAY, id, on(Side::Decode, 1), end));
+    assert_eq!(booked(&store, &[p, d, e]), [0, 0, 0], "nothing is booked");
+    assert_eq!(store.remembered(), (1, 1), "the lease stays remembered");
+    assert!(store.dispatched(GATEWAY, id, on(Side::Decode, 0), end));
+    assert_eq!(booked(&store, &[p, d, e]), [0, 0, 1], "the call's decode");
+    assert!(store.completed(GATEWAY, id, &done(Side::Decode)));
+    assert_eq!(booked(&store, &[p, d, e]), [0, 0, 0]);
+}
+
+/// What a frame's late dispatch tells of a decode behind its prefill's end:
+/// the pair as the decode's deadline left it, its prefill completed and its
+/// decode released as abandoned, with the dispatch, once. Its end is a
+/// side's end, told once.
+#[test]
+fn a_decodes_late_dispatch_is_told_with_the_pair_as_its_deadlines_end_left_it() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    store.tell_through(heard);
+    issue_pair(&store, pair(id.0, p, &[d], t0)).expect("the key is free");
+    let hand = Hand::new(GATEWAY);
+    store.hand(&hand, id, Said::Dispatched(on(Side::Prefill, 0), t0));
+    store.hand(&hand, id, Said::Completed(done(Side::Prefill)));
+    let first = t0 + Duration::from_secs(2);
+    assert!(store.expire(first).is_empty(), "the decode's own deadline");
+    let second = first + DISPATCH_TTL;
+    assert_eq!(store.expire(second).len(), 1);
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+    drop(told_sides());
+
+    let late = Said::Dispatched(on(Side::Decode, 0), second + Duration::from_secs(30));
+    store.hand(&hand, id, late);
+    let told = told_sides();
+    let [(found, said)] = told[..] else {
+        panic!("one word: {told:?}");
+    };
+    assert_eq!(said, late);
+    let left = LeaseState::Released(ReleaseReason::Abandoned);
+    assert_eq!(found.record.state, LeaseState::Completed);
+    assert_eq!(found.decode.map(|decode| decode.state), Some(left));
+    assert_eq!(booked(&store, &[p, d]), [0, 1]);
+    let ended = Said::Completed(done(Side::Decode));
+    store.hand(&hand, id, ended);
+    assert_eq!(told_ids(), [(1, ended)]);
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+}
+
+/// A pair with a side in flight at the deadline's end of its other side is
+/// not remembered. The lease stays on file by the side in flight, and the
+/// side the deadline ended takes no later dispatch: a decode a call issued
+/// while its prefill is held, and a prefill whose decode was sent first.
+/// Behind the end of the side in flight the store knows the lease no more.
+#[test]
+fn a_pair_with_a_side_in_flight_at_its_deadlines_end_is_not_remembered() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let t0 = Instant::now();
+    MemoryStore::set_term(&store, 1);
+    let (called, first) = (LeaseId(1), LeaseId(2));
+    issue_pair(&store, chosen_pair(called.0, p, &[d], t0)).expect("the key is free");
+    assert!(store.dispatched(GATEWAY, called, on(Side::Prefill, 0), t0));
+    assert_eq!(
+        store.issue_decode(GATEWAY, called, decode_side(d), t0),
+        Ok(())
+    );
+    issue_pair(&store, pair(first.0, p, &[d], t0)).expect("the key is free");
+    assert!(store.dispatched(GATEWAY, first, on(Side::Decode, 0), t0));
+    assert_eq!(booked(&store, &[p, d]), [2, 2]);
+
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 2, "the side of each that waited");
+    assert_eq!((store.live(GATEWAY), store.remembered()), (2, (0, 0)));
+    assert_eq!(booked(&store, &[p, d]), [1, 1]);
+    // Each lease is on file, so its word is of a lease the store knows: it
+    // moves no side and books nothing.
+    assert!(store.dispatched(GATEWAY, called, on(Side::Decode, 0), end));
+    assert!(store.dispatched(GATEWAY, first, on(Side::Prefill, 0), end));
+    assert_eq!(booked(&store, &[p, d]), [1, 1], "each side stays ended");
+
+    assert!(store.completed(GATEWAY, called, &done(Side::Prefill)));
+    assert!(store.completed(GATEWAY, first, &done(Side::Decode)));
+    assert!(!store.dispatched(GATEWAY, called, on(Side::Decode, 0), end));
+    assert!(!store.dispatched(GATEWAY, first, on(Side::Prefill, 0), end));
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+}
+
+/// A pair a side of which its host released as abandoned is not remembered
+/// behind the deadline's end of its other side: a prefill whose decode was
+/// released so, and a decode whose prefill was. A lease filed again is told
+/// by that state: each side that reads so is told its issue again.
+#[test]
+fn a_pair_with_a_side_its_host_released_as_abandoned_is_not_remembered() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let t0 = Instant::now();
+    MemoryStore::set_term(&store, 1);
+    let (no_decode, no_prefill) = (LeaseId(1), LeaseId(2));
+    issue_pair(&store, pair(no_decode.0, p, &[d], t0)).expect("the key is free");
+    issue_pair(&store, pair(no_prefill.0, p, &[d], t0)).expect("the key is free");
+    let abandoned = ReleaseReason::Abandoned;
+    assert!(store.released(GATEWAY, no_decode, Some(Side::Decode), abandoned));
+    assert!(store.released(GATEWAY, no_prefill, Some(Side::Prefill), abandoned));
+    // The first pass ends the prefill that waited, and starts the deadline
+    // of the decode whose prefill ended. The pass behind ends that decode.
+    let first = t0 + Duration::from_secs(2);
+    assert_eq!(store.expire(first).len(), 1, "the prefill that waited");
+    let second = first + DISPATCH_TTL;
+    assert_eq!(store.expire(second).len(), 1, "the decode that waited");
     assert_eq!((store.live(GATEWAY), store.remembered()), (0, (0, 0)));
-    assert!(!store.dispatched(GATEWAY, sent, on(Side::Decode, 0), second));
-    assert!(!store.dispatched(GATEWAY, given_up, on(Side::Prefill, 0), second));
+    assert!(!store.dispatched(GATEWAY, no_decode, on(Side::Prefill, 0), second));
+    assert!(!store.dispatched(GATEWAY, no_prefill, on(Side::Decode, 0), second));
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 }
 

@@ -8,13 +8,18 @@ use llm_tokenizer::registry::TokenizerRegistry;
 use openai_protocol::profile::ProviderProfile;
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use reqwest::Client;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer},
+    RootCertStore,
+};
 use smg_data_connector::{
     create_storage, ConversationItemStorage, ConversationStorage, ResponseStorage,
     StorageFactoryConfig,
 };
 use smg_external_router::realtime::webrtc::default_bind_addr;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use smg_grand_central::service::worker_follower::LinkKeeper;
+use smg_grand_central::service::worker_follower::{LinkKeeper, PemFile, Tls};
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, LeftOut, PolicySpec},
     engine::{CacheIndexes, InProcess, Members, WorkerData},
@@ -443,6 +448,52 @@ fn gateway_name(hostname: Option<String>, port: u16) -> String {
         .map(|host| format!("{host}-{port}"))
         .filter(|name| name.len() <= 253 && smg_grand_central::store::token(name))
         .unwrap_or_else(|| format!("smg-{}", uuid::Uuid::now_v7()))
+}
+
+/// The flag that names the root of the dial to a controller, as a failed
+/// read says it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
+
+/// The TLS of this gateway's dial to its controller: the one root file its
+/// configuration names (`grand_central_ca_cert_path`), which proves the
+/// controller's certificate. With no file the dial is plain. With one it is
+/// never plain: the keeper dials under TLS, trusts that root alone and
+/// holds the certificate to the address's host. The gateway presents no
+/// certificate of its own.
+///
+/// The file is read once here as the keeper's dial reads it at each dial:
+/// every block of it decodes, and its certificates go to a root store that
+/// passes over one it cannot parse. So a start under a path nobody can
+/// read, under a file with a block that does not decode, or under one of
+/// which the store takes no certificate, is refused, in words that name
+/// the flag and the path and nothing of the file. A start that went on
+/// would fail at every dial and hold no worker. A certificate that the
+/// store passes over beside one it takes refuses nothing: the dial trusts
+/// the ones it takes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
+    let Some(path) = &config.grand_central_ca_cert_path else {
+        return Ok(None);
+    };
+    let pem = std::fs::read(path)
+        .map_err(|error| format!("Grand Central: {CONTROLLER_ROOT} {path:?}: {error}"))?;
+    // The reader's error stays out of the text: it can quote a line of the
+    // file.
+    let blocks = CertificateDer::pem_reader_iter(pem.as_slice()).collect::<Result<Vec<_>, _>>();
+    let Ok(blocks) = blocks else {
+        return Err(format!(
+            "Grand Central: {CONTROLLER_ROOT} {path:?} holds a block that does not decode"
+        ));
+    };
+    let (taken, _passed_over) = RootCertStore::empty().add_parsable_certificates(blocks);
+    if taken == 0 {
+        return Err(format!(
+            "Grand Central: {CONTROLLER_ROOT} {path:?} holds no certificate"
+        ));
+    }
+    let root = PemFile::of(CONTROLLER_ROOT, path.clone());
+    Ok(Some(Tls::of(root, None)))
 }
 
 impl AppContextBuilder {
@@ -1443,11 +1494,13 @@ impl AppContextBuilder {
         config: &RouterConfig,
         stages: Option<StageRegistry>,
     ) -> Result<Self, String> {
+        // Held ahead of the address's own read: a root given with no
+        // address is one of the refusals.
+        ConfigValidator::validate_grand_central_address(config)
+            .map_err(|refused| format!("Grand Central: {refused}"))?;
         let Some(address) = &config.grand_central_address else {
             return Ok(self);
         };
-        ConfigValidator::validate_grand_central_address(config)
-            .map_err(|refused| format!("Grand Central: {refused}"))?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use smg_grand_central::{
@@ -1478,11 +1531,16 @@ impl AppContextBuilder {
                     config.followed_worker_http_client_settings(),
                 )));
             let objects = Arc::new(objects);
+            // A root file the dial could not use refuses the start here,
+            // ahead of the first dial.
+            let tls = controller_tls(config)?;
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
+            // With no root the line reads as it did, to the letter.
+            let dial = if tls.is_some() { ", under TLS" } else { "" };
             info!(
-                "Grand Central: gateway {name} follows the workers of the controller at {address}"
+                "Grand Central: gateway {name} follows the workers of the controller at {address}{dial}"
             );
-            let settings = WorkerFollowerSettings::of(address.clone(), None, name);
+            let settings = WorkerFollowerSettings::of(address.clone(), tls, name);
             let store = Arc::new(MemoryStore::new());
             let engine = policies.engine().ok_or(
                 "Grand Central must be started before the reader of its controller's specs",

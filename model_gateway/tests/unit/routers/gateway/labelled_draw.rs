@@ -142,10 +142,11 @@ fn a_labelled_binding_draws_a_regular_family_by_the_workers_that_carry_its_label
     }
 }
 
-/// Where the labels leave no regular family a worker, the draw runs by the
-/// pools' sizes: a family is drawn, and its router sheds the request under
-/// the labels' name, as before. The weights are not all nought, so the
-/// default router is not asked in a family's place.
+/// Where the labels leave no family a weight, the draw runs by the pools'
+/// sizes: a family is drawn, and its router sheds the request under the
+/// labels' name, as before. The weights are not all nought, so the default
+/// router is not asked in a family's place. No pair family stands here:
+/// beside one that has weight the regular families take no request.
 ///
 /// A request that names no model is drawn by the pools' sizes too: the
 /// draw holds no model to find a binding by.
@@ -164,4 +165,40 @@ fn a_draw_the_labels_leave_no_family_runs_by_the_pools_sizes() {
         "a request that names no model"
     );
     assert!(http > 1228, "{http} of 2,048");
+}
+
+/// Mounts the HTTP pair family on `gateway` over one prefill and one decode
+/// worker of [`MODEL`]. Neither carries a label.
+fn with_a_pair_family(gateway: Gateway) -> Gateway {
+    for (at, side) in [WorkerType::Prefill, WorkerType::Decode]
+        .into_iter()
+        .enumerate()
+    {
+        let worker = BasicWorkerBuilder::new(format!("http://pair-{at}:8000"))
+            .connection_mode(ConnectionMode::Http)
+            .worker_type(side)
+            .model(ModelCard::new(MODEL).with_alias(ALIAS))
+            .status(WorkerStatus::Ready);
+        let worker = Arc::new(worker.build());
+        gateway.worker_registry.register(worker).unwrap();
+    }
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(Named("pair")));
+    gateway
+}
+
+/// A pair family keeps its pools' sizes. Beside a regular family that
+/// holds no labelled worker it takes the model's every request: the
+/// regular family would shed its share under the labels' name. Where the
+/// regular family holds a labelled worker, both are drawn.
+#[test]
+fn a_regular_family_with_no_labelled_worker_takes_no_request_beside_a_pair_family() {
+    for (gold, families) in [(false, &["pair"][..]), (true, &["http", "pair"][..])] {
+        let regular = gateway(&[(ConnectionMode::Http, gold)], Some(HELD_TO_GOLD));
+        let (names, _) = drawn(&with_a_pair_family(regular), Some(MODEL));
+        assert_eq!(
+            names,
+            BTreeSet::from_iter(families.iter().copied()),
+            "{gold}"
+        );
+    }
 }

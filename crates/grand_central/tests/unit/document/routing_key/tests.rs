@@ -465,3 +465,148 @@ fn the_sources_read_a_request_by_their_kept_names() {
     assert_eq!(block.client(&kept), block.client(&by_text));
     assert_eq!(block.target_by(&kept), Some(Some(3)));
 }
+
+/// A rule that issues a session id. Its documents validate in the build of
+/// a host that issues ids, which is one with the engine over worker lists.
+#[cfg(feature = "in-process")]
+mod issued {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::stages::StageRegistry;
+
+    /// The sources of the one binding of a document with `rules` beside its
+    /// profile, under a view that lists `x-smg-routing-key` alone. The
+    /// document validates in the build of a host that issues session ids.
+    fn issuing(rules: &str) -> KeySources {
+        let document: PolicySpec = serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p",{rules}}}]}}"#
+        ))
+        .expect("a well-formed document");
+        let catalog = StageRegistry::builtin().issuing_session_ids();
+        let validated = document.validate_in(&catalog, &[]);
+        validated.expect("the document validates");
+        let binding = document.bindings.first().expect("the binding");
+        KeySources::of_binding(binding, &document.view).expect("the binding's sources")
+    }
+
+    /// An id as a host issues one.
+    const ISSUED: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The whole names the rules below ask an issued id under: the reserved
+    /// part, a colon and the header the id comes back under.
+    const UNDER_ROUTING_KEY: &str = ":session:x-smg-routing-key";
+    const UNDER_CONVERSATION: &str = ":session:x-conversation";
+
+    /// A rule that issues an id reads it behind its own headers, under a
+    /// name of the reserved form: a key as the rule's header hands one, in
+    /// the clear. A request that brings a key is not asked the name. The id
+    /// comes back under the rule's sticky header, which the name says, and
+    /// no name of that form is among the headers a host keeps of a request.
+    /// The reserved part alone is asked of nobody.
+    #[test]
+    fn a_rule_that_issues_an_id_reads_it_behind_its_own_headers() {
+        let sources =
+            issuing(r#""sessions":{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#);
+        assert_eq!(sources.issues(), Some("x-smg-routing-key"));
+        assert_eq!(sources.headers().collect::<Vec<_>>(), ["x-smg-routing-key"]);
+        let whole = format!("{ISSUED_SESSION}:x-smg-routing-key");
+        assert_eq!(UNDER_ROUTING_KEY, whole, "the name's form");
+        let asked = RefCell::new(Vec::new());
+        let reads = |brought: Option<&'static [u8]>| {
+            let asked = &asked;
+            move |name: &str| {
+                asked.borrow_mut().push(name.to_owned());
+                match name {
+                    UNDER_ROUTING_KEY => Some(ISSUED.as_bytes()),
+                    _ => brought,
+                }
+            }
+        };
+        let derived = sources.derive(reads(Some(b"conv-1")), None);
+        let derived = derived.expect("a key");
+        assert_eq!(
+            (derived.key, derived.source),
+            (
+                Identity::plain("conv-1"),
+                KeySource::Header("x-smg-routing-key")
+            )
+        );
+        assert_eq!(*asked.borrow(), ["x-smg-routing-key"], "a key was brought");
+        asked.borrow_mut().clear();
+        let derived = sources.derive(reads(None), None).expect("a key");
+        assert_eq!(
+            (derived.key, derived.source),
+            (
+                Identity::plain(ISSUED),
+                KeySource::Header(UNDER_ROUTING_KEY)
+            )
+        );
+        assert_eq!(*asked.borrow(), ["x-smg-routing-key", UNDER_ROUTING_KEY]);
+        // A host that answers nothing under the name: no key, as under a rule
+        // that issues none. One that answers the reserved part alone is not
+        // asked it.
+        assert_eq!(sources.derive(request(&[]), None), None);
+        let part = |name: &str| (name == ISSUED_SESSION).then_some(ISSUED.as_bytes());
+        assert_eq!(sources.derive(part, None), None);
+    }
+
+    /// Under a block of sources the id stands behind every one of them, the
+    /// request's own id too. It is a key as the header it comes back under
+    /// hands one: the first header of a session's key that takes an id's
+    /// bytes. Here that header is outside the view, so the issued key leaves
+    /// as its fingerprint alone, and the request that brings the id back
+    /// under that header keys the same. An issued id stands ahead of a
+    /// client's value, as a key the request brought does.
+    #[test]
+    fn an_issued_id_keys_as_the_header_it_comes_back_under() {
+        let sources = issuing(
+            r#""routing_key":{"sources":[{"header":"x-forwarded-for","client":true},{"header":"x-short","max_bytes":16},{"header":"x-conversation"},{"rid":true}]},"sessions":{"issue_session_id":true}"#,
+        );
+        assert_eq!(sources.issues(), Some("x-conversation"));
+        let named: Vec<_> = sources.headers().collect();
+        assert_eq!(named, ["x-forwarded-for", "x-short", "x-conversation"]);
+        let issued = |name: &str| (name == UNDER_CONVERSATION).then_some(ISSUED.as_bytes());
+        let derived = sources.derive(issued, Some("rid-9")).expect("a key");
+        assert_eq!(derived.source, KeySource::Rid, "the request's own id");
+        let derived = sources.derive(issued, None).expect("a key");
+        assert_eq!(derived.source, KeySource::Header(UNDER_CONVERSATION));
+        assert_eq!(
+            derived.key,
+            Identity::hashed(fingerprint(ISSUED.as_bytes()))
+        );
+        let back: [(&str, &[u8]); 1] = [("x-conversation", ISSUED.as_bytes())];
+        let brought = sources.derive(request(&back), None).expect("a key");
+        assert_eq!(brought.key, derived.key, "the id brought back");
+        let both = |name: &str| match name {
+            UNDER_CONVERSATION => Some(ISSUED.as_bytes()),
+            "x-forwarded-for" => Some(&b"10.0.0.1"[..]),
+            _ => None,
+        };
+        let keys = sources.derive_keys(both, None, None);
+        let source = keys.session.map(|key| key.source);
+        assert_eq!(source, Some(KeySource::Header(UNDER_CONVERSATION)));
+        assert_eq!(keys.client_key, 0, "no client's key under a session's");
+    }
+
+    /// A rule that issues none leaves the binding's sources as they are, and
+    /// they name no header an id comes back under.
+    #[test]
+    fn a_rule_that_issues_none_leaves_the_sources_as_they_are() {
+        let rule = |issues: &str| {
+            issuing(&format!(
+                r#""sessions":{{"sticky_header":"x-smg-routing-key"{issues}}}"#
+            ))
+        };
+        let (silent, unset) = (rule(""), rule(r#","issue_session_id":false"#));
+        assert_eq!(silent, unset);
+        assert_eq!(silent.issues(), None);
+        assert_eq!(sources(ORDERED).issues(), None);
+        let issues = rule(r#","issue_session_id":true"#);
+        assert_ne!(silent, issues);
+        assert_eq!(
+            silent.headers().collect::<Vec<_>>(),
+            issues.headers().collect::<Vec<_>>()
+        );
+    }
+}

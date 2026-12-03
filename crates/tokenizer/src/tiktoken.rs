@@ -38,7 +38,7 @@ use crate::{
         marks, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
-    factory::{discover_chat_template_in_dir, processor_chat_template},
+    factory::{discover_chat_template_in_dir, processor_chat_template, Readings},
     kimi_k2_tokenizer,
     native::{Added, AddedTokens, NativeEncoder},
     python_chat::PythonChatRenderer,
@@ -548,8 +548,17 @@ impl TiktokenTokenizer {
         dir: &Path,
         chat_template_path: Option<&str>,
     ) -> Result<Self> {
+        Self::from_dir_reading(dir, chat_template_path, Readings::Current)
+    }
+
+    /// [`Self::from_dir_with_chat_template`] with the readings of the load.
+    pub(crate) fn from_dir_reading(
+        dir: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
+    ) -> Result<Self> {
         let tiktoken_path = find_tiktoken_file(dir)?;
-        Self::load_from_path(&tiktoken_path, chat_template_path)
+        Self::load_from_path(&tiktoken_path, chat_template_path, readings)
     }
 
     /// Create from an exact tiktoken file path (`.tiktoken` or `tiktoken.model`).
@@ -563,11 +572,15 @@ impl TiktokenTokenizer {
         tiktoken_path: &Path,
         chat_template_path: Option<&str>,
     ) -> Result<Self> {
-        Self::load_from_path(tiktoken_path, chat_template_path)
+        Self::load_from_path(tiktoken_path, chat_template_path, Readings::Current)
     }
 
     /// Core loading logic shared by `from_dir` and `from_file` constructors.
-    fn load_from_path(tiktoken_path: &Path, chat_template_path: Option<&str>) -> Result<Self> {
+    pub(crate) fn load_from_path(
+        tiktoken_path: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
+    ) -> Result<Self> {
         // 1. Load BPE encoder from the exact file
         let tiktoken_path_str = tiktoken_path
             .to_str()
@@ -591,6 +604,7 @@ impl TiktokenTokenizer {
         } else {
             tokenizer_config_value
                 .as_ref()
+                .filter(|_| readings == Readings::Current)
                 .and_then(|config| config.get("pretokenize_regex"))
                 .and_then(serde_json::Value::as_str)
                 .map_or(Cow::Borrowed(CL100K_BASE_PATTERN), |pattern| {
@@ -613,6 +627,7 @@ impl TiktokenTokenizer {
             dir,
             chat_template_path,
             config.chat_template,
+            readings,
         )
     }
 
@@ -634,6 +649,15 @@ impl TiktokenTokenizer {
     pub fn from_tekken_file_with_chat_template(
         path: &Path,
         chat_template_path: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_tekken_file_reading(path, chat_template_path, Readings::Current)
+    }
+
+    /// [`Self::from_tekken_file_with_chat_template`] with the readings of the load.
+    pub(crate) fn from_tekken_file_reading(
+        path: &Path,
+        chat_template_path: Option<&str>,
+        readings: Readings,
     ) -> Result<Self> {
         let file = tekken::read(path)?;
         let dir = path
@@ -671,6 +695,7 @@ impl TiktokenTokenizer {
             dir,
             chat_template_path,
             config.chat_template,
+            readings,
         )
     }
 
@@ -684,6 +709,7 @@ impl TiktokenTokenizer {
         dir: &Path,
         chat_template_path: Option<&str>,
         config_chat_template: ConfigChatTemplates,
+        readings: Readings,
     ) -> Result<Self> {
         let FileVocabulary {
             ranks,
@@ -840,7 +866,11 @@ impl TiktokenTokenizer {
             ConfigChatTemplates {
                 default: discover_chat_template_in_dir(dir)
                     .map(|path| load_chat_template_from_file(&path))
-                    .transpose()?
+                    .transpose()
+                    .or_else(|error| match readings {
+                        Readings::Current => Err(error),
+                        Readings::Released => Ok(None),
+                    })?
                     .flatten(),
                 tool_use: None,
             }

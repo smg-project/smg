@@ -52,6 +52,7 @@ mod frame_request;
 mod gateway_places;
 mod gateways;
 mod generations;
+mod hello_pages;
 #[cfg(test)]
 #[path = "../../../tests/unit/service/controller/kv_feed/mod.rs"]
 mod kv_feed;
@@ -407,6 +408,11 @@ impl Controller {
     /// decode off its file of leases, where a decode call names a lease
     /// and no first decision: the validator refuses a pair's canary
     /// through it, which follows that decision.
+    ///
+    /// It takes a second word off as well: that the host issues session
+    /// ids. A decision takes the key its client's frame states, and no
+    /// frame asks an id. So the validator refuses through it a rule that
+    /// says `issue_session_id`.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .without_pairs_by_request()
@@ -415,6 +421,7 @@ impl Controller {
             .holding_labels()
             .keying_by_binding()
             .following_no_first_decision()
+            .issuing_no_session_id()
     }
 
     /// Validates the configuration, installs the process crypto provider,

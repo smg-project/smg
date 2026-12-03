@@ -411,6 +411,7 @@ pub(super) fn runs(run: &Run) -> bool {
     // rule for a list over its thresholds is a pair's cell's to run.
     assert!(run.shadow == Shadowed::No, "an encode cell runs no shadow");
     assert!(run.labels == 0, "an encode cell lists no label");
+    assert!(run.admission.is_none(), "an encode cell names no admission");
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"

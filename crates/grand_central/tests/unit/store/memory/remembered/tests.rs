@@ -165,3 +165,35 @@ fn a_lease_kept_again_under_its_key_outlives_the_place_of_its_first_end() {
     table.forget_aged(again + REMEMBERED_FOR);
     assert_eq!(table.held(), (0, 0));
 }
+
+/// A held lease stands in no place. The bound of the places lets it go
+/// for no later end, and its own key's place leaves without it. A
+/// dispatch takes it, and the last one out of a file that keeps no place
+/// takes both tables with it.
+#[cfg(feature = "controller")]
+#[test]
+fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
+    let (mut table, t0) = (Remembered::default(), Instant::now());
+    let later = t0 + Duration::from_secs(1);
+    keep(&mut table, 1, t0);
+    let held = key(1, 1);
+    table.hold(held, single(held, later), true, later);
+    for id in 2..=1 + u64::try_from(REMEMBERED).expect("a count") {
+        keep(&mut table, id, later);
+    }
+    // Its first end's place left at the bound: the held lease stands.
+    assert_eq!(table.held(), (REMEMBERED + 1, REMEMBERED));
+    assert!(remembers(&mut table, 1, later) && remembers(&mut table, 2, later));
+    assert!(table.take(&held).is_some_and(|kept| kept.keyed));
+    assert_eq!(table.held(), (REMEMBERED, REMEMBERED));
+
+    let mut alone = Remembered::default();
+    alone.hold(held, single(held, t0), false, t0);
+    assert_eq!(alone.held(), (1, 0));
+    // No place leaves for it at an end's pass, and it leaves at its age
+    // where a word asks for it.
+    alone.forget_aged(t0 + REMEMBERED_FOR);
+    assert_eq!(alone.held(), (1, 0));
+    assert!(alone.take(&held).is_some());
+    assert_eq!((alone.held(), alone.room()), ((0, 0), (0, 0)));
+}
