@@ -2,7 +2,7 @@ use jsonwebtoken::{encode, errors::ErrorKind, EncodingKey, Header};
 use serde_json::json;
 
 use super::{
-    test_support::{now, token, validator, validator_over, ISSUER},
+    test_support::{now, test_jwk, token, token_for_kid, validator, validator_over, ISSUER},
     *,
 };
 use crate::jwks::test_support::discovery_server;
@@ -104,5 +104,29 @@ async fn no_validator_is_built_on_a_discovery_document_for_another_issuer() {
                 if configured == &origin && discovered == ISSUER
         ),
         "{err:?}"
+    );
+}
+
+/// A JWKS containing an unknown key type still loads and validates usable
+/// sibling keys, while failing closed with `ValidationFailed` on tokens naming
+/// the unknown key.
+#[tokio::test]
+async fn a_key_set_with_an_unknown_key_type_still_validates_usable_siblings() {
+    let validator = validator_over(vec![
+        test_jwk(),
+        json!({ "kty": "AKP", "kid": "pq-1", "alg": "RS256" }),
+    ])
+    .await;
+
+    let validated = validator.validate(&token(None)).await.unwrap();
+    assert_eq!(validated.subject, "alice");
+
+    let err = validator
+        .validate(&token_for_kid("pq-1", None))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, JwtValidatorError::ValidationFailed(msg) if msg.contains("AKP")),
+        "expected ValidationFailed naming AKP, got {err:?}"
     );
 }

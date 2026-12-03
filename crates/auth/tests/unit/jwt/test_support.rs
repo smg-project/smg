@@ -56,9 +56,14 @@ pub(crate) fn rsa_components() -> (String, String) {
     (field("n"), field("e"))
 }
 
+/// The module's test RSA JWK value, for composing multi-key JWKS responses.
+pub(crate) fn test_jwk() -> Value {
+    TEST_KEYS.jwk.clone()
+}
+
 /// A validator with the default leeway, reading the test key set over loopback.
 pub(crate) async fn validator() -> JwtValidator {
-    validator_over(vec![TEST_KEYS.jwk.clone()]).await
+    validator_over(vec![test_jwk()]).await
 }
 
 /// A validator with the default leeway, reading `keys` as its key set over
@@ -98,6 +103,11 @@ pub(crate) fn now() -> u64 {
 
 /// An admin token for `alice`, good for an hour, with the given `nbf`.
 pub(crate) fn token(nbf: Option<u64>) -> String {
+    token_for_kid(KID, nbf)
+}
+
+/// An admin token for `alice`, good for an hour, signed with the test key under `kid`.
+pub(crate) fn token_for_kid(kid: &str, nbf: Option<u64>) -> String {
     let now = now();
     let mut claims = json!({
         "iss": ISSUER,
@@ -111,7 +121,7 @@ pub(crate) fn token(nbf: Option<u64>) -> String {
         claims["nbf"] = json!(nbf);
     }
     let mut header = Header::new(Algorithm::RS256);
-    header.kid = Some(KID.to_string());
+    header.kid = Some(kid.to_string());
     let key = EncodingKey::from_rsa_pem(TEST_KEYS.private_key_pem.as_bytes()).unwrap();
     encode(&header, &claims, &key).unwrap()
 }

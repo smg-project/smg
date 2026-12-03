@@ -330,6 +330,16 @@ pub(crate) fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, JwtValidatorError> 
         AlgorithmParameters::OctetKeyPair(_) => {
             Err(JwtValidatorError::UnsupportedAlgorithm(Algorithm::EdDSA))
         }
+        AlgorithmParameters::Other(other) => {
+            let kty = other
+                .fields
+                .get("kty")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("<missing>");
+            Err(JwtValidatorError::ValidationFailed(format!(
+                "Unsupported or malformed JWK (kty: {kty})"
+            )))
+        }
         _ => Err(JwtValidatorError::ValidationFailed(
             "Unsupported JWK key type".to_string(),
         )),
