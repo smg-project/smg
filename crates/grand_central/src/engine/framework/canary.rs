@@ -37,8 +37,11 @@
 //!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
-//! profile is handed ([`Engine::decides_a_share`]). The validator refuses
-//! every other, by the canary's path.
+//! profile is handed ([`Engine::decides_a_share`]). And a canary of a
+//! binding of a plan of several sides, a side at a time by the same test:
+//! it decides the binding's pairs, an encode request's pair among them
+//! ([`Engine::decides_a_pairs_share`]). The validator refuses every other,
+//! by the canary's path.
 
 use super::{
     live_sides, placed_by, side_reads_another_column, slot, Engine, HeadPlaces, HeaderAsked, Marks,
@@ -305,8 +308,9 @@ impl Engine {
         reads(second) && (!reads(live) || cut || marks(second).ring_apart(marks(live)))
     }
 
-    /// Makes the profiles at `sides` the canary of the `pd-pair` binding
-    /// at `at`: the prefill side's and the decode side's, each `None`
+    /// Makes the profiles at `sides` the canary of the binding of a plan
+    /// of several sides at `at`, a `pd-pair` binding or an `epd` one: the
+    /// prefill side's and the decode side's, each `None`
     /// where the canary leaves that side to the binding's own profile. It
     /// decides the pairs of the binding that `share` names
     /// ([`Canary::takes`]), asked once, at a pair's first decision
@@ -315,6 +319,13 @@ impl Engine {
     /// two decode entries hold none and ask again
     /// ([`Self::decide_decode_held`]). The validator calls it, as it calls
     /// [`Self::decides_a_share`] for a binding of one profile.
+    ///
+    /// An encode request's pair is such a pair: its pass decides it by the
+    /// pair's own decision ([`Self::decide_encode_pair`]), which asks the
+    /// canary of the request, and its decode decided again follows as a
+    /// pair's does. The canary names no profile for the encode side: each
+    /// item's encoder runs the binding's own encode profile, whichever
+    /// profile decides the pair.
     ///
     /// A side's canary profile decides over what the binding's own profile
     /// of that side is handed, by the tests of a binding of one profile, a
@@ -345,7 +356,7 @@ impl Engine {
     ) -> Result<(), (usize, &'static str)> {
         let entry = self.bindings.get(at);
         debug_assert!(
-            entry.is_some_and(|entry| entry.binding.plan == Plan::PdPair),
+            entry.is_some_and(|entry| entry.binding.plan != Plan::Single),
             "binding {at} is not a built binding of a prefill and a decode"
         );
         let Some(binding) = entry.map(|entry| &entry.binding) else {

@@ -510,6 +510,16 @@ fn a_controller_still_refuses_a_canary_under_a_pairs_plan() {
     // the pair's first decision.
     let served_over = Controller::served_catalog(says);
     assert_eq!(refused(&pair, &served_over), (at(), lacks));
+    // An `epd` binding's canary is its pair's: a catalog that says the
+    // word takes it, and the controller refuses it in that plan's words.
+    let mut epd = serde_json::to_value(&pair).expect("the document serializes");
+    epd["bindings"][0]["plan"] = "epd".into();
+    epd["bindings"][0]["profiles"]["encode"] = "live".into();
+    let epd: PolicySpec = serde_json::from_value(epd).expect("a policy document");
+    let says = StageRegistry::builtin().following_first_decisions();
+    assert!(epd.validate_in(&says, &[]).is_ok());
+    let lacks = "a canary under the epd plan";
+    assert_eq!(refused(&epd, &served_over), (at(), lacks));
     // A share on a binding of one profile is served.
     let share = document("random", "random", r#""percent": 5"#);
     assert!(share.validate_in(&served, &[]).is_ok());
