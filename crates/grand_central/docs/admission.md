@@ -4,9 +4,9 @@
 
 The problem is batch work that floods a pool. Low-priority requests fill a prefill pool, and interactive requests wait behind them. Before this design the engine placed such a request or refused it. It could not make it wait.
 
-This design changes four things that the crate stated. Two are on main. A section at the top holds each admission by name, where a spec reserved the block on a binding. Section 11 of [the design](design.md) reserved that block for a rate limit: it now names the list `limits` in it, and [a limit comes beside the gateway's own](#where-a-rate-limit-fits).
+This design changes four things that the crate stated. Three are on main. A section at the top holds each admission by name, where a spec reserved the block on a binding. Section 11 of [the design](design.md) reserved that block for a rate limit: it now names the list `limits` in it, and [a limit comes beside the gateway's own](#where-a-rate-limit-fits). The contract said a band is 0 without a scheduler: a gateway with no scheduler states one, and the contract now says 0 where the host states none.
 
-Two are still to come. Decision 6 of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band. The contract says a band is 0 without a scheduler: here a gateway with no scheduler states one.
+One is still to come. Decision 6 of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band.
 
 **Three parts of this page are proposed.** [A scheduler by band](#a-scheduler-by-band) gives an admission the words of the gateway's own priority scheduler: that it gets them is settled, and each word is a decision. [The order inside a band](#the-order-inside-a-band) proposes one word more. [The road for the gateway's flags](#the-road-for-the-gateways-flags) proposes how a spec takes over the gateway's own admission. No build has any of the three, and this page removes, renames and changes no flag.
 
@@ -41,11 +41,11 @@ flowchart TD
 |---|---|---|
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one under an admission that holds requests, keeps the order and gives each its turn. | A gateway that holds a request, and a controller's order. |
 | The wire | A decision can carry a queue ticket. A gateway can give a ticket up with `Released`. The controller files no ticket. | The controller's word that a turn has come, and the ticket on the ask that follows. |
-| The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. A host that links the library runs one, under `enforce` where it holds requests. | An admission that is on in an SMG gateway and in the standalone service: each refuses it. |
-| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one only where its priority scheduler is on. | A band from an SMG gateway whose priority scheduler is off. |
+| The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. A host that links the library runs one, under `enforce` where it holds requests. | `enforce` in an SMG gateway, which runs one under `log-only`. An admission that is on in the standalone service, which refuses it. |
+| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | A line that reads a signal. The reports' feed under a controller, and in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A line's `sent.` term reads it. | Nothing more. |
-| Log-only | A `shadow` profile decides beside the live one and is only counted. Under an admission's `log-only` a request is judged and counted, and none is held. | That mode in an SMG gateway and in the standalone service. |
+| Log-only | A `shadow` profile decides beside the live one and is only counted. Under an admission's `log-only` a request is judged and counted, and none is held. | That mode in the standalone service. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. | The rule for which one holds under the engine. |
 
 ## The class
@@ -393,8 +393,8 @@ No build reads the lines below. They give three bands numbers of the scheduler's
 - A tenant's charge falls in its request's route, ahead of its ticket. So the limiter bounds what a tenant sends, and the lines guard the pool.
 - Write a line that closes before the prefill slots are full. A request that waits for a slot stands in that gate's one queue, with every other band.
 - The start refuses a spec whose admissions' `queue_size` sum is not under `--max-concurrent-requests`, where that bound is on.
-- On main the gateway states a band only where its priority scheduler is on. This design refuses a holding spec beside that scheduler, so it needs the band with the scheduler off.
-- The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant. Each is then read with the scheduler off, and the contract's "0 without a scheduler" changes.
+- On main the gateway states a band with its priority scheduler on or off. This design refuses a holding spec beside that scheduler, so it reads the band with the scheduler off.
+- The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant. Each is read with the scheduler off too, and the contract now says 0 where the host states none.
 
 **The HTTP answer.** A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own. The caller marked the request as one that may wait, so the refusal is a limit and no fault. The gateway's own queues answer 503 at a timeout, so this is a decision.
 
@@ -412,7 +412,7 @@ No build reads the lines below. They give three bands numbers of the scheduler's
 
 | Decision | The gate and its flags | The spec's word | What the word cannot do yet | Recommended |
 |---|---|---|---|---|
-| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission that holds every band, with `bands`, and the section `tenants`. | A floor. Preemption. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 with piece 3, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
+| 37 | The priority scheduler: `--priority-scheduler-enabled` and its three other flags. | An admission that holds every band, with `bands`, and the section `tenants`. | A floor. Preemption. A request parked with its body unread. More than 1,024 tenant ids. | Step 1 with piece 5, by decision 18. Step 2 once pieces 5 and 8 have run in a cluster. Step 3 once no engine-off gateway needs it. |
 | 38 | The request queue: `--queue-size`, and the first job of `--queue-timeout-secs`. | None. The queue waits for a permit of one process. | | It stays, beside `--max-concurrent-requests`. |
 | 39 | The bound ahead of selection: the second job of `--queue-timeout-secs`, in the gRPC router alone. | None. `queue_timeout_ms` bounds a ticket's wait, which is another clock. | See a gateway's own lag: no line reads tokenization, or a wait for a controller's answer. | It stays the gateway's own, under a flag name of its own whose default is the old flag's value. |
 | 40 | A process's rate: `--rate-limit-tokens-per-second`. | The nearest is a limit `by: admission`, from [the rate limit's page](rate-limit.md): a minute's budget. | A second's rate with a burst, for one process. | It stays. |
@@ -459,12 +459,12 @@ Each series is new, and the maintainer's to grant. The engine keeps the counts a
 | `smg_policy_admission_line_workers{admission,model,line}` | The workers the line counts in that pool. Zero says its reports are stale. |
 
 - `band` is one of the contract's four bands, or `other`. A controller shows the same families on its own metrics page.
-- `model` names one pool where an admission holds many models. No series on the crate's metrics page has a model label today, so it is a decision.
+- `model` names one pool where an admission holds many models. The two line gauges are the first series on the crate's metrics page with a model label, by decision 17.
 
 Log lines come at an edge, and none at a request:
 
 - INFO where a line crosses and where it clears, with the admission, the model, the line, its use and its limit.
-- WARN where a line's pool loses its last fresh report, and INFO where one returns.
+- WARN where a line's pool counts no worker, as where it loses its last fresh report, and INFO where it counts one again.
 - INFO at the close, with the count of requests refused.
 
 ## What can go wrong
@@ -531,7 +531,7 @@ The cells to count, head against parent:
 - The cells of that table, with no admission: the pair twins, `least_load` under a labelled binding, a shadow or a canary, `signal_cost`, `sent_cost` and `cache_aware_held_credited`.
 - `pair_least_load` with an admission on: a band that is not held, and a held band with the gate open.
 - New cells for a ticket's issue and its turn, and `asked_answered` for a held band under a controller.
-- Pieces 3 and 5 of the build order change the gateway's routes. Each shows the gateway's decision bench with the option off, for every policy, as the design's fifth rule asks.
+- Piece 5 of the build order changes the gateway's routes. It shows the gateway's decision bench with the option off, for every policy, as the design's fifth rule asks.
 
 ## Decisions for the maintainer
 
@@ -544,7 +544,7 @@ The cells to count, head against parent:
 5. A new wire word, the turn. Recommended: yes. Without it a gateway asks again on a timer for every held request, and a turn comes one period late.
 6. A new wire field, the ticket on an ask. Recommended: yes. Without it the controller reads a turn's ask as a new arrival. It queues it last, or books its room twice.
 7. The next protocol number, to say that a gateway holds tickets. Recommended: yes, the next free one when the piece lands. Without it a controller hands tickets to gateways that refuse them. The cost: a controller speaks two numbers, so the oldest one ends.
-8. Which header states the band in an SMG gateway. Recommended: `X-SMG-Priority`, with the scheduler's own classes and tenant bound, each read with the scheduler off. The contract's sentence "0 without a scheduler" then changes.
+8. Which header states the band in an SMG gateway. Recommended: `X-SMG-Priority`, with the scheduler's own classes and tenant bound, each read with the scheduler off. The contract's sentence "0 without a scheduler" then changes: it now says 0 where the host states none.
 9. How a line avoids flapping. Recommended: the `reopen` mark, and no window.
 10. The order of release. Recommended: strict among bands, bounded by the longest wait. Decision 32 proposes ageing, and decisions 35 and 36 the order inside a band.
 11. A full hold. Recommended: it refuses each new request that would take a ticket, and puts no ticket out.
@@ -581,8 +581,8 @@ Decisions 37 to 45 are the rows of [The road for the gateway's flags](#the-road-
 Each piece lands alone. The crate comes first, log-only before enforce, and the wire late. Pieces 8 to 10 are proposed with their sections.
 
 1. **The section's shape.** On main: pull request #9834. The section, a binding's name for it, the fields, their checks and the schema. It still refused an admission that is on. The block's doc comment and the docs' lines that placed the block on a binding changed there.
-2. **The lines, log-only.** A host that links the library keeps an admission's lines and counts what it would hold. An SMG gateway and the standalone service refuse one that is on until the next piece. Piece 4 brings `enforce`. The bench shows what a spec with no admission pays.
-3. **The gateway reads.** It states the band, shows the series and makes the start's refusals. An operator can now set lines on live traffic.
+2. **The lines, log-only.** A host that links the library keeps an admission's lines and counts what it would hold. An SMG gateway refuses one that is on until piece 3, the standalone service until piece 6. Piece 4 brings `enforce`. The bench shows what a spec with no admission pays.
+3. **The gateway reads.** It states the band and shows the series, and the engine logs a line's turns. Its start refuses a spec that reads a band it cannot state. A holding spec's two refusals come with piece 5. An operator can now set lines on live traffic.
 4. **Enforce in a host's own process.** Tickets, the order, turns, the longest wait, the cap and the close, with the calls above.
 5. **The gateway holds.** Its routes keep a request on a ticket, answer a refusal and close the step at shutdown. The crate's typed read of a refusal and its retry hint stands on main, built for [a limit's refusal](rate-limit.md#the-answer): the hold adds its names to it.
 6. **Under a controller.** The two wire words and the protocol number, the controller's order, and the gateway's ask again.

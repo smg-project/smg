@@ -2927,6 +2927,24 @@ mod tests {
         assert!(paired.is_empty(), "{paired:?}");
     }
 
+    /// The scheduler's file with the scheduler off. With Grand Central off
+    /// the launcher's note reads as it always read, word for word, with
+    /// the option written out or left at its default. With Grand Central
+    /// on the note is not said: the engine reads the file's classes for a
+    /// request's priority band there.
+    #[test]
+    fn the_schedulers_file_is_named_ignored_with_grand_central_off_alone() {
+        let file = ["--priority-scheduler-config", "/dev/null"];
+        let noted = |option: &[&str]| {
+            let flags = [option, &file].concat();
+            cli_args_from(&flags).ignored_companions(&[], &[])
+        };
+        let note = "--priority-scheduler-config is ignored without --priority-scheduler-enabled";
+        assert_eq!(noted(&[]), [note]);
+        assert_eq!(noted(&["--grand-central", "off"]), [note]);
+        assert_eq!(noted(&["--grand-central", "on"]), [""; 0]);
+    }
+
     /// The arguments of `smg launch ...`, the form a deployment uses.
     fn launch_args_from(args: &[&str]) -> CliArgs {
         let argv: Vec<String> = ["smg", "launch"]

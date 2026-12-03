@@ -1,12 +1,13 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use http::HeaderMap;
-use smg_grand_central::document::{AppliedSpec, PolicySpec};
+use serde_json::json;
+use smg_grand_central::document::{AppliedSpec, BindingAdmission, PolicySpec};
 use smg_worker::test_support::ready_worker;
 
 use super::*;
 use crate::{
-    config::types::{ManualAssignmentMode, PolicyConfig, RoutingKeyOverrideConfig},
+    config::types::{ManualAssignmentMode, PolicyConfig, RouterConfig, RoutingKeyOverrideConfig},
     observability::metrics::test_support::{
         fault_kinds, session_keys, shadow_kinds, shadowing_spec,
     },
@@ -151,6 +152,95 @@ async fn a_scrape_shows_the_size_of_the_session_table_of_the_engine_it_was_start
 
     let classic = scraped(None).await;
     assert_eq!(session_keys(&classic), None, "{classic}");
+}
+
+/// The six admission families the engine writes, each with its kind.
+const ADMISSION_FAMILIES: [(&str, &str); 6] = [
+    ("smg_policy_admission_requests_total", "counter"),
+    ("smg_policy_admission_tickets_total", "counter"),
+    ("smg_policy_admission_held", "gauge"),
+    ("smg_policy_admission_wait_seconds", "histogram"),
+    ("smg_policy_admission_line_use_ratio", "gauge"),
+    ("smg_policy_admission_line_workers", "gauge"),
+];
+
+/// A scrape of a gateway that started Grand Central under a spec with an
+/// admission on shows that engine's admission series. The engine writes
+/// them behind the page's other text and no recorder of the gateway holds
+/// one, so each family stands under one `# TYPE` line on the whole page.
+///
+/// The first scrape reads the held band's count at zero, ahead of any
+/// request, and shows no line: no model was asked. A request of that band
+/// is placed between two scrapes of the one endpoint. The second scrape
+/// counts it and shows the line of its model with the one worker it
+/// counts.
+///
+/// An engine whose spec turns no admission on shows none of the six
+/// names, and neither does a gateway that started no engine.
+#[tokio::test]
+async fn a_scrape_shows_the_admission_series_of_the_engine_it_was_started_with() {
+    let config = RouterConfig::default();
+    let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+    let admission = json!({
+        "enabled": true,
+        "lines": [{ "used": { "sent.requests": 1 }, "capacity": 2 }],
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission = serde_json::from_value(admission).expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    let spec = config.hosted_policy(&document, &config.stage_table(None));
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::RoundRobin,
+        RoutingKeyOverrideConfig::default(),
+    );
+    engine_on(&policies, spec.expect("a spec this gateway takes"));
+    let admitting = policies.engine().expect("the engine the registry holds");
+    let registry = WorkerRegistry::new();
+    let worker = ready_worker("http://h:1", MODEL);
+    registry.register(worker).expect("the worker registers");
+    // One request of the `bulk` band, which the admission holds. The case
+    // keeps its placement to its own end.
+    let mut placed = Vec::new();
+    let mut bulk = || {
+        let (pool, inputs) = (RoutingPool::HttpRegular, PlacementInputs::default());
+        let stated = || Stated::nothing().of_caller(0, -100);
+        let one = select_single(&registry, &policies, MODEL, pool, None, inputs, stated);
+        placed.push(one.expect("the engine places the request"));
+    };
+    let scrapes = scraped_around(Some(admitting), &mut [&mut bulk]).await;
+    let passed = |count: u8| {
+        format!(
+            "smg_policy_admission_requests_total{{admission=\"batch\",band=\"-100\",result=\"passed\"}} {count}\n"
+        )
+    };
+    let [first, second] = &scrapes[..] else {
+        panic!("two scrapes: {scrapes:?}");
+    };
+    assert!(first.contains(&passed(0)), "{first}");
+    assert!(!first.contains("smg_policy_admission_line_"), "{first}");
+    assert!(second.contains(&passed(1)), "{second}");
+    let workers = format!(
+        "smg_policy_admission_line_workers{{admission=\"batch\",model=\"{MODEL}\",line=\"0\"}} 1\n"
+    );
+    assert!(second.contains(&workers), "{second}");
+    for (family, kind) in ADMISSION_FAMILIES {
+        let heads = second.matches(&format!("# TYPE {family} ")).count();
+        assert_eq!(heads, 1, "{family}: {second}");
+        let head = format!("# TYPE {family} {kind}\n");
+        assert!(second.contains(&head), "{family}: {second}");
+    }
+    drop(placed);
+
+    let preset = PolicySpec::preset("round_robin").expect("a stock preset");
+    let plain = AppliedSpec::validate(&preset).expect("a valid policy document");
+    let plain: &'static InProcess = Box::leak(Box::new(InProcess::new(plain)));
+    for unadmitting in [Some(plain), None] {
+        let scrape = scraped(unadmitting).await;
+        assert!(!scrape.contains("smg_policy_admission_"), "{scrape}");
+    }
 }
 
 #[tokio::test]

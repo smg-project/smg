@@ -151,6 +151,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_cache_aware_prefix_margin_held_total` | — | Open. An embedded successor requires the scorer to report whether the margin held without an extra read. Otherwise the counter ends with classic routing. |
 | — | `smg_policy_shadow_decisions_total{binding,side,kind}` | New with the engine: shadow decisions beside live ones. See [Shadow decisions](#shadow-decisions). |
 | — | `smg_policy_faults_total{kind}` | New with the engine: panics the engine held and counted. See [Faults of the engine](#faults-of-the-engine). |
+| — | `smg_policy_admission_requests_total{admission,band,result}`, `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}`, `smg_policy_admission_wait_seconds{admission}`, `smg_policy_admission_line_use_ratio{admission,model,line}`, `smg_policy_admission_line_workers{admission,model,line}` | New with the engine: what a spec's admissions count. See [Admissions](#admissions). |
 | — | — | Planned additions. Embedded writers are pending for `smg_policy_leases{kind,state}`, `smg_policy_spec_generation`, and `smg_policy_spec_apply_total{result}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -239,3 +240,20 @@ Under the engine `smg_manual_policy_cache_entries` shows the session table's own
 - `upkeep` is a step of the engine's upkeep that panicked: its sweep, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
 - A classic gateway publishes no such family.
 - The standalone controller publishes it on its own metrics page, as [its table of series](#the-services-metrics) says.
+
+### Admissions
+
+Six families show what a spec's admissions count. The engine writes them as text at each scrape (`InProcess::render_series`), and the gateway appends that text to its page.
+
+- `smg_policy_admission_requests_total{admission,band,result}` counts the requests of a held band by their first answer. Under `log-only`, `result` is `passed` or `would-hold`. Under an admission that holds requests it is `passed`, `held`, `full` or `closed`.
+- `smg_policy_admission_line_use_ratio{admission,model,line}` is a line's use over its limit in one model's pool. At 1 the line is crossed. A line that counts no worker reads 1.
+- `smg_policy_admission_line_workers{admission,model,line}` is the workers the line counts. Zero says its reports are stale.
+- `smg_policy_admission_tickets_total{admission,band,end}`, `smg_policy_admission_held{admission}` and the histogram `smg_policy_admission_wait_seconds{admission}` read zero under `log-only`, where no ticket is issued. An admission that holds requests has no row of the three yet: the engine counts no ticket's end.
+- `admission` is the admission's name. `band` is `200`, `100`, `0`, `-100` or `other`. `line` is the line's place in the admission's list, from 0.
+- Each admission that is on has its series from the first scrape. A line has its two from the first request of its model.
+- A count never goes down while its admission's name stands in the spec in force. A name that leaves the spec leaves the page, and one that comes back starts at zero.
+- A classic gateway publishes no such family. Neither does an engine whose spec turns no admission on.
+
+The engine also writes a log line where a line turns, and none at a request: each names the admission, the model and the line. It warns where a line counts no worker, and says where it counts one again. Such a line stands crossed from the warning until its clearing is said. It says where a line crosses and where it clears, with the use and the limit.
+
+A request that finds a line at its limit leaves the telling to the next restate, within a second. A crossing that is gone at that restate leaves no line. A new spec's engine starts each line anew: it says again a line it finds crossed, and says no clearing of one the spec before left crossed.

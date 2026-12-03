@@ -34,6 +34,9 @@ async fn prometheus_handler(State(state): State<MetricsState>) -> impl IntoRespo
     }
     let mut body = state.handle.render();
     worker_series::render_into(&mut body);
+    if let Some((engine, _)) = &state.engine {
+        engine.render_series(&mut body);
+    }
     (
         [(
             http::header::CONTENT_TYPE,
@@ -62,6 +65,11 @@ async fn bind_metrics_listener(addr: SocketAddr) -> Result<tokio::net::TcpListen
 /// (`smg_manual_policy_cache_entries`), to the size of that engine's session
 /// table. With no engine a scrape writes nothing of that gauge: the classic
 /// manual policy alone writes it.
+///
+/// The engine writes the series it keeps itself, behind the page's other
+/// text (`InProcess::render_series`): the six `smg_policy_admission_*`
+/// families under a spec that turns an admission on, and nothing under
+/// any other spec. No recorder of the gateway holds one of them.
 pub async fn start_metrics_server(
     handle: PrometheusHandle,
     host: String,

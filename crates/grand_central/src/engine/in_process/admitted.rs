@@ -9,8 +9,8 @@
 //! decision. Every decision of the engine over worker lists passes
 //! there. A host that decides over rows of its own, by `Engine::decide`
 //! or `Engine::decide_pair`, has no request judged. This build runs an
-//! admission in a host that links the library, and an SMG gateway and
-//! the standalone service refuse one that is on. Under `log-only` the
+//! admission in an SMG gateway and in a host that links the library, and
+//! the standalone service refuses one that is on. Under `log-only` the
 //! judge counts the answer and places the request at once. Under
 //! `enforce` the answer goes to the step that holds requests
 //! ([`super::hold`]). A document that turns no admission on runs none of

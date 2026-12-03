@@ -57,10 +57,9 @@
 //! same runtime: it ends with the purge. One thread runs each store's
 //! timer: it ends where a retirement lets the store go, or with the owner.
 //!
-//! The owner writes no log line and no series, as nothing of the engine in
-//! a host's process does. What a host keeps of a tree's size it writes in
-//! its own two passes, and what the owner has to say it hands the host as a
-//! value ([`TreeWord`]).
+//! The owner writes no log line and no series. What a host keeps of a
+//! tree's size it writes in its own two passes, and what the owner has to
+//! say it hands the host as a value ([`TreeWord`]).
 
 use std::{
     collections::BTreeSet,

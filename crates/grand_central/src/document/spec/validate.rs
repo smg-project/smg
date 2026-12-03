@@ -2081,7 +2081,7 @@ impl PolicySpec {
         let host = Host {
             states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
-            keys_by_binding: catalog.keys_by_binding(),
+            restates_lines: catalog.restates_lines(),
             states_tenants: stated.tenants,
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;

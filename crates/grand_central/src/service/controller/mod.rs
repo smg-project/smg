@@ -370,7 +370,7 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same six words, over the
+    /// their host. Every controller says the same seven words, over the
     /// stock build's stages and over a host's own.
     ///
     /// It finds a pair's binding by its model alone, so the validator
@@ -405,6 +405,11 @@ impl Controller {
     /// whose bindings name two keys for one request, by the rule's path,
     /// and keeps the document it ran.
     ///
+    /// Its load reports restate no admission's lines: its store runs the
+    /// engine's upkeep and no task of the engine, which alone tells the
+    /// lines a report. So the validator refuses through it an admission
+    /// that is on, by the admission's path.
+    ///
     /// It hands a decode decided again its pair's first decision, by its
     /// file of leases: a decode call names a lease, and the file keeps
     /// beside the pair's decode side whether the binding's canary decided
@@ -425,6 +430,7 @@ impl Controller {
             .keying_by_binding()
             .following_first_decisions()
             .issuing_no_session_id()
+            .without_restated_lines()
     }
 
     /// Validates the configuration, installs the process crypto provider,

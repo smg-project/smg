@@ -83,6 +83,8 @@ mod pair_pools;
 mod places;
 mod profiles;
 mod request_match;
+#[cfg(feature = "in-process")]
+mod series;
 mod vetoed;
 
 #[cfg(feature = "in-process")]

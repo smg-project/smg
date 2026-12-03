@@ -22,7 +22,9 @@
 //! limit, as one restate left the two. No request walks a pool, and a
 //! request outside those bands reads nothing. Under `log-only` the engine
 //! counts what it would hold and holds no request. Under `enforce` it
-//! holds one, by the words of the admission's hold ([`Hold`]).
+//! holds one, by the words of the admission's hold ([`Hold`]). A line's
+//! turn is written to the log by the restate that finds it ([`edges`]),
+//! and never by a request.
 //!
 //! **A send against a restate.** A send is told to the side's count of
 //! sends first and added here second, and a restate takes what was added
@@ -134,6 +136,7 @@ use crate::{
 };
 
 pub(crate) mod booked;
+mod edges;
 
 pub(crate) use booked::{Hold, DECODES, FIRST};
 
@@ -761,6 +764,8 @@ struct Known {
     model: Box<str>,
     lines: Arc<Lines>,
     lists: [Vec<Listed>; 2],
+    /// What the log last said of each line ([`Lines::say`]).
+    said: Box<[edges::Said]>,
 }
 
 /// What the restates keep, under one lock that no request waits for
@@ -880,6 +885,7 @@ impl Admitted {
             model: model.into(),
             lines: Arc::clone(&lines),
             lists: Default::default(),
+            said: vec![edges::Said::default(); of.rules.len()].into(),
         });
         Some(lines)
     }
@@ -1084,8 +1090,14 @@ impl Admitted {
                 held.restate(*key, now_micros, self.max_age_micros);
             }
         }
-        for known in known.iter() {
+        for known in known.iter_mut() {
             known.lines.latched();
+            // A line's turn is said here, where every restate ends, and
+            // under the restates' lock: its turns reach the log in order.
+            if let Some(admission) = self.admissions.get(known.admission) {
+                let (lines, said) = (&known.lines, &mut known.said);
+                lines.say(said, &admission.name, &known.model);
+            }
         }
     }
 

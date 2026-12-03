@@ -848,9 +848,12 @@ impl CliArgs {
                      the listed workers register first and the discovered ones join them"
                 ),
             ),
+            // Grand Central reads the file's classes for a request's
+            // priority band, with the scheduler on or off.
             (
                 self.serving.priority_scheduler_config.is_some()
-                    && !self.serving.priority_scheduler_enabled,
+                    && !self.serving.priority_scheduler_enabled
+                    && self.routing.grand_central != "on",
                 ignored(
                     "--priority-scheduler-config",
                     "without --priority-scheduler-enabled",
