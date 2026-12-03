@@ -678,6 +678,38 @@ mod tests {
         );
     }
 
+    /// `patch_size` and `downsample_ratio`, the `vision_config` names, set
+    /// the grid: each key moves the plan of a 640x480 image away from the
+    /// checkpoint's 14 and 3 by itself, and a zero is floored at one.
+    #[test]
+    fn the_grid_follows_the_patch_size_and_downsample_ratio_keys() {
+        let from = |value: serde_json::Value| {
+            let config: PreProcessorConfig = serde_json::from_value(value).unwrap();
+            DeepseekV41Processor::from_preprocessor_config(&config)
+        };
+        // (LLM grid, pixel box), each as (height, width).
+        let grid = |p: GridPlan| ((p.n_llm_h, p.n_llm_w), (p.best_height, p.best_width));
+
+        assert_eq!(grid(plan(640, 480)), ((12, 16), (490, 644)));
+        // The patch sets the pixel box and the grid.
+        let patch = from(serde_json::json!({"patch_size": 16}));
+        assert_eq!(
+            grid(patch.plan_image_grid(640, 480)),
+            ((10, 14), (480, 640))
+        );
+        // The ratio sets the grid alone.
+        let ratio = from(serde_json::json!({"downsample_ratio": 2}));
+        assert_eq!(
+            grid(ratio.plan_image_grid(640, 480)),
+            ((18, 23), (490, 644))
+        );
+
+        // A zero would divide by zero (patch) or saturate the grid
+        // (downsample): each key is floored at one.
+        let zero = from(serde_json::json!({"patch_size": 0, "downsample_ratio": 0}));
+        assert_eq!((zero.patch_size, zero.downsample_ratio), (1, 1));
+    }
+
     #[test]
     fn respects_max_image_tokens() {
         let config: PreProcessorConfig =
