@@ -2795,6 +2795,9 @@ pub(crate) struct EncodeAsk<'a> {
     /// The pipeline the request's references are pinned to, as a demand:
     /// none for a request that pins none, whose items say the rest.
     pub references: References,
+    /// The generation's cell of the route's rule the request states, where
+    /// the route keeps one for it ([`ModelWorkerSnapshot::encode_rule`]).
+    pub kept: Option<&'a smg_grand_central::engine::RuleCell>,
 }
 
 /// What a pair's own request adds for the encode side: nothing. The type
@@ -2925,6 +2928,7 @@ fn with_pair_request<'e, R>(
             request.encode = Some(encode.items);
             request.media = encode.media;
             request.demands.references = encode.references;
+            request.admits_kept = encode.kept;
             request
         }
     };
@@ -10637,6 +10641,7 @@ pub(crate) mod tests {
             items: EncodeItems::default(),
             media: MediaCounts::default(),
             references: References::None,
+            kept: None,
         };
         let lent = with_pair_request(
             engine,

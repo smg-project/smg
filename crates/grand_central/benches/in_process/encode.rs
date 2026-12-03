@@ -178,6 +178,9 @@ struct Sides {
     /// The ring the host lends for the items in the cell `encode_ring`: the
     /// encoders in their list's order.
     ring: Option<ListOrder>,
+    /// The cell a request by the one call lends beside its rule, where
+    /// the run's entry lends one ([`ruled::kept`]).
+    kept: ruled::Kept,
 }
 
 /// One turn's encode request as its host states it: the request of
@@ -364,6 +367,7 @@ impl Sides {
             request.encode = Some(items);
             request.ring = ring;
             request.admits = admits;
+            request.admits_kept = self.kept;
             request
         };
         let mut answer = host.engine.place(&request);
@@ -480,6 +484,7 @@ pub(super) fn runs(run: &Run) -> bool {
         }),
         ring: matches!(name, "encode_ring" | "encode_ring_prepared")
             .then(|| ListOrder::of(&encoders)),
+        kept: ruled::kept(run),
     };
     let mut receiver = None;
     let feed = TestFeed::attached_to(|loads| receiver = loads);

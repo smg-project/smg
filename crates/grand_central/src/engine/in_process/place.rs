@@ -122,6 +122,7 @@ use smg_worker::{identity::basic::Worker, registry::Generation, runtime::Routing
 #[cfg(feature = "follower")]
 pub use self::asked::{Asked, DecodeAsked};
 use self::issued::IssuedSession;
+pub use self::pair::RuleCell;
 use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
@@ -699,6 +700,15 @@ pub struct PlaceRequest<'a> {
     /// For an encode request the rule is its pair's: it is asked of the
     /// pair's two workers and of the pair's two lists, and of no encoder.
     pub admits: Option<WorkerRule<'a>>,
+    /// The cell the host keeps beside [`Self::admits`], where that rule
+    /// answers of a worker's construction alone ([`RuleCell`]). The
+    /// engine keeps in it the places of a pair's two lists the rule
+    /// takes, and asks the rule of neither list ahead again while the
+    /// cell stands. The promise is the host's, and the cell's text states
+    /// it: one rule a cell, over the lists of one generation. `None` asks
+    /// the rule ahead at every request. A request that states no rule, a
+    /// single request and one that names its worker read no cell.
+    pub admits_kept: Option<&'a RuleCell>,
     /// The ticket the request waited on, where an admission held it
     /// ([`Unplaced::Held`]) and its turn came ([`InProcess::turn`]): the
     /// request is placed again by the same call, with its ticket. `None`
@@ -739,6 +749,7 @@ impl<'a> PlaceRequest<'a> {
             counted_on_decode: false,
             ring: None,
             admits: None,
+            admits_kept: None,
             ticket: None,
         }
     }

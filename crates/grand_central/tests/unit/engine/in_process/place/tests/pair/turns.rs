@@ -29,7 +29,7 @@ pub(super) fn turning() -> &'static InProcess {
 /// [`turning`] with [`InOrder`] in the place of the pick of the profile
 /// `side`: a picker that keeps no order, beside one that takes turns. With
 /// it, what that picker heard of its leases.
-fn turning_beside_in_order(side: &str) -> (&'static InProcess, HeardBy) {
+pub(super) fn turning_beside_in_order(side: &str) -> (&'static InProcess, HeardBy) {
     let heard = HeardBy::default();
     let kept = Arc::clone(&heard);
     let mut stages = StageRegistry::builtin();
@@ -54,7 +54,7 @@ fn turning_beside_in_order(side: &str) -> (&'static InProcess, HeardBy) {
 
 /// The places in its two lists one pair of `engine` is placed on over
 /// `lists`, under `admits`, its route's rule, where it states one.
-fn placed_by(
+pub(super) fn placed_by(
     engine: &'static InProcess,
     lists: &Lists,
     admits: Option<WorkerRule<'_>>,
@@ -83,7 +83,7 @@ fn placed_under(
 
 /// The id of the worker at `place` of a list of `lists`: the prefills'
 /// (`0`) or the decodes' (`1`).
-fn id_at(lists: &Lists, list: usize, place: usize) -> WorkerId {
+pub(super) fn id_at(lists: &Lists, list: usize, place: usize) -> WorkerId {
     if list == 0 {
         lists.prefill_id(place)
     } else {
@@ -94,7 +94,7 @@ fn id_at(lists: &Lists, list: usize, place: usize) -> WorkerId {
 /// The calls of its rule a pair placed at `at` pays under the hold, over
 /// lists of `workers` a side: each prefill in the list's order, each
 /// decode in the list's order, then the two workers of the pick.
-fn calls_of(lists: &Lists, workers: usize, at: [usize; 2]) -> Vec<WorkerId> {
+pub(super) fn calls_of(lists: &Lists, workers: usize, at: [usize; 2]) -> Vec<WorkerId> {
     let prefills = (0..workers).map(|place| (0, place));
     let decodes = (0..workers).map(|place| (1, place));
     let asked = prefills.chain(decodes).chain([(0, at[0]), (1, at[1])]);

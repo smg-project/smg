@@ -2086,6 +2086,16 @@ scorer and under another picker.
    over the lists whole. A side of that decision takes no turn of its list where every profile
    that may decide the side runs under the crate's own `round-robin`.
 
+   A host whose rule answers of a worker's construction alone can lend a cell beside it
+   (`RuleCell`, `PlaceRequest::admits_kept`): one cell a rule, for the two lists of one
+   generation. The first request asks, and the cell keeps the places the rule takes. A later
+   request is held to them and asks the rule of neither list ahead. Where they leave no prefill
+   that pairs with a decode, or no decode, it is decided as the first was, over the lists
+   whole. The rule is asked of each pick's two workers all the same, so a rule that turns under
+   its cell sends no request to a worker it refuses. It costs the evenness of its turns, and a
+   placement where it takes no kept place: that request is shed. A build with debug assertions
+   asks both lists again and panics there.
+
    The picker's word is read by the request's model alone, ahead of the request's facts. For a
    pair and an encode request it is read of every pair binding the model's requests can take,
    and of each one's canary: the call is held where any of those pickers takes turns. A request
@@ -3135,6 +3145,7 @@ pub struct PlaceRequest<'a> {
     pub counted_on_decode: bool,      // the caller counts the request on its first decode at that ask
     pub ring: Option<&'a dyn LentRing>, // the hash ring the caller keeps of the model's workers
     pub admits: Option<WorkerRule<'a>>, // the route's own rule, asked of the pick
+    pub admits_kept: Option<&'a RuleCell>, // a cell lent beside that rule: the places it takes of a pair's two lists
 }
 
 pub type WorkerRule<'a> = &'a dyn Fn(&dyn Worker) -> bool;
