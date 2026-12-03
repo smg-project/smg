@@ -383,6 +383,47 @@ fn a_row_told_in_place_keeps_the_instant_it_was_admitted_at() {
     }
 }
 
+/// A row told in place states what its leader wrote of a decision's
+/// facts: whether the worker takes images, and its demand facts. The
+/// standby's holder lays the row again under its object's id, and the
+/// list it lends next states both as told.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_row_told_in_place_lends_the_decision_facts_its_leader_wrote() {
+    use crate::engine::{DemandFacts, Role};
+
+    let (leader, standby) = (Replica::new(), Replica::new());
+    leader.upsert(facts(1, "gold"));
+    follow(&standby, &leader);
+    let object = standby.object(A);
+    let id = standby.one_row(A).id;
+    // What the standby's holder lends of the model's one worker: its id,
+    // whether it takes images, and the window it states.
+    let lends = || {
+        let registry = standby.objects.registry();
+        let generation = registry
+            .model_generation("m")
+            .expect("the model's generation");
+        let lent = standby.objects.lent(&generation, Role::Single);
+        let stated = lent.facts.expect("the holder lends facts");
+        assert_eq!(stated.len(), 1);
+        (stated[0].id, stated[0].vision, stated[0].demands.window)
+    };
+    assert_eq!(lends(), (Some(id), true, 0));
+
+    leader.upsert(WorkerFacts {
+        vision: false,
+        demand_facts: DemandFacts {
+            window: 4_096,
+            ..DemandFacts::default()
+        },
+        ..facts(1, "gold")
+    });
+    follow(&standby, &leader);
+    assert_eq!(standby.object(A), object, "in place");
+    assert_eq!(lends(), (Some(id), false, 4_096));
+}
+
 /// An event the store does not take lays nothing: here one at an epoch
 /// that is not the next. The object that stands stays in the registry,
 /// and it states the row the table holds.

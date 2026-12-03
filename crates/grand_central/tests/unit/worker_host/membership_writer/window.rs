@@ -1,8 +1,8 @@
 //! A found worker's context window at a door's write of its row. A
-//! refresh keeps the row's, a registration that moves it starts another
-//! life, an add tried again over a row of another window is refused, and
-//! the demand facts weigh in the row's size at a registration and at a
-//! refresh.
+//! refresh keeps the row's, a registration that moves it writes the row
+//! in place under the worker's id, an add tried again over a row of
+//! another window is refused, and the demand facts weigh in the row's
+//! size at a registration and at a refresh.
 
 use std::slice;
 
@@ -64,27 +64,27 @@ const PAST: MembershipWriteRefused = MembershipWriteRefused::Past(FactPastBound 
 /// The three cases of this file at one door.
 #[cfg(feature = "controller")]
 pub(crate) fn check_window(open: Open) -> Result<(), &'static str> {
-    check_moved_window_is_another_life(open)?;
+    check_moved_window_keeps_the_id(open)?;
     check_add_again_over_another_window(open)?;
     check_demand_facts_weigh_at_the_bound(open);
     Ok(())
 }
 
 #[test]
-fn a_registration_that_moves_the_window_starts_another_life() {
-    check_moved_window_is_another_life(local_door).expect("the row and its registrations");
+fn a_registration_that_moves_the_window_keeps_the_workers_id() {
+    check_moved_window_keeps_the_id(local_door).expect("the row and its registrations");
 }
 
 /// A registration whose card states another context window than the row
-/// holds starts the URL's next life, and the worker takes a new id: under
-/// an upsert and under a replacement by id, to a wider window and to a
+/// holds writes the row in place, and the worker keeps its id: under an
+/// upsert and under a replacement by id, to a wider window and to a
 /// narrower. The first window of a row that states none is such a move.
 /// Under either verb equal cards write nothing, and a label alone is
-/// written in place. An upsert whose card states none leaves the row's
-/// window. A replacement by id whose card states none states none, which
-/// is another life too.
-fn check_moved_window_is_another_life(open: Open) -> Result<(), &'static str> {
-    use MembershipWriteOutcome::{Another, InPlace, Registered, Unmoved};
+/// written in place too. An upsert whose card states none leaves the
+/// row's window. A replacement by id whose card states none states none,
+/// in place as well.
+fn check_moved_window_keeps_the_id(open: Open) -> Result<(), &'static str> {
+    use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let (_, door) = open();
     let maker = Registrant::Control;
     let row = || door.read_under(URL).ok_or("the row under the URL");
@@ -101,16 +101,15 @@ fn check_moved_window_is_another_life(open: Open) -> Result<(), &'static str> {
         let verb = Some(Over::Replaced(&first));
         Ok::<_, &'static str>(door.found_built(&maker, seen, &carded(tier, window), verb))
     };
-    // The next life a write answers behind `old`: the row that stands,
-    // under another id than `old`'s.
-    let next = |wrote, old: &WorkerRow| {
+    // The row a write in place answers over `old`: the row that stands,
+    // under `old`'s id and incarnation, in its status, one revision on.
+    let kept = |wrote, old: &WorkerRow| {
         let new = row()?;
-        let lives = Another {
-            old: old.id,
-            new: new.id,
-        };
-        assert_eq!(wrote, Ok(lives));
-        assert_ne!(new.id, old.id);
+        assert_eq!(wrote, Ok(InPlace(old.id)));
+        assert_eq!(
+            (new.id, new.facts.incarnation, new.status, new.revision),
+            (old.id, old.facts.incarnation, old.status, old.revision + 1)
+        );
         Ok::<_, &'static str>(new)
     };
 
@@ -119,32 +118,33 @@ fn check_moved_window_is_another_life(open: Open) -> Result<(), &'static str> {
     let none = row()?;
     assert_eq!(registered, Ok(Registered(none.id)));
     assert_eq!(none.facts.demand_facts, DemandFacts::default());
+    let id = none.id;
 
-    // Its card states a window: the row's first window is another life.
-    let second = next(upsert("gold", Some(2_048)), &none)?;
+    // Its card states a window: the row's first window, in place.
+    let second = kept(upsert("gold", Some(2_048)), &none)?;
     assert_eq!(window(&second), 2_048);
 
     // Equal cards, a label alone, and a card that states none.
-    assert_eq!(upsert("gold", Some(2_048)), Ok(Unmoved(second.id)));
-    assert_eq!(upsert("silver", Some(2_048)), Ok(InPlace(second.id)));
-    assert_eq!(upsert("silver", None), Ok(Unmoved(second.id)));
+    assert_eq!(upsert("gold", Some(2_048)), Ok(Unmoved(id)));
+    let labelled = kept(upsert("silver", Some(2_048)), &second)?;
+    assert_eq!(upsert("silver", None), Ok(Unmoved(id)));
     assert_eq!(window(&row()?), 2_048);
 
     // An upsert whose card's window moved: a wider one, then a narrower.
-    let wider = next(upsert("silver", Some(4_096)), &second)?;
+    let wider = kept(upsert("silver", Some(4_096)), &labelled)?;
     assert_eq!(window(&wider), 4_096);
-    let third = next(upsert("silver", Some(3_072)), &wider)?;
+    let third = kept(upsert("silver", Some(3_072)), &wider)?;
     assert_eq!(window(&third), 3_072);
 
     // A replacement by id: equal cards, a label alone, a wider window, a
     // narrower one, and a card that states none.
-    assert_eq!(replace("silver", Some(3_072))?, Ok(Unmoved(third.id)));
-    assert_eq!(replace("bronze", Some(3_072))?, Ok(InPlace(third.id)));
-    let fourth = next(replace("bronze", Some(8_192))?, &third)?;
+    assert_eq!(replace("silver", Some(3_072))?, Ok(Unmoved(id)));
+    let relabelled = kept(replace("bronze", Some(3_072))?, &third)?;
+    let fourth = kept(replace("bronze", Some(8_192))?, &relabelled)?;
     assert_eq!(window(&fourth), 8_192);
-    let fifth = next(replace("bronze", Some(1_024))?, &fourth)?;
+    let fifth = kept(replace("bronze", Some(1_024))?, &fourth)?;
     assert_eq!(window(&fifth), 1_024);
-    let sixth = next(replace("bronze", None)?, &fifth)?;
+    let sixth = kept(replace("bronze", None)?, &fifth)?;
     assert_eq!(sixth.facts.demand_facts, DemandFacts::default());
     Ok(())
 }
@@ -159,11 +159,12 @@ fn an_add_tried_again_over_a_row_of_another_window_is_refused() {
 /// none, as a row written before this reading does, or another window
 /// than the cards state now, the row's facts differ. The add is then
 /// refused as standing at every try, with nothing written. An upsert lays
-/// both ranks: the rank that stood starts another life, and the other is
-/// registered. Where the row states the window the cards state, it is the
-/// same add: the rank answers unmoved and the other is registered.
+/// both ranks: the rank that stood is written in place, under its id, and
+/// the other is registered. Where the row states the window the cards
+/// state, it is the same add: the rank answers unmoved and the other is
+/// registered.
 fn check_add_again_over_another_window(open: Open) -> Result<(), &'static str> {
-    use MembershipWriteOutcome::{Another, Registered, Unmoved};
+    use MembershipWriteOutcome::{InPlace, Registered, Unmoved};
     let maker = Registrant::Control;
     let rank = |at: usize, window: Option<u32>| -> Arc<dyn Worker> {
         let built = <BasicWorkerBuilder>::new(URL)
@@ -203,14 +204,10 @@ fn check_add_again_over_another_window(open: Open) -> Result<(), &'static str> {
 
         let laid = door.found_rows(&maker, Precondition::Any, &ranks, None);
         let [zero, one] = &ranks;
-        let new = door.read_under(zero.url()).ok_or("rank 0's next life")?;
+        let new = door.read_under(zero.url()).ok_or("rank 0's row")?;
         let other = door.read_under(one.url()).ok_or("rank 1's row")?;
-        let lives = Another {
-            old: old.id,
-            new: new.id,
-        };
-        assert_eq!(laid, Ok(vec![lives, Registered(other.id)]));
-        assert_ne!(new.id, old.id);
+        assert_eq!(laid, Ok(vec![InPlace(old.id), Registered(other.id)]));
+        assert_eq!((new.id, new.revision), (old.id, old.revision + 1));
         let windows = [new, other].map(|row| row.facts.demand_facts.window);
         assert_eq!(windows, [cards, cards]);
     }

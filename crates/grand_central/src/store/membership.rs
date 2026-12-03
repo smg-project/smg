@@ -100,29 +100,25 @@ impl WorkerFacts {
     /// The facts are compared whole, so facts that state another number are
     /// never `Unmoved`.
     ///
-    /// Another life starts where the facts change which requests the worker
-    /// can take at all: its role, its wires, its models, whether it takes
-    /// images, or what it states beside that for a request's hard demands.
+    /// Another life starts where the facts register another worker
+    /// (`same_worker`): its role, its wires or its models moved.
     /// The store pays a publication at the write of another life, so a
     /// decision that starts once the write is answered reads none of the old
     /// life's facts. A decision that loaded its publication before the write
     /// still decides over the old life.
     ///
-    /// A life its vision or its demand facts alone start is handed the
-    /// standing life's status: the store hands a status on where role,
-    /// models and wires match, and it is the same reachable worker.
+    /// Every other fact changes in place, and so do the two that say which
+    /// requests the same worker takes: whether it takes images, and what it
+    /// states beside that for a request's hard demands. It is the same
+    /// reachable worker. It keeps its id, and with the id what is kept by
+    /// it: the work that runs on the worker, its health and a gateway's veto.
     pub fn compare_to_standing(&self, standing: &Self) -> WorkerFactsChange {
         if self == standing {
             WorkerFactsChange::Unmoved
-        } else if self.role != standing.role
-            || self.wire_modes != standing.wire_modes
-            || self.vision != standing.vision
-            || self.demand_facts != standing.demand_facts
-            || !self.same_models(standing)
-        {
-            WorkerFactsChange::Another
-        } else {
+        } else if same_worker(standing, self) {
             WorkerFactsChange::InPlace
+        } else {
+            WorkerFactsChange::Another
         }
     }
 }
@@ -219,8 +215,8 @@ impl WorkerRow {
     /// named and ends with it: a draining incarnation hands no status on,
     /// and neither does another worker's. The next life is pending then.
     /// Whether a worker takes images and what it states for a request's
-    /// hard demands are not asked, though a change of either starts another
-    /// life: it is the same reachable worker.
+    /// hard demands are not asked: a replacement that moves either is of
+    /// the same reachable worker.
     pub(super) fn hands_on(&self, facts: &WorkerFacts) -> WorkerStatus {
         if self.status != WorkerStatus::Draining && same_worker(&self.facts, facts) {
             self.status

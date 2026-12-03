@@ -1251,16 +1251,15 @@ message RegisterWorkerRequest {
     // did not make the standing row is PERMISSION_DENIED (WorkerRow.maker).
     MODE_REPLACE = 2;
     // Registers an absent URL. Over a standing row: equal facts write no row
-    // and answer the row unmoved, a change of role, wire, models, demand
-    // facts or whether the worker takes images is a new incarnation, any
-    // other change is made in place. Equal facts send a worker whose checks
-    // are off its connect signal again, where it is neither ready nor
-    // draining: its status alone moves. The models change when their set
-    // does: the same ids in another order are written in place, and the row
-    // tells the stated order. Over a draining row every registration is the
-    // URL's next incarnation, whatever its facts: a drain ends with the
-    // registration it named. A caller that did not make the standing row is
-    // PERMISSION_DENIED, whatever the facts.
+    // and answer the row unmoved, a change of role, wire or models is a new
+    // incarnation, any other change is made in place. Equal facts send a
+    // worker whose checks are off its connect signal again, where it is
+    // neither ready nor draining: its status alone moves. The models change
+    // when their set does: the same ids in another order are written in
+    // place, and the row tells the stated order. Over a draining row every
+    // registration is the URL's next incarnation, whatever its facts: a
+    // drain ends with the registration it named. A caller that did not make
+    // the standing row is PERMISSION_DENIED, whatever the facts.
     MODE_UPSERT = 3;
   }
   Mode mode = 2;
