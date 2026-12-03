@@ -56,9 +56,10 @@ use crate::{
 /// is then of the same generation as the engine that decides.
 ///
 /// Under a document that matches by a fact of the request, a maker asks
-/// [`AppliedSpec::key_sources_of`] with the request's facts:
-/// [`AppliedSpec::key_sources_for`] answers none there for a model whose
-/// first binding asks such a fact. A host whose maker asks so says it on
+/// [`AppliedSpec::key_sources_of`] with the request's facts. For a model
+/// whose first binding asks such a fact, [`AppliedSpec::key_sources_for`]
+/// answers there only the sources that the bindings its requests can
+/// take name alike. A host whose maker asks by the request says it on
 /// its catalog
 /// ([`StageRegistry::keying_by_binding`](crate::stages::StageRegistry::keying_by_binding)).
 ///

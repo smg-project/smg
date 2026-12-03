@@ -725,21 +725,24 @@ impl StageRegistry {
     /// asks [`AppliedSpec::key_sources_of`] with the request's facts, and
     /// not [`AppliedSpec::key_sources_for`] with its model.
     ///
-    /// The validator takes a sessions rule in a document that matches by a
-    /// fact of the request over this catalog. Over any other it refuses
-    /// the rule as not in this build, by the rule's path. No one binding
-    /// answers there for a model whose first binding asks such a fact: a
-    /// host that reads the sources by the model states no key for that
-    /// model, and the rule would pin nothing.
+    /// Over this catalog the bindings one request can be taken by may name
+    /// different keys, in a document that matches by a fact of the
+    /// request: each request's key is read off its own binding. Over any
+    /// other the validator holds such bindings to one key. It refuses a
+    /// sessions rule whose key another of them does not name as not in
+    /// this build, by the rule's path. A host that reads the sources by
+    /// the model is then answered the key those bindings name alike
+    /// ([`AppliedSpec::key_sources_for`]).
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the key its
     /// client's frame states, and the controller derives none. So the word
     /// is each client's to keep. `InProcess::place_asked` keeps it: the
     /// call reads a frame's key off the binding that takes the request. A
-    /// client that reads the sources by the model states no key for a
-    /// model whose first binding asks such a fact, and the controller pins
-    /// no request of that model.
+    /// client that reads the sources by the model states the key that the
+    /// bindings a model's requests can take name alike. Where they name
+    /// two keys it states none for a model whose first binding asks such
+    /// a fact, and the controller pins no request of that model.
     ///
     /// [`AppliedSpec::key_sources_of`]: crate::document::AppliedSpec::key_sources_of
     /// [`AppliedSpec::key_sources_for`]: crate::document::AppliedSpec::key_sources_for

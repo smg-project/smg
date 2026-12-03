@@ -24,7 +24,7 @@ use super::{
     MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 use crate::{
-    document::routing_key::ISSUED_BYTES,
+    document::routing_key::{KeySources, ISSUED_BYTES},
     engine::{
         decision::KEPT,
         framework::{
@@ -563,10 +563,6 @@ struct BindingContext<'a> {
     /// Whether a binding of the document matches by a fact of the request
     /// ([`matches_requests`]).
     matches_requests: bool,
-    /// Whether the host keys a request by the request's own binding
-    /// ([`StageRegistry::keying_by_binding`]). One that does not say so
-    /// may key it by its model alone.
-    keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`StageRegistry::naming_profiles`).
     names_profiles: bool,
@@ -777,8 +773,6 @@ const PLAN_BESIDE_A_REQUEST_MATCH: &str =
     "a plan of several sides in a document that matches by a fact of the request";
 const ROUTING_KEY_BESIDE_A_REQUEST_MATCH: &str =
     "a routing key in a document that matches by a fact of the request";
-const SESSIONS_BESIDE_A_REQUEST_MATCH: &str =
-    "a sessions rule in a document that matches by a fact of the request";
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a fact of the request";
 const RING_BESIDE_A_REQUEST_MATCH: &str =
@@ -841,6 +835,12 @@ const PLAN_BY_REQUEST: &str = "a plan chosen by a fact of the request";
 const DECODE_PROFILE_BY_REQUEST: &str = "a decode profile chosen by a fact of the request";
 const ENCODE_PROFILE_BY_REQUEST: &str = "an encode profile chosen by a fact of the request";
 
+/// What this build lacks where the bindings one request can be taken by
+/// name different sources for its key, under a host that may key a
+/// request by its model alone ([`check_keys_alike`]), as a refusal prints
+/// it behind the rule's path.
+const SESSIONS_KEY_BY_REQUEST: &str = "a sessions key chosen by a fact of the request";
+
 /// What this build lacks for the plan `plan` of a binding in a document
 /// that matches by a fact of the request, as the refusal prints it. `None`
 /// where the build decides the plan there: the plan of one profile, and a
@@ -871,20 +871,20 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// (`InProcess::place_overriding`), so a binding of one profile may let a
 /// request name its profile beside a match.
 ///
-/// A sessions rule is taken under a host that says it keys a request by
-/// the request's own binding (`keys_by_binding` of the context, the
-/// catalog's word: [`StageRegistry::keying_by_binding`]). The engine reads
-/// the rule's pin where the decision finds the request's binding, and such
-/// a host reads the sources of the request's key off that binding too
-/// (`AppliedSpec::key_sources_of`). A host that does not say the word may
-/// key a request by its model alone, and would pin no such request of a
-/// model whose first binding asks a fact: the rule is refused there, by
-/// its own path. Under a host that says the word the rule stands on a
-/// binding of the `pd-pair` plan too: a pair's first decision and a decode
-/// decided after its prefill each find the request's own binding, and read
-/// that binding's rule. It stands on a binding of the `epd` plan alike: an
-/// encode request's pass decides its pair by the pair's own decision,
-/// under the binding its request takes, with an item and with none.
+/// A sessions rule is taken. The engine reads the rule's pin where the
+/// decision finds the request's binding, on a binding of the `pd-pair`
+/// plan too: a pair's first decision and a decode decided after its
+/// prefill each find the request's own binding, and read that binding's
+/// rule. It stands on a binding of the `epd` plan alike: an encode
+/// request's pass decides its pair by the pair's own decision, under the
+/// binding its request takes, with an item and with none.
+/// A host that says it keys a request by the request's own binding
+/// ([`StageRegistry::keying_by_binding`]) reads the sources of the
+/// request's key off that binding (`AppliedSpec::key_sources_of`). A host
+/// that does not say the word may key a request by its model alone
+/// (`AppliedSpec::key_sources_for`): there a check of the whole document
+/// holds the bindings one request can be taken by to one key
+/// ([`check_keys_alike`]).
 ///
 /// A binding of a plan of several sides is decided there, by the request's
 /// own binding: a pair's at each of its decisions, and an encode request's
@@ -926,11 +926,6 @@ fn note_beside_request_match(
             "routing_key",
             b.routing_key.is_some(),
             ROUTING_KEY_BESIDE_A_REQUEST_MATCH,
-        ),
-        (
-            "sessions",
-            b.sessions.is_some() && !cx.keys_by_binding,
-            SESSIONS_BESIDE_A_REQUEST_MATCH,
         ),
         ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
     ];
@@ -1088,6 +1083,59 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
                     let path = at.sub("match").field("labels");
                     return differs(path, under.labels);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Holds the bindings one request can be taken by to name one key, under
+/// a host that does not say it keys a request by the request's own
+/// binding ([`StageRegistry::keying_by_binding`]). Such a host may read
+/// the sources of a request's key by its model alone
+/// (`AppliedSpec::key_sources_for`). That read answers where the bindings
+/// a model's requests can take name the same sources, and it answers
+/// none where they differ: a rule among them would pin no request. So
+/// each two bindings that share a request ([`BesideAPair::share_a_request`])
+/// name the same sources here: the headers of their sessions rules in the
+/// rules' order, with the id a rule issues (`issue_session_id`), or none.
+/// A rule that issues an id names one source more, so two rules of one
+/// header where one alone issues an id name two keys.
+///
+/// Two bindings are asked only where one of them states a rule. A binding
+/// beside a match names no other source: its routing key is refused
+/// ([`note_beside_request_match`]). Two that differ are refused at the
+/// rule: the earlier binding's where it states one, and else the later's.
+/// `specs` are the document's bindings, place for place with the built
+/// ones `beside` asks.
+fn check_keys_alike(
+    view: &ViewSpec,
+    specs: &[BindingSpec],
+    beside: &BesideAPair<'_>,
+) -> Result<(), SpecError> {
+    if specs.iter().all(|b| b.sessions.is_none()) {
+        return Ok(());
+    }
+    let sources: Vec<_> = specs
+        .iter()
+        .map(|b| KeySources::of_binding(b, view))
+        .collect();
+    for (first, earlier) in specs.iter().enumerate() {
+        if !beside.asks(first) {
+            continue;
+        }
+        // No binding behind `last` shares a request with this one.
+        let last = beside.reach_of_a_request(first).min(specs.len() - 1);
+        for second in first + 1..=last {
+            let ruled = match (&earlier.sessions, &specs[second].sessions) {
+                (Some(_), _) => first,
+                (None, Some(_)) => second,
+                (None, None) => continue,
+            };
+            if sources[first] != sources[second] && beside.share_a_request(first, second) {
+                let path = At::new(format!("bindings[{ruled}]")).field("sessions");
+                let what = SESSIONS_KEY_BY_REQUEST;
+                return Err(SpecError::NotInBuild { path, what });
             }
         }
     }
@@ -2097,7 +2145,6 @@ impl PolicySpec {
                 by_assignment: &by_assignment,
                 stated,
                 matches_requests,
-                keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
                 issues_session_ids: catalog.issues_session_ids(),
                 holds_labels: catalog.holds_labels(),
@@ -2140,7 +2187,7 @@ impl PolicySpec {
         );
         // Each built binding stands at its place in the document, so each
         // rule reads a binding's fields off the document by that place.
-        // Both ask which two bindings one request can be taken by, the
+        // Each asks which two bindings one request can be taken by, the
         // profiles that read who holds a prompt first. A host that reads
         // holders by the profile keeps a table for each set of rows: no
         // second such profile is refused, and the engine is told each
@@ -2154,6 +2201,11 @@ impl PolicySpec {
                 check_holders_alike(&self.bindings, &beside, &holders)?;
             }
             check_pairs_alike(&self.bindings, &beside)?;
+            // A host that keys a request by the request's own binding reads
+            // each binding's own sources, so its bindings may name two keys.
+            if !catalog.keys_by_binding() {
+                check_keys_alike(&self.view, &self.bindings, &beside)?;
+            }
         }
         check_admissions_alike(
             &self.bindings,

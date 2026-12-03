@@ -560,7 +560,7 @@ In this build a spec that states one of the four is refused where it also holds 
 | Beside the field | The refusal names |
 |---|---|
 | A binding with a `routing_key`. | `bindings[N].routing_key` |
-| A binding with `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
+| A binding with `sessions` whose key another binding of the same requests does not name, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
 | A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile` or `bindings[N].profiles.single`, the later binding |
@@ -592,7 +592,7 @@ A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profi
 
 A binding of such a spec can say `override: allowed` too. [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
 
-A binding of such a spec can state a `sessions` rule in a host whose catalog says `StageRegistry::keying_by_binding`. [Sessions](#sessions) says how its keys and its pins go there, and which hosts say the word.
+A binding of such a spec can state a `sessions` rule. A host whose catalog says `StageRegistry::keying_by_binding` takes rules of two keys on the bindings one request can be taken by. Any other host holds them to one key. [Sessions](#sessions) says how its keys and its pins go there, and which hosts say the word.
 
 ### A pair beside a match on the request
 
@@ -816,7 +816,7 @@ A binding with no block says the defaults.
 - A gateway's own engine tells its table of no worker that left. So there a key that a sent request pinned leaves at its end alone.
 - So a table full of such keys stays full under a rule with no expiry.
 
-**Beside a match on the request.** A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can state a rule in a host whose catalog says `StageRegistry::keying_by_binding`:
+**Beside a match on the request.** A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can state a rule. In a host whose catalog says `StageRegistry::keying_by_binding` the bindings one request can be taken by can state rules of two keys:
 
 - The word says that the host keys a request by the request's own binding. The engine's own calls do: `InProcess::place` and `InProcess::place_overriding`.
 - A request's key is read off the binding that takes the request. So two bindings of one model can read two headers.
@@ -824,8 +824,8 @@ A binding with no block says the defaults.
 - Two rules that read two headers share a pin where the two values are equal.
 - Each read goes by the rule of the binding that takes the request: its idle time, its cap and its assignment. So a pin written under one rule is read under another's idle time.
 - A request whose binding states no rule carries no key and moves no pin.
-- A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts. `AppliedSpec::key_sources_for` answers none for a model whose first binding matches on such a fact.
-- Over any other catalog the validator refuses the rule by its path, `bindings[N].sessions`. A host that keys by the model would pin no request of a model whose first binding matches on such a fact.
+- A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts. For a model whose first binding matches on such a fact, `AppliedSpec::key_sources_for` answers the sources that model's bindings name alike, and none where they differ.
+- Over any other catalog such bindings name one key: the same headers in the same order, issuing an id alike, or none. The validator refuses a rule whose key another of them does not name, by its path, `bindings[N].sessions`. A host that keys by the model then reads that key.
 - A binding under `pd-pair` or `epd` states the rule there too, under such a host. Each of the pair's decisions reads the rule of the binding its request takes: the first one, and a decode picked after its prefill. So does an encode request's pass.
 - The SMG gateway says the word. Its catalog says the sum of the placing calls (`StageRegistry::asking_by_placing_calls`). The standalone controller says it too, by its clients' word: a decision takes the key a client's frame states. [The service page](service.md) says what a client owes for it.
 

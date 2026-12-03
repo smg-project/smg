@@ -586,7 +586,7 @@ fn decide_named(
         held,
         read,
     } = named;
-    let sources = spec.key_sources_for(frame.model(), phase);
+    let sources = spec.key_sources_by_lookup(frame.model(), phase);
     if !sources.is_some_and(KeySources::names_target) {
         let (decision, said) = front.decide_without_lease(&maker, now)?;
         return Ok(booked(decision, said, frame, read, true));
@@ -1124,7 +1124,7 @@ fn decide_named_pair(
 /// the frame's host read the number under another document.
 #[cold]
 fn sides_named(spec: &AppliedSpec, model: &str) -> [bool; 2] {
-    let sources = spec.key_sources_for(model, Phase::Prefill);
+    let sources = spec.key_sources_by_lookup(model, Phase::Prefill);
     if sources.is_some_and(KeySources::names_target) {
         spec.engine().names_worker_on(model)
     } else {

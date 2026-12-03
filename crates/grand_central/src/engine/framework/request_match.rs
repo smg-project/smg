@@ -306,7 +306,7 @@ fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
 /// names every model of either takes each such request first: the two
 /// then share none there.
 ///
-/// Two checks of a document ask it. A host keeps one table of a list's
+/// Three checks of a document ask it. A host keeps one table of a list's
 /// holders. So two bindings that share a request name there one profile
 /// that reads who holds a prompt, or two that are named alike
 /// ([`Self::second_holders`]). A host that reads holders by the profile
@@ -319,6 +319,10 @@ fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
 /// So each two that share a request at a pair's phase, a plan of several
 /// sides among them ([`Self::share`]), state those words alike
 /// ([`Engine::first_taker`]).
+///
+/// And a host may read the sources of a request's key of its model alone.
+/// So each two that share a request at any phase, whatever their plans
+/// ([`Self::share_a_request`]), name one key under such a host.
 ///
 /// Each check asks two bindings at a time and keeps no list of them. The
 /// binding that takes a binding's requests first is found once a binding
@@ -379,6 +383,23 @@ impl<'a> BesideAPair<'a> {
             && later.covers(phase)
             && self.takers.taker(first, phase) >= second
             && self.takers.taker(second, phase) >= second
+    }
+
+    /// [`Self::reach`] at every phase: the last place a binding of any
+    /// plan can stand at and share a request with the one at `first`.
+    pub(crate) fn reach_of_a_request(&self, first: usize) -> usize {
+        let takers = PHASES.iter().map(|&phase| self.takers.taker(first, phase));
+        takers.max().unwrap_or(usize::MAX)
+    }
+
+    /// Whether one request can be taken by the binding at `first` and by
+    /// the one at `second`, a later place, whatever their plans: at any
+    /// phase. A question a host asks of a model alone at each phase is
+    /// held alike over two such bindings (a request's key sources:
+    /// `AppliedSpec::key_sources_for`).
+    pub(crate) fn share_a_request(&self, first: usize, second: usize) -> bool {
+        let shared = |&phase: &Phase| self.share_at(first, second, phase);
+        PHASES.iter().any(shared)
     }
 
     /// The later of two bindings whose profiles read who holds a prompt
@@ -763,6 +784,30 @@ impl Engine {
     where
         'a: 'm,
     {
+        let placed = self.takers_placed(model, phase);
+        placed.map(|(_, entry, asks)| (entry, asks))
+    }
+
+    /// The places of [`Self::takers`] in this generation, in the
+    /// document's order: a question a binding's place answers is asked of
+    /// each (`AppliedSpec::key_sources_for`).
+    pub(crate) fn taker_places<'m>(
+        &'m self,
+        model: &'m str,
+        phase: Phase,
+    ) -> impl Iterator<Item = usize> + 'm {
+        self.takers_placed(model, phase).map(|(at, ..)| at)
+    }
+
+    /// [`Self::takers`], each with its place.
+    fn takers_placed<'a, 'm>(
+        &'a self,
+        model: &'m str,
+        phase: Phase,
+    ) -> impl Iterator<Item = (usize, &'a Entry, Option<&'a RequestMatch>)> + 'm
+    where
+        'a: 'm,
+    {
         let asked = self.by_model.as_deref();
         let asked = asked.filter(|table| !table.asked.is_empty());
         // Whether the walk goes on: behind a binding that asks nothing no
@@ -771,8 +816,8 @@ impl Engine {
         let named = self.bindings.iter().enumerate();
         named
             .filter(move |(_, entry)| entry.binding.matches_as(&entry.glob, model, phase))
-            .map(move |(at, entry)| (entry, asked.and_then(|table| table.asks(at))))
-            .take_while(move |(_, asks)| {
+            .map(move |(at, entry)| (at, entry, asked.and_then(|table| table.asks(at))))
+            .take_while(move |(.., asks)| {
                 let taken = open;
                 open = asks.is_some();
                 taken

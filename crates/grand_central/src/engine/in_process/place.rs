@@ -1977,7 +1977,7 @@ impl RequestMaker for Made<'_, '_> {
         if self.of_call.is_some_and(|call| call.unkeyed) {
             return false;
         }
-        let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
+        let Some(sources) = spec.key_sources_by_lookup(request.model, request.phase()) else {
             return false;
         };
         let session = sources.session(&ByKeptName::of(request), request.request_id);
@@ -2001,7 +2001,7 @@ impl RequestMaker for Made<'_, '_> {
         if self.of_call.is_some_and(|call| call.unkeyed) {
             return false;
         }
-        let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
+        let Some(sources) = spec.key_sources_by_lookup(request.model, request.phase()) else {
             return false;
         };
         let client = sources.client(&ByKeptName::of(request));

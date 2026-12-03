@@ -687,10 +687,11 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         document
     };
     // A sessions rule beside a request match, on a binding that asks
-    // nothing and on the one that asks. A host that does not say it keys
-    // a request by the request's own binding may key it by its model
-    // alone, and would pin no request of a model whose first binding
-    // asks. So the stock catalog refuses the rule, by the path of the
+    // nothing and on the one that asks, where the other binding the
+    // model's requests can take states none. A host that does not say it
+    // keys a request by the request's own binding may key it by its model
+    // alone, and is answered no key where a model's bindings name two
+    // things. So the stock catalog refuses the rule, by the path of the
     // binding that states it, and a catalog that says the word takes it.
     // The stock catalog takes the rule in a document that states no
     // request field.
@@ -710,7 +711,7 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             ruled(&bindings).validate().err(),
             Some(SpecError::NotInBuild {
                 path: path.to_owned(),
-                what: "a sessions rule in a document that matches by a fact of the request",
+                what: "a sessions key chosen by a fact of the request",
             }),
             "{bindings}"
         );
@@ -719,8 +720,8 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     assert_eq!(
         refused.map(|refusal| refusal.to_string()).as_deref(),
         Some(concat!(
-            "bindings[0].sessions: a sessions rule in a document that matches by a fact of ",
-            "the request is not in this build"
+            "bindings[0].sessions: a sessions key chosen by a fact of the request is not in ",
+            "this build"
         ))
     );
     assert!(ruled(sessions).validate().is_ok());
@@ -738,6 +739,94 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             what: "a hash ring in a document that matches by a fact of the request",
         })
     );
+}
+
+/// Under a host that may key a request by its model alone, the bindings
+/// one request can be taken by name one key. The stock catalog says no
+/// word of keying by the binding, so it holds them to that. Two bindings
+/// of a model that state rules of one header are taken. Two that state
+/// rules of two headers are refused at the first rule's path, and so is a
+/// rule the later of the two states alone. Behind a binding that asks
+/// nothing and names the model the two share no request, and the document
+/// stands. A rule on another model's binding is no second key. Two
+/// bindings that state no rule are taken, as before. A catalog that says
+/// the word takes each of these documents. An id a rule issues is one
+/// source more of its key: under a host that issues ids, two rules of one
+/// header are one key where both issue an id or neither does.
+#[test]
+fn a_models_bindings_name_one_key_under_a_host_that_keys_by_the_model() {
+    const TWO_KEYS: &str = "a sessions key chosen by a fact of the request";
+    const LONG: &str = r#""model":"m","prompt_tokens":{"min":8}"#;
+    const REST: &str = r#""model":"m""#;
+    let binding = |matcher: &str, profile: &str, header: Option<&str>| {
+        let rule = header.map_or(String::new(), |name| {
+            format!(r#","sessions":{{"sticky_header":"{name}"}}"#)
+        });
+        format!(r#"{{"match":{{{matcher}}},"profile":"{profile}"{rule}}}"#)
+    };
+    let ruled = |bindings: &str| {
+        let mut document = document(bindings);
+        document.view.headers = vec!["x-a".to_owned(), "x-b".to_owned()];
+        document
+    };
+    let refused = |bindings: &str| match ruled(bindings).validate().err() {
+        None => None,
+        Some(SpecError::NotInBuild { path, what }) => Some((path, what)),
+        Some(other) => panic!("{bindings}: refused as {other:?}"),
+    };
+    let long = |header| binding(LONG, "first", header);
+    let rest = |header| binding(REST, "second", header);
+    let one = format!("{},{}", long(Some("x-a")), rest(Some("x-a")));
+    let two = format!("{},{}", long(Some("x-a")), rest(Some("x-b")));
+    let later = format!("{},{}", long(None), rest(Some("x-b")));
+    let behind = format!("{},{two}", binding(REST, "third", None));
+    let other = binding(r#""model":"other""#, "third", Some("x-b"));
+    let other = format!("{one},{other}");
+    let none = format!("{},{}", long(None), rest(None));
+    let first_rule = Some(("bindings[0].sessions".to_owned(), TWO_KEYS));
+    let later_rule = Some(("bindings[1].sessions".to_owned(), TWO_KEYS));
+    for (bindings, lacks) in [
+        (&one, None),
+        (&two, first_rule),
+        (&later, later_rule),
+        (&behind, None),
+        (&other, None),
+        (&none, None),
+    ] {
+        assert_eq!(refused(bindings), lacks, "{bindings}");
+        let by_binding = StageRegistry::builtin().keying_by_binding();
+        let taken = ruled(bindings).validate_in(&by_binding, &[]);
+        assert!(taken.is_ok(), "{bindings}: {:?}", taken.err());
+    }
+
+    // A rule that issues an id names one source more. Under a host that
+    // issues ids, two rules of one header name one key where both issue
+    // an id or neither does, and two keys where one alone does.
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        let issues = |matcher: &str, profile: &str, issue: bool| {
+            let rule = format!(r#""sticky_header":"x-a","issue_session_id":{issue}"#);
+            format!(r#"{{"match":{{{matcher}}},"profile":"{profile}","sessions":{{{rule}}}}}"#)
+        };
+        for (long, rest, taken) in [
+            (true, true, true),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            let bindings = format!(
+                "{},{}",
+                issues(LONG, "first", long),
+                issues(REST, "second", rest)
+            );
+            let refused = ruled(&bindings).validate_in(&issuing, &[]).err();
+            let lacks = (!taken).then(|| SpecError::NotInBuild {
+                path: "bindings[0].sessions".to_owned(),
+                what: TWO_KEYS,
+            });
+            assert_eq!(refused, lacks, "{bindings}");
+        }
+    }
 }
 
 /// The profile of the `cache_aware` preset: its stages read who holds a

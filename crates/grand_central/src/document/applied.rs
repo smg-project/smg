@@ -700,10 +700,59 @@ impl AppliedSpec {
     ///
     /// Under a document a binding of which matches by a fact of the
     /// request, no one binding answers for a model whose first binding
-    /// asks such a fact. The answer is `None` for that model, whatever its
-    /// bindings name. [`Self::key_sources_of`] answers for a request there.
+    /// asks such a fact. The answer is then the sources that every binding
+    /// a request of the model can take names alike: the bindings that name
+    /// the model and the phase, from the first to the first that asks
+    /// nothing. `None` where two of them differ, or where they name none.
+    /// [`Self::key_sources_of`] answers for a request there, whatever the
+    /// bindings name.
+    ///
+    /// Over a catalog that does not say
+    /// [`StageRegistry::keying_by_binding`] the validator holds the
+    /// bindings one request can be taken by to one key. So a host that
+    /// reads by this call under such a document states each request's key.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
+        match self.engine.binding_position(model, phase) {
+            Some(at) => self.key_sources_at(at),
+            None => self.key_sources_alike(model, phase),
+        }
+    }
+
+    /// [`Self::key_sources_for`] where no one binding answers for `model`:
+    /// the sources the bindings a request of the model can take name
+    /// alike (`Engine::taker_places`), and `None` where they differ or
+    /// name none. `None` too under a document that states no request
+    /// field, at one test: a model no binding names walks no binding
+    /// there. Under any other document such a model is answered `None`
+    /// behind a walk of the bindings.
+    ///
+    /// Cold and out of line: a model one binding takes whole never comes
+    /// here.
+    #[cold]
+    #[inline(never)]
+    fn key_sources_alike(&self, model: &str, phase: Phase) -> Option<&KeySources> {
+        if !self.engine.matches_requests() {
+            return None;
+        }
+        let named = |at: usize| self.key_sources.get(at).and_then(Option::as_ref);
+        let mut places = self.engine.taker_places(model, phase);
+        let first = named(places.next()?)?;
+        places.all(|at| named(at) == Some(first)).then_some(first)
+    }
+
+    /// [`Self::key_sources_for`]'s first step alone: the sources of the
+    /// one binding that answers for `model` at `phase`, by the model's own
+    /// lookup, and `None` where no one binding does.
+    ///
+    /// The engine's own calls ask this one. A placing call reads a
+    /// request's sources by the model at a place that lookup found
+    /// (`Engine::alone_for`). A worker named by a number is read by a
+    /// target source, which no binding beside a request match names. So
+    /// the second step could answer none of them, and it stays out of
+    /// their code.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn key_sources_by_lookup(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         let at = self.engine.binding_position(model, phase)?;
         self.key_sources_at(at)
     }
@@ -728,8 +777,9 @@ impl AppliedSpec {
     /// model and phase.
     ///
     /// A host that derives its keys by this call says so on its catalog
-    /// ([`StageRegistry::keying_by_binding`]). The validator takes a
-    /// sessions rule beside such a match over that catalog alone.
+    /// ([`StageRegistry::keying_by_binding`]). Over that catalog alone the
+    /// validator takes sessions rules of two keys on the bindings one
+    /// request can be taken by.
     #[must_use]
     pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
         let at = self.engine.binding_position_of(facts, facts.phase)?;
