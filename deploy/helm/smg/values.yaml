@@ -309,6 +309,30 @@ router:
     #         pathType: Prefix
     tls: []
 
+  # -- Opt-in Kubernetes Gateway API resources (off by default).
+  #    Provisions a GatewayClass (when createGatewayClass is true) and
+  #    least-privilege RBAC: a namespace-qualified ClusterRole/ClusterRoleBinding
+  #    scoped strictly to GatewayClass plus a single-namespace Role/RoleBinding
+  #    in the Gateway's namespace. Preparatory/RBAC-only: controller and runtime
+  #    flags land in follow-up PRs of #8616. Requires a dedicated ServiceAccount
+  #    (binding to the namespace's "default" ServiceAccount is refused at render).
+  gatewayApi:
+    enabled: false
+    gatewayClassName: "smg"
+    createGatewayClass: true
+    gatewayName: ""
+    gatewayNamespace: ""       # defaults to release namespace
+    leaseName: ""              # defaults to <release-namespace>.<fullname>-gateway-api
+    # Secret reads are NOT granted by default. Prefer secretResourceNames to
+    # restrict access to specific Secrets. Set allowAllSecrets: true only if
+    # the controller must watch arbitrary Secrets in gatewayNamespace.
+    allowAllSecrets: false
+    # When non-empty, grants Secret read access scoped via resourceNames.
+    # Kubernetes RBAC contract: when resourceNames is set, the controller must
+    # get or watch each Secret by name (fieldSelector=metadata.name=<name>);
+    # namespace-wide list/watch returns 403.
+    secretResourceNames: []
+
   # -- Observability: Prometheus metrics
   metrics:
     port: 29000
