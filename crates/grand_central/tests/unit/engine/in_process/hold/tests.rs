@@ -781,7 +781,8 @@ fn a_request_that_names_its_profile_is_held_by_its_bindings_admission() {
     let other = document
         .named(0, b"other")
         .expect("the binding takes a name");
-    let (other, _) = other.expect("the name has a document of its own");
+    let (other, _) = other.expect("the binding says the word");
+    let other = other.expect("the name has a document of its own");
     assert_eq!(document.tells_in_line(), 2, "the number above its own");
     assert_eq!(other.tells_in_line(), 2);
     let members = PublishedList::new(pool(2));

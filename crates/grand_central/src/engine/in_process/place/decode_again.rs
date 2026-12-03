@@ -38,8 +38,8 @@ impl InProcess {
     /// call's placement names its own: the key the decision read, under
     /// the binding that takes the request as this call states it.
     ///
-    /// `named` is the number of the profile the pair named, where a named
-    /// profile decided it ([`Self::place_overriding`]): the decision is
+    /// `named` is the number of the profile the pair named, its binding's
+    /// own profile's too ([`Self::place_overriding`]): the decision is
     /// then made under the document held for that name
     /// ([`Self::decode_named`]).
     ///
