@@ -776,8 +776,11 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
 /// bytes, 386 a lease: 304 of the lease itself, the rest its place in the
 /// table and in the order, and 64 bytes once for the two tables' own
 /// room. A lease's record has kept what its pick states of its first
-/// target since: 8 bytes in each of its two pick records. The case reads
-/// 1,646,672 bytes, 402 a lease, 320 of them the lease itself.
+/// target since: 8 bytes in each of its two pick records. The case read
+/// 1,646,672 bytes, 402 a lease, 320 of them the lease itself. A lease has
+/// kept its host's estimate of the prompt left to prefill since, which a
+/// controller states as none: 8 bytes more. The case reads 1,679,432
+/// bytes, 410 a lease, 328 of them the lease itself.
 #[test]
 fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
     const LEASES: u64 = 4_096;

@@ -26,6 +26,8 @@ pub struct CreditedDispatches {
     /// The number of sends.
     pub requests: u32,
     /// The prompt tokens the sends stated. A send of unstated size adds none.
+    /// A send whose host says how much of its prompt is left to prefill
+    /// adds that, a decode's send its whole prompt.
     /// Under a profile that writes `spill.uncached_credit` a send to a
     /// worker its decision says holds part of the prompt adds what is left
     /// to prefill, as the classic policy books it ([`DispatchCredit`]).
@@ -86,12 +88,19 @@ pub(crate) struct SentSettings {
 /// classic policy books a hit: the tokens its lease states less the tokens
 /// its decision says the worker holds
 /// ([`Pick::overlap`](crate::engine::Pick::overlap)), never under the mean
-/// prefill of the profile's `least-load` and never over the whole prompt.
+/// prefill of the profile's `least-load`, unless its host's estimate below
+/// is less, and never over the whole prompt.
 /// A decode's send, a send of no stated size and a send whose decision
 /// states no holding of its worker count whole. Every reader of the count
 /// reads the remainder: `least-load`, `least-cost`'s `sent.` terms,
 /// `resident-work`, `has-room` and a registered stage. Two profiles that
 /// differ in the word, or in the floor, read two counts.
+///
+/// A send whose host says how much of the prompt is left to prefill
+/// ([`Lease::uncached`]) counts that in every count, never over the
+/// prompt's size, and a decode's send whole: a decode worker prefills
+/// nothing. Under the credit such a send counts the less of the estimate
+/// and the remainder.
 ///
 /// Where a new document keeps a profile that reads a count, its engine
 /// goes on with that count, and the count built for the document's
@@ -280,10 +289,11 @@ impl DispatchCredit {
     /// that decided.
     #[cfg(feature = "in-process")]
     pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
-        let held = sent.share.held_of(sent.size.tokens());
+        let whole = sent.size;
+        let held = sent.share.held_of(whole.tokens());
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, self.remainder(Side::Single, size, held));
+                since.record(at_micros, self.remainder(Side::Single, size, whole, held));
             });
     }
 
@@ -309,24 +319,33 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| since.record(at_micros, self.remainder(side, size, held)),
+            |since, at_micros, size| {
+                let whole = SendSize::whole(lease);
+                since.record(at_micros, self.remainder(side, size, whole, held));
+            },
         );
     }
 
     /// The size a send counts at where its worker holds `held` tokens of
     /// the prompt: the tokens its lease states less those, never under the
     /// count's floor and never over the tokens stated, as the classic
-    /// policy credits a pick on a holder. A count with no floor counts the
-    /// send whole. So does every count for a decode's send, as a decode
+    /// policy credits a pick on a holder. `whole` is the send's size as its
+    /// request stated the prompt, and `size` what the send counts with no
+    /// credit ([`SendSize::of`]): `whole`, or the host's estimate of the
+    /// prompt left to prefill where it said one. The send counts the less
+    /// of `size` and the credit's remainder, so the prompt a worker holds
+    /// is not taken off twice: an estimate under the floor stands, as it
+    /// does in a count with no credit. A count with no floor counts the
+    /// send at `size`. So does every count for a decode's send, as a decode
     /// worker prefills nothing, for a send of no stated size, which each
     /// reader prices, and for a send that states no holding.
-    fn remainder(&self, side: Side, size: SendSize, held: u32) -> SendSize {
-        let tokens = size.tokens();
+    fn remainder(&self, side: Side, size: SendSize, whole: SendSize, held: u32) -> SendSize {
+        let tokens = whole.tokens();
         if self.floor == 0 || held == 0 || tokens == 0 || side == Side::Decode {
             return size;
         }
-        let left = tokens.saturating_sub(held);
-        SendSize::stated(left.max(self.floor).min(tokens))
+        let left = tokens.saturating_sub(held).max(self.floor).min(tokens);
+        SendSize::stated(left.min(size.tokens()))
     }
 
     pub(crate) fn membership(&self, change: &Membership<'_>) {

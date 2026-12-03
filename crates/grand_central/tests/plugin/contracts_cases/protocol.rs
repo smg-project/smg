@@ -131,6 +131,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
             host_only: &[
                 "prompt_chars",
                 "prompt_bytes",
+                "prompt_uncached",
                 "now_micros",
                 "session_counted",
                 "affinity",
@@ -311,6 +312,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "issued_micros",
                 "chars",
                 "bytes",
+                "uncached",
             ],
             wire_only: &["term", "dispatch_ttl_ms", "origin"],
             wire: &[

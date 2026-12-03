@@ -98,6 +98,7 @@ pub(crate) fn unlike_the_default(seed: u64, now_micros: u64) -> RequestFacts<'st
         block_size: 64,
         prompt_chars: 100,
         prompt_bytes: 120,
+        prompt_uncached: 300,
         now_micros,
         session_counted: true,
         affinity: Box::leak(Box::new([held])),

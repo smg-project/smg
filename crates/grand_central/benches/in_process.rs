@@ -618,6 +618,14 @@ const CELLS: &[Cell] = &[
         document: || preset("least_load"),
         ..Cell::PLAIN
     },
+    // `least_load` with a request whose host says how much of the prompt
+    // is left to prefill: its lease and its count of sends state that.
+    Cell {
+        name: "least_load_left_to_prefill",
+        document: || preset("least_load"),
+        request: left_to_prefill,
+        ..Cell::PLAIN
+    },
     // The manual preset with a request that states no key: its rule places
     // no such request.
     Cell {
@@ -1341,6 +1349,15 @@ fn plain(seed: u64) -> Request<'static> {
     facts.prompt_tokens = 1_024;
     facts.seed = seed;
     Request::of(b"bench", facts)
+}
+
+/// [`plain`]'s request whose host says a quarter of the prompt is left to
+/// prefill. It is still plain: it takes the same road, and its lease and
+/// the count of its send state the estimate.
+fn left_to_prefill(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    request.facts.prompt_uncached = 256;
+    request
 }
 
 /// A request held to a runtime, as a request pinned to a wire states it:

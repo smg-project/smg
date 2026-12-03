@@ -451,9 +451,11 @@ impl Checked {
             media,
             seed: facts.seed,
             block_size: facts.block_size,
-            // A frame states a count and no text's length.
+            // A frame states a count and no text's length, and no
+            // estimate of the prompt left to prefill.
             prompt_chars: 0,
             prompt_bytes: 0,
+            prompt_uncached: 0,
             // The decision's instant and the candidates' column are its
             // deciding program's own.
             now_micros: 0,

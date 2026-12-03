@@ -27,7 +27,7 @@
 
 use std::{
     borrow::Cow,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use smg_grand_central::{
@@ -85,6 +85,12 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 /// ([`KEYED`]): what the result line's word says.
 static KEYED_ASKED: AtomicBool = AtomicBool::new(false);
 
+/// The prompt left to prefill that this run's requests state through the
+/// one call: the estimate its cell's own request states
+/// (`RequestFacts::prompt_uncached`), read once where the run is asked
+/// ([`asked`]). 0 states none.
+static UNCACHED: AtomicU32 = AtomicU32::new(0);
+
 /// Whether `run` asks the one call of `host`'s cell. The call here states a
 /// model, a list and a prompt's size, and under [`KEYED`] a routing key: a
 /// cell whose request carries a key is asked through that entry and no
@@ -99,7 +105,8 @@ pub(super) fn asked(run: &Run, host: &Host) -> bool {
     if !(asks || ruled::names(&run.entry)) {
         return false;
     }
-    let keyed = (host.request)(0).facts.session_key != Identity::NONE;
+    let own = (host.request)(0);
+    let keyed = own.facts.session_key != Identity::NONE;
     assert!(
         host.plain.is_some() && keyed == states_key,
         "the place entry takes a plain cell whose request carries no key, and place_keyed one that carries one"
@@ -112,6 +119,7 @@ pub(super) fn asked(run: &Run, host: &Host) -> bool {
     );
     ASKED.store(true, Ordering::Relaxed);
     KEYED_ASKED.store(states_key, Ordering::Relaxed);
+    UNCACHED.store(own.facts.prompt_uncached, Ordering::Relaxed);
     true
 }
 
@@ -142,14 +150,18 @@ pub(super) fn one<const HANDED: bool, const BY: bool>(
     rule: bool,
     ring: Option<&'static dyn LentRing>,
 ) -> Option<u32> {
-    // The route's rule is read before the request starts. The request then
-    // starts in a block of its own, with nothing between its start and its
-    // assignments, so that it can be written once.
+    // The route's rule, and the cell's estimate of the prompt left to
+    // prefill where it states one ([`UNCACHED`]), are read before the
+    // request starts. The request then starts in a block of its own, with
+    // nothing between its start and its assignments, so that it can be
+    // written once.
     let admits = ruled::admits(rule);
+    let uncached = UNCACHED.load(Ordering::Relaxed);
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
         request.prompt.tokens = Some(&PROMPT);
         request.prompt.entry = Some(&Whole);
+        request.prompt.uncached = (uncached != 0).then_some(uncached);
         request.admits = admits;
         request.ring = ring;
         request

@@ -336,6 +336,16 @@ pub struct Prompt<'a> {
     /// [`CacheIndexes::string_tree`]: crate::engine::CacheIndexes::string_tree
     /// [`CacheIndexes::placement_map`]: crate::engine::CacheIndexes::placement_map
     pub entry: Option<&'a dyn PromptEntry>,
+    /// The tokens of the prompt the caller says are left to prefill: its
+    /// estimate by a rule of its own, where it knows how much of the
+    /// prompt its workers already hold by other means than the engine's
+    /// index, as the share a session's state says is not yet cached.
+    /// `None`, the default, says nothing. A count of sends counts the
+    /// request's send at the estimate where the send prefills, never over
+    /// the prompt's size where the prompt has one, and `Some(0)` as one
+    /// token: a send is never free ([`RequestFacts::prompt_uncached`]). A
+    /// decode's send counts whole.
+    pub uncached: Option<u32>,
 }
 
 impl Prompt<'_> {
@@ -347,7 +357,16 @@ impl Prompt<'_> {
         text: None,
         seeds: HashSeeds::PLAIN,
         entry: None,
+        uncached: None,
     };
+
+    /// What the facts of the request state of [`Self::uncached`]: the
+    /// caller's estimate, at least one token, and zero where it says
+    /// nothing ([`RequestFacts::prompt_uncached`]).
+    #[inline]
+    pub(crate) fn stated_uncached(&self) -> u32 {
+        self.uncached.map_or(0, |uncached| uncached.max(1))
+    }
 }
 
 /// Sizes alone: a client's tokens and text reach no log line.
@@ -358,6 +377,7 @@ impl fmt::Debug for Prompt<'_> {
             .field("text", &self.text.map(str::len))
             .field("seeds", &self.seeds)
             .field("entry", &self.entry.is_some())
+            .field("uncached", &self.uncached)
             .finish()
     }
 }
@@ -977,8 +997,9 @@ impl<'r, 'a> Made<'r, 'a> {
     /// ([`AloneAsks::Bare`](crate::engine::framework::AloneAsks::Bare)).
     /// These are the model and the phase, which name the binding, the seed,
     /// the budget, and what a lease states of a request: the size `plain`
-    /// states and the two lengths of its text. The id is the request's own,
-    /// which a kept decision is found by.
+    /// states, the two lengths of its text and the prompt its caller says
+    /// is left to prefill. The id is the request's own, which a kept
+    /// decision is found by.
     ///
     /// Every other fact stands at its default, as a making under such a
     /// place's binding states the keys: it names no source, so the request
@@ -998,6 +1019,7 @@ impl<'r, 'a> Made<'r, 'a> {
             prompt_tokens: plain.prompt_tokens,
             prompt_chars: self.prompt_chars(),
             prompt_bytes: self.prompt_bytes(),
+            prompt_uncached: request.prompt.stated_uncached(),
             ..RequestFacts::default()
         };
         Request {
@@ -1683,14 +1705,15 @@ fn plain_of(
 /// and what the request states of the send at `now`, the decision's
 /// instant. That is the size a lease of the request's bare facts states
 /// ([`Made::bare`]: its tokens, and its text's bytes where it states
-/// none), and `now` on the engine's clock, the instant such a lease is
-/// issued at: a count of sends is so handed what the lease's dispatch
-/// would hand it. A lease of the request made would state the same two:
-/// its facts take the size from the prompt and the instant from the
-/// decision. It reads the request and nothing of its making: the walk
-/// asks it while the call's record of its misses is lent. Out of line, in
-/// one call: the ask of a request whose placement owes no send keeps its
-/// body.
+/// none), the prompt its caller says is left to prefill
+/// ([`Prompt::uncached`]), and `now` on the engine's clock, the instant
+/// such a lease is issued at: a count of sends is so handed what the
+/// lease's dispatch would hand it. A lease of the request made would state
+/// the same three: its facts take the size and the estimate from the
+/// prompt and the instant from the decision. It reads the request and
+/// nothing of its making: the walk asks it while the call's record of its
+/// misses is lent. Out of line, in one call: the ask of a request whose
+/// placement owes no send keeps its body.
 #[inline(never)]
 fn owing(
     engine: Loaded<'static, '_>,
@@ -1702,6 +1725,7 @@ fn owing(
     let tokens = prompt_tokens_of(prompt.tokens);
     let stated = Unleased {
         size: SendSize::stating(tokens, prompt_bytes_of(prompt.tokens, prompt.text)),
+        uncached: prompt.stated_uncached(),
         issued_micros: engine.clock.micros(now),
     };
     Encoders::owing(engine.object, rank, stated, now)
@@ -1782,6 +1806,7 @@ impl RequestMaker for Made<'_, '_> {
             headers,
             media: request.media,
             seed: fresh_seed(),
+            prompt_uncached: request.prompt.stated_uncached(),
             ..RequestFacts::default()
         };
         let (tokens, text) = (request.prompt.tokens, request.prompt.text);
@@ -1985,6 +2010,11 @@ impl RequestMaker for Made<'_, '_> {
     fn prompt_bytes(&self) -> u32 {
         let prompt = self.request.prompt;
         prompt_bytes_of(prompt.tokens, prompt.text)
+    }
+
+    // The caller's estimate, for the same lease: a field it states.
+    fn prompt_uncached(&self) -> u32 {
+        self.request.prompt.stated_uncached()
     }
 
     // The caller's own naming, handed on: nothing else reads the field.

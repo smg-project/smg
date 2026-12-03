@@ -221,6 +221,16 @@ pub trait RequestMaker {
         0
     }
 
+    /// The tokens of the prompt the request's host says are left to
+    /// prefill, as the request made would state them
+    /// ([`RequestFacts::prompt_uncached`](super::view::RequestFacts::prompt_uncached)):
+    /// zero where the host says nothing, and from a maker that does not
+    /// say. Asked where [`RequestMaker::prompt_chars`] is, for the same
+    /// lease.
+    fn prompt_uncached(&self) -> u32 {
+        0
+    }
+
     /// The request's id, as the request made would state it
     /// ([`Request::id`]): empty for a request that states none.
     ///
@@ -425,6 +435,10 @@ impl RequestMaker for Request<'_> {
 
     fn prompt_bytes(&self) -> u32 {
         self.facts.prompt_bytes
+    }
+
+    fn prompt_uncached(&self) -> u32 {
+        self.facts.prompt_uncached
     }
 
     fn request_id<'w>(&'w self, _: &'w AppliedSpec) -> &'w [u8] {

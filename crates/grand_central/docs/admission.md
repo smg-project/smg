@@ -71,7 +71,7 @@ Two places for the class were weighed:
 - **The sums.** A line's *use* is `used` summed over the pool's workers. Its *limit* is `(1 - headroom) * capacity`, summed the same way.
 - **Which workers.** A line counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto. Of these it counts the ones with a fresh value of every name it reads. `view.max_report_age_ms` says what fresh is.
 - **The engine's own sends.** A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet. The tally takes every send of the host, whichever profile decided it. So a line counts a request from its send on.
-- **A request's part.** A request adds to a line what its send adds to the line's `sent.` terms: one request, and its prompt's tokens.
+- **A request's part.** A request adds to a line what its send adds to the line's `sent.` terms: one request, and its prompt's tokens. Where its host says how much of the prompt is left to prefill (`Prompt::uncached`), a send of a single or a prefill side adds that, never over the prompt's size.
 - **Fitting.** A request *fits* a line that stays at or under its limit with that part. A part over a line's whole limit fits where the line stands at or under its `reopen` mark. A request fits where it fits every line.
 - **A booking.** A request of a held band that passes, or takes its turn, books its part on every line at once. The booking ends when its send enters the tally, or when the request is given up. On a pair's decode line it ends at the decode's send.
 - **A line that only gates.** A line with no `sent.` term, as one on KV usage, opens and closes and sizes nothing. An admission needs at least one line with a `sent.` term.

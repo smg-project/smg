@@ -1659,7 +1659,7 @@ pub struct Request<'a> {
     pub constraints: Constraints<'a>, // what only the deciding host knows
 }
 
-// engine/view.rs (31 fields in all)
+// engine/view.rs (32 fields in all)
 pub struct RequestFacts<'a> {
     pub model: &'a str,            // the resolved model id
     pub phase: Phase,              // Single, Prefill, Decode or Encode
@@ -1670,6 +1670,7 @@ pub struct RequestFacts<'a> {
     pub prompt_tokens: u32,        // the prompt's token ids, counted; 0 for a request of text alone
     pub prompt_chars: u32,         // the text's characters, counted where a stage reads a size
     pub prompt_bytes: u32,         // the text's bytes; `prompt_size()` is the tokens, else these over four
+    pub prompt_uncached: u32,      // the prompt its host says is left to prefill, at least 1; 0 for none
     pub block_hashes: &'a [u64],   // one hash for each whole block of the prompt, in order
     pub hash_kind: HashKind,       // the blocks are token blocks or text blocks
     pub block_size: u32,           // tokens (or bytes) in one block; 0 reads the view's
@@ -2428,6 +2429,7 @@ pub struct Lease {
     pub tokens: u32,                     // the token count the request stated, 0 for text alone
     pub chars: u32,                      // its text's characters, which `bucket` books by
     pub bytes: u32,                      // its text's bytes; `prompt_size()` as the facts'
+    pub uncached: u32,                   // the prompt its host said is left to prefill, 0 for none
 }
 
 pub enum Said {
@@ -2532,8 +2534,11 @@ What an event does:
 | Completed | scorers and pickers that asked hear the outcome (status, time to first token, tokens in and out, duration) |
 | Released | scorers and pickers that asked for it hear the reason. Under a sessions rule a commit that refused every target takes back the pin its decision claimed, and so does a release that says a late decision. Each does so on each side of a pair, and takes no pin a later decision claimed on the same worker. A pair's later decode, issued no lease, gives its claim back with its prefill, or with a release that names it alone: a controller's file tells that word, and a request's guard says none for a later decode its host gives up by name. On a controller's file a side a decode call issued stands in that later decode's place, and the release that ends the issued side gives the first decision's claim back as well where the call went to the decode that decision claimed |
 
-A count of sends takes a send at its dispatch. A pair's decode it takes earlier, where the side's
-issue is told: with its prefill at the pair's first decision, or at its decode call (Decision 16).
+A count of sends takes a send at its dispatch, at the prompt's tokens, or at the prompt its host
+says is left to prefill where it says (`Prompt::uncached`): a single's send and a prefill's, never
+over the prompt's size. A decode's send counts the whole prompt. A pair's decode it takes earlier,
+where the side's issue is told: with its prefill at the pair's first decision, or at its decode
+call (Decision 16).
 A host can pick a pair's decode and send it one prefill later, and the pairs decided meanwhile read
 that decode in the count. A decode that stood chosen is counted at its dispatch, and so is one sent
 to another target than its pick's first. A decode that is issued and never sent stays in the count
@@ -2829,6 +2834,7 @@ pub trait RequestMaker {
     fn plain(&self) -> Option<Plain>;                 // what a plain request states, if it is plain
     fn prompt_chars(&self) -> u32;                    // the length of its text in characters, asked for a plain request's lease
     fn prompt_bytes(&self) -> u32;                    // the same length in bytes
+    fn prompt_uncached(&self) -> u32;                 // the prompt its host says is left to prefill, for the same lease
     fn session_counted_under(&self) -> SessionCountedUnder; // where a worker object counts its session key's requests
     fn loads(&self) -> Option<&Arc<LoadSnapshot>>;    // a request's snapshot of the host's own; without one the engine reads its own
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>; // the prompt's entry in the host's token tree or placement map, where the host lends one
@@ -3033,7 +3039,7 @@ which the gateway hands its own lists.
 pub struct PlaceRequest<'a> {
     pub model: &'a str,
     pub lists: WorkerLists<'a>,       // one list, a pair's two lists with their pair classes, or an encode request's three
-    pub prompt: Prompt<'a>,           // token ids or text, and the seeds of its cache partition
+    pub prompt: Prompt<'a>,           // token ids or text, the seeds of its cache partition, and the caller's estimate of the prompt left to prefill
     pub headers: &'a dyn HeaderRead,  // the engine reads the headers the document names
     pub request_id: Option<&'a str>,
     pub explain_id: Option<&'a str>,  // its host's name for it: what a kept decision is found by where it states no id

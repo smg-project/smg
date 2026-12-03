@@ -54,6 +54,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
             host_only: &[
                 "prompt_chars",
                 "prompt_bytes",
+                "prompt_uncached",
                 "now_micros",
                 "session_counted",
                 "affinity",
@@ -92,6 +93,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "issued_micros",
                 "chars",
                 "bytes",
+                "uncached",
             ],
             before: &[],
             beside: &[],

@@ -116,7 +116,9 @@ pub struct Lease {
     /// The prompt size the request stated, in tokens: 0 where it stated
     /// none, as a request of text alone does. The `least-load` and
     /// `resident-work` stages credit a dispatch of no stated size at their
-    /// own mean prefill. A profile's count of sends keeps such a dispatch
+    /// own mean prefill, where its host states no estimate of the prompt
+    /// left to prefill ([`Self::uncached`]): one with an estimate has a
+    /// stated size. A profile's count of sends keeps such a dispatch
     /// by the estimate of its text ([`Self::prompt_size`]), which a
     /// document's `sent.tokens` term adds. Every other reader takes the 0
     /// as stated.
@@ -134,6 +136,12 @@ pub struct Lease {
     /// of it, under any document. In-process only: the wire carries
     /// [`Self::tokens`].
     pub bytes: u32,
+    /// The tokens of the prompt the request's host said are left to
+    /// prefill ([`crate::engine::RequestFacts::prompt_uncached`]): 0 where
+    /// it said nothing. A count of sends counts the send of a single or a
+    /// prefill side at these, never over the prompt's size, and a decode's
+    /// send whole. In-process only: the wire carries [`Self::tokens`].
+    pub uncached: u32,
 }
 
 impl Lease {

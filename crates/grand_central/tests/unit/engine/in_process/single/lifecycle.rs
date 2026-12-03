@@ -192,6 +192,7 @@ fn a_decision_without_a_lease_takes_no_id_and_tells_no_stage() {
         tokens: 0,
         chars: 0,
         bytes: 0,
+        uncached: 0,
     };
     engine.spec().engine().on_decision_issued(&lease, &decision);
     assert_eq!(heard.lock().as_slice(), [("issued", first.id, 0)]);

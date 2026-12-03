@@ -1757,6 +1757,7 @@ fn first_sides(
         tokens: facts.prompt_tokens,
         chars: facts.prompt_chars,
         bytes: facts.prompt_bytes,
+        uncached: facts.prompt_uncached,
     };
     let decode = lease_events::decode_as_issued(&lease, first, session)?;
     Some((lease, decode, session))

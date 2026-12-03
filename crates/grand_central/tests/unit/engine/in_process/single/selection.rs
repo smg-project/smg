@@ -301,8 +301,9 @@ fn passthrough_is_the_first_admitted_worker_answered_as_a_place() {
 /// Under a document a stage of which takes a word on a lease, a plain
 /// request of a place one pick decides is still never made, and its
 /// pick is noted: a whole decision of one target under a lease that
-/// takes the next id, states the size the plain word states and no
-/// session, and is told to the stage that takes the issue.
+/// takes the next id, states the size the plain word states, the text's
+/// two lengths and the host's estimate of the prompt left to prefill, and
+/// no session, and is told to the stage that takes the issue.
 #[test]
 fn a_place_picked_under_a_document_that_takes_a_word_is_noted() {
     let (engine, heard) = hearing_as(false, true, EventSet::LEASE);
@@ -314,6 +315,7 @@ fn a_place_picked_under_a_document_that_takes_a_word_is_noted() {
     let mut sized = request();
     (sized.facts.prompt_tokens, sized.facts.prompt_chars) = (321, 77);
     sized.facts.prompt_bytes = 154;
+    sized.facts.prompt_uncached = 40;
     sized.facts.session_key = Identity::plain("a-key");
     let asks = Asks::of(sized, Some(&members));
     let (mut seen, mut last) = ([0_u32; 4], 0);
@@ -333,6 +335,7 @@ fn a_place_picked_under_a_document_that_takes_a_word_is_noted() {
             (Side::Single, target.id, 0)
         );
         assert_eq!((lease.tokens, lease.chars, lease.bytes), (321, 77, 154));
+        assert_eq!(lease.uncached, 40);
         assert_eq!(lease.session, Session::NONE);
         assert_eq!(lease.session_verdict, SessionVerdict::None);
         assert!(lease.id.0 > last, "each pick takes the next id");

@@ -542,6 +542,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         block_size: 16,
         prompt_chars: 0,
         prompt_bytes: 0,
+        prompt_uncached: 0,
         now_micros: 0,
         session_counted: false,
         // Host-only: the request block carries no affinity column and

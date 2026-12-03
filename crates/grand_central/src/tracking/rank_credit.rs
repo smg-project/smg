@@ -140,21 +140,60 @@ impl SendSize {
         Self(Self::ESTIMATE | held)
     }
 
-    /// The size of `lease`'s dispatch in a count of sends: the tokens it
-    /// states, and for a lease that states none its text's bytes over four
-    /// as an estimate ([`Lease::prompt_size`]). A lease a frame's one count
-    /// made states that count.
-    pub(crate) const fn of(lease: &Lease) -> Self {
+    /// The size of `lease`'s dispatch on `side` in a count of sends: the
+    /// tokens it states, and for a lease that states none its text's bytes
+    /// over four as an estimate ([`Lease::prompt_size`]). A lease a frame's
+    /// one count made states that count. The send of a single or a prefill
+    /// side whose host said how much of the prompt is left to prefill
+    /// ([`Lease::uncached`]) counts that ([`Self::left_to_prefill`]). A
+    /// decode prefills nothing of the prompt, and its send counts whole:
+    /// the side is the one the dispatch is told on, as the rank it is
+    /// credited to is, so a decode told under its prefill's lease counts
+    /// whole too.
+    pub(crate) const fn of(lease: &Lease, side: Side) -> Self {
+        let whole = Self::whole(lease);
+        match side {
+            Side::Decode => whole,
+            Side::Single | Side::Prefill | Side::Encode => whole.left_to_prefill(lease.uncached),
+        }
+    }
+
+    /// The size of `lease`'s dispatch as its request stated the prompt,
+    /// its host's estimate of what is left to prefill aside.
+    pub(crate) const fn whole(lease: &Lease) -> Self {
         Self::stating(lease.tokens, lease.bytes)
     }
 
     /// The size of a dispatch whose request stated `tokens`, and `bytes`
     /// of text where it stated none: what a lease states of its request
-    /// ([`Self::of`]), for a send that no lease states.
+    /// ([`Self::whole`]), for a send that no lease states.
     pub(crate) const fn stating(tokens: u32, bytes: u32) -> Self {
         match tokens {
             0 => Self::estimated(tokens_or_text(0, bytes)),
             tokens => Self::stated(tokens),
+        }
+    }
+
+    /// The size a send of this prompt counts at where its host said
+    /// `uncached` of its tokens are left to prefill: those, never over the
+    /// prompt's size, stated or estimated, where the prompt has one. A
+    /// prompt of no size, or of text under four bytes, takes the estimate
+    /// as it stands. A host that says so states a size, so the send counts
+    /// as one of stated tokens, which every reader takes as it stands, a
+    /// send of text alone among them. Zero says nothing: the size stands.
+    pub(crate) const fn left_to_prefill(self, uncached: u32) -> Self {
+        if uncached == 0 {
+            return self;
+        }
+        let prompt = if self.is_unsized() {
+            self.estimate()
+        } else {
+            self.0
+        };
+        if prompt != 0 && prompt < uncached {
+            Self::stated(prompt)
+        } else {
+            Self::stated(uncached)
         }
     }
 
@@ -1250,11 +1289,28 @@ pub(crate) struct RankSend {
     pub(super) rank: (WorkerId, u16),
     pub(super) at_micros: u64,
     pub(super) size: SendSize,
+    /// The prompt the request's caller says is left to prefill, as the
+    /// request's lease would state it ([`Lease::uncached`]): 0 where the
+    /// caller says none. The send is a single's, and counts at it
+    /// ([`Self::counted`]).
+    pub(super) uncached: u32,
     /// The share of the prompt the send's decision said that worker
     /// holds, as a lease's dispatch states its pick's: none where the
     /// decision stated none. A tally reads none of it: a count that
     /// credits a send's remainder does.
     pub(super) share: Share,
+}
+
+#[cfg(feature = "in-process")]
+impl RankSend {
+    /// The size the send counts at where no count credits its remainder:
+    /// the prompt its caller says is left to prefill, where it says one,
+    /// and its size otherwise, as a single's dispatch counts
+    /// ([`SendSize::of`]).
+    #[inline]
+    pub(super) const fn counted(&self) -> SendSize {
+        self.size.left_to_prefill(self.uncached)
+    }
 }
 
 /// A slot of a [`RankTable`]: a rank beside its entry, or free.
@@ -1527,15 +1583,15 @@ impl Credits {
             Side::Single | Side::Prefill | Side::Encode => (target.id, target.dp_rank),
         };
         let dispatched_micros = lease.issued_micros + u64::from(since_decision_micros);
-        let size = || SendSize::of(lease);
+        let size = || SendSize::of(lease, side);
         self.credit_rank(rank, dispatched_micros, size, present, credit);
     }
 
-    /// Credits the rank `sent` landed on, with its instant and its size:
-    /// the send of a placement that holds no lease
-    /// ([`RankSend`]), credited by the function a lease's dispatch is
-    /// credited by ([`Self::dispatched`]). `present` and `credit` are that
-    /// function's.
+    /// Credits the rank `sent` landed on, with its instant and the size it
+    /// counts at ([`RankSend::counted`]): the send of a placement that
+    /// holds no lease ([`RankSend`]), credited by the function a lease's
+    /// dispatch is credited by ([`Self::dispatched`]). `present` and
+    /// `credit` are that function's.
     #[cfg(feature = "in-process")]
     pub(crate) fn sent(
         &self,
@@ -1543,7 +1599,8 @@ impl Credits {
         present: impl FnOnce() -> bool,
         credit: impl FnOnce(&RankCredit, u64, SendSize),
     ) {
-        self.credit_rank(sent.rank, sent.at_micros, || sent.size, present, credit);
+        let size = || sent.counted();
+        self.credit_rank(sent.rank, sent.at_micros, size, present, credit);
     }
 
     /// Credits `rank` with a send at `at_micros`, of the size `size`

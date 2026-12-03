@@ -1995,9 +1995,14 @@ impl Loaded<'_, '_> {
         let now = clock();
         if let Some((pick, members, plain)) = picked {
             // The lease states the text's two lengths: the one place a
-            // plain request's text is passed over, for its characters.
-            let text = (maker.prompt_chars(), maker.prompt_bytes());
-            if single::noted(self, pick, members, plain, text, now, whole) {
+            // plain request's text is passed over, for its characters. It
+            // states the host's estimate of the prompt left to prefill too.
+            let sizes = (
+                maker.prompt_chars(),
+                maker.prompt_bytes(),
+                maker.prompt_uncached(),
+            );
+            if single::noted(self, pick, members, plain, sizes, now, whole) {
                 sample::noted(self, maker, now, whole.as_ref());
                 return Ok(None);
             }

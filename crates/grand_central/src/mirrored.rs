@@ -214,6 +214,7 @@ pub fn request_facts() -> &'static [&'static str] {
             block_size,
             prompt_chars,
             prompt_bytes,
+            prompt_uncached,
             now_micros,
             session_counted,
             affinity,
@@ -460,6 +461,7 @@ pub fn lease() -> &'static [&'static str] {
             tokens,
             chars,
             bytes,
+            uncached,
         }
     )
 }

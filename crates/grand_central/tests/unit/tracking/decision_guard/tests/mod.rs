@@ -205,7 +205,7 @@ fn clocked(heard: &Heard, least: u32) -> Vec<Call> {
 /// read before this number moves.
 #[test]
 fn a_handle_is_the_size_it_has_in_a_build_with_no_link() {
-    const HELD: usize = 504;
+    const HELD: usize = 512;
     assert_eq!(size_of::<DecisionGuard<Arc<InProcess>>>(), HELD);
     assert_eq!(size_of::<DecisionGuard<&InProcess>>(), HELD);
     // A placement is one pointer to the handle and what its host reads
@@ -223,8 +223,10 @@ fn a_handle_is_the_size_it_has_in_a_build_with_no_link() {
     // lengths beside its token count: eight bytes more, the handle's
     // too. The second length sits in the padding the first left. The
     // handle keeps the two lengths the decode side's words state
-    // beside that side's token count: eight bytes more.
-    assert_eq!(size_of::<Lease>(), 72);
+    // beside that side's token count: eight bytes more. The lease states
+    // its host's estimate of the prompt left to prefill: eight bytes
+    // more, the handle's too.
+    assert_eq!(size_of::<Lease>(), 80);
 }
 
 /// A request that is served: its lease is issued on the pick's first

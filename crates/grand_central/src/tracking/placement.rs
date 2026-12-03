@@ -142,6 +142,12 @@ pub(crate) struct Unleased {
     /// The send's size: the tokens the request states, or an estimate of
     /// them by its text's bytes ([`SendSize::stating`]).
     pub(crate) size: SendSize,
+    /// The prompt the request's caller says is left to prefill, in tokens,
+    /// as a lease of the request states it
+    /// ([`Lease::uncached`](super::lease::Lease::uncached)): 0 where the
+    /// caller says none. It takes four bytes the instant's alignment left
+    /// free.
+    pub(crate) uncached: u32,
     /// The decision's instant on its engine's clock: the instant a lease
     /// of the request is issued at
     /// ([`Lease::issued_micros`](super::lease::Lease::issued_micros)).
@@ -215,6 +221,7 @@ impl SendOwed {
             rank: (self.worker, self.dp_rank),
             at_micros: self.stated.issued_micros + u64::from(since),
             size: self.stated.size,
+            uncached: self.stated.uncached,
             share: self.share,
         });
     }

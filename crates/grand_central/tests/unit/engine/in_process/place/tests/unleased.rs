@@ -323,6 +323,59 @@ fn a_send_feeds_the_count_alike_under_a_lease_and_under_none() {
     }
 }
 
+/// A placement's send counts the prompt its caller says is left to
+/// prefill, alike under a lease and under none, for a request decided over
+/// its bare facts and for one the call made: never over the prompt's size,
+/// as a size stated where the request gives text alone, and one token
+/// where the caller says none is left.
+#[test]
+fn a_send_counts_its_callers_estimate_alike_under_a_lease_and_under_none() {
+    let tokens: Vec<u32> = (0..300).collect();
+    let prompts = [
+        Prompt {
+            tokens: Some(&tokens),
+            uncached: Some(60),
+            ..Prompt::NONE
+        },
+        Prompt {
+            tokens: Some(&tokens),
+            uncached: Some(900),
+            ..Prompt::NONE
+        },
+        // Forty-one bytes: an estimate of ten tokens.
+        Prompt {
+            text: Some("a prompt of text, with two words and more"),
+            uncached: Some(4),
+            ..Prompt::NONE
+        },
+        Prompt {
+            uncached: Some(0),
+            ..Prompt::NONE
+        },
+    ];
+    for attempt in ATTEMPTS {
+        let mut held = Vec::new();
+        for engine in [heard().0, stock()] {
+            let list = pool(8);
+            let members = PublishedList::new(Arc::clone(&list));
+            for prompt in prompts.iter().cycle().take(8) {
+                let request = attempted(&members, *prompt, attempt);
+                let mut placement = engine.place(&request).expect("a placement");
+                placement.sent(Side::Single);
+                placement.ended(Side::Single, ok());
+            }
+            held.push(counted_over(engine, &list).0);
+        }
+        assert_eq!(
+            held[0], held[1],
+            "attempt {attempt}: under a lease, and under none"
+        );
+        // Each prompt twice, every send of a stated size.
+        let sums = [8, 2 * (60 + 300 + 4 + 1), 0, 0];
+        assert_eq!(held[0], sums, "attempt {attempt}");
+    }
+}
+
 /// A send is counted once, where it is said, under a lease and under none.
 /// A placement dropped unsent leaves nothing behind. A send said twice is
 /// counted once, and so is one said again behind the end. An encode side's
@@ -995,6 +1048,56 @@ fn a_send_said_behind_a_reload_of_the_credit_counts_alike_under_a_lease_and_unde
                 format!("hashed {hashed}, credits {credits:?}, other {other}, sample {sample}");
             assert_eq!(sent, takes, "{row}");
         }
+    }
+}
+
+/// A send that holds no lease states the prompt its caller says is left
+/// to prefill beside the prompt's size. Behind a reload that turns the
+/// uncached credit on, the count takes the share the send's decision said
+/// the worker holds of the whole prompt, and counts the send at the less
+/// of what that leaves and the estimate. The second prompt shares the
+/// first's leading five eighths, which the holder holds, so 1,536 of its
+/// 4,096 tokens are left: an estimate over that counts the remainder, and
+/// one under it counts itself. A share taken of the estimate would take
+/// the held part off twice.
+#[test]
+fn a_send_said_behind_a_reload_of_the_credit_takes_its_share_of_the_whole_prompt() {
+    use super::prompt_entry::{stating, Entry};
+    use crate::engine::in_process::single::tests::lending;
+    const SHARED: u32 = PROMPT / 8 * 5;
+    let first: Vec<u32> = (0..PROMPT).collect();
+    let second: Vec<u32> = (0..SHARED).chain(PROMPT..2 * PROMPT - SHARED).collect();
+    let left = u64::from(PROMPT - SHARED);
+    for (uncached, takes) in [(None, left), (Some(3_000), left), (Some(1_200), 1_200)] {
+        let engine = hosted(lending(cache_aware_of(1, false, false, false)).0);
+        let made = engine.loaded().document.owes_made_sends;
+        assert!(made, "a request made holds no lease");
+        let members = PublishedList::new(pool(8));
+        let entry = Entry::of(&first);
+        let placed = engine.place(&stating(&members, &entry, None));
+        let mut placed = placed.expect("a placement");
+        placed.sent(Side::Single);
+        let holder = placed.id();
+
+        let entry = Entry::of(&second);
+        let request = stating(&members, &entry, None);
+        let prompt = Prompt {
+            uncached,
+            ..request.prompt
+        };
+        let request = PlaceRequest { prompt, ..request };
+        let mut placed = engine.place(&request).expect("a placement");
+        assert_eq!(placed.id(), holder, "the prompt goes back to its worker");
+        let (blocks, of) = (placed.overlap.blocks, placed.overlap.of);
+        let held = u32::from(blocks) * PROMPT / u32::from(of.max(1));
+        assert_eq!(held, SHARED, "the share the pick states");
+
+        let applied = engine.apply(cache_aware_of(2, false, true, false));
+        applied.expect("a number above the standing one");
+        let before = counted(engine, holder).0[1];
+        placed.sent(Side::Single);
+        let sent = counted(engine, holder).0[1] - before;
+        assert_eq!(sent, takes, "an estimate of {uncached:?}");
     }
 }
 

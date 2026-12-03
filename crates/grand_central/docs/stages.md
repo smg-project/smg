@@ -156,8 +156,9 @@ Under an `accounting_ttl_ms` above zero a request the profile sent names its wor
 Under `spill.uncached_credit: true` a send to a worker that holds the request's head counts the prompt left to prefill:
 
 - The profile's tally of sends counts the send at its tokens less the tokens its decision says the worker holds.
-- The count is never under the mean prefill of the profile's `least-load`, or that parameter's default where the profile has none. It is never over the whole prompt.
+- The count is never under the mean prefill of the profile's `least-load`, or that parameter's default where the profile has none, unless the host's estimate below is less. It is never over the whole prompt.
 - A decode's send, a send that states no size and a send whose decision states no holding count whole.
+- A send whose host also says how much of the prompt is left to prefill (`Prompt::uncached`) counts the less of that and the remainder.
 - Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost`, `resident-work`, `has-room` and a registered stage.
 - Two profiles that differ in the word, or in that mean prefill, keep two tallies.
 - The decision states what the worker holds as a share of the request's blocks. The classic policy subtracts the held tokens themselves.
@@ -261,7 +262,8 @@ For example, `terms: { load.queued: 11, candidate.in_flight: 2.5 }` adds 11 for 
 **The sends.** `sent.requests` counts the requests the deciding host sent the worker that no report of it shows yet. `sent.tokens` counts the prompt tokens of those sends.
 
 - A send counts the tokens it stated, and a send of text alone its bytes over four.
-- A send that states no tokens and no text adds no tokens.
+- A send whose host says how much of the prompt is left to prefill (`Prompt::uncached`, in-process) counts that, never over the prompt's size. A decode's send counts whole.
+- A send that states no tokens, no text and no estimate adds no tokens.
 - Both values are present for a worker with no report.
 - A stage that names `sent.tokens` asks its host for each request's size (`Needs::prompt_size`), as one that names `request.prompt_tokens` does.
 - So a host that can send a request on without reading its prompt reads the text under such a document.
@@ -323,7 +325,7 @@ A host with no token ids can hash a request's text in their place.
 The stages read such a request's size in three ways:
 
 - A reader with no classic twin prices it by its bytes over four (`prompt_size()`): the request term of `has-room`, `cache_aware`, and the `sent.` terms for its send.
-- `least-load` and `resident-work` credit its send at their own mean prefill.
+- `least-load` and `resident-work` credit its send at their own mean prefill, where its host states no estimate of the prompt left to prefill. A send with one has a stated size.
 - `bucket` sizes it by its characters.
 
 Over the wire these rules hold:

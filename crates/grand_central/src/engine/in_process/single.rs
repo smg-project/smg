@@ -493,9 +493,10 @@ pub(super) fn still_ready(pick: AlonePick, members: &PoolMembers) -> bool {
 /// as its host takes it: the decision that names the worker at the place
 /// picked, alone ([`AlonePick::decision`]), and its lease, issued here as a
 /// whole pass's is ([`issued`]). The lease states the size `plain` states,
-/// the two lengths of its `text`, characters and bytes, and no session, and
-/// is dated at `now` on the engine's clock. The issue is told where a
-/// stage takes it, under a catch of its own as a whole pass's is.
+/// its `sizes`: the two lengths of its text, characters and bytes, and the
+/// prompt its host says is left to prefill, and no session, and is dated at
+/// `now` on the engine's clock. The issue is told where a stage takes it,
+/// under a catch of its own as a whole pass's is.
 ///
 /// The decision is written into `whole`, the room its caller keeps, with
 /// no later decode, and the answer is whether it was: no, with `whole`
@@ -507,7 +508,7 @@ pub(super) fn noted(
     pick: AlonePick,
     members: &PoolMembers,
     plain: Plain,
-    text: (u32, u32),
+    sizes: (u32, u32, u32),
     now: Instant,
     whole: &mut Option<(DecideOutcome, bool)>,
 ) -> bool {
@@ -534,8 +535,9 @@ pub(super) fn noted(
         session_verdict: SessionVerdict::None,
         issued_micros: own.clock.micros(now),
         tokens: plain.prompt_tokens,
-        chars: text.0,
-        bytes: text.1,
+        chars: sizes.0,
+        bytes: sizes.1,
+        uncached: sizes.2,
     };
     let decided = DecideOutcome {
         decision: pick.decision(id, dp_rank),
@@ -1365,6 +1367,7 @@ fn leased(
             tokens: facts.prompt_tokens,
             chars: facts.prompt_chars,
             bytes: facts.prompt_bytes,
+            uncached: facts.prompt_uncached,
         })
     });
     let issue = document.takes(EventKind::Issued);

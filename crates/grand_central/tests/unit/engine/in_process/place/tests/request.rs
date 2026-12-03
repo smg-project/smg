@@ -129,12 +129,23 @@ fn a_request_is_made_of_what_its_caller_states() {
     let prompt = Prompt {
         tokens: Some(&[7, 8, 9]),
         text: Some("secret words"),
+        uncached: Some(2),
         ..Prompt::NONE
     };
     let shown = format!("{prompt:?}");
     assert!(shown.contains("tokens: Some(3)"), "{shown}");
     assert!(shown.contains("text: Some(12)"), "{shown}");
+    assert!(shown.contains("uncached: Some(2)"), "{shown}");
     assert!(!shown.contains("secret"), "{shown}");
+    // The facts state the prompt its caller says is left to prefill: at
+    // least one token where it says, and none where it says nothing.
+    for (said, stated) in [(None, 0), (Some(0), 1), (Some(700), 700)] {
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::None);
+        request.prompt.uncached = said;
+        let made = Made::new(&engine, &request, &[]);
+        let facts = made.make(engine.standing_spec()).facts;
+        assert_eq!(facts.prompt_uncached, stated, "{said:?}");
+    }
 }
 
 /// A request states its id with no making. An engine that keeps a sample of

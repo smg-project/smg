@@ -260,6 +260,10 @@ impl RequestMaker for Asks<'_> {
         self.request.prompt_bytes()
     }
 
+    fn prompt_uncached(&self) -> u32 {
+        self.request.prompt_uncached()
+    }
+
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         self.loads.as_ref()
     }

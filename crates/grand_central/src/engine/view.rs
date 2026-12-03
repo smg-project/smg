@@ -1230,6 +1230,15 @@ pub struct RequestFacts<'a> {
     /// so a held decision reads the same count.
     /// In-process only: a frame states a count.
     pub prompt_bytes: u32,
+    /// The tokens of the prompt the request's host says are left to
+    /// prefill, at least one, where it says; `0` otherwise. It is the
+    /// host's estimate by a rule of its own, as the share a session's
+    /// state says is not yet cached. A lease keeps it
+    /// ([`Lease::uncached`](crate::tracking::lease::Lease::uncached)), and
+    /// a count of sends counts the send of a single or a prefill side at
+    /// it. No stage reads it at a decision.
+    /// In-process only: a frame states none.
+    pub prompt_uncached: u32,
     /// The host's clock at the decision, in microseconds since its origin.
     /// In-process only; no absolute instant crosses the wire.
     pub now_micros: u64,

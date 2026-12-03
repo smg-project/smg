@@ -1735,6 +1735,109 @@ fn under_the_uncached_credit_a_decodes_send_and_an_unsized_one_count_as_they_did
     );
 }
 
+/// One send of `tokens` to `row` on `side`, whose host said `uncached`
+/// tokens of the prompt are left to prefill, and whose decision says its
+/// worker holds `held` of them.
+fn send_estimated(
+    engine: &Engine,
+    row: &Candidate,
+    side: Side,
+    tokens: u32,
+    uncached: u32,
+    held: u32,
+) {
+    let lease = Lease {
+        issued_micros: START,
+        side,
+        tokens,
+        uncached,
+        ..Lease::default()
+    };
+    engine.dispatched_held(&lease, &target(row), side, DELAY, || true, || held);
+}
+
+/// A send whose host said how much of the prompt is left to prefill
+/// counts that, under a profile that counts every send whole: a single's
+/// send and a prefill's, never over the prompt's size. A decode prefills
+/// nothing of the prompt, and its send counts whole. A host that says
+/// nothing leaves the send at the prompt's size.
+#[test]
+fn a_send_counts_the_prompt_its_host_says_is_left_to_prefill() {
+    let (engine, sent) = built(None);
+    assert!(!sent.credits_remainder());
+    let facts = clock(START + 700);
+    // The worker, the side, the tokens stated, the host's estimate and the
+    // tokens counted.
+    let sends = [
+        (601, Side::Single, 1_000, 250, 250),
+        (607, Side::Prefill, 1_000, 250, 250),
+        (613, Side::Decode, 1_000, 250, 1_000),
+        (617, Side::Single, 1_000, 4_000, 1_000),
+        (619, Side::Single, 1_000, 0, 1_000),
+    ];
+    for (id, side, tokens, uncached, counted) in sends {
+        let worker = row(id, 3);
+        send_estimated(&engine, &worker, side, tokens, uncached, 0);
+        assert_eq!(
+            sent.read(&facts, &worker),
+            one(counted),
+            "{side:?}: {tokens} stated, {uncached} left to prefill"
+        );
+    }
+}
+
+/// A request of text alone states no token count, and its send counts as
+/// one of no stated size, at an estimate of its text. A host's estimate of
+/// the prompt left to prefill states a size: the send counts it, never
+/// over the text's estimate, as one of stated tokens.
+#[test]
+fn a_hosts_estimate_sizes_a_send_of_text_alone() {
+    let (engine, sent) = built(None);
+    let facts = clock(START + 700);
+    // 400 bytes of text: an estimate of 100 tokens.
+    for (id, uncached, counted) in [(631, 30, 30), (641, 900, 100)] {
+        let worker = row(id, 3);
+        let lease = Lease {
+            issued_micros: START,
+            bytes: 400,
+            uncached,
+            ..Lease::default()
+        };
+        engine.dispatched_sent(&lease, &target(&worker), Side::Single, DELAY, || true);
+        assert_eq!(sent.read(&facts, &worker), one(counted), "{uncached} left");
+    }
+}
+
+/// Under the uncached credit a send whose host said how much of the
+/// prompt is left to prefill counts the less of that and what the credit
+/// leaves: the prompt its worker holds is not taken off twice. An estimate
+/// under the credit's floor stands. A decode's send counts whole.
+#[test]
+fn under_the_uncached_credit_a_send_counts_the_less_of_its_hosts_estimate_and_the_remainder() {
+    let (engine, sent) = counting(credited(Some(100)));
+    let facts = clock(START + 700);
+    // The worker, the side, the host's estimate, the tokens held and the
+    // tokens counted, of a prompt of 1,000 tokens.
+    let sends = [
+        (653, Side::Single, 250, 600, 250),
+        (659, Side::Single, 700, 600, 400),
+        (661, Side::Prefill, 250, 980, 100),
+        (673, Side::Single, 250, 0, 250),
+        (677, Side::Decode, 250, 600, 1_000),
+        // An estimate under the floor stands, as it does with no credit.
+        (683, Side::Single, 50, 600, 50),
+    ];
+    for (id, side, uncached, held, counted) in sends {
+        let worker = row(id, 3);
+        send_estimated(&engine, &worker, side, 1_000, uncached, held);
+        assert_eq!(
+            sent.read(&facts, &worker),
+            one(counted),
+            "{side:?}: {uncached} left to prefill, {held} held"
+        );
+    }
+}
+
 /// The least a send to a holder counts is the mean prefill the profile's
 /// `least-load` writes, and that parameter's default where it writes none.
 #[test]

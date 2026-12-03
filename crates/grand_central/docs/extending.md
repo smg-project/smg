@@ -363,7 +363,7 @@ A factory of the three `_with` calls takes a build context, `StageBuild`. It rea
 - A factory of any of the three `_with` calls can call `build.dispatch_credit()`. The tally holds the host's sends to each row that still count, as the rules below say.
 - A profile may set `sent_ttl_ms` or `sent_report_delay_ms` only where one of its stages asks for the tally. Otherwise the validator refuses the field.
 - The stage reads a row's `CreditedDispatches { requests, tokens, unsized_requests, estimated_tokens }` with `read`.
-- `tokens` holds the prompt tokens the sends stated, each send's count held under 2^31. `unsized_requests` counts the sends that stated none, and the stage chooses their price.
+- `tokens` holds the prompt tokens the sends stated, each send's count held under 2^31. A send whose host says how much of its prompt is left to prefill (`Prompt::uncached`) states that, a decode's send its whole prompt. `unsized_requests` counts the sends that stated none, and the stage chooses their price.
 - `estimated_tokens` is one price: the text bytes the host stated for each such send, over four, summed.
 - The type is open to further numbers: code outside the crate reads the fields and matches them with `..`.
 - A scorer that takes that price reads the pair `DispatchCounts { requests, tokens }` with `pass(facts).counts(row)`. Its `tokens` are the stated ones and the estimates together, as the `sent.` terms read them.

@@ -1191,9 +1191,11 @@ fn record_of(
         // The engine's own clock: its decisions and its stages read it.
         issued_micros: front.clock().micros(taken.now),
         tokens,
-        // A frame states a count and no text's length.
+        // A frame states a count and no text's length, and no estimate of
+        // the prompt left to prefill.
         chars: 0,
         bytes: 0,
+        uncached: 0,
     };
     let stated = if front.credits_a_remainder() {
         pick.overlap()

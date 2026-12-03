@@ -216,12 +216,12 @@ pub(crate) fn all() -> Vec<Probe> {
         probe!("request", before [], RequestFacts {
             model, namespace_seed, tenant, priority, streaming, max_output_tokens,
             prompt_tokens, block_hashes, hash_kind, session_key, phase, attempt, tried,
-            budget_micros, headers, media, seed, block_size, prompt_chars, prompt_bytes, now_micros,
-            session_counted, affinity, named,
+            budget_micros, headers, media, seed, block_size, prompt_chars, prompt_bytes,
+            prompt_uncached, now_micros, session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
             decode_ring_positions, session_key_from_rid,
         } host [
-            prompt_chars, prompt_bytes, now_micros,
+            prompt_chars, prompt_bytes, prompt_uncached, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
             decode_ring_positions, session_key_from_rid
@@ -238,8 +238,8 @@ pub(crate) fn all() -> Vec<Probe> {
         // takes this pair out.
         probe!("lease", before [], Lease {
             id, kind, side, target_index, booked, generation, session as "session-key",
-            session_verdict, issued_micros, tokens, chars, bytes,
-        } host [booked, session_verdict, issued_micros, chars, bytes], &lease),
+            session_verdict, issued_micros, tokens, chars, bytes, uncached,
+        } host [booked, session_verdict, issued_micros, chars, bytes, uncached], &lease),
         probe!("pair", before [], Pair {
             decode_position, decode_id, decode_dp_rank, decode_verdict, decode_placing,
         } host [decode_position, decode_verdict, decode_placing], &pair),

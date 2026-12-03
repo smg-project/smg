@@ -101,12 +101,13 @@ fn a_ready_record_can_be_sent_to_and_is_an_engine_of_its_own() {
 /// word that says the request's own id handed its session key is one
 /// byte of what is spare. The match of a lent tree that named the rows
 /// is two counts beside them, one word more
-/// ([`AffinityRows::tree`]). A field the facts gain beyond the spare
-/// bytes moves this number and carries the decision bench's cells
-/// that copy the facts (`benches/decision.rs`).
+/// ([`AffinityRows::tree`]). The host's estimate of the prompt left to
+/// prefill is one word more: no four bytes were spare. A field the facts
+/// gain beyond the spare bytes moves this number and carries the decision
+/// bench's cells that copy the facts (`benches/decision.rs`).
 #[test]
 fn a_requests_facts_take_the_pinned_bytes() {
-    assert_eq!(size_of::<RequestFacts<'_>>(), 328);
+    assert_eq!(size_of::<RequestFacts<'_>>(), 336);
 }
 
 #[test]

@@ -262,6 +262,7 @@ fn single(id: u64) -> Lease {
         tokens: TOKENS,
         chars: 0,
         bytes: 0,
+        uncached: 0,
     }
 }
 
