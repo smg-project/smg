@@ -3,6 +3,7 @@
 //! as it came out of the request or rewritten with the canonical model, the
 //! splice writes the bytes a parse, an insert and a write of that side make.
 
+use bytes::Bytes;
 use serde_json::{json, value::RawValue, Value};
 
 use super::{PDRouter, RawBody};
@@ -58,5 +59,33 @@ fn the_spliced_params_read_as_the_parsed_side_writes_them() {
                 String::from_utf8_lossy(&side)
             );
         }
+    }
+}
+
+/// A side that states the params already, or that holds a byte behind its
+/// closing brace, is parsed instead: the field goes out once, as a parse, an
+/// insert and a write of that side make it.
+#[test]
+fn a_side_the_splice_does_not_fit_is_parsed_and_written() {
+    let stated = serde_json::to_vec(&json!({
+        "model": "m",
+        "kv_transfer_params": {"remote_host": "client-chosen"},
+        "stream": true
+    }))
+    .unwrap();
+    let trailed = b"{\"model\":\"m\",\"stream\":true}\n".to_vec();
+    for (side, holds_kv_params) in [(stated, true), (trailed, false)] {
+        let out = PDRouter::decode_side_with_params(
+            Bytes::from(side.clone()),
+            Some(params()),
+            holds_kv_params,
+        )
+        .unwrap();
+        assert_eq!(
+            out.as_ref(),
+            parsed_inserted_written(&side).as_slice(),
+            "side {}",
+            String::from_utf8_lossy(&side)
+        );
     }
 }

@@ -2177,6 +2177,31 @@ impl PDRouter {
         out
     }
 
+    /// The decode side as it goes out behind a KV handoff: as serialized
+    /// without params; with them spliced in where the side does not state
+    /// them and ends with its closing brace, as both writers of an attempt
+    /// leave it; parsed, with them inserted in place of its own, otherwise.
+    fn decode_side_with_params(
+        decode_body: Bytes,
+        params: Option<Box<RawValue>>,
+        holds_kv_params: bool,
+    ) -> serde_json::Result<Bytes> {
+        let Some(params) = params else {
+            return Ok(decode_body);
+        };
+        if !holds_kv_params && decode_body.last() == Some(&b'}') {
+            return Ok(Bytes::from(Self::append_kv_transfer_params(
+                &decode_body,
+                &params,
+            )));
+        }
+        // The side's own length bounds the reserialization; the slack covers
+        // the injected params.
+        let mut decode_side = RawBody::parse(&decode_body)?;
+        decode_side.insert("kv_transfer_params", params);
+        Ok(Bytes::from(decode_side.to_bytes(Some(decode_body.len()))?))
+    }
+
     /// Sanitize the prefill side for a KV handoff: the prefill engine computes
     /// KV for the prompt and must produce (at most) one token, unstreamed.
     /// The output-cap key is per-endpoint.
@@ -2483,26 +2508,14 @@ impl PDRouter {
             _ => None,
         };
         // The decode side goes out as serialized unless the handoff params are
-        // added. A side without them takes them as its last field; a side that
-        // states them already is parsed and has them replaced in place, its
-        // own length bounding the reserialization and the slack covering the
-        // injected kv_transfer_params.
-        let decode_body = match decode_params {
-            Some(params) if !decode_facts.holds_kv_params => {
-                Bytes::from(Self::append_kv_transfer_params(&decode_body, &params))
-            }
-            Some(params) => {
-                let mut decode_side = match RawBody::parse(&decode_body) {
-                    Ok(body) => body,
-                    Err(e) => return Self::handle_serialization_error(e),
-                };
-                decode_side.insert("kv_transfer_params", params);
-                match decode_side.to_bytes(Some(decode_body.len())) {
-                    Ok(body) => Bytes::from(body),
-                    Err(e) => return Self::handle_serialization_error(e),
-                }
-            }
-            None => decode_body,
+        // added.
+        let decode_body = match Self::decode_side_with_params(
+            decode_body,
+            decode_params,
+            decode_facts.holds_kv_params,
+        ) {
+            Ok(body) => body,
+            Err(e) => return Self::handle_serialization_error(e),
         };
 
         // The prefill has answered: the pair's decode is asked again, and the
