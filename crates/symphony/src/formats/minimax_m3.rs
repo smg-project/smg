@@ -2007,8 +2007,9 @@ mod tests {
         let written = arguments_of(&events, 0);
         assert_eq!(written.matches("\"k0\"").count(), 1, "{written}");
         assert_eq!(written.matches("\"a\"").count(), 1, "{written}");
-        // An object nested after the 64th key keeps a run of its own past the parent's, and so
-        // does one nested after two keys, under the four kept in place.
+        // An object nested after five keys, past the four kept in place, moves its own run to a
+        // set at its 65th key and leaves the parent's run as it was; so does one nested after two
+        // keys, its run starting under the four.
         for lead in [2, 5] {
             let mut body: String = (0..lead).map(|at| format!("<t{at}>{at}</t{at}>")).collect();
             body.push_str("<o>");
@@ -2105,6 +2106,18 @@ mod tests {
                 vec![
                     ("", MalformedReason::KeyWrittenTwice),
                     ("", MalformedReason::TagOutOfPlace),
+                ],
+            ),
+            // `</loc>` inside the second value's `<lat>` is the leaf's text, and the end finds
+            // the leaf open: refused, so `units`, read as its text, is not silently lost.
+            (
+                closed("<loc><lat>1</lat></loc><loc><lat>2</loc><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"loc": {"lat": 1}"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
                 ],
             ),
             // A close out of place under the second value (`</a>` with `<b>` open) is its own

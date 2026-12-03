@@ -689,7 +689,8 @@ impl Assembler {
     /// have written leaves as its bytes, `Dropped { MalformedCall }`, as they arrive
     /// ([`Self::push_fragment`]). Nothing inside it is counted again or makes the call less
     /// whole ([`Self::report`]), but for a nesting past [`DEEPEST`], which refuses every byte
-    /// from its tag on ([`Self::end_skip`]), and a close that leaves the element with an inner
+    /// from its tag on, the call's end finding an element inside it before its text's close or
+    /// its first child ([`Self::end_skip`]), and a close that leaves the element with an inner
     /// close left out ([`Self::close_tag`]). The whitespace carried before the tag is the
     /// template's.
     #[cold]
@@ -709,6 +710,11 @@ impl Assembler {
     /// its own, the start of a tag the end cut short among them, and the elements open inside it
     /// are gone with it, so the end closes the object around it as it would without it. After a
     /// nesting past [`DEEPEST`] its bytes are refused with every byte from that tag on instead.
+    /// An element inside it that the end finds before its text's close or its first child (an
+    /// inner close left out, `<lat>2</loc><units>…`, the closing tags read as the value's text)
+    /// may hold members the client would lose: refused, as the end refuses it without the
+    /// repeat, so the call is no whole call. The element of the key itself left open drops
+    /// quietly (`<days>3</days><days>4`).
     fn end_skip(&mut self, out: &mut Events) {
         let Some(at) = self.skipped.take() else {
             return;
@@ -717,9 +723,23 @@ impl Assembler {
             return;
         }
         self.hold_tag();
+        let cut = self.open.len() > at + 1
+            && matches!(
+                self.open.last().map(|element| element.shape),
+                Some(
+                    Shape::Leaf(Leaf {
+                        mode: Mode::Whole | Mode::Undecided,
+                        ..
+                    }) | Shape::Open
+                )
+            );
         self.open.truncate(at);
         self.value.clear();
-        super::drop_refused(std::mem::take(&mut self.carried), out);
+        if cut {
+            self.report(MalformedReason::TagCutShort, out);
+        } else {
+            super::drop_refused(std::mem::take(&mut self.carried), out);
+        }
     }
 
     /// A closing tag: it closes the innermost element when it names it; inside a leaf, or under

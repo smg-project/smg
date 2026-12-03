@@ -507,11 +507,12 @@ What the syntax says, and what the assembler does with it:
   `Malformed { KeyWrittenTwice }` event of no bytes says so. The element is read as any other,
   so it ends where it would, and what it would have written leaves as its bytes,
   `Dropped { MalformedCall }`, as they arrive. Nothing inside it is counted again or makes the
-  call less whole, and one the call's end finds open is dropped with it, with two exceptions
-  that refuse the rest of the call as they do without the repeat: a nesting past the bound,
-  and a close that names the element or one around it while an element inside it is open (an
-  inner close left out), after which every member would land inside the dropped element. A
-  third value goes as the second. The keys of the objects open are one list for the call, each object's run
+  call less whole, and one the call's end finds open is dropped with it, with three exceptions
+  that refuse the rest of the call as they do without the repeat: a nesting past the bound; a
+  close that names the element or one around it while an element inside it is open (an inner
+  close left out), after which every member would land inside the dropped element; and the
+  call's end finding an element inside it before its text's close or its first child, where
+  closing tags read as a value's text may hold members. A third value goes as the second. The keys of the objects open are one list for the call, each object's run
   walked at a tag and dropped at its close; past 64 keys an object's run moves to a set.
 - **A top-level null is never written.** The template leaves an argument whose value is `None`
   out (`for k, v in arguments.items() if v is not none`), so no output carries one; the
