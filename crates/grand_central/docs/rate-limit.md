@@ -4,7 +4,7 @@
 
 The problem is one caller that takes more than its part. A pressure line guards a pool and cannot tell callers apart. So one tenant's flood fills the pool, or the hold that guards it, and every other tenant waits or is refused.
 
-This design changes two things that the crate's pages state. Section 11 of [the design](design.md) says that a rate limiter is no part of it: here a spec can write one, beside the gateway's own. The admission page requires four of an admission's words: `lines`, `max_wait_ms`, `max_held` and `retry_after_s`. Here an admission may state limits alone, and [The spec](#the-spec) names each row that turns.
+This design changes two things that the crate's pages state. Section 11 of [the design](design.md) says that a rate limiter is no part of it: here a spec can write one, beside the gateway's own. The admission page requires four of an admission's words: `lines`, `queue_timeout_ms`, `queue_size` and `retry_after_s`. Here an admission may state limits alone, and [The spec](#the-spec) names each row that turns.
 
 ## What a limit does
 
@@ -57,7 +57,7 @@ A limit is one entry of an admission's `limits` list.
 | `mode` | `log-only` judges and counts. `enforce` also refuses. | The two words. | `log-only` |
 
 - A limit states one amount or both, in the gateway limiter's own two words. The admission's `share` serves a budget as it serves a line's room.
-- **An admission states `lines`, `limits` or both**, and `enabled` switches both. Its `mode`, `priority`, `max_wait_ms`, `max_held` and `retry_after_s` are its hold's words: they switch no limit, and the table below refuses each with no line.
+- **An admission states `lines`, `limits` or both**, and `enabled` switches both. Its `mode`, `priority`, `queue_timeout_ms`, `queue_size` and `retry_after_s` are its hold's words: they switch no limit, and the table below refuses each with no line.
 - **With no line, a hold's rules fall away.** The admission page's four required words may be unset, and two refusals do not stand: a host that states no band, and no line of a `sent.` term. No public field is re-typed: that page's first piece types the words as optional.
 - **A tenant's own amount is written with bindings.** A binding with `match.tenant` names another admission, and two admissions are two budgets.
 - **An admission with no line keeps no order.** A binding that names it counts as naming none for the hold's rule of one admission, and its bindings need not state one `match.labels` or one tally of sends. Two may stand over one model, and one budget may span different workers.
@@ -70,7 +70,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME.limits[N]` | A limit that states no amount. |
 | `admissions.NAME.limits[N].by` | `tenant` under a host that states no tenant, as `match.tenant` is refused there today. |
 | `admissions.NAME` | An admission that is on with no line and no limit. |
-| `admissions.NAME`'s `max_wait_ms`, `max_held`, `retry_after_s`, `mode`, `priority` | A hold's word with no line: the first three where written, the last two where not at their default. |
+| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no line: the first three where written, the last two where not at their default. |
 
 No build runs the part of a spec below yet, and every number in it is an example.
 

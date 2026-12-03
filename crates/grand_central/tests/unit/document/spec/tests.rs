@@ -153,7 +153,7 @@ pub(in crate::document) fn doc(text: &str) -> PolicySpec {
 /// longest wait, the cap and the retry range.
 pub(in crate::document) fn least_admission() -> Admission {
     let written = r#"{"lines":[{"used":{"sent.requests":1},"capacity":4}],
-        "max_wait_ms":1000,"max_held":8,"retry_after_s":{"min":1,"max":2}}"#;
+        "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}"#;
     serde_json::from_str(written).expect("a well-formed admission")
 }
 

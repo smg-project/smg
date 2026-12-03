@@ -23,10 +23,10 @@ flowchart TD
     B -- no --> P[The profile places it, as today]
     B -- yes --> C{Does it fit, with no line crossed and no ticket ahead?}
     C -- yes --> P
-    C -- no --> D{Do max_held tickets wait?}
+    C -- no --> D{Do queue_size tickets wait?}
     D -- yes --> F[Refused: the hold is full]
     D -- no --> T[A queue ticket: the host keeps the request]
-    T --> U{Does its turn come before max_wait_ms?}
+    T --> U{Does its turn come before queue_timeout_ms?}
     U -- yes --> P
     U -- no --> W[Refused: it waited too long]
 ```
@@ -109,8 +109,8 @@ A spec lists its admissions at the top, by name, as it lists its profiles. A bin
 | `lines[].capacity` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
 | `lines[].headroom` | The share of the capacity kept free. | 0 to under 1. | 0 |
 | `lines[].reopen` | The share of the limit at which a crossed line clears. | Above 0, at most 1. | 0.9 |
-| `max_wait_ms` | The longest a ticket waits, from its request's first decision. | 1 to 3599999. | Required |
-| `max_held` | The most tickets the admission holds in one host. | 1 to 65535. | Required |
+| `queue_timeout_ms` | The longest a ticket waits, from its request's first decision. | 1 to 3599999. | Required |
+| `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
 | `share` | The part of a line's room one host may use, where several hosts decide alone. | Above 0, at most 1. | 1 |
 | `limits` | Reserved for a rate limit: see [Where a rate limit fits](#where-a-rate-limit-fits). | Refused when written. | Unset |
@@ -162,8 +162,8 @@ admissions:
     lines:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
-    max_wait_ms: 60000
-    max_held: 500
+    queue_timeout_ms: 60000
+    queue_size: 500
     retry_after_s: { min: 10, max: 30 }
 bindings:
   - match: { model: "*" }
@@ -201,8 +201,8 @@ admissions:
         used: { load.active_kv_permille: 1 }
         capacity: 750
         reopen: 0.95
-    max_wait_ms: 120000
-    max_held: 1000
+    queue_timeout_ms: 120000
+    queue_size: 1000
     retry_after_s: { min: 20, max: 60 }
 bindings:
   - match: { model: "*" }
@@ -224,8 +224,8 @@ This section is a host's own process. [Under a controller](#under-a-controller) 
 - **Pacing.** A turn books its request's part at once, and the tally counts the send behind it. So a report's room is never handed out twice, and no timer paces a release.
 - **Turn.** A turn is a decision, never a send. The host asks the engine again with the ticket, and the profile places the request or sheds it.
 - **A turn nobody takes up.** A turn has the bound a lease has for its dispatch, five seconds on main. Past it the ticket ends as abandoned, and its booking with it. A host that drops its wait gives the ticket up at once.
-- **Longest wait.** A ticket past `max_wait_ms` ends. Its host refuses the request, with a retry hint drawn from `retry_after_s` by the request's seed.
-- **Cap.** At `max_held` tickets a new request that would take a ticket is shed at once, a high band's too: `FlowLimit`, under the name `admission`. No held ticket is put out for it, and no shed reason is new.
+- **Longest wait.** A ticket past `queue_timeout_ms` ends. Its host refuses the request, with a retry hint drawn from `retry_after_s` by the request's seed.
+- **Cap.** At `queue_size` tickets a new request that would take a ticket is shed at once, a high band's too: `FlowLimit`, under the name `admission`. No held ticket is put out for it, and no shed reason is new.
 - **Workers that leave.** Tickets belong to an admission and a model, not to a set of workers. Replaced workers only move the sums. A pool left with no worker gives every ticket its turn at once, and each is shed with no endpoint.
 - **Shutdown.** A host closes the step as the first act of its shutdown. Every ticket ends at once, and the host refuses each request with the retry hint. Behind the close a request that would take a ticket is shed `PolicyDeclined` under the name `admission-closed`, with the retry hint.
 - **A request that had its turn** is not held again. A decision with `attempt` above zero passes the step, and so does a pair's decode decided again.
@@ -235,7 +235,7 @@ This section is a host's own process. [Under a controller](#under-a-controller) 
 | What the later spec does | What a waiting ticket does |
 |---|---|
 | It keeps the name, which still holds the ticket's band under `enforce`. Its lines may change. | It keeps its place. The later lines decide its turn. |
-| It changes `max_wait_ms`, `max_held` or `retry_after_s`. | It keeps the wait it was told, and the cap puts no ticket out. A refusal draws from the later range. |
+| It changes `queue_timeout_ms`, `queue_size` or `retry_after_s`. | It keeps the wait it was told, and the cap puts no ticket out. A refusal draws from the later range. |
 | It holds the band no more: by a changed range, `log-only` or `enabled: false`. | Its turn comes at once. So a push that ends a hold releases what it held. |
 | The name leaves, or no binding names it for the ticket's model. | Its turn comes at once. The later spec decides the request and does not hold it again. |
 
@@ -301,7 +301,7 @@ Three shed names become public constants among the names the engine keeps, as `b
 
 - The order holds inside one gateway. A low band can take its turn at one gateway while a higher band waits at another.
 - No gateway sees another's sends before the workers' next reports. Set `share` to one over the number of gateways, or together they can pass that many times the room.
-- Under `share`, a gateway with nothing held leaves its part unused. And `max_held` bounds each gateway, not the fleet.
+- Under `share`, a gateway with nothing held leaves its part unused. And `queue_size` bounds each gateway, not the fleet.
 
 ## The SMG gateway
 
@@ -322,7 +322,7 @@ Three shed names become public constants among the names the engine keeps, as `b
 
 - A tenant's charge falls in its request's route, ahead of its ticket. So the limiter bounds what a tenant sends, and the lines guard the pool.
 - Write a line that closes before the prefill slots are full. A request that waits for a slot stands in that gate's one queue, with every other band.
-- The start refuses a spec whose admissions' `max_held` sum is not under `--max-concurrent-requests`, where that bound is on.
+- The start refuses a spec whose admissions' `queue_size` sum is not under `--max-concurrent-requests`, where that bound is on.
 - On main the gateway states a band only where its priority scheduler is on. This design refuses a holding spec beside that scheduler, so it needs the band with the scheduler off.
 - The band is the class the `X-SMG-Priority` header names, by the scheduler's own classes and its bound for a tenant. Each is then read with the scheduler off, and the contract's "0 without a scheduler" changes.
 
@@ -380,10 +380,10 @@ Log lines come at an edge, and none at a request:
 | A gateway shuts down while it holds requests. | It closes the step first and refuses each request at once. The client retries elsewhere. |
 | The load feed stops. | No fresh report closes the gate, for the held bands alone. The step adds no feed of its own. `line_workers` at zero is the alarm. |
 | Workers are replaced under held requests. | Tickets belong to the admission and the model. An empty pool sheds them at once. One engine writes the series, by admission. |
-| A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `max_wait_ms` bounds the wait, and the counts by band show it. Ageing is a later option. |
+| A higher band keeps arriving, and the lowest never gets its turn. | Not answered by the order. `queue_timeout_ms` bounds the wait, and the counts by band show it. Ageing is a later option. |
 | Refused requests retry together. | Each refusal draws its retry hint from a range, by its request's seed. A client that ignores the hint is not held back by it. |
 | A held stream distorts first-token figures. | The wait has its own series. The gateway's first-token clock for a held request is a decision. |
-| Held requests fill a gateway. | Each takes a connection, memory and a permit. `max_held` bounds an admission's, and the start keeps their sum under the gateway's concurrency bound. |
+| Held requests fill a gateway. | Each takes a connection, memory and a permit. `queue_size` bounds an admission's, and the start keeps their sum under the gateway's concurrency bound. |
 | Work that nobody marked floods the pool. | Not answered. A request with no band is in band 0, and the default does not hold it. |
 | A line is set too low or too high. | Log-only comes first. `line_use_ratio` shows where the pool stands against the line. |
 | One request is larger than a line's whole limit. | It fits at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait too. |
@@ -392,7 +392,7 @@ Log lines come at an edge, and none at a request:
 | The controller is late, gone or replaced. | Only the controller places a held band. The gateway holds such a request and asks again. Other bands are placed as today. |
 | A turn is never taken up. | Its bound is a lease's dispatch deadline. Then the ticket ends and its booking is freed. |
 | A spec is pushed while tickets wait. | [A ticket's life](#a-tickets-life) says each case. A push that ends a hold releases what it held, at once. |
-| A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `max_wait_ms` under that proxy's idle time. |
+| A proxy ahead of the gateway ends an idle request. | It ends a held one too: no byte moves while a ticket waits. Keep `queue_timeout_ms` under that proxy's idle time. |
 
 ## Cost
 
@@ -426,14 +426,14 @@ The cells to count, head against parent:
 9. How a line avoids flapping. Recommended: the `reopen` mark, and no window.
 10. The order of release. Recommended: strict, bounded by the longest wait. Ageing later, on evidence.
 11. A full hold. Recommended: it refuses each new request that would take a ticket, and puts no ticket out.
-12. An admission's new fields: `mode`, `priority`, `lines`, `max_wait_ms`, `max_held`, `retry_after_s` and `share`. Recommended: as [The spec](#the-spec) lists them.
+12. An admission's new fields: `mode`, `priority`, `lines`, `queue_timeout_ms`, `queue_size`, `retry_after_s` and `share`. Recommended: as [The spec](#the-spec) lists them.
 13. Each default: `mode: log-only`, `priority: { max: -1 }`, `headroom: 0`, `reopen: 0.9` and `share: 1`. Recommended: these. The longest wait, the cap and the retry range have none: they are an operator's promises.
 14. The HTTP answer of a full hold and of a wait that ran out. Recommended: 429 with `Retry-After`, under two codes: `policy_hold_full` and `policy_hold_timeout`. The gateway's own queues answer 503 at a timeout.
 15. The answer to a held request at a shutdown, and to one refused behind the close. Main answers a request that waits at its drain's end 503, `server_shutting_down`. Recommended: that answer, sent at the close with `Retry-After`. A code of the hold's own gives one event two answers.
 16. The six series and the five log lines of [What an operator sees](#what-an-operator-sees), the series labelled by the admission's name. Recommended: all of them, the series read at a scrape. The shed's names `admission` and `admission-closed` are new too, wherever a shed's stage is counted: decision 24 has their cost.
 17. A `model` label on the two line gauges. Recommended: yes. Without it an admission of many models shows no one pool. The cost: the crate's first model label, and a series for each model.
 18. The start refuses a holding spec beside `--priority-scheduler-enabled`. Recommended: yes.
-19. The start refuses a spec whose admissions' `max_held` sum is not under `--max-concurrent-requests`. Recommended: yes.
+19. The start refuses a spec whose admissions' `queue_size` sum is not under `--max-concurrent-requests`. Recommended: yes.
 20. The time on a ticket leaves the gRPC routes' read of `--queue-timeout-secs`. Recommended: yes.
 21. The first-token clock of a held request. Recommended: it starts at the turn, and the wait has its own series.
 22. A new flag. Recommended: none. The spec switches the step.

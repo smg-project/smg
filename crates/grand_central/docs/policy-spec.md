@@ -260,8 +260,8 @@ An *admission* is a hold that bindings name. `admissions` lists up to 16 of them
 | `mode` | `log-only` judges and counts. `enforce` also holds. | `log-only` |
 | `priority` | The priority bands the admission may hold, from `min` to `max`. Write one bound or both. | `{ max: -1 }` |
 | `lines` | The pressure lines, from 1 to 4. | Required |
-| `max_wait_ms` | The longest a held request waits, from 1 to 3599999. | Required |
-| `max_held` | The most requests the admission holds in one host, from 1 to 65535. | Required |
+| `queue_timeout_ms` | The longest a held request waits, from 1 to 3599999. | Required |
+| `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required |
 | `share` | The part of a line's room one host may use: above 0, at most 1. | `1` |
 | `limits` | Reserved. A list with an entry is refused, and an empty list reads as left out. | Unset |
@@ -301,8 +301,8 @@ admissions:
     lines:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
-    max_wait_ms: 60000
-    max_held: 500
+    queue_timeout_ms: 60000
+    queue_size: 500
     retry_after_s: { min: 10, max: 30 }
 bindings:
   - match: { model: "*" }
@@ -330,8 +330,8 @@ admissions:
     lines:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
-    max_wait_ms: 60000
-    max_held: 500
+    queue_timeout_ms: 60000
+    queue_size: 500
     retry_after_s: { min: 10, max: 30 }
 bindings:
   - match: { model: "*" }
