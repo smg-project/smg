@@ -1595,7 +1595,9 @@ enum ApplyMode {
   APPLY_MODE_ENFORCE = 1;
   // The document serves no request: its profiles run as shadows beside the
   // bindings of the standing generation, in a new generation its controller
-  // composes of the two. Served under a spec store, as an enforce is. No
+  // composes of the two. Served under a spec store, as an enforce is, and
+  // under `source: file`, where the generation is written nowhere: the
+  // file's next document ends it, and so does a start of every replica. No
   // dry run of an audit is served.
   APPLY_MODE_AUDIT = 2;
   // Validate and report the needs diff; nothing persisted.
@@ -1740,9 +1742,10 @@ message ApplyRequest {
 }
 
 // Persisted first, then applied; under `source: file` every answer is
-// read_only: an enforce, an audit and a rollback carry the standing number
-// and digest and take nothing. Under a spec store an audit's number and
-// digest are those of the generation its controller composed. No mode sets
+// read_only: an enforce and a rollback carry the standing number and digest
+// and take nothing. An audit is taken under either source: its number and
+// digest are those of the generation its controller composed. Under
+// `source: file` that generation runs and is persisted nowhere. No mode sets
 // `audit_id`. A dry run answers OK whatever its verdict: accepted, with the
 // number the document would run under, which is not reserved, and its
 // digest; or not accepted, with the standing number and digest and one

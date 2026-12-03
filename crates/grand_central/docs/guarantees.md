@@ -281,14 +281,15 @@ A leader keeps its leases in memory, and no standby follows them. A replica that
 ### The three calls
 
 - `ApplyPolicySpec` requires a mode. Use `yaml` or `json` for the spec's format.
-- `DRY_RUN` on either source checks the candidate under that source's rules. `ENFORCE` and `AUDIT` write only under a store.
+- `DRY_RUN` on either source checks the candidate under that source's rules. `ENFORCE` writes only under a store. `AUDIT` runs under either source, and writes only under a store.
 - Both can take the current `expected_digest` as a guard.
 - A verdict can include before and after needs, or one issue with a field path when one applies.
 - `AUDIT` runs the spec it is handed as shadows of the standing one: see [An audit](#an-audit).
 - `GetPolicySpec` returns this replica's standing spec, or a generation by number if held. It returns `NOT_FOUND` when none is held.
 - A controller with no spec source and no spec held serves none of the three calls: each returns `UNIMPLEMENTED`. A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, the other two where it leads.
 - `RollbackPolicySpec` under a store reapplies a named retained generation using a new number. A rollback to the spec that stands changes nothing.
-- Enforce, audit and rollback under a file return `read_only` before the spec is validated.
+- Enforce and rollback under a file return `read_only` before the spec is validated. An audit there is taken: see [An audit under a file](#an-audit-under-a-file).
+- A replica built with no source takes no audit. `AUDIT` there returns `read_only` as `ENFORCE` does: it has no file whose next spec would end one.
 - Each dry-run and write queue has room for up to 32 waiting.
 - Both use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
 
@@ -305,14 +306,34 @@ A leader keeps its leases in memory, and no standby follows them. A replica that
 - The composed spec passes the validator as every spec does. What a shadow cannot do in a build, an audit cannot.
 - The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
 - `GetPolicySpec` answers those bytes with the mode `AUDIT`, under their own digest. They hold no comment and no layout of the standing spec's.
-- The status says `AUDIT` while the audit stands. An `ENFORCE` ends it. A second `AUDIT` replaces it and holds nothing of the first.
+- The status says `AUDIT` while the audit stands. Under a store an `ENFORCE` ends it. A second `AUDIT` replaces it and holds nothing of the first.
 - The same audit sent again changes nothing, whether its spec writes no `generation`, the standing one or the next.
-- A rollback to an audited generation runs it again as an audit. A start reads the mark off the newest file.
+- Under a store, a rollback to an audited generation runs it again as an audit, and a start reads the mark off the newest file.
 - No spec handed to a host's door writes a profile under `audit/`. A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
+- A spec store of an older build can hold a spec whose binding names a profile under `audit/` as its shadow. This build answers `AUDIT` for it until another spec is enforced, and the next audit replaces that shadow.
 - A gateway that follows is pushed the composed spec. One that refuses it keeps its spec, and the audit then runs at the controller alone.
 - An audit's agreement is read in the shadow counts, by the standing binding's place.
-- Not built: an audit under a file, so none on a controller with standbys, and a dry run of an audit. `DRY_RUN` checks a spec as an enforce's.
+- A request that names its profile under `override: allowed` is decided by the standing spec's profile of that name. An audit's shadow runs at the binding that names the profile for its own decisions.
+- Not built: a dry run of an audit. `DRY_RUN` checks a spec as an enforce's.
 - A pair's audit counts nothing through a served controller, which asks no pair side's shadow. Zeros there are no agreement.
+
+### An audit under a file
+
+- Under a file `AUDIT` is taken as under a store, and nothing is written. The composed spec enters as the next generation, in memory.
+- The answer is accepted, with the composed spec's number and digest. It reads `read_only`: the source takes no write.
+- The file then states the audit's base, and not what runs. `GetPolicySpec` answers what runs.
+- The audit takes the next number, which no line of the file states. A file that then states that number is refused as changed under its line.
+- A write of the file ends the audit: an `ENFORCE` and a rollback stay `read_only`. Write the next spec with no `generation` line, or with a number above the audit's.
+- Two moves of the file end an audit through a take-over: a changed spec, and a `generation` line above the audit's number.
+- The same bytes written again end it at the look of the replica that leads, where the file states no number. A standby holds that file as stood, so a take-over ahead of that look keeps the audit.
+- A take-over ends no audit. A standby follows the audit's generation and says `AUDIT`, one that starts beside it too.
+- A standby holds its own file as stood where the file is the audit's base, under no number or a lower one. Its take then reads no file.
+- The base is the file with its bindings as written. A file of one profile is the base with its one binding written out, and with none.
+- A standby says nothing of its file while an audit stands, as at any time. No status line, count or readiness word reads it.
+- A restart of every replica ends an audit: each starts from its file, and the audit is on no file.
+- The call is checked as under a store. A format nobody names returns `INVALID_ARGUMENT`, and a stale `expected_digest` returns `FAILED_PRECONDITION`.
+- A full write queue returns `RESOURCE_EXHAUSTED`, and a leader that holds no spec returns `NOT_FOUND`.
+- An audit whose replica stops leading under the call enters nothing, and the call answers `UNAVAILABLE`.
 
 ### In a host's process
 
