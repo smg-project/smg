@@ -3,6 +3,7 @@ use bytes::Bytes;
 use llm_multimodal::registry::{
     qwen3_asr::transcription::MAX_PROMPT_BYTES, transcription::FAMILIES,
 };
+use serde_json::Value;
 use tracing::Level;
 
 use super::*;
@@ -124,4 +125,51 @@ fn an_unsupported_language_is_one_warn_and_marked() {
             "unsupported transcription language".to_string()
         )]
     );
+}
+
+/// A family with an instruction sends it ahead of the audio in the user turn, with its
+/// template flags; a family without one sends the audio alone and no flags.
+#[test]
+fn an_instruction_goes_ahead_of_the_audio_with_the_template_flags() {
+    let mut body = TranscriptionRequest {
+        model: "local/nemotron-3.5-transcribe".to_string(),
+        ..Default::default()
+    };
+    body.prompt = Some("domain vocabulary".to_string());
+    body.language = Some("en".to_string());
+    let claimed = FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.is_identifier(&body.model))
+        .unwrap();
+
+    let chat = build_chat_request(&body, &wav_file(), claimed).unwrap();
+
+    assert!(!chat.continue_final_message);
+    assert_eq!(chat.messages.len(), 1);
+    match &chat.messages[0] {
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } => match parts.as_slice() {
+            [ContentPart::Text { text }, ContentPart::InputAudio { .. }] => {
+                assert!(text.starts_with("Audio transcription."), "{text}");
+            }
+            other => panic!("expected the instruction then the audio, got {other:?}"),
+        },
+        other => panic!("expected user message, got {other:?}"),
+    }
+    let flags = chat.chat_template_kwargs.unwrap();
+    assert_eq!(flags.len(), 1);
+    assert_eq!(flags["enable_thinking"], Value::Bool(false));
+
+    let chat = build_chat_request(&transcription_request(), &wav_file(), family()).unwrap();
+    match &chat.messages[0] {
+        ChatMessage::User {
+            content: MessageContent::Parts(parts),
+            ..
+        } => assert!(matches!(parts.as_slice(), [ContentPart::InputAudio { .. }])),
+        other => panic!("expected user message, got {other:?}"),
+    }
+    assert!(chat.chat_template_kwargs.is_none());
 }

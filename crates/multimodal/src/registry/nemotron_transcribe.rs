@@ -21,6 +21,103 @@ use crate::{
 const AUDIO: &str = "<|audio|>";
 const ARCHITECTURE: &str = "Nemotron3_5TranscribeForConditionalGeneration";
 
+pub(crate) mod transcription {
+    use crate::registry::transcription::{PromptTooLong, TranscriptionFamily, UnsupportedLanguage};
+
+    /// The instruction of the checkpoint's processor config. It asks for the
+    /// language as spoken, so the model reads neither a caller prompt nor a
+    /// requested language.
+    const INSTRUCTION: &str = "Audio transcription. Language: as spoken. \
+        Wording: verbatim, including fillers and repetitions. \
+        Formatting: punctuation and capitalization. Output: transcript only.";
+
+    /// Nemotron-3.5-Transcribe: the instruction, then the audio, in the user
+    /// turn, with thinking off; no system prompt and no continuation.
+    pub(crate) struct NemotronTranscribe;
+
+    impl TranscriptionFamily for NemotronTranscribe {
+        fn name(&self) -> &'static str {
+            "Nemotron-3.5-Transcribe"
+        }
+
+        fn is_identifier(&self, value: &str) -> bool {
+            let value = value.to_ascii_lowercase();
+            value.contains("nemotron-3.5-transcribe") || value.contains("nemotron3_5_transcribe")
+        }
+
+        fn sanitize_prompt(&self, _text: String) -> Result<String, PromptTooLong> {
+            Ok(String::new())
+        }
+
+        fn assistant_prefill(
+            &self,
+            _language: Option<&str>,
+        ) -> Result<Option<String>, UnsupportedLanguage> {
+            Ok(None)
+        }
+
+        fn parse_transcript(&self, raw: &str) -> String {
+            raw.to_string()
+        }
+
+        fn instruction(&self) -> Option<&'static str> {
+            Some(INSTRUCTION)
+        }
+
+        fn template_flags(&self) -> &'static [(&'static str, bool)] {
+            &[("enable_thinking", false)]
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::registry::transcription::FAMILIES;
+
+        fn family() -> &'static dyn TranscriptionFamily {
+            FAMILIES
+                .iter()
+                .copied()
+                .find(|family| family.name() == "Nemotron-3.5-Transcribe")
+                .unwrap()
+        }
+
+        #[test]
+        fn resolves_by_checkpoint_name_and_model_type() {
+            for value in [
+                "nvidia/Nemotron-3.5-Transcribe",
+                "/models/nemotron-3.5-transcribe",
+                "nemotron3_5_transcribe",
+            ] {
+                assert!(family().is_identifier(value), "{value}");
+            }
+            assert!(!family().is_identifier("Qwen/Qwen3-ASR-1.7B"));
+            assert!(!family().is_identifier("nemotron-omni"));
+        }
+
+        #[test]
+        fn sends_the_instruction_with_thinking_off() {
+            assert_eq!(family().instruction(), Some(INSTRUCTION));
+            assert_eq!(family().template_flags(), &[("enable_thinking", false)]);
+        }
+
+        #[test]
+        fn drops_the_caller_prompt_and_forces_no_language() {
+            let long = "a".repeat(64 * 1024);
+            assert_eq!(family().sanitize_prompt(long), Ok(String::new()));
+            for language in [None, Some("en"), Some("English"), Some("xx")] {
+                assert_eq!(family().assistant_prefill(language), Ok(None));
+            }
+        }
+
+        #[test]
+        fn keeps_the_raw_transcript() {
+            let raw = " Hello, world. ";
+            assert_eq!(family().parse_transcript(raw), raw);
+        }
+    }
+}
+
 pub(super) struct NemotronTranscribeSpec;
 
 impl NemotronTranscribeSpec {
