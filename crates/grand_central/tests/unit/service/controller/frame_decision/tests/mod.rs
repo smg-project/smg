@@ -13,6 +13,7 @@
 //! - `encode`: an encode request's frame;
 //! - `found`: a frame over workers a provider found;
 //! - `named`: a frame whose request names its worker;
+//! - `profiles`: a frame whose request names its profile;
 //! - `vetoes`: a veto where the worker list and the world disagree on a
 //!   worker's models;
 //! - `wildcard`: a frame that states the worker crate's wildcard for its
@@ -90,6 +91,7 @@ mod labelled;
 mod leaving;
 mod named;
 mod pair;
+mod profiles;
 mod sessions;
 mod single;
 mod vetoes;

@@ -770,9 +770,11 @@ impl StageRegistry {
     }
 
     /// The catalog of a host that hands the engine the profile a request
-    /// names. The host owes one thing for the word: it places a request
-    /// that names a profile with `InProcess::place_overriding`, and hands
-    /// that call the name.
+    /// names. The host owes one thing for the word: it hands the name to
+    /// the call that places the request. In its own process that call is
+    /// `InProcess::place_overriding`. Where it asks a controller, it is
+    /// `InProcess::place_asked_overriding`. A controller that serves keeps
+    /// the word by the name each frame states.
     ///
     /// The validator takes a binding that says `override: allowed` over
     /// this catalog. Over any other it refuses the word as not in this
@@ -879,10 +881,11 @@ impl StageRegistry {
 
     /// The catalog of a host that asks the engine by its placing calls
     /// alone: `InProcess::place`, `InProcess::place_by`,
-    /// `InProcess::place_overriding` and `InProcess::place_asked`, with
-    /// what their answers hand on. The host owes one thing for the word:
-    /// it asks the engine by no other road, and no maker of its own makes
-    /// a request (`RequestMaker`).
+    /// `InProcess::place_overriding`, `InProcess::place_asked` and
+    /// `InProcess::place_asked_overriding`, with what their answers hand
+    /// on. The host owes one thing for the word: it asks the engine by no
+    /// other road, and no maker of its own makes a request
+    /// (`RequestMaker`).
     ///
     /// The word is a sum. It says each word those calls keep with nothing
     /// more asked of their host, and today that is three:

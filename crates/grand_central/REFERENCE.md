@@ -221,10 +221,6 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
   [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
 
-- A request that names its profile (`override: allowed`) through an SMG gateway or the stock controller.
-  Neither hands the engine a name yet, and each refuses a document that writes the word.
-  A host that links the library hands one with `InProcess::place_overriding`.
-
 - A session id the engine issues (`issue_session_id`) through an SMG gateway or the stock controller.
   Neither hands an issued id on yet, and each refuses a document that writes the word.
   A host that links the library issues ids through `engine::IssuedSession`.

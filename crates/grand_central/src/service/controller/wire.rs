@@ -79,8 +79,9 @@ use crate::{
             RequestFacts, Session, WireModes, WorkerId,
         },
     },
-    service::proto::{
-        self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form,
+    service::{
+        proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
+        protocol::frame_ranges::named_profile,
     },
     store::{DecodeIssue, Hand, MemoryStore},
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
@@ -133,6 +134,10 @@ const DECODE_OF: u8 = 1 << 3;
 /// items (`DecideRequest.encode`), with a key or with none.
 const ITEMS: u8 = 1 << 4;
 
+/// The bit for a frame whose request names the profile that decides it
+/// (`DecideRequest.named_profile`).
+const PROFILE: u8 = 1 << 5;
+
 /// A `DecideRequest` the engine's record holds whole.
 #[derive(Debug)]
 pub(crate) struct Checked {
@@ -146,8 +151,8 @@ pub(crate) struct Checked {
     /// none.
     session_key: u64,
     /// What the frame says that few frames say, a bit a word ([`TEXT`],
-    /// [`AGAIN`], [`DECODE_LATER`], [`DECODE_OF`], [`ITEMS`]): `0` for a
-    /// frame that says none, so a decider reads them by one test.
+    /// [`AGAIN`], [`DECODE_LATER`], [`DECODE_OF`], [`ITEMS`], [`PROFILE`]):
+    /// `0` for a frame that says none, so a decider reads them by one test.
     rare: u8,
     /// The number the frame's request names its worker by
     /// (`DecideRequest.named_worker`), as it came; `None` for a frame that
@@ -163,6 +168,11 @@ pub(crate) struct Checked {
     /// every other frame. Boxed: every other frame's record grows by one
     /// pointer, and holds no room for a list few frames carry.
     items: Option<Box<Items>>,
+    /// The profile the frame's request names
+    /// (`DecideRequest.named_profile`), as its host read it from its
+    /// client: empty for a frame that names none, which holds no room for
+    /// it.
+    named_profile: Box<[u8]>,
 }
 
 /// An encode request's items as its frame carried them
@@ -221,11 +231,16 @@ impl Checked {
         } else {
             phase
         };
+        // A name is read on every frame, a decode call's too: its lease
+        // keeps none, so the call states its request's again.
+        named_profile(&request.named_profile)?;
+        let named_profile = request.named_profile.into_boxed_slice();
         let rare = (u8::from(text) * TEXT)
             | (u8::from(request.again) * AGAIN)
             | (u8::from(later) * DECODE_LATER)
             | (u8::from(decode_of != 0) * DECODE_OF)
-            | (u8::from(items.is_some()) * ITEMS);
+            | (u8::from(items.is_some()) * ITEMS)
+            | (u8::from(!named_profile.is_empty()) * PROFILE);
         Ok(Self {
             id: request.request_id,
             facts,
@@ -241,6 +256,7 @@ impl Checked {
             demands,
             decode_of,
             items,
+            named_profile,
         })
     }
 
@@ -312,6 +328,21 @@ impl Checked {
     /// text that was no number: it reaches no worker of any list.
     pub(crate) const fn named_worker(&self) -> Option<u32> {
         self.named
+    }
+
+    /// Whether the frame's request names the profile that decides it
+    /// (`DecideRequest.named_profile`): one of the words few frames say.
+    pub(crate) const fn names_profile(&self) -> bool {
+        self.rare & PROFILE != 0
+    }
+
+    /// The profile the frame's request names, as its host read it from its
+    /// client; empty for a frame that names none. The decision is made
+    /// under the document the engine holds for the name, where the binding
+    /// that takes the frame lets a request name its profile
+    /// ([`Loaded::naming`](crate::engine::in_process::Loaded::naming)).
+    pub(crate) fn named_profile(&self) -> &[u8] {
+        &self.named_profile
     }
 
     /// The request's hard demands as the frame states them

@@ -370,7 +370,7 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same seven words, over the
+    /// their host. Every controller says the same eight words, over the
     /// stock build's stages and over a host's own.
     ///
     /// It finds a pair's binding by its model alone, so the validator
@@ -407,6 +407,16 @@ impl Controller {
     /// It refuses one that states a routing key beside a match on such
     /// a fact too, by the key's path, with one key or with two.
     ///
+    /// It hands the engine the profile a request names, by its clients'
+    /// word: a decision takes the name its client's frame states
+    /// (`DecideRequest.named_profile`), on every frame it decides, a decode
+    /// call's too. A frame that states none names none, and so does every
+    /// frame of a client on a protocol older than the field: its requests
+    /// are decided by their bindings' own profiles. A host that follows a
+    /// controller and does not say the word on its own catalog refuses a
+    /// pushed spec that says `override: allowed`, by the field's path, and
+    /// keeps the document it ran.
+    ///
     /// Its load reports restate no admission's lines: its store runs the
     /// engine's upkeep and no task of the engine, which alone tells the
     /// lines a report. So the validator refuses through it an admission
@@ -430,6 +440,7 @@ impl Controller {
             .stating_priorities()
             .holding_labels()
             .keying_by_binding()
+            .naming_profiles()
             .following_first_decisions()
             .issuing_no_session_id()
             .without_restated_lines()

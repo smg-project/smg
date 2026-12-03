@@ -2882,19 +2882,40 @@ mod tests {
         );
         assert!(!logs.contain(LINE), "a step of the start said it");
         // A document the check refuses: the start ends by the refusal alone.
-        // The gateway hands the engine no profile a request names, so its
-        // check refuses a document that lets a request name one.
-        let mut overriding = document;
-        overriding.bindings[0].profile_override = Override::Allowed;
+        // Its first binding names a profile the document does not write.
+        let mut unwritten = document.clone();
+        unwritten.bindings[0].profile = Some("unwritten".to_owned());
         let refused = RouterConfig {
-            policy_spec: Some(overriding),
+            policy_spec: Some(unwritten),
             ..hashed.clone()
         };
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses a request that names its profile"
+            "the check refuses a binding whose profile is not written"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
+        // The gateway hands the engine the profile a request names, so its
+        // check takes a document that lets a request name one. A supplied
+        // document that differs from the settings' stands beside the
+        // default settings alone.
+        let stock = RouterConfig {
+            grand_central: true,
+            ..RouterConfig::default()
+        };
+        let mut overriding = stock
+            .policy_document_in_force()
+            .expect("the default settings' document");
+        overriding.bindings[0].profile_override = Override::Allowed;
+        let named = RouterConfig {
+            policy_spec: Some(overriding),
+            ..stock
+        };
+        let taken = step(&named);
+        assert!(
+            matches!(taken, Ok(Some(_))),
+            "the check takes a request that names its profile: {:?}",
+            taken.err()
+        );
 
         let context = AppContext::from_config(hashed, 30, None, None)
             .await

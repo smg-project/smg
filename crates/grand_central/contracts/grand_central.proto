@@ -766,8 +766,10 @@ message DecideRequest {
   // read under a binding that lets a request name its profile, and under
   // no other. A host states the field only on a session whose Welcome
   // chose protocol 3 or later: a controller of an older protocol reads no
-  // such field, and decides the request by its binding's profile. No build
-  // states or reads it yet.
+  // such field, and decides the request by its binding's profile. A name
+  // its binding cannot take declines the request under `profile-override`.
+  // A frame that asks a lease's decode side (decode_of) states the name
+  // again: a lease keeps none.
   bytes named_profile = 10;
   // The ticket this request holds, where an earlier answer queued it
   // (Queue.ticket in policy_plugin.proto): the frame asks that ticket's

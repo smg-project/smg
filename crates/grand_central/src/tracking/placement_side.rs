@@ -615,7 +615,8 @@ impl PlacementSide {
         let call = |of: &Of| match (self.side, of) {
             (Side::Decode, Of::Shared(pair)) => {
                 let mut pair = pair.lock();
-                DecodeAsked::of(pair.placement.held.guard_mut(), objects, request, wait)
+                let (named, held) = (pair.placement.named, pair.placement.held.guard_mut());
+                DecodeAsked::of(held, objects, request, wait, named)
             }
             _ => DecodeAsked::refused(objects, Some(DecodeRefused::NotChosen)),
         };

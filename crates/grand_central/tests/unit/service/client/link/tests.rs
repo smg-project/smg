@@ -749,6 +749,47 @@ async fn an_ask_whose_demand_is_out_of_range_or_unread_sends_nothing_and_the_lin
     }
 }
 
+/// The range of the profile a frame's request names is the controller's
+/// check's too: the link's door refuses a name over 256 bytes by its
+/// field, sends nothing, spends no credit and stands. A session on
+/// protocol 3 is sent a name as it is, the longest one too. A session on
+/// an older protocol, or one whose welcome states none, is sent the frame
+/// with no name: such a controller reads none, and decides the request by
+/// its binding's own profile.
+#[tokio::test]
+async fn an_ask_states_its_named_profile_to_a_session_that_reads_one() {
+    let naming = |id: u8, name: &[u8]| DecideRequest {
+        named_profile: name.to_vec(),
+        ..request(id)
+    };
+    let mut peer = Peer::speaking(1, 3);
+    let refused = peer.link.ask(naming(1, &[b'n'; 257]), WAIT).await;
+    assert!(
+        matches!(
+            refused,
+            Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                "named_profile"
+            )))
+        ),
+        "{refused:?}"
+    );
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+    assert!(peer.link.stands() && peer.link.ended().is_none());
+    // The window of one is whole: the longest name is sent.
+    let whole = naming(1, &[b'n'; 256]);
+    let mut asked = Box::pin(peer.link.ask(whole.clone(), WAIT));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(whole));
+
+    for protocol in [0, 1, 2] {
+        let mut peer = Peer::speaking(1, protocol);
+        let mut asked = Box::pin(peer.link.ask(naming(1, b"turns"), WAIT));
+        assert!(poll(asked.as_mut()).is_pending(), "protocol {protocol}");
+        let sent = within(peer.requests.next()).await;
+        assert_eq!(sent, Some(request(1)), "protocol {protocol}: no name");
+    }
+}
+
 /// An encode request's answer says where its items go beside its
 /// decision: the ask hands both, the encoders in their order, and an
 /// ask of any other request hands nothing beside its decision. Such an

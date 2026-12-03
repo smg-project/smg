@@ -871,6 +871,18 @@ The call takes no principal.
   Its frames state the key its kept spec reads, or none where that spec names no key source.
   The controller pins a frame by the key it states, under its own spec's rule, and pins none that states no key.
 
+- The profile a request names is the one its frame states (`DecideRequest.named_profile`), over a session of protocol 3.
+  Under a binding that says [`override: allowed`](policy-spec.md#a-request-that-names-its-profile), that profile decides the frame.
+
+- A locked binding ignores the name.
+  A name the binding cannot take is shed as declined, under `profile-override`.
+  A frame's name is 256 bytes at most.
+
+- A client of an older protocol states no name, and its requests go to their bindings' own profiles.
+
+- The controller pushes such a spec too.
+  A host whose catalog does not say `naming_profiles` refuses the push by `bindings[N].override`, and its own engine keeps the spec it ran before.
+
 **A request's end.**
 A `Completed` frame on `Session` ends the side of the lease it names.
 The controller also records it on the served worker's circuit breaker, under a lease on file and under a gateway's own id.
@@ -1381,11 +1393,13 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - Candidate positions stay with the controller.
 
 - A shed keeps its stage where that is one a demand sheds under: `wires`, `vision`, `references`, `pipeline`, `context-window` or `decoding`.
-  Any other stage reads `controller`, but for three names of the engine's own.
+  Any other stage reads `controller`, but for four names of the engine's own.
 
-- A shed keeps those three names too.
+- A shed keeps those four names too.
   `binding` is for a request that no binding takes, and `target-worker` for a request whose named worker cannot take it.
-  `decode-later` is for an encode request whose later decode is declined.
+
+- `decode-later` is for an encode request whose later decode is declined.
+  `profile-override` is for a request that names a profile its binding cannot take.
 
 - An answer the handle cannot read returns `DecisionUnavailable::Unsent` and the link releases its leases as late.
 
@@ -1549,6 +1563,15 @@ let placement = asked.place(&request)?;
 - Its decode call stands in two halves too.
   The next section has it.
 
+- A request that names its profile is asked with `InProcess::place_asked_overriding`, which takes the name.
+  `place_asked` is that call with an empty name.
+
+- The answer keeps the name.
+  Where the host's engine decides the request, it decides by the name, as `InProcess::place_overriding` does.
+
+- A name over 256 bytes crosses in no frame.
+  The host's engine decides that request.
+
 - An `Asked` that is dropped unplaced releases the answer's lease.
 
 ## Asking a pair's decode again under a controller
@@ -1580,6 +1603,9 @@ placement.decode_placed(asked, &request)?;
 
 - A session welcomed outside the range its hello offered is sent no decode call.
   The link reads the protocol of the session that takes the frame, as it queues it.
+
+- The frame states the profile the pair's request named, as the host's spec in force writes that name.
+  A lease keeps no name.
 
 **The second half.**
 

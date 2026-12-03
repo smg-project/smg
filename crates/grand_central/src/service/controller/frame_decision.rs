@@ -74,7 +74,7 @@ use std::{
     mem,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{atomic::Ordering, Arc},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, UNKNOWN_MODEL_ID};
@@ -91,7 +91,8 @@ use crate::{
     document::{spec::AppliedSpec, KeySources},
     engine::{
         decision::{
-            shed, Decision, DecodePlacing, Overlap, Pair, Pick, ShedReason, Target, TARGET_WORKER,
+            shed, Decision, DecodePlacing, Overlap, Pair, Pick, ShedReason, Target,
+            PROFILE_OVERRIDE, TARGET_WORKER,
         },
         decision_engine::{DecisionRefused, DecodeRefused},
         explain::shadow::Shadowed,
@@ -173,6 +174,81 @@ pub(crate) struct PairBooked {
     session: Session,
     decode_session: Session,
     tokens: u32,
+}
+
+/// The front and the document a frame is decided under: `world`'s own, and
+/// for a frame whose request names a profile
+/// (`DecideRequest.named_profile`), what the world's engine holds for that
+/// name under the binding that takes the frame ([`Loaded::naming`]), found
+/// at `phase`. A frame that names none pays one test of its rare words.
+///
+/// A pick made under a named profile's document is filed and told by the
+/// world's own ([`issue`]): the two hold the same stage objects, each
+/// profile at its own place, under one generation's number.
+///
+/// `None` where the frame's binding lets a request name its profile and
+/// cannot take the name: the frame is declined ([`declined`]).
+#[inline(always)]
+fn deciding<'w>(
+    world: &'w StoreSnapshot,
+    objects: &Objects<Members>,
+    frame: &Checked,
+    phase: Phase,
+    left: Duration,
+    lists: &mut Lists,
+) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec)> {
+    let front = world.front();
+    if !frame.names_profile() {
+        return Some((front, world.spec()));
+    }
+    named_front(front, objects, frame, phase, left, lists)
+}
+
+/// [`deciding`] for a frame that names a profile, out of line and cold: a
+/// frame that names none holds no part of it.
+///
+/// The frame's request is made here for one thing: the lookup of its
+/// binding where no one binding answers for its model, over no list.
+///
+/// Each list of the frame's model is read under the world's document
+/// first, so the value a list's cell took first stays that document's,
+/// where every frame that names no profile finds it at one compare. The
+/// call that takes a name does the same in a host's own process
+/// ([`InProcess::place_overriding`](crate::engine::InProcess::place_overriding)).
+#[cold]
+#[inline(never)]
+fn named_front<'w>(
+    front: Loaded<'w, 'w>,
+    objects: &Objects<Members>,
+    frame: &Checked,
+    phase: Phase,
+    left: Duration,
+    lists: &mut Lists,
+) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec)> {
+    let read = lists.of(frame);
+    let maker = FrameRequest::new(frame, &read, left, WorkerLists::None);
+    let named = front.naming(&maker, phase, frame.named_profile())?;
+    if let Some(generation) = generation_of(objects, frame.model()) {
+        for role in [Role::Single, Role::Prefill, Role::Decode, Role::Encode] {
+            front.members_of(objects.lent(&generation, role));
+        }
+    }
+    Some((named, named.deciding_spec()))
+}
+
+/// The decline of a frame that names a profile its binding cannot take: the
+/// request takes the profile it names or none, as in a host's own process,
+/// and its gateway reads the name it is declined under
+/// ([`PROFILE_OVERRIDE`]).
+#[cold]
+fn declined(frame: &Checked, world: &StoreSnapshot) -> Decision {
+    let (seed, generation) = (frame.seed(), world.spec().generation());
+    shed(
+        ShedReason::PolicyDeclined,
+        PROFILE_OVERRIDE,
+        seed,
+        generation,
+    )
 }
 
 /// The decision of a single request's frame, in the world of one load: the
@@ -279,8 +355,15 @@ fn decide_at(
         place,
         ..
     } = *taken;
-    let front = world.front();
-    let spec = world.spec();
+    let under = deciding(world, objects, frame, phase, left, &mut buffers.lists);
+    let Some((front, spec)) = under else {
+        let none = Booked {
+            session: Session::NONE,
+            tokens: 0,
+            said: None,
+        };
+        return Ok((declined(frame, world), none));
+    };
     let model = frame.model();
     // The depth is read once: the count of a list cut, the request made
     // and its entry in the replica's tree all read this one.
@@ -808,8 +891,18 @@ fn decide_sides(
         place,
         ..
     } = *taken;
-    let front = world.front();
-    let spec = world.spec();
+    // A pair's binding is found at its prefill, an encode request's too.
+    let lists = &mut buffers.lists;
+    let under = deciding(world, objects, frame, Phase::Prefill, left, lists);
+    let Some((front, spec)) = under else {
+        let none = PairBooked {
+            said: [None; 2],
+            session: Session::NONE,
+            decode_session: Session::NONE,
+            tokens: 0,
+        };
+        return Ok((declined(frame, world), none));
+    };
     let model = frame.model();
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
@@ -1593,8 +1686,15 @@ pub(crate) fn decide_decode(
         place,
         ..
     } = *taken;
-    let front = world.front();
-    let spec = world.spec();
+    // The call states its request's name again: its lease keeps none. The
+    // pair's binding is found at its prefill, as at its first frame. A
+    // name that binding cannot take declines the call, and the decode its
+    // first decision chose stands.
+    let lists = &mut buffers.lists;
+    let under = deciding(world, objects, frame, Phase::Prefill, left, lists);
+    let Some((front, spec)) = under else {
+        return Ok((declined(frame, world), (Session::NONE, 0)));
+    };
     let model = frame.model();
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
