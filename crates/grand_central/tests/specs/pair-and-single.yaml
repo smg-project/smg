@@ -1,0 +1,25 @@
+# One model served two ways: a prefill and decode pair, and a single worker
+# for a request that asks for neither phase.
+apiVersion: smg.policy/v1
+generation: 1
+profiles:
+  prefill:
+    filter: [healthy, not-overloaded, has-capacity, not-tried]
+    score: []
+    pick: round-robin
+  decode:
+    filter: [healthy, not-overloaded, has-room, not-tried]
+    score: []
+    pick: round-robin
+  single:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+plans:
+  pd-pair: { pairing: strict }
+bindings:
+  - match: { model: "*", phase: [prefill, decode] }
+    plan: pd-pair
+    profiles: { prefill: prefill, decode: decode }
+  - match: { model: "*" }
+    profile: single

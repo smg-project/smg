@@ -124,16 +124,18 @@ impl Shared {
         tokenizer_dir: Option<String>,
         warmup_nonce: Option<String>,
     ) -> Self {
+        let engine = EngineLink::default();
+        let loads = LoadTracker::new(engine.load_signal.clone());
         Self {
             kv_relay,
             tokenizer_dir,
-            engine: EngineLink::default(),
+            engine,
             metrics,
             registry: Arc::new(RequestRegistry::with_warmup_nonce(warmup_nonce)),
             serving: AtomicBool::new(true),
             started: Instant::now(),
             started_at: SystemTime::now(),
-            loads: LoadTracker::default(),
+            loads,
         }
     }
 

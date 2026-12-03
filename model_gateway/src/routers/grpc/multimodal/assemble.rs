@@ -22,6 +22,7 @@ use tracing::{info, warn};
 use super::{
     capability::ensure_backend_supports_modalities,
     log_mm_timing_enabled,
+    process::on_pool_unrecorded,
     serialize::{
         model_specific_to_tensor_bytes, recycle_encoder_input, serialize_encoder_input_owned,
         serialize_model_specific, serialize_tokenspeed_encoder_input,
@@ -279,6 +280,7 @@ pub(super) fn assemble_sglang_compact_batches(
     spec_name: &str,
     item_options: &[CompactItemOptions],
     max_artifact_bytes: usize,
+    admit_artifact: impl FnOnce(usize) -> Result<()>,
 ) -> Result<SglangCompactOutput> {
     anyhow::ensure!(
         matches!(dtype, "float32" | "bfloat16" | "float16"),
@@ -388,6 +390,7 @@ pub(super) fn assemble_sglang_compact_batches(
         "managed CPU artifact exceeds byte budget ({total_nbytes} > {max_artifact_bytes} bytes)"
     );
 
+    admit_artifact(total_nbytes)?;
     if total_nbytes >= EPD_SHM_MIN_BYTES && mm_shm_dev_writable() {
         match write_epd_shm_with(total_nbytes, |buf| {
             for (input, meta) in &prepared {
@@ -483,7 +486,7 @@ async fn spawn_tokenspeed_assembly(
     options: Vec<TokenSpeedAssemblyOptions>,
 ) -> Result<TokenSpeedMultimodalData> {
     let batches = intermediate.into_batches();
-    let pending = tokio::task::spawn_blocking(move || {
+    let pending = on_pool_unrecorded(move || {
         assemble_tokenspeed_batches_owned(batches, options).map(PendingTokenSpeedAssembly::new)
     })
     .await
@@ -493,8 +496,8 @@ async fn spawn_tokenspeed_assembly(
 
 /// Owns SHM-backed assembly output until the awaiting task accepts it.
 ///
-/// Dropping a `spawn_blocking` join handle does not cancel its task. If the
-/// request future is cancelled, Tokio drops the completed task output instead;
+/// Assembly a pool thread already took runs to its end when the request
+/// future is cancelled, and Tokio drops the completed task output instead;
 /// this guard unlinks any SHM files before that output is discarded.
 struct PendingTokenSpeedAssembly {
     data: Option<TokenSpeedMultimodalData>,
@@ -863,6 +866,8 @@ fn assemble_tokenspeed_with_options(
         ensure_structural_fallback_covers_features(intermediate, binding)?;
     }
     let mut items: Vec<TokenSpeedMultimodalItem> = Vec::with_capacity(item_count);
+    // The size list of a flat layout is read once for the whole batch.
+    let mut flat_spans = FlatItemSpans::default();
     for binding in ordered_bindings {
         let item_index = binding.item_index;
         let mm_placeholders = placeholders_for_binding(binding, true)
@@ -888,6 +893,7 @@ fn assemble_tokenspeed_with_options(
                 &intermediate.preprocessed,
                 &intermediate.field_layouts.encoder_input,
                 item_index,
+                &mut flat_spans,
             )
             .inspect_err(|_| cleanup_tokenspeed_items_encoder_shm(&items, None))?;
             serialize_tokenspeed_encoder_input(
@@ -906,6 +912,7 @@ fn assemble_tokenspeed_with_options(
             &intermediate.preprocessed.model_specific,
             &intermediate.field_layouts.model_specific,
             item_index,
+            &mut flat_spans,
         )
         .inspect_err(|_| cleanup_tokenspeed_items_encoder_shm(&items, Some(&encoder_input)))?;
         let model_specific_serialize_ms = model_specific_started.elapsed().as_secs_f64() * 1000.0;
@@ -1050,6 +1057,7 @@ fn take_whole_encoder_input(batch: &mut PrecomputedMultimodalIntermediate) -> Op
         &batch.preprocessed,
         &batch.field_layouts.encoder_input,
         item_index,
+        &mut FlatItemSpans::default(),
     )
     .ok()?;
     if whole.is_empty() || item.len() != whole.len() {
@@ -1280,26 +1288,28 @@ pub(crate) fn encode_routing_hashes(intermediate: &MultimodalIntermediate) -> Re
     Ok(into_prompt_order(hashes))
 }
 
-fn encoder_input_for_item<'a>(
+fn encoder_input_for_item<'a, 'k>(
     preprocessed: &'a PreprocessedEncoderInputs,
-    layout: &FieldLayout,
+    layout: &'k FieldLayout,
     item_index: usize,
+    flat_spans: &mut FlatItemSpans<'k>,
 ) -> Result<EncoderInputView<'a>> {
     let input = preprocessed.encoder_input.view();
     match layout {
         FieldLayout::Batched => input.slice_axis0(item_index, 1),
         FieldLayout::Flat { sizes_key } => {
-            let sizes = tensor_sizes_from_model_specific(&preprocessed.model_specific, sizes_key)?;
-            let (start, len) = item_span(&sizes, item_index)?;
+            let (start, len) =
+                flat_spans.span(&preprocessed.model_specific, sizes_key, item_index)?;
             input.slice_axis0(start, len)
         }
     }
 }
 
-fn serialize_model_specific_for_item(
+fn serialize_model_specific_for_item<'k>(
     model_specific: &HashMap<String, ModelSpecificValue>,
-    field_layouts: &HashMap<String, FieldLayout>,
+    field_layouts: &'k HashMap<String, FieldLayout>,
     item_index: usize,
+    flat_spans: &mut FlatItemSpans<'k>,
 ) -> Result<HashMap<String, TensorBytes>> {
     let mut serialized = HashMap::with_capacity(model_specific.len());
     for (key, value) in model_specific {
@@ -1308,8 +1318,7 @@ fn serialize_model_specific_for_item(
                 .slice_first_dim(item_index, 1)
                 .with_context(|| format!("failed to slice model_specific tensor {key}"))?,
             Some(FieldLayout::Flat { sizes_key }) => {
-                let sizes = tensor_sizes_from_model_specific(model_specific, sizes_key)?;
-                let (start, len) = item_span(&sizes, item_index)?;
+                let (start, len) = flat_spans.span(model_specific, sizes_key, item_index)?;
                 value
                     .slice_first_dim(start, len)
                     .with_context(|| format!("failed to slice flat model_specific tensor {key}"))?
@@ -1440,15 +1449,101 @@ fn tensor_sizes_from_model_specific(
         .with_context(|| format!("invalid flat sizes tensor {key}"))
 }
 
-fn item_span(sizes: &[usize], item_index: usize) -> Result<(usize, usize)> {
-    let len = *sizes
-        .get(item_index)
-        .ok_or_else(|| anyhow::anyhow!("missing flat size for item {item_index}"))?;
-    let start = sizes[..item_index]
-        .iter()
-        .try_fold(0usize, |acc, &size| acc.checked_add(size))
-        .ok_or_else(|| anyhow::anyhow!("flat size offset overflow"))?;
-    Ok((start, len))
+/// The item spans of the flat layouts of one batch.
+///
+/// A flat layout packs the rows of every item along the first axis, and the
+/// value under its sizes key lists how many rows each item holds. Each list is
+/// read when the first item asks for it and kept for the rest of the batch, so
+/// what one item pays to find its span does not grow with the item count. One
+/// of these serves one batch: every call names the same map.
+#[derive(Default)]
+struct FlatItemSpans<'k> {
+    /// The first two sizes keys the batch asked for, each with the row totals
+    /// of its list. No registered layout names more than two, so a batch
+    /// allocates nothing beside its lists.
+    kept: [Option<(&'k str, FlatRowTotals)>; 2],
+    /// Every further sizes key the batch asked for, with the row totals of
+    /// its list.
+    more: Vec<(&'k str, FlatRowTotals)>,
+}
+
+impl<'k> FlatItemSpans<'k> {
+    /// The first row and the row count of item `item_index` under `sizes_key`.
+    /// A list that cannot be read is not kept: the next ask reads it again.
+    fn span(
+        &mut self,
+        model_specific: &HashMap<String, ModelSpecificValue>,
+        sizes_key: &'k str,
+        item_index: usize,
+    ) -> Result<(usize, usize)> {
+        let kept = self
+            .kept
+            .iter()
+            .flatten()
+            .chain(&self.more)
+            .find(|(key, _)| *key == sizes_key);
+        if let Some((_, totals)) = kept {
+            return totals.span(item_index);
+        }
+        let totals =
+            FlatRowTotals::new(tensor_sizes_from_model_specific(model_specific, sizes_key)?);
+        let span = totals.span(item_index);
+        match self.kept.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some((sizes_key, totals)),
+            None => self.more.push((sizes_key, totals)),
+        }
+        span
+    }
+}
+
+/// A flat size list turned into running totals in place: entry `i` holds the
+/// rows of items `0..=i` for every `i < summed`. From `summed` on the entries
+/// keep the sizes as read, because the total up to there overflows `usize`.
+struct FlatRowTotals {
+    totals: Vec<usize>,
+    summed: usize,
+}
+
+impl FlatRowTotals {
+    fn new(mut sizes: Vec<usize>) -> Self {
+        let mut total = 0usize;
+        let mut summed = 0;
+        for size in &mut sizes {
+            let Some(next) = total.checked_add(*size) else {
+                break;
+            };
+            total = next;
+            *size = total;
+            summed += 1;
+        }
+        Self {
+            totals: sizes,
+            summed,
+        }
+    }
+
+    /// The first row and the row count of item `item_index`. An item is
+    /// refused only where the rows ahead of it overflow, so the item at
+    /// `summed` still gets its span.
+    fn span(&self, item_index: usize) -> Result<(usize, usize)> {
+        let entry = *self
+            .totals
+            .get(item_index)
+            .ok_or_else(|| anyhow::anyhow!("missing flat size for item {item_index}"))?;
+        let Some(previous) = item_index.checked_sub(1) else {
+            return Ok((0, entry));
+        };
+        let start = match self.totals.get(previous) {
+            Some(&total) if previous < self.summed => total,
+            _ => anyhow::bail!("flat size offset overflow"),
+        };
+        let len = if item_index < self.summed {
+            entry - start
+        } else {
+            entry
+        };
+        Ok((start, len))
+    }
 }
 
 fn hash_hex_strings<'a>(hashes: impl Iterator<Item = &'a str>) -> Vec<u8> {

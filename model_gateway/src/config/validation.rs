@@ -2065,6 +2065,57 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// The warning for the settings stated beside a controller's address
+    /// (`--grand-central-address`) that reach no followed worker, each by
+    /// its name in the configuration; `None` with no address, and where
+    /// each of them is as a configuration that states nothing has it. The
+    /// controller probes and polls the workers it tells, so this gateway's
+    /// health, load and overload settings act on none of them, nor do its
+    /// stall and stale bounds. Its wedge bound (`worker_wedge_secs`) is not
+    /// listed: the stages of a prefill and decode pair read it at each
+    /// request. The breaker's settings are not listed either: a followed
+    /// worker's breaker takes them, the off switch among them. A followed
+    /// worker is dialed with no client certificate of this gateway and is
+    /// sent no key of it. The certificate is listed, and the warning
+    /// says that it reaches no followed worker, never that it does nothing.
+    /// The key (`api_key`) is not listed: it guards this gateway's own
+    /// routes too, so a gateway that keeps its routes behind a key would be
+    /// warned at every start. The warning's last sentence says both facts
+    /// wherever a listed setting is named. A setting that starts to reach a
+    /// followed worker leaves this list. Pure over the configuration so the
+    /// rule is testable; start-up logs it with the configuration's other
+    /// warnings.
+    pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
+        // The name of each listed field that `$said` holds otherwise than
+        // `$stock` does, in the order of the list.
+        macro_rules! stated {
+            ($said:ident, $stock:ident: $($($field:ident).+)*) => {
+                [$(($said.$($field).+ != $stock.$($field).+).then_some(stringify!($($field).+))),*]
+            };
+        }
+        config.grand_central_address.as_ref()?;
+        let stock = RouterConfig::default();
+        let stated = stated!(config, stock:
+            health_check.failure_threshold health_check.success_threshold health_check.timeout_secs
+            health_check.check_interval_secs health_check.endpoint health_check.disable_health_check
+            health_check.remove_unhealthy_workers health_check.drain_settle_secs
+            load_monitor_interval_secs load_monitor_interval_ms disable_load_monitoring
+            engine_metrics worker_stall_secs worker_stale_secs
+            worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
+            worker_overload_shed client_identity
+        );
+        let stated: Vec<&str> = stated.into_iter().flatten().collect();
+        (!stated.is_empty()).then(|| {
+            format!(
+                "under grand_central_address (--grand-central-address) these settings reach no \
+                 followed worker: {}. The controller probes and polls its workers. A followed \
+                 worker is dialed with no client certificate (--client-cert-path) and no key \
+                 (--api-key) of this gateway; the key still guards the gateway's own routes",
+                stated.join(", ")
+            )
+        })
+    }
+
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_policy_document(config)?;
         Self::validate_grand_central_address(config)?;

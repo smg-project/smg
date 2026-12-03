@@ -35,12 +35,12 @@ use common::{free_port, generate};
 
 /// Serve one canned worker of `role` on a free port, as worker 0 of its
 /// process (its gRPC port is the base port, so its bootstrap port is the
-/// base bootstrap port): the gateway's client and the worker's name.
-async fn start(
+/// base bootstrap port): the worker's port and its task.
+async fn serve(
     role: Role,
     bootstrap_base_port: Option<u16>,
     pairing_protocol: Option<&str>,
-) -> anyhow::Result<(TokenSpeedSchedulerClient, String)> {
+) -> anyhow::Result<(u16, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind a free port")?;
@@ -57,14 +57,78 @@ async fn start(
     };
     #[expect(
         clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
+        reason = "the test reads the end of the task or leaves it to the test process"
     )]
-    let _server = tokio::spawn(serve_with_listener(Arc::new(cfg), listener));
-    let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
+    let server = tokio::spawn(serve_with_listener(Arc::new(cfg), listener));
+    Ok((port, server))
+}
+
+/// The gateway's client of the worker on `port`.
+async fn connect(port: u16) -> anyhow::Result<TokenSpeedSchedulerClient> {
+    TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
         .await
         .map_err(anyhow::Error::from_boxed)
-        .context("connect to the mock worker")?;
-    Ok((client, format!("grpc:{port}")))
+        .context("connect to the mock worker")
+}
+
+/// The gateway's client of a worker by `serve` that binds no bootstrap port,
+/// and the worker's name.
+async fn start(
+    role: Role,
+    pairing_protocol: Option<&str>,
+) -> anyhow::Result<(TokenSpeedSchedulerClient, String)> {
+    let (port, _) = serve(role, None, pairing_protocol).await?;
+    Ok((connect(port).await?, format!("grpc:{port}")))
+}
+
+const BOOTSTRAP_PORT_DRAWS: usize = 3;
+
+/// What `start` gives on a bootstrap port that `draw` drew, and that port.
+/// Nothing holds a port between its draw and the worker's bind: where another
+/// socket takes it meanwhile the worker stops at its bind and `start` gives
+/// nothing, so the start is tried on a newly drawn port, on
+/// `BOOTSTRAP_PORT_DRAWS` ports at most. An error of a start is handed up.
+async fn on_a_bootstrap_port<T, Fut>(
+    mut draw: impl FnMut() -> anyhow::Result<u16>,
+    start: impl Fn(u16) -> Fut,
+) -> anyhow::Result<(u16, T)>
+where
+    Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
+{
+    for _ in 0..BOOTSTRAP_PORT_DRAWS {
+        let port = draw()?;
+        if let Some(started) = start(port).await? {
+            return Ok((port, started));
+        }
+    }
+    anyhow::bail!("the worker stopped on each of {BOOTSTRAP_PORT_DRAWS} drawn bootstrap ports")
+}
+
+/// What the end of a worker's task says of its start: nothing started where
+/// the worker returned, and a panic is handed up. A worker returns where it
+/// could not bind a port, and for other reasons of its own as well (a script
+/// that does not load, a capture file that does not open): it names the
+/// cause in its error log alone, so every such return reads the same here.
+/// A start asks it ahead of an answer it got: a stopped worker gave its port
+/// back, and another worker may answer there.
+async fn stopped<T>(server: tokio::task::JoinHandle<()>) -> anyhow::Result<Option<T>> {
+    server.await.context("the worker's task")?;
+    Ok(None)
+}
+
+/// The server info of a prefill worker by `serve` on `bootstrap_port`, or
+/// nothing where the worker stopped before it answered.
+async fn start_answering(bootstrap_port: u16) -> anyhow::Result<Option<ts::GetServerInfoResponse>> {
+    let (port, server) = serve(Role::Prefill, Some(bootstrap_port), None).await?;
+    let info = async {
+        let client = connect(port).await?;
+        client.get_server_info().await.context("server info")
+    }
+    .await;
+    if server.is_finished() {
+        return stopped(server).await;
+    }
+    info.map(Some)
 }
 
 fn request(id: &str, input_ids: &[u32], stream: bool) -> ts::GenerateRequest {
@@ -155,9 +219,7 @@ fn server_arg(info: &ts::GetServerInfoResponse, key: &str) -> Option<String> {
 
 #[tokio::test]
 async fn a_prefill_worker_answers_the_prompt_side_alone_and_leaves_the_script_to_decode() {
-    let (client, name) = start(Role::Prefill, None, None)
-        .await
-        .expect("the worker starts");
+    let (client, name) = start(Role::Prefill, None).await.expect("the worker starts");
     // The answer a test states is the decode side's: a prefill worker given
     // it keeps it where it is.
     let scripted = script::Answer::parse(&json!({"output_ids": [7, 8, 9]})).expect("an answer");
@@ -211,7 +273,7 @@ async fn a_prefill_worker_answers_ahead_of_the_stall_its_scripted_line_states() 
     // a third of it at most.
     let bound = Duration::from_secs(20);
 
-    let (client, name) = start(Role::Prefill, None, None)
+    let (client, name) = start(Role::Prefill, None)
         .await
         .expect("the gRPC worker starts");
     let stalled = script::Answer::parse(&json!({"output_ids": [7, 8, 9], "stall_ms": 60_000}))
@@ -244,14 +306,10 @@ async fn a_prefill_worker_answers_ahead_of_the_stall_its_scripted_line_states() 
         "the stalled line is not taken: {state}"
     );
 
-    let bootstrap_port = free_port().expect("a free port");
-    let (http_client, base, http_name) = start_http(Config {
-        role: Some(Role::Prefill),
-        bootstrap_base_port: Some(bootstrap_port),
-        ..Config::default()
-    })
-    .await
-    .expect("the HTTP worker starts");
+    let (bootstrap_port, (http_client, base, http_name)) =
+        on_a_bootstrap_port(free_port, start_http_prefill)
+            .await
+            .expect("the HTTP worker starts");
     let stalled = script::Answer::parse(&json!({"output_text": "apricot", "stall_ms": 60_000}))
         .expect("an answer");
     script::enqueue(&http_name, vec![stalled]).expect("a known worker");
@@ -281,8 +339,7 @@ async fn a_prefill_worker_answers_ahead_of_the_stall_its_scripted_line_states() 
 
 #[tokio::test]
 async fn a_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
-    let bootstrap_port = free_port().expect("a free port");
-    let (client, _) = start(Role::Prefill, Some(bootstrap_port), None)
+    let (bootstrap_port, info) = on_a_bootstrap_port(free_port, start_answering)
         .await
         .expect("the worker starts");
 
@@ -297,7 +354,6 @@ async fn a_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
         "the port says nothing and closes"
     );
 
-    let info = client.get_server_info().await.expect("server info");
     assert_eq!(
         server_arg(&info, "disaggregation_mode").as_deref(),
         Some("prefill")
@@ -311,6 +367,31 @@ async fn a_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
         None,
         "no protocol named, none advertised"
     );
+}
+
+/// A bootstrap port another socket took between its draw and the worker's
+/// bind: the worker stops at its bind on either wire, and the start is tried
+/// on a newly drawn port.
+#[tokio::test]
+async fn a_start_on_a_taken_bootstrap_port_draws_a_new_port() {
+    let holder = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port to hold");
+    let taken = holder.local_addr().expect("the held address").port();
+    let taken_first = || {
+        let mut first = Some(taken);
+        move || first.take().map_or_else(free_port, Ok)
+    };
+
+    let (port, _) = on_a_bootstrap_port(taken_first(), start_answering)
+        .await
+        .expect("the worker starts");
+    assert_ne!(port, taken, "the gRPC worker serves on a port it bound");
+
+    let (port, _) = on_a_bootstrap_port(taken_first(), start_http_prefill)
+        .await
+        .expect("the HTTP worker starts");
+    assert_ne!(port, taken, "the HTTP worker serves on a port it bound");
 }
 
 /// A canned worker of `role` on `port` as worker 0 of its process, with the
@@ -427,7 +508,7 @@ async fn stops_on_a_handed_listener(
 
 #[tokio::test]
 async fn a_decode_worker_generates_as_a_regular_worker_and_advertises_its_role() {
-    let (client, _) = start(Role::Decode, None, Some("kv-v2"))
+    let (client, _) = start(Role::Decode, Some("kv-v2"))
         .await
         .expect("the worker starts");
 
@@ -857,8 +938,11 @@ async fn running_reqs(
 
 /// Serve one HTTP worker of `cfg`'s role on a free port, as worker 0 of its
 /// process (its port is the base port, so its bootstrap port is the base
-/// bootstrap port): the tests' client, the worker's base URL and its name.
-async fn start_http(cfg: Config) -> anyhow::Result<(reqwest::Client, String, String)> {
+/// bootstrap port): the tests' client, the worker's base URL and its name, or
+/// nothing where the worker stopped before it served.
+async fn start_http_or_stopped(
+    cfg: Config,
+) -> anyhow::Result<Option<(reqwest::Client, String, String)>> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .context("bind a free port")?;
@@ -872,17 +956,47 @@ async fn start_http(cfg: Config) -> anyhow::Result<(reqwest::Client, String, Str
     };
     #[expect(
         clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
+        reason = "the test reads the end of the task or leaves it to the test process"
     )]
-    let _server = tokio::spawn(http::serve_with_listener(Arc::new(cfg), listener));
+    let server = tokio::spawn(http::serve_with_listener(Arc::new(cfg), listener));
     let client = common::http_client();
     let base = format!("http://127.0.0.1:{port}");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while client.get(format!("{base}/health")).send().await.is_err() {
-        assert!(Instant::now() < deadline, "the HTTP worker did not come up");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    Ok((client, base, format!("http:{port}")))
+    let up = async {
+        loop {
+            let answered = client.get(format!("{base}/health")).send().await.is_ok();
+            if server.is_finished() {
+                return stopped(server).await;
+            }
+            if answered {
+                return Ok(Some(()));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let up = tokio::time::timeout(Duration::from_secs(10), up)
+        .await
+        .context("the HTTP worker did not come up")??;
+    Ok(up.map(|()| (client, base, format!("http:{port}"))))
+}
+
+/// An HTTP worker by `start_http_or_stopped` that serves.
+async fn start_http(cfg: Config) -> anyhow::Result<(reqwest::Client, String, String)> {
+    start_http_or_stopped(cfg)
+        .await?
+        .context("the HTTP worker stopped before it served")
+}
+
+/// An HTTP prefill worker on `bootstrap_port`, or nothing where it stopped
+/// before it served.
+async fn start_http_prefill(
+    bootstrap_port: u16,
+) -> anyhow::Result<Option<(reqwest::Client, String, String)>> {
+    start_http_or_stopped(Config {
+        role: Some(Role::Prefill),
+        bootstrap_base_port: Some(bootstrap_port),
+        ..Config::default()
+    })
+    .await
 }
 
 /// A realistic HTTP prefill worker on a free port and the admin API beside
@@ -962,14 +1076,9 @@ async fn http_running_reqs(client: &reqwest::Client, base: &str) -> anyhow::Resu
 
 #[tokio::test]
 async fn an_http_prefill_worker_binds_its_bootstrap_port_and_advertises_its_role() {
-    let bootstrap_port = free_port().expect("a free port");
-    let (client, base, name) = start_http(Config {
-        role: Some(Role::Prefill),
-        bootstrap_base_port: Some(bootstrap_port),
-        ..Config::default()
-    })
-    .await
-    .expect("the HTTP worker starts");
+    let (bootstrap_port, (client, base, name)) = on_a_bootstrap_port(free_port, start_http_prefill)
+        .await
+        .expect("the HTTP worker starts");
 
     // The gateway's probe: a connection the port accepts, then closes.
     let mut probe = TcpStream::connect(("127.0.0.1", bootstrap_port))
@@ -1331,7 +1440,7 @@ async fn a_canned_encode_worker_reports_its_held_request_as_running() {
 #[tokio::test]
 async fn a_disaggregated_worker_refuses_a_request_without_its_rendezvous() {
     for role in [Role::Prefill, Role::Decode] {
-        let (client, _) = start(role, None, None).await.expect("the worker starts");
+        let (client, _) = start(role, None).await.expect("the worker starts");
         // No rendezvous: the request would pair nowhere, as the engines'
         // disaggregated servers answer, and the refusal names the field.
         let refused = client
@@ -2140,9 +2249,7 @@ async fn a_realistic_tokenspeed_encode_worker_takes_the_fault_hooks() {
 
 #[tokio::test]
 async fn a_tokenspeed_prefill_worker_checks_the_rooms_of_its_media_items() {
-    let (client, _name) = start(Role::Prefill, None, None)
-        .await
-        .expect("the worker starts");
+    let (client, _name) = start(Role::Prefill, None).await.expect("the worker starts");
     let room = |item_index: u32, bootstrap_room: i64| ts::EncodeItemBootstrapInfo {
         item_index,
         bootstrap_host: "127.0.0.1".to_string(),

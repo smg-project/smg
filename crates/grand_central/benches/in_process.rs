@@ -27,7 +27,11 @@
 //! publishes once. `--overloaded 1` puts every worker over its
 //! overload threshold, so the list admits no worker, and gives each worker
 //! requests in flight: its place plus one, the middle worker none, so the
-//! rule for such a list has loads to steer by. `--refused limit` puts every
+//! rule for such a list has loads to steer by. `--unready N` takes the
+//! list's last `N` workers out of service: the list then holds a worker
+//! that publishes a veto, so it does not rest, and a decision reads every
+//! worker it asks about. A single request's cell alone takes the switch,
+//! and a run under an `N` over 0 says `N` on its row. `--refused limit` puts every
 //! prefill of a pair's cell at its host's admission limit, and `--refused
 //! partners` takes its every decode out of service: each decision is then
 //! refused, and a turn refused that way counts. `--refused overload` puts
@@ -48,14 +52,21 @@
 //! under a document that names one. `--canary N` names a copy of the
 //! cell's profile as its binding's canary, for `N` in a hundred of the
 //! cell's requests: no request of the cell is then answered by one pick.
+//! Under a pair's cell the canary names a copy of each side's profile.
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
-//! those workers, and none is answered by one pick. `0`, the default,
-//! lists none, and a run under an `N` over 0 says `N` on its row. A single
-//! request's cell alone takes the switch. `--labels-at K` has the
+//! those workers. Under the cells `round_robin`, `random` and
+//! `passthrough` one pick among them answers a plain request of the
+//! placing call (`--entry place`). Under any other cell, and by the
+//! host's own entry, the request is made. `0`, the
+//! default, lists none, and a run under an `N` over 0 says `N` on its
+//! row. A single request's cell and a pair's take the switch: on a pair's
+//! cell the first worker of each `N` of each of its two lists carries the
+//! label, and each side is held to those. `--labels-at K` has the
 //! document's binding at `K`, counted from 0, list that label in the place
 //! of the cell's own: the cell's requests are then held to no label, under
-//! a document that holds one. Under `--other-models 1` the binding at 0 is
+//! a document that holds one. A single request's cell alone takes that
+//! switch. Under `--other-models 1` the binding at 0 is
 //! the other model's. In the cell `power_of_two_by_size` the binding at 1
 //! is the one behind the binding that asks a prompt's size: a turn could
 //! take it, and none does.
@@ -81,10 +92,11 @@
 //! hold each request to the first runtime, and state two runtimes where
 //! the run names no count: half the list then takes the request, and
 //! under `--runtimes 1` the whole list does.
-//! The cell named `round_robin_retry` states each request's second attempt
-//! and the worker its first went to, one of the list's by the turn. No such
+//! The cells named `..._retry` state each request's second attempt and the
+//! worker its first went to, one of the list's by the turn. No such
 //! request is plain: each is made and decided among the workers it has not
-//! tried.
+//! tried. `power_of_two_retry_beside_rotation` decides that retry under a
+//! document that also binds another model to a profile of the rotation.
 //! `--engines 2` builds a second engine under the cell's document, and each
 //! turn asks it one word of that document ahead of its decision: a caller's
 //! thread then asks two engines by turns, and reads each one's document
@@ -205,7 +217,7 @@ use smg_worker::{
     identity::basic::Worker,
     load::state::{one_rank_load, TestFeed},
     test_support::ready_worker,
-    worker::WorkerLoadResponse,
+    worker::{WorkerLoadResponse, WorkerStatus},
 };
 // The allocator a gateway's binary registers, on the targets it registers
 // it, with its calls counted: what a decision costs depends on it.
@@ -382,6 +394,19 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "cache_aware_held_tempered",
         document: || affinity_with("temperature", 0.3),
+        behind: indexed::holds,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        stores: conversations::held,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
+    // The `cache_aware_held` cell under the uncached credit. A turn's pick
+    // states what its worker holds of the prompt, and the profile's count
+    // of sends takes the turn's dispatch at what is left to prefill.
+    Cell {
+        name: "cache_aware_held_credited",
+        document: credited,
         behind: indexed::holds,
         caller: Some(conversations::caller),
         fits: conversations::fits,
@@ -738,6 +763,15 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The pick of two's pair behind a binding that asks a prompt's size:
+    // each turn's pair is asked by its draws under the binding its request
+    // takes, past the one that asks.
+    Cell {
+        name: "pair_power_of_two_by_size",
+        document: || pair_by_size("power_of_two"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "pair_power_of_two_requests",
         document: pair_two_by_requests,
@@ -782,10 +816,52 @@ const CELLS: &[Cell] = &[
         request: pair::request,
         ..Cell::PLAIN
     },
+    // The round-robin pair behind a pair's binding of another model, whose
+    // prefill profile reads each worker's load. No binding asks a fact of
+    // the request: each pair rests by the word of its model's binding. It
+    // pays what a document one profile of which reads the load asks of
+    // every pair, and `pair_round_robin_past_least_load` is counted
+    // against it.
+    Cell {
+        name: "pair_round_robin_beside_least_load",
+        document: pair_beside_least_load,
+        request: pair::request,
+        ..Cell::PLAIN
+    },
+    // The round-robin pair behind a binding that asks a prompt's size: each
+    // turn's pair is decided whole under the binding its request takes.
+    Cell {
+        name: "pair_round_robin_by_size",
+        document: || pair_by_size("round_robin"),
+        request: pair::request,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "pair_round_robin_later",
         document: || pair::of("round_robin"),
         request: pair::later,
+        ..Cell::PLAIN
+    },
+    // The same pair with its decode decided again behind the prefill's
+    // dispatch: that call finds the binding its request takes too, and runs
+    // the one decode profile the model's pair bindings name.
+    Cell {
+        name: "pair_round_robin_later_by_size",
+        document: || pair_by_size("round_robin"),
+        request: pair::later,
+        ..Cell::PLAIN
+    },
+    // The round-robin pair behind a binding that asks a prompt's size for a
+    // prefill profile that reads each worker's load. The two bindings
+    // differ in whether their pair's rows stand with no read of a worker
+    // object, and each pair rests by the word of the binding its request
+    // takes: no turn's pair reads a worker object. Counted against
+    // `pair_round_robin_beside_least_load`, the same two profiles under no
+    // match, and `pair_round_robin_by_size`, whose two bindings both stand.
+    Cell {
+        name: "pair_round_robin_past_least_load",
+        document: pair_past_least_load,
+        request: pair::request,
         ..Cell::PLAIN
     },
     // A pair under the document of three sides, its encode side under the
@@ -853,6 +929,23 @@ const CELLS: &[Cell] = &[
     Cell {
         name: "power_of_two_requests",
         document: two_by_requests,
+        ..Cell::PLAIN
+    },
+    // The `power_of_two` cell's request at its second attempt: what a
+    // retry costs under a picker other than the rotation.
+    Cell {
+        name: "power_of_two_retry",
+        document: || preset("power_of_two"),
+        request: retried,
+        ..Cell::PLAIN
+    },
+    // The same retry under a document that also holds a profile of the
+    // rotation, bound to another model: a retry leaves a first attempt's
+    // road under a document of rotations alone, and under no such one.
+    Cell {
+        name: "power_of_two_retry_beside_rotation",
+        document: two_beside_rotation,
+        request: retried,
         ..Cell::PLAIN
     },
     Cell {
@@ -996,6 +1089,68 @@ fn drawn_by_size() -> PolicySpec {
     document
 }
 
+/// The document of the three cells named `pair_..._by_size`: the pair
+/// document of the preset `name` behind a binding that takes the model's
+/// prompts of a million tokens and more for a second prefill profile, a
+/// copy of the preset's. No turn of a cell is that long: the preset's own
+/// binding takes each pair, past the one that asks. Both bindings name the
+/// preset's decode profile.
+fn pair_by_size(name: &str) -> PolicySpec {
+    let mut document = pair::of(name);
+    let prefill = document.profiles.get("prefill").cloned();
+    let prefill = prefill.expect("the pair's prefill profile");
+    document.profiles.insert("long".to_owned(), prefill);
+    let mut long = document.bindings[0].clone();
+    long.profiles
+        .insert("prefill".to_owned(), "long".to_owned());
+    long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
+    document.bindings.insert(0, long);
+    document
+}
+
+/// The `pair_round_robin_past_least_load` cell's document: the round-robin
+/// pair document behind a binding that takes the model's prompts of a
+/// million tokens and more for the prefill profile of the `least_load`
+/// pair, whose scorer reads each worker's load. No turn of the cell is that
+/// long: the round-robin binding takes each pair, past the one that asks.
+fn pair_past_least_load() -> PolicySpec {
+    let mut document = pair_by_size("round_robin");
+    let scored = pair::of("least_load").profiles.remove("prefill");
+    let scored = scored.expect("the pair's prefill profile");
+    document.profiles.insert("long".to_owned(), scored);
+    document
+}
+
+/// The `pair_round_robin_beside_least_load` cell's document: that of
+/// `pair_round_robin_past_least_load` with its first binding asking nothing
+/// and naming another model. No turn of the cell is that model's: the
+/// round-robin binding takes each pair by its model alone.
+fn pair_beside_least_load() -> PolicySpec {
+    let mut document = pair_past_least_load();
+    let other = &mut document.bindings[0].matcher;
+    other.prompt_tokens = None;
+    "another-model".clone_into(&mut other.model);
+    document
+}
+
+/// The `power_of_two_retry_beside_rotation` cell's document: the
+/// `power_of_two` preset behind a binding of another model under a profile
+/// of the rotation. No turn of the cell names that model: the preset's own
+/// binding takes each. A retry is decided out of line under a document of
+/// rotations alone: under this one it runs the code a first attempt runs,
+/// and the cell holds it to that.
+fn two_beside_rotation() -> PolicySpec {
+    let mut document = preset("power_of_two");
+    let turns = r#"{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}"#;
+    let turns = serde_json::from_str(turns).expect("a profile");
+    document.profiles.insert("turns".to_owned(), turns);
+    let mut other = document.bindings[0].clone();
+    other.profile = Some("turns".to_owned());
+    "another-model".clone_into(&mut other.matcher.model);
+    document.bindings.insert(0, other);
+    document
+}
+
 /// The pair document of a round-robin prefill beside the hash ring's
 /// decode: the decode's side alone reads a request's target source.
 fn ring_decode() -> PolicySpec {
@@ -1084,6 +1239,22 @@ fn accounted() -> PolicySpec {
     let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
     assert_eq!(*slot, plain, "the preset's second scorer");
     *slot = stage(r#"{"prefix-affinity":{"weight":4,"accounting_ttl_ms":60000}}"#);
+    document
+}
+
+/// The `cache_aware_held_credited` cell's document: the `cache_aware`
+/// preset whose `prefix-affinity` stage writes the uncached credit.
+fn credited() -> PolicySpec {
+    let mut document = preset("cache_aware");
+    let profile = document.profiles.get_mut("cache_aware");
+    let profile = profile.expect("the preset's profile");
+    let stage = |text: &str| -> ScoreSpec { serde_json::from_str(text).expect("a scorer") };
+    // The slot holds the preset's own stage to the letter before the word
+    // joins it: a preset that moves or turns it stops the cell.
+    let slot = &mut profile.score[1];
+    let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
+    assert_eq!(*slot, plain, "the preset's second scorer");
+    *slot = stage(r#"{"prefix-affinity":{"weight":4,"spill":{"uncached_credit":true}}}"#);
     document
 }
 
@@ -1351,6 +1522,9 @@ struct Run {
     /// reads it.
     refused: pair::Refused,
     shadow: Shadowed,
+    /// How many workers at the end of the list are out of service; `0`
+    /// leaves every worker ready, and the list at rest.
+    unready: usize,
     /// Whether a thread of its own turns the engine's task behind its first
     /// step.
     upkeep_thread: bool,
@@ -1382,6 +1556,7 @@ fn run() -> Run {
         publish_ms: 0,
         refused: pair::Refused::No,
         shadow: Shadowed::No,
+        unready: 0,
         upkeep_thread: true,
         workers: 64,
     };
@@ -1426,6 +1601,7 @@ fn run() -> Run {
                     other => panic!("no shadow {other}"),
                 };
             }
+            "--unready" => run.unready = number() as usize,
             "--upkeep-thread" => run.upkeep_thread = number() != 0,
             "--workers" => run.workers = number() as usize,
             other => panic!("no switch {other}"),
@@ -1656,6 +1832,12 @@ fn main() {
         run.lists == 1 || !by_its_file,
         "--lists 2 on a single request's cell alone"
     );
+    // `--unready` is a single request's cell's too: those files make
+    // their own lists.
+    assert!(
+        run.unready == 0 || !by_its_file,
+        "--unready on a single request's cell alone"
+    );
     // A pair's cell hands two lists and an encode request's three: such a
     // run is its file's. A pair's cell alone runs refused, short of a
     // room or in two partner classes.
@@ -1694,6 +1876,11 @@ fn main() {
         })
         .collect();
     lend(&workers);
+    // The list's last workers out of service: each publishes a veto, and
+    // the list does not rest.
+    for worker in workers.iter().rev().take(run.unready) {
+        worker.set_status(WorkerStatus::NotReady);
+    }
     if run.overloaded {
         for (at, worker) in workers.iter().enumerate() {
             worker.set_overloaded(true);
@@ -2009,6 +2196,11 @@ fn measure(
     // two decisions.
     if run.lists > 1 {
         print!(" lists={}", run.lists);
+    }
+    // A run over a list some of whose workers are out of service says how
+    // many: its decisions are of a list that does not rest.
+    if run.unready > 0 {
+        print!(" unready={}", run.unready);
     }
     // The words a file of its own adds, then the cell's, and the line's end.
     print!("{}", place::word());

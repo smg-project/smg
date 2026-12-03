@@ -356,6 +356,10 @@ pub(crate) struct Lag {
     /// `0` before any, and once this replica has led since or its lease
     /// has named another leader's term.
     frame: AtomicU64,
+    /// The frame the last forget took, in the same word; `0` before any.
+    /// The sync reads no such frame. Its one reader is the seed of this
+    /// replica's probes at a take ([`Self::heard`]).
+    left: AtomicU64,
     /// Whether the serve runs a standby that writes this lag.
     follows: AtomicBool,
     /// How many times the standby asked its leader to be restored.
@@ -375,6 +379,7 @@ impl Lag {
             origin: Instant::now(),
             within,
             frame: AtomicU64::new(0),
+            left: AtomicU64::new(0),
             follows: AtomicBool::new(false),
             asked: AtomicU64::new(0),
             turns: watch::Sender::new(0),
@@ -404,6 +409,24 @@ impl Lag {
             None => Lapse::Never,
         };
         Some((age, lapse))
+    }
+
+    /// When this replica last heard a leader at its head: the instant of
+    /// the last frame there, whether its sync stands or a forget took it
+    /// ([`LagWriter::forget`]). `None` before any such frame.
+    ///
+    /// The seed of this replica's probes reads it at a take
+    /// ([`Prober`](super::worker_objects::Prober)). That take's own forget
+    /// runs in the standby's task, ahead of the seed or behind it. So the
+    /// forget keeps the instant it takes, and the seed reads it in either
+    /// order.
+    pub(crate) fn heard(&self) -> Option<Instant> {
+        let frame = match self.frame.load(Ordering::Acquire) {
+            0 => self.left.load(Ordering::Relaxed),
+            frame => frame,
+        };
+        let frame = frame.checked_sub(1)?;
+        Some(self.origin + Duration::from_micros(frame))
     }
 
     /// How many times this replica asked to be restored since its start.
@@ -444,8 +467,15 @@ impl LagWriter {
     /// one. The standby loop's call once this replica has held the lease,
     /// and once its lease names another leader's term: a frame it applied
     /// before says nothing of the leader it follows next.
+    ///
+    /// The instant it takes is kept for [`Lag::heard`], and written there
+    /// first: a reader between the two writes finds it in one word or the
+    /// other. This writer is the lag's one, so no frame comes between them.
     pub(crate) fn forget(&self) {
-        if self.lag.frame.swap(0, Ordering::Relaxed) != 0 {
+        let frame = self.lag.frame.load(Ordering::Relaxed);
+        if frame != 0 {
+            self.lag.left.store(frame, Ordering::Relaxed);
+            self.lag.frame.store(0, Ordering::Release);
             self.lag.turns.send_modify(|turns| *turns += 1);
         }
     }

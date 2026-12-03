@@ -2,8 +2,10 @@
 //! read by a pattern after the opener and held while it is undecided, up to the table's hold
 //! cap; an answer that repeats the opener and never writes a header allocates in proportion
 //! to the bytes fed, where every opener handing back all the bytes its header held, to be
-//! copied and read again by the next one, cost the cap's bytes for each opener. A separate
-//! executable, so it can declare the counting allocator the pin needs.
+//! copied and read again by the next one, cost the cap's bytes for each opener. And the matcher
+//! of a header asks the allocator as often whatever the length of its program, where a program
+//! written into room that grew asked again each time it outgrew it. A separate executable, so it
+//! can declare the counting allocator the pins need.
 
 #![expect(
     unsafe_code,
@@ -16,7 +18,11 @@ use std::{
     sync::Arc,
 };
 
-use symphony::{formats::Table, Declared, Engine, Event, Events, Input, Parser};
+use symphony::{
+    formats::Table,
+    shape::{Atom, Class, Matcher, Pattern, Slot, Verdict},
+    Declared, Engine, Event, Events, Input, Parser,
+};
 
 struct Counting;
 
@@ -25,10 +31,13 @@ thread_local! {
     /// beside it. A constant without a destructor, so the count is reached from the allocator
     /// without one.
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+    /// The times the thread asked the allocator for room, new or grown.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn count(bytes: usize) {
     ALLOCATED.with(|count| count.set(count.get() + bytes));
+    ASKED.with(|count| count.set(count.get() + 1));
 }
 
 unsafe impl GlobalAlloc for Counting {
@@ -129,5 +138,51 @@ fn an_opener_repeated_with_no_header_allocates_in_proportion_to_the_bytes_fed() 
                 "{table}, whole {whole}: no call starts without its header"
             );
         }
+    }
+}
+
+/// The letters a header begins with, an atom each, before the tool's name: the instructions of
+/// its program grow with them, and nothing else of the header does.
+const LETTERS: [usize; 3] = [8, 64, 512];
+
+/// The times the allocator is asked while the matcher of a header that begins with `letters`
+/// letters is built and reads that header whole.
+fn asked(letters: usize) -> usize {
+    let word = Class::new([('a', 'z'), ('_', '_')], false);
+    let name = Atom::Run {
+        class: word.clone(),
+        min: 1,
+        max: None,
+        greedy: true,
+        capture: Some(Slot::Name),
+    };
+    let header = Pattern(
+        (0..letters)
+            .map(|_| Atom::Lit("x".into()))
+            .chain([name, Atom::Lit(":".into())])
+            .collect(),
+    );
+    let text = format!("{}get_weather:", "x".repeat(letters));
+    let before = ASKED.with(Cell::get);
+    let mut matcher = Matcher::new(&header, &[], &word, None);
+    let verdict = matcher.feed(&text);
+    let asked = ASKED.with(Cell::get) - before;
+    assert!(
+        matches!(verdict, Verdict::Matched(_)),
+        "a header of {letters} letters is read: {verdict:?}"
+    );
+    asked
+}
+
+#[test]
+fn a_header_of_a_longer_program_asks_the_allocator_as_often() {
+    let [short, longer @ ..] = LETTERS;
+    let once = asked(short);
+    for letters in longer {
+        assert_eq!(
+            asked(letters),
+            once,
+            "a header of {letters} letters asks as often as one of {short}"
+        );
     }
 }

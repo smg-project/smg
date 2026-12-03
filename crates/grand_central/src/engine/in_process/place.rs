@@ -411,6 +411,11 @@ pub struct PlaceRequest<'a> {
     pub explain_id_header: Option<&'a str>,
     /// The tenant the request is of.
     pub tenant: Option<&'a str>,
+    /// The fingerprint of the request's tenant
+    /// ([`fingerprint`](crate::engine::fingerprint) of its id), for a host
+    /// that hands the engine no text of the tenant. Zero states none, and
+    /// `tenant` wins where both are stated.
+    pub tenant_hash: u64,
     /// The request's priority band.
     pub priority: i32,
     /// Whether the answer is streamed.
@@ -474,7 +479,19 @@ pub struct PlaceRequest<'a> {
     /// this call, and its count of session keys is read as the worker
     /// states it. Where a stage reads the count of the request's key on a
     /// worker, that decode is read with one of the key's requests less
-    /// too. A caller that states nothing here is read as it counts:
+    /// too, where the call reads the key the first decision read: the
+    /// caller's guard counts the request under that key. A caller whose
+    /// guard counts under another key, as under its route's own where the
+    /// first decision named none, hands that guard to the answer's call:
+    /// the key is then the guard's
+    /// ([`Placed::decode_again`](crate::tracking::Placed::decode_again)).
+    /// A call that reads
+    /// another key takes the request off no count of it, and names that
+    /// key for the caller's guard
+    /// ([`Placement::decode_again_keyed`](crate::tracking::Placement::decode_again_keyed)).
+    /// The caller puts its guard under that key, raised before the count
+    /// of the key it held is lowered, where the decode stands and where it
+    /// moved. A caller that states nothing here is read as it counts:
     /// a request it counted on that decode stands among that decode's
     /// requests. A first decision reads nothing here.
     pub counted_on_decode: bool,
@@ -554,7 +571,7 @@ pub struct PlaceRequest<'a> {
     /// under the crate's own `round-robin`: each of them is read once,
     /// and no whole decision is made for it. A retry, a request that
     /// states a demand, and every such request under a host's own picker
-    /// is decided whole among them. Where it takes every
+    /// are decided whole among them. Where it takes every
     /// worker, the request takes its list's turn, and the rule is asked
     /// of the list a second time behind a first decision none of whose
     /// picks can be sent to. Where it takes none, the request is shed
@@ -565,6 +582,30 @@ pub struct PlaceRequest<'a> {
     /// budget ([`Self::budget_micros`]). A request of a model whose first
     /// binding asks a fact of the request is not held so, whatever its
     /// picker: its rule is asked of its picks.
+    ///
+    /// Under a pair's binding either of whose two pickers takes turns,
+    /// the rule of a pair or of an encode request that names no worker
+    /// is asked of both of the pair's lists ahead of the call's first
+    /// decision. It is asked of every prefill and then of every decode,
+    /// among the places the caller states for each, ready or not, and of
+    /// each pick's two workers behind that. A list of which it refuses a
+    /// worker and takes another is decided among the workers it takes, at
+    /// every decision of the call: the request's turn of that list goes
+    /// among them. A list of which it refuses no worker takes the turn a
+    /// request with no rule takes. Where it takes a worker of each list,
+    /// a first decision that sheds the request or says its wait answers
+    /// the call: it judged the rule's workers alone, and the rule is
+    /// asked no second time. Behind a first decision none of whose picks
+    /// can be sent to, the rule is asked a second time, of the workers it
+    /// took.
+    /// Where it takes no worker of a list, or no prefill that pairs with
+    /// a decode, nothing is held and no request is shed ahead: the first
+    /// decision is made over the lists whole, and the rule is asked of
+    /// both lists again behind it. That first decision takes no turn of
+    /// a list: under the crate's own `round-robin` its picks turn a
+    /// rotation of such requests' own. The time those calls take is
+    /// counted in no budget: each decision of a pair's call is given the
+    /// request's whole budget.
     ///
     /// For a single request that names its
     /// worker ([`InProcess::place`]) it is asked ahead of the call's
@@ -583,7 +624,11 @@ pub struct PlaceRequest<'a> {
     /// thresholds, the prefills that pass every veto but the overload one
     /// are asked so too, an available one a second time. Where a prefill
     /// opens the pair, the rule is then asked of every prefill at the
-    /// places the caller states, ready or not.
+    /// places the caller states, ready or not. Where the rule alone
+    /// leaves a pair no prefill to count, or none that opens it, the
+    /// first decision of its call takes no turn of a list either. A
+    /// decision behind it is made among the rule's workers: where it
+    /// places the pair, it takes the turn any decision takes.
     ///
     /// Where a pair's decode is decided again on its decode side
     /// ([`PlacementSide::decode_again`](crate::tracking::PlacementSide::decode_again)),
@@ -604,13 +649,18 @@ pub struct PlaceRequest<'a> {
     /// For an encode request the rule is its pair's: it is asked of the
     /// pair's two workers and of the pair's two lists, and of no encoder.
     pub admits: Option<WorkerRule<'a>>,
+    /// The ticket the request waited on, where an admission held it
+    /// ([`Unplaced::Held`]) and its turn came ([`InProcess::turn`]): the
+    /// request is placed again by the same call, with its ticket. `None`
+    /// for a request no admission held. No build reads it yet.
+    pub ticket: Option<Ticket>,
 }
 
 impl<'a> PlaceRequest<'a> {
     /// A first attempt for `model` over `lists` that states no other fact:
     /// no prompt, no header, no id, no tenant, no media, no demand, no
     /// encode item, nothing tried, no budget, no second ask of a decode, no
-    /// count on a decode, no ring and no rule of its route.
+    /// count on a decode, no ring, no rule of its route and no ticket.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -622,6 +672,7 @@ impl<'a> PlaceRequest<'a> {
             explain_id: None,
             explain_id_header: None,
             tenant: None,
+            tenant_hash: 0,
             priority: 0,
             streaming: false,
             max_output_tokens: 0,
@@ -635,6 +686,7 @@ impl<'a> PlaceRequest<'a> {
             counted_on_decode: false,
             ring: None,
             admits: None,
+            ticket: None,
         }
     }
 
@@ -1144,7 +1196,9 @@ impl<'r, 'a> Made<'r, 'a> {
         RequestFacts {
             model: request.model,
             phase: request.phase(),
-            tenant: request.tenant.map_or(Identity::NONE, Identity::plain),
+            tenant: request
+                .tenant
+                .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
             priority: request.priority,
             headers: self.shown_unkeyed(spec),
             prompt_tokens: prompt_tokens_of(prompt.tokens),
@@ -1631,7 +1685,9 @@ fn plain_of(
 /// ([`Made::bare`]: its tokens, and its text's bytes where it states
 /// none), and `now` on the engine's clock, the instant such a lease is
 /// issued at: a count of sends is so handed what the lease's dispatch
-/// would hand it. It reads the request and nothing of its making: the walk
+/// would hand it. A lease of the request made would state the same two:
+/// its facts take the size from the prompt and the instant from the
+/// decision. It reads the request and nothing of its making: the walk
 /// asks it while the call's record of its misses is lent. Out of line, in
 /// one call: the ask of a request whose placement owes no send keeps its
 /// body.
@@ -1698,7 +1754,11 @@ impl RequestMaker for Made<'_, '_> {
             // states the seed of a request that carries no block too.
             namespace_seed: request.prompt.seeds.partition,
             phase: request.phase(),
-            tenant: request.tenant.map_or(Identity::NONE, Identity::plain),
+            // The text where the host hands it, else the fingerprint it
+            // states: zero is the absent key's.
+            tenant: request
+                .tenant
+                .map_or_else(|| Identity::hashed(request.tenant_hash), Identity::plain),
             priority: request.priority,
             streaming: request.streaming,
             max_output_tokens: request.max_output_tokens,
@@ -2090,6 +2150,44 @@ impl<G: Generation> Asked<'_, G> {
     }
 }
 
+/// A held request's place in its admission's order. The engine issues it
+/// with [`Unplaced::Held`], and its host hands it back: to wait for its
+/// turn ([`InProcess::turn`]), to place the request at that turn
+/// ([`PlaceRequest::ticket`]), or to give it up ([`InProcess::give_up`]).
+/// The engine alone makes one: a host copies, compares and reads the one
+/// it was handed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Ticket {
+    /// The ticket's number in its engine: no two tickets a process issues
+    /// bear one number.
+    pub id: u64,
+    /// The longest wait left to the ticket when it was issued, in
+    /// microseconds.
+    pub max_wait_micros: u32,
+}
+
+/// How a ticket's wait ended ([`InProcess::turn`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Turn {
+    /// The ticket's turn came: its host places the request again, with
+    /// the ticket.
+    Now,
+    /// The ticket's longest wait passed. Its host refuses the request,
+    /// with the retry hint.
+    Waited {
+        /// The seconds after which a retry may find room.
+        retry_after_secs: u16,
+    },
+    /// The step was closed, at the host's shutdown. The host refuses the
+    /// request, with the retry hint.
+    Closed {
+        /// The seconds after which a retry may find room.
+        retry_after_secs: u16,
+    },
+}
+
 /// Why a request has no worker. The engine says why, and its caller answers
 /// its client by it: a status and its words are the caller's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2164,6 +2262,13 @@ pub enum Unplaced {
     /// The engine queued the request. A caller that holds no request
     /// answers as for overloaded workers.
     Queued,
+    /// An admission of the spec in force holds the request, on the ticket
+    /// it carries. A host that said it holds requests
+    /// ([`StageRegistry::holding_requests`](crate::stages::StageRegistry::holding_requests))
+    /// keeps the request and its connection, waits for the ticket's turn
+    /// ([`InProcess::turn`]) and places the request again with the ticket
+    /// ([`PlaceRequest::ticket`]). No build answers this yet.
+    Held(Ticket),
     /// The caller's admission limit alone left a pair's request no prefill
     /// ([`PairAdmission::has_capacity`](crate::engine::PairAdmission::has_capacity)):
     /// a prefill with an open partner stands but for its limit, and no
@@ -2325,13 +2430,17 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 /// leased, and never of one that is: a leased walk pays nothing for it. A
 /// walk that takes no target owes none: nothing was sent.
 ///
+/// The decision is read in the room its call keeps it in. A walk writes it
+/// nowhere but into a lease's guard: the placement's, or the one a
+/// decision given up is released through.
+///
 /// # Errors
 ///
 /// The decision's shed or its queue ([`picked`]).
 #[inline]
 pub(super) fn walk<'a>(
     engine: Loaded<'static, '_>,
-    decided: DecideOutcome,
+    decided: &DecideOutcome,
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
@@ -2358,7 +2467,7 @@ pub(super) fn walk<'a>(
 )]
 pub(super) fn walk_naming_side<'a>(
     engine: Loaded<'static, '_>,
-    decided: DecideOutcome,
+    decided: &DecideOutcome,
     later: bool,
     now: Instant,
     missed: &mut Vec<WorkerId>,
@@ -2421,12 +2530,12 @@ pub(super) fn walk_naming_side<'a>(
 /// release hear it. A decision that is not leased owes nothing.
 pub(super) fn give_up(
     engine: &'static InProcess,
-    decided: DecideOutcome,
+    decided: &DecideOutcome,
     later: bool,
     now: Instant,
 ) {
     if decided.lease.is_some() {
-        DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, now)
+        DecisionGuard::holding(engine, GatewayId::LOCAL, decided.copied(), later, now)
             .released(ReleaseReason::CommitFailed, now);
     }
 }
@@ -2526,12 +2635,23 @@ const fn shed_under_admits() -> Unplaced {
 /// under a document that keeps a sample or takes a word on a lease, whose
 /// record of the pick stands, and for a call that holds places already. In
 /// line: a pick refused under another picker pays this test and no call.
+///
+/// A pick among the workers that carry a binding's labels is not asked
+/// on: the walk reads the list in its order and no label, so it would
+/// pass on to a worker the labels leave out. The call goes on as before
+/// for it, held to the rule's workers, and its next decision meets them
+/// with the labels. A model's pick is such a pick where the binding that
+/// takes its requests lists a label
+/// ([`Engine::holds_labels_for`](crate::engine::framework::Engine::holds_labels_for)),
+/// one read under a document that lists none.
 #[inline]
-fn asks_on(engine: Loaded<'static, '_>, pick: AlonePick, call: &Call) -> bool {
+fn asks_on(engine: Loaded<'static, '_>, model: &str, pick: AlonePick, call: &Call) -> bool {
     let document = engine.document;
-    document.spec.engine().picks_in_order(pick.profile)
+    let rules = document.spec.engine();
+    rules.picks_in_order(pick.profile)
         && !document.leases_or_samples
         && call.admitted.is_none()
+        && !rules.holds_labels_for(model, Phase::Single)
 }
 
 /// Behind a pick its route's rule refused ([`ask`]), where the rule is
@@ -2629,24 +2749,59 @@ fn hold_ahead(
     call: &mut Call,
     rotation: bool,
 ) -> Result<(), Unplaced> {
-    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
-    let mut asked = (0..).zip(&list.workers[..]);
-    // The first place the rule refuses: every place ahead of it is one
-    // the rule took.
-    let Some((refused, _)) = asked.by_ref().find(|(_, worker)| !takes(worker)) else {
+    let Some(places) = taken_ahead(request, list, None) else {
         return Ok(());
     };
-    // One worker is refused: the list less that one holds every place the
-    // rule can take, so no place kept grows it.
-    let mut places = Vec::with_capacity(list.workers.len() - 1);
-    places.extend(0..refused);
-    places.extend(asked.filter_map(|(place, worker)| takes(worker).then_some(place)));
     if places.is_empty() {
         return taken_by_none(engine, request, list);
     }
     call.admitted = Some(places);
     call.held_by_rotation = rotation;
     Ok(())
+}
+
+/// The places of `list` whose worker `request`'s rule takes, where the
+/// rule refuses a worker: the one read of a list ahead of a call's first
+/// ask, for a single request ([`hold_ahead`]) and for each of a pair's two
+/// lists ([`pair::Ahead`]). The rule is asked among the places `stated`
+/// for the list, in their order, and of every place for `None`: of each
+/// worker once, ready or not. `None` where it refuses none of them:
+/// nothing is allocated, and the list stands as it is lent. The places it
+/// takes are else kept in a list of their own, sized once for the places
+/// asked less the one refused and filled as the rule answers, and a list
+/// of no place says a rule that takes none. A stated place past the
+/// list's end names no worker: the rule is not asked of it, and it is no
+/// place the rule takes, as behind a first decision ([`hold_to_rule`]).
+///
+/// Inlined into each caller: a single request's hold then runs the scan
+/// as its own lines, with no stated place to test.
+#[inline(always)]
+fn taken_ahead(
+    request: &PlaceRequest<'_>,
+    list: LentList<'_>,
+    stated: Option<&[u32]>,
+) -> Option<Vec<u32>> {
+    let takes = |worker: &Arc<dyn Worker>| admitted(request, worker.as_ref());
+    let Some(stated) = stated else {
+        let mut asked = (0..).zip(&list.workers[..]);
+        // The first place the rule refuses: every place ahead of it is
+        // one the rule took.
+        let (refused, _) = asked.by_ref().find(|(_, worker)| !takes(worker))?;
+        // One worker is refused: the list less that one holds every place
+        // the rule can take, so no place kept grows it.
+        let mut places = Vec::with_capacity(list.workers.len() - 1);
+        places.extend(0..refused);
+        places.extend(asked.filter_map(|(place, worker)| takes(worker).then_some(place)));
+        return Some(places);
+    };
+    let takes = |place: &&u32| list.workers.get(**place as usize).is_some_and(takes);
+    let mut asked = stated.iter();
+    let refused = asked.by_ref().position(|place| !takes(&place))?;
+    // The same bound over the places stated: one of them is refused.
+    let mut places = Vec::with_capacity(stated.len() - 1);
+    places.extend(stated.iter().take(refused));
+    places.extend(asked.filter(takes));
+    Some(places)
 }
 
 /// The answer of [`hold_ahead`] for a request whose rule takes no worker
@@ -2712,14 +2867,15 @@ fn taken_by_none(
 /// it names ([`Call::alone`]).
 const ASKS: usize = 3;
 
-/// The workers of its pair a call is held to, at the places its request's
-/// number reached ([`target::pair`], and an encode request's pair by
-/// [`target::encode`]).
+/// The workers of its pair a call is held to ahead of its first ask: at
+/// the places its request's number reached ([`target::pair`], and an
+/// encode request's pair by [`target::encode`]), or the workers its
+/// route's rule takes of both lists ([`pair::Ahead`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Named {
-    /// Neither worker: the call of a request that names no worker, of a
-    /// single request, and of a pair that names its decode alone
-    /// ([`Call::named_decode`]).
+    /// Neither worker: the call of a request that names no worker and is
+    /// held to none by its rule, of a single request, and of a pair that
+    /// names its decode alone ([`Call::named_decode`]).
     #[default]
     Neither,
     /// Its prefill alone: the decode is each decision's pick. The pair is
@@ -2736,6 +2892,15 @@ enum Named {
     /// behind an encoder alone ([`Call::past_encoder`]), held to the same
     /// two workers.
     Both,
+    /// The workers its route's rule takes of both lists: the call of a
+    /// pair or of an encode request that names no worker, under a pair
+    /// binding either of whose pickers takes turns, whose rule was asked
+    /// of each list ahead of its first ask and takes a worker of each
+    /// ([`pair::Ahead`]). Every decision of such a call judges the rule's
+    /// workers alone. So an ask's shed or wait answers the call: the
+    /// routine behind an ask returns a shed as it is, and asks the rule
+    /// of no list again ([`pair::again`]).
+    ByRule,
 }
 
 /// What one ask of a call hands on to the next.
@@ -2821,10 +2986,13 @@ pub(super) struct Call {
     /// names outranks its routing value, so that value keeps no worker
     /// over a veto.
     unkeyed: bool,
-    /// The workers of its pair the call is held to, at the places its
-    /// request's number reached ([`Named`]): one word of three, written
-    /// once where such a pair's call is made ([`target`]). A decode named
-    /// alone is [`Self::named_decode`]'s to say.
+    /// The workers of its pair the call is held to ([`Named`]): one word
+    /// of four, written once. A pair that names its worker is held at the
+    /// places its request's number reached, where its call is made
+    /// ([`target`]). One that names none is held to the workers its
+    /// route's rule takes of both lists, by the hold ahead of its first
+    /// ask ([`pair::Ahead`]). A decode named alone is
+    /// [`Self::named_decode`]'s to say.
     named: Named,
     /// Whether the call's last ask was given up for an encoder alone: a
     /// target's two sides could be sent to, and an item's encoder could
@@ -2957,7 +3125,7 @@ fn raise(
     decided: Result<(Option<AlonePick>, Option<Instant>), DecisionRefused>,
 ) -> ! {
     if let (Some((outcome, later)), Ok((_, dated))) = (whole, decided) {
-        give_up(engine, outcome, later, dated.unwrap_or_else(Instant::now));
+        give_up(engine, &outcome, later, dated.unwrap_or_else(Instant::now));
     }
     resume_unwind(panic)
 }
@@ -3063,6 +3231,97 @@ fn behind_pick<'a>(
     ask::<false, true>(engine, request, Some(list), &mut call)
 }
 
+/// The first ask of a call for a single request over `list`, under a
+/// document that asks such a request's draw first ([`SingleFirst::Drawn`]).
+/// The place of a plain request that states no route's rule is drawn
+/// ahead of the request's maker ([`Made`]), which is not built for it:
+/// under a seed drawn as a making draws one, the two rows the seed's
+/// stream draws, their scores and the picker's order name the place, which
+/// is the first target of the decision the request's bare facts are given
+/// at that seed and instant ([`Loaded::place_drawn`]). The placement holds
+/// no decision and no lease, and it owes its send as a decision issued no
+/// lease does ([`owing`]).
+///
+/// The bare facts are the ones a making states of such a request
+/// ([`Made::bare`]), with its budget whole as a call's first decision is
+/// given it, but for the two lengths of its text: they are a lease's to
+/// state, and none is issued.
+///
+/// The draw runs under the engine's catch, as a decision does. Where it is
+/// not asked of the list, or names no worker, the decision the bare facts
+/// are given answers at that same seed and instant, and its first target is
+/// the place: no list pays for an ask its decision does not take. A
+/// decision that names no worker answers its shed or its queue. Every
+/// other request is asked as under any document ([`single`]): one that is
+/// not plain, one that states a rule, and one of a model the document
+/// names no place for.
+///
+/// Out of line, behind [`first_ahead`]: that test holds no frame of this
+/// ask, so a request that names its worker pays the test alone.
+#[inline(never)]
+fn drawn_ahead<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+) -> Result<Placement<'a>, Unplaced> {
+    let unruled = request.admits.is_none();
+    let Some(plain) = plain_of(request, &[], None).filter(|_| unruled) else {
+        return single(engine, request, Some(list), &mut Call::default());
+    };
+    let drawn = engine.caught(|| {
+        let members = engine.members_of(list);
+        // Every single place of such a document is drawn and none names a
+        // source of a routing value, so a list's word is the bare one
+        // wherever it has one ([`PoolMembers::alone`]): a model no binding
+        // names has none.
+        let word = members.alone(&engine.document.spec, request.model);
+        let Some((profile, _)) = word else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        let mut facts = RequestFacts {
+            model: request.model,
+            phase: plain.phase,
+            budget_micros: super::budget::shown(request.budget_micros),
+            seed: fresh_seed(),
+            prompt_tokens: plain.prompt_tokens,
+            ..RequestFacts::default()
+        };
+        let first = engine.place_drawn(members, profile, &mut facts, now);
+        Ok(Some((first, profile, now)))
+    });
+    let Some((first, profile, now)) = drawn.map_err(Unplaced::Refused)? else {
+        return single(engine, request, Some(list), &mut Call::default());
+    };
+    let target = first?;
+    let worker = list.workers.get(target.position as usize);
+    let worker = worker.ok_or(Unplaced::NoWorkers)?;
+    let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(profile.0));
+    placement.encoders = owing(engine, request, now, (target.id, target.dp_rank));
+    Ok(placement)
+}
+
+/// The first ask of a call for a single request over `list`, under a
+/// document that asks neither a decision first nor a pick: the worker the
+/// request names ([`SingleFirst::Target`], [`target::single`]), or the
+/// request's draw ([`SingleFirst::Drawn`], [`drawn_ahead`]). `first` is the
+/// document's word.
+///
+/// Out of line, behind one arm of the call's test of that word: a request
+/// that is asked a decision first, or its place, pays nothing for either.
+#[inline(never)]
+fn first_ahead<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+    first: SingleFirst,
+) -> Result<Placement<'a>, Unplaced> {
+    if first == SingleFirst::Target {
+        return target::single(engine, request, list);
+    }
+    drawn_ahead(engine, request, list)
+}
+
 /// One ask for a single request over `list`, the list its caller lent:
 /// one decision, and the first of its targets that can be sent to
 /// ([`walk`]): ready ([`ready`]) and admitted by its route's rule. At a
@@ -3128,7 +3387,7 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
                 // next decision would name it. The request's key is read
                 // ahead of it: the walk writes in the call.
                 let on = match list {
-                    Some(list) if asks_on(engine, pick, call) => {
+                    Some(list) if asks_on(engine, request.model, pick, call) => {
                         let key = made.key();
                         asked_on(request, list, pick, call)?.map(|next| (next, key))
                     }
@@ -3153,8 +3412,11 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
         }
         None => {
             // The pass writes its decision ahead of every answer but a
-            // place.
-            let Some((decided, later)) = whole else {
+            // place. The walk reads it in this room: taken out of it, the
+            // decision was copied once more on every road. The walk makes
+            // the one guard of it ([`DecideOutcome::copied`]): nothing
+            // behind the walk makes another of this room.
+            let Some((decided, later)) = &whole else {
                 return Err(Unplaced::Refused(DecisionRefused::Faulted));
             };
             let (key, sent) = (made.key(), made.sent.get());
@@ -3171,7 +3433,7 @@ fn ask<'a, const RULE: bool, const ASKED_AHEAD: bool>(
                 }
             };
             let missed = &mut call.missed;
-            let taken = walk(engine, decided, later, now, missed, owes, |target| {
+            let taken = walk(engine, decided, *later, now, missed, owes, |target| {
                 let worker = at(target.position);
                 // The lookup's answer stands for a target it asked.
                 let sendable = sent.answer(target.position).unwrap_or_else(|| {
@@ -3458,6 +3720,17 @@ impl InProcess {
     /// the route's rule is asked of the pair's two workers and of its two
     /// lists. With no item the three lists are placed as their pair.
     ///
+    /// Under a pair's binding either of whose two pickers takes turns, a
+    /// pair or an encode request that states a rule and names no worker
+    /// is held ahead of its first decision ([`PlaceRequest::admits`]).
+    /// Where the rule refuses a worker of a list and takes another,
+    /// every decision of the call is made among the workers it takes on
+    /// that list, the first too: three decisions a call still. The first
+    /// then judges the lists among the rule's workers for every such
+    /// request. A first decision's shed with no endpoint answers a
+    /// request that states a hard demand, as under every document. For
+    /// a held request that decision judged the rule's workers alone.
+    ///
     /// A single request may name its worker. Under a document whose
     /// binding names a target source
     /// ([`KeySourceSpec::target`](crate::document::spec::KeySourceSpec::target)),
@@ -3602,9 +3875,11 @@ impl InProcess {
     /// and says what its host still owes of it
     /// ([`Placement::owes_events`]). Under a document where a count of
     /// sends is all that takes a word of a lease, and no sample is kept, a
-    /// plain single request the call decides with no request made is
-    /// issued no lease. Its placement owes its send, and counts it where
-    /// the send is said ([`Placement::sent`]).
+    /// single request the call decides is issued no lease: one decided
+    /// with no request made, and one the call made where no count credits
+    /// a send's remainder (`spill.uncached_credit`). Its placement owes
+    /// its send, and counts it where the send is said
+    /// ([`Placement::sent`]).
     ///
     /// Every decision of one call runs under the document in force where
     /// the call began. A document put in force during the call decides
@@ -3624,6 +3899,48 @@ impl InProcess {
         let document = self.in_force();
         placed_under(self.under(&document), request)
     }
+
+    /// Waits for `ticket`'s turn. It ends at the turn, at the ticket's
+    /// longest wait or at the close of the step
+    /// ([`Self::close_admission`]). Dropped before it ends, it gives the
+    /// ticket up.
+    ///
+    /// No build issues a ticket yet, so no host holds one: the answer is
+    /// the turn, at once.
+    #[expect(
+        clippy::unused_async,
+        reason = "the wait of a later build: a host awaits it from the first"
+    )]
+    pub async fn turn(&'static self, ticket: Ticket) -> Turn {
+        let _ = ticket;
+        Turn::Now
+    }
+
+    /// Gives `ticket` up, by `reason`: its client left
+    /// ([`ReleaseReason::ClientGone`]), or its host's wait was dropped
+    /// ([`ReleaseReason::Abandoned`]). The ticket ends, and the tickets
+    /// behind it move up. A ticket holds no lease, so every other reason
+    /// ends it as abandoned.
+    ///
+    /// No build issues a ticket yet: nothing is given up.
+    #[expect(
+        clippy::unused_self,
+        reason = "the engine's step of a later build: a host calls it on its engine from the first"
+    )]
+    pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
+        let _ = (ticket, reason);
+    }
+
+    /// Ends every ticket and holds no new one: the first step of a host's
+    /// shutdown. Behind it [`Self::place`] sheds a request that would take
+    /// a ticket, under [`ADMISSION_CLOSED`](crate::engine::decision::ADMISSION_CLOSED).
+    ///
+    /// No build holds a ticket yet: nothing ends.
+    #[expect(
+        clippy::unused_self,
+        reason = "the engine's step of a later build: a host calls it on its engine from the first"
+    )]
+    pub fn close_admission(&self) {}
 
     /// Places `request` by the controller's answer its host holds for it,
     /// and by this engine where it holds none: one placing call for a host
@@ -3687,7 +4004,10 @@ fn placed_under<'a>(
         WorkerLists::Single(list) => match own.document.single_first {
             SingleFirst::Decision => single(own, request, Some(list), &mut Call::default()),
             SingleFirst::Place => place_ahead(own, request, list),
-            SingleFirst::Target => target::single(own, request, list),
+            // The two other firsts stand out of line behind one arm: a
+            // request that is asked a decision first, or its place, pays
+            // the two tests it paid.
+            first => first_ahead(own, request, list, first),
         },
         WorkerLists::None => single(own, request, None, &mut Call::default()),
         // A pair's lists and an encode request's are read where the

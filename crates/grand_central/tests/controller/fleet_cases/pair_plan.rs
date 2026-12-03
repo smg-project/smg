@@ -21,6 +21,12 @@ use crate::{
 /// The model the pair's engines serve.
 const PAIRED: &str = "fleet-paired-model";
 
+/// The requests the case holds on the decode side's engine: more than it
+/// asks pairs. A pair's decode stands in the controller's counts of sends
+/// from its issue until its worker's next report, though the pair is given
+/// up unsent. The case asks its pairs faster than an engine reports.
+const HELD_DECODES: u32 = HELD + ASKS as u32;
+
 /// The pair's fleet: two engines prefill and two decode, each of one rank
 /// on the first wire.
 const PAIR_FLEET: [Shape; 4] = [
@@ -124,6 +130,10 @@ async fn paired(harness: &mut Harness, ask: DecideRequest) -> Result<(Picked, Pi
 /// sides, over a fleet of its own: two engines that prefill and two that
 /// decode. Each side's worker is the one whose engine reports no requests,
 /// and the answer's two leases are one id's.
+///
+/// Each pair is given up unsent, and its decode stays in the count of sends
+/// until its engine's next report. The decode that reports no requests is
+/// still the lighter one at every ask ([`HELD_DECODES`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engines_told() {
     let case = async {
@@ -134,13 +144,16 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
             .expect("the pair's fleet registers");
         let (held_prefill, idle_prefill) = (engines[0], engines[1]);
         let (idle_decode, held_decode) = (engines[2], engines[3]);
-        let sides = [(Role::Prefill, held_prefill), (Role::Decode, held_decode)];
+        let sides = [
+            (Role::Prefill, held_prefill, HELD),
+            (Role::Decode, held_decode, HELD_DECODES),
+        ];
         harness.feed();
         within(
             "each side's rows are healthy and hold a load report",
             PROBE_INTERVAL + POLL_INTERVAL + ROOM,
             || {
-                sides.iter().all(|&(side, _)| {
+                sides.iter().all(|&(side, ..)| {
                     harness.pool(PAIRED, side).is_ok_and(|pool| {
                         pool.len() == 2 && pool.iter().all(|row| row.healthy && row.load.is_some())
                     })
@@ -152,9 +165,9 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
 
         // One engine of each side holds requests: its own report says so,
         // and no other row of its side reads them.
-        for (_, held) in sides {
+        for (_, held, count) in sides {
             harness
-                .hold(held, HELD as usize)
+                .hold(held, count as usize)
                 .await
                 .expect("the held requests");
         }
@@ -162,11 +175,11 @@ async fn a_pair_plan_answers_its_prefill_for_both_sides_by_the_loads_their_engin
             "each side's held engine reads its requests, and no other",
             POLL_INTERVAL + POLL_INTERVAL + ROOM,
             || {
-                sides.iter().all(|&(side, held)| {
+                sides.iter().all(|&(side, held, count)| {
                     harness.pool(PAIRED, side).is_ok_and(|pool| {
                         pool.iter().all(|row| {
                             row.load
-                                .is_some_and(|load| (load.running == HELD) == (row.engine == held))
+                                .is_some_and(|load| (load.running == count) == (row.engine == held))
                         })
                     })
                 })

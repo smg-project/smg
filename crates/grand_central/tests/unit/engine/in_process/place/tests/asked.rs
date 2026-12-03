@@ -6,7 +6,7 @@
 
 use std::{future::Future, pin::pin, task::Poll};
 
-use smg_worker::registry::WorkerRegistry;
+use smg_worker::{identity::basic::WorkerLoadGuard, registry::WorkerRegistry};
 use tokio::time::timeout;
 use tokio_stream::StreamExt as _;
 
@@ -14,6 +14,7 @@ use super::*;
 use crate::{
     engine::{
         decision_engine::{DecisionRefused, DecodeRefused, TokenKey},
+        in_process::lists::WALKED,
         view::WireModes,
         EncoderFacts,
     },
@@ -28,7 +29,7 @@ use crate::{
         },
     },
     store::{EncodeHandoff, MemoryStore, Reachability, Registrant, WorkerFacts},
-    tracking::lease::TransportClass,
+    tracking::{lease::TransportClass, Placed, PlacedPair, PlacementSide, Stated},
     worker_host::{Members, Objects},
 };
 
@@ -903,6 +904,146 @@ async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row(
     assert!(silent(&mut peer), "its sides");
 }
 
+/// A decode the host's own engine takes by the two halves under another
+/// routing key than the pair's first decision read is counted under that
+/// key, as behind the engine's own call: the answer a host keeps hands its
+/// guard back under it, where the decode stands and where it moves. Here
+/// the first decision is made under a document that states no sessions
+/// rule, and one that states a rule by a header comes in force behind the
+/// prefill's send.
+#[tokio::test(start_paused = true)]
+async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halves() {
+    const KEY: &str = "talk-9";
+    let talks = [("x-talk", KEY)];
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let host = &pair.host;
+    let request = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    let _prefill = answers.prefill.guard(None);
+    let ahead = answers.decode.ahead(None);
+    let keyed = || -> usize {
+        let count = |at| pair.workers(at).1.routing_key_inflight(KEY);
+        (0..2).map(count).sum()
+    };
+    assert_eq!(keyed(), 0, "the first decision read no key");
+
+    let mut ruled = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    ruled.generation = 2;
+    ruled.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    ruled.view.headers = vec!["x-talk".to_owned()];
+    for binding in &mut ruled.bindings {
+        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk"}"#);
+        binding.sessions = Some(rule.expect("a sessions rule"));
+    }
+    let ruled = AppliedSpec::validate(&ruled).expect("the document validates");
+    let applied = host.engine.apply(ruled);
+    applied.expect("a number above the standing one");
+
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &request, WAIT));
+    let ask = ask.expect("a call is owed");
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    let (moved, guard) = answers.decode.decode_placed(ahead, |side, _, _| {
+        side.decode_placed(unasked, &request).ok()
+    });
+    let taken = moved.as_ref().unwrap_or(&answers.decode).worker();
+    assert!(guard.counts(taken), "the guard is on the decode taken");
+    let counted = (taken.routing_key_inflight(KEY), keyed());
+    assert_eq!(counted, (1, 1), "under the key the engine read");
+}
+
+/// A decode the host's own engine takes by the two halves reads its first
+/// decode without the request under the key its host's guard counts under,
+/// as behind the engine's own call. Here the first decision is made under a
+/// document that states no sessions rule, and the host's guard counts the
+/// request under its route's own key. A document that states a rule by that
+/// key's header under a cap of two comes in force behind the prefill's
+/// send, and the session's first request runs on the same decode. The pin
+/// holds one other request: the decode stands, and the guard keeps its key.
+/// Read with the request itself, the pin would stand at its cap and the
+/// decode would move.
+#[tokio::test(start_paused = true)]
+async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_guards_key() {
+    const KEY: &str = "talk-9";
+    let talks = [("x-talk", KEY)];
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    // The decode is picked by the fewest requests: a load on the other
+    // decode names the first.
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let pair = PairHost::of(engine_of(&document), 2, 0, &peer).paired_with_all();
+    let host = &pair.host;
+    let (held, other) = (pair.workers(0).1, pair.workers(1).1);
+    let request = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    (0..2).for_each(|_| other.increment_load());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    assert!(
+        Arc::ptr_eq(answers.decode.worker(), held),
+        "the first decode"
+    );
+    let _prefill = answers.prefill.guard(None);
+    let ahead = answers.decode.ahead(Some(KEY));
+    assert_eq!(held.routing_key_inflight(KEY), 1, "under the route's key");
+
+    document.generation = 2;
+    document.view.headers = vec!["x-talk".to_owned()];
+    for binding in &mut document.bindings {
+        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":2}"#);
+        binding.sessions = Some(rule.expect("a sessions rule"));
+    }
+    let ruled = AppliedSpec::validate(&document).expect("the document validates");
+    let applied = host.engine.apply(ruled);
+    applied.expect("a number above the standing one");
+    // The session's first request under the rule runs on the same decode.
+    let first = PlaceRequest {
+        headers: &talks,
+        ..PairHost::request("\u{2}", pair.lists(&Open))
+    };
+    let session = host.engine.place(&first).expect("the session's first");
+    (0..2).for_each(|_| other.decrement_load());
+    let session = PlacedPair::by_engine(session, Stated::nothing()).expect("two answers");
+    assert!(
+        Arc::ptr_eq(session.decode.worker(), held),
+        "the pin's decode"
+    );
+    let _guards = (session.prefill.guard(None), session.decode.guard(None));
+    assert_eq!(held.routing_key_inflight(KEY), 2, "the session's two");
+
+    let mut called = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    called.counted_on_decode = true;
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &called, WAIT));
+    let ask = ask.expect("a call is owed");
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    let (moved, guard) = answers.decode.decode_placed(ahead, |side, _, _| {
+        side.decode_placed(unasked, &called).ok()
+    });
+    assert!(moved.is_none() && guard.counts(held), "the pin had room");
+    let counted = [held, other].map(|decode| decode.routing_key_inflight(KEY));
+    assert_eq!(counted, [2, 0], "the key's count stands");
+}
+
 /// A controller's shed is the request's answer, under its reason and its
 /// retry hint, and its queue too: the host's engine decides neither.
 #[tokio::test(start_paused = true)]
@@ -1688,6 +1829,69 @@ async fn a_controllers_placement_names_its_requests_routing_value() {
     assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
 }
 
+/// A frame states the key of the binding that takes its request: the
+/// asking call keeps the word a controller's catalog says for its clients
+/// ([`StageRegistry::keying_by_binding`]). Under a document that matches
+/// by a prompt's size, a long prompt's rule reads `x-talk` and a short
+/// prompt's reads `x-chat`. Each frame states the key of its own binding's
+/// header: with the two values swapped, the two frames swap their keys. A
+/// request that carries the other binding's header alone states no key.
+#[tokio::test(start_paused = true)]
+async fn the_frame_states_the_key_of_the_binding_that_takes_its_request() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk","x-chat"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"turns",
+           "sessions":{"sticky_header":"x-talk"}},
+          {"match":{"model":"*"},"profile":"turns",
+           "sessions":{"sticky_header":"x-chat"}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().keying_by_binding();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    // A window of six: each of the case's six asks is given no answer, and
+    // holds its credit while it waits.
+    let mut peer = Peer::new(6);
+    peer.read_hello().await;
+    let host = Host::of(
+        InProcess::new(spec.expect("the document validates")),
+        3,
+        &peer,
+    );
+
+    // The key the frame of a request of `tokens` prompt tokens states,
+    // under an id of its own: each ask before it stays taken while it
+    // waits.
+    let ids = [7; 300];
+    let mut asked = 0_u8;
+    let mut key_of = |tokens: usize, headers: &dyn HeaderRead| {
+        asked += 1;
+        let id = char::from(asked).to_string();
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            headers,
+            request_id: Some(id.as_str()),
+            ..host.request()
+        };
+        let facts = host.frame(&mut peer, &request).facts;
+        let key = facts.expect("the request's facts").session_key;
+        key.and_then(|key| key.form)
+    };
+
+    let stated = [("x-talk", "t-1"), ("x-chat", "c-1")];
+    let (long, short) = (key_of(300, &stated), key_of(4, &stated));
+    assert!(long.is_some() && short.is_some());
+    assert_ne!(long, short, "each binding reads its own header");
+    let swapped = [("x-talk", "c-1"), ("x-chat", "t-1")];
+    assert_eq!((key_of(300, &swapped), key_of(4, &swapped)), (short, long));
+    // The other binding's header is no key of a request.
+    assert_eq!(key_of(300, &[("x-chat", "c-1")]), None);
+    assert_eq!(key_of(4, &[("x-talk", "t-1")]), None);
+}
+
 /// A pair's host: [`Host`] with its rows in two lists, the first half of
 /// them its prefills and the rest its decodes, and its own word of a pair
 /// beside them.
@@ -2217,6 +2421,113 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(placement.encoders.workers().is_empty());
 }
 
+/// An encode request placed by its controller's answer says the
+/// controller the encode side's dispatch where the answer is taken: once,
+/// under the pair's lease and the index of the target taken, and ahead of
+/// every word of the pair. Its items go out from there, and the
+/// controller's file keeps the pair's lease while the encode runs. The
+/// handle owes what it owed: the prefill's send is the next word, and a
+/// placement let go unsent says the pair's release. Three lists with no
+/// item stated say no such word, and neither does a pair's request: the
+/// prefill's send is the first word of each.
+#[tokio::test(start_paused = true)]
+async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
+    let keys = [Identity::NONE; 2];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let side_of = |frame: Frame| {
+        let Frame::Dispatched(said) = frame else {
+            panic!("a dispatch: {frame:?}");
+        };
+        let side = proto::Side::try_from(said.side).expect("a side");
+        (said.lease_id, said.target_index, side)
+    };
+
+    // Sent: the encode's word, then the prefill's own. The pick's second
+    // target is the one that holds: its first names a decode's row for its
+    // prefill.
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let request = PlaceRequest {
+        request_id: Some(ID),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let off = (pair.rows(0).1, pair.rows(0).1);
+    let told = pairs_of(&[off, pair.rows(1)]);
+    let beside = Some(placed_on(&[pair.encoder(1).0, pair.encoder(0).0], false));
+    let asked = pair.host.asked_beside(&mut peer, &request, told, beside);
+    let (_, asked) = asked.await;
+    let mut placement = asked.place(&request).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, pair.workers(1).0));
+    let out = side_of(report(&mut peer).await);
+    assert_eq!(out, (LEASE, 1, proto::Side::Encode));
+    assert!(silent(&mut peer), "said once, and no word of the pair yet");
+    placement.sent(Side::Prefill);
+    let sent = side_of(report(&mut peer).await);
+    assert_eq!(sent, (LEASE, 1, proto::Side::Prefill));
+    drop(placement);
+
+    // Let go unsent: the encode's word, then the pair's release. The
+    // handle still owed the prefill's dispatch.
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let request = PlaceRequest {
+        request_id: Some(ID),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let told = pairs_of(&[pair.rows(0)]);
+    let beside = Some(placed_on(&[pair.encoder(0).0, pair.encoder(1).0], false));
+    let asked = pair.host.asked_beside(&mut peer, &request, told, beside);
+    let (_, asked) = asked.await;
+    let placement = asked.place(&request).expect("a placement");
+    let out = side_of(report(&mut peer).await);
+    assert_eq!(out, (LEASE, 0, proto::Side::Encode));
+    drop(placement);
+    assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
+
+    // Three lists with no item stated, and a pair's two: no encode goes
+    // out, and the prefill's send is the first word.
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let lists = pair.lists(&Open);
+    let three = EncodeLists::of(lists, pair.encoders.lent(), &[HANDS; 2], &[1, 1]);
+    let no_item = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let two = PairHost::request("\u{2}", lists);
+    for request in [no_item, two] {
+        let told = pairs_of(&[pair.rows(0)]);
+        let asked = pair.host.asked_beside(&mut peer, &request, told, None);
+        let (_, asked) = asked.await;
+        let mut placement = asked.place(&request).expect("a placement");
+        assert!(placement.encoders.workers().is_empty());
+        placement.sent(Side::Prefill);
+        let sent = side_of(report(&mut peer).await);
+        assert_eq!(sent, (LEASE, 0, proto::Side::Prefill));
+        placement.sent(Side::Decode);
+        let sent = side_of(report(&mut peer).await);
+        assert_eq!(sent, (LEASE, 0, proto::Side::Decode));
+        let ok = || Outcome::reported(200, TransportClass::Ok);
+        placement.ended(Side::Prefill, ok());
+        placement.ended(Side::Decode, ok());
+        for _ in 0..2 {
+            assert!(matches!(report(&mut peer).await, Frame::Completed(_)));
+        }
+    }
+}
+
 /// Behind an encoder that does not hold no target is taken: the answer is
 /// given up whole and the host's engine decides. What the host states
 /// beside its encoders crosses in no frame, and is read of the encoders
@@ -2637,6 +2948,13 @@ async fn an_encode_request_states_its_later_decode_as_its_pair_does() {
     let encoders = placement.encoders.workers();
     assert_eq!(encoders.len(), 1);
     assert!(Arc::ptr_eq(&encoders[0], pair.encoder(0).1));
+    // The placement said its encode out, under the prefill's lease, and
+    // no word more.
+    let Frame::Dispatched(out) = report(&mut peer).await else {
+        panic!("the encode side's dispatch");
+    };
+    let encode = i32::from(proto::Side::Encode);
+    assert_eq!((out.lease_id, out.side), (LEASE, encode));
     assert!(silent(&mut peer), "nothing is booked for the decode yet");
 
     placement.sent(Side::Prefill);
@@ -2793,6 +3111,10 @@ async fn an_encode_requests_decode_call_states_no_item() {
     let (_, asked) = host.asked_beside(&mut peer, &request, told, beside).await;
     let mut placement = asked.place(&request).expect("a placement");
     assert!(placement.decode_chosen());
+    let Frame::Dispatched(out) = report(&mut peer).await else {
+        panic!("the encode side's dispatch");
+    };
+    assert_eq!(out.side, i32::from(proto::Side::Encode));
     placement.sent(Side::Prefill);
     let Frame::Dispatched(_) = report(&mut peer).await else {
         panic!("the prefill's dispatch");
@@ -2817,6 +3139,86 @@ async fn an_encode_requests_decode_call_states_no_item() {
     let side = i32::from(proto::Side::Decode);
     assert_eq!((sent.lease_id, sent.side), (LEASE, side));
     assert!(silent(&mut peer));
+}
+
+/// An answer's workers are found in lists too long to walk as in short
+/// ones, each at its own place. An encode request's pair is found where
+/// the host's classes pair one prefill with one decode, and its encoder
+/// where the host's facts let one place alone hand to that prefill. Its
+/// decode call's decode is found where the classes pair the sent prefill
+/// with one decode more. A single request's worker is found in its list,
+/// and one that left the list is passed over.
+#[tokio::test(start_paused = true)]
+async fn an_answers_workers_are_found_in_lists_too_long_to_walk() {
+    // Three workers more than the longest list a cell walks.
+    const LONG: usize = WALKED + 3;
+    let mut peer = Peer::speaking(3, 2);
+    peer.read_hello().await;
+    // The prefill at place 18 pairs with the decodes at places 3 and 18, and
+    // every other prefill with the decode at its own place. The encoder at
+    // place 17 alone hands to the prefills' class.
+    let mut pair = PairHost::of(encoding_later(), LONG, LONG, &peer);
+    let partners = |place: u32| match place {
+        18 => vec![3, 18],
+        own => vec![own],
+    };
+    let partners: Vec<Vec<u32>> = (0..).take(LONG).map(partners).collect();
+    pair.classes = PartnerClasses::number(LONG, partners.iter().map(|own| &own[..]));
+    let mut facts = [EncoderFacts { class: 2, ..HANDS }; LONG];
+    facts[17] = HANDS;
+    let host = &pair.host;
+    let three = EncodeLists::of(pair.lists(&Open), pair.encoders.lent(), &facts, &[1; LONG]);
+    let keys = [Identity::NONE];
+    let request = PlaceRequest {
+        request_id: Some(ID),
+        decode_again: true,
+        encode: Some(EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        }),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let told = pairs_under(&[pair.rows(18)], &[proto::Side::Prefill]);
+    let beside = Some(placed_on(&[pair.encoder(17).0], false));
+    let (_, asked) = host.asked_beside(&mut peer, &request, told, beside).await;
+    let mut placement = asked.place(&request).expect("a placement");
+    let (worker, decode) = pair.workers(18);
+    assert!(Arc::ptr_eq(&placement.worker, worker));
+    let placed = placement.decode.as_ref().expect("a pair's decode");
+    assert!(Arc::ptr_eq(placed, decode) && placement.decode_chosen());
+    let encoders = placement.encoders.workers();
+    assert_eq!(encoders.len(), 1);
+    assert!(Arc::ptr_eq(&encoders[0], pair.encoder(17).1));
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("the prefill's dispatch");
+    };
+
+    let ask = placement.decode_asked(&host.objects, &request, WAIT);
+    let picked = [(pair.rows(18).0, pair.rows(3).1)];
+    let told = pairs_under(&picked, &[proto::Side::Decode]);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    placement.decode_placed(asked, &request).expect("a decode");
+    let placed = placement.decode.as_ref().expect("a pair's decode");
+    assert!(Arc::ptr_eq(placed, pair.workers(3).1));
+    drop(placement);
+
+    let single = Host::new(LONG, &peer);
+    let first = PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..single.request()
+    };
+    let told = pick_of(&[single.rows[LONG - 1], single.rows[17]]);
+    let (_, asked) = single.asked(&mut peer, &first, told).await;
+    // The list as it stands now: its last worker left across the wait.
+    let now = PublishedList::new(single.workers[..LONG - 1].iter().cloned().collect());
+    let again = PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(now.lent()))
+    };
+    let placement = asked.place(&again).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &single.workers[17]));
+    assert_eq!(placement.profile, "controller");
 }
 
 /// With no decode taken the first decision's decode stays the placement's.
@@ -3134,6 +3536,173 @@ async fn a_decode_calls_answer_is_refused_by_another_placement() {
     assert!(silent(&mut peer));
 }
 
+/// The two answers a host keeps of `pair`'s pair ([`PlacedPair`]): placed
+/// by its controller's answer with its decode chosen, and its prefill
+/// sent. What the request `stated` rides the decode's answer.
+async fn answers_of<'a>(
+    pair: &'a PairHost,
+    peer: &mut Peer,
+    request: &PlaceRequest<'a>,
+    stated: Stated,
+) -> PlacedPair {
+    let placement = chosen(pair, peer, request).await;
+    PlacedPair::by_engine(placement, stated).expect("a pair's two answers")
+}
+
+/// The first door of an answer a host keeps ([`Placed::decode_asked`])
+/// opens for a decode that stands chosen and was not sent, and for no
+/// other. An answer of the host's own pick, a decode the engine booked
+/// with its prefill and a side a guard took are each answered none, and
+/// their `ask` is not called.
+#[tokio::test(start_paused = true)]
+async fn an_answers_first_door_opens_for_a_decode_owed_a_call_alone() {
+    fn unasked(answer: &Placed) -> bool {
+        let ask = |_: &PlacementSide, _: Stated| panic!("no call is owed");
+        answer.decode_asked(ask).is_none()
+    }
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let own = Placed::from(Arc::clone(pair.workers(0).1));
+    assert!(unasked(&own), "an answer of the host's own pick");
+
+    // A side a guard took: the decode went out, and its send booked it.
+    let request = again(&pair);
+    let answers = answers_of(&pair, &mut peer, &request, Stated::nothing()).await;
+    let sent = answers.decode.sent(answers.decode.ahead(None));
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("the decode's dispatch");
+    };
+    assert!(!answers.decode.keeps_side() && unasked(&answers.decode));
+    drop((sent, answers));
+
+    // A decode the engine booked with its prefill, under a document that
+    // asks no decode again.
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(paired(), 2, 0, &peer);
+    let request = PairHost::request(ID, pair.lists(&Open));
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = pair.host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    assert!(answers.decode.keeps_side() && unasked(&answers.decode));
+}
+
+/// The first door lets the side's lock go before the host waits: with its
+/// future held and not awaited, the answer's send answers. That send says
+/// nothing of the decode, since the call's turn stays taken.
+#[tokio::test(start_paused = true)]
+async fn an_answers_first_door_holds_no_lock_across_the_wait() {
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let answers = answers_of(&pair, &mut peer, &request, Stated::nothing()).await;
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &request, WAIT))
+        .expect("a call is owed");
+    let sent = answers.decode.sent(answers.decode.ahead(None));
+    assert!(sent.counts(pair.workers(0).1) && !answers.decode.keeps_side());
+    assert!(
+        silent(&mut peer),
+        "a send behind the first half says nothing"
+    );
+    drop(ask);
+    assert!(
+        silent(&mut peer),
+        "a future that was not awaited sent no frame"
+    );
+}
+
+/// The second door of an answer a host keeps ([`Placed::decode_placed`])
+/// runs `place` between the halves, where the decode stands chosen for
+/// nobody, and moves the answer as the engine's own call does: the guard
+/// onto the decode the controller named, with the answer's side and what
+/// the request stated. The moved decode's send books it. A second half
+/// that takes the worker the guard counts answers none, with the guard as
+/// it came and the side where it was.
+#[tokio::test(start_paused = true)]
+async fn an_answers_second_door_places_between_the_halves_and_moves_the_answer() {
+    let stated = Stated::of_limit(Some(7));
+    for moves in [true, false] {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 3, 0, &peer).paired_with_all();
+        let (host, request) = (&pair.host, again(&pair));
+        let answers = answers_of(&pair, &mut peer, &request, stated).await;
+        let ahead = answers.decode.ahead(None);
+        let ask = answers.decode.decode_asked(|side, kept| {
+            assert_eq!(kept, stated, "{moves}");
+            side.decode_asked(&host.objects, &request, WAIT)
+        });
+        let ask = ask.expect("a call is owed");
+        let named = if moves { 1 } else { 0 };
+        let picked = [(pair.rows(0).0, pair.rows(named).1)];
+        let told = pairs_under(&picked, &[proto::Side::Decode]);
+        let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+        let (moved, guard) = answers.decode.decode_placed(ahead, |side, kept, _| {
+            assert!(!side.decode_chosen(), "the call is out: {moves}");
+            assert_eq!(kept, stated, "{moves}");
+            side.decode_placed(asked, &request).ok()
+        });
+        let taken = pair.workers(named).1;
+        assert!(guard.counts(taken), "{moves}");
+        assert_eq!(moved.is_some(), moves);
+        let answer = moved.as_ref().unwrap_or(&answers.decode);
+        assert!(Arc::ptr_eq(answer.worker(), taken) && answer.keeps_side());
+        assert_eq!(answer.stated(), stated, "what the request stated is kept");
+        assert_eq!(
+            answers.decode.keeps_side(),
+            !moves,
+            "the side moved with it"
+        );
+        let sent = answer.sent(guard);
+        let Frame::Dispatched(said) = report(&mut peer).await else {
+            panic!("the decode's dispatch: {moves}");
+        };
+        let side = i32::from(proto::Side::Decode);
+        assert_eq!((said.lease_id, said.side), (LEASE, side), "{moves}");
+        assert!(sent.counts(taken) && !answer.keeps_side(), "{moves}");
+    }
+}
+
+/// A second door behind a send places nothing. The first decision's
+/// decode went out across the wait, so a guard took the answer's side:
+/// `place` is not called, the answer the host waited for falls with it,
+/// and the controller hears what that answer issued released by name.
+#[tokio::test(start_paused = true)]
+async fn an_answers_second_door_behind_a_send_releases_what_was_issued() {
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 3, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let answers = answers_of(&pair, &mut peer, &request, Stated::nothing()).await;
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &request, WAIT))
+        .expect("a call is owed");
+    let picked = [(pair.rows(0).0, pair.rows(1).1)];
+    let told = pairs_under(&picked, &[proto::Side::Decode]);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    let sent = answers.decode.sent(answers.decode.ahead(None));
+    assert!(
+        silent(&mut peer),
+        "a send behind the first half says nothing"
+    );
+
+    let place = move |_: &mut PlacementSide, _: Stated, _: &WorkerLoadGuard| {
+        drop(asked);
+        panic!("no side to place on")
+    };
+    let (moved, sent) = answers.decode.decode_placed(sent, place);
+    assert!(moved.is_none() && sent.counts(pair.workers(0).1));
+    let given_back = released_decode(Reason::Abandoned);
+    assert_eq!(report(&mut peer).await, given_back, "the answer fell");
+    assert!(silent(&mut peer));
+}
+
 /// What a decode call's answer issued is given back by name where the
 /// call cannot take it. An answer that cannot be read as a decode call's
 /// gives back the decode side alone, as late, and the side is given up. A
@@ -3280,21 +3849,24 @@ async fn every_other_answer_of_a_decode_call_says_no_word() {
             ..proto::Decision::default()
         })
     };
-    // Each road, and what its second half answers. A road that is told no
-    // answer waits its ask out.
+    // Each road, what its second half answers, and whether the decode
+    // stands chosen behind it: three roads answer one value, and that
+    // word holds each to its own branch. A road that is told no answer
+    // waits its ask out.
     let roads = [
-        ("a decode taken", Ok(())),
-        ("no frame left", Err(Unplaced::NoWorkers)),
-        ("the controller's refusal", Err(Unplaced::NoWorkers)),
-        ("a decision that placed nobody", Err(Unplaced::Queued)),
-        ("an answer lost", Err(Unplaced::NoWorkers)),
+        ("a decode taken", Ok(()), false),
+        ("no frame left", Err(Unplaced::NoWorkers), true),
+        ("the controller's refusal", Err(Unplaced::NoWorkers), true),
+        ("a decision that placed nobody", Err(Unplaced::Queued), true),
+        ("an answer lost", Err(Unplaced::NoWorkers), false),
         (
             "out of turn with a pick",
             Err(out_of_turn(DecodeRefused::DecodeStands)),
+            false,
         ),
-        ("the host's own engine", Ok(())),
+        ("the host's own engine", Ok(()), false),
     ];
-    for (road, answer) in roads {
+    for (road, answer, chosen_behind) in roads {
         let mut peer = Peer::speaking(2, 2);
         peer.read_hello().await;
         let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
@@ -3331,6 +3903,7 @@ async fn every_other_answer_of_a_decode_call_says_no_word() {
         }
         let said = placement.decode_placed_saying(asked, &request);
         assert_eq!(said, (answer, None), "{road}");
+        assert_eq!(placement.decode_chosen(), chosen_behind, "{road}");
         if road == "out of turn with a pick" {
             let given_back = released_decode(Reason::CommitFailed);
             assert_eq!(report(&mut peer).await, given_back, "{road}");

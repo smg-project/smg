@@ -16,7 +16,7 @@ use super::{
     super::{url_port::CommandLine, Cli, CliArgs, Commands},
     PolicySpecPrint,
 };
-use crate::config::{RouterConfig, RoutingMode};
+use crate::config::{validation::ConfigValidator, RouterConfig, RoutingMode};
 
 /// The urls of a side that the binary reads ahead of clap, each with its
 /// bootstrap port.
@@ -177,6 +177,29 @@ fn the_controllers_address_reaches_the_router_configuration() {
     );
 }
 
+/// A line that states the address and none of the settings the address's
+/// warning watches is warned of nothing: the command line's own default of
+/// each watched setting is the configuration's. The warning compares with
+/// the configuration's defaults, so a flag whose default moved away from
+/// them would be named at every start under an address, though nobody
+/// typed it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_line_that_states_the_address_alone_is_warned_of_no_setting() {
+    let argv = [
+        "smg",
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let config = router_config(&argv.map(str::to_owned)).expect("the binary takes the line");
+    assert_eq!(
+        ConfigValidator::grand_central_address_scope_warning(&config),
+        None
+    );
+}
+
 /// Holds the routing part of a command line to the document its whole
 /// configuration means. A field the document reads and the routing part
 /// does not carry fails here.
@@ -296,11 +319,10 @@ const OTHERS: &[(&str, Verdict)] = &[
 
 /// The items whose document names a stage this build of the controller does
 /// not run yet, with the controller's word for it: the list of its own
-/// corpus test.
-const NOT_IN_BUILD: &[(&str, &str)] = &[(
-    "28-cli-cache-aware-hash-index-full.md",
-    "the prefix-affinity uncached credit",
-)];
+/// corpus test. The list is empty: every item's document validates. A served
+/// controller still refuses the one that writes the uncached credit, by its
+/// own pass.
+const NOT_IN_BUILD: &[(&str, &str)] = &[];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
     let Some(argv) = argv(item) else {
@@ -415,9 +437,6 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
 enum Fate {
     /// Its value lands in the document, and the controller runs it.
     Lands,
-    /// Its value lands in the document, and this build's controller does
-    /// not run that part yet: the controller's word for the part.
-    Deferred(&'static str),
     /// It is refused, this setting named.
     Refused(&'static str),
     /// The document is the same with it and without, and why.
@@ -443,15 +462,6 @@ const fn lands(
         context,
         values,
         fate: Fate::Lands,
-    }
-}
-
-const fn deferred(flag: &'static str, values: &'static [&'static str], word: &'static str) -> Row {
-    Row {
-        flag,
-        context: &[],
-        values,
-        fate: Fate::Deferred(word),
     }
 }
 
@@ -538,11 +548,7 @@ const ROUTING_FLAGS: &[Row] = &[
     lands("balance-abs-threshold", &[], &["32"]),
     lands("balance-rel-threshold", &[], &["1.1"]),
     lands("balance-prefix-margin-tokens", &[], &["1024"]),
-    deferred(
-        "balance-uncached-credit",
-        &[],
-        "the prefix-affinity uncached credit",
-    ),
+    lands("balance-uncached-credit", &[], &[]),
     lands("bucket-adjust-interval-secs", BUCKET, &["10"]),
     lands("balance-token-usage-threshold", &[], &["0.3"]),
     lands("overload-token-usage-threshold", &[], &["0.9"]),
@@ -680,13 +686,6 @@ impl Row {
                 .validate()
                 .map(drop)
                 .map_err(|word| format!("the controller refuses its document: {word}")),
-            Fate::Deferred(word) => match landed(&with, &without)?.validate() {
-                Err(SpecError::NotInBuild { what, .. }) if what == word => Ok(()),
-                Ok(_) => Err(format!(
-                    "the controller runs its document, and it is listed as deferred: {word}"
-                )),
-                Err(other) => Err(format!("the controller refuses its document: {other}")),
-            },
             Fate::Refused(setting) => match &with {
                 Err(RoutingSettingsError::UnsupportedSetting { setting: named, .. })
                     if *named == setting =>
@@ -775,6 +774,23 @@ fn the_print_option_answers_with_the_document_a_command_line_means() {
         read_back(&answer),
         PolicySpec::preset("cache_aware").expect("a preset")
     );
+
+    // The uncached credit beside a hash index: its document prints, and
+    // this gateway's check takes it.
+    let credited = printed(&[
+        "smg",
+        "--cache-index",
+        "hash",
+        "--cache-boundaries",
+        "512,2048",
+        "--balance-uncached-credit",
+        "--print-policy-spec",
+    ]);
+    assert_eq!(credited.refusal(), None, "{credited:?}");
+    assert_ne!(
+        read_back(&credited),
+        PolicySpec::preset("cache_aware").expect("a preset")
+    );
 }
 
 /// Whether `sentence` is one line that begins with `head` and says more.
@@ -817,23 +833,6 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
             .refusal()
             .is_some_and(|sentence| sentence.contains("Decode policy should not be allowed")),
         "{bucket:?}"
-    );
-
-    // A document this build's controller does not run yet: it prints, with
-    // the controller's word for the part.
-    let credited = printed(&["smg", "--balance-uncached-credit", "--print-policy-spec"]);
-    assert_ne!(
-        read_back(&credited),
-        PolicySpec::preset("cache_aware").expect("a preset")
-    );
-    assert!(
-        credited
-            .refusal()
-            .is_some_and(|sentence| is_one_sentence_headed(
-                sentence,
-                "profiles.cache_aware.score[1].prefix-affinity: "
-            )),
-        "{credited:?}"
     );
 }
 

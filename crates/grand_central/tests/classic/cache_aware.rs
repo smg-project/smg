@@ -28,6 +28,10 @@
 //! the engine over a gateway's worker objects and the index of cache
 //! events its host lends. The engine itself writes there what the time
 //! reads, its record of sent prefixes, as each request's dispatch is said.
+//! A row under the uncached credit runs that way too: the host that holds
+//! a request's decision says at the dispatch what the request's worker
+//! holds, and a dispatch the first bed tells the engine itself states no
+//! holding. One such row is decided apart ([`APART`]).
 //!
 //! The profile is stated here from the row's configuration ([`Row::spec`]).
 //! Every worker of a row is as young as the row, and no index holds a
@@ -73,7 +77,8 @@ enum Matcher {
 
 /// The classic policy's configuration, each field in the spelling of the
 /// gateway's configuration file. A row states a selection temperature, an
-/// overlap decay and an accounting time only where it sets one.
+/// overlap decay, an accounting time and the uncached credit only where it
+/// sets one.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Config {
     cache_threshold: f32,
@@ -88,6 +93,8 @@ struct Config {
     overlap_decay: f32,
     #[serde(default)]
     selection_accounting_ttl_ms: u64,
+    #[serde(default)]
+    balance_uncached_credit: bool,
 }
 
 /// What the router holds of a worker besides its requests and its report.
@@ -187,6 +194,7 @@ const NAMED: Config = Config {
     selection_temperature: 0.0,
     overlap_decay: 0.0,
     selection_accounting_ttl_ms: 0,
+    balance_uncached_credit: false,
 };
 
 /// Whether two numbers of a configuration are the same number as written.
@@ -254,6 +262,12 @@ impl Row {
                 if config.selection_accounting_ttl_ms != NAMED.selection_accounting_ttl_ms {
                     affinity["accounting_ttl_ms"] = config.selection_accounting_ttl_ms.into();
                 }
+                // The classic policy credits a pick on a holder with the
+                // prompt left to prefill: the gate's own word, written
+                // beside whatever the gate states already.
+                if config.balance_uncached_credit != NAMED.balance_uncached_credit {
+                    affinity["spill"]["uncached_credit"] = config.balance_uncached_credit.into();
+                }
             }
             // A stage at its defaults is stated by its bare name.
             if stage.as_str() == Some("kv-pressure") || stage.get("kv-pressure").is_some() {
@@ -277,6 +291,15 @@ impl Row {
     /// events alone, so a tree row reads no time whatever it states.
     fn accounted(&self) -> bool {
         self.matcher == Matcher::Events && self.config.selection_accounting_ttl_ms != 0
+    }
+
+    /// Whether the row runs over a gateway's worker objects ([`accounted`]):
+    /// a row whose requests are booked, and a row under the uncached
+    /// credit. The credit reads what a request's worker holds by the
+    /// request's own decision, which the host that holds the decision says
+    /// at the dispatch.
+    fn hosted(&self) -> bool {
+        self.accounted() || self.config.balance_uncached_credit
     }
 
     /// Token ids a block: the block size under the tree of token ids and
@@ -608,10 +631,10 @@ fn shared_blocks(a: &[u32], b: &[u32], ids_per_block: usize) -> u32 {
 /// the validator's words, or what stopped the run: the end of a request
 /// that no worker holds. `draw` separates the seeds of a drawn row's
 /// runs; a sequence row is run `0`. `spec` is the row's profile, read once
-/// a row. A row under an accounting time runs over a gateway's worker
-/// objects ([`accounted`]).
+/// a row. A row under an accounting time or the uncached credit runs over
+/// a gateway's worker objects ([`accounted`], [`Row::hosted`]).
 fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
-    if row.accounted() {
+    if row.hosted() {
         return accounted::run(row, spec, draw);
     }
     let mut bed = Bed::new(row, spec)?;
@@ -627,7 +650,8 @@ fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
     }
 }
 
-/// The rows under an accounting time, through the engine over a gateway's
+/// The rows under an accounting time, and the rows under the uncached
+/// credit, through the engine over a gateway's
 /// worker objects. The host lends its index of cache events, which the
 /// row's `stored` and `removed` steps write, and each request's guard says
 /// its dispatch. The engine then writes its own record of sent prefixes,
@@ -1019,7 +1043,55 @@ impl Recorded for Row {
     }
 
     fn replay(&self) -> Replayed {
-        replay(self)
+        held(self, replay(self))
+    }
+}
+
+/// A recorded row this crate decides apart from the gateway, by a rule of
+/// its own that `rule` states: its replay must give the picks `here`. The
+/// row fails the day it replays as recorded, so an entry cannot outlive its
+/// rule, and on any third outcome.
+struct Apart {
+    row: &'static str,
+    here: &'static [usize],
+    rule: &'static str,
+}
+
+/// The rows decided apart. Under the uncached credit the gateway books a
+/// remainder for a pick among the deepest holders its count gate keeps,
+/// and the whole prompt for every other pick. The engine's tally counts a
+/// send by what its worker holds of the prompt, by the decision's own
+/// statement, whichever way the worker was picked: a spill onto a worker
+/// that holds a shallower part of the prompt counts the rest of it.
+const APART: &[Apart] = &[Apart {
+    row: "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
+    here: &[1, 1],
+    rule: "a send counts the prompt its worker has left to prefill, after a spill too",
+}];
+
+/// A row's replay as the whole replay reads it. A row of [`APART`] that
+/// replays as its entry holds it answers as recorded. The day it replays
+/// as recorded its entry is the defect, and the replay says so. Every
+/// other replay stands as it is.
+fn held(row: &Row, here: Replayed) -> Replayed {
+    let Some(apart) = APART.iter().find(|apart| apart.row == row.name) else {
+        return here;
+    };
+    match (&here, &row.outcome) {
+        (Replayed::Ran(Outcome::Sequence(picks)), Outcome::Sequence(recorded))
+            if picks == recorded =>
+        {
+            Replayed::Refused(format!(
+                "it replays as recorded now ({}): take the row out of APART",
+                apart.rule
+            ))
+        }
+        (Replayed::Ran(Outcome::Sequence(picks)), Outcome::Sequence(recorded))
+            if picks == apart.here =>
+        {
+            Replayed::Ran(Outcome::Sequence(recorded.clone()))
+        }
+        _ => here,
     }
 }
 

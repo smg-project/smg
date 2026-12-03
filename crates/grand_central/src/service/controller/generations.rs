@@ -248,10 +248,10 @@ macro_rules! one_word {
     };
 }
 
-/// A controller's pass of a document: the stock pass, then one word of the
-/// overload switch. A controller builds its workers with one default set
-/// of overload thresholds, so the bindings of its document say the switch
-/// once. A document whose bindings differ is refused by the path of the
+/// A controller's pass of a document: the stock pass, then one word of
+/// the overload switch. A controller builds its workers with one default
+/// set of overload thresholds, so the bindings of its document say the
+/// switch once. A document whose bindings differ is refused by the path of the
 /// first binding that differs from the first, with its value
 /// ([`OverloadSwitch::differs`]), as a gateway refuses it at its start.
 /// Every pass of the door runs this: a source's hand, a dry run, a

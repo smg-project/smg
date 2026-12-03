@@ -1936,7 +1936,8 @@ fn time_per_router_record_contended() {
 
 /// The chat path's remaining per-request records (the selection, the
 /// cache-aware decision, the index lookup, the routing-key source, the
-/// admission gauges, the body path, the early release) render the same
+/// admission gauges, the body path, the early release, the images of a
+/// request) render the same
 /// through kept handles as through a key built per record: the same
 /// series with the same values. A second pass through kept handles,
 /// under another recorder, renders them again: the reset between the
@@ -1982,6 +1983,9 @@ fn the_per_request_records_render_the_same_through_kept_handles() {
         Metrics::record_request_body_path("buffered", "no_available_worker");
         Metrics::record_request_buffers_released_early(300);
         Metrics::record_request_buffers_released_early(200);
+        Metrics::record_mm_request_images("m1", "none", 0);
+        Metrics::record_mm_request_images("m1", "none", 0);
+        Metrics::record_mm_request_images("m2", "inline", 3);
     };
     let built = render_with_recorder(|| {
         handles::force_on_this_thread(Some(false));
@@ -2012,6 +2016,8 @@ fn the_per_request_records_render_the_same_through_kept_handles() {
         "smg_kv_index_lookup_seconds_count{index=\"chain\"} 2",
         "smg_kv_index_lookup_seconds_count{index=\"reference\"} 1",
         "smg_kv_index_lookup_seconds_sum{index=\"reference\"} 0.000008",
+        "smg_mm_request_images_count{model=\"m1\",source_class=\"none\"} 2",
+        "smg_mm_request_images_sum{model=\"m2\",source_class=\"inline\"} 3",
         "smg_routing_key_source_total{source=\"header\"} 1",
         "smg_admission_queue_depth 1",
         "smg_admission_inflight 1",
@@ -2099,5 +2105,124 @@ fn the_multimodal_harness_repeats_the_malloc_conf() {
     assert!(
         harness.contains(conf),
         "crates/multimodal/examples/mm_baseline.rs no longer carries SERVER_MALLOC_CONF ({conf})"
+    );
+}
+
+#[test]
+fn tenant_token_records_through_kept_handles_match_built_keys_and_respect_cap() {
+    let records = || {
+        Metrics::record_tenant_tokens(
+            "t-a",
+            "m1",
+            metrics_labels::ENDPOINT_CHAT,
+            100,
+            20,
+            Some(50),
+            None,
+        );
+        Metrics::record_tenant_tokens(
+            "t-a",
+            "m1",
+            metrics_labels::ENDPOINT_CHAT,
+            10,
+            5,
+            None,
+            None,
+        );
+        Metrics::record_tenant_usage_outcome(
+            "t-a",
+            "m1",
+            metrics_labels::ENDPOINT_CHAT,
+            metrics_labels::USAGE_OUTCOME_REPORTED,
+        );
+        Metrics::record_tenant_usage_outcome(
+            "t-a",
+            "m1",
+            metrics_labels::ENDPOINT_CHAT,
+            metrics_labels::USAGE_OUTCOME_UNREPORTED,
+        );
+        Metrics::record_tenant_tokens(
+            "t-b",
+            "m2",
+            metrics_labels::ENDPOINT_MESSAGES,
+            80,
+            12,
+            Some(30),
+            Some(10),
+        );
+        Metrics::record_tenant_usage_outcome(
+            "t-b",
+            "m2",
+            metrics_labels::ENDPOINT_MESSAGES,
+            metrics_labels::USAGE_OUTCOME_INTERRUPTED,
+        );
+    };
+
+    let built = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(false));
+        records();
+        handles::reset();
+    });
+
+    let mut kept_entries = 0usize;
+    let kept = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        records();
+        kept_entries = handles::TENANT_TOKENS.with_borrow(handles::TenantTokenCache::len);
+        handles::reset();
+    });
+    assert_eq!(sorted_series(&kept), sorted_series(&built));
+    assert_eq!(kept_entries, 2);
+    assert_eq!(
+        handles::TENANT_TOKENS.with_borrow(handles::TenantTokenCache::len),
+        0
+    );
+
+    for expected in [
+        "smg_tenant_tokens_total{tenant=\"t-a\",model=\"m1\",endpoint=\"chat\",token_type=\"input\"} 110",
+        "smg_tenant_tokens_total{tenant=\"t-a\",model=\"m1\",endpoint=\"chat\",token_type=\"output\"} 25",
+        "smg_tenant_tokens_total{tenant=\"t-a\",model=\"m1\",endpoint=\"chat\",token_type=\"cached\"} 50",
+        "smg_tenant_tokens_total{tenant=\"t-b\",model=\"m2\",endpoint=\"messages\",token_type=\"cache_write\"} 10",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"t-a\",model=\"m1\",endpoint=\"chat\",outcome=\"reported\"} 1",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"t-a\",model=\"m1\",endpoint=\"chat\",outcome=\"unreported\"} 1",
+        "smg_tenant_token_usage_outcomes_total{tenant=\"t-b\",model=\"m2\",endpoint=\"messages\",outcome=\"interrupted\"} 1",
+    ] {
+        assert!(
+            kept.lines().any(|line| line == expected),
+            "missing {expected} in:\n{kept}"
+        );
+    }
+    assert!(
+        !kept.lines().any(|line| {
+            line.contains("tenant=\"t-a\"") && line.contains("token_type=\"cache_write\"")
+        }),
+        "absent cache_write_tokens must not materialize a series:\n{kept}"
+    );
+
+    // Past MAX_KEPT_PER_MAP, new tuples fall back without growing the cache.
+    let overflow = handles::MAX_KEPT_PER_MAP + 5;
+    let capped = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        for i in 0..overflow {
+            let tenant = format!("cap-tenant-{i}");
+            Metrics::record_tenant_usage_outcome(
+                &tenant,
+                "m1",
+                metrics_labels::ENDPOINT_CHAT,
+                metrics_labels::USAGE_OUTCOME_REPORTED,
+            );
+        }
+        kept_entries = handles::TENANT_TOKENS.with_borrow(handles::TenantTokenCache::len);
+        handles::reset();
+    });
+    assert_eq!(kept_entries, handles::MAX_KEPT_PER_MAP);
+    assert!(
+        capped.lines().any(|line| {
+            line == format!(
+                "smg_tenant_token_usage_outcomes_total{{tenant=\"cap-tenant-{}\",model=\"m1\",endpoint=\"chat\",outcome=\"reported\"}} 1",
+                overflow - 1
+            )
+        }),
+        "metrics past the cache cap must still be recorded"
     );
 }

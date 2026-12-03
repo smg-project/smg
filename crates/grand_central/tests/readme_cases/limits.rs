@@ -21,7 +21,7 @@ type Limit = (
 );
 
 /// The guarantees page's limits, in the order of its table.
-const LIMITS: [Limit; 18] = [
+const LIMITS: [Limit; 20] = [
     (
         "An incoming `Decide` frame, unknown fields included",
         "64 KiB",
@@ -155,6 +155,22 @@ const LIMITS: [Limit; 18] = [
         &[(
             "store/memory/on_file.rs",
             "pub(crate) const SIDES_A_TURN: usize = 4_096;",
+        )],
+    ),
+    (
+        "The leases one file remembers behind their dispatch deadline",
+        "4,096, in under 2 MiB",
+        &[(
+            "tracking/lease.rs",
+            "pub(crate) const REMEMBERED: usize = 4_096;",
+        )],
+    ),
+    (
+        "How long a file remembers such a lease",
+        "120 seconds from the deadline's end",
+        &[(
+            "tracking/lease.rs",
+            "pub(crate) const REMEMBERED_FOR: std::time::Duration = std::time::Duration::from_secs(120);",
         )],
     ),
     (

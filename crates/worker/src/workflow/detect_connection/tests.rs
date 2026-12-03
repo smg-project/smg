@@ -1,5 +1,6 @@
 //! The connection detection's cases.
 
+use http::{header::AUTHORIZATION, HeaderMap, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wfaas::WorkflowInstanceId;
 
@@ -33,7 +34,27 @@ fn local_context(
 
 /// axum::serve answers HTTP/1.1 and prior-knowledge h2c on one listener.
 async fn spawn_dual_protocol_server() -> String {
-    let app = axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }));
+    serve(axum::Router::new().route("/health", axum::routing::get(|| async { "ok" }))).await
+}
+
+/// [`spawn_dual_protocol_server`] for a worker whose health route asks for
+/// `key`: it answers 401 to a request that does not carry the key as a
+/// bearer token.
+async fn spawn_keyed_server(key: &'static str) -> String {
+    let health = move |headers: HeaderMap| async move {
+        let sent = headers.get(AUTHORIZATION);
+        let sent = sent.and_then(|value| value.to_str().ok());
+        if sent == Some(format!("Bearer {key}").as_str()) {
+            StatusCode::OK
+        } else {
+            StatusCode::UNAUTHORIZED
+        }
+    };
+    serve(axum::Router::new().route("/health", axum::routing::get(health))).await
+}
+
+/// `app` served on a listener of its own, at the URL answered.
+async fn serve(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -51,6 +72,19 @@ async fn spawn_dual_protocol_server() -> String {
 /// HTTP/1.1-only server: drops a connection that opens with the HTTP/2
 /// preface and answers every HTTP/1.1 request 200.
 async fn spawn_http1_only_server() -> String {
+    spawn_http1_only_server_asking(None).await
+}
+
+/// [`spawn_http1_only_server`] for a worker that asks for `key`, where it
+/// is one: an HTTP/1.1 request that does not carry the key as a bearer
+/// token is answered 401.
+async fn spawn_http1_only_server_asking(key: Option<&'static str>) -> String {
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    const REFUSED: &[u8] =
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    // A header's name is matched in any case, so the request's head is
+    // read in lower case, and the key with it.
+    let bearer = key.map(|key| format!("authorization: bearer {key}").to_ascii_lowercase());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -62,6 +96,7 @@ async fn spawn_http1_only_server() -> String {
     tokio::spawn(async move {
         loop {
             let (mut stream, _) = listener.accept().await.expect("accept");
+            let bearer = bearer.clone();
             #[expect(clippy::disallowed_methods, reason = "one task per test connection")]
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
@@ -69,11 +104,9 @@ async fn spawn_http1_only_server() -> String {
                 if buf[..n].starts_with(b"PRI * HTTP/2.0") {
                     return;
                 }
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
+                let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                let keyed = bearer.is_none_or(|bearer| head.contains(&bearer));
+                let _ = stream.write_all(if keyed { OK } else { REFUSED }).await;
             });
         }
     });
@@ -189,6 +222,48 @@ async fn a_failed_probe_names_the_worker_masked_in_its_lines_and_its_message() {
     assert!(!logs_contain("secret"));
     assert!(!logs_contain("user:"));
     assert!(logs_contain(&format!("http://***@127.0.0.1:{port}")));
+}
+
+/// An engine whose health route asks for the worker's API key is reached:
+/// each probe sends the key the registration states, as every later request
+/// to the worker does. The three probes are the one of a fixed version and
+/// the two a negotiation sends, and each row holds one of them. With no key
+/// or with another the step fails as it did, by the status, and neither its
+/// message nor a line it wrote holds a key. Both keys are made up.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn an_engine_whose_health_asks_for_the_key_is_reached_with_it() {
+    const KEY: &str = "made-up-key-of-this-case";
+    const OTHER: &str = "another-made-up-key";
+    let dual = spawn_keyed_server(KEY).await;
+    let http1 = spawn_http1_only_server_asking(Some(KEY)).await;
+    let keyed = |url: &str, key: Option<&str>| {
+        let mut spec = WorkerSpec::new(url.to_owned());
+        spec.api_key = key.map(str::to_owned);
+        spec
+    };
+
+    for (row, url, upstream_http2, http2) in [
+        ("the fixed probe", &dual, false, false),
+        ("the negotiation's HTTP/2 probe", &dual, true, true),
+        ("the negotiation's HTTP/1.1 probe", &http1, true, false),
+    ] {
+        let mut ctx = local_context(host(upstream_http2), keyed(url, Some(KEY)));
+        let result = DetectConnectionModeStep.execute(&mut ctx).await;
+        assert_eq!(result.expect(row), StepResult::Success, "{row}");
+        assert_eq!(ctx.data.connection_mode, Some(ConnectionMode::Http));
+        assert_eq!(ctx.data.http2, Some(http2), "{row}");
+    }
+
+    for key in [None, Some(OTHER)] {
+        let mut ctx = local_context(host(true), keyed(&dual, key));
+        let refused = DetectConnectionModeStep.execute(&mut ctx).await;
+        let message = refused.expect_err("no worker is reached").to_string();
+        assert!(message.contains("401"), "{message}");
+        assert!(!message.contains(OTHER), "{message}");
+    }
+    assert!(!logs_contain(KEY));
+    assert!(!logs_contain(OTHER));
 }
 
 #[tokio::test]

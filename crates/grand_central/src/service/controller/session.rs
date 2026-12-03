@@ -85,7 +85,7 @@ use crate::{
     engine::view::WorkerId,
     service::{
         proto::{self, controller_frame, gateway_frame::Frame},
-        protocol::frame_ranges::VETOES_MAX,
+        protocol::{frame_ranges::VETOES_MAX, SESSION_REPLACED},
     },
     tracking::lease::DISPATCH_TTL,
 };
@@ -600,7 +600,7 @@ fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status
 
 /// The end of a session a newer one of its gateway replaced.
 fn replaced() -> Status {
-    Status::aborted("a newer session of this gateway took this one's place")
+    Status::aborted(SESSION_REPLACED)
 }
 
 /// The protocol version a session speaks: the newest that a `Hello`'s range

@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::document::spec::{
-    tests::doc, AcrossRanks, Pairing, PdPairPlanSpec, PluginFailure, PRESETS,
+    tests::{doc, least_admission},
+    AcrossRanks, Pairing, PdPairPlanSpec, PluginFailure, PRESETS,
 };
 
 /// The digest copies none of the document: what it hashes is, byte for
@@ -34,6 +35,7 @@ fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
                 failure: PluginFailure::Closed,
             },
         )]),
+        admissions: BTreeMap::from([("held".to_owned(), least_admission())]),
         plans: PlansSpec {
             pd_pair: PdPairPlanSpec {
                 pairing: Pairing::Off,

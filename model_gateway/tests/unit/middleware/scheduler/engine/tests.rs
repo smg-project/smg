@@ -177,42 +177,35 @@ async fn test_admit_rejects_on_queue_timeout() {
     ));
 }
 
-#[tokio::test]
-async fn test_admit_timeout_kicks_dispatcher_to_reap_stale_head() {
-    // After admit timeout marks the queued waiter cancelled, the
-    // dispatcher must be nudged so drop_cancelled_head runs
-    // promptly — otherwise a queue_size=1 queue would reject the
-    // next admit as QueueFull until the next periodic tick.
+#[tokio::test(start_paused = true)]
+async fn test_admit_after_timeout_is_queued_in_queue_of_one() {
+    // A queue of one place and no dispatcher: the wait that timed out
+    // has left the queue, so the next admission is queued in its turn.
+    // Nothing has to reap the place, and the admission is not refused
+    // as QueueFull against a waiter that is gone.
     let s = settings_with(Class::Default, 1, 1); // queue_size=1, timeout=1s
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
-    scheduler.spawn_dispatcher(dummy_capacity_watch(1));
     let _held = scheduler
         .acquire_inflight(Class::Default, rid("held"))
         .unwrap();
 
-    let outcome = scheduler
-        .admit(Class::Default, rid("w1"), CancellationToken::new())
-        .await;
-    assert!(matches!(
-        outcome,
-        AdmitOutcome::Rejected(RejectionReason::QueueTimeout)
-    ));
-
-    // Let the dispatcher's notify_one wakeup run drop_cancelled_head.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        scheduler.class_queues[Class::Default as usize].depth(),
-        0,
-        "dispatcher should reap the cancelled head promptly"
-    );
+    for id in ["w1", "w2"] {
+        let outcome = scheduler
+            .admit(Class::Default, rid(id), CancellationToken::new())
+            .await;
+        let queued = matches!(
+            outcome,
+            AdmitOutcome::Rejected(RejectionReason::QueueTimeout)
+        );
+        assert!(queued, "{id} waits in the queue until its timeout");
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_admit_timeout_marks_waiter_for_gc() {
-    // After QueueTimeout fires, the Waiter still sits in the FIFO
-    // until something reaps it. The cancel token on the Waiter must
-    // be fired so a future drop_cancelled_head call evicts it,
-    // preventing false QueueFull on later admissions.
+async fn test_admit_timeout_takes_waiter_out_of_queue() {
+    // After QueueTimeout fires, the waiter leaves the queue at once:
+    // nothing has to reap it, and no later admission is refused as
+    // QueueFull against a waiter that is gone.
     let s = settings_with(Class::Default, 16, 1);
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
     let _held = scheduler
@@ -227,13 +220,10 @@ async fn test_admit_timeout_marks_waiter_for_gc() {
         AdmitOutcome::Rejected(RejectionReason::QueueTimeout)
     ));
 
-    // The waiter is still in the queue (one entry), but cancelled.
-    assert_eq!(scheduler.class_queues[Class::Default as usize].depth(), 1);
-    scheduler.class_queues[Class::Default as usize].drop_cancelled_head();
     assert_eq!(
         scheduler.class_queues[Class::Default as usize].depth(),
         0,
-        "drop_cancelled_head must reap the timed-out waiter"
+        "the timed-out waiter is no longer counted"
     );
 }
 
@@ -717,6 +707,48 @@ fn test_small_pool_gives_interactive_more_headroom_than_bulk_without_locking_bul
 }
 
 #[tokio::test]
+async fn test_queued_admission_that_left_is_no_longer_counted() {
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+    };
+
+    // One slot, held, and a queue of three places, all taken. The client
+    // of the middle admission goes away while the head still waits.
+    let s = settings_with(Class::Bulk, 3, 30);
+    let scheduler = PriorityScheduler::new(&s, 1).unwrap();
+    let _held = scheduler
+        .acquire_inflight(Class::Bulk, rid("held"))
+        .expect("the slot");
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut queued = Vec::new();
+    for name in ["first", "second", "third"] {
+        let mut admit = Box::pin(scheduler.admit(Class::Bulk, rid(name), CancellationToken::new()));
+        assert!(
+            matches!(admit.as_mut().poll(&mut cx), Poll::Pending),
+            "{name} waits in the queue"
+        );
+        queued.push(admit);
+    }
+    let queue = &scheduler.class_queues[Class::Bulk as usize];
+    assert_eq!(queue.depth(), 3);
+
+    drop(queued.remove(1));
+    assert_eq!(queue.depth(), 2, "the count reads the two that stay");
+
+    // The place is free for the next arrival: it queues where it was
+    // refused as full against a waiter that had left.
+    let mut fourth =
+        Box::pin(scheduler.admit(Class::Bulk, rid("fourth"), CancellationToken::new()));
+    assert!(
+        matches!(fourth.as_mut().poll(&mut cx), Poll::Pending),
+        "the fourth arrival is queued"
+    );
+    assert_eq!(queue.depth(), 3);
+}
+
+#[tokio::test]
 async fn test_dropped_queued_admission_is_recorded_as_client_cancelled() {
     use std::{
         future::Future,
@@ -744,8 +776,7 @@ async fn test_dropped_queued_admission_is_recorded_as_client_cancelled() {
         );
         assert_eq!(scheduler.class_queues[Class::Bulk as usize].depth(), 1);
         drop(admit);
-        // The abandoned waiter is marked for the queue's head GC.
-        scheduler.class_queues[Class::Bulk as usize].drop_cancelled_head();
+        // The abandoned waiter leaves its queue with the guard.
         assert_eq!(scheduler.class_queues[Class::Bulk as usize].depth(), 0);
     });
     assert!(
@@ -1035,5 +1066,131 @@ async fn test_non_preempting_class_does_not_cancel() {
     assert!(
         !victim_cancel.is_cancelled(),
         "can_preempt=false class must not cancel anyone"
+    );
+}
+
+#[test]
+fn test_find_victim_walks_no_handle_when_every_lower_request_is_past_ttft() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let streaming: Vec<_> = (0..6)
+        .map(|i| {
+            let permit = sched
+                .acquire_inflight(Class::Bulk, rid(&format!("bulk-{i}")))
+                .unwrap();
+            assert!(permit.try_mark_first_byte());
+            permit
+        })
+        .collect();
+    victim_walk::take();
+    assert!(sched.find_preemption_victim(Class::Interactive).is_none());
+    assert_eq!(
+        victim_walk::take(),
+        0,
+        "every lower request is past its first byte: no handle is inspected"
+    );
+    drop(streaming);
+}
+
+#[test]
+fn test_find_victim_walks_no_handle_when_no_lower_class_is_in_flight() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let _peers: Vec<_> = (0..6)
+        .map(|i| {
+            sched
+                .acquire_inflight(Class::Interactive, rid(&format!("peer-{i}")))
+                .unwrap()
+        })
+        .collect();
+    victim_walk::take();
+    assert!(sched.find_preemption_victim(Class::Interactive).is_none());
+    assert_eq!(
+        victim_walk::take(),
+        0,
+        "requests of the arrival's own class are no victims: no handle is inspected"
+    );
+}
+
+#[test]
+fn test_find_victim_still_walks_when_a_lower_request_is_ahead_of_its_first_byte() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let streaming = sched
+        .acquire_inflight(Class::Bulk, rid("streaming"))
+        .unwrap();
+    assert!(streaming.try_mark_first_byte());
+    let _waiting = sched
+        .acquire_inflight(Class::Default, rid("waiting"))
+        .unwrap();
+    victim_walk::take();
+    let victim = sched
+        .find_preemption_victim(Class::Interactive)
+        .expect("the request ahead of its first byte is a victim");
+    assert_eq!(victim.request_id().0, "waiting");
+    assert_eq!(
+        victim_walk::take(),
+        2,
+        "the walk reads every handle in flight"
+    );
+}
+
+#[test]
+fn test_ahead_count_drops_once_at_the_first_byte_and_at_the_release() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 8).unwrap();
+    let ahead = |class: Class| sched.ahead_of_first_byte[class as usize].load(Ordering::Acquire);
+
+    let marked = sched.acquire_inflight(Class::Bulk, rid("marked")).unwrap();
+    let released = sched
+        .acquire_inflight(Class::Bulk, rid("released"))
+        .unwrap();
+    assert_eq!(ahead(Class::Bulk), 2);
+
+    assert!(marked.try_mark_first_byte());
+    assert!(
+        !marked.try_mark_first_byte(),
+        "a second mark changes nothing"
+    );
+    assert_eq!(ahead(Class::Bulk), 1);
+
+    drop(released);
+    assert_eq!(ahead(Class::Bulk), 0);
+
+    drop(marked);
+    assert_eq!(
+        ahead(Class::Bulk),
+        0,
+        "a marked request leaves the count once"
+    );
+    assert_eq!(ahead(Class::Default), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_preemption_takes_its_victim_out_of_the_ahead_count() {
+    let sched = PriorityScheduler::new(&preempt_settings(), 1).unwrap();
+    let victim = sched.acquire_inflight(Class::Bulk, rid("victim")).unwrap();
+    assert_eq!(
+        sched.ahead_of_first_byte[Class::Bulk as usize].load(Ordering::Acquire),
+        1
+    );
+
+    // The victim never winds down, so the arrival preempts it, finds no slot
+    // within the budget and then waits out its queue.
+    let outcome = sched
+        .admit(Class::Interactive, rid("arrival"), CancellationToken::new())
+        .await;
+    assert!(matches!(
+        outcome,
+        AdmitOutcome::Rejected(RejectionReason::QueueTimeout)
+    ));
+    assert!(!victim.handle().is_preemptible());
+    assert_eq!(
+        sched.ahead_of_first_byte[Class::Bulk as usize].load(Ordering::Acquire),
+        0,
+        "a preempted request leaves the count at the preemption, ahead of its release"
+    );
+
+    drop(victim);
+    assert_eq!(
+        sched.ahead_of_first_byte[Class::Bulk as usize].load(Ordering::Acquire),
+        0,
+        "the release of a preempted request does not drop the count again"
     );
 }

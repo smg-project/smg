@@ -1108,7 +1108,7 @@ impl PrefixRecord {
     /// block that leaves next at the record's bound. A repeat gives that
     /// up. `held` says the naming found the picked worker among those
     /// sent the request's deepest block.
-    fn repeats(&self, read: RecordRead, held: bool) -> bool {
+    fn repeats(&self, read: &RecordRead, held: bool) -> bool {
         if !(read.whole && read.fresh && held) {
             return false;
         }
@@ -1258,10 +1258,23 @@ struct Table {
     /// place a placement map ([`Self::placed`]) the word is no: a single
     /// request the table decides inside the map states no share, a
     /// holder's pick and a miss alike, as the classic policy observes no
-    /// match ratio under a hash index.
+    /// match ratio under a hash index. What such a table states of a
+    /// holder's head is another word ([`Self::states_head`]).
     ///
     /// [`Engine::profile_reads_affinity`]: crate::engine::Engine::profile_reads_affinity
     states: bool,
+    /// The table took a placement map ([`Self::placed`]) for a profile
+    /// whose own stages read affinity, and a count of sends of the engine
+    /// credits a send's remainder ([`Engine::credits_a_remainder`]),
+    /// whichever profile reads it. A pick of a worker the request's head
+    /// names states the head ([`OverlapSource::Map`]), and every count
+    /// that credits reads it at the dispatch. No other pick inside the
+    /// map states anything, and under a document of no such count none
+    /// does.
+    ///
+    /// [`Engine::credits_a_remainder`]: crate::engine::Engine::credits_a_remainder
+    /// [`OverlapSource::Map`]: crate::engine::OverlapSource::Map
+    states_head: bool,
     /// One entry a worker of the list, in the list's order: its age at the
     /// read, the blocks the index held for it and what they gained since
     /// its admission, and nothing held. A decision that takes a column
@@ -1513,6 +1526,7 @@ impl Table {
             cap,
             reads,
             states: engine.profile_reads_affinity(model, phase),
+            states_head: false,
             column: Box::default(),
             serial: TABLES_READ.fetch_add(1, Ordering::Relaxed) + 1,
             index: None,
@@ -1588,7 +1602,10 @@ impl Table {
             .filter(|_| hash && single && record.is_some() && cap != 0)
             .and_then(|indexes| indexes.placement_map(named, phase));
         // And the table of a lent map states no pick's share: the classic
-        // policy observes no match ratio under a hash index.
+        // policy observes no match ratio under a hash index. Under a count
+        // of sends that credits a send's remainder it states the head a
+        // pick's worker holds, for that count and for no series.
+        table.states_head = table.states && placed.is_some() && engine.credits_a_remainder();
         table.states &= placed.is_none();
         let index = lent
             .filter(|_| placed.is_none())
@@ -1824,6 +1841,29 @@ impl Table {
             (HashKind::Token, Some(row)) => !is_set(&self.heard, row as usize),
             (HashKind::Token, None) => self.unheard_any,
         }
+    }
+
+    /// The rule's arms that ask no worker ([`Self::recorded`]): whether
+    /// the record speaks for every worker of the list, on a request hashed
+    /// by windows of its text, and to a reader that hears every worker. A
+    /// read that asks the rule of many workers asks these once, ahead of
+    /// them ([`Self::read_record`]).
+    #[inline(always)]
+    fn every_worker(kind: HashKind, reader: Reader) -> bool {
+        match kind {
+            HashKind::Text => true,
+            HashKind::Token => reader.hears_every_worker(),
+        }
+    }
+
+    /// The rule's arms behind those ([`Self::every_worker`]) for the
+    /// worker at `row`: the record speaks for it where the index does not
+    /// decide the request alone and holds no block for it. The rule itself
+    /// keeps its one statement ([`Self::recorded`]): the read that asks
+    /// in two parts holds the two equal.
+    #[inline(always)]
+    fn past_index(&self, row: u32) -> bool {
+        !self.index_alone() && !is_set(&self.heard, row as usize)
     }
 
     /// [`Self::recorded`], with the word of an accounting time: the record
@@ -2295,7 +2335,23 @@ impl Table {
             };
             return (0, read);
         }
-        let usable = |id: WorkerId| self.spoken_row(id, facts.hash_kind, reader).is_some();
+        // The rule's word of every worker is the call's: asked once, ahead
+        // of the holders the walk asks of.
+        let every = Self::every_worker(facts.hash_kind, reader);
+        let usable = |id: WorkerId| {
+            self.row_by_id(id).is_some_and(|row| {
+                // The check is a conditional statement. A debug assertion
+                // turns off its test alone, and the closure would hold
+                // what the test names in a release build too.
+                #[cfg(debug_assertions)]
+                assert_eq!(
+                    every || self.past_index(row),
+                    self.recorded(facts.hash_kind, reader, Some(row)),
+                    "the read's two parts are the rule"
+                );
+                every || self.past_index(row)
+            })
+        };
         let predictor = record.predictor.read();
         let found = predictor.deepest_among(keys, &usable);
         deepest.extend(found.holders());
@@ -2342,19 +2398,20 @@ impl Table {
         waiting: &Waiting,
     ) -> (u32, RecordRead) {
         let (_, mut read) = self.read_record(record, facts, reader, keys, deepest);
+        // The time's word is the call's: asked once, ahead of the writes.
+        let timed = Self::timed(facts.hash_kind, reader);
         for write in &waiting.writes {
             // A leave told since stops the write, so it names nobody.
             let stands = std::ptr::eq(&*write.record, record) && write.left == read.left;
+            if !stands {
+                continue;
+            }
             // A kept write speaks as the record will hold it: under an
             // accounting time by its own stamp, the instant of its pick.
-            let behind = Self::timed(facts.hash_kind, reader)
-                && !write.stamped_within(stamp_of(facts.now_micros), reader.0);
+            let behind = timed && !write.stamped_within(stamp_of(facts.now_micros), reader.0);
             let word = if behind { Reader::EVENTS } else { reader };
-            if !stands
-                || self
-                    .spoken_row(write.target, facts.hash_kind, word)
-                    .is_none()
-            {
+            let spoken = self.spoken_row(write.target, facts.hash_kind, word);
+            if spoken.is_none() {
                 continue;
             }
             let blocks = shared(&write.keys, keys) as u32;
@@ -2993,10 +3050,14 @@ fn shared(one: &[u64], other: &[u64]) -> usize {
 /// the target among the workers sent the request's deepest block. A request
 /// that meets the lock held is kept, with whatever waits behind it. A stale
 /// one is not: it ends there, and what waits behind it is written on.
+///
+/// `read` goes by reference: here, through the two writers that call this
+/// one, and to the record's test of a repeat ([`PrefixRecord::repeats`]).
+/// By value a caller built its 32 bytes again on the stack at every call.
 fn write_behind<S: Stamp>(
     record: &Arc<PrefixRecord>,
     buffers: &mut Buffers,
-    read: RecordRead,
+    read: &RecordRead,
     held: bool,
     target: WorkerId,
     stamp: S,
@@ -3016,7 +3077,7 @@ fn write_behind<S: Stamp>(
     // A request the target holds whole has its last use to move and no
     // block to add: left undone, it leaves nothing out.
     if let Some(done) = done.filter(|&done| done < keys.len()) {
-        waiting.keep(record, keys, done, target, read, stamp.stated());
+        waiting.keep(record, keys, done, target, *read, stamp.stated());
     } else {
         waiting.write_on(read.tick);
     }
@@ -3030,7 +3091,7 @@ fn write_behind<S: Stamp>(
 fn write_picked<S: Stamp>(
     record: &Arc<PrefixRecord>,
     buffers: &mut Buffers,
-    read: RecordRead,
+    read: &RecordRead,
     held: bool,
     target: WorkerId,
     stamp: S,
@@ -3161,7 +3222,11 @@ struct Asked<'a> {
 ///
 /// A request decided inside a placement map its host lends states no
 /// share, whoever it goes to: the classic policy observes no match ratio
-/// under a hash index. This entry hands that road no test of a holder: a
+/// under a hash index. Under a count of sends that credits a send's
+/// remainder its pick of a worker the head names states the head, for
+/// that count alone
+/// ([`OverlapSource::Map`](crate::engine::OverlapSource::Map)). This
+/// entry hands that road no test of a holder: a
 /// head whose holders `decide` then drops is not passed for a shallower
 /// one.
 ///
@@ -3864,6 +3929,28 @@ pub(super) fn state(decision: &mut Decision, feed: Feed<'_>, facts: &RequestFact
     }
 }
 
+/// States in a pick made inside a lent placement map the head its first
+/// target holds ([`Overlap::in_map`]): for a worker named among `named`,
+/// the holders of the deepest head of the request that the map keeps and
+/// the decision's pass kept, that head's tokens of the request's token
+/// ids. A pick of any other worker states nothing, and so does a request
+/// the map named nobody for: the classic policy books a holder it picks
+/// at the tokens past the boundary the holder holds, and any other pick at
+/// the whole prompt. Asked only under a count of sends that credits a
+/// send's remainder ([`Table::states_head`]), by the rule every statement
+/// follows ([`told_target`]).
+fn state_head(decision: &mut Decision, named: AffinityRows<'_>) {
+    let Some(row) = told_target(decision).map(|target| target.position) else {
+        return;
+    };
+    let Some(head) = named.tree.filter(|_| named.names(row)) else {
+        return;
+    };
+    if let Decision::Pick(pick) = decision {
+        pick.targets.state(Overlap::in_map(head.matched, head.of));
+    }
+}
+
 /// Whether the profile is told of a decision's pick: the pick's first
 /// target where it is, and none for a decision that picked nobody and for
 /// a pick the binding's sessions rule placed alone and keeps from the
@@ -3938,10 +4025,10 @@ fn record_by_column(
     };
     match table.speaks(facts.hash_kind, read.read.reader, Some(row)) {
         Speaks::No => {}
-        Speaks::Plain => write_by_column(table, record, facts, read.read, held(), id, ()),
+        Speaks::Plain => write_by_column(table, record, facts, &read.read, held(), id, ()),
         Speaks::Timed => {
             let stamp = stamp_of(facts.now_micros);
-            write_by_column(table, record, facts, read.read, held(), id, stamp);
+            write_by_column(table, record, facts, &read.read, held(), id, stamp);
         }
     }
 }
@@ -3956,7 +4043,7 @@ fn write_by_column<S: Stamp>(
     table: &Table,
     record: &Arc<PrefixRecord>,
     facts: &RequestFacts<'_>,
-    read: RecordRead,
+    read: &RecordRead,
     held: bool,
     id: WorkerId,
     stamp: S,
@@ -4257,12 +4344,12 @@ impl Table {
             Speaks::No => {}
             Speaks::Plain => {
                 let held = buffers.deepest.contains(&target.id);
-                write_picked(record, buffers, read, held, target.id, ());
+                write_picked(record, buffers, &read, held, target.id, ());
             }
             Speaks::Timed => {
                 let held = buffers.deepest.contains(&target.id);
                 let stamp = stamp_of(facts.now_micros);
-                write_picked(record, buffers, read, held, target.id, stamp);
+                write_picked(record, buffers, &read, held, target.id, stamp);
             }
         }
         decision
@@ -4439,7 +4526,11 @@ impl Table {
     /// ([`Overlap::NONE`](crate::engine::Overlap::NONE)), behind a holder,
     /// behind any other worker and where nobody was named: the table of a
     /// lent map states nothing ([`Self::states`]), as the classic policy
-    /// observes no match ratio under a hash index.
+    /// observes no match ratio under a hash index. One statement stands
+    /// beside that word, under a count of sends that credits a send's
+    /// remainder ([`Self::states_head`]): a pick of a worker the head
+    /// named states the head ([`state_head`]). A host observes no series
+    /// from it.
     ///
     /// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
     #[expect(
@@ -4507,9 +4598,15 @@ impl Table {
             named: Some(named),
             ..*facts
         });
-        // By the table's own word ([`Self::states`]): a single request it
-        // decides inside a lent map states no share.
-        self.state_named(&mut decision, named, facts);
+        // By the table's own word ([`Self::states`]) a single request it
+        // decides inside a lent map states no share: the word is no where
+        // the table took a map, so one test stands here, of the other
+        // word. Under a count that credits a send's remainder a pick of a
+        // worker the head named states the head ([`Self::states_head`]).
+        debug_assert!(!self.states, "the table of a lent map states no share");
+        if self.states_head {
+            state_head(&mut decision, named);
+        }
         if let Some(((placed, marker, ids, reached), now)) = reached {
             if let Some(address) = sent_address(workers, &decision, &sends_to) {
                 record_in(&placed.map, marker, ids, reached, address, now, placed.ttl);
@@ -4559,11 +4656,11 @@ impl Table {
             Speaks::No => {}
             Speaks::Plain => {
                 let held = held(buffers);
-                write_picked(record, buffers, read.read, held, target.id, ());
+                write_picked(record, buffers, &read.read, held, target.id, ());
             }
             Speaks::Timed => {
                 let (held, stamp) = (held(buffers), stamp_of(facts.now_micros));
-                write_picked(record, buffers, read.read, held, target.id, stamp);
+                write_picked(record, buffers, &read.read, held, target.id, stamp);
             }
         }
         decision

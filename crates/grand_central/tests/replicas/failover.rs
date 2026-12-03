@@ -361,13 +361,36 @@ const NUMBERS: usize = 16;
 /// the next, and so does one whose number is held on the standby's address,
 /// by a standby that outlived its leader.
 fn first_of_the_pair(lease: &Path, flags: &[&OsStr; 6]) -> (Replica, u16) {
+    first_under(ElectionSettings::default(), lease, flags)
+}
+
+/// The slower timing the controller's own help names for a lease file on
+/// a busy volume. It is a lease of 15 s, a renew deadline of 10 s and a
+/// renewal every 2 s. A pair runs it where its case asks the first
+/// replica a call that a leader alone answers. Under the default
+/// deadline, one renewal whose durable write a busy host holds for two
+/// seconds closes that replica's fence, and the call finds no leader.
+///
+/// The pair's first lead opens one renew deadline after its take. A
+/// planned hand-over waits on none of the three numbers: a standby takes
+/// a leader's release at its next look.
+fn slower() -> ElectionSettings {
+    let mut timings = ElectionSettings::default();
+    timings.duration = Duration::from_secs(15);
+    timings.renew_deadline = Duration::from_secs(10);
+    timings.renew_period = Duration::from_secs(2);
+    timings
+}
+
+/// [`first_of_the_pair`] under `timings`.
+fn first_under(timings: ElectionSettings, lease: &Path, flags: &[&OsStr; 6]) -> (Replica, u16) {
     let mut started = Err("no number was tried".to_owned());
     for port in pair::ports(LEADER).take(NUMBERS) {
         started = Replica::start_on(
             "fleet-leader",
             (LEADER, port),
             Lease::File(lease),
-            ElectionSettings::default(),
+            timings,
             flags,
         )
         .and_then(|leader| {
@@ -938,6 +961,9 @@ async fn a_promoted_standby_whose_file_lags_keeps_the_document_it_followed() {
 /// met well inside its bound. The leader lets the lease go and answers once
 /// it leads no more, and the standby takes the lease under a higher term.
 /// The replica that stepped down then refuses the call: it does not lead.
+///
+/// The pair runs under the slower timing ([`slower`]): the call asks the
+/// first replica while it leads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head() {
     let case = async {
@@ -950,7 +976,7 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
         std::fs::write(&own, DOCUMENT).expect("the standby's file");
         let following = self::flags(&own);
 
-        let (mut leader, port) = first_of_the_pair(&lease, &flags);
+        let (mut leader, port) = first_under(slower(), &lease, &flags);
         let gateway = session_at(&leader).await.expect("the first replica leads");
         let led = gateway.term_floor();
         drop(gateway);
@@ -958,7 +984,7 @@ async fn a_leader_told_to_step_down_hands_its_lease_to_the_standby_at_its_head()
             "fleet-standby",
             (STANDBY, port),
             Lease::File(&lease),
-            ElectionSettings::default(),
+            slower(),
             &following,
         )
         .expect("the standby starts");

@@ -12,7 +12,12 @@
 // range holds. A range that holds neither is refused with
 // FAILED_PRECONDITION, and the status message names the range and the
 // controller's own. Version 2 is the first whose frames state a request's
-// hard demands (DecideRequest.demands).
+// hard demands (DecideRequest.demands). Version 3 is the first whose
+// sessions take four words, each stated or told under it alone: a
+// request's named profile and its ticket (DecideRequest.named_profile,
+// DecideRequest.ticket), a ticket's turn (ControllerFrame.turns) and the
+// pages of a Hello (GatewayFrame.hello_page). The comment on each says
+// whether a build states, tells or reads it.
 //
 // Scopes and principals: design 5.2. Three credentialed scopes, each
 // mountable on its own listener; the verified principal is transport
@@ -234,7 +239,10 @@ message Locality {
 
 // At most 64 KB a page (about 900 leases); the lease and pin counts in Hello
 // size the whole. Vetoes ride Hello.vetoes and never a page: no build reads
-// `vetoes` here.
+// `vetoes` here. A gateway sends a page only on a session whose Welcome
+// chose protocol 3 or later: a controller of an older protocol ends the
+// session of a gateway that sends one. No build sends or reads a page yet:
+// a controller of this build ends that session too, on any protocol.
 message HelloPage {
   repeated LeaseAssertion leases = 1;
   repeated Pin pins = 2;
@@ -250,6 +258,12 @@ message LeaseAssertion {
   uint32 dp_rank = 4;
   bool dispatched = 5;
   uint32 age_ms = 6;
+  // The side stands chosen: a pair's decode side that its first decision
+  // named and no dispatch booked (DecideRequest.decode_later). It books
+  // nothing and waits under no dispatch deadline, and `worker_id` and
+  // `dp_rank` are the decode that decision named. Read only where
+  // `dispatched` is false. No build states or reads it yet.
+  bool chosen = 7;
 }
 
 // A session pin the gateway holds.
@@ -314,7 +328,21 @@ message ControllerFrame {
     NotLeader not_leader = 4;
     Preempt preempt = 5;
     SpecPush spec = 6;
+    // The tickets whose turn has come. Told only on a session whose
+    // Welcome chose protocol 3 or later. No build tells it yet.
+    Turns turns = 7;
   }
+}
+
+// The turn of requests a gateway holds. Each ticket is the one an answer
+// queued its request under (Queue.ticket in policy_plugin.proto), and its
+// gateway asks that request again under it (DecideRequest.ticket). The
+// leading controller tells the frame on the session of the gateway that
+// holds the tickets. An empty list says nothing. A ticket its gateway does
+// not hold says nothing to it. A reader that knows no such frame reads
+// its term and nothing more of it.
+message Turns {
+  repeated fixed64 tickets = 1;
 }
 
 // The answer to Hello; `principal` echoes the session's principal.
@@ -575,12 +603,31 @@ message DecideRequest {
   // that speaks protocol 2 reads a stated demand on a session of either
   // version.
   Demands demands = 9;
+  // The profile this request names, as its host read it from its client:
+  // the name's bytes, 256 at most. Absent or empty, the request names none
+  // and its binding's profile decides it, as before the field. A name is
+  // read under a binding that lets a request name its profile, and under
+  // no other. A host states the field only on a session whose Welcome
+  // chose protocol 3 or later: a controller of an older protocol reads no
+  // such field, and decides the request by its binding's profile. No build
+  // states or reads it yet.
+  bytes named_profile = 10;
+  // The ticket this request holds, where an earlier answer queued it
+  // (Queue.ticket in policy_plugin.proto): the frame asks that ticket's
+  // request again. Absent, the request is a new arrival, as before the
+  // field. A host states the field only on a session whose Welcome chose
+  // protocol 3 or later: a controller of an older protocol reads no such
+  // field, and takes the request as a new arrival. No build states or
+  // reads it yet.
+  optional fixed64 ticket = 11;
 }
 
 // What a request demands of the worker that takes it. A worker meets a
 // demand by what its registration states (DemandFacts). The two numbers
 // are the asking party's own: the controller compares each with a worker's
-// and reads no more of it.
+// and reads no more of it. A runtime number of 16,777,216 or above is no
+// party's own: it is the number a controller gave a row
+// (WorkerRow.wire_number), which no build writes yet.
 //
 // Whether a worker takes images is its row's own bit, which its
 // registration states (WorkerSpec.vision). A list the demands leave nobody
@@ -600,7 +647,9 @@ message Demands {
     REFERENCES_WORKER = 3;
   }
   // The runtime the request stays on, as a number: only a worker that
-  // states the same number takes it. 0 demands none.
+  // states the same number takes it. A number below 16,777,216 is a
+  // registering party's own (DemandFacts.runtime), and a number from there
+  // up is a row's wire number (WorkerRow.wire_number). 0 demands none.
   uint32 runtime = 1;
   // The request needs a worker that takes images.
   bool vision = 2;
@@ -692,6 +741,13 @@ message WatchWorkersRequest {
   // replay (replicas match by position and term: the replication contract's
   // rejoin check); a synced standby behind it holds the stream and delivers
   // as it applies, and ends it UNAVAILABLE where it is no longer synced.
+  // A leader whose first take found no row in its store holds that
+  // SnapshotRequired back where the position is another run's, the stream
+  // open and silent, until its list is proven: a row stands, none is
+  // pending, and no row and no status was written for 5 seconds; or 120
+  // seconds have passed since the take. The watcher keeps the list it holds
+  // meanwhile. A position that leader's own log passed and no longer holds
+  // is this run's, and is answered at once.
   // Each run of a controller starts its log at a place drawn
   // below 2^48. A later run can take a term again, at each start where the
   // lease is not shared and where a shared lease's record was lost, and the
@@ -893,6 +949,36 @@ message WorkerRow {
   // the default's own number, and zero is a window of no wait. A reader
   // that knows no such field reads every row at the default window.
   optional uint32 drain_settle_secs = 32;
+  // The number the controller that holds the row gives the row's runtime
+  // over its transport. Two rows of one controller state one number
+  // exactly where it reads them as one runtime over one transport, and a
+  // request held to one runtime and transport demands that number
+  // (Demands.runtime). The numbers are the controller's own, 16,777,216
+  // and above: they are compared and read no further. A registering
+  // party's own number is below that (DemandFacts.runtime): one field of
+  // a demand carries either, and the two read apart while each party
+  // keeps to its range. 0 states none. A reader that knows no such field
+  // reads every row as one that states none. No build writes or reads it
+  // yet.
+  uint32 wire_number = 33;
+  // The HTTP version the worker answered at its registration on a
+  // clear-text URL, as the controller that registered it found. Unset:
+  // none was found, and a reader dials the worker as it did before the
+  // field. A row whose wire is not HTTP states none, and so does a row
+  // under TLS, where the transport's own negotiation picks. A number this
+  // contract does not name reads as unset. A reader that knows no such
+  // field reads every row as unset. No build writes or reads it yet.
+  HttpVersion http_version = 34;
+}
+
+// The HTTP version a worker speaks on a clear-text URL
+// (WorkerRow.http_version).
+enum HttpVersion {
+  HTTP_VERSION_UNSPECIFIED = 0;
+  // HTTP/1.1.
+  HTTP_VERSION_HTTP1_1 = 1;
+  // HTTP/2 by prior knowledge.
+  HTTP_VERSION_HTTP2 = 2;
 }
 
 // A provider that finds workers by itself, as a row's maker. Neither
@@ -1039,7 +1125,10 @@ message Signals {
 // (WorkerSpec.vision). A frame states the demands these facts are held
 // against (DecideRequest.demands).
 message DemandFacts {
-  // The worker's runtime, as a number. 0 states none.
+  // The worker's runtime, as a number of its registering party's own, below
+  // 16,777,216: the numbers from there up are a controller's
+  // (WorkerRow.wire_number). A number from there up is compared as it
+  // stands, and can meet a row's wire number. 0 states none.
   uint32 runtime = 1;
   // The worker processes media by reference.
   bool references = 2;
@@ -1236,6 +1325,14 @@ message DeregisterWorkerRequest {
 // Redacted by default: URLs lose credentials, session keys and header values
 // are fingerprinted, plugin state dumps hash identifiers. A standby is
 // restored on its Replicate stream (ReplicationSnapshot), never by this call.
+//
+// A standby that is synced with its leader's log answers three slices:
+// SLICE_WORKERS and SLICE_SPEC, its leader's as the log told them, and
+// SLICE_KV_INDEX, its own. A request that names SLICE_HEALTH, SLICE_LOADS,
+// SLICE_SESSIONS, SLICE_LEASES or SLICE_GATEWAYS is refused whole,
+// UNAVAILABLE with the NotLeader that names the leader: the five are the
+// leader's own state, which no entry of the log carries. A standby that is
+// not synced refuses every request so.
 message SnapshotRequest {
   enum Slice {
     SLICE_UNSPECIFIED = 0;
@@ -1264,13 +1361,23 @@ message SnapshotRequest {
   // either bound left a row out. The leases and the gateways keep bounds
   // of their own (LeaseRow, GatewayRow).
   uint32 limit = 4;
+  // The sessions asked of SLICE_SESSIONS: each a session's value, as
+  // Pin.key and SessionRow.key tell it. 128 at most, and no key of 0. The
+  // slice tells where the keys asked are pinned (SessionRow), and never
+  // the table: asked with no key it is refused, INVALID_ARGUMENT by this
+  // field, and so are keys stated with the slice not asked. A key asked
+  // twice is told once. A controller that knows no such field refuses
+  // SLICE_SESSIONS by the slice's name.
+  repeated fixed64 session_keys = 5 [packed = true];
 }
 
 message Snapshot {
-  // The leader's term at the snapshot (the fencing floor), not the write term
-  // of any position: that is `replication_term`.
+  // The term of the replica that answers, at the snapshot: the one it leads
+  // (the fencing floor), or on a standby the one its log follows. Not the
+  // write term of any position: that is `replication_term`.
   uint64 term = 1;
   uint64 generation = 2;
+  // The replica that answers: the leader, or a standby.
   string controller_id = 3;
   repeated WorkerRow workers = 4;
   repeated HealthRow health = 5;
@@ -1345,12 +1452,25 @@ message LoadSample {
   bool resident_counted = 4;
 }
 
+// A pin of a session the controller's table holds, as SLICE_SESSIONS tells
+// it for a key the request asks (SnapshotRequest.session_keys). A key tells
+// one row for each pin a decision at the snapshot finds: its preferred
+// worker first, its failover behind it. A key the table does not hold
+// tells none, and neither does one past its end. The rows come in the
+// order the keys are asked, `limit` of them at most. The leader's own
+// state: no entry of the log carries a pin.
 message SessionRow {
   // The session's value, as in Pin.
   fixed64 key = 1;
   fixed64 worker_id = 2;
+  // The rank the worker's row states. 0 where the worker left: its pin
+  // stands for a time behind it.
   uint32 dp_rank = 3;
+  // Since the last decision that read the key. The field's largest value
+  // stands for a longer time.
   uint32 idle_ms = 4;
+  // Empty in a snapshot's row: the table keeps the session's value, which
+  // holds its model's name no more.
   string model = 5;
 }
 
@@ -1426,11 +1546,12 @@ message PluginState {
   bool state_truncated = 9;
 }
 
-// The leader's cache index, summed: the indexes its workers' cache events
-// write, one a model. With `models`, the indexes of the models named. A
-// worker row writes the index of its first model alone, so the worker rows
-// told for a model can outnumber `workers`. The leader's own state: no
-// entry of the log carries a block. This slice never sets `truncated`.
+// The cache index of the replica that answers, summed: the indexes its
+// workers' cache events write, one a model. With `models`, the indexes of
+// the models named. A worker row writes the index of its first model alone,
+// so the worker rows told for a model can outnumber `workers`. Each
+// replica's own state, a standby's too: its own streams write its index,
+// and no entry of the log carries a block. This slice never sets `truncated`.
 // The five counts are read a row at a time: they are not one instant's.
 message KvIndexSummary {
   // The blocks the rows told hold. A block two rows hold counts twice.

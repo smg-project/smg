@@ -77,7 +77,10 @@
 //! with, on the rows its own discovery made. A host can hand the holder
 //! its own HTTP clients too ([`Objects::with_http_clients`]): each object
 //! that dials over HTTP takes its client there, and a client certificate
-//! the host built them with reaches every such worker.
+//! the host built them with reaches every such worker. A host can hand the
+//! holder its own breaker settings as well
+//! ([`Objects::with_circuit_breaker`]): each object is built with them, and
+//! on the worker crate's default where the host hands none.
 //!
 //! # The adapters
 //!

@@ -55,7 +55,8 @@ pub(crate) struct Admin {
     pub(crate) loads: Arc<dyn Fn() -> LoadTotals + Send + Sync>,
     /// The decide call's counts, rendered with the metrics.
     pub(crate) decides: Arc<DecideStats>,
-    /// The store, whose counts the metrics render reads.
+    /// The store, whose counts the metrics render reads, and its engine's
+    /// shadow counts with them.
     pub(crate) store: Arc<MemoryStore>,
     /// The reader of the members outside the standing generation's lists,
     /// `engines` then `zones`: the holder of the rows counts them at each
@@ -114,6 +115,7 @@ async fn metrics(AxumState(admin): AxumState<Admin>) -> Response {
             || Scraped {
                 store: admin.store.stats(),
                 outside: (admin.outside)(),
+                shadows: Some(&admin.store),
             },
         ),
     )

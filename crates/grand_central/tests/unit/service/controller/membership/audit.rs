@@ -144,12 +144,12 @@ fn a_removal_health_asked_leaves_an_audit_line_that_names_health() {
     let _beside = Dispatch::new(NoSubscriber::default());
     let _kept = subscriber::set_default(subscriber);
 
-    let (store, door) = hosted_door();
+    let (_, door) = hosted_door();
     let key = "private/health-key";
     let maker = found(key);
     door.found_one(&maker, URL, &|_| found_facts())
         .expect("registered");
-    let row = store.by_key(URL).expect("the row health saw");
+    let row = door.read_under(URL).expect("the row health saw");
     let seen = RowRevision {
         row: row.id,
         revision: row.revision,
@@ -192,7 +192,7 @@ fn every_write_of_a_provider_leaves_its_audit_line() {
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _kept = tracing::subscriber::set_default(subscriber);
 
-    let (store, door) = door();
+    let (_, door) = door();
     let hosted = ReplicaMembershipWriter::new(Arc::new(door), operator(), under(TERM));
     let key = "private/provider-key";
     let maker = found(key);
@@ -213,7 +213,15 @@ fn every_write_of_a_provider_leaves_its_audit_line() {
     hosted
         .rows(&maker, Precondition::Any, &ranks)
         .expect("registered ranks");
-    let [first, second] = rank_urls.map(|url| store.by_key(url).expect("a rank").id.0);
+    let [first, second] = rank_urls.map(|url| {
+        hosted
+            .door
+            .objects
+            .read_row_under(url)
+            .expect("a rank")
+            .id
+            .0
+    });
     hosted
         .rows(&maker, Precondition::Any, &ranks)
         .expect("unmoved ranks");
@@ -228,7 +236,13 @@ fn every_write_of_a_provider_leaves_its_audit_line() {
             }],
         )
         .expect("registered plain and retired ranks");
-    let id = store.by_key(URL).expect("the registered row").id.0;
+    let id = hosted
+        .door
+        .objects
+        .read_row_under(URL)
+        .expect("the registered row")
+        .id
+        .0;
     let refreshed = || WorkerFacts {
         max_running: Some(8),
         ..found_facts()
@@ -242,7 +256,11 @@ fn every_write_of_a_provider_leaves_its_audit_line() {
             ..refreshed()
         })
         .expect("replaced");
-    let row = store.by_key(URL).expect("the replaced row");
+    let row = hosted
+        .door
+        .objects
+        .read_row_under(URL)
+        .expect("the replaced row");
     let new = row.id.0;
     let seen = standing(&row);
     let by = Remover::Registrant(&maker);

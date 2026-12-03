@@ -920,7 +920,7 @@ impl Format {
                 },
                 Some(markers) => (json::list_tag(markers, &named, count), true),
             },
-            CallSyntax::Json => (json::calls(markers?, &named, count), true),
+            CallSyntax::Json => (json::calls(markers?, self.layout(), &named, count), true),
             CallSyntax::Keyed(tags) if *tags == KeyedTags::PLAIN => {
                 (keyed::compact_calls(markers?, &named, count), true)
             }

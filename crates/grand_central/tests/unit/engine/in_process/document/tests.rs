@@ -29,8 +29,8 @@ use crate::{
             lists::PublishedList,
             membership::tests::{handed, id, registry, remove},
             single::tests::{
-                decided, hearing_spec_at, hearing_stages, keyed_by_block, keyed_cache_aware, pool,
-                request, Asks, Heard, MODEL,
+                decided, hearing_spec_at, hearing_stages, keyed_by_block, keyed_cache_aware,
+                lending, pool, request, Asks, Heard, MODEL,
             },
             task::tests::stock,
             InProcess, LendsLists, WorkerLists,
@@ -39,7 +39,7 @@ use crate::{
         view::{Candidate, RequestFacts, WorkerId},
     },
     policies::random::Random,
-    stages::{registry::StageRegistry, Lifecycle},
+    stages::{registry::StageRegistry, Lifecycle, DEFAULT_MEAN_PREFILL_TOKENS},
     store::{GatewayId, StaleGeneration},
     tracking::{
         lease::{EventKind, EventSet, Membership},
@@ -301,6 +301,87 @@ fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
     }
 }
 
+/// The `cache_aware` preset under the generation `number`, with its tree
+/// index. Where `credits`, its `prefix-affinity` writes the uncached
+/// credit.
+fn cache_aware_under(number: u64, credits: bool) -> AppliedSpec {
+    use crate::document::spec::{ScoreSpec, ScoreStage};
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = number;
+    let profile = document.profiles.get_mut("cache_aware");
+    for stage in &mut profile.expect("the preset's profile").score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(prefix)) = stage {
+            let spill = prefix.spill.get_or_insert_with(Default::default);
+            spill.uncached_credit = credits.then_some(true);
+        }
+    }
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// The tokens the document in force counts as sent to the worker `to`
+/// names.
+fn tokens_sent_to(engine: &InProcess, to: &Target) -> u64 {
+    let row = Candidate {
+        id: to.id,
+        dp_rank: to.dp_rank,
+        ..Candidate::default()
+    };
+    let credit = &engine.standing_spec().engine().sent_credits[0];
+    credit.read(&RequestFacts::default(), &row).tokens
+}
+
+/// A later document that writes the uncached credit counts a send to a
+/// holder at what is left to prefill, from the call on. The standing
+/// document's one count counts every send whole, and its engine tells it
+/// a dispatch in line. The later document's count credits a send's
+/// remainder, so its engine asks what the pick's worker holds of the
+/// prompt, by the decision's own statement. A prompt sent again to the
+/// worker that holds all of it then counts the mean prefill of the
+/// profile's `least-load`, where it counted the whole prompt. The host
+/// lends its token tree, and each request names its entry there: the
+/// tree's match names the holder, and the pick states the match.
+#[test]
+fn a_later_document_that_writes_the_uncached_credit_counts_a_send_by_what_its_worker_holds() {
+    const PROMPT: u32 = 4_096;
+    let (engine, _tree) = lending(cache_aware_under(1, false));
+    engine.set_registry(handed(&registry(2)));
+    let members = PublishedList::new(pool(2));
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+    let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+    let send = |seed: u64| {
+        let mut asked = request();
+        asked.facts.seed = seed;
+        asked.facts.prompt_tokens = PROMPT;
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks {
+            key: Some(&tokens),
+            ..Asks::of(asked, Some(&members))
+        };
+        let now = Instant::now();
+        let decided = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now);
+        let mut guard = decided.expect("a decision");
+        let sent_to = guard.take(0).expect("the first target");
+        guard.dispatched(now);
+        sent_to
+    };
+    // The prompt's first send is a miss and its second names the holder:
+    // both count whole under the standing document.
+    let holder = send(0);
+    assert_eq!(tokens_sent_to(&engine, &holder), u64::from(PROMPT));
+    assert_eq!(send(1).id, holder.id, "the prompt goes back to its worker");
+    assert_eq!(tokens_sent_to(&engine, &holder), 2 * u64::from(PROMPT));
+
+    let applied = engine.apply(cache_aware_under(2, true));
+    applied.expect("a number above the standing one");
+    let stood = tokens_sent_to(&engine, &holder);
+    assert_eq!(send(2).id, holder.id, "the prompt goes back to its worker");
+    assert_eq!(
+        tokens_sent_to(&engine, &holder) - stood,
+        u64::from(DEFAULT_MEAN_PREFILL_TOKENS),
+        "the holder of the whole prompt is sent the mean prefill"
+    );
+}
+
 /// The stock document `least_load` under the generation `number`, with a
 /// second profile `late` of the same stages bound to a model no case asks
 /// for. `limits` are the milliseconds a send counts for under the stock
@@ -437,6 +518,43 @@ fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force(
     let refused = engine.apply(worded(4, Pairing::Off, 0));
     assert!(refused.is_err(), "a number not above the standing one");
     assert_eq!(said(&engine), (Pairing::Strict, true), "what stood");
+}
+
+/// Whether some decision of one of a request's phases places by a ring
+/// under the document in force ([`InProcess::needs_ring`]). The whole
+/// document's word is read first: under a document with no ring picker no
+/// phase needs one. Where a ring picker stands under the single phase
+/// alone, a single request needs the ring and a pair's two phases need
+/// none: a ring that another phase's profile alone needs is not read for
+/// them. A request of several phases needs it where one of them does. The
+/// word is the document's in force, and turns where one is applied.
+#[test]
+fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
+    use crate::engine::view::Phase;
+
+    let plain = || PolicySpec::preset("round_robin").expect("a built-in preset");
+    let checked = |mut document: PolicySpec, number: u64| {
+        document.generation = number;
+        AppliedSpec::validate(&document).expect("the document validates")
+    };
+    let (single, pair) = ([Phase::Single], [Phase::Prefill, Phase::Decode]);
+    let engine = InProcess::new(checked(plain(), 1));
+    assert!(!engine.needs_ring(&single), "no ring picker");
+    assert!(!engine.needs_ring(&pair), "no ring picker");
+
+    // A ring picker under the single phase alone, ahead of a plain
+    // binding of every phase.
+    let mut ringed = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    let mut rest = plain();
+    ringed.profiles.append(&mut rest.profiles);
+    ringed.bindings[0].matcher.phase = vec![Phase::Single];
+    ringed.bindings.append(&mut rest.bindings);
+    let applied = engine.apply(checked(ringed, 2));
+    applied.expect("a number above the standing one");
+    assert!(engine.needs_ring(&single), "the single phase's picker");
+    assert!(!engine.needs_ring(&pair), "another phase's ring");
+    assert!(engine.needs_ring(&[Phase::Prefill, Phase::Single]));
+    assert!(!engine.needs_ring(&[]), "no phase");
 }
 
 /// A word of a lease issued under a document that was replaced since is

@@ -1378,6 +1378,7 @@ impl CliArgs {
             .maybe_model_path(self.model.model_path.as_ref())
             .maybe_tokenizer_path(self.model.tokenizer_path.as_ref())
             .maybe_chat_template(self.model.chat_template.as_ref())
+            .trust_remote_code(self.model.trust_remote_code)
             .model_aliases(model_aliases)
             .maybe_oracle(oracle)
             .maybe_postgres(postgres)
@@ -1607,13 +1608,15 @@ impl CliArgs {
     /// or spawned.
     ///
     /// The stock stages are this gateway's own table of them
-    /// (`RouterConfig::stock_stages`), which says that a gateway lends its
+    /// (`RouterConfig::stage_table`), which says that a gateway lends its
     /// ring: the print is the document a gateway's own process runs. A
     /// standalone controller keeps its own ring and counts it in blocks.
     /// Its check refuses a prefix ring whose depth holds no whole block of
     /// the document's size, as under `--block-size 512`. It keys short a
     /// ring whose depth ends on none, as under `--block-size 100`. A depth
-    /// of whole blocks suits both.
+    /// of whole blocks suits both. Its check refuses the uncached credit
+    /// too (`--balance-uncached-credit`): its store keeps no pick's word of
+    /// what a worker holds.
     pub(crate) fn policy_spec_print(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1633,7 +1636,7 @@ impl CliArgs {
         };
         // A document this gateway's check refuses is still the one the flags
         // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, RouterConfig::stock_stages()) {
+        match config.hosted_policy(&document, &config.stage_table(None)) {
             Ok(_) => PolicySpecPrint::Document(yaml),
             Err(refusal) => PolicySpecPrint::DocumentRefused {
                 document: yaml,

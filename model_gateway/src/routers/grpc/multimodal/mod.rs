@@ -119,10 +119,8 @@ pub(crate) use refs::{MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
 pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};
-pub(crate) use transparency::engine_transparency_policy;
 pub(crate) use transport::{
-    init_mm_transport_defaults, mm_image_wire_cap_over, mm_rdma_exporter,
-    mm_shared_image_wire_dtype_over,
+    init_mm_transport_defaults, mm_image_wire_facts_over, mm_rdma_exporter,
 };
 
 /// The response for an error of assembling or planning a request's

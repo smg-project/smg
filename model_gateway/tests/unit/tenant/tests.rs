@@ -93,3 +93,20 @@ fn matches_what_tenant_identity_actually_produces() {
         canonical_tenant_key(TenantIdentity::Anonymous).as_str()
     ));
 }
+
+/// A `header:` key is the key a tenant header's identity makes, and no
+/// other identity's key is one: the form a request resolves to only while
+/// the tenant header is trusted.
+#[test]
+fn only_a_header_identitys_key_is_a_header_tenant_key() {
+    let header = canonical_tenant_key(TenantIdentity::Header(Arc::from("team-red")));
+    assert!(is_header_tenant_key(header.as_str()));
+    for other in [
+        TenantIdentity::Authenticated(Arc::from("team-red")),
+        TenantIdentity::IpAddress("127.0.0.1".parse().unwrap()),
+        TenantIdentity::Anonymous,
+    ] {
+        let key = canonical_tenant_key(other);
+        assert!(!is_header_tenant_key(key.as_str()), "{}", key.as_str());
+    }
+}

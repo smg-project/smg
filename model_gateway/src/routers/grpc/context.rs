@@ -266,9 +266,9 @@ pub(crate) struct ProcessingState {
 
     /// The parser for this chat completion or message. Preparation sets the request's choice,
     /// from its `X-SMG-Parser` header or the configured default; request building then sets the
-    /// parser that reads the response, Symphony when a table takes the request and legacy
-    /// otherwise, which the response reports as `x-smg-parser`. `None` on the other endpoints,
-    /// which keep the legacy parsers.
+    /// parser that reads the response, which the response reports as `x-smg-parser`: Symphony
+    /// where a table reads it (always under the `symphony` choice) and legacy otherwise. `None` on
+    /// the other endpoints, which keep the legacy parsers.
     pub parser: Option<ParserChoice>,
 
     /// The parser names the request's model's cards set (its workers' labels), resolved once
@@ -499,6 +499,10 @@ pub(crate) struct DispatchContext {
     /// at the edge (see `helpers::request_wall_clock`).
     pub created: u64,
     pub headers: Option<HeaderMap>,
+    /// The request's caller, as its route's meta names it, moved here at
+    /// the build: a retry's selection states it to Grand Central again,
+    /// under the spec in force at that attempt.
+    pub caller: Option<TenantRequestMeta>,
     pub rate_limit_cell: Option<Arc<RateLimitCell>>,
     pub routing: RoutingSnapshot,
     pub wire: WireConstraint,
@@ -1484,6 +1488,7 @@ impl RequestContext {
             streaming,
             created,
             headers,
+            caller: tenant_request_meta,
             rate_limit_cell,
             routing,
             wire,

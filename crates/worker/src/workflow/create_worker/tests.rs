@@ -1437,3 +1437,23 @@ fn a_constrained_decoding_label_must_name_a_policy() {
         "{update}"
     );
 }
+
+#[test]
+fn a_card_keeps_its_own_aliases_and_takes_each_alias_of_the_map_once() {
+    // The card comes with two aliases, one of them also in the map. The map
+    // adds its other alias of the model behind them and none twice.
+    let mut own = ModelCard::new("m");
+    own.aliases = vec!["second".to_string(), "first".to_string()];
+    let mut spec = WorkerSpec::new("http://worker:8080");
+    spec.models = WorkerModels::Single(Box::new(own));
+    let aliases = alias_map(&[
+        ("first", "m"),
+        ("third", "m"),
+        ("m", "m"),
+        ("elsewhere", "other-model"),
+    ]);
+
+    let card = build_model_card("m", &spec, &HashMap::new(), &aliases);
+
+    assert_eq!(card.aliases, ["second", "first", "third"]);
+}

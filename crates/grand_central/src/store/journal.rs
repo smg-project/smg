@@ -52,9 +52,10 @@ pub trait Journal: Send + Sync {
     /// about as the write leaves it (`None` for a removal) and the row the
     /// write took out (a removal's row, a replacement's old incarnation).
     /// Where a write's writer handed the store the row it leaves, that row
-    /// is told and the table then takes it. Where it handed the row the
-    /// write takes out, that row is told with the table's status. A write
-    /// that hands none tells that row as the table held it. A status is
+    /// is told and the table then takes its entry of it. Where it handed
+    /// the row the write takes out, that row is told with the status the
+    /// entry held. A write that hands none tells that row as the store
+    /// kept it. A status is
     /// not told here: it has its own call ([`Journal::status`]), and the
     /// crate's log refuses one that is handed here. `at` is
     /// the place of the leader's event the write applies, on a store that
@@ -92,7 +93,9 @@ pub trait Journal: Send + Sync {
     /// models the row serves at the write, the one fact of its row a
     /// reader of a status reads: a watch that asked for some. They are the
     /// writer's where it handed them, as a holder of worker objects does
-    /// on a leader and on a standby, and the table's row's otherwise.
+    /// on a leader and on a standby, and the kept row's otherwise: a store
+    /// that kept no row of the member writes no status that comes with
+    /// none.
     /// `at` and `term` are as [`Journal::member`] has them, and the answer
     /// is whether the write goes on. No journal says no to a status that
     /// names no term. To a status handed here the crate's log says no in
@@ -157,9 +160,10 @@ pub trait Journal: Send + Sync {
     /// call that arrives under no lock of the store. It follows
     /// each such write, and a call that wrote nothing may be followed by
     /// it too. What a journal wakes at its writes it wakes here, so no
-    /// writer and no reservation waits behind the wake; a journal that
-    /// wakes nobody leaves it empty. A journal that hands its writes on to
-    /// another hands this call on too, or the other's wake is never made.
+    /// writer and no issue of a lease waits behind the wake; a journal
+    /// that wakes nobody leaves it empty. A journal that hands its writes
+    /// on to another hands this call on too, or the other's wake is never
+    /// made.
     fn released(&self) {}
 
     /// The store restores a snapshot that stands at `at`: the journal starts

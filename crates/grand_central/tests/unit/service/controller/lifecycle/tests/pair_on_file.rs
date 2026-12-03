@@ -9,7 +9,7 @@
 //! handed ([`Bed::told`]), then tells the rule the same word from the view
 //! a guard would lend of the same pair ([`Bed::held_tells_of`]).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use parking_lot::Mutex;
 
@@ -110,6 +110,29 @@ fn picked_on_file() -> Pick {
         },
         session_verdict: SessionVerdict::None,
     }
+}
+
+/// [`picked_on_file`] under each side's own word of whether its stages
+/// hear of it, the prefill's first, as the file keeps the two.
+fn picked_on_file_under(untold: [bool; 2]) -> Pick {
+    let own = picked_on_file();
+    let mut targets = if untold[0] {
+        Targets::untold()
+    } else {
+        Targets::new()
+    };
+    for target in own.targets.iter() {
+        let pair = target.pair.map(|pair| Pair {
+            decode_placing: if untold[1] {
+                DecodePlacing::RULE_UNTOLD
+            } else {
+                pair.decode_placing
+            },
+            ..pair
+        });
+        targets.push(Target { pair, ..*target });
+    }
+    Pick { targets, ..own }
 }
 
 /// [`picked`] under each side's own word of whether its stages hear of it,
@@ -247,17 +270,18 @@ impl Bed {
         MemoryStore::issue_pair(&self.store, record, side).expect("the key is free");
     }
 
-    /// Hands the file `said` of the pair `id` as its gateway's frame.
+    /// Hands the file `said` of the pair `id` as its gateway's frame. A
+    /// dispatch is read at the instant its word carries.
     fn frame(&self, id: u64, said: Said) {
         let hand = open(&self.store, GATEWAY);
         match said {
-            Said::Dispatched(dispatch, _) => {
+            Said::Dispatched(dispatch, at) => {
                 let frame = proto::Dispatched {
                     side: framed(Some(dispatch.side)).into(),
                     target_index: dispatch.target_index.into(),
                     ..a_dispatched(id)
                 };
-                dispatched(&self.store, &hand, &frame, self.now).expect("the frame reads");
+                dispatched(&self.store, &hand, &frame, at).expect("the frame reads");
             }
             Said::Completed(outcome) => {
                 let frame = proto::Completed {
@@ -867,5 +891,121 @@ fn a_release_is_told_of_a_side_the_rule_keeps() {
         let [on_file, held] = bed.both_of(pick, 2, 0, true, &whole);
         assert_eq!(on_file, [Event::Released(prefill(2), GONE)], "{untold:?}");
         assert_eq!(on_file, held, "{untold:?}: as a guard's words");
+    }
+}
+
+/// The reason of a side's end by its dispatch deadline.
+const ABANDONED: ReleaseReason = ReleaseReason::Abandoned;
+
+/// `lease` as its issue is told again at `micros`, under the pick `on_file`.
+fn again(lease: Lease, micros: u64, on_file: Pick) -> Event {
+    let issued = Lease {
+        issued_micros: micros,
+        ..lease
+    };
+    Event::Issued(issued, Box::new(Decision::Pick(on_file)))
+}
+
+/// A pair whose prefill's dispatch is said behind the end its deadline gave
+/// is filed again, and its stages hear that in their own words. Each side
+/// hears its issue, its release and its issue again, the prefill's first,
+/// then its dispatch and its end: each once, in that order. Both second
+/// issues are dated at the read of the prefill's frame, each under the
+/// lease its first issue was told under and the pick as the file keeps it.
+/// A stage that books by those words holds nothing behind the ends.
+#[test]
+fn a_pair_filed_again_is_told_each_sides_issue_again_ahead_of_its_prefills_dispatch() {
+    let bed = Bed::new();
+    bed.file_pair(1, LeaseState::ISSUED);
+    let decided = Decision::Pick(picked());
+    bed.issue_told(&prefill(1), &decided);
+    bed.issue_told(&decode(1), &decided);
+    let late = bed.deadline_passes() + Duration::from_secs(30);
+    for side in [Side::Prefill, Side::Decode] {
+        bed.frame(1, Said::Dispatched(dispatch(side, 0), late));
+    }
+    bed.frame(1, Said::Completed(ended(1, Side::Prefill, P)));
+    bed.frame(1, Said::Completed(ended(1, Side::Decode, D0)));
+    let told = bed.told();
+    let at = bed.store.micros(late);
+    assert_ne!(at, ISSUED_MICROS);
+    assert_eq!(
+        told,
+        [
+            Event::Issued(prefill(1), Box::new(decided)),
+            Event::Issued(decode(1), Box::new(decided)),
+            Event::Released(prefill(1), ABANDONED),
+            Event::Released(decode(1), ABANDONED),
+            again(prefill(1), at, picked_on_file()),
+            again(decode(1), at, picked_on_file()),
+            Event::Dispatched(prefill(1), target(P, 1), Side::Prefill, SINCE),
+            Event::Dispatched(decode(1), target(D0, 0), Side::Decode, SINCE),
+            Event::Completed(prefill(1), ended(1, Side::Prefill, P)),
+            Event::Completed(decode(1), ended(1, Side::Decode, D0)),
+        ]
+    );
+    assert!(Books::left_by(&told).is_empty(), "the books balance");
+}
+
+/// A decode side that stood chosen stands chosen in the pair filed again:
+/// no stage heard of it, and none hears an issue of it at the prefill's
+/// late dispatch. Its own dispatch is its issue, as on any file.
+#[test]
+fn a_pair_filed_again_keeps_its_decode_chosen_and_that_sides_dispatch_is_its_issue() {
+    let bed = Bed::new();
+    bed.file_pair(1, LeaseState::Chosen);
+    let decided = Decision::Pick(picked());
+    bed.issue_told(&prefill(1), &decided);
+    let late = bed.deadline_passes() + Duration::from_secs(30);
+    bed.frame(1, Said::Dispatched(dispatch(Side::Prefill, 0), late));
+    bed.frame(1, Said::Dispatched(dispatch(Side::Decode, 1), late));
+    let told = bed.told();
+    let at = bed.store.micros(late);
+    let sent = Lease {
+        booked: D1,
+        ..decode_sent(1)
+    };
+    assert_eq!(
+        told,
+        [
+            Event::Issued(prefill(1), Box::new(decided)),
+            // The chosen decode leaves with its prefill, for no stage.
+            Event::Released(prefill(1), ABANDONED),
+            again(prefill(1), at, picked_on_file()),
+            Event::Dispatched(prefill(1), target(P, 1), Side::Prefill, SINCE),
+            again(sent, at, picked_on_file()),
+            Event::Dispatched(sent, target(D1, 2), Side::Decode, SINCE),
+        ]
+    );
+}
+
+/// In a pair filed again a side its sessions rule keeps from the profile is
+/// told no issue and no dispatch, as at its first filing, beside a side of
+/// the same pair that is told whole. The pick lent with an issue told
+/// again states both words. Each side's release at the deadline is told,
+/// whichever word the side keeps.
+#[test]
+fn a_pair_filed_again_tells_no_issue_of_a_side_the_rule_keeps() {
+    for untold in [[true, false], [false, true], [true, true]] {
+        let bed = Bed::new();
+        bed.file_pair_under(1, LeaseState::ISSUED, untold);
+        let late = bed.deadline_passes() + Duration::from_secs(30);
+        let released = [prefill(1), decode(1)].map(|side| Event::Released(side, ABANDONED));
+        assert_eq!(bed.told(), released, "{untold:?}");
+        for side in [Side::Prefill, Side::Decode] {
+            bed.frame(1, Said::Dispatched(dispatch(side, 0), late));
+        }
+        let (at, on_file) = (bed.store.micros(late), picked_on_file_under(untold));
+        let sent = [
+            Event::Dispatched(prefill(1), target(P, 1), Side::Prefill, SINCE),
+            Event::Dispatched(decode(1), target(D0, 0), Side::Decode, SINCE),
+        ];
+        let issues = [prefill(1), decode(1)].map(|side| again(side, at, on_file));
+        let hears = |words: [Event; 2]| {
+            let own = words.into_iter().zip(untold);
+            own.filter(|(_, untold)| !untold).map(|(word, _)| word)
+        };
+        let heard: Vec<Event> = hears(issues).chain(hears(sent)).collect();
+        assert_eq!(bed.told(), heard, "{untold:?}");
     }
 }

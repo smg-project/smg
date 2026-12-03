@@ -12,6 +12,8 @@ use tokio::time::Instant;
 use tokio::{sync::Notify, time::error::Elapsed};
 use tracing::{debug, trace};
 
+use super::fifo::Fifo;
+
 /// Token bucket for admission control.
 ///
 /// With `refill_rate == 0` it is a concurrency semaphore: a request takes a
@@ -62,18 +64,55 @@ struct TokenBucketInner {
     /// `test-util` is on (the bench binary, the integration tests), its `now()`
     /// checks a flag on every call, which would skew the admission benches.
     last_refill: Instant,
-    next_waiter_id: u64,
-    /// FIFO waiters.
-    waiters: VecDeque<Waiter>,
+    /// FIFO waiters, each under the id of its place.
+    waiters: Fifo<Waiter>,
     /// Granted-but-uncollected waiter ids; their tokens are already
     /// deducted from the pool.
     granted: HashSet<u64>,
 }
 
 struct Waiter {
-    id: u64,
     tokens: f64,
     notify: Arc<Notify>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Waiter ids `waiter_position` read on this thread, for the tests that
+    /// count them.
+    static WAITER_ID_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The id of a place in the queue, as `waiter_position` reads it.
+fn waiter_id(place: &(u64, Option<Waiter>)) -> u64 {
+    #[cfg(test)]
+    WAITER_ID_READS.set(WAITER_ID_READS.get() + 1);
+    place.0
+}
+
+/// Places from the front that `waiter_position` walks: over so few entries
+/// a walk is the cheaper search. A queue of the default size is walked
+/// whole, as before, unless the empty places of waiters that left carry it
+/// past this count.
+const WALKED_PLACES: usize = 128;
+
+/// The place of waiter `id` in the queue. A queue of up to `WALKED_PLACES`
+/// places is walked from the front. A longer one is walked that far and
+/// then halved, as it stands in id order (a waiter joins at the back with
+/// the next id and a waiter that leaves keeps the order): a waiter that
+/// leaves a long queue reads a bounded count of ids, not one for every
+/// waiter ahead of it. Inlined into the drop of the waiter guard, where the
+/// walk stood.
+#[inline]
+fn waiter_position(places: &VecDeque<(u64, Option<Waiter>)>, id: u64) -> Option<usize> {
+    if places.len() <= WALKED_PLACES {
+        return places.iter().position(|place| waiter_id(place) == id);
+    }
+    places
+        .iter()
+        .take(WALKED_PLACES)
+        .position(|place| waiter_id(place) == id)
+        .or_else(|| places.binary_search_by_key(&id, waiter_id).ok())
 }
 
 /// Removes a cancelled waiter; returns an uncollected grant to the pool.
@@ -99,8 +138,10 @@ impl Drop for FifoWaiterGuard<'_> {
             // A partial return shrinks the front's deficit without granting
             // it; re-arm its refill timer at the new, earlier instant.
             self.bucket.wake_front_locked(&inner);
-        } else if let Some(pos) = inner.waiters.iter().position(|w| w.id == self.id) {
-            inner.waiters.remove(pos);
+        } else if let Some(pos) = waiter_position(inner.waiters.places(), self.id) {
+            // The place is emptied where it stands: the waiters behind it
+            // do not move up for it.
+            inner.waiters.leave_at(pos);
             // The removal may have made the next waiter affordable, or (with
             // refill) promoted a new front that must arm its refill timer.
             self.bucket.grant_waiters_locked(&mut inner);
@@ -126,8 +167,7 @@ impl TokenBucket {
                 tokens: capacity,
                 inflight: 0.0,
                 last_refill: Instant::now(),
-                next_waiter_id: 0,
-                waiters: VecDeque::new(),
+                waiters: Fifo::with_capacity(0),
                 granted: HashSet::new(),
             })),
             capacity,
@@ -162,15 +202,15 @@ impl TokenBucket {
         let mut granted_any = false;
         loop {
             match inner.waiters.front() {
-                Some(front) if self.admits_locked(inner, front.tokens) => {}
+                Some((_, front)) if self.admits_locked(inner, front.tokens) => {}
                 _ => break,
             }
-            let Some(waiter) = inner.waiters.pop_front() else {
+            let Some((id, waiter)) = inner.waiters.pop() else {
                 break;
             };
             inner.tokens -= waiter.tokens;
             inner.inflight += waiter.tokens;
-            inner.granted.insert(waiter.id);
+            inner.granted.insert(id);
             waiter.notify.notify_one();
             granted_any = true;
         }
@@ -184,7 +224,7 @@ impl TokenBucket {
     /// grants only happen on token return, which notifies grantees directly.
     fn wake_front_locked(&self, inner: &TokenBucketInner) {
         if self.refill_rate > 0.0 {
-            if let Some(front) = inner.waiters.front() {
+            if let Some((_, front)) = inner.waiters.front() {
                 front.notify.notify_one();
             }
         }
@@ -208,23 +248,36 @@ impl TokenBucket {
             tokens.is_finite() && tokens >= 0.0,
             "token amount must be non-negative and finite, got {tokens}"
         );
-        let mut inner = self.inner.lock();
+        // The log lines are written with the lock released: formatting a
+        // line and handing it to the subscriber must not lengthen the
+        // stretch every other admission waits on.
+        let (available, remaining) = {
+            let mut inner = self.inner.lock();
 
-        self.refill_locked(&mut inner);
-        self.grant_waiters_locked(&mut inner);
+            self.refill_locked(&mut inner);
+            self.grant_waiters_locked(&mut inner);
+
+            let available = inner.tokens;
+            let remaining = if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
+                inner.tokens -= tokens;
+                inner.inflight += tokens;
+                Some(inner.tokens)
+            } else {
+                None
+            };
+            (available, remaining)
+        };
 
         trace!(
             "Token bucket: {} tokens available, requesting {}",
-            inner.tokens,
+            available,
             tokens
         );
 
-        if inner.waiters.is_empty() && self.admits_locked(&inner, tokens) {
-            inner.tokens -= tokens;
-            inner.inflight += tokens;
+        if let Some(remaining) = remaining {
             debug!(
                 "Token bucket: acquired {} tokens, {} remaining",
-                tokens, inner.tokens
+                tokens, remaining
             );
             Ok(())
         } else {
@@ -271,11 +324,8 @@ impl TokenBucket {
                 inner.inflight += tokens;
                 return Ok(());
             }
-            let id = inner.next_waiter_id;
-            inner.next_waiter_id += 1;
             let notify = Arc::new(Notify::new());
-            inner.waiters.push_back(Waiter {
-                id,
+            let id = inner.waiters.push(Waiter {
                 tokens,
                 notify: Arc::clone(&notify),
             });
@@ -306,9 +356,9 @@ impl TokenBucket {
                 // does a front held back by the concurrency bound (the
                 // return that frees a slot wakes it to arm the timer).
                 match inner.waiters.front() {
-                    Some(front)
+                    Some((front_id, front))
                         if self.refill_rate > 0.0
-                            && front.id == id
+                            && front_id == id
                             && inner.inflight + front.tokens <= self.capacity =>
                     {
                         let deficit = (front.tokens - inner.tokens).max(0.0);
@@ -347,18 +397,22 @@ impl TokenBucket {
             tokens.is_finite() && tokens >= 0.0,
             "token amount must be non-negative and finite, got {tokens}"
         );
-        let mut inner = self.inner.lock();
-        inner.inflight = (inner.inflight - tokens).max(0.0);
-        if self.refill_rate == 0.0 {
-            inner.tokens = (inner.tokens + tokens).min(self.capacity);
-        }
-        self.grant_waiters_locked(&mut inner);
-        // A partial return shrinks the front's deficit without granting it;
-        // re-arm its refill timer at the new, earlier instant.
-        self.wake_front_locked(&inner);
+        let available = {
+            let mut inner = self.inner.lock();
+            inner.inflight = (inner.inflight - tokens).max(0.0);
+            if self.refill_rate == 0.0 {
+                inner.tokens = (inner.tokens + tokens).min(self.capacity);
+            }
+            self.grant_waiters_locked(&mut inner);
+            // A partial return shrinks the front's deficit without granting it;
+            // re-arm its refill timer at the new, earlier instant.
+            self.wake_front_locked(&inner);
+            inner.tokens
+        };
+        // Written with the lock released, as at the admission.
         debug!(
             "Token bucket: returned {} tokens, {} available",
-            tokens, inner.tokens
+            tokens, available
         );
     }
 
@@ -376,7 +430,7 @@ impl TokenBucket {
 
     #[cfg(test)]
     pub(crate) fn waiter_count(&self) -> usize {
-        self.inner.lock().waiters.len()
+        self.inner.lock().waiters.waiting()
     }
 }
 

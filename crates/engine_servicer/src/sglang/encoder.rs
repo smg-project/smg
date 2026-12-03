@@ -586,10 +586,68 @@ pub type EncoderProcessor = Arc<
     dyn Fn(
             EncoderModality,
             Vec<EncoderMediaItem>,
+            Arc<EncoderMemory>,
         ) -> BoxFuture<'static, Result<EncoderArtifact, Status>>
         + Send
         + Sync,
 >;
+
+struct CpuBudget {
+    capacity: usize,
+    used: AtomicUsize,
+}
+
+/// CPU bytes reserved by one request or native staging operation.
+/// The capacity is returned when its last owner drops the reservation.
+pub struct EncoderMemory {
+    budget: Arc<CpuBudget>,
+    reserved: AtomicUsize,
+}
+
+impl EncoderMemory {
+    /// Admit the bytes before allocation, sharing the limit with other owners.
+    pub fn reserve(&self, bytes: usize) -> Result<(), Status> {
+        self.budget
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|&total| total <= self.budget.capacity)
+            })
+            .map_err(|used| {
+                Status::resource_exhausted(format!(
+                    "encoder CPU memory budget exhausted (requested {bytes}, available {} bytes)",
+                    self.budget.capacity - used,
+                ))
+            })?;
+        self.reserved.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Replace the preprocessing charge after it has finished and before native IPC.
+    pub fn reserve_handoff(&self, bytes: usize) -> Result<(), Status> {
+        let reserved = self.reserved.fetch_min(bytes, Ordering::Relaxed);
+        if bytes > reserved {
+            return self.reserve(bytes - reserved);
+        }
+        self.budget
+            .used
+            .fetch_sub(reserved - bytes, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Quarantine the reservation when native release cannot be confirmed.
+    fn forget(&self) {
+        self.reserved.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Drop for EncoderMemory {
+    fn drop(&mut self) {
+        self.budget
+            .used
+            .fetch_sub(*self.reserved.get_mut(), Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Deserialize)]
 pub struct EncoderConfig {
@@ -600,6 +658,9 @@ pub struct EncoderConfig {
     pub max_control_bytes: usize,
     #[serde(default)]
     pub max_queued_control_bytes: usize,
+    /// CPU work bytes available after queued controls and caches are reserved.
+    #[serde(default)]
+    pub max_cpu_work_bytes: Option<usize>,
     #[serde(default)]
     pub control_listen: String,
     #[serde(default)]
@@ -651,6 +712,7 @@ pub struct EncoderRuntime {
     pre_decode_cache: Mutex<PreDecodeCache>,
     execution: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
+    cpu_budget: Arc<CpuBudget>,
     draining: AtomicBool,
     quarantined: AtomicUsize,
     fatal: Mutex<Option<String>>,
@@ -676,6 +738,7 @@ impl EncoderRuntime {
     ) -> Result<Arc<Self>, Status> {
         if config.max_active == 0
             || config.max_cpu == 0
+            || config.max_cpu_work_bytes == Some(0)
             || config.execution_capacity == 0
             || config.execution_capacity > config.max_active
             || config.max_cpu > Semaphore::MAX_PERMITS
@@ -691,6 +754,10 @@ impl EncoderRuntime {
         Ok(Arc::new(Self {
             execution: Arc::new(Semaphore::new(config.execution_capacity)),
             cpu: Arc::new(Semaphore::new(config.max_cpu)),
+            cpu_budget: Arc::new(CpuBudget {
+                capacity: config.max_cpu_work_bytes.unwrap_or(usize::MAX),
+                used: AtomicUsize::new(0),
+            }),
             max_queued_control_bytes,
             config,
             native,
@@ -702,6 +769,14 @@ impl EncoderRuntime {
             fatal: Mutex::new(None),
             cancel_grace,
         }))
+    }
+
+    /// Create a reservation that shares the encoder's CPU work budget.
+    fn cpu_memory(&self) -> Arc<EncoderMemory> {
+        Arc::new(EncoderMemory {
+            budget: self.cpu_budget.clone(),
+            reserved: AtomicUsize::new(0),
+        })
     }
 
     /// Return any fatal unconfirmed-release error that requires supervised shutdown.
@@ -993,14 +1068,12 @@ impl EncoderRuntime {
             permit = self.execution.clone().acquire_owned() => permit.ok(),
         };
         if permit.is_none() {
-            self.release_owner(&rid);
-            self.native.notify_forget(&rid);
             let status = if *owner.cancel.borrow() {
                 Status::cancelled("encoder cancelled before execution")
             } else {
                 Status::deadline_exceeded("encoder timed out waiting for execution slot")
             };
-            owner.result.send_replace(Some(Err(status)));
+            self.fail_before_execute(&rid, &owner, status);
             return;
         }
         let items: Vec<EncoderMediaItem> = raw_items
@@ -1051,15 +1124,13 @@ impl EncoderRuntime {
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
             if *owner.cancel.borrow() || remaining_ms == 0 {
-                self.release_owner(&rid);
                 drop(permit);
-                self.native.notify_forget(&rid);
                 let status = if *owner.cancel.borrow() {
                     Status::cancelled("encoder cancelled before cache hit dispatch")
                 } else {
                     Status::deadline_exceeded("encoder expired before cache hit dispatch")
                 };
-                owner.result.send_replace(Some(Err(status)));
+                self.fail_before_execute(&rid, &owner, status);
                 return;
             }
             let (receipt, timed_out_sent) = self
@@ -1104,15 +1175,13 @@ impl EncoderRuntime {
                     }
                 }
                 if *owner.cancel.borrow() || Instant::now() >= owner.deadline {
-                    self.release_owner(&rid);
                     drop(permit);
-                    self.native.notify_forget(&rid);
                     let status = if *owner.cancel.borrow() {
                         Status::cancelled("encoder cancelled after cache miss")
                     } else {
                         Status::deadline_exceeded("encoder expired after cache miss")
                     };
-                    owner.result.send_replace(Some(Err(status)));
+                    self.fail_before_execute(&rid, &owner, status);
                     return;
                 }
             } else {
@@ -1126,6 +1195,7 @@ impl EncoderRuntime {
             }
         }
 
+        let memory = self.cpu_memory();
         let prepared = async {
             let cpu = tokio::select! {
                 biased;
@@ -1148,7 +1218,7 @@ impl EncoderRuntime {
                     "encoder expired before preprocessing",
                 ));
             }
-            let artifact = (self.processor)(modality, items).await;
+            let artifact = (self.processor)(modality, items, memory.clone()).await;
             self.release_queued_control(&owner);
             drop(cpu);
             let artifact = artifact?;
@@ -1170,10 +1240,9 @@ impl EncoderRuntime {
         let (artifact, remaining_ms) = match prepared {
             Ok(ready) => ready,
             Err(error) => {
-                self.release_owner(&rid);
+                drop(memory);
                 drop(permit);
-                self.native.notify_forget(&rid);
-                owner.result.send_replace(Some(Err(error)));
+                self.fail_before_execute(&rid, &owner, error);
                 return;
             }
         };
@@ -1190,7 +1259,7 @@ impl EncoderRuntime {
             "part_idx": part_idx,
             "embedding_tokens": artifact.embedding_tokens,
         });
-        let (binary_frame, _shm_guard, compact_item_metas) = match artifact.payload {
+        let (binary_frame, shm_guard, compact_item_metas) = match artifact.payload {
             EncoderPayload::LegacyProto(bytes) => (Some(bytes), None, None),
             EncoderPayload::Compact {
                 batches,
@@ -1239,7 +1308,29 @@ impl EncoderRuntime {
                 self.apply_cache_feedback(val, &source_keys, compact_item_metas.as_deref());
             }
         }
+        drop(shm_guard);
+        if !Self::safely_released(&receipt) {
+            memory.forget();
+        }
+        drop(memory);
         self.finish_execute(&rid, permit, &owner, receipt, timed_out_sent);
+    }
+
+    /// Release admission ownership, publish `error` to the gRPC caller, and then
+    /// wake any early Prefill facade waiters via `forget` so the gateway observes
+    /// typed media/validation faults directly before Prefill's cascading abort.
+    fn fail_before_execute(&self, rid: &str, owner: &EncodeOwner, error: Status) {
+        self.release_owner(rid);
+        owner.result.send_replace(Some(Err(error)));
+        self.native.notify_forget(rid);
+    }
+
+    /// Reuse the native release receipt to decide when CPU artifacts and execution can return.
+    fn safely_released(receipt: &PendingReply) -> bool {
+        matches!(receipt, Err(NativeCallError::NotSent(_)))
+            || receipt
+                .as_ref()
+                .is_ok_and(|receipt| receipt.get("released").and_then(Value::as_bool) == Some(true))
     }
 
     /// Finalize an encode execution, releasing admission state and publishing the result.
@@ -1254,20 +1345,29 @@ impl EncoderRuntime {
         if let Err(NativeCallError::NotSent(error)) = receipt {
             self.release_owner(rid);
             drop(permit);
-            self.native.notify_forget(rid);
             if !timed_out_sent {
                 owner.result.send_replace(Some(Err(error)));
             }
+            self.native.notify_forget(rid);
             return;
         }
-        let safe = receipt
-            .as_ref()
-            .is_ok_and(|receipt| receipt.get("released").and_then(Value::as_bool) == Some(true));
+        let safe = Self::safely_released(&receipt);
         let outcome = match receipt {
-            Ok(receipt) if safe => receipt
-                .get("error")
-                .and_then(Value::as_str)
-                .map_or(Ok(()), |error| Err(Status::internal(error.to_owned()))),
+            Ok(receipt) if safe => {
+                receipt
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map_or(Ok(()), |error| {
+                        let code = if receipt.get("resource_exhausted").and_then(Value::as_bool)
+                            == Some(true)
+                        {
+                            tonic::Code::ResourceExhausted
+                        } else {
+                            tonic::Code::Internal
+                        };
+                        Err(Status::new(code, error.to_owned()))
+                    })
+            }
             Ok(_) => Err(Status::unavailable(
                 "native encoder did not confirm safe release",
             )),
@@ -1506,8 +1606,11 @@ impl sg::sglang_scheduler_server::SglangScheduler for EncoderService {
         if !request.into_inner().loads_only {
             return Err(Status::unimplemented("encoder has no KV cache events"));
         }
+        // The admission ledger bumps no load signal: the records are read
+        // every load tick.
         Ok(Response::new(crate::load_stream::load_records(
             Arc::new(self.clone()),
+            None,
             Default::default(),
         )))
     }
@@ -1532,10 +1635,11 @@ pub struct EncoderServer {
 }
 
 impl EncoderServer {
-    /// Parse `config_json`, bind the IPC and gRPC endpoints, and start the encoder server thread.
-    pub fn start(config_json: &str, processor: EncoderProcessor) -> Result<Self, ServicerError> {
-        let config: EncoderConfig = serde_json::from_str(config_json)
-            .map_err(|error| ServicerError::InvalidConfig(error.to_string()))?;
+    /// Bind the IPC and gRPC endpoints, and start the encoder server thread.
+    pub fn start(
+        config: EncoderConfig,
+        processor: EncoderProcessor,
+    ) -> Result<Self, ServicerError> {
         if config.control_listen.is_empty() {
             return Err(ServicerError::InvalidConfig(
                 "missing encoder control listener".into(),
@@ -1589,6 +1693,13 @@ impl EncoderServer {
     /// Begin draining active requests and reject new admissions.
     pub fn drain(&self) {
         self.runtime.drain();
+    }
+
+    /// Reserve native CPU bytes against the same capacity as preprocessing.
+    pub fn reserve_cpu_bytes(&self, bytes: usize) -> Result<Arc<EncoderMemory>, Status> {
+        let memory = self.runtime.cpu_memory();
+        memory.reserve(bytes)?;
+        Ok(memory)
     }
 
     /// Return the total number of currently running and queued encode requests.

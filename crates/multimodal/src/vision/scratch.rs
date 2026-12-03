@@ -45,7 +45,7 @@ const SHELF_FLOOR: usize = 1 << 20;
 
 /// The bytes of capacity the shelf keeps at most: the bound of the buffer
 /// pool beside it.
-const SHELF_BOUND: usize = buffer_pool::BOUND;
+pub(crate) const SHELF_BOUND: usize = buffer_pool::BOUND;
 
 /// Buffers given on a thread that keeps none, for the takes of the threads
 /// that do: one for the process, behind one lock held for a search over the
@@ -97,13 +97,14 @@ impl<T> Shelf<T> {
     }
 
     /// The smallest kept buffer that holds `cap` elements and at most twice
-    /// as many, emptied: one that came back since the last trim or, where
-    /// none of those fits, one that trim set aside.
+    /// as many, at the length and with the values it was given back with:
+    /// one that came back since the last trim or, where none of those fits,
+    /// one that trim set aside.
     fn take(&self, cap: usize) -> Option<Vec<T>> {
         if Self::bytes(cap) < SHELF_FLOOR {
             return None;
         }
-        let mut buffer = {
+        let buffer = {
             let mut kept = self.kept();
             let Shelved {
                 came_back,
@@ -117,7 +118,6 @@ impl<T> Shelf<T> {
             *held -= Self::bytes(buffer.capacity());
             buffer
         };
-        buffer.clear();
         Some(buffer)
     }
 
@@ -193,12 +193,21 @@ thread_local! {
 }
 
 macro_rules! pool_impl {
-    ($take_kept:ident, $take_cap:ident, $give:ident, $held:ident, $ty:ty, $local:ident, $shelf:ident) => {
+    ($take_kept:ident, $take_as_given:ident, $take_cap:ident, $give:ident, $held:ident, $ty:ty, $local:ident, $shelf:ident) => {
         /// The smallest buffer this thread keeps that holds `cap`, emptied,
         /// else one of the process's shelf, else a `Vec` without storage:
         /// the one selection every take shares, so the kept buffers stay for
         /// the takes they hold.
         pub(crate) fn $take_kept(cap: usize) -> Vec<$ty> {
+            let mut v = $take_as_given(cap);
+            v.clear();
+            v
+        }
+
+        /// The buffer the take above selects, at the length and with the
+        /// values it was given back with: for a taker that writes every value
+        /// it hands on.
+        fn $take_as_given(cap: usize) -> Vec<$ty> {
             let kept = $local.with(|p| {
                 let mut p = p.borrow_mut();
                 let kept = p.get_or_insert_with(Vec::new);
@@ -210,13 +219,7 @@ macro_rules! pool_impl {
                     .map(|(at, _)| at);
                 fit.map(|at| kept.swap_remove(at))
             });
-            match kept {
-                Some(mut v) => {
-                    v.clear();
-                    v
-                }
-                None => $shelf.take(cap).unwrap_or_default(),
-            }
+            kept.unwrap_or_else(|| $shelf.take(cap).unwrap_or_default())
         }
 
         /// Take an empty `Vec` with at least `cap` capacity: the smallest kept
@@ -270,6 +273,7 @@ macro_rules! pool_impl {
 
 pool_impl!(
     take_kept_f32,
+    take_as_given_f32,
     take_f32_cap,
     give_f32,
     held_f32,
@@ -282,6 +286,23 @@ pool_impl!(
 pub fn take_f32(len: usize) -> Vec<f32> {
     let mut v = take_f32_cap(len);
     v.resize(len, 0.0);
+    v
+}
+
+/// Take a `Vec<f32>` of exactly `len` for a taker that writes every one of
+/// its values before it hands the buffer on: pooled storage as it was given
+/// back, cut to `len` or zero-filled from its own length up to `len`, so a
+/// kept buffer of the size pays no fill. A value the taker left unwritten
+/// would be a float of an earlier use: a taker that cannot show it writes
+/// every value takes [`take_f32`].
+pub(crate) fn take_f32_for_whole_write(len: usize) -> Vec<f32> {
+    let mut v = take_as_given_f32(len);
+    if v.len() >= len {
+        v.truncate(len);
+    } else {
+        v.reserve_exact(len - v.len());
+        v.resize(len, 0.0);
+    }
     v
 }
 
@@ -441,7 +462,11 @@ mod tests {
             shelf.give(given);
         }
         let four = shelf.take(floats(3)).expect("the 4 MiB buffer holds 3 MiB");
-        assert!(four.is_empty(), "a buffer is handed out emptied");
+        assert_eq!(
+            four.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            [1.0_f32.to_bits()],
+            "a buffer is handed out as it was given back"
+        );
         assert_eq!(
             four.capacity(),
             floats(4),

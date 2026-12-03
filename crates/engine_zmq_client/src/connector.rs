@@ -20,7 +20,7 @@ use std::{
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::Duration,
 };
@@ -39,6 +39,7 @@ use zeromq::{RouterSendHalf, SocketRecv};
 use crate::{
     codec::{FrameStr, OpaqueValue},
     error::{Error, Result},
+    load_signal::LoadSignal,
     protocol::{
         kv_transfer::KvTransferStats, sglang::SglangProtocol, tokenspeed::TokenSpeedProtocol,
         trtllm::TrtllmProtocol, vllm::VllmProtocol, EngineBatch, EngineLoad, EngineOutput,
@@ -696,6 +697,9 @@ struct ClientInner<P: EngineProtocol> {
     /// none, so a client nobody drains (the gateway's direct lane) keeps no
     /// growing series. Read by the dispatcher on every batch.
     kv_transfer_wanted: AtomicBool,
+    /// Told at every write that may move the figures a load reader reads
+    /// ([`Client::signal_loads`]); unset until a reader hands one over.
+    load_signal: OnceLock<LoadSignal>,
 }
 
 impl<P: EngineProtocol> ClientInner<P> {
@@ -799,6 +803,25 @@ impl<P: EngineProtocol> ClientInner<P> {
             .store(self.clock_ms().max(1), Ordering::Relaxed);
     }
 
+    /// A rank's load, the in-flight registry or the engine's silence may have
+    /// moved: tell the load signal, when a reader handed one over.
+    fn loads_moved(&self) {
+        if let Some(signal) = self.load_signal.get() {
+            signal.bump();
+        }
+    }
+
+    /// The engine is gone: fail every in-flight request and pending utility
+    /// call with `error`, closing the registry, forget the ranks' in-flight
+    /// sets, and tell the load signal (the silence count and the prefill
+    /// backlog went with them), whether or not anyone reads the failed
+    /// streams.
+    fn fail_in_flight(&self, error: Arc<Error>) {
+        self.registry.lock().fail_all(error);
+        self.routing.lock().inflight.clear();
+        self.loads_moved();
+    }
+
     /// Retire in-flight request ids from a rank. Idempotent: an id already
     /// retired by a racing path is simply absent.
     ///
@@ -826,6 +849,8 @@ impl<P: EngineProtocol> ClientInner<P> {
                 load.num_waiting_uncached_tokens = load.num_waiting_uncached_tokens.map(|_| 0);
             }
         }
+        drop(routing);
+        self.loads_moved();
     }
 
     /// Retire one request from the rank named by `engine_id`, if it has one.
@@ -1380,6 +1405,7 @@ impl<P: EngineProtocol> Client<P> {
             step_reports_since_ms: AtomicU64::new(0),
             steps_reported: AtomicBool::new(false),
             kv_transfer_wanted: AtomicBool::new(false),
+            load_signal: OnceLock::new(),
         });
 
         // The input monitor was opened when the frontend bound the input
@@ -1458,8 +1484,7 @@ impl<P: EngineProtocol> Client<P> {
                             ?engine_id,
                             "an engine of this link disconnected while the handshake admitted it"
                         );
-                        writer_inner.registry.lock().fail_all(Arc::new(Error::EngineCoreDead));
-                        writer_inner.routing.lock().inflight.clear();
+                        writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                         return;
                     }
                     while let Some(event) = input_events.next().await {
@@ -1480,8 +1505,7 @@ impl<P: EngineProtocol> Client<P> {
                             continue;
                         }
                         warn!(?peer, "engine input transport disconnected after queue admission");
-                        writer_inner.registry.lock().fail_all(Arc::new(Error::EngineCoreDead));
-                        writer_inner.routing.lock().inflight.clear();
+                        writer_inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                         return;
                     }
                     // Monitor closure alone does not prove engine death.
@@ -1663,6 +1687,7 @@ impl<P: EngineProtocol> Client<P> {
     /// client told nothing is classified by what its wire shows.
     pub fn note_reports_steps(&self) {
         self.inner.steps_reported.store(true, Ordering::Relaxed);
+        self.inner.loads_moved();
     }
 
     /// Keep the KV-transfer samples the engines report from now on, for
@@ -1672,6 +1697,17 @@ impl<P: EngineProtocol> Client<P> {
     /// behind the routing lock of a client nobody drains.
     pub fn keep_kv_transfer(&self) {
         self.inner.kv_transfer_wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// Tell `signal` at every write that may move the figures a load reader
+    /// reads here ([`Self::engine_load`], [`Self::output_silence`],
+    /// [`Self::reports_steps`], [`Self::prefill_pending_tokens`]): a request
+    /// handed to an engine, every batch routed, a request released, a sign of
+    /// progress. A reader that pushes those figures (the servicer's load
+    /// records) waits on it instead of polling them. The first signal handed
+    /// over is the one told.
+    pub fn signal_loads(&self, signal: LoadSignal) {
+        let _ = self.inner.load_signal.set(signal);
     }
 
     /// A sign of the engine's progress from outside its output wire: a
@@ -1696,6 +1732,8 @@ impl<P: EngineProtocol> Client<P> {
         let mut registry = self.inner.registry.lock();
         registry.output_seen(now);
         registry.work_resumes(now);
+        drop(registry);
+        self.inner.loads_moved();
     }
 
     /// Prompt tokens of the requests the engine has accepted (their add
@@ -1784,6 +1822,11 @@ impl<P: EngineProtocol> Client<P> {
             request_id,
             armed: true,
         };
+        // The registration may have started the engine's silence count
+        // (`output_silence`): a load reader hears of it now, not after the
+        // wait for the engine's admission below, which a full input can hold
+        // for the whole send window.
+        self.inner.loads_moved();
         // The ranks of a group that declare different layouts are each sent
         // the form their own handshake declared: one sent its peer's may not
         // decode it.
@@ -1811,6 +1854,7 @@ impl<P: EngineProtocol> Client<P> {
         }
         // Charge an accepted or owned queued prompt to the silence allowance.
         self.inner.registry.lock().handed(&guard.request_id);
+        self.inner.loads_moved();
 
         // SGLang has independent ranks. Ordinary submits still wake peers only
         // after the engine accepts the frame.
@@ -2176,6 +2220,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         let next = registry.next_tick(now);
         drop(registry);
         inner.release(batch.engine_index, finished.iter().map(FrameStr::as_str));
+        inner.loads_moved();
         next
     }
 
@@ -2247,6 +2292,8 @@ impl<P: EngineProtocol> Dispatcher<P> {
              {window:?}); treating engine as dead"
         );
         registry.fail_all(Arc::new(Error::EngineCoreDead));
+        drop(registry);
+        self.inner.loads_moved();
         Verdict::Dead
     }
 
@@ -2258,11 +2305,10 @@ impl<P: EngineProtocol> Dispatcher<P> {
         });
     }
 
-    /// Fail every in-flight request and pending utility call with `error`,
-    /// closing the registry, and forget the ranks' in-flight sets.
+    /// Fail every in-flight request and pending utility call with `error`
+    /// ([`ClientInner::fail_in_flight`]).
     fn fail_all(&self, error: Error) {
-        self.inner.registry.lock().fail_all(Arc::new(error));
-        self.inner.routing.lock().inflight.clear();
+        self.inner.fail_in_flight(Arc::new(error));
     }
 }
 
@@ -2370,11 +2416,7 @@ async fn run_input_writer<P: EngineProtocol>(
                     "local zeromq admission stalled for the whole death window; \
                      treating engine as dead"
                 );
-                inner
-                    .registry
-                    .lock()
-                    .fail_all(Arc::new(Error::EngineCoreDead));
-                inner.routing.lock().inflight.clear();
+                inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
                 if let Some(done) = frame.done {
                     let _ = done.send(Err(Error::EngineCoreDead));
                 }
@@ -2407,8 +2449,7 @@ async fn run_input_writer<P: EngineProtocol>(
                         // The socket to the engine is gone, and with it the way
                         // to stop the requests it holds: fail what is in flight,
                         // as the output side does on a transport failure.
-                        inner.registry.lock().fail_all(Arc::new(error));
-                        inner.routing.lock().inflight.clear();
+                        inner.fail_in_flight(Arc::new(error));
                         return;
                     }
                 }

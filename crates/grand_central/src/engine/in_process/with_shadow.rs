@@ -70,7 +70,7 @@ use super::{
 use crate::engine::{
     decision::Decision,
     decision_engine::{DecideOutcome, Request, RequestMaker},
-    explain::shadow::{Shadow, ShadowCount, ShadowSide, Shadowed},
+    explain::shadow::{Shadow, ShadowCount, ShadowSide, Shadowed, ShadowsRead},
     framework::{Engine, ShadowRows},
     records,
     view::{Constraints, RequestFacts},
@@ -171,6 +171,31 @@ impl Loaded<'_, '_> {
         if let Some(said) = said {
             count(self, said, ShadowSide::Single);
         }
+    }
+
+    /// The counts of the shadow decisions made under the document this
+    /// value holds ([`InProcess::shadow_counts`]), for a host that shows
+    /// each count as a series that only rises. It tells `each` every count
+    /// with what the count grew by since `last` read it, and `last` keeps
+    /// each count as read now.
+    ///
+    /// A count read under another document than `last`'s grew by itself
+    /// whole. A document put in force later starts its counts at zero, and
+    /// a series set to such a count would stand still until the new count
+    /// passed the old one. What the document before it counted behind its
+    /// last read is told to nobody.
+    ///
+    /// The call takes no lock and allocates nothing, and it is no entry of
+    /// the engine: the calling thread keeps no document. A store's scrape
+    /// asks it of the store's newest world, whose document is the one in
+    /// force on the store's engine. `last` is that host's, held under the
+    /// lock of its scrape, so two scrapes at once add a growth once.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's scrape calls it")
+    )]
+    pub(crate) fn shadow_growth(self, last: &mut ShadowsRead, each: impl FnMut(ShadowCount, u64)) {
+        self.document.shadow_growth(last, each);
     }
 }
 

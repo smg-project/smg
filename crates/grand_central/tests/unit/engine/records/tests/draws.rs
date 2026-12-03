@@ -321,7 +321,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         written.set(written.get() + 1);
         *row = *fixed;
-        live.write(eight[fixed.position as usize].as_ref(), row);
+        live.write::<false>(eight[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
     let decision = engine.decide_drawn(
@@ -778,7 +778,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         written.set(written.get() + 1);
         *row = *fixed;
-        live.write(workers[fixed.position as usize].as_ref(), row);
+        live.write::<false>(workers[fixed.position as usize].as_ref(), row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
     let decision = spec.engine().decide_drawn(

@@ -167,7 +167,7 @@ impl ToolLoopState {
 // ============================================================================
 
 /// Set tool_choice based on iteration (the MCP tools join the request's tools
-/// where the chat request is built: `conversions::responses_to_chat_with_mcp_tools`).
+/// where the chat request is built: `conversions::responses_to_chat_in_tool_loop`).
 /// The final turn allows the request's own tools only, the ones
 /// `is_server_tool` does not name: the prompt renders the allowed tools, so
 /// the model is offered no server tool, while the response is read against

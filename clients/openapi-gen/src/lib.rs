@@ -1300,14 +1300,23 @@ pub fn document() -> anyhow::Result<OpenApiDoc> {
     );
 
     // ---- Fleet load ----
+    // A gateway under a controller answers both routes 409 in the worker
+    // routes' error body. The alias's 401 is the admin key's own answer, in
+    // a body of its own, and nothing here declares it.
     let worker_load_name = collect_schema(schema_for!(WorkerLoadResponse), &mut schemas)?;
     let loads_operation = |op_id: &str, summary: &str| {
+        let mut responses = json_response(&worker_load_name, summary);
+        responses.extend(status_response(
+            "409",
+            &worker_error_name,
+            "The gateway is under a controller and polls no worker's load; the code is `LOADS_CONTROLLER_OWNED`",
+        ));
         operation(
             op_id,
             summary,
             Some(vec![optional_query_param("model")]),
             None,
-            json_response(&worker_load_name, summary),
+            responses,
         )
     };
     paths.insert(

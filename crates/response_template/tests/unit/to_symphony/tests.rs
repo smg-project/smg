@@ -617,3 +617,34 @@ fn a_delimiter_splits_at_its_marker() {
     .is_slack());
     assert_eq!(pattern(&[lit("a")]).0.as_ref(), [Atom::Lit("a".into())]);
 }
+
+/// Three steps of the lowering are handed the rows of the state they look at, not the whole
+/// table: `derive` with `walk`, `hidden_markers` and `slack_before_markers`; the rest of the
+/// lowering reads the table as before. A template of `fields` fields with an open and a close
+/// marker each is handed between ten and twelve rows a pair of fields, at 8 fields and at 64. The
+/// lower bound holds that `derive`, `walk` and `hidden_markers` each take their rows that way:
+/// with one of them back on the whole table the count falls under it.
+#[test]
+fn the_lowering_reads_the_rows_of_one_state_at_a_time() {
+    for fields in [8, 64] {
+        let named: serde_json::Map<String, serde_json::Value> = (0..fields)
+            .map(|i| {
+                let (open, close) = (format!("<f{i:03}>"), format!("</f{i:03}>"));
+                (
+                    format!("f{i:03}"),
+                    serde_json::json!({"open": open, "close": close}),
+                )
+            })
+            .chain([("content".to_owned(), serde_json::json!({}))])
+            .collect();
+        let spec = serde_json::json!({"start_anchor": "<s>", "fields": named});
+        let template = crate::load_response_template(&spec).unwrap();
+        super::ROWS_READ.with(|rows| rows.set(0));
+        assert!(super::compile(&template, &[]).is_ok());
+        let read = super::ROWS_READ.with(std::cell::Cell::get);
+        assert!(
+            (10 * fields * fields..=12 * fields * fields).contains(&read),
+            "{fields} fields: {read} rows"
+        );
+    }
+}

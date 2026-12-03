@@ -93,6 +93,26 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
     })
 }
 
+/// The tokens of its prompt that the worker of a dispatch holds, by the
+/// statement of the decision the dispatch is held under
+/// ([`Pick::overlap`](super::decision::Pick::overlap)): the share stated,
+/// of the tokens `lease` states. The statement is of the pick's first
+/// target, so a dispatch that took another target states nothing
+/// ([`Lease::target_index`]): the test a send owed under no lease states
+/// its share by ([`Pick::share_at`](super::decision::Pick::share_at)).
+/// Nothing is stated either by a decision that states no share, or under
+/// a lease of no stated tokens. A controller lends the statement its file
+/// kept of the decision (`Sides::with_held_single`,
+/// `Sides::with_held_pair`). A count of sends that credits a send's
+/// remainder counts the send less this, and nothing else reads it.
+fn holding(decision: &Decision, lease: &Lease) -> u32 {
+    let Some(pick) = decision.pick() else {
+        return 0;
+    };
+    let share = pick.share_at(usize::from(lease.target_index));
+    share.held_of(lease.tokens)
+}
+
 /// Who hears a lease's words, as the lease's host says it. The rule tells
 /// them in its one order ([`single`], [`pair`]): a host says which engine
 /// is which.
@@ -179,9 +199,13 @@ pub(crate) fn single<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
                 // count no hearer to reach.
                 let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
                 let listed = move || listed(id, dp_rank);
+                // What the worker holds of the prompt is the decision's
+                // own statement: a count that credits a send's remainder
+                // asks for it, and no other does.
+                let stated = || holding(held.decision, &lease);
                 hearers
                     .sends
-                    .dispatched_sent(&lease, &target, side, since, listed);
+                    .dispatched_held(&lease, &target, side, since, listed, stated);
             }
             let Some(engine) = hearers.issuing else {
                 return;
@@ -227,13 +251,29 @@ pub(crate) fn decode_as_issued(prefill: &Lease, first: &Target, session: Session
     })
 }
 
+/// The decode a pair's pick names first, as the target a count of sends
+/// takes the side's issue under ([`Engine::decode_issued`]): the decode's
+/// worker and the rank of it. `None` for a decision that picks no pair.
+pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
+    let pair = decision.pick()?.targets.first()?.pair?;
+    Some(Target {
+        id: pair.decode_id,
+        dp_rank: pair.decode_dp_rank,
+        ..Target::default()
+    })
+}
+
 /// Tells those who hear it what was `said` of a pair's lease, a side at a
 /// time, from what the lease's host lends back: a request's guard, or a
 /// controller's file of leases.
 ///
 /// - A dispatch is told on the side it names: the counts of sends, the
-///   session table, then the stages. A side its sessions rule keeps from
-///   the profile is told to the session table alone, as a single is
+///   session table, then the stages. A decode issued with its prefill or
+///   by a decode call was counted where that issue was told
+///   ([`Engine::decode_issued`]). So the counts hear nothing of its
+///   dispatch to the pick's first target. They hear a decode that stood
+///   chosen, and one that goes to another target. A side its sessions rule
+///   keeps from the profile is told to the session table alone, as a single is
 ///   ([`stages_hear`]): no count takes it, and no stage hears it or the
 ///   issue of a decode that stood chosen. The lease told is the side's as
 ///   issued, under the index the dispatch took, and the target is the
@@ -321,13 +361,30 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy>(
             // The side's own word: the rule may keep one side of a pair
             // from the profile and leave the other to its stages.
             let own = stages_hear(held.decision, dispatch.side);
-            if own {
+            // A decode sent to the pick's first target was counted where
+            // its issue was told, unless it stood chosen: this dispatch is
+            // then its issue.
+            let counted = dispatch.side == Side::Decode && !chosen && dispatch.target_index == 0;
+            if own && !counted {
                 // The test goes to the count by value, as a single's does.
                 let (listed, id, dp_rank) = (hearers.listed, target.id, target.dp_rank);
                 let listed = move || listed(id, dp_rank);
+                // A pair's pick states what its prefill holds, and nothing
+                // of its decode: a count counts a decode's send whole. The
+                // lease told names its own side, so the read is two words
+                // and goes to the count by value. The side as a third word
+                // would put the three on the stack at every dispatch, ahead
+                // of the count's own test.
+                let (decision, told) = (held.decision, &lease);
+                // A pair's decode alone is told under a decode's lease.
+                debug_assert_eq!(told.side == Side::Decode, dispatch.side == Side::Decode);
+                let stated = move || match told.side {
+                    Side::Decode => 0,
+                    Side::Single | Side::Prefill | Side::Encode => holding(decision, told),
+                };
                 hearers
                     .sends
-                    .dispatched_sent(&lease, &target, dispatch.side, since, listed);
+                    .dispatched_held(told, &target, dispatch.side, since, listed, stated);
             }
             let Some(engine) = hearers.issuing else {
                 return;

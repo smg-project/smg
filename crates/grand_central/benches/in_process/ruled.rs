@@ -2,9 +2,12 @@
 //! route's own rule stated, one that admits every worker. What stating a
 //! rule costs a request is this entry's count less the `place` entry's.
 //! In a pair's cell under `--refused limit` every call waits for a
-//! prefill's room: the rule is asked of both lists before the call waits,
-//! and one decision more says the wait. What that costs a waiting call is
-//! this entry's count less the `place` entry's there.
+//! prefill's room: the rule is asked of both lists before the call waits.
+//! Under a pair's binding either of whose pickers takes turns it is asked
+//! ahead of the first decision, whose wait stands. Under any other it is
+//! asked behind that decision, and one decision more says the wait. What
+//! that costs a waiting call is this entry's count less the `place`
+//! entry's there.
 //!
 //! `--entry place_held`: the one call asked with a rule that takes the
 //! last worker of each list and no other. A request's first decision names
@@ -17,6 +20,10 @@
 //! So is one under `passthrough`: the rule is asked on of the list in its
 //! order behind the pick it refused, as far as the last worker, which is
 //! the request's place, and no decision is made again.
+//! So is a pair or an encode request under a pair's binding either of
+//! whose pickers takes turns. Its rule is asked of both of the pair's
+//! lists ahead of its first decision, under every entry that states one,
+//! and that decision is made among the workers the rule takes.
 //!
 //! `--entry place_but_first`: the one call asked with a rule that refuses
 //! the first worker of each list and no other. Under a picker that takes

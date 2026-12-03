@@ -492,7 +492,7 @@ fn holds<G: Generation>(
             return None;
         }
         let object = registry.get(&objects.object(target.id)?)?;
-        let listed = list.workers.iter().any(|held| Arc::ptr_eq(held, &object));
+        let listed = list.cell.place_of(list.workers, &object).is_some();
         (listed && sendable(request, object.as_ref())).then_some((index, object, None))
     })
 }
@@ -515,8 +515,7 @@ fn pair_holds<G: Generation>(
     let registry = objects.registry();
     let side = |row: WorkerId, list: LentList<'_>| {
         let object = registry.get(&objects.object(row)?)?;
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
-        let place = list.workers.iter().position(stands)?;
+        let place = list.cell.place_of(list.workers, &object)?;
         Some((object, place))
     };
     pick.targets.iter().enumerate().find_map(|(index, target)| {
@@ -654,8 +653,8 @@ fn encoders_hold<G: Generation>(
     let mut workers = Vec::with_capacity(placed.encoders().len());
     for encoder in placed.encoders() {
         let object = registry.get(&objects.object(encoder.id)?)?;
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &object);
-        let place = lists.encoders.workers.iter().position(stands)?;
+        let list = lists.encoders;
+        let place = list.cell.place_of(list.workers, &object)?;
         let open = taken(lists.encoders_places, place)
             && !among(lists.encoders_stalled, place)
             && takes(place)
@@ -813,6 +812,18 @@ impl<G: Generation> Asked<'_, G> {
     /// row, and that call reads no other. A controller records a tell on
     /// the circuit breaker of the worker it names.
     ///
+    /// An encode request placed by its answer, where the placement names
+    /// an encoder, says the controller the encode side's dispatch at this
+    /// call: the request's items go out from here, ahead of its pair's
+    /// send. The controller's file keeps the pair's lease from that word
+    /// while its prefill waits for its dispatch, so an encode of any
+    /// length ends no side of it. Its host says nothing for that: the
+    /// placement's sides say the pair's words as before, and a placement
+    /// let go unsent says its release. A frame that reaches the controller
+    /// behind the lease's deadline holds nothing: the pair's own dispatch
+    /// is then counted as any dispatch said late
+    /// ([`DecisionGuard::dispatched`](crate::tracking::DecisionGuard::dispatched)).
+    ///
     /// A route's rule that panics passes its panic to the caller, and the
     /// answer's lease is given up at the unwinding, as abandoned.
     ///
@@ -926,6 +937,14 @@ impl<G: Generation> Asked<'_, G> {
             return decided_itself(engine, link, objects, request);
         };
         placement.encoders = encoders;
+        // The items of an encode request go out from here, ahead of its
+        // pair's send: the controller hears it, and keeps the pair's lease
+        // while the encode runs. A request that names no encoder says
+        // nothing, and the clock was read under the lease above.
+        let sends_items = !placement.encoders.workers().is_empty();
+        if let Some((_, now)) = read.filter(|_| sends_items) {
+            placement.encode_out(now);
+        }
         let document = engine.in_force();
         let spec = &engine.under(&document).document.spec;
         let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
@@ -1053,10 +1072,8 @@ fn decode_holds<G: Generation>(
 ) -> Option<Arc<dyn Worker>> {
     let decode = objects.object(target.pair?.decode_id)?;
     let decode = objects.registry().get(&decode)?;
-    let place = |list: LentList<'_>, worker: &Arc<dyn Worker>| {
-        let stands = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, worker);
-        list.workers.iter().position(stands)
-    };
+    let place =
+        |list: LentList<'_>, worker: &Arc<dyn Worker>| list.cell.place_of(list.workers, worker);
     let (prefill, at) = (
         place(lists.prefill, prefill)?,
         place(lists.decode, &decode)?,
@@ -1070,12 +1087,20 @@ impl<G: Generation> DecodeAsked<'_, G> {
     /// `gave_up` is handed on to the guard's read of the answer
     /// ([`DecisionGuard::decode_answered`]), which writes why it gave a
     /// pick back in the call's turn. Nothing is written to it here.
-    pub(crate) fn placed(
+    ///
+    /// Beside the decode stands the routing key the host's own engine read
+    /// where it took the decode and the pair's first decision read
+    /// another ([`Placement::decode_again_keyed`]). A controller's answer
+    /// names none: its leases count the request. `counted` is handed on to
+    /// the host's own engine where it takes the decode
+    /// ([`Placement::decode_taken`]).
+    pub(crate) fn placed<'k>(
         mut self,
         placement: &mut Placement<'_>,
-        request: &PlaceRequest<'_>,
+        request: &PlaceRequest<'k>,
         gave_up: &mut Option<GivenUp>,
-    ) -> Result<Arc<dyn Worker>, Unplaced> {
+        counted: Option<u64>,
+    ) -> Result<(Arc<dyn Worker>, Option<&'k str>), Unplaced> {
         let refused = |refused| Unplaced::Refused(DecisionRefused::Decode(refused));
         let Some(answer) = self.answer.take() else {
             return match self.refused {
@@ -1085,9 +1110,10 @@ impl<G: Generation> DecodeAsked<'_, G> {
                     // that tells its controller each side's end tells this
                     // decode's under the row of the very object taken: the
                     // row is read for such a placement and for no other.
-                    let decode = Arc::clone(placement.decode_taken(request)?);
+                    let (decode, key) = placement.decode_taken(request, counted)?;
+                    let decode = Arc::clone(decode);
                     placement.tells_decode(|| self.objects.row_standing(&decode));
-                    Ok(decode)
+                    Ok((decode, key))
                 }
             };
         };
@@ -1118,7 +1144,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
             taken.is_some()
         });
         match (placed.map_err(refused)?, taken) {
-            (true, Some(taken)) => Ok(Arc::clone(decode.insert(taken))),
+            (true, Some(taken)) => Ok((Arc::clone(decode.insert(taken)), None)),
             _ => Err(unpicked.unwrap_or(Unplaced::NoWorkers)),
         }
     }

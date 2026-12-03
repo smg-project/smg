@@ -600,9 +600,11 @@ fn declared_function(name: &str, description: &str) -> Value {
 #[test]
 fn inline_tool_declarations_read_the_standing_tools_once() {
     const DECLARED: usize = 1_024;
-    // The 1,024 top-level tools once, and the 1,024 members of the namespace
-    // once, at its second declaration.
-    const READS: u64 = 2 * 1_024;
+    // Twice the names the request holds: its 1,024 top-level tools and, in
+    // each of its two input items, 1,025 tools and 1,024 members. A name is
+    // read a fixed number of times, where it is declared and where it joins
+    // the top-level tools.
+    const READS: u64 = 2 * (1_024 + 2 * (1_025 + 1_024));
     // One input item: 1,024 tools, a namespace of 1,024 members, and the name
     // of the first top-level tool again.
     fn declarations(description: &str) -> Vec<Value> {
@@ -645,8 +647,8 @@ fn inline_tool_declarations_read_the_standing_tools_once() {
 
     assert!(
         read <= READS,
-        "{read} standing tools and members read for {DECLARED} top-level tools and two input \
-         items of {DECLARED} tools and {DECLARED} members each"
+        "{read} names read for {DECLARED} top-level tools and two input items of {DECLARED} \
+         tools and {DECLARED} members each"
     );
 
     let wire = serde_json::to_value(&req).unwrap();
@@ -672,6 +674,233 @@ fn inline_tool_declarations_read_the_standing_tools_once() {
     for (index, member) in members.iter().enumerate() {
         assert_eq!(member["name"], format!("member_{index:04}"));
         assert_eq!(member["description"], "second");
+    }
+}
+
+/// A request of `top` top-level functions and a top-level `functions`
+/// namespace of one member, whose first input item declares `members` more
+/// members of that namespace inline, where a request may name them bare.
+fn request_with_inline_members(top: usize, members: usize, tool_choice: Value) -> ResponsesRequest {
+    let mut tools: Vec<Value> = (0..top)
+        .map(|index| declared_function(&format!("top_{index:04}"), "top"))
+        .collect();
+    tools.push(json!({
+        "type": "namespace",
+        "name": "functions",
+        "description": "",
+        "tools": [declared_function("standing_member", "member")]
+    }));
+    let inline: Vec<Value> = (0..members)
+        .map(|index| declared_function(&format!("member_{index:04}"), "member"))
+        .collect();
+    parse_request(json!({
+        "model": "test-model",
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "functions",
+                    "description": "",
+                    "tools": inline
+                }]
+            },
+            {
+                "type": "message",
+                "id": "msg_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }
+        ]
+    }))
+}
+
+/// An allowed list of the first `names` inline members, by their bare names.
+fn allowed_members(names: usize) -> Value {
+    let entries: Vec<Value> = (0..names)
+        .map(|index| json!({"type": "function", "name": format!("member_{index:04}")}))
+        .collect();
+    json!({"type": "allowed_tools", "mode": "required", "tools": entries})
+}
+
+/// The names of tools and members the lowering of `req` reads.
+fn names_read_lowering(req: &mut ResponsesRequest) -> u64 {
+    let before = tools_read();
+    lower_responses_request_for_local_backend(req).unwrap();
+    tools_read() - before
+}
+
+/// Asserts that the allowed list of `req` names the first `names` inline
+/// members, each with the `functions` prefix.
+fn assert_members_prefixed(req: &ResponsesRequest, names: usize) {
+    let wire = serde_json::to_value(req).unwrap();
+    let allowed = wire["tool_choice"]["tools"].as_array().unwrap();
+    assert_eq!(allowed.len(), names);
+    for (index, entry) in allowed.iter().enumerate() {
+        assert_eq!(entry["name"], format!("functions.member_{index:04}"));
+    }
+}
+
+/// Lowering a request whose allowed list names many inline members of the
+/// `functions` namespace reads the names of its tools a number of times that
+/// grows with the request, not with the list times the tools: the record of
+/// the top-level tools answers for the bare declarations, and each member is
+/// read once for the list. The request is one the validation accepts.
+#[test]
+fn an_allowed_list_reads_the_standing_tools_once() {
+    const COUNT: usize = 1_024;
+    // Twice the names the request holds: 1,024 top-level tools, the one
+    // standing member, 1,024 inline members and 1,024 allowed entries.
+    const READS: u64 = 2 * (1_024 + 1 + 1_024 + 1_024);
+    let mut req = request_with_inline_members(COUNT, COUNT, allowed_members(COUNT));
+    assert!(req.validate().is_ok());
+
+    let read = names_read_lowering(&mut req);
+
+    assert!(
+        read <= READS,
+        "{read} names read for {COUNT} top-level tools, {COUNT} inline members and {COUNT} \
+         allowed entries"
+    );
+    assert_members_prefixed(&req, COUNT);
+}
+
+/// The names an allowed list of the first `names` of 64 inline members adds
+/// to those a lowering reads: the names read with the list, less the names
+/// read with no list. Both requests are ones the validation accepts.
+fn names_read_for_a_list_of(names: usize) -> u64 {
+    const TOP: usize = 8;
+    const MEMBERS: usize = 64;
+    let mut listed = request_with_inline_members(TOP, MEMBERS, allowed_members(names));
+    let mut plain = request_with_inline_members(TOP, MEMBERS, json!("auto"));
+    assert!(listed.validate().is_ok());
+    assert!(plain.validate().is_ok());
+
+    let read = names_read_lowering(&mut listed) - names_read_lowering(&mut plain);
+
+    assert_members_prefixed(&listed, names);
+    read
+}
+
+/// A list of 16 names searches the members for each name: the entry of the
+/// n-th inline member reads the one standing member and the n members up to
+/// its own, 2 + 3 + ... + 17 names for the list.
+#[test]
+fn an_allowed_list_of_sixteen_names_searches_the_members() {
+    assert_eq!(names_read_for_a_list_of(16), 152);
+}
+
+/// A list of 17 names reads each member once, as far as its names need them:
+/// the one standing member and the 17 members asked, not the 64 declared. The
+/// first name is found through the set, the last sixteen one by one.
+#[test]
+fn an_allowed_list_of_seventeen_names_reads_each_member_once() {
+    assert_eq!(names_read_for_a_list_of(17), 18);
+}
+
+/// A list of 32 names reads each member once all the same: the one standing
+/// member and the 32 members asked.
+#[test]
+fn an_allowed_list_of_thirty_two_names_reads_each_member_once() {
+    assert_eq!(names_read_for_a_list_of(32), 33);
+}
+
+/// An allowed entry takes the `functions` prefix only where a member of a
+/// `functions` namespace holds its name and no bare declaration does: a bare
+/// declaration keeps its spelling, a top-level one and an inline one alike,
+/// also where a member holds the same name; a member of a second `functions`
+/// namespace counts like one of the first; a member that stands ahead of one
+/// asked earlier takes the prefix like any other; a member of another
+/// namespace and a name nothing declares are left as they are. A list that
+/// searches the members and one that reads them once spell every entry alike.
+#[test]
+fn an_allowed_entry_is_prefixed_only_where_a_member_alone_holds_its_name() {
+    // The name asked and its lowered spelling. The seventh entry asks a member
+    // again, behind a name no member holds; the last asks a member that stands
+    // ahead of `first_member` in its namespace, behind it.
+    const ENTRIES: [(&str, &str); 8] = [
+        ("both", "both"),
+        ("inline_bare", "inline_bare"),
+        ("first_member", "functions.first_member"),
+        ("second_member", "functions.second_member"),
+        ("elsewhere", "elsewhere"),
+        ("undeclared", "undeclared"),
+        ("first_member", "functions.first_member"),
+        ("passed_member", "functions.passed_member"),
+    ];
+    // The eight names alone make a list that searches the members. With more
+    // names nothing declares, the list reads the members once: nine more ask
+    // 14 names no bare declaration holds, compared one by one; twelve ask 17,
+    // one found through the set and the last two members one by one; twenty
+    // ask 25, and the members run out while the set still holds them.
+    for padding in [0, 9, 12, 20] {
+        let padded = (0..padding).map(|index| format!("undeclared_{index}"));
+        let asked: Vec<String> = ENTRIES
+            .iter()
+            .map(|(name, _)| (*name).to_owned())
+            .chain(padded.clone())
+            .collect();
+        let lowered: Vec<String> = ENTRIES
+            .iter()
+            .map(|(_, lowered)| (*lowered).to_owned())
+            .chain(padded)
+            .collect();
+        let allowed: Vec<Value> = asked
+            .iter()
+            .map(|name| json!({"type": "function", "name": name}))
+            .collect();
+        let mut req = parse_request(json!({
+            "model": "test-model",
+            "tools": [
+                declared_function("both", "bare"),
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "description": "",
+                    "tools": [
+                        declared_function("both", "member"),
+                        declared_function("inline_bare", "member"),
+                        declared_function("passed_member", "member"),
+                        declared_function("first_member", "member")
+                    ]
+                },
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "description": "",
+                    "tools": [declared_function("second_member", "member")]
+                },
+                {
+                    "type": "namespace",
+                    "name": "other",
+                    "description": "",
+                    "tools": [declared_function("elsewhere", "member")]
+                }
+            ],
+            "tool_choice": {"type": "allowed_tools", "mode": "required", "tools": allowed},
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [declared_function("inline_bare", "inline")]
+                },
+                {"role": "user", "content": "hi"}
+            ]
+        }));
+
+        lower_responses_request_for_local_backend(&mut req).unwrap();
+
+        let wire = serde_json::to_value(&req).unwrap();
+        let names: Vec<&str> = wire["tool_choice"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, lowered, "a list of {} names", asked.len());
     }
 }
 
@@ -866,5 +1095,72 @@ fn an_inline_member_meets_the_first_standing_member_of_its_name() {
     let members = tools[0]["tools"].as_array().unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(members[0]["description"], "inline");
+    assert_eq!(members[1]["description"], "second");
+}
+
+/// Where an inline declaration adds a member to a namespace declared before
+/// it, a later inline declaration of that member meets the added one: the
+/// namespace keeps one member of that name.
+#[test]
+fn a_later_inline_member_meets_the_member_an_earlier_one_added() {
+    let mut req = parse_request(json!({
+        "model": "test-model",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("b", "kept")]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("a", "first")]
+                    }
+                ]
+            },
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "box",
+                        "description": "",
+                        "tools": [declared_function("a", "second")]
+                    }
+                ]
+            },
+            {
+                "type": "message",
+                "id": "msg_user",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}]
+            }
+        ]
+    }));
+
+    lower_responses_request_for_local_backend(&mut req).unwrap();
+
+    let wire = serde_json::to_value(&req).unwrap();
+    let tools = wire["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "box");
+    let members = tools[0]["tools"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["name"], "b");
+    assert_eq!(members[0]["description"], "kept");
+    assert_eq!(members[1]["name"], "a");
     assert_eq!(members[1]["description"], "second");
 }

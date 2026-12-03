@@ -192,7 +192,7 @@ pub(super) async fn execute_tool_loop(
         .clone()
         .unwrap_or_else(|| format!("resp_{}", uuid::Uuid::now_v7()));
 
-    let mut session = McpToolSession::new(&ctx.mcp_orchestrator, mcp_servers, &session_request_id);
+    let mut session = McpToolSession::new(&ctx.mcp_orchestrator, mcp_servers, session_request_id);
     // The loaded request's tools, the list the servers were connected from: it
     // also holds an `mcp` entry that an input item declared.
     if let Some(tools) = current_request.tools.as_deref() {
@@ -211,19 +211,26 @@ pub(super) async fn execute_tool_loop(
     // turn's runs under the request's own.
     let mut turn_entered: Option<RequestStarted> = None;
 
+    // What the turns so far folded of the request: a turn folds the items the
+    // last one appended, not the whole input again.
+    let mut folded = conversions::FoldedInput::default();
+
     loop {
         // Convert to chat request, the MCP tools in its tool list
-        let mut chat_request =
-            conversions::responses_to_chat_with_mcp_tools(&current_request, &mcp_chat_tools)
-                .map_err(|e| {
-                    warn!(
-                        function = "tool_loop",
-                        iteration = state.iteration,
-                        error = %e,
-                        "Failed to convert ResponsesRequest to ChatCompletionRequest in tool loop"
-                    );
-                    utils::reported(error::bad_request(e.code(), e.to_string()))
-                })?;
+        let mut chat_request = conversions::responses_to_chat_in_tool_loop(
+            &current_request,
+            &mcp_chat_tools,
+            &mut folded,
+        )
+        .map_err(|e| {
+            warn!(
+                function = "tool_loop",
+                iteration = state.iteration,
+                error = %e,
+                "Failed to convert ResponsesRequest to ChatCompletionRequest in tool loop"
+            );
+            utils::reported(error::bad_request(e.code(), e.to_string()))
+        })?;
 
         // Prepare tool_choice for this iteration
         prepare_tool_choice(&mut chat_request, &state, |name| {

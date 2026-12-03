@@ -65,15 +65,19 @@ This page says what a decision books and what the service refuses. It also cover
 | The snapshots that wait | 32 |
 | The lease rows of a snapshot | 3,000, and 1 MiB |
 | The sides a snapshot reads of one file of leases | 4,096 |
+| The leases one file remembers behind their dispatch deadline | 4,096, in under 2 MiB |
+| How long a file remembers such a lease | 120 seconds from the deadline's end |
 | The gateway rows of a snapshot | 512 KiB |
 | The watched events kept for replication | 4,096 |
 | The snapshot restores a leader holds at once | 4 |
 
-**What three of the numbers bound.**
+**What five of the numbers bound.**
 
 - A gateway's decide streams are counted at each replica.
 - A gateway's grace runs up to 20 seconds while a session it replaced still runs. A new leadership term starts it anew.
 - A watch page's first row passes at any size.
+- A file remembers a lease that its dispatch deadline gave up whole. The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first. [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
+- A controller keeps one file of leases for each deciding thread.
 
 ### The decide stream
 
@@ -92,13 +96,14 @@ This page says what a decision books and what the service refuses. It also cover
 - Five are a request's own: `queue_depth`, `no_credit`, `budget_gone_on_arrival`, `not_leader` and `unspecified`.
 - The five cover a full shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
+- `unspecified` also answers every request of a leader that holds a watch for its unproven worker list: see [`WatchWorkers`](service.md#what-each-call-does).
 - `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names. The side gets no lease.
 - That holds where no other reason ends the decision. A lost term, a spent budget and a decode call's lease that refuses the call can each end it first.
 - Four more answer a decode call its lease refuses: `decode_no_lease`, `decode_not_chosen`, `decode_prefill_not_held` and `decode_stands`.
 
 ### A gateway's session
 
-- The session expects `Hello` as its first frame, with a matching principal and protocol 1 or 2 in range.
+- The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range. A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
 - A gateway can keep one current session.
 - A `Hello` veto count must match the list. A `Hello` is refused with over 4,096 vetoes listed, spent ones among them, with a veto of kind 0, or with over 8 live kinds on one worker.
 - A later veto frame ends the session where its kind is 0, or where it would stand a ninth kind on a worker or a gateway's 4,097th veto.
@@ -128,9 +133,13 @@ This page says what a decision books and what the service refuses. It also cover
 - As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
 - A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
-- It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads, the leases, the spec, the cache index's summary and the gateways. An empty list asks for every slice, and is refused the same way.
+- It refuses a slice this build does not serve as `UNIMPLEMENTED`. It serves the workers, their health, their loads, the sessions a call asks, the leases, the spec, the cache index's summary and the gateways. An empty list asks for every slice, and is refused the same way.
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
-- It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
+- It refuses identifiers in clear as `UNIMPLEMENTED`.
+- It refuses the sessions slice asked with no session key as `INVALID_ARGUMENT`, and session keys stated with that slice not asked. It refuses a list over 128 keys, and a key of 0.
+- It refuses the spec slice as `UNIMPLEMENTED` where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
+- The sessions slice of `GetSnapshot` tells where the keys asked are pinned, and never the whole table. A key tells two rows at most, its preferred worker first, and none where it holds no pin.
+- A call that asks the sessions holds one shard of the session table for one lookup a key. A decision of a key in that shard waits for that lookup. The read renews no key and makes none.
 - The leases slice of `GetSnapshot` keeps bounds of its own: 3,000 rows and 1 MiB, the longest on file first, whatever cap is asked.
 - A call that asks the leases reads each deciding thread's file of leases in one pass. A decision that meets the pass waits for it: under a millisecond as measured. Nothing asks the slice on a timer.
 - The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.
@@ -162,6 +171,11 @@ A gateway asks the stock controller for decisions on a stream. A pick carries a 
 
 - As a rule a side that no dispatch names within five seconds is given up.
 - A pair's decode side that was issued with its prefill is held while that prefill is dispatched. Once the prefill has ended, the side has at least five seconds to be dispatched.
+- A pair whose gateway says that the request's encode is out is held while its prefill waits. It is held until the prefill's dispatch, a release, or the end of the gateway. The crate's client says so for an encode request that its controller placed.
+- A lease given up whole is remembered for 120 seconds: a single's, or a pair's with neither side sent or ended. A dispatch said in that time files it again, for a pair its prefill's dispatch.
+- Each side that waited then books its worker again, and the request is counted until its end.
+- Past 120 seconds, or behind 4,096 newer leases given up on the same file, a dispatch names no lease. The request then runs uncounted: no count of requests in flight reads it, and its end reaches no circuit breaker and no stage.
+- A release or a completion that names a remembered lease finds none, and the lease is remembered no more.
 
 A stream can end with requests unanswered. Two rules keep one lease standing for one request.
 
@@ -314,8 +328,12 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 
 - A worker list's cell keeps one value for each spec that asked the list, until the host publishes the list again. A read passes the values made ahead of its spec's: as a rule the newest spec's read passes the older ones.
 - A dispatch can be said behind a new spec for a decision made under an earlier one. Where that decision holds a lease, every tally of sends in force counts it once, whether the tally stands since that spec or was built since.
-- A decision that holds no lease tells no dispatch. A spec that takes no word of a lease gives none. A spec whose session table alone takes that word gives none to a single request the table has no word for, nor to a pair with no session key.
-- A pair whose request states a later decode holds its lease under either spec. A tally that a later spec brings does not count a decision with no lease, and a later pick that reads the tally is made without that send.
+- A pair's decode is counted where its side is issued, by every tally in force then. Its dispatch enters no tally, and a tally built since holds that send only where it carried over.
+- A decision that holds no lease tells no dispatch, but for a placement that owes its send.
+- A spec that takes no word of a lease gives none. A spec whose session table alone takes that word gives none to a single request the table has no word for, nor to a pair with no session key.
+- `InProcess::place` can give a single request no lease where tallies of sends alone take that word: its placement owes its send. Every tally of sends in force counts that send once, a tally built since too.
+- A tally that credits a remainder counts what is left of an owed send, by what the send's decision said the worker holds.
+- A pair whose request states a later decode holds its lease under either spec. A tally that a later spec brings does not count a decision with no lease and no send owed. A later pick that reads the tally is made without that send.
 - A dispatch told while an apply is under way can miss a tally that apply builds new.
 - No tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
 - The session table can still hear that dispatch.
@@ -425,4 +443,4 @@ bindings:
 bindings[0].match.tenant: the tenant matcher is not in this build
 ```
 
-The second refusal is the validator's over a catalog whose host does not state a request's tenant. The SMG gateway is such a host. The standalone service states the tenant and takes this spec: see [the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band).
+The second refusal is the validator's over a catalog whose host does not state a request's tenant. The standalone service states the tenant and takes this spec. An SMG gateway states it too, and refuses `acme` as none of its tenant keys: see [the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band).

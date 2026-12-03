@@ -118,8 +118,8 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .into_inner();
     let hello = Hello {
         gateway_id: "gateway-a".to_owned(),
-        protocol_min: 1,
-        protocol_max: 1,
+        protocol_min: 2,
+        protocol_max: 2,
         ..Hello::default()
     };
     frames
@@ -512,6 +512,10 @@ async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile() {
     let paired = CANARY.replace(
         "  - profile: live\n",
         "  - plan: pd-pair\n    profiles: { prefill: live, decode: live }\n",
+    );
+    let paired = paired.replace(
+        "      profile: next\n",
+        "      profiles: { decode: next }\n",
     );
     let refused = apply(&replica, ApplyMode::DryRun, &paired).await;
     let refused = refused.expect("a verdict");

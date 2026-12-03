@@ -204,7 +204,27 @@ impl DecodeAhead {
     /// place here, so the send that follows is that decode's. Everywhere
     /// else the first decode stands as it was.
     fn again(self, ask: &DecodeAsk<'_>) -> Self {
-        let (moved, guard) = ask(&self.answer, self.guard);
+        self.moved_by(ask)
+    }
+
+    /// The first half of this decode asked again of the gateway's
+    /// controller, by the attempt's `ask`: the wait for the controller's
+    /// answer, and nothing for a decode that is owed no call.
+    fn asked<'a>(&self, ask: &AskHalf<'a>) -> Option<placement::AskDecode<'a>> {
+        ask(&self.answer)
+    }
+
+    /// The second half: this decode placed by its controller's `answer`, by
+    /// the attempt's `place`. It leaves the decode as [`Self::again`] does.
+    fn placed<'a>(self, place: &PlaceHalf<'a>, answer: placement::AskedDecode<'a>) -> Self {
+        self.moved_by(|first, ahead| place(first, ahead, answer))
+    }
+
+    /// This decode as `call` leaves it: the call takes its answer and its
+    /// guard, and where it names another decode that one's answer and
+    /// guard take their place.
+    fn moved_by(self, call: impl FnOnce(&Placed, WorkerLoadGuard) -> DecodeMoved) -> Self {
+        let (moved, guard) = call(&self.answer, self.guard);
         Self {
             guard,
             answer: moved.unwrap_or(self.answer),
@@ -228,8 +248,37 @@ impl DecodeAhead {
 type DecodeAsk<'a> =
     dyn Fn(&Placed, WorkerLoadGuard) -> (Option<Placed>, WorkerLoadGuard) + Sync + 'a;
 
+/// The first half of a pair's decode asked again of the gateway's controller
+/// ([`placement::Asking::ask_decode`]), as an attempt states it. In goes the
+/// decode's answer; out comes the wait for the controller's answer, and
+/// nothing for a decode that is owed no call.
+type AskHalf<'a> = dyn Fn(&Placed) -> Option<placement::AskDecode<'a>> + Sync + 'a;
+
+/// The second half ([`placement::Asking::decode_placed`]), as an attempt
+/// states it. In go the decode's answer, its guard made ahead of the send
+/// and the controller's answer; out comes what [`DecodeAsk`] answers.
+type PlaceHalf<'a> =
+    dyn Fn(&Placed, WorkerLoadGuard, placement::AskedDecode<'a>) -> DecodeMoved + Sync + 'a;
+
+/// What a pair's decode asked again answers, by either road: the decode the
+/// request goes to now where that is another worker, and the guard to keep.
+type DecodeMoved = (Option<Placed>, WorkerLoadGuard);
+
+/// What an attempt hands its dispatch for a decode that is asked again
+/// behind its prefill's answer: who decides it, with the ask in that
+/// decider's form.
+#[derive(Clone, Copy)]
+enum AskAgain<'a> {
+    /// The gateway itself: one call of its own engine ([`DecodeAsk`]).
+    Here(&'a DecodeAsk<'a>),
+    /// The gateway's controller: the call's two halves, between which the
+    /// dispatch waits for the controller's answer. No lock of the pair
+    /// crosses that wait, and nothing of the request rides in it.
+    Controller(&'a AskHalf<'a>, &'a PlaceHalf<'a>),
+}
+
 /// Whether the attempt of a pair sent prefill first hands its dispatch the
-/// ask for `decode` ([`DecodeAsk`]): the decode is owed it behind its
+/// ask for `decode` ([`AskAgain`]): the decode is owed it behind its
 /// prefill's answer ([`DecodeAhead::owed_behind_prefill`]), and the pair's
 /// connector is not MoRI-IO, whose prefill was told of its decode. A decode
 /// the classic policies picked is owed none: its attempt builds no ask.
@@ -362,6 +411,9 @@ struct PDRequestContext<'a> {
     return_logprob: bool,
     model_id: &'a str,
     headers: Option<HeaderMap>,
+    /// The request's caller, as its route resolved it. An attempt states
+    /// it to Grand Central alone, where the engine decides the pair.
+    caller: Option<&'a TenantRequestMeta>,
 }
 
 /// What the PD dispatch needs to know about a request beyond what every
@@ -776,11 +828,14 @@ impl PDRouter {
 
     /// Every PD route: the routing derivatives and the request context from
     /// the request, then the dual dispatch under the tenant's reservation
-    /// (`tenant_meta`: the routes that charge a tenant).
+    /// (`tenant_meta`: the routes that charge a tenant). `caller` is the
+    /// request's meta on every route, a route that charges nobody too: a
+    /// pair states its caller to Grand Central by it.
     async fn route_pd<R: PdRoute + TenantCharge + Serialize>(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: Option<&TenantRequestMeta>,
+        caller: &TenantRequestMeta,
         body: R,
         model_id: &str,
     ) -> Response {
@@ -805,6 +860,7 @@ impl PDRouter {
             return_logprob: body.returns_logprob(),
             model_id,
             headers: headers.cloned(),
+            caller: Some(caller),
         };
         self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
             .await
@@ -1012,6 +1068,7 @@ impl PDRouter {
             if attempt == 0 { None } else { Some(&admits) };
         // The dispatch takes the context; the settle reads the model after it.
         let model_id = context.model_id;
+        let (policies, caller) = (&self.policy_registry, context.caller);
         // Copied out: the selection may wait for admission. The ask behind a
         // prefill's answer states the same list again.
         let tried_before = tried.lock().clone();
@@ -1024,28 +1081,32 @@ impl PDRouter {
                     headers: context.headers.as_ref(),
                     rid_key: rid_key.as_deref(),
                     // The attempt holds the key the route derived of the
-                    // body's id and no copy of the id, so the id it states
-                    // to the gateway's own engine is that key. A key that
-                    // still ends in a turn or retry suffix keys one level
-                    // coarser than under the classic override. An ask to a
-                    // controller states the body's own id, read below.
+                    // body's id and no copy of the id, so these inputs
+                    // state that key, which no classic policy reads. Where
+                    // an engine stands the selection states the body's own
+                    // id in its place, read below.
                     rid: rid_key.as_deref(),
                     cache_namespace,
                     candidate_filter,
                     tried: &tried_before,
                 },
                 sticky_key,
-                // The body's output limit, for Grand Central alone. The
-                // selection may wait for admission, so what rides with it
-                // is the lease's reference: the body is read where the
-                // engine decides and nowhere else.
+                // The body's output limit and the request's caller, for
+                // Grand Central alone. The selection may wait for admission,
+                // so what rides with it is references: the body is read
+                // where the engine decides and nowhere else, and the caller
+                // there under a spec that asks it. This is the pair route's
+                // one statement of its caller.
                 move || {
-                    lease.with_view(|view| {
+                    let stated = lease.with_view(|view| {
                         placement::Stated::of_limit(view.request.max_output_tokens())
-                    })
+                    });
+                    policies.callers().states(stated, headers, caller)
                 },
-                // The body's own id, read for an ask to a controller and
-                // for nothing else: one request has one id on the link.
+                // The body's own id, read where an engine stands and
+                // nowhere else: one request has one id, on the link to a
+                // controller and in the key the gateway's own engine
+                // derives.
                 move || lease.with_view(|view| view.request.rid().map(str::to_owned)),
             )
             .await;
@@ -1214,6 +1275,26 @@ impl PDRouter {
                     decode.redacted_url()
                 );
             }
+
+            // A decode that is asked again behind its prefill is asked of
+            // the gateway's controller where the gateway is under one, and
+            // of its own engine where it is under none. Either call states
+            // the body's own id, as the pair's selection did: one request
+            // has one id, on the link and in the key the engine derives.
+            // The lease lets the body go below, so the id is read here, for
+            // a decode that is asked again and for no other.
+            let asks = asks_decode_again(&mode, &guards.decode);
+            let (controller, own_id) = if asks {
+                let own = placement::OwnPlacer(self.policy_registry.engine());
+                let id = lease.with_view(|view| view.request.rid().map(str::to_owned));
+                match own.decider(&self.policy_registry) {
+                    placement::Decider::Controller(asking) => (Some(asking), id),
+                    placement::Decider::Here(_) => (None, id),
+                }
+            } else {
+                (None, None)
+            };
+            let own_id = own_id.as_deref();
             lease.release_dispatch();
 
             if let (true, Some((prefill_endpoint, _))) = (concurrent_write, &moriio_endpoints) {
@@ -1254,32 +1335,56 @@ impl PDRouter {
             // pair the classic policies picked makes that test, builds
             // neither and hands its dispatch no ask.
             let moved_to = parking_lot::Mutex::new(None);
-            let (keeps_the_shape, ask);
-            let again: Option<&DecodeAsk<'_>> = if asks_decode_again(&mode, &guards.decode) {
+            let (keeps_the_shape, ask, asked, placed);
+            let again: Option<AskAgain<'_>> = if asks {
                 keeps_the_shape = |worker: &dyn Worker| {
                     !is_moriio_worker(worker)
                         && candidate_filter.is_none_or(|accepts| accepts(worker))
                 };
-                ask = |first: &Placed, ahead: WorkerLoadGuard| {
-                    let inputs = PlacementInputs {
-                        text: text.as_deref(),
-                        tokens: tokens.as_deref(),
-                        headers,
-                        rid_key: rid_key.as_deref(),
-                        // The derived key again, as the selection stated it.
-                        rid: rid_key.as_deref(),
-                        cache_namespace,
-                        candidate_filter: Some(&keeps_the_shape),
-                        tried: &tried_before,
-                    };
-                    let pairs = || self.pd_pairs(model_id);
-                    let (moved, guard) = self.decode_again(model_id, &pairs, inputs, first, ahead);
+                let inputs = PlacementInputs {
+                    text: text.as_deref(),
+                    tokens: tokens.as_deref(),
+                    headers,
+                    rid_key: rid_key.as_deref(),
+                    // The body's own id again, as the selection stated it
+                    // to the engine.
+                    rid: own_id,
+                    cache_namespace,
+                    candidate_filter: Some(&keeps_the_shape),
+                    tried: &tried_before,
+                };
+                let pairs = || self.pd_pairs(model_id);
+                let noted = |(moved, guard): DecodeMoved| {
                     if let Some(moved) = &moved {
                         *moved_to.lock() = Some(Arc::clone(moved.worker()));
                     }
                     (moved, guard)
                 };
-                Some(&ask)
+                Some(match &controller {
+                    None => {
+                        ask = move |first: &Placed, ahead: WorkerLoadGuard| {
+                            noted(self.decode_again(model_id, &pairs, inputs, first, ahead))
+                        };
+                        AskAgain::Here(&ask)
+                    }
+                    // Each half states the call again. The call's value
+                    // is not `Sync`: it holds the pair index's read as a
+                    // plain call. The dispatch keeps these closures across
+                    // its waits.
+                    Some(asking) => {
+                        asked = move |first: &Placed| {
+                            let call = self.decode_call(model_id, &pairs, inputs);
+                            Self::ask_decode_again(asking, call, own_id, first)
+                        };
+                        // This route claims no room at a decode's admission
+                        // gate, and says so.
+                        placed = move |first: &Placed, ahead: WorkerLoadGuard, answer| {
+                            let call = self.decode_call(model_id, &pairs, inputs);
+                            noted(asking.decode_placed(call, first, ahead, false, answer))
+                        };
+                        AskAgain::Controller(&asked, &placed)
+                    }
+                })
             } else {
                 None
             };
@@ -2178,9 +2283,10 @@ impl PDRouter {
     /// carrying them. Mirrors the gRPC pipeline's `execute_sequential_pd`.
     ///
     /// `again` asks the pair's decode again once the prefill has answered
-    /// ([`DecodeAsk`]): the decode side goes to the decode that answer names.
-    /// `None` where the decode the selection named stands whatever happens
-    /// meanwhile.
+    /// ([`AskAgain`]): the decode side goes to the decode that answer names.
+    /// Where the gateway's controller is asked, the dispatch waits for its
+    /// answer there, [`placement::CONTROLLER_WAIT`] at most. `None` where
+    /// the decode the selection named stands whatever happens meanwhile.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors execute_dual_dispatch_internal's dispatch surface"
@@ -2196,7 +2302,7 @@ impl PDRouter {
         prefill: Arc<dyn Worker>,
         guards: PdLoadGuards,
         ledger: &AttemptLedger,
-        again: Option<&DecodeAsk<'_>>,
+        again: Option<AskAgain<'_>>,
     ) -> Response {
         let PdSetup {
             prefill_body,
@@ -2366,7 +2472,16 @@ impl PDRouter {
         // decode side is built for the decode that answer names. A fan-out
         // sent no prefill, so nothing has changed that an ask would read.
         let decode = match again {
-            Some(ask) if relay => decode.again(ask),
+            Some(AskAgain::Here(ask)) if relay => decode.again(ask),
+            // The controller's answer is placed where it arrives: nothing
+            // is awaited between the two halves but that answer.
+            Some(AskAgain::Controller(ask, place)) if relay => match decode.asked(ask) {
+                Some(wait) => {
+                    let answer = wait.await;
+                    decode.placed(place, answer)
+                }
+                None => decode,
+            },
             _ => decode,
         };
         // The decode's rank is read here, behind the ask: a decode that
@@ -2788,8 +2903,11 @@ impl PDRouter {
     /// the engine decides and nowhere else. The call rides with the
     /// selection while it waits, for a pair the classic policies pick too:
     /// that is what a classic pair selection pays for it. `own_id` reads
-    /// the body's own id. It is called for an ask to a controller and for
-    /// no other pair.
+    /// the body's own id. It is called once where an engine stands, ahead
+    /// of the ask and of the admission, and the selection states that id
+    /// to the engine in the inputs' place: to a controller's ask, to the
+    /// placing of its answer and to the gateway's own engine. A classic
+    /// selection makes no call and states the inputs as handed.
     async fn select_pd_pair_with_admission(
         &self,
         model_id: &str,
@@ -2805,20 +2923,27 @@ impl PDRouter {
         // placed.
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let decider = own.decider(&self.policy_registry);
+        // The id an engine is stated is the request's own, as the regular
+        // router states it: the engine derives the request's key of it by
+        // its document's rule. The inputs hold the key the route derived
+        // of that id, which lost its suffixes once, stands only under the
+        // sticky override and is shared by every request of one session.
+        // The link takes one ask an id at a time, and reads a second ask
+        // under an id as the first sent again. A classic selection reads
+        // no id: this one test of the engine's presence is all it pays.
+        let id;
+        let inputs = if own.0.is_some() {
+            id = own_id();
+            PlacementInputs {
+                rid: id.as_deref(),
+                ..inputs
+            }
+        } else {
+            inputs
+        };
         let ask = match &decider {
             placement::Decider::Controller(asking) => {
-                // The frame's id is the request's own, as the regular
-                // router's ask states it. The inputs hold the key the
-                // route derived of that id, which every request of one
-                // session shares: the link takes one ask an id at a time,
-                // and reads a second ask under an id as the first sent
-                // again. The selection keys by the inputs, as before.
-                let id = own_id();
-                let asked = PlacementInputs {
-                    rid: id.as_deref(),
-                    ..inputs
-                };
-                self.ask_pd_pair(asking, model_id, asked, stated())
+                self.ask_pd_pair(asking, model_id, inputs, stated())
             }
             placement::Decider::Here(_) => None,
         };
@@ -2884,6 +3009,51 @@ impl PDRouter {
             ahead,
             false,
         )
+    }
+
+    /// A pair's decode call as this route states it
+    /// ([`placement::DecodeCall`]): over this router's registries, with no
+    /// wire pinned, as its call of the engine's own is
+    /// ([`Self::decode_again`]). `pairs` reads the pair index again, for a
+    /// decode that is owed the call alone.
+    fn decode_call<'a>(
+        &'a self,
+        model_id: &'a str,
+        pairs: placement::PairsAgain<'a>,
+        inputs: PlacementInputs<'a>,
+    ) -> placement::DecodeCall<'a> {
+        placement::DecodeCall {
+            registry: &self.worker_registry,
+            policies: &self.policy_registry,
+            model_id,
+            pairs,
+            wire: None,
+            inputs,
+        }
+    }
+
+    /// The first half of a pair's decode asked again of the controller this
+    /// gateway is under, behind its prefill's answer: this route's one call
+    /// of [`placement::Asking::ask_decode`]. `asking` is the gateway's side
+    /// of its controller, which the attempt keeps: the wait borrows it.
+    ///
+    /// The frame's id is `own_id`, the body's own, as the pair's ask states
+    /// it ([`Self::select_pd_pair_with_admission`]). The attempt's inputs
+    /// state the same id, and this half states it whatever a call's inputs
+    /// hold: the link takes one ask an id at a time. Under a key that every
+    /// request of one session shares, the calls of two such requests would
+    /// meet there, and the second would not leave.
+    fn ask_decode_again<'k>(
+        asking: &'k placement::Asking,
+        call: placement::DecodeCall<'_>,
+        own_id: Option<&str>,
+        first: &Placed,
+    ) -> Option<placement::AskDecode<'k>> {
+        let inputs = PlacementInputs {
+            rid: own_id,
+            ..call.inputs
+        };
+        asking.ask_decode(placement::DecodeCall { inputs, ..call }, first)
     }
 
     /// The pair index `model_id` routes within. Shared HTTP-transport
@@ -3724,7 +3894,7 @@ impl RouterTrait for PDRouter {
         body: GenerateRequest,
         model_id: &str,
     ) -> Response {
-        self.route_pd(headers, Some(tenant_meta), body, model_id)
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
 
@@ -3738,6 +3908,7 @@ impl RouterTrait for PDRouter {
         self.route_pd(
             headers,
             Some(tenant_meta),
+            tenant_meta,
             super::chat_for_upstream(Arc::unwrap_or_clone(body)),
             model_id,
         )
@@ -3757,6 +3928,7 @@ impl RouterTrait for PDRouter {
         self.route_pd(
             headers,
             Some(tenant_meta),
+            tenant_meta,
             Arc::unwrap_or_clone(body),
             model_id,
         )
@@ -3952,7 +4124,7 @@ impl RouterTrait for PDRouter {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        self.route_pd(headers, Some(tenant_meta), body, model_id)
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
 
@@ -3963,20 +4135,22 @@ impl RouterTrait for PDRouter {
         body: CompletionRequest,
         model_id: &str,
     ) -> Response {
-        self.route_pd(headers, Some(tenant_meta), body, model_id)
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
 
     async fn route_rerank(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: RerankRequest,
         model_id: &str,
     ) -> Response {
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let response_spec = RerankResponseSpec::from(&body);
-        let response = self.route_pd(headers, None, body, model_id).await;
+        // A rerank charges no tenant, and states its caller as every pair does.
+        let pair = self.route_pd(headers, None, tenant_meta, body, model_id);
+        let response = pair.await;
         if response.status().is_success() {
             Router::build_rerank_response(
                 response_spec,
@@ -8841,6 +9015,7 @@ mod tests {
             return_logprob: false,
             model_id: UNKNOWN_MODEL_ID,
             headers: None,
+            caller: None,
         };
         let request = DropProbeRequest {
             text: "hello".to_string(),
@@ -8867,7 +9042,7 @@ mod tests {
     /// How long a pending side's stub waits before answering by itself: far
     /// past `HANG_GUARD`, so an answer within the guard is the test's doing
     /// (a release) or the router's (a cancellation), never the stub's.
-    const PENDING_ANSWER: std::time::Duration = std::time::Duration::from_secs(3600);
+    pub(super) const PENDING_ANSWER: std::time::Duration = std::time::Duration::from_secs(3600);
 
     /// A router with one prefill seat and a queue of one, over the two stubs.
     /// The queue's own timeout is as far out as a pending stub's answer: a
@@ -8935,6 +9110,7 @@ mod tests {
                     return_logprob,
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
+                    caller: None,
                 };
                 let mut outcome = PrefillOutcome::FromStatus;
                 let ledger = AttemptLedger::default();
@@ -9036,6 +9212,7 @@ mod tests {
                             return_logprob,
                             model_id: UNKNOWN_MODEL_ID,
                             headers: None,
+                            caller: None,
                         },
                         prefill,
                         guards,
@@ -9119,6 +9296,7 @@ mod tests {
                     return_logprob: false,
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
+                    caller: None,
                 };
                 {
                     let mut outcome = PrefillOutcome::FromStatus;
@@ -10010,7 +10188,7 @@ mod tests {
     /// The sequential shape's pair: a prefill engine of the handoff kind (its
     /// side runs first, its server answering the handoff the decode side
     /// carries) and a decode engine of the same runtime, both ready.
-    fn sequential_pair(prefill_url: String, decode_url: String) -> [Arc<dyn Worker>; 2] {
+    pub(super) fn sequential_pair(prefill_url: String, decode_url: String) -> [Arc<dyn Worker>; 2] {
         let prefill: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new(prefill_url)
                 .worker_type(WorkerType::Prefill)
@@ -10032,7 +10210,7 @@ mod tests {
 
     /// Which dispatch shape a failure row runs on.
     #[derive(Clone, Copy, Debug)]
-    enum Shape {
+    pub(super) enum Shape {
         Sequential,
         Parallel,
     }
@@ -11678,7 +11856,12 @@ mod tests {
     }
 
     /// One prefill worker of `shape` and the decode workers behind it.
-    fn register_fleet(router: &PDRouter, shape: Shape, prefill_url: &str, decode_urls: &[&str]) {
+    pub(super) fn register_fleet(
+        router: &PDRouter,
+        shape: Shape,
+        prefill_url: &str,
+        decode_urls: &[&str],
+    ) {
         for decode_url in decode_urls {
             let (prefill_url, decode_url) = (prefill_url.to_string(), (*decode_url).to_string());
             match shape {
@@ -12956,3 +13139,8 @@ mod tests {
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/under_controller.rs"]
 mod under_controller;
+
+// The id a pair's request states to Grand Central.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/stated_id.rs"]
+mod stated_id;

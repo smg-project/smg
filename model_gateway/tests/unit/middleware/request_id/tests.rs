@@ -21,6 +21,79 @@ fn generated_ids_use_endpoint_prefixes() {
     }
 }
 
+/// A generator that hands out its words in turn, then zeros, and counts the
+/// words taken.
+struct Words {
+    words: Vec<u64>,
+    taken: usize,
+}
+
+impl rand::TryRng for Words {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        self.try_next_u64().map(|word| word as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let word = self.words.get(self.taken).copied().unwrap_or(0);
+        self.taken += 1;
+        Ok(word)
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        dst.fill(0);
+        Ok(())
+    }
+}
+
+/// A draw of the given slices, the first in the lowest bits.
+fn draw_of(slices: &[u64]) -> u64 {
+    (0..)
+        .zip(slices)
+        .fold(0, |draw, (k, slice)| draw | slice << (CHAR_DRAW_BITS * k))
+}
+
+#[test]
+fn a_draw_picks_from_its_low_slices_up_and_passes_over_62_and_63() {
+    // The edges of the alphabet and the two values past it, then 'B'.
+    let draw = draw_of(&[61, 62, 63, 0, 1, 1, 1, 1, 1, 1]);
+
+    let mut id = String::from("req-");
+    push_slices(&mut id, "req-".len() + RANDOM_PART_LEN, draw);
+    assert_eq!(id, "req-9ABBBBBB");
+}
+
+#[test]
+fn a_fresh_id_takes_three_draws_and_samples_only_the_places_they_leave() {
+    let mut words = Words {
+        words: vec![draw_of(&[1; 10]); SLICE_DRAWS],
+        taken: 0,
+    };
+    let mut id = String::from("req-");
+    push_random_part(&mut id, &mut words);
+    assert_eq!(id, format!("req-{}", "B".repeat(RANDOM_PART_LEN)));
+    assert_eq!(
+        words.taken, 3,
+        "a full id takes three draws and no range sample"
+    );
+
+    // Draws whose slices all fall past the alphabet leave every place to a
+    // range sample, and a zero word samples 'A'.
+    let mut words = Words {
+        words: vec![u64::MAX; SLICE_DRAWS],
+        taken: 0,
+    };
+    let mut id = String::from("req-");
+    push_random_part(&mut id, &mut words);
+    assert_eq!(id, format!("req-{}", "A".repeat(RANDOM_PART_LEN)));
+    assert_eq!(
+        words.taken,
+        SLICE_DRAWS + RANDOM_PART_LEN,
+        "each place left takes one range sample"
+    );
+}
+
 #[test]
 fn the_inbound_id_bound_is_one_to_128_visible_ascii_characters() {
     for accepted in ["a", "!~", &"x".repeat(MAX_INBOUND_REQUEST_ID_LEN)] {

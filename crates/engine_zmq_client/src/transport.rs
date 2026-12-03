@@ -150,8 +150,23 @@ enum EngineStartupState {
     ReadyReceived,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The startup states of engines this thread read: the work a unit test
+    /// counts, with the harness running each test on a thread of its own.
+    static STARTUP_STATES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The startup states this thread read so far.
+#[cfg(test)]
+fn startup_states_read() -> usize {
+    STARTUP_STATES_READ.with(std::cell::Cell::get)
+}
+
 impl EngineStartupState {
     fn is_ready_received(&self) -> bool {
+        #[cfg(test)]
+        STARTUP_STATES_READ.with(|count| count.set(count.get() + 1));
         matches!(self, Self::ReadyReceived)
     }
 }
@@ -234,6 +249,10 @@ pub async fn connect_handshake(
     handshake_socket.bind(handshake_address).await?;
 
     let mut engines: BTreeMap<EngineId, EngineStartupState> = BTreeMap::new();
+    // How many greeted engines still owe their READY. The loop asks at every
+    // message whether one is left; a count answers that without a walk of
+    // every engine's state.
+    let mut ready_owed = 0_usize;
 
     // 3. Drive HELLO -> INIT -> READY for every engine in one loop, until
     //    every engine has said both. READY may overlap the HELLO phase, so a
@@ -250,9 +269,7 @@ pub async fn connect_handshake(
     //    second HELLO from an engine still between INIT and READY is a
     //    restarted engine process, greeted again. Either way the engine
     //    registers on the input socket once ready, as every engine does.
-    while expected.is_none_or(|count| engines.len() < count)
-        || engines.values().any(|state| !state.is_ready_received())
-    {
+    while expected.is_none_or(|count| engines.len() < count) || ready_owed > 0 {
         let awaiting_hello = expected.is_none_or(|count| engines.len() < count);
         let stage = if awaiting_hello { "HELLO" } else { "READY" };
         let message = clock.wait(stage, handshake_socket.recv()).await??;
@@ -288,9 +305,11 @@ pub async fn connect_handshake(
                         &engine_id,
                         &input_address,
                         &output_address,
+                        &clock,
                     )
                     .await?;
                     engines.insert(engine_id, EngineStartupState::HelloReceived);
+                    ready_owed += 1;
                 }
                 None => {
                     return Err(unexpected_handshake(format!(
@@ -309,6 +328,7 @@ pub async fn connect_handshake(
                         &engine_id,
                         &input_address,
                         &output_address,
+                        &clock,
                     )
                     .await?;
                 }
@@ -322,6 +342,7 @@ pub async fn connect_handshake(
                 Some(state) if !state.is_ready_received() => {
                     debug!(?engine_id, "received READY from engine");
                     *state = EngineStartupState::ReadyReceived;
+                    ready_owed -= 1;
                 }
                 Some(_) => {
                     return Err(unexpected_handshake(format!(
@@ -400,11 +421,14 @@ fn decode_handshake_message(message: ZmqMessage) -> Result<(EngineId, ReadyMessa
 }
 
 /// Send an INIT message giving the engine the frontend's data-plane addresses.
+/// The send waits under `clock`, as the handshake's receives do: a send that
+/// cannot end fails the handshake at its startup bound.
 async fn send_init_message(
-    handshake_socket: &mut RouterSocket,
+    handshake_socket: &mut impl SocketSend,
     engine_id: &EngineId,
     input_address: &str,
     output_address: &str,
+    clock: &StartupClock,
 ) -> Result<()> {
     let init_message = HandshakeInitMessage {
         addresses: HandshakeAddresses {
@@ -420,7 +444,9 @@ async fn send_init_message(
 
     let mut message = ZmqMessage::from(engine_id.to_frame());
     message.push_back(Bytes::from(payload));
-    handshake_socket.send(message).await?;
+    clock
+        .wait("INIT send", handshake_socket.send(message))
+        .await??;
     debug!(?engine_id, "sent INIT to engine");
     Ok(())
 }
@@ -581,12 +607,14 @@ pub async fn run_output_loop<P: EngineProtocol>(
 mod tests {
     use std::time::Duration;
 
+    use zeromq::{DealerSocket, SocketOptions};
+
     use super::*;
     use crate::{
         codec::encode_msgpack,
         mock_engine::{
-            connect_to_frontend, default_ready_response, hello, hello_in_group, IpcNamespace,
-            MockEngine,
+            connect_to_frontend, default_ready_response, hello, hello_in_group, wait_for_endpoint,
+            IpcNamespace, MockEngine,
         },
         protocol::vllm::{
             output::{
@@ -741,6 +769,47 @@ mod tests {
             .unwrap();
         let received = out_rx.recv().await.expect("sentinel delivered");
         assert!(matches!(received, Err(Error::EngineCoreDead)));
+    }
+
+    /// The INIT send waits under the startup clock, as the receives do: a
+    /// send that cannot end fails the handshake at the clock's bound.
+    #[tokio::test(start_paused = true)]
+    async fn the_init_send_waits_under_the_startup_clock() {
+        /// A send half whose send never ends: a peer the INIT cannot reach.
+        struct StuckSendHalf;
+
+        // The one method of the send trait in its plain form, a boxed
+        // future.
+        impl SocketSend for StuckSendHalf {
+            fn send<'life0, 'async_trait>(
+                &'life0 mut self,
+                _message: ZmqMessage,
+            ) -> futures::future::BoxFuture<'async_trait, std::result::Result<(), ZmqError>>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let clock = StartupClock::new(TIMEOUT);
+        let engine_id = EngineId::from_engine_index(0);
+        // A bound on the paused clock far beyond the startup budget: a send
+        // that outlives it did not end by the handshake's clock.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3600),
+            send_init_message(&mut StuckSendHalf, &engine_id, "input", "output", &clock),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                Ok(Err(Error::HandshakeTimeout { stage: "INIT send", timeout }))
+                    if timeout == TIMEOUT
+            ),
+            "{outcome:?}"
+        );
     }
 
     /// READY may overlap the HELLO phase: the first engine says HELLO and
@@ -961,6 +1030,65 @@ mod tests {
         );
     }
 
+    /// An engine says READY once: a second READY under an identity that is
+    /// ready already is refused for as long as the handshake reads messages,
+    /// whether the other engine of the group holds its INIT or has yet to
+    /// say HELLO.
+    #[tokio::test]
+    async fn a_second_ready_from_a_ready_engine_is_refused() {
+        let first_engine = EngineId::from_engine_index(0);
+        let say = |status: &str| {
+            let message = ReadyMessage {
+                status: Some(status.to_string()),
+                ..ReadyMessage::default()
+            };
+            ZmqMessage::from(encode_msgpack(&message).expect("handshake message"))
+        };
+        for other_engine_greeted in [true, false] {
+            let ns = IpcNamespace::new().unwrap();
+            let (handshake, input, output) = (
+                ns.handshake_endpoint(),
+                ns.input_endpoint(),
+                ns.output_endpoint(),
+            );
+            let engines = async {
+                let other = if other_engine_greeted {
+                    let other = hello(&handshake, EngineId::from_engine_index(1)).await;
+                    Some(other.expect("HELLO of the other engine"))
+                } else {
+                    None
+                };
+                // The mock engine says READY once and hangs up, so the first
+                // engine speaks on a socket of its own: HELLO, then READY
+                // twice behind its INIT.
+                wait_for_endpoint(&handshake).await.expect("endpoint");
+                let identity = PeerIdentity::try_from(first_engine.clone()).expect("identity");
+                let mut options = SocketOptions::default();
+                options.peer_identity(identity);
+                let mut first = DealerSocket::with_options(options);
+                first.connect(&handshake).await.expect("dial");
+                first.send(say("HELLO")).await.expect("HELLO");
+                first.recv().await.expect("INIT");
+                first.send(say("READY")).await.expect("READY");
+                first.send(say("READY")).await.expect("second READY");
+                (first, other)
+            };
+            let (connected, _engines) = tokio::join!(
+                connect_handshake(&handshake, 2, &input, &output, TIMEOUT),
+                engines
+            );
+            let refusal = match connected {
+                Err(Error::UnexpectedHandshakeMessage { message }) => message,
+                other => panic!("a second READY must be refused: {:?}", other.err()),
+            };
+            assert_eq!(
+                refusal,
+                format!("duplicate READY for engine id {first_engine:?}"),
+                "the other engine greeted: {other_engine_greeted}"
+            );
+        }
+    }
+
     /// The frontend that answered an engine's HELLO need not be the one that
     /// hears its READY: when the frontend gave up its wait (or restarted) and
     /// bound again while the engine was loading, the engine's one READY and
@@ -1042,6 +1170,69 @@ mod tests {
         assert_eq!(
             transport.engines[0].ready_response.vllm_version,
             "test-vllm-version"
+        );
+    }
+
+    /// A handshake reads an engine's startup state once, at its READY (the
+    /// check that refuses a second one), whatever the size of the group and
+    /// the order of its READY messages: it walks the states at no message.
+    #[tokio::test]
+    async fn a_handshake_reads_one_startup_state_for_each_ready_at_any_group_size() {
+        let mut read = Vec::new();
+        for falling in [false, true] {
+            for size in [4_u32, 16, 64] {
+                let ns = IpcNamespace::new().unwrap();
+                let (handshake, input, output) = (
+                    ns.handshake_endpoint(),
+                    ns.input_endpoint(),
+                    ns.output_endpoint(),
+                );
+                // The identities of a group this small sort as its ranks do.
+                let ids: Vec<EngineId> = (0..size).map(EngineId::from_engine_index).collect();
+                let group = ids.len();
+                let ranks = async {
+                    let mut greeted = Vec::new();
+                    for id in &ids {
+                        greeted.push(hello_in_group(&handshake, id.clone(), Some(group)).await?);
+                    }
+                    if falling {
+                        greeted.reverse();
+                    }
+                    let mut ready = Vec::new();
+                    for rank in greeted {
+                        ready.push(rank.ready(default_ready_response()).await?);
+                    }
+                    Ok::<_, Error>(ready)
+                };
+                let before = startup_states_read();
+                let (transport, ranks) = tokio::join!(
+                    connect_handshake(&handshake, EngineCount::Declared, &input, &output, TIMEOUT),
+                    ranks,
+                );
+                let states_read = startup_states_read() - before;
+                let transport = transport.expect("frontend handshake");
+                let _ranks = ranks.expect("mock engines");
+                let mut connected: Vec<EngineId> = transport
+                    .engines
+                    .iter()
+                    .map(|engine| engine.engine_id.clone())
+                    .collect();
+                connected.sort();
+                assert_eq!(connected, ids, "falling {falling}, a group of {group}");
+                read.push((falling, group, states_read));
+            }
+        }
+        assert_eq!(
+            read,
+            [
+                (false, 4, 4),
+                (false, 16, 16),
+                (false, 64, 64),
+                (true, 4, 4),
+                (true, 16, 16),
+                (true, 64, 64),
+            ],
+            "(READY in falling order, the group, the startup states read)"
         );
     }
 }

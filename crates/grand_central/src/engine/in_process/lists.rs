@@ -29,12 +29,19 @@
 //! A value is made under one applied document, by the engine that decides
 //! under it. A cell holds a value for each document its list is asked
 //! under, and an engine reads the one made under its own.
+//!
+//! Where the build follows a controller (the feature `follower`), a cell
+//! holds one thing more, of no document: the places of a long list's
+//! workers by address, which a host under a controller finds an answer's
+//! workers by ([`ListCell`]).
 
 use std::{
     fmt,
     sync::{Arc, OnceLock},
 };
 
+#[cfg(feature = "follower")]
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::identity::basic::Worker;
 
 use super::{InProcess, PoolMembers};
@@ -76,13 +83,28 @@ use crate::engine::view::FixedFacts;
 /// the ask walks from the cell again, at one more of both for each value
 /// up to its own. A program asks the engine for no value of a list.
 ///
-/// The cell is two words in the program's value, filled or empty. Each
-/// value stands in an allocation of its own: it is aligned to cache lines
-/// of its own, for the word a pick writes, and a cell that held it in place
-/// would give the program's value that alignment and that size for every
-/// list, asked or not.
+/// A host under a controller places a request on the workers an answer
+/// names, and finds each of them in the request's lists. Where the build
+/// follows a controller (the feature `follower`), the cell of a list of
+/// more than twenty-one workers holds what that takes: the places of the
+/// list's workers by the addresses of their objects. The first such answer
+/// over the list makes them, on its request's thread, and every later one
+/// looks a worker up in them. They are a map of under forty bytes a worker
+/// and are never written again: the list beside them does not change. A
+/// shorter list is walked, and its cell holds none.
+///
+/// The cell is two words in the program's value, filled or empty. A build
+/// that follows a controller adds two for the places: four words there, in
+/// the cell of every list, asked or not. Each value stands in an allocation
+/// of its own: it is aligned to cache lines of its own, for the word a pick
+/// writes, and a cell that held it in place would give the program's value
+/// that alignment and that size for every list, asked or not. The places
+/// stand in an allocation of their own too.
 #[derive(Default)]
-pub struct ListCell(OnceLock<Box<Made>>);
+pub struct ListCell(
+    OnceLock<Box<Made>>,
+    #[cfg(feature = "follower")] OnceLock<Box<Places>>,
+);
 
 impl fmt::Debug for ListCell {
     /// How many values the cell holds and the number of the document each
@@ -162,6 +184,47 @@ impl ListCell {
     }
 }
 
+#[cfg(feature = "follower")]
+impl ListCell {
+    /// The first place of `worker` in `workers`, the list the cell is lent
+    /// with: what a walk of the list answers, and `None` for a worker the
+    /// list does not hold. A list of [`WALKED`] workers or fewer is walked,
+    /// in the caller's own code. A longer one is looked up in its places
+    /// ([`Self::looked_up`]).
+    #[inline]
+    pub(super) fn place_of(
+        &self,
+        workers: &Arc<[Arc<dyn Worker>]>,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<usize> {
+        if workers.len() > WALKED {
+            return self.looked_up(workers, worker);
+        }
+        workers.iter().position(|held| Arc::ptr_eq(held, worker))
+    }
+
+    /// [`Self::place_of`] for a list too long to walk, by the list's places
+    /// ([`Places`]). The first ask makes them into the cell, once a list:
+    /// several may come here at once for an empty cell, and one of them
+    /// makes the places while the others wait. A build with debug
+    /// assertions holds the places to the list they were made of, as
+    /// [`Self::found_or_made`] holds a value. It stands outside its
+    /// caller's code, so that a short list's walk stands there alone.
+    #[inline(never)]
+    fn looked_up(
+        &self,
+        workers: &Arc<[Arc<dyn Worker>]>,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<usize> {
+        let places = self.1.get_or_init(|| Box::new(Places::of(workers)));
+        debug_assert!(
+            Arc::ptr_eq(&places.list, workers),
+            "a cell is lent with the list it stands beside"
+        );
+        places.place_of(workers, worker)
+    }
+}
+
 /// One value of a list in its cell: the engine's value, the number of the
 /// applied document it was made under, and the cell of the value made
 /// behind it under another number.
@@ -169,6 +232,59 @@ struct Made {
     under: u64,
     members: PoolMembers,
     next: ListCell,
+}
+
+/// A list of this many workers or fewer is walked for a worker's place, and
+/// no places are made of it. The number is the count's: a lookup costs what
+/// a walk of a list this long costs, so a longer list is found faster by its
+/// places and a shorter one by the walk. The cell of a small fleet's list
+/// keeps nothing.
+#[cfg(feature = "follower")]
+pub(super) const WALKED: usize = 21;
+
+/// The places of a list's workers by the addresses of their objects, and
+/// the list they are of: what a cell holds beside the engine's values.
+///
+/// An answer names a worker by its record, and its host holds one object
+/// for the record. Where that object stands in a lent list is looked up
+/// here, in place of a walk that compares every worker's address.
+#[cfg(feature = "follower")]
+struct Places {
+    /// The list the places were made of: the one the cell stands beside.
+    list: Arc<[Arc<dyn Worker>]>,
+    /// Each object's first place in the list, by the object's address.
+    by_address: FxHashMap<usize, usize>,
+}
+
+#[cfg(feature = "follower")]
+impl Places {
+    /// The places of `workers`: one pass over the list in its order, so an
+    /// object that stands at two places keeps its first.
+    fn of(workers: &Arc<[Arc<dyn Worker>]>) -> Self {
+        let mut by_address = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
+        for (place, worker) in workers.iter().enumerate() {
+            by_address.entry(address(worker)).or_insert(place);
+        }
+        Self {
+            list: Arc::clone(workers),
+            by_address,
+        }
+    }
+
+    /// The first place of `worker` in `workers`. The list is asked itself at
+    /// the place found, in every build: a place is answered only where
+    /// `workers` holds that very object there. So places made of another
+    /// list answer no wrong place, whatever they hold.
+    fn place_of(&self, workers: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>) -> Option<usize> {
+        let &place = self.by_address.get(&address(worker))?;
+        Arc::ptr_eq(workers.get(place)?, worker).then_some(place)
+    }
+}
+
+/// The address of a worker's object: what [`Arc::ptr_eq`] compares.
+#[cfg(feature = "follower")]
+fn address(worker: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(worker).cast::<()>().addr()
 }
 
 /// A worker list lent with its cell and its facts: a shared list the

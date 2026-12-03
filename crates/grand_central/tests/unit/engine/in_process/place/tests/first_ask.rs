@@ -177,7 +177,7 @@ fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -
     assert!(matches!(decided, Ok((None, _))), "a whole decision");
     let (outcome, later) = whole.expect("the decision");
     let named = places(&outcome.decision);
-    give_up(engine, outcome, later, Instant::now());
+    give_up(engine, &outcome, later, Instant::now());
     named
 }
 
@@ -218,7 +218,7 @@ async fn a_held_prompts_first_ask_is_named_its_holder_alone() {
         .and_then(Decided::whole)
         .expect("a whole decision");
     assert_eq!(places(&handed.decision), four, "a host's maker");
-    give_up(engine, handed, later, Instant::now());
+    give_up(engine, &handed, later, Instant::now());
     let made = Made::new(engine, &request, &[]);
     let unleased = engine.loaded().decide_without_lease(&made, Instant::now());
     let (unleased, _) = unleased.expect("a decision");
@@ -311,7 +311,7 @@ fn by_size(canary: Option<&str>) -> (InProcess, Arc<TokenTree>) {
 /// where the decision finds the request's binding, behind the word of a
 /// caller that reads the first target alone. The decision takes that word
 /// back as the canary takes the request: the first ask keeps its four
-/// there too. Such a document holds one profile that reads who holds a
+/// there too. This document holds one profile that reads who holds a
 /// prompt, and no other puts rows in front, so the canary here names its
 /// binding's own profile. Without the canary the same first ask is named
 /// the holder alone.
@@ -353,7 +353,7 @@ async fn a_held_prompt_a_canary_decides_beside_a_request_match_is_kept_for_its_w
         let whole = handed.ok().and_then(Decided::whole);
         let (handed, later) = whole.expect("a whole decision");
         let under = handed.decision.trace().made_under();
-        give_up(host.engine, handed, later, Instant::now());
+        give_up(host.engine, &handed, later, Instant::now());
         under
     };
     assert_eq!(under(&request), Some(1), "the canary's profile");

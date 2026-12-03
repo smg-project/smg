@@ -346,7 +346,7 @@ pub(crate) trait RankLoads: Send + Sync {
     fn engine_link(&self) -> &EngineLink;
 
     /// The data-parallel ranks the servicer serves now (`Shared::rank_count`):
-    /// how many records a records-only stream reports per tick.
+    /// how many records a records-only stream reads at a time.
     fn rank_count(&self) -> usize;
 }
 
@@ -425,11 +425,7 @@ impl RankClock {
             .last_record
             .as_ref()
             .is_none_or(|last| load_changed(last, record));
-        let due_after = if self.idle_heartbeats >= 2 {
-            heartbeat_backoff
-        } else {
-            heartbeat_interval
-        };
+        let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
             .map_or(Duration::MAX, |at| now.saturating_duration_since(at));
@@ -442,6 +438,32 @@ impl RankClock {
             self.idle_heartbeats.saturating_add(1)
         };
         true
+    }
+
+    /// The silence after which the rank's next heartbeat is due:
+    /// `heartbeat_backoff` after two unchanged heartbeats, else
+    /// `heartbeat_interval`.
+    fn heartbeat_after(
+        &self,
+        heartbeat_interval: Duration,
+        heartbeat_backoff: Duration,
+    ) -> Duration {
+        if self.idle_heartbeats >= 2 {
+            heartbeat_backoff
+        } else {
+            heartbeat_interval
+        }
+    }
+
+    /// When the rank's next heartbeat is due with no change, `None` before
+    /// its first record: what a reader that does not poll waits for.
+    pub(crate) fn heartbeat_at(
+        &self,
+        heartbeat_interval: Duration,
+        heartbeat_backoff: Duration,
+    ) -> Option<tokio::time::Instant> {
+        let after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
+        self.last_sent_at.map(|at| at + after)
     }
 
     /// `record` went out at `now`, on a `load_only` batch or with events.

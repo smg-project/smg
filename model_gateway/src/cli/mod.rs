@@ -1271,8 +1271,8 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
 
-    /// Report worker-reported token usage by authenticated tenant on HTTP
-    /// workers (`smg_tenant_tokens_total` and
+    /// Report worker-reported token usage by authenticated tenant on regular
+    /// HTTP workers (`smg_tenant_tokens_total` and
     /// `smg_tenant_token_usage_outcomes_total`). Only configured
     /// `tenant_api_keys` tenants are labelled.
     #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]
@@ -1647,6 +1647,10 @@ struct ModelArgs {
     /// Chat template path: an existing, non-empty template file
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
+
+    /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
+    #[arg(long, help_heading = "Tokenizer")]
+    trust_remote_code: bool,
 
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]

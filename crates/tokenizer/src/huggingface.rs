@@ -55,6 +55,7 @@ use crate::{
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
     native::{Added, AddedTokens, NativeEncoder},
+    python_chat::PythonChatRenderer,
     token_text::TokenTextTable,
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
@@ -3592,6 +3593,11 @@ impl HuggingFaceTokenizer {
             template: &self.chat_template,
         }
     }
+
+    pub(crate) fn missing_chat_renderer(&self) -> Option<&ChatTemplateState> {
+        (matches!(self.renderer, Renderer::Jinja) && !self.chat_template.has_jinja())
+            .then_some(&self.chat_template)
+    }
 }
 
 impl TokenizerTrait for HuggingFaceTokenizer {
@@ -3690,6 +3696,14 @@ impl TokenizerTrait for HuggingFaceTokenizer {
                 .render_marked(messages, params)
                 .map(|(marked, _)| marks::strip(&marked).into_owned()),
         }
+    }
+
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.chat_template.python_chat_renderer()
+    }
+
+    fn python_chat_startup_failed(&self) -> bool {
+        self.chat_template.python_chat_startup_failed()
     }
 
     fn apply_chat_template_with_encoding(

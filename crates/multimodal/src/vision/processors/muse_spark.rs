@@ -322,36 +322,14 @@ fn resized_frame<'a>(
     })
 }
 
-/// The three channel planes of `width` x `height` interleaved RGB bytes, in
-/// buffers of the pool: every byte of a plane is written here.
-fn planes(data: &[u8], width: usize, height: usize) -> [Vec<u8>; 3] {
-    let pixels = width * height;
-    debug_assert_eq!(data.len(), pixels * CHANNELS);
-    let mut planes: [Vec<u8>; 3] = std::array::from_fn(|_| buffer_pool::take(pixels));
-    let [red, green, blue] = &mut planes;
-    for (((pixel, r), g), b) in data
-        .as_chunks::<CHANNELS>()
-        .0
-        .iter()
-        .zip(red.iter_mut())
-        .zip(green.iter_mut())
-        .zip(blue.iter_mut())
-    {
-        *r = pixel[0];
-        *g = pixel[1];
-        *b = pixel[2];
-    }
-    planes
-}
-
 /// Lay `frames` (one temporal group, up to `temporal_patch_size` frames of
 /// `plan.width` x `plan.height` interleaved RGB; the last repeated for the
 /// slots the group did not fill) out as patch rows into `out`, which must
 /// hold `grid_h * grid_w * patch_features` bytes: for every patch its
 /// temporal slots, each slot its channels, each channel the patch's rows.
-/// Each frame is split into channel planes once, so every patch row is a
-/// handful of contiguous copies; a frame that fills several slots is copied
-/// into the first and the row duplicated from there.
+/// Every patch line is written straight from the interleaved bytes of its
+/// frame, with no channel plane in between; a frame that fills several slots
+/// is written into the first and the row duplicated from there.
 fn patchify_group(
     frames: &[&[u8]],
     plan: ResizePlan,
@@ -364,10 +342,9 @@ fn patchify_group(
     let features = settings.patch_features();
     debug_assert_eq!(out.len(), plan.grid_h * plan.grid_w * features);
     debug_assert!(!frames.is_empty());
-    let frame_planes: Vec<[Vec<u8>; 3]> = frames
+    debug_assert!(frames
         .iter()
-        .map(|frame| planes(frame, plan.width, plan.height))
-        .collect();
+        .all(|frame| frame.len() == plan.width * plan.height * CHANNELS));
     let width = plan.width;
     for (row_index, row) in out.chunks_exact_mut(features).enumerate() {
         let patch_row = row_index / plan.grid_w;
@@ -376,23 +353,44 @@ fn patchify_group(
         let left = patch_col * patch;
         for temporal in 0..settings.temporal_patch_size {
             let slot = &mut row[temporal * slot_block..(temporal + 1) * slot_block];
-            match frame_planes.get(temporal) {
-                Some(planes) => {
-                    for (channel, plane) in planes.iter().enumerate() {
-                        let block =
-                            &mut slot[channel * channel_block..(channel + 1) * channel_block];
-                        for (y, line) in block.chunks_exact_mut(patch).enumerate() {
-                            let start = (top + y) * width + left;
-                            let source = &plane[start..start + patch];
-                            // The released patch size is known here, so its line
-                            // is copied by two moves and not by a call.
-                            if let (Ok(line), Ok(source)) = (
-                                <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *line),
-                                <&[u8; DEFAULT_PATCH_SIZE]>::try_from(source),
-                            ) {
-                                *line = *source;
-                            } else {
-                                line.copy_from_slice(source);
+            match frames.get(temporal) {
+                Some(frame) => {
+                    let (red, rest) = slot.split_at_mut(channel_block);
+                    let (green, blue) = rest.split_at_mut(channel_block);
+                    for (y, ((r, g), b)) in red
+                        .chunks_exact_mut(patch)
+                        .zip(green.chunks_exact_mut(patch))
+                        .zip(blue.chunks_exact_mut(patch))
+                        .enumerate()
+                    {
+                        let start = ((top + y) * width + left) * CHANNELS;
+                        let pixels = frame[start..start + patch * CHANNELS]
+                            .as_chunks::<CHANNELS>()
+                            .0;
+                        // The released patch size is known here, so its line
+                        // is split over fixed arrays, in a loop of constant
+                        // length; the other sizes go over slices.
+                        if let (Ok(pixels), Ok(r), Ok(g), Ok(b)) = (
+                            <&[[u8; CHANNELS]; DEFAULT_PATCH_SIZE]>::try_from(pixels),
+                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *r),
+                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *g),
+                            <&mut [u8; DEFAULT_PATCH_SIZE]>::try_from(&mut *b),
+                        ) {
+                            for x in 0..DEFAULT_PATCH_SIZE {
+                                r[x] = pixels[x][0];
+                                g[x] = pixels[x][1];
+                                b[x] = pixels[x][2];
+                            }
+                        } else {
+                            for (((pixel, r), g), b) in pixels
+                                .iter()
+                                .zip(r.iter_mut())
+                                .zip(g.iter_mut())
+                                .zip(b.iter_mut())
+                            {
+                                *r = pixel[0];
+                                *g = pixel[1];
+                                *b = pixel[2];
                             }
                         }
                     }
@@ -409,10 +407,6 @@ fn patchify_group(
             }
         }
     }
-    frame_planes
-        .into_iter()
-        .flatten()
-        .for_each(buffer_pool::recycle);
 }
 
 /// The request's error for a patch output that cannot be reserved.
@@ -1051,6 +1045,50 @@ mod tests {
         }
     }
 
+    /// Every value of every row is the byte of its own pixel and channel, at
+    /// the released patch size (the fixed line) and at another (the plain
+    /// copy): no pixel of the image equals its neighbours, so a line, a
+    /// column or a channel out of place changes a value.
+    #[test]
+    fn every_value_of_a_row_is_the_byte_of_its_own_pixel() {
+        let norm = |byte: u8| (f32::from(byte) - 127.5) / 127.5;
+        let pixel = |x: u32, y: u32| {
+            Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 5 + y * 11) % 256) as u8,
+                ((x + y * 2) % 256) as u8,
+            ])
+        };
+        for patch in [14_usize, 16] {
+            // Four patch columns by two patch rows: the image keeps its size.
+            let side = patch as u32;
+            let image = RgbImage::from_fn(4 * side, 2 * side, pixel);
+            let config =
+                PreProcessorConfig::from_json(&format!(r#"{{"patch_size": {patch}}}"#)).unwrap();
+            let output = MuseSparkVisionProcessor::from_preprocessor_config(&config)
+                .preprocess(&[&DynamicImage::ImageRgb8(image)])
+                .unwrap();
+            let block = patch * patch;
+            let features = 2 * CHANNELS * block;
+            assert_eq!(output.encoder_input.shape(), &[8, features]);
+            let values = output.encoder_input.as_f32().into_owned();
+            for row in 0..8 {
+                for index in 0..features {
+                    // A row is its temporal slots (the image fills both), each
+                    // slot its channels, each channel the lines of the patch.
+                    let channel = index / block % CHANNELS;
+                    let x = (row % 4 * patch + index % patch) as u32;
+                    let y = (row / 4 * patch + index / patch % patch) as u32;
+                    assert_eq!(
+                        values[[row, index]],
+                        norm(pixel(x, y)[channel]),
+                        "patch {patch} row {row} value {index}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A 16-bit grey image in a container longer than its samples gives the
     /// bytes of the exact image.
     #[test]
@@ -1186,11 +1224,12 @@ mod tests {
         assert_eq!((plan.grid_h, plan.grid_w, plan.tokens), (52, 92, 1196));
     }
 
-    /// A batch's and a clip's patch rows are buffers of the pool, and so are an
-    /// image's channel planes: with the rows written out, all are back in their
-    /// classes, and the next run writes the same bytes into them.
+    /// A batch's and a clip's patch rows are buffers of the pool, and the only
+    /// ones a run takes from it: with the rows written out, the pool holds
+    /// their classes and nothing more, and the next run writes the same bytes
+    /// into them.
     #[test]
-    fn a_batch_and_a_clip_take_their_rows_and_planes_from_the_pool() {
+    fn a_batch_and_a_clip_take_their_rows_alone_from_the_pool() {
         use crate::buffer_pool::{self, BufferPool};
 
         static BATCH: BufferPool = BufferPool::new();
@@ -1216,13 +1255,10 @@ mod tests {
                 assert!(run() == first, "the bytes differ on the reused buffers");
             });
         };
-        // 700x700 keeps its size as an image: 2,940,000 bytes of rows and three
-        // planes of 490,000 bytes.
-        reused(&BATCH, (4 << 20) + 3 * (512 << 10), &|| {
-            bytes(image.preprocess(&[&frame]))
-        });
-        // A clip's frame shrinks to 448x448: 1,204,224 bytes of rows; its planes
-        // are under the pool's smallest class.
+        // 700x700 keeps its size as an image: 2,940,000 bytes of rows, and no
+        // channel plane of 490,000 bytes beside them.
+        reused(&BATCH, 4 << 20, &|| bytes(image.preprocess(&[&frame])));
+        // A clip's frame shrinks to 448x448: 1,204,224 bytes of rows.
         reused(&CLIP, 2 << 20, &|| {
             bytes(video.preprocess_video(&frames, &clip))
         });

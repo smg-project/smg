@@ -111,6 +111,7 @@ Full documentation lives at **[lightseek.org/smg](https://lightseek.org/smg/)**.
 | [Architecture](https://lightseek.org/smg/concepts/architecture/overview) | How SMG works |
 | [Configuration](https://lightseek.org/smg/reference/configuration) | CLI reference and options |
 | [API Reference](https://lightseek.org/smg/reference/api/openai) | OpenAI-compatible endpoints |
+| [Python Chat Renderer](crates/tokenizer/README.md#python-chat-renderer-fallback) | Configure Python tokenizer fallback for text chat |
 | [Kubernetes Setup](https://lightseek.org/smg/getting-started/service-discovery) | In-cluster discovery and production setup |
 
 ## Contributing

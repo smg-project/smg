@@ -363,6 +363,14 @@ fn function_gemma() -> Box<dyn Parser> {
     ))
 }
 
+fn ergo() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Ergo.format(), Declared::default()))
+}
+
+fn ripple() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Ripple.format(), Declared::default()))
+}
+
 fn forced() -> Box<dyn Parser> {
     Box::new(Engine::new(
         formats::forced(),
@@ -839,6 +847,12 @@ fn shaped_tags() -> Box<dyn Parser> {
 
 const FORMATS: &[Subject] = &[
     Subject {
+        name: "ripple",
+        new: ripple,
+        outputs: RIPPLE_OUTPUTS,
+        table: Some(Table::Ripple),
+    },
+    Subject {
         name: "qwen3",
         new: qwen3,
         outputs: QWEN3_OUTPUTS,
@@ -1125,6 +1139,12 @@ const FORMATS: &[Subject] = &[
         new: function_gemma,
         outputs: FUNCTION_GEMMA_OUTPUTS,
         table: Some(Table::FunctionGemma),
+    },
+    Subject {
+        name: "ergo",
+        new: ergo,
+        outputs: ERGO_OUTPUTS,
+        table: Some(Table::Ergo),
     },
     Subject {
         name: "qwen3, its calls as a shape",
@@ -1723,6 +1743,23 @@ const FUNCTION_GEMMA_OUTPUTS: &[&str] = &[
     "Hello!",
 ];
 
+/// The Ergo table: a thought and a call; an empty thought and two calls with nothing between;
+/// content and a call without its `arguments`; a thought and an answer; an answer alone; text
+/// after a call; the thought's closer with no opener; a call cut short; a thought the end cuts;
+/// and nothing. Each entry with a thought opens it itself.
+const ERGO_OUTPUTS: &[&str] = &[
+    "<ctrl1>Need the weather.<ctrl2><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4>",
+    "<ctrl1><ctrl2><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}<ctrl4>",
+    "Let me look.<ctrl3>{\"name\": \"get_time\"}<ctrl4>",
+    "<ctrl1>The user greets me.<ctrl2>Hello!",
+    "Hello!",
+    "<ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4>Done.",
+    "a plan<ctrl2>Sure.",
+    "<ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+    "<ctrl1>The user gre",
+    "",
+];
+
 /// The forced call's arguments alone, as the engine writes them under the gateway's schema for a
 /// named function: whole, wrapped in whitespace, cut short, broken, followed by text, blank.
 const FORCED_OUTPUTS: &[&str] = &[
@@ -2072,6 +2109,23 @@ const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
      </parameter>\n</function>\n</tool_call>",
     "<think>\nThe format is <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n\
      </parameter>\n</function>\n</tool_call>",
+];
+
+/// The Ripple table: a thought, content and a call; a call inside a thought the model did not
+/// close; a second thought opener in the thought and a thought closer in the content; a call
+/// without its `arguments`; an answer alone; a thought and an answer; text after a call; a call
+/// cut short; a thought the end cuts; and nothing.
+const RIPPLE_OUTPUTS: &[&str] = &[
+    "<think>\nThe user asks about Paris.\n</think>\nLet me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    "<think>\nI ask the tool.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    "<think>\none <think>two\n</think>\nthree </think>four",
+    "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>",
+    "Hello!",
+    "<think>\nThe user greets me.\n</think>\nHello!",
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\nDone.",
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+    "<think>\nThe user gre",
+    "",
 ];
 
 const QWEN3_OUTPUTS: &[&str] = &[
@@ -2968,6 +3022,7 @@ fn calls_are_numbered_from_zero_in_order_with_ids_that_count_from_a_nonce_of_the
 const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
     ("qwen3", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>\n"),
     ("qwen2.5", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
+    ("ripple", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
     (
         "qwen3 tagged",
         "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
@@ -3031,6 +3086,7 @@ const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
         "function gemma",
         "<start_function_call>call:get_weather{}<end_function_call>",
     ),
+    ("ergo", "<ctrl3>{\"name\": \"get_weather\"}<ctrl4>"),
     ("olmo3", "<function_calls>get_weather()</function_calls>"),
     ("lfm2.5", "<|tool_call_start|>[get_weather()]<|tool_call_end|>"),
     ("mistral v13", "[TOOL_CALLS]get_weather[ARGS]{}"),

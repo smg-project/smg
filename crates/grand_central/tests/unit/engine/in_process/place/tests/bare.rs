@@ -171,7 +171,9 @@ fn a_plain_request_of_a_place_that_reads_none_is_decided_with_none_made() {
 /// decision is issued the made request's lease but for its id, due at the
 /// same instant, and the stage hears the same lease of both. Under the
 /// preset's own scorer a count of sends is all that takes a lease's word:
-/// the bare decision is issued none, and the made request's is.
+/// the bare decision is issued none. The made request's is issued one
+/// here, by the issue of a host's own decision: the placing call issues
+/// the request it made as it issues the bare decision.
 #[test]
 fn the_bare_decision_is_the_made_requests_at_one_seed() {
     let tokens: Vec<u32> = (0..300).collect();

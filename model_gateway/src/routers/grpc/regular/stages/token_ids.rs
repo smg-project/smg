@@ -102,11 +102,12 @@ pub(crate) fn first_unknown_token_id(
 /// Refuses the first id of a prompt that can reach no row of the engine's embedding table
 /// ([`first_unknown_token_id`]), naming its position, its value and the bound it missed.
 /// `field` names the request field in the refusal: `input_ids`, `prompt`, or `prompt[b]` for
-/// one list of a batch.
+/// one list of a batch. It is written into the refusal alone, so a caller may hand over a
+/// value that builds no text until then.
 pub(crate) fn reject_unknown_token_id(
     tokenizer: &dyn Tokenizer,
     ids: &[u32],
-    field: &str,
+    field: impl std::fmt::Display,
     embedding_rows: impl FnOnce() -> Option<usize>,
 ) -> Result<(), String> {
     match first_unknown_token_id(tokenizer, ids, embedding_rows) {

@@ -1,7 +1,7 @@
 //! In-flight request bookkeeping for the priority scheduler.
 
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Instant,
 };
 
@@ -45,6 +45,9 @@ pub struct InflightHandle {
     /// handler can `select!` against it and unwind. Distinct from the
     /// client-disconnect token `admit` waits on during queueing.
     cancel: CancellationToken,
+    /// Whether the scheduler still counts this request among its class's
+    /// requests ahead of their first byte. See [`Self::leave_ahead_count`].
+    counted_ahead: AtomicBool,
 }
 
 impl InflightHandle {
@@ -63,6 +66,7 @@ impl InflightHandle {
             admitted_at: Instant::now(),
             first_byte_at: AtomicU64::new(0),
             cancel: CancellationToken::new(),
+            counted_ahead: AtomicBool::new(true),
         }
     }
 
@@ -127,11 +131,26 @@ impl InflightHandle {
     /// avoids colliding with the "unset" state (`0`), which would let a
     /// subsequent `try_mark_preempted` succeed even though TTFT has
     /// already happened.
+    ///
+    /// The scheduler takes a request out of its count of requests ahead
+    /// of their first byte in
+    /// [`super::SchedulerPermit::try_mark_first_byte`], not here: a mark
+    /// made on the handle alone leaves the request counted until its
+    /// release, so the victim search keeps walking the registry, where
+    /// it still never picks this request.
     pub fn try_mark_first_byte(&self, now_ms: u64) -> bool {
         let value = now_ms.clamp(1, Self::PREEMPTED_SENTINEL - 1);
         self.first_byte_at
             .compare_exchange(0, value, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+
+    /// Take this request out of the scheduler's count of requests ahead of
+    /// their first byte. `true` for the first caller alone, so the count
+    /// drops once whether the first-byte mark, a preemption or the release
+    /// comes first.
+    pub(super) fn leave_ahead_count(&self) -> bool {
+        self.counted_ahead.swap(false, Ordering::AcqRel)
     }
 
     /// Test-only raw read of the underlying atomic. Production callers

@@ -46,6 +46,7 @@ mod handles {
         cell::{OnceCell, RefCell},
         collections::HashMap,
         hash::Hash,
+        sync::Arc,
         thread::LocalKey,
     };
 
@@ -54,8 +55,11 @@ mod handles {
     #[cfg(test)]
     pub(super) use smg_external_router::metrics::handles::force_on_this_thread;
     pub(super) use smg_external_router::metrics::handles::{
-        keep_handles, nested, recorder_installed, with_handle, with_model_handle, ByLabels,
+        is_sentinel, keep_handles, nested, recorder_installed, with_handle, with_model_handle,
+        ByLabels, MAX_KEPT_PER_MAP,
     };
+
+    use super::{intern_model_label, intern_string};
 
     /// Handles by the matched path (the only label a request computes: the
     /// route template, the gateway's own, so these maps hash with FxHash).
@@ -112,6 +116,94 @@ mod handles {
         pub(super) cached_tokens: OnceCell<Counter>,
     }
 
+    /// The handles of one `(endpoint, tenant, model)` tuple for HTTP tenant
+    /// token accounting, each built lazily on first sight so optional or unused
+    /// series never materialize.
+    #[derive(Default)]
+    pub(super) struct TenantTokenHandles {
+        pub(super) input_tokens: OnceCell<Counter>,
+        pub(super) output_tokens: OnceCell<Counter>,
+        pub(super) cached_tokens: OnceCell<Counter>,
+        pub(super) cache_write_tokens: OnceCell<Counter>,
+        pub(super) outcome_reported: OnceCell<Counter>,
+        pub(super) outcome_unreported: OnceCell<Counter>,
+        pub(super) outcome_interrupted: OnceCell<Counter>,
+    }
+
+    fn find_interned<'a, V>(map: &'a HashMap<Arc<str>, V>, key: &str) -> Option<&'a V> {
+        if map.len() == 1 {
+            map.iter()
+                .next()
+                .filter(|&(label, _)| &**label == key)
+                .map(|(_, value)| value)
+        } else {
+            map.get(key)
+        }
+    }
+
+    type TenantModelHandles = HashMap<Arc<str>, TenantTokenHandles>;
+    type EndpointTenantHandles = HashMap<Arc<str>, TenantModelHandles>;
+
+    /// Bounded per-thread cache of tenant token handles keyed by
+    /// `endpoint -> tenant -> model`.
+    #[derive(Default)]
+    pub(super) struct TenantTokenCache {
+        by_endpoint: FxHashMap<&'static str, EndpointTenantHandles>,
+        entries: usize,
+    }
+
+    impl TenantTokenCache {
+        pub(super) fn with_handles(
+            &mut self,
+            endpoint: &'static str,
+            tenant_id: &str,
+            model_id: &str,
+            use_kept: impl FnOnce(&TenantTokenHandles),
+            fallback: impl FnOnce(),
+        ) {
+            if let Some(by_tenant) = self.by_endpoint.get(endpoint) {
+                if let Some(by_model) = find_interned(by_tenant, tenant_id) {
+                    if let Some(handles) = find_interned(by_model, model_id) {
+                        use_kept(handles);
+                        return;
+                    }
+                }
+            }
+            if self.entries >= MAX_KEPT_PER_MAP {
+                fallback();
+                return;
+            }
+            let model = intern_model_label(model_id);
+            if is_sentinel(&model) {
+                fallback();
+                return;
+            }
+            let tenant = intern_string(tenant_id);
+            let by_model = self
+                .by_endpoint
+                .entry(endpoint)
+                .or_default()
+                .entry(tenant)
+                .or_default();
+            let handles = by_model.entry(model).or_insert_with(|| {
+                self.entries += 1;
+                TenantTokenHandles::default()
+            });
+            use_kept(handles);
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.entries
+        }
+
+        #[cfg(test)]
+        pub(super) fn clear(&mut self) {
+            self.by_endpoint.clear();
+            self.entries = 0;
+        }
+    }
+
     /// Uses the one handle of a series with no dynamic label: this thread's
     /// kept handle, built on first use, or a key built per call when handles
     /// are not kept.
@@ -160,6 +252,8 @@ mod handles {
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
         /// `smg_worker_selection_total` by its static labels, then the model.
         pub(super) static WORKER_SELECTIONS: RefCell<ByLabels<SelectionLabels, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_mm_request_images` by source class, then the model.
+        pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_cache_aware_policy_branch_total` by branch.
         pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_manual_policy_branch_total` by branch.
@@ -182,6 +276,8 @@ mod handles {
         pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_router_request_buffers_released_early_bytes_total`: one series.
         pub(super) static REQUEST_BUFFERS_RELEASED_EARLY: RefCell<Option<Counter>> = const { RefCell::new(None) };
+        /// `smg_tenant_tokens_total` and `smg_tenant_token_usage_outcomes_total`.
+        pub(super) static TENANT_TOKENS: RefCell<TenantTokenCache> = RefCell::new(TenantTokenCache::default());
     }
 
     /// For tests: this thread's kept handles of the gateway's families,
@@ -197,6 +293,7 @@ mod handles {
         HTTP_CONNECTIONS_ACTIVE.set(None);
         STREAMS.with_borrow_mut(HashMap::clear);
         WORKER_SELECTIONS.with_borrow_mut(HashMap::clear);
+        MM_REQUEST_IMAGES.with_borrow_mut(HashMap::clear);
         CACHE_AWARE_BRANCHES.with_borrow_mut(HashMap::clear);
         MANUAL_BRANCHES.with_borrow_mut(HashMap::clear);
         CONSISTENT_HASHING_BRANCHES.with_borrow_mut(HashMap::clear);
@@ -208,6 +305,7 @@ mod handles {
         ADMISSION_INFLIGHT.set(None);
         REQUEST_BODY_PATHS.with_borrow_mut(HashMap::clear);
         REQUEST_BUFFERS_RELEASED_EARLY.set(None);
+        TENANT_TOKENS.with_borrow_mut(TenantTokenCache::clear);
     }
 }
 
@@ -1895,13 +1993,25 @@ impl Metrics {
     /// family's count is the requests and its 0 bucket the ones without an
     /// image.
     pub fn record_mm_request_images(model_id: &str, source_class: &'static str, images: usize) {
-        let model = intern_model_label(model_id);
-        histogram!(
-            "smg_mm_request_images",
-            "model" => model,
-            "source_class" => source_class
-        )
-        .record(images as f64);
+        let build = |model: Arc<str>| {
+            histogram!(
+                "smg_mm_request_images",
+                "model" => model,
+                "source_class" => source_class
+            )
+        };
+        if !handles::keep_handles() {
+            build(intern_model_label(model_id)).record(images as f64);
+            return;
+        }
+        handles::MM_REQUEST_IMAGES.with_borrow_mut(|by_class| {
+            handles::with_model_handle(
+                by_class.entry(source_class).or_default(),
+                model_id,
+                build,
+                |seen| seen.record(images as f64),
+            );
+        });
     }
 
     /// One media fetch, as the tracker reports it: its time by outcome, and
@@ -2572,16 +2682,47 @@ impl Metrics {
         endpoint: &'static str,
         outcome: &'static str,
     ) {
-        let tenant = intern_string(tenant_id);
-        let model = intern_model_label(model_id);
-        counter!(
-            "smg_tenant_token_usage_outcomes_total",
-            "tenant" => tenant,
-            "model" => model,
-            "endpoint" => endpoint,
-            "outcome" => outcome
-        )
-        .increment(1);
+        let outcome_counter = || {
+            let tenant = intern_string(tenant_id);
+            let model = intern_model_label(model_id);
+            counter!(
+                "smg_tenant_token_usage_outcomes_total",
+                "tenant" => tenant,
+                "model" => model,
+                "endpoint" => endpoint,
+                "outcome" => outcome
+            )
+        };
+        if !handles::keep_handles() {
+            outcome_counter().increment(1);
+            return;
+        }
+        handles::TENANT_TOKENS.with_borrow_mut(|cache| {
+            cache.with_handles(
+                endpoint,
+                tenant_id,
+                model_id,
+                |kept| match outcome {
+                    metrics_labels::USAGE_OUTCOME_REPORTED => {
+                        kept.outcome_reported
+                            .get_or_init(outcome_counter)
+                            .increment(1);
+                    }
+                    metrics_labels::USAGE_OUTCOME_UNREPORTED => {
+                        kept.outcome_unreported
+                            .get_or_init(outcome_counter)
+                            .increment(1);
+                    }
+                    metrics_labels::USAGE_OUTCOME_INTERRUPTED => {
+                        kept.outcome_interrupted
+                            .get_or_init(outcome_counter)
+                            .increment(1);
+                    }
+                    _ => outcome_counter().increment(1),
+                },
+                || outcome_counter().increment(1),
+            );
+        });
     }
 
     /// Record worker-reported token counts for a selected HTTP response served
@@ -2597,26 +2738,64 @@ impl Metrics {
         cached_tokens: Option<u64>,
         cache_write_tokens: Option<u64>,
     ) {
-        let tenant = intern_string(tenant_id);
-        let model = intern_model_label(model_id);
-        let record_type = |token_type: &'static str, value: u64| {
+        let model_label = std::cell::OnceCell::new();
+        let build_counter = |token_type: &'static str| {
+            let tenant = intern_string(tenant_id);
+            let model = model_label
+                .get_or_init(|| intern_model_label(model_id))
+                .clone();
             counter!(
                 "smg_tenant_tokens_total",
-                "tenant" => tenant.clone(),
-                "model" => model.clone(),
+                "tenant" => tenant,
+                "model" => model,
                 "endpoint" => endpoint,
                 "token_type" => token_type
             )
-            .increment(value);
         };
-        record_type(metrics_labels::TOKEN_INPUT, input_tokens);
-        record_type(metrics_labels::TOKEN_OUTPUT, output_tokens);
-        if let Some(cached) = cached_tokens {
-            record_type(metrics_labels::TOKEN_CACHED, cached);
+        let input_counter = || build_counter(metrics_labels::TOKEN_INPUT);
+        let output_counter = || build_counter(metrics_labels::TOKEN_OUTPUT);
+        let cached_counter = || build_counter(metrics_labels::TOKEN_CACHED);
+        let cache_write_counter = || build_counter(metrics_labels::TOKEN_CACHE_WRITE);
+        let uncached = || {
+            input_counter().increment(input_tokens);
+            output_counter().increment(output_tokens);
+            if let Some(cached) = cached_tokens {
+                cached_counter().increment(cached);
+            }
+            if let Some(cache_write) = cache_write_tokens {
+                cache_write_counter().increment(cache_write);
+            }
+        };
+        if !handles::keep_handles() {
+            uncached();
+            return;
         }
-        if let Some(cache_write) = cache_write_tokens {
-            record_type(metrics_labels::TOKEN_CACHE_WRITE, cache_write);
-        }
+        handles::TENANT_TOKENS.with_borrow_mut(|cache| {
+            cache.with_handles(
+                endpoint,
+                tenant_id,
+                model_id,
+                |kept| {
+                    kept.input_tokens
+                        .get_or_init(input_counter)
+                        .increment(input_tokens);
+                    kept.output_tokens
+                        .get_or_init(output_counter)
+                        .increment(output_tokens);
+                    if let Some(cached) = cached_tokens {
+                        kept.cached_tokens
+                            .get_or_init(cached_counter)
+                            .increment(cached);
+                    }
+                    if let Some(cache_write) = cache_write_tokens {
+                        kept.cache_write_tokens
+                            .get_or_init(cache_write_counter)
+                            .increment(cache_write);
+                    }
+                },
+                uncached,
+            );
+        });
     }
 }
 

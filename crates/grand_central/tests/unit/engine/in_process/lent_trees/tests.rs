@@ -16,7 +16,10 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    document::routing_settings::{PolicySettings, RoutingSettings},
+    document::{
+        routing_settings::{PolicySettings, RoutingSettings},
+        AppliedSpec,
+    },
     engine::in_process::membership::tests::Registry as WorkerRegistry,
 };
 
@@ -24,9 +27,10 @@ const MODEL: &str = "llama";
 
 /// A case's host. Its pass and its sweep are the index crate's own, which
 /// write no series. Its key is the worker crate's name of the empty id. It
-/// keeps what the owner let go and what it said.
+/// keeps what the owner let go and what it said. The cases of a pair's
+/// sides inside the owner's trees make their owner over it too.
 #[derive(Debug, Default)]
-struct Host {
+pub(in crate::engine::in_process) struct Host {
     /// Each tree and map a retirement let go: the model, with the tree's
     /// kind, or none for a map.
     let_go: Mutex<Vec<(String, Option<LentTree>)>>,
@@ -34,6 +38,9 @@ struct Host {
     said: Mutex<Vec<String>>,
     /// Whether a sweep panics: a case's purge that panics.
     panics: AtomicBool,
+    /// Each map of trees a size pass handed the host, by its address, in
+    /// the order of the calls.
+    held: Mutex<Vec<usize>>,
 }
 
 impl Host {
@@ -45,6 +52,7 @@ impl Host {
 
 impl TreeHost for Host {
     fn hold_to_size(&self, trees: &ModelTrees, max_size: usize) {
+        self.held.lock().push(std::ptr::from_ref(trees).addr());
         trees.evict_string_trees(max_size, |_, _| {});
         trees.evict_token_trees(max_size, |_, _| {});
     }
@@ -173,8 +181,15 @@ fn entry(max_size: u64, sweep_s: u32) -> IndexSpec {
     }
 }
 
-/// Whether each of `model`'s two trees holds a prompt for `workers` and
-/// for no other worker: one a tree lists at no size holds none.
+/// The token trees lent for `model` at the two sides of its pair, the
+/// prefills' first.
+fn sides(trees: &LentTrees, model: &str) -> [Arc<TokenTree>; 2] {
+    [Kept::Prefills, Kept::Decodes].map(|side| trees.token_tree_of(model, side))
+}
+
+/// Whether each of `model`'s two trees and each of its pair's two sides'
+/// holds a prompt for `workers` and for no other worker: one a tree lists
+/// at no size holds none.
 fn holds(trees: &LentTrees, model: &str, workers: &[&str]) -> bool {
     let named = |sizes: HashMap<String, usize>| {
         let mut held: Vec<String> = sizes
@@ -186,12 +201,19 @@ fn holds(trees: &LentTrees, model: &str, workers: &[&str]) -> bool {
     };
     named(trees.token_tree(model).get_tenant_token_counts())
         && named(trees.string_tree(model).get_tenant_char_count())
+        && sides(trees, model)
+            .iter()
+            .all(|side| named(side.get_tenant_token_counts()))
 }
 
 /// Eight prompts of 64 tokens for one worker: 512 tokens in `model`'s
 /// tree.
 fn filled(trees: &LentTrees, model: &str) -> Arc<TokenTree> {
-    let tree = trees.token_tree(model);
+    fill(trees.token_tree(model))
+}
+
+/// [`filled`] for a tree in hand: a side's.
+fn fill(tree: Arc<TokenTree>) -> Arc<TokenTree> {
     for prompt in 0..8_u32 {
         let tokens: Vec<u32> = (prompt * 1_000..prompt * 1_000 + 64).collect();
         tree.insert_tokens(&tokens, "http://a:1");
@@ -354,12 +376,16 @@ fn a_removal_alone_asks_for_a_purge() {
 const TEXT: &str = "a prompt of sixty-four chars, sent as text to the workers named.";
 
 /// One prompt of 64 tokens sent to each of `workers` in `model`'s token
-/// tree, and one text of 64 chars in its string tree.
+/// tree and in the tree of each side of its pair, and one text of 64 chars
+/// in its string tree.
 fn sent(trees: &LentTrees, model: &str, workers: &[&str]) {
     let tokens: Vec<u32> = (0..64).collect();
     let (tree, words) = (trees.token_tree(model), trees.string_tree(model));
+    let [prefills, decodes] = sides(trees, model);
     for worker in workers {
-        tree.insert_tokens(&tokens, worker);
+        for tree in [&tree, &prefills, &decodes] {
+            tree.insert_tokens(&tokens, worker);
+        }
         words.insert_text(TEXT, worker);
     }
 }
@@ -520,6 +546,12 @@ async fn events_that_went_unheard_empty_every_tree() {
     .await;
     let texts = words.iter_entries().filter(|(text, _)| !text.is_empty());
     assert_eq!(texts.count(), 0, "no text is left");
+    // Each side's tree was emptied ahead of the string trees, by the same
+    // purge: no prompt is left in one.
+    for side in sides(&trees, MODEL) {
+        let prompts = side.iter_entries().filter(|(prompt, _)| !prompt.is_empty());
+        assert_eq!(prompts.count(), 0, "no prompt is left in a side's tree");
+    }
     for stands in ["http://a:1", "http://b:1"] {
         assert!(registry.get_by_url(stands).is_some(), "{stands} stands");
     }
@@ -610,8 +642,10 @@ async fn the_task_ends_with_the_registry_or_the_trees() {
 /// names. The same pass holds a model's string tree to its entry's size,
 /// in the string tree's own unit. A node counts 1,024 beside its chars
 /// there, so the string trees stand under a document of their own, whose
-/// two sizes lie some nodes apart. The settings' interval of zero runs
-/// no pass.
+/// two sizes lie some nodes apart. The pass goes over each side's map of
+/// a store too: the tree of a model's prefills and the tree of its decodes
+/// are held to the model's size, each on its own. The settings' interval
+/// of zero runs no pass.
 #[test]
 fn the_size_pass_holds_a_tree_to_its_index_entrys_size() {
     let mut stated = document(128, 1);
@@ -619,6 +653,7 @@ fn the_size_pass_holds_a_tree_to_its_index_entrys_size() {
     stated.index.insert("roomy*".to_owned(), roomier);
     let trees = owner(stated);
     let (small, large) = (filled(&trees, MODEL), filled(&trees, "roomy-a"));
+    let [prefills, decodes] = sides(&trees, MODEL).map(fill);
     let mut worded_by = document(3_000, 1);
     worded_by.index.insert("roomy*".to_owned(), entry(6_000, 1));
     let texts = owner(worded_by);
@@ -626,6 +661,8 @@ fn the_size_pass_holds_a_tree_to_its_index_entrys_size() {
     let until = Instant::now() + Duration::from_secs(20);
     let over = || {
         small.total_token_size() > 128
+            || prefills.total_token_size() > 128
+            || decodes.total_token_size() > 128
             || large.total_token_size() > 256
             || few.total_char_size() > 3_000
             || more.total_char_size() > 6_000
@@ -634,6 +671,11 @@ fn the_size_pass_holds_a_tree_to_its_index_entrys_size() {
         thread::sleep(Duration::from_millis(20));
     }
     assert!(small.total_token_size() <= 128, "the pass ran on its timer");
+    let sided = (prefills.total_token_size(), decodes.total_token_size());
+    assert!(
+        sided.0 <= 128 && sided.1 <= 128,
+        "each side's tree: {sided:?}"
+    );
     // The other entry's pass ran too, and cut its tree to its own size.
     let kept = large.total_token_size();
     assert!(kept <= 256 && kept > 128, "its own entry's size: {kept}");
@@ -653,22 +695,77 @@ fn the_size_pass_holds_a_tree_to_its_index_entrys_size() {
     );
 }
 
-/// The engine is lent the two trees of a single request's model, the
-/// owner's own, and none for a pair's side or an encode request. Where
-/// no owner stands it is lent none.
+/// One pass hands the host each map of a store once: the store's own,
+/// then the prefills', then the decodes'. A host that keeps a tree's size
+/// by its model's name alone so reads the map of the decodes last. The
+/// case reads a store's first calls, where its three maps stood before
+/// any pass ran: one pass, and the first call of the next.
 #[test]
-fn the_engine_is_lent_a_single_requests_tree_and_no_sides() {
+fn a_pass_hands_the_host_the_stores_own_map_and_then_each_sides() {
+    let (trees, maps) = loop {
+        let trees = owner(document(128, 1));
+        trees.token_tree(MODEL);
+        sides(&trees, MODEL);
+        let maps = {
+            let stores = trees.stores.lock();
+            let sides = &stores[0].sides;
+            [
+                Arc::as_ptr(&stores[0].trees).addr(),
+                std::ptr::from_ref(sides.prefills.get().expect("the prefills' map")).addr(),
+                std::ptr::from_ref(sides.decodes.get().expect("the decodes' map")).addr(),
+            ]
+        };
+        // A pass that ran ahead of a side's map handed the host fewer.
+        if trees.host.held.lock().is_empty() {
+            break (trees, maps);
+        }
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    let calls = loop {
+        let held = trees.host.held.lock().clone();
+        if let [first, second, third, fourth, ..] = held[..] {
+            break [first, second, third, fourth];
+        }
+        assert!(Instant::now() < until, "two passes on the timer: {held:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let [own, prefills, decodes] = maps;
+    assert_eq!(calls, [own, prefills, decodes, own], "a pass, and the next");
+}
+
+/// The engine is lent the two trees of a single request's model, the
+/// owner's own. Each side of a pair is lent a token tree of its own, of
+/// the owner's page: not the single requests' tree and not the other
+/// side's, so a prompt written for one stands in no other. A side is lent
+/// no string tree, and an encode request nothing. Where no owner stands
+/// the engine is lent none.
+#[test]
+fn the_engine_is_lent_a_single_requests_trees_and_a_token_tree_a_side() {
     let trees = Arc::new(owner(document(1_000, 0)));
     let lent = cell(Some(Arc::clone(&trees)));
     let caches = EngineCaches::of(None, lent, false).expect("the trees");
-    let lent = caches.token_tree(MODEL, Phase::Single).expect("a tree");
-    assert!(Arc::ptr_eq(&lent, &trees.token_tree(MODEL)));
+    let single = caches.token_tree(MODEL, Phase::Single).expect("a tree");
+    assert!(Arc::ptr_eq(&single, &trees.token_tree(MODEL)));
     let lent = caches.string_tree(MODEL, Phase::Single).expect("a tree");
     assert!(Arc::ptr_eq(&lent, &trees.string_tree(MODEL)));
-    for side in [Phase::Prefill, Phase::Decode, Phase::Encode] {
-        assert!(caches.token_tree(MODEL, side).is_none(), "{side:?}");
-        assert!(caches.string_tree(MODEL, side).is_none(), "{side:?}");
+    let side = |phase| caches.token_tree(MODEL, phase).expect("a side's tree");
+    let (prefills, decodes) = (side(Phase::Prefill), side(Phase::Decode));
+    assert!(!Arc::ptr_eq(&prefills, &decodes), "a tree a side");
+    for (phase, tree) in [(Phase::Prefill, &prefills), (Phase::Decode, &decodes)] {
+        assert!(!Arc::ptr_eq(tree, &single), "{phase:?}: its own tree");
+        assert!(Arc::ptr_eq(tree, &side(phase)), "{phase:?}: the same again");
+        assert_eq!(tree.page_size(), 16, "{phase:?}: the owner's page");
+        assert!(caches.string_tree(MODEL, phase).is_none(), "{phase:?}");
     }
+    fill(Arc::clone(&prefills));
+    let others = (single.total_token_size(), decodes.total_token_size());
+    assert_eq!(
+        others,
+        (0, 0),
+        "the prefills' prompts are the prefills' alone"
+    );
+    assert!(caches.token_tree(MODEL, Phase::Encode).is_none());
+    assert!(caches.string_tree(MODEL, Phase::Encode).is_none());
     // No monitor stands behind this object: no index and no block size.
     assert!(caches.index(MODEL).is_none() && caches.block_size(MODEL).is_none());
 
@@ -677,6 +774,33 @@ fn the_engine_is_lent_a_single_requests_tree_and_no_sides() {
     assert!(caches.token_tree(MODEL, Phase::Single).is_none());
     assert!(caches.string_tree(MODEL, Phase::Single).is_none());
     assert!(EngineCaches::of(None, cell(None), false).is_none());
+}
+
+/// A side's map of trees is made at the side's first ask, in the model's
+/// own store. An owner whose single requests alone ask keeps no side's
+/// map, so its pass goes over the store's own map and no other. The
+/// decodes' first ask makes the decodes' map, of token trees alone, and
+/// not the prefills'.
+#[test]
+fn a_sides_map_is_made_at_the_sides_first_ask() {
+    let trees = Arc::new(owner(document(1_000, 0)));
+    trees.token_tree(MODEL);
+    trees.string_tree(MODEL);
+    assert_eq!(trees.stores.lock()[0].sides.made().count(), 0);
+    let lent = cell(Some(Arc::clone(&trees)));
+    let caches = EngineCaches::of(None, lent, false).expect("the trees");
+    assert!(caches.token_tree(MODEL, Phase::Encode).is_none());
+    assert_eq!(trees.stores.lock()[0].sides.made().count(), 0);
+
+    caches.token_tree(MODEL, Phase::Decode).expect("its tree");
+    let stores = trees.stores.lock();
+    assert_eq!(stores.len(), 1, "the model's own store");
+    let sides = &stores[0].sides;
+    assert!(sides.prefills.get().is_none(), "the prefills asked nothing");
+    let decodes = sides.decodes.get().expect("the decodes' map");
+    let counts = (decodes.token_tree_count(), decodes.string_tree_count());
+    assert_eq!(counts, (1, 0), "one token tree");
+    assert_eq!(stores[0].trees.token_tree_count(), 1, "the store's own");
 }
 
 /// The engine's object reads the trees through their cell: none while
@@ -716,12 +840,13 @@ fn the_engines_object_reads_the_trees_a_later_document_lends() {
 /// document in force at the ask. Behind a document that follows, a model
 /// whose entry stands as it stood is handed the tree it had. A model
 /// the new document writes an entry of its own for is handed the tree
-/// of that entry's store.
+/// of that entry's store, and so is each side of its pair.
 #[test]
 fn a_models_trees_are_sized_by_the_document_in_force_at_the_ask() {
     let start = document(128, 1);
     let trees = owner(start.clone());
     let (plain, labelled) = (trees.token_tree("plain"), trees.token_tree(MODEL));
+    let (plain_sides, labelled_sides) = (sides(&trees, "plain"), sides(&trees, MODEL));
     let mut later = start.clone();
     later.index.insert(MODEL.to_owned(), entry(64, 2));
     assert_eq!(trees.follow(later), start, "the document followed before");
@@ -733,6 +858,12 @@ fn a_models_trees_are_sized_by_the_document_in_force_at_the_ask() {
         !Arc::ptr_eq(&trees.token_tree(MODEL), &labelled),
         "another store"
     );
+    for (at, side) in sides(&trees, "plain").iter().enumerate() {
+        assert!(Arc::ptr_eq(side, &plain_sides[at]), "its entry stands");
+    }
+    for (at, side) in sides(&trees, MODEL).iter().enumerate() {
+        assert!(!Arc::ptr_eq(side, &labelled_sides[at]), "another store");
+    }
     let stores = trees.stores.lock();
     let numbers: Vec<(u64, u32)> = stores
         .iter()
@@ -799,17 +930,24 @@ fn the_stores_a_document_names_no_more_are_let_go_with_their_timers() {
 
 /// A store that stays, for the models that take it still, is emptied
 /// of what it held for a model that left it: both of that model's
-/// trees. A model that takes the store still keeps its prompts. So does
-/// the unnamed model, kept under a name whose own entry now states
-/// other numbers: the empty name's entry is the store's still.
+/// trees and the tree of each side of its pair. A model that takes the
+/// store still keeps its prompts. So does the unnamed model, kept under
+/// a name whose own entry now states other numbers: the empty name's
+/// entry is the store's still. A model whose sides alone asked for a
+/// tree, as a model that a gateway serves by pairs alone, leaves the
+/// store the same way: it is found by its sides' maps.
 #[test]
 fn a_store_that_stays_is_emptied_of_the_model_that_left_it() {
     let start = document(1_000_000, 3_600);
     let trees = owner(start.clone());
     let (left, words) = (filled(&trees, MODEL), worded(&trees, MODEL));
     let (stays, unnamed) = (filled(&trees, "plain"), filled(&trees, ""));
+    let left_sides = sides(&trees, MODEL).map(fill);
+    let staying_sides = sides(&trees, "plain").map(fill);
+    let paired = sides(&trees, "paired").map(fill);
     let mut later = start;
     later.index.insert(MODEL.to_owned(), entry(64, 3_600));
+    later.index.insert("paired".to_owned(), entry(64, 3_600));
     let named = UNKNOWN_MODEL_ID.to_owned();
     later.index.insert(named, entry(64, 3_600));
     trees.follow(later);
@@ -819,6 +957,11 @@ fn a_store_that_stays_is_emptied_of_the_model_that_left_it() {
     assert_eq!((left.total_token_size(), words.total_char_size()), (0, 0));
     let kept = (stays.total_token_size(), unnamed.total_token_size());
     assert_eq!(kept, (512, 512), "their entries are the store's still");
+    // Each side's tree with its model's: emptied, or kept.
+    let sizes = |sides: &[Arc<TokenTree>; 2]| sides.each_ref().map(|side| side.total_token_size());
+    assert_eq!(sizes(&left_sides), [0, 0], "the model that left");
+    assert_eq!(sizes(&staying_sides), [512, 512], "the model that stays");
+    assert_eq!(sizes(&paired), [0, 0], "one whose sides alone asked");
     // The model is handed the tree of its new entry's store.
     assert!(!Arc::ptr_eq(&trees.token_tree(MODEL), &left));
     assert!(Arc::ptr_eq(&trees.token_tree(""), &unnamed));
@@ -863,13 +1006,178 @@ fn an_ask_that_waits_for_the_stores_reads_the_document_in_force_behind_the_wait(
     assert_eq!(timed, [(30, 3_600)]);
 }
 
-/// The owner's page is the block size of the document it was made
-/// under, and it answers whether a later document's size is that page.
+/// The owner answers whether a block size is its page in force: the page
+/// it was made with, and behind a follow the block size of the document
+/// followed.
 #[test]
 fn the_owner_says_whether_a_block_size_is_its_page() {
-    let trees = owner(document(128, 1));
+    let start = document(128, 1);
+    let trees = owner(start.clone());
     assert!(trees.pages_by(16));
     assert!(!trees.pages_by(64));
+    trees.follow(sized(start, 64));
+    assert!(trees.pages_by(64));
+    assert!(!trees.pages_by(16));
+}
+
+/// `document` with a stated block size of `tokens`.
+fn sized(mut document: PolicySpec, tokens: u32) -> PolicySpec {
+    document.view.block_size = Some(tokens);
+    document
+}
+
+/// What the host was told of the trees and maps let go, in one order.
+fn told(trees: &LentTrees) -> Vec<(String, Option<LentTree>)> {
+    let mut let_go = trees.host.let_go.lock().clone();
+    let_go.sort_by(|one, other| format!("{one:?}").cmp(&format!("{other:?}")));
+    let_go
+}
+
+/// A document that follows can state another block size: a controller's
+/// pushed spec does. The page moves with the follow. A model asked behind
+/// it is handed trees of the store of the new page, made empty, and so is
+/// a side of its pair. A follow lets nothing go: the store of the page
+/// before stands until the retirement, which lets it go whole and tells
+/// the host each tree of both kinds. A string tree takes no page, and
+/// goes with the store it stood in.
+#[test]
+fn a_follow_of_another_block_size_moves_the_page_and_the_retirement_lets_the_old_store_go() {
+    let start = document(1_000_000, 3_600);
+    let trees = owner(start.clone());
+    let (before, words) = (filled(&trees, MODEL), worded(&trees, MODEL));
+    fill(trees.token_tree_of(MODEL, Kept::Prefills));
+    assert_eq!(before.page_size(), 16);
+
+    let followed = trees.follow(sized(start.clone(), 64));
+    assert_eq!(followed, start, "the document followed before");
+    let moved = trees.token_tree(MODEL);
+    assert_eq!((moved.page_size(), moved.total_token_size()), (64, 0));
+    let side = trees.token_tree_of(MODEL, Kept::Prefills);
+    assert_eq!((side.page_size(), side.total_token_size()), (64, 0));
+    let reworded = trees.string_tree(MODEL);
+    assert!(!Arc::ptr_eq(&reworded, &words), "the new store's");
+    assert_eq!(reworded.total_char_size(), 0);
+    assert_eq!(trees.stores.lock().len(), 2, "a follow lets nothing go");
+    assert!(told(&trees).is_empty());
+
+    trees.retire();
+    assert_eq!(trees.stores.lock().len(), 1, "the store of the page before");
+    assert!(Arc::ptr_eq(&trees.token_tree(MODEL), &moved));
+    // In the order `told` sorts them: the model's string tree, then its
+    // own token tree and its side's.
+    let gone = [
+        (MODEL.to_owned(), Some(LentTree::String)),
+        (MODEL.to_owned(), Some(LentTree::Token)),
+        (MODEL.to_owned(), Some(LentTree::Token)),
+    ];
+    assert_eq!(told(&trees), gone);
+    // A store let go is not emptied: a table that still holds a tree of it
+    // reads what the tree held.
+    let kept = (before.total_token_size(), words.total_char_size());
+    assert_eq!(kept, (512, 8 * TEXT_NODE));
+}
+
+/// The way back behind a refused apply. A host puts the trees under a
+/// document ahead of its apply, and back under the one they followed
+/// where the engine refuses it. Behind a follow of another block size and
+/// a follow of the document answered, the page is the first document's
+/// again. Every tree is the tree it was, with its prompts, and the
+/// retirement keeps it. The one store an ask made under the refused page
+/// is the retirement's to let go.
+#[test]
+fn a_follow_back_from_another_block_size_finds_every_tree_with_its_prompts() {
+    let start = document(1_000_000, 3_600);
+    let trees = owner(start.clone());
+    let (tokens, words) = (filled(&trees, MODEL), worded(&trees, MODEL));
+    let side = fill(trees.token_tree_of(MODEL, Kept::Decodes));
+
+    let followed = trees.follow(sized(start, 64));
+    // A table read ahead of the refusal is handed a tree of that page.
+    assert_eq!(trees.token_tree(MODEL).page_size(), 64);
+    trees.follow(followed);
+    trees.retire();
+
+    assert!(trees.pages_by(16), "the page went back with its document");
+    assert!(Arc::ptr_eq(&trees.token_tree(MODEL), &tokens));
+    assert!(Arc::ptr_eq(&trees.string_tree(MODEL), &words));
+    assert!(Arc::ptr_eq(
+        &trees.token_tree_of(MODEL, Kept::Decodes),
+        &side
+    ));
+    let held = (tokens.total_token_size(), side.total_token_size());
+    assert_eq!(held, (512, 512));
+    assert_eq!(words.total_char_size(), 8 * TEXT_NODE);
+    assert_eq!(trees.stores.lock().len(), 1, "the refused page's store");
+    assert_eq!(told(&trees), [(MODEL.to_owned(), Some(LentTree::Token))]);
+}
+
+/// A document that follows with the block size in force moves no page,
+/// whether it states that size or states none. Every tree is the tree it
+/// was, with its prompts, in the one store, and the retirement lets
+/// nothing go.
+#[test]
+fn a_follow_of_the_block_size_in_force_keeps_every_tree() {
+    let start = document(1_000_000, 3_600);
+    assert_eq!(start.view.block_size, None, "the default, in no words");
+    let trees = owner(start.clone());
+    let (tokens, words) = (filled(&trees, MODEL), worded(&trees, MODEL));
+    let side = fill(trees.token_tree_of(MODEL, Kept::Prefills));
+
+    for later in [sized(start.clone(), 16), start] {
+        trees.follow(later);
+        trees.retire();
+        assert!(trees.pages_by(16));
+        assert!(Arc::ptr_eq(&trees.token_tree(MODEL), &tokens));
+        assert!(Arc::ptr_eq(&trees.string_tree(MODEL), &words));
+        assert!(Arc::ptr_eq(
+            &trees.token_tree_of(MODEL, Kept::Prefills),
+            &side
+        ));
+    }
+    let held = (tokens.total_token_size(), side.total_token_size());
+    assert_eq!(held, (512, 512));
+    assert_eq!(words.total_char_size(), 8 * TEXT_NODE);
+    assert_eq!(trees.stores.lock().len(), 1);
+    assert!(told(&trees).is_empty());
+}
+
+/// A follow reads the page as its document's applied form answers the
+/// block size: the stated size, and the default where a document states
+/// none. The owner's maker is handed its page beside its document, and an
+/// owner made with a page that is not its document's block size has it
+/// moved by its first follow, of the same document even.
+#[test]
+fn a_follow_reads_the_page_its_documents_applied_form_answers() {
+    let unstated = document(128, 1);
+    assert_eq!(unstated.view.block_size, None);
+    for document in [sized(unstated.clone(), 64), unstated] {
+        let applied = AppliedSpec::validate(&document).expect("the document validates");
+        let trees = LentTrees::of_document(Host::default(), document.clone(), 8);
+        assert!(trees.pages_by(8), "the page its maker was handed");
+        trees.follow(document);
+        assert!(trees.pages_by(applied.block_size()), "the document's own");
+        assert!(!trees.pages_by(8));
+    }
+}
+
+/// `under` reads its `page` where it makes the owner and nowhere else. An
+/// owner that stands follows the document, and its page is the document's
+/// own block size: whatever page the call names, and whether the document
+/// reads the prefixes sent to each worker or reads none.
+#[test]
+fn under_a_standing_owner_the_page_is_the_documents_and_not_the_one_handed() {
+    let workers = WorkerRegistry::new();
+    let lent = cell(None);
+    let first = document(1_000, 0);
+    assert!(LentTrees::under(&lent, first.clone(), true, 8, &workers).is_none());
+    let trees = Arc::clone(lent.get().expect("the first document that reads them"));
+    assert!(trees.pages_by(8), "the make reads the page handed");
+
+    let later = sized(first.clone(), 64);
+    let before = LentTrees::under(&lent, later, false, 32, &workers);
+    assert_eq!(before, Some(first), "the document followed before");
+    assert!(trees.pages_by(64), "the document's own block size");
+    assert_eq!(trees.token_tree(MODEL).page_size(), 64);
 }
 
 /// A hash `index` entry whose holders live `ttl_s` seconds, swept every
@@ -1197,6 +1505,14 @@ fn a_size_no_pass_holds_is_said_to_the_host_when_its_trees_are_lent() {
     trees.token_tree("roomy-a");
     let said = [r#"NoSizePass { index: ["*", "roomy*"], max_size: 4096, sweep_s: 4294967295 }"#];
     assert_eq!(trees.host.said(), said, "one word for the four trees");
+
+    // A side's tree is a token tree of the store: where it is the store's
+    // first it takes the word, and the single requests' tree says no more.
+    let sided = lender(4_096);
+    sides(&sided, MODEL);
+    assert_eq!(sided.host.said(), said, "a side's first tree takes it");
+    sided.token_tree(MODEL);
+    assert_eq!(sided.host.said().len(), 1, "said once a store");
 }
 
 /// A store of placement maps at the longest cadence starts no sweep, and
@@ -1241,7 +1557,10 @@ fn a_store_no_sweep_bounds_is_said_to_the_host_when_its_first_map_is_lent() {
 /// with it. The retirement tells the host of each tree it kept, with the
 /// tree's kind, and of each placement map: a model's token tree, its
 /// string tree, and another model's map, and nothing of a kind a model
-/// never had.
+/// never had. A tree of a pair's side is told as its model's token tree:
+/// the host keeps a tree's size by the model's name. So a model that had
+/// its own token tree and one for each side is told of a token tree three
+/// times.
 #[test]
 fn a_store_that_is_let_go_is_told_to_the_host_by_tree_and_by_map() {
     let mut start = document(1_000_000, 3_600);
@@ -1249,7 +1568,11 @@ fn a_store_that_is_let_go_is_told_to_the_host_by_tree_and_by_map() {
     let trees = owner(start.clone());
     filled(&trees, MODEL);
     worded(&trees, MODEL);
+    for side in sides(&trees, MODEL) {
+        fill(side);
+    }
     filled(&trees, "tokens-alone");
+    fill(trees.token_tree_of("a-side-alone", Kept::Decodes));
     let map = trees.placement_map("hashed-a");
     placed(&map, 1, "http://a:1", Instant::now());
     // A later document names neither store's numbers.
@@ -1262,8 +1585,11 @@ fn a_store_that_is_let_go_is_told_to_the_host_by_tree_and_by_map() {
     let mut let_go = trees.host.let_go.lock().clone();
     let_go.sort_by(|one, other| format!("{one:?}").cmp(&format!("{other:?}")));
     let told = [
+        ("a-side-alone".to_owned(), Some(LentTree::Token)),
         ("hashed-a".to_owned(), None),
         (MODEL.to_owned(), Some(LentTree::String)),
+        (MODEL.to_owned(), Some(LentTree::Token)),
+        (MODEL.to_owned(), Some(LentTree::Token)),
         (MODEL.to_owned(), Some(LentTree::Token)),
         ("tokens-alone".to_owned(), Some(LentTree::Token)),
     ];

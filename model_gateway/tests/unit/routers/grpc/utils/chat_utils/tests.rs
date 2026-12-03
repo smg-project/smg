@@ -3225,6 +3225,62 @@ fn a_dropped_pool_call_holds_its_permit_until_the_blocking_work_ends() {
     });
 }
 
+/// A pool call dropped while its job still waits for a thread of the
+/// blocking pool takes the job off the pool: its work never runs, and its
+/// permit comes back once the pool reaches the job.
+#[test]
+fn a_pool_call_dropped_while_its_job_waits_for_a_pool_thread_runs_nothing() {
+    static PERMITS: Semaphore = Semaphore::const_new(1);
+    let (runs, ran) = mpsc::channel::<()>();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // The one thread of the pool is held, so the job waits behind it.
+        let (holds, held) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            holds.send(()).ok();
+            goes.recv_timeout(Duration::from_secs(10)).ok();
+        });
+        let mut is_held = false;
+        for _ in 0..10_000 {
+            is_held = held.try_recv().is_ok();
+            if is_held {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(is_held, "the thread of the pool is held");
+        {
+            let mut call = std::pin::pin!(pool_on(&PERMITS, move || {
+                runs.send(()).ok();
+                anyhow::Ok(())
+            }));
+            // One poll takes the permit and hands the job to the pool, where
+            // it waits for the held thread; the call is dropped there.
+            assert!(futures::poll!(call.as_mut()).is_pending());
+            assert_eq!(PERMITS.available_permits(), 0);
+        }
+        // The call is gone. The pool runs its jobs in the order they came:
+        // once a later job has ended, the pool has reached the dropped one.
+        go.send(()).ok();
+        holder.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let permit = tokio::time::timeout(Duration::from_secs(10), PERMITS.acquire()).await;
+        assert!(
+            permit.is_ok(),
+            "the permit of the dropped call never came back"
+        );
+    });
+    assert!(
+        ran.try_recv().is_err(),
+        "the work ran for a call that had left"
+    );
+}
+
 /// A chat request rendered through `template`, as the preparation stage
 /// renders it: the prompt's text, or why there is none.
 fn rendered(template: Option<&str>, request: Value) -> Result<String, PromptError> {
@@ -4172,6 +4228,7 @@ fn chat_of_text(text: String, tool_choice: Option<Value>) -> Arc<ChatCompletionR
 /// blocking pool. Both render the prompt the render in place gives.
 #[test]
 fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
+    let _alone = PERMIT_CASES.lock();
     let recorder = Arc::new(RecordsRenders::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4228,6 +4285,7 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
 /// tool it is handed, so the prompt tells which of the two the pool rendered.
 #[test]
 fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
+    let _alone = PERMIT_CASES.lock();
     let recorder = Arc::new(RecordsRenders::with_template(
         "{% for tool in tools %}[{{ tool.function.name }}]{% endfor %}\
          {% for message in messages %}<{{ message.role }}>{{ message.content }}{% endfor %}",
@@ -4299,6 +4357,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
 /// pool, it goes on unwinding where a render in place raises it.
 #[test]
 fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_bound() {
+    let _alone = PERMIT_CASES.lock();
     let recorder = Arc::new(RecordsRenders::panicking());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let here = std::thread::current().id();
@@ -4345,6 +4404,7 @@ fn a_render_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_boun
 /// narrowed copy of a render in place.
 #[test]
 fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
+    let _alone = PERMIT_CASES.lock();
     let recorder = Arc::new(RecordsRenders::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let request = chat_of_text(
@@ -4401,6 +4461,7 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
 /// one whose bytes stand in a content.
 #[test]
 fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_on() {
+    let _alone = PERMIT_CASES.lock();
     let recorder = Arc::new(RecordsRenders::new());
     let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4580,6 +4641,7 @@ fn runtime_with_subscriber(dispatch: &tracing::Dispatch) -> tokio::runtime::Runt
 /// sides of [`RENDER_OFFLOAD_MIN_BYTES`].
 #[test]
 fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
+    let _alone = PERMIT_CASES.lock();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
     let runtime = runtime_with_subscriber(&dispatch);
     let recorder = Arc::new(RecordsRenders::new());
@@ -4687,9 +4749,11 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
     );
 }
 
-/// Taken first by every case that takes many of the [`encode_permits`]: they
-/// are one fair semaphore for the whole process, so two such cases at once
-/// can wait for each other with no end.
+/// Taken first by every case that renders at the bound or takes many of the
+/// [`encode_permits`]: they are one fair semaphore for the whole process, so
+/// two cases that take many at once can wait for each other with no end, and
+/// a render of another case takes a permit the moment one comes back, which
+/// hides a permit that came back too early from the case that counts them.
 static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// A render on the blocking pool holds one of the [`encode_permits`] for as
@@ -4834,6 +4898,93 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
             "the permit came back before the render ended"
         );
     });
+}
+
+/// A request dropped while its render still waits for a thread of the
+/// blocking pool takes the job off the pool: nothing is rendered for it, and
+/// its permit comes back once the pool reaches the job.
+#[test]
+fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() {
+    let _alone = PERMIT_CASES.lock();
+    let recorder = Arc::new(RecordsRenders::new());
+    let tokenizer: Arc<dyn Tokenizer> = Arc::clone(&recorder) as Arc<dyn Tokenizer>;
+    let request = chat_of_text("a".repeat(RENDER_OFFLOAD_MIN_BYTES), None);
+    let mut rendered = request_as_rendered(&request);
+    let provider = ProviderProfile::for_model("m");
+    let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let _others = encode_permits()
+            .acquire_many(u32::try_from(all - 1).unwrap())
+            .await
+            .unwrap();
+        // The one thread of the pool is held, so the render waits behind it.
+        let (holds, held) = mpsc::channel();
+        let (go, goes) = mpsc::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            holds.send(()).ok();
+            goes.recv_timeout(Duration::from_secs(10)).ok();
+        });
+        let mut is_held = false;
+        for _ in 0..10_000 {
+            is_held = held.try_recv().is_ok();
+            if is_held {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(is_held, "the thread of the pool is held");
+        // A poll takes the last permit and hands the render to the pool,
+        // where it waits for the held thread, and the request is dropped
+        // there. The job holds the tokenizer, so a third holder says it was
+        // handed over: a render of another case can hold the last permit for
+        // a moment, and then the poll is made again.
+        let mut queued = false;
+        for _ in 0..10_000 {
+            {
+                let mut render = std::pin::pin!(render_chat_blocking(
+                    &request,
+                    &mut rendered,
+                    &tokenizer,
+                    None,
+                    MediaPartOrder::MediaFirst,
+                    provider,
+                    &CallTurns::default,
+                    &|| false,
+                    || (CallTurns::default, || false),
+                ));
+                assert!(
+                    futures::poll!(render.as_mut()).is_pending(),
+                    "the render waits for its queued job"
+                );
+            }
+            queued = Arc::strong_count(&recorder) > 2;
+            if queued {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(queued, "the render was handed to the pool");
+        // The request is gone. The pool runs its jobs in the order they came:
+        // once a later job has ended, the pool has reached the render's.
+        go.send(()).ok();
+        holder.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        let permit =
+            tokio::time::timeout(Duration::from_secs(10), encode_permits().acquire()).await;
+        assert!(
+            permit.is_ok(),
+            "the permit of the dropped render never came back"
+        );
+    });
+    assert!(
+        recorder.seen.lock().is_empty(),
+        "a render ran for a request that had left"
+    );
 }
 
 /// A template that tells both answers of the table: the thought of a turn
@@ -5004,6 +5155,7 @@ fn the_call_turns_reach_a_render_in_place_by_the_borrowed_asker() {
 /// borrowed one is not asked.
 #[test]
 fn the_call_turns_reach_a_render_on_the_pool_by_the_owned_asker() {
+    let _alone = PERMIT_CASES.lock();
     call_turns_reach_a_render_of(
         RENDER_OFFLOAD_MIN_BYTES,
         &[("made", true), ("owned call turns", false)],
@@ -5045,6 +5197,7 @@ fn the_need_of_tool_descriptions_reaches_a_render_in_place_by_the_borrowed_asker
 /// pool; the borrowed one is not asked.
 #[test]
 fn the_need_of_tool_descriptions_reaches_a_render_on_the_pool_by_the_owned_asker() {
+    let _alone = PERMIT_CASES.lock();
     the_need_of_descriptions_reaches_a_render_of(
         RENDER_OFFLOAD_MIN_BYTES,
         &[("made", true), ("owned descriptions", false)],

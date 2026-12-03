@@ -469,9 +469,12 @@ pub fn build_model_card(
 ) -> ModelCard {
     let mut card = card_from_labels(config.models.find(model_id), model_id, labels);
 
-    // Keep the card's own aliases and attach each new alias once.
+    // Keep the card's own aliases and attach each new alias once. The map
+    // names an alias once, so it can only repeat one the card came with:
+    // those alone are searched.
+    let own = card.aliases.len();
     for (alias, canonical) in model_aliases {
-        if canonical == &card.id && alias != &card.id && !card.aliases.contains(alias) {
+        if canonical == &card.id && alias != &card.id && !card.aliases[..own].contains(alias) {
             card.aliases.push(alias.clone());
         }
     }

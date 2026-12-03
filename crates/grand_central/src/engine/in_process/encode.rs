@@ -10,6 +10,18 @@
 //! asked. Every other item is placed as with no ring lent: an encode
 //! profile's stage that places by a ring places it by its own.
 //!
+//! **A binding's labels.** A request whose binding lists labels
+//! (`match.labels`) is held to them a list at a time, ahead of its demand
+//! and of the engine's pass ([`EncodeLists::held_to_labels`]): each side
+//! of its pair as a pair's own is ([`PairLists::carrying`]), and its
+//! encoders to the places of their list whose worker carries every label.
+//! A list the labels leave nobody sheds the request with no endpoint
+//! under the labels' name: the prefills' first, then the decodes', then
+//! the encoders', whose shed names no side. A request with no item takes
+//! no encoder, and no encoder's labels shed it. A request that names its
+//! decode by a number is declined by the pass under the number's name,
+//! as under any binding.
+//!
 //! **Named signals.** Under a document a stage of which reads a named
 //! signal, each of the three sides whose profile reads one is lent its own
 //! list's signal cells, of the snapshot the decision holds
@@ -42,15 +54,20 @@ use super::{
 // The maker's trait is named only by doc links of this module.
 #[cfg(doc)]
 use crate::engine::decision_engine::RequestMaker;
-use crate::engine::{
-    decision::{shed, Decision, PairSide, ShedReason, Target, DECODE_LATER, WIRES},
-    decision_engine::{DecideOutcome, DecisionRefused, Request},
-    demands::{Demands, UnmetDemand},
-    framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
-    in_process::lists::LentList,
-    records::{HeldCells, Live, PoolRecords},
-    view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
-    TokenKey,
+use crate::{
+    document::spec::AppliedSpec,
+    engine::{
+        decision::{
+            shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, DECODE_LATER, WIRES,
+        },
+        decision_engine::{DecideOutcome, DecisionRefused, Request},
+        demands::{Demands, UnmetDemand},
+        framework::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts, PairPools},
+        in_process::lists::LentList,
+        records::{HeldCells, Live, PoolRecords},
+        view::{AffinityFacts, Constraints, Phase, RequestFacts, Session, SessionCountedUnder},
+        TokenKey,
+    },
 };
 
 #[cfg(test)]
@@ -293,6 +310,78 @@ impl EncodeLists<'_> {
         )
     }
 
+    /// The lists as the labels of the request's binding hold them, each to
+    /// the workers that carry every one: each side of the pair among the
+    /// places its host states ([`PairLists::carrying`]), and the encoders
+    /// among theirs, by their list's own cut
+    /// ([`PoolRecords::carrying_among`]). `lists` and `kept` are each
+    /// list's: the prefills', the decodes', the encoders'. `Ok(None)` where
+    /// that binding lists none
+    /// ([`Engine::pair_labels`](crate::engine::Engine::pair_labels)): the
+    /// lists then stand as they are. So they do where a list of the pair
+    /// holds no worker.
+    ///
+    /// `Err` names what the labels left nobody: a side of the pair, the
+    /// prefills' first, or with `None` the encoders. `asks` says first
+    /// whether the request carries items. One with none takes no encoder,
+    /// and the encoders stand as their host stated them. So they do where
+    /// that host already holds them to no place and over a list of no
+    /// encoder: each reads what it reads under any binding.
+    ///
+    /// `asks` says then whether the request names its decode by a number
+    /// ([`Constraints::target_worker`]). The engine's pass declines such a
+    /// request under the number's name, whatever its binding: the labels
+    /// are not asked for it, and the lists stand as they are.
+    ///
+    /// Cold and out of line: asked for a request whose model a labelled
+    /// binding can take, by its prefill list's own word. A request under a
+    /// document that lists no label runs none of it, whatever it states.
+    #[cold]
+    #[inline(never)]
+    fn held_to_labels<'s>(
+        &self,
+        spec: &AppliedSpec,
+        model: &str,
+        [prefills, decodes, encoders]: [&'s PoolRecords; 3],
+        kept: &'s mut [Vec<u32>; 3],
+        (items, numbered): (bool, bool),
+    ) -> Result<Option<EncodeLists<'s>>, Option<PairSide>>
+    where
+        Self: 's,
+    {
+        let mask = if numbered {
+            0
+        } else {
+            spec.engine().pair_labels(model)
+        };
+        if mask == 0 {
+            return Ok(None);
+        }
+        let [prefill_kept, decode_kept, encoders_kept] = kept;
+        let kept = [prefill_kept, decode_kept];
+        // One list alone is no pair: the lists stand, and the answer is
+        // the pair's own over no candidate, as under any binding.
+        let Some((pair, left)) = self.pair.carrying(mask, (prefills, decodes), kept) else {
+            return Ok(None);
+        };
+        if let Some(side) = left {
+            return Err(Some(side));
+        }
+        let held = EncodeLists { pair, ..*self };
+        let stated = self.encoders_places;
+        if !items || stated.is_some_and(<[u32]>::is_empty) || encoders.is_empty() {
+            return Ok(Some(held));
+        }
+        let places = encoders.carrying_among(mask, stated, encoders_kept);
+        if places.is_empty() {
+            return Err(None);
+        }
+        Ok(Some(EncodeLists {
+            encoders_places: Some(places),
+            ..held
+        }))
+    }
+
     /// The request's constraints as each of the three lists reads them
     /// under the hard demand it states: the prefills', the decodes', the
     /// encoders'. Each side of the pair is held to the places whose worker
@@ -531,52 +620,117 @@ impl EncodeLists<'_> {
                     .and_then(|worker| worker.max_running_requests());
                 stated.map_or(u32::MAX, u32::from)
             };
-            // A hard demand the request states is judged here for each side
-            // of the pair that it holds, and the engine's pass is handed the
-            // places that meet it. The encoders' part is the pass's to keep.
-            // A request that states none pays one test.
-            let met;
-            let mut unmet = None;
-            let [prefill_cx, decode_cx, encode_cx] = if demanded {
-                let lists = (prefill_records, decode_records);
-                let carries = !items.keys.is_empty();
-                let judged = self.meeting(cx, lists, carries, &mut buffers.meeting);
-                (met, unmet) = judged;
-                // A request with no item reads no encoder: a side its
-                // demand leaves nobody sheds it here, as its pair alone
-                // is shed, and the shed names that side. One list alone is
-                // no pair, whatever the demand left of the other: the
-                // answer is then its pair's own over no candidate, under
-                // the constraints its judge hands for such a side. With
-                // items the pass says either, behind its answers for the
-                // encoders.
-                if let Some((demand, side)) = unmet.filter(|_| !carries) {
-                    placed.clear();
-                    if prefills.is_empty() || decodes.is_empty() {
-                        let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
-                        let (prefills, own) = (!prefills.is_empty(), &met[0]);
-                        return engine
-                            .decide_over_an_empty_list(facts, &pool, prefills, own, scratch);
+            // One test of the document's word for the two things a request
+            // is asked ahead of the engine's pass, as a pair's decision asks
+            // it ([`PairLists::decide_sides`]). Under a document a binding
+            // of which lists labels, a request whose model such a binding
+            // can take, by its prefill list's own word
+            // ([`PoolMembers::asks_ahead`]), takes the labels' road: each of
+            // its lists is held to the workers that carry the labels
+            // ([`Self::held_to_labels`]), and its demand is judged among
+            // the places they left. Under a document a stage of which reads
+            // a named signal, each of the three sides that reads one is
+            // lent its list's cells for this call. A document that asks
+            // neither leaves by the one test with nothing made, and what
+            // follows is then a request's path as it stood under any
+            // document.
+            let held;
+            let lent = if engine.document.asks_ahead {
+                // A document that asks a word ahead and lists no label
+                // reads a named signal: that one is asked no second word.
+                let labelled = engine.document.holds_labels;
+                held = if labelled && prefill.asks_ahead(spec, facts.model, Phase::Prefill) {
+                    let carries = !items.keys.is_empty();
+                    let asks = (carries, cx.target_worker.is_some());
+                    let three = [prefill_records, decode_records, records];
+                    let kept = &mut buffers.carrying;
+                    match self.held_to_labels(spec, facts.model, three, kept, asks) {
+                        Ok(None) => None,
+                        Ok(Some(cut)) => {
+                            let lists = (prefill_records, decode_records);
+                            let judged = cut.meeting(cx, lists, carries, &mut buffers.meeting);
+                            // A request with no item reads no encoder: a
+                            // side its demand leaves nobody sheds it, as
+                            // below. Neither list of the pair is empty on
+                            // this road.
+                            if let (Some((demand, side)), false) = (judged.1, carries) {
+                                placed.clear();
+                                let (seed, generation) = (facts.seed, pool.generation);
+                                let stage = demand.stage();
+                                return shed(ShedReason::NoEndpoints, stage, seed, generation)
+                                    .of_side(side);
+                            }
+                            Some(judged)
+                        }
+                        // The labels left a list nobody.
+                        Err(side) => {
+                            placed.clear();
+                            let (seed, generation) = (facts.seed, pool.generation);
+                            let none =
+                                shed(ShedReason::NoEndpoints, BINDING_LABELS, seed, generation);
+                            return side.map_or(none, |side| none.of_side(side));
+                        }
                     }
-                    let (stage, seed, generation) = (demand.stage(), facts.seed, pool.generation);
-                    return shed(ShedReason::NoEndpoints, stage, seed, generation).of_side(side);
-                }
-                met.each_ref()
+                } else {
+                    None
+                };
+                (!labelled || spec.needs().signal_cells).then(|| {
+                    let members = [prefill, decode, encoders];
+                    signals::three(members, spec, clock, &live, facts.model)
+                })
             } else {
-                [&prefill_cx, &decode_cx, &encode_cx]
+                held = None;
+                None
             };
-            // Under a document a stage of which reads a named signal, each
-            // of the three sides that reads one is lent its list's cells
-            // for this call.
-            let lent = spec.needs().signal_cells.then(|| {
-                let members = [prefill, decode, encoders];
-                signals::three(members, spec, clock, &live, facts.model)
-            });
             let [prefill_signal_cells, decode_signal_cells, signal_cells] = match &lent {
                 Some(lent) => lent
                     .each_ref()
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 3],
+            };
+            // A hard demand the request states is judged here for each side
+            // of the pair that it holds, and the engine's pass is handed the
+            // places that meet it. The encoders' part is the pass's to keep.
+            // A request that states none pays one test. A request of the
+            // labels' road comes with its demand judged, among the workers
+            // its labels left: its sides are a part of their lists where it
+            // states one, as any request's are ([`PairPools::part`]).
+            let met;
+            let mut unmet = None;
+            let ([prefill_cx, decode_cx, encode_cx], part) = match held {
+                Some(judged) => {
+                    (met, unmet) = judged;
+                    (met.each_ref(), demanded)
+                }
+                None if demanded => {
+                    let lists = (prefill_records, decode_records);
+                    let carries = !items.keys.is_empty();
+                    let judged = self.meeting(cx, lists, carries, &mut buffers.meeting);
+                    (met, unmet) = judged;
+                    // A request with no item reads no encoder: a side its
+                    // demand leaves nobody sheds it here, as its pair alone
+                    // is shed, and the shed names that side. One list alone is
+                    // no pair, whatever the demand left of the other: the
+                    // answer is then its pair's own over no candidate, under
+                    // the constraints its judge hands for such a side. With
+                    // items the pass says either, behind its answers for the
+                    // encoders.
+                    if let Some((demand, side)) = unmet.filter(|_| !carries) {
+                        placed.clear();
+                        if prefills.is_empty() || decodes.is_empty() {
+                            let (engine, scratch) = (spec.engine(), &mut buffers.scratch);
+                            let (prefills, own) = (!prefills.is_empty(), &met[0]);
+                            return engine
+                                .decide_over_an_empty_list(facts, &pool, prefills, own, scratch);
+                        }
+                        let (stage, seed, generation) =
+                            (demand.stage(), facts.seed, pool.generation);
+                        return shed(ShedReason::NoEndpoints, stage, seed, generation)
+                            .of_side(side);
+                    }
+                    (met.each_ref(), demanded)
+                }
+                None => ([&prefill_cx, &decode_cx, &encode_cx], demanded),
             };
             // The pass writes the encoders it placed, and the caller's
             // word of an encoder reads them behind the pick: one at a time,
@@ -597,7 +751,7 @@ impl EncodeLists<'_> {
                     table: pair.classes.table(),
                     first: pair.classes.first(),
                     // A demand left each side the workers that meet it.
-                    part: demanded,
+                    part,
                 };
                 let encode = EncodePool {
                     encoders: rows,
@@ -668,7 +822,14 @@ impl EncodeLists<'_> {
             )
         };
         let decision = BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
-            Ok(mut buffers) => decide(&mut buffers),
+            Ok(mut buffers) => {
+                let decision = decide(&mut buffers);
+                // The word that a decision's picks take no turn of a list
+                // goes back with the buffers, as a pair's does
+                // ([`pair::Turnless`]).
+                buffers.scratch.turnless([false; 2]);
+                decision
+            }
             // A stage asked for a decision from inside its own, on this
             // thread: that decision takes buffers of its own, and its word
             // of a shed is kept for its call ([`said_apart`]).

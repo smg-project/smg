@@ -252,8 +252,10 @@ impl WorkerSelectionStage {
     /// requests that waited minutes to workers that are not overloaded at all,
     /// so neither the overload shed nor the admission queue ever answers.
     /// Checked again after the prefill admission wait of a PD or EPD request,
-    /// which can outlast the bound. Terminal for the retry layer, like every
-    /// shed, with the same back-off hint as the admission queue's refusals.
+    /// which can outlast the bound, and after a regular request's wait for
+    /// its controller's answer, which can carry it past the bound. Terminal
+    /// for the retry layer, like every shed, with the same back-off hint as
+    /// the admission queue's refusals.
     fn refuse_if_expired(&self, ctx: &RequestContext, accepted: Instant) -> Option<Response> {
         let timeout = self.queue_timeout?;
         let waited = waited_past_timeout(accepted, AcceptedAt::clock_now(), timeout)?;
@@ -641,7 +643,7 @@ impl WorkerSelectionStage {
         ctx.state.routing_snapshot = Some(inputs.snapshot());
 
         // The mode's pick runs here and not in a future of its own: the
-        // regular mode awaits nothing.
+        // regular mode awaits its controller's answer alone, where it asks.
         let model_id = inputs.model_id;
         let media = inputs.media;
         let partition = inputs.partition;
@@ -651,24 +653,99 @@ impl WorkerSelectionStage {
         let meets_partition = |worker: &dyn Worker| partition.met_by(worker);
         let placement = inputs.placement(inputs.media_refs.then_some(&accepts_refs));
         let sticky_key = ctx.state.sticky_key.as_deref();
+        // The request's caller, for Grand Central alone: a first selection
+        // states it off the request's input, where the engine decides. The
+        // call rides with two references. A single request and a pair
+        // state their caller by this one call.
+        let (policies, input) = (&self.policy_registry, &ctx.input);
+        let caller = move || {
+            let (headers, meta) = (&input.headers, &input.tenant_request_meta);
+            let stated = placement::Stated::nothing();
+            let callers = policies.callers();
+            callers.states(stated, headers.as_ref(), meta.as_ref())
+        };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
-                match self.select_regular(
-                    model_id,
-                    context_requirements,
-                    media,
-                    partition
-                        .any()
-                        .then_some(&meets_partition as CandidateFilter<'_>),
-                    inputs.text,
-                    inputs.tokens(),
-                    inputs.headers,
-                    inputs.rid_key.as_deref(),
-                    inputs.rid,
-                    inputs.cache_namespace,
-                    wire,
-                    &[],
-                ) {
+                let admits = partition
+                    .any()
+                    .then_some(&meets_partition as CandidateFilter<'_>);
+                // The registry's engine is read once, as the selection read
+                // it. A gateway that started none is under no controller: it
+                // reaches its selection at once and hands a literal none.
+                let own = placement::OwnPlacer(self.policy_registry.engine());
+                let selected = if own.0.is_none() {
+                    self.select_regular(
+                        model_id,
+                        context_requirements,
+                        media,
+                        admits,
+                        inputs.text,
+                        inputs.tokens(),
+                        inputs.headers,
+                        inputs.rid_key.as_deref(),
+                        inputs.rid,
+                        inputs.cache_namespace,
+                        wire,
+                        &[],
+                        caller,
+                        own,
+                        None,
+                    )
+                } else {
+                    let decider = own.decider(&self.policy_registry);
+                    let answer = match &decider {
+                        // Under a controller a request pinned to no wire is
+                        // asked, by its plain facts and no rule of this
+                        // stage: no rule crosses in a frame. The ask states
+                        // the request's caller, as the selection behind the
+                        // wait does. The `let` ends every borrow the ask
+                        // took of the request ahead of the wait.
+                        placement::Decider::Controller(asking) if wire.is_none() => {
+                            let ask = asking.ask(
+                                &self.worker_registry,
+                                model_id,
+                                RoutingPool::GrpcPipelineRegular,
+                                None,
+                                &inputs.placement(None),
+                                caller().limited(context_requirements.output_tokens()),
+                            );
+                            let answer = ask.await;
+                            // The wait can carry the request past the queue
+                            // bound: it is refused as one held past it. An
+                            // answer falls here, and its lease is given up.
+                            let expired = accepted.and_then(|at| self.refuse_if_expired(ctx, at));
+                            if let Some(refused) = expired {
+                                return Err(refused);
+                            }
+                            Some(answer)
+                        }
+                        // Under no controller, and for a request pinned to
+                        // a wire (`select_regular` says why), nobody is
+                        // asked.
+                        _ => None,
+                    };
+                    // The one selection, handed the answer: it holds the
+                    // answer to the stage's rules over the pool as it
+                    // stands behind the wait.
+                    self.select_regular(
+                        model_id,
+                        context_requirements,
+                        media,
+                        admits,
+                        inputs.text,
+                        inputs.tokens(),
+                        inputs.headers,
+                        inputs.rid_key.as_deref(),
+                        inputs.rid,
+                        inputs.cache_namespace,
+                        wire,
+                        &[],
+                        caller,
+                        own,
+                        answer,
+                    )
+                };
+                match selected {
                     Ok(w) => (WorkerSelection::Single { worker: w }, None),
                     Err(miss) => {
                         return Err(self.context_selection_failure(
@@ -695,8 +772,8 @@ impl WorkerSelectionStage {
                             media,
                             inputs.demand,
                             // A first selection states the budget its
-                            // demand holds, and nothing again.
-                            placement::Stated::nothing,
+                            // demand holds, and the request's caller.
+                            caller,
                         ),
                     )
                     .await?;
@@ -914,6 +991,15 @@ impl WorkerSelectionStage {
 
         let workers = match self.mode {
             WorkerSelectionMode::Regular => {
+                // The request's caller, stated to Grand Central again off
+                // the meta the build kept, under the spec in force at this
+                // attempt. The placement makes this call only where the
+                // engine decides.
+                let (policies, caller) = (&self.policy_registry, ctx.caller.as_ref());
+                let restated = move || {
+                    let stated = placement::Stated::nothing();
+                    policies.callers().states(stated, headers, caller)
+                };
                 match self.select_regular(
                     model_id,
                     context_requirements,
@@ -927,6 +1013,11 @@ impl WorkerSelectionStage {
                     cache_namespace,
                     wire,
                     &ctx.tried,
+                    restated,
+                    // A retry is pinned to its retained plan's wire, and
+                    // the gateway's own placer decides it: nobody is asked.
+                    placement::OwnPlacer(self.policy_registry.engine()),
+                    None,
                 ) {
                     Ok(w) => WorkerSelection::Single { worker: w },
                     Err(miss) => {
@@ -953,18 +1044,25 @@ impl WorkerSelectionStage {
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
                 };
-                // What the attempt before stated to Grand Central, as
-                // its decode's answer kept it. The body dropped at the
-                // build, and the encode mode's snapshot keeps no budget.
+                // What the attempt before stated to Grand Central of its
+                // body, as its decode's answer kept it. The body dropped at
+                // the build, and the encode mode's snapshot keeps no budget.
+                // A pair's caller is stated again off the meta the build
+                // kept, under the spec in force at this attempt, as a
+                // single retry states it. An encode request states none.
                 // The placement makes this call only where the engine
-                // decides and the snapshot holds no budget. The call takes
-                // its one reference by value.
+                // decides, and lays the demand's budget over it where it
+                // holds one. The call takes its references by value.
                 let before = &ctx.workers;
+                let policies = &self.policy_registry;
+                let pair = self.mode == WorkerSelectionMode::PrefillDecode;
+                let caller = ctx.caller.as_ref().filter(|_| pair);
                 let restated = move || {
-                    before
+                    let kept = before
                         .as_ref()
                         .and_then(WorkerSelection::decode)
-                        .map_or_else(placement::Stated::nothing, Placed::stated)
+                        .map_or_else(placement::Stated::nothing, Placed::stated);
+                    policies.callers().states(kept, headers, caller)
                 };
                 let (pair, guard) = self
                     .admit_pd_pair(
@@ -1180,12 +1278,29 @@ impl WorkerSelectionStage {
     /// queued request commits to a worker only once it is admitted. The
     /// prefill's load is held ahead of its send ([`PrefillAhead`]): the
     /// dispatch says the send where the prefill goes out.
-    /// `restated` is what a retry states again to Grand Central
-    /// ([`placement::Stated`]) where `demand` holds no budget: the
+    /// `restated` is what the request states to Grand Central
+    /// ([`placement::Stated`]) beside the budget `demand` holds: the
     /// placement makes that call where the engine decides, and a classic
-    /// selection never makes it. A first selection hands
-    /// [`placement::Stated::nothing`], a function that is no data: its
-    /// admission holds and passes what it did before it took a call.
+    /// selection never makes it. A first selection hands the call that
+    /// states the request's caller, which rides with two references. A
+    /// retry hands what its first answer kept of the body, and states a
+    /// pair's caller again under the spec in force at that attempt.
+    ///
+    /// Under a controller a pair pinned to no wire is asked ahead of the
+    /// admission ([`Self::ask_pd_pair`]), and the wait is awaited here,
+    /// under no lock of the admission. The admission's first pass places
+    /// the answer ([`Self::placed_pd_pair_asked`]), as the pair arrives
+    /// there: a pair that waits for a prefill's slot is the gateway's own.
+    /// A retry and a first attempt its route pins are asked of nobody, as
+    /// a single request's are. A pair nobody is asked for takes the
+    /// admission as it stood, behind one read of who decides
+    /// ([`Self::pair_decider`]).
+    ///
+    /// A first selection's wait stands inside the budget its queue bound
+    /// leaves it ([`Self::admit_selection_within_budget`]): the bound cuts
+    /// the wait, and is read again behind the admission. An answer that
+    /// comes behind a cut wait is a late decision: no worker is read for
+    /// it, and the link gives its lease back.
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair selection's own arguments, and a retry's call"
@@ -1200,17 +1315,123 @@ impl WorkerSelectionStage {
         demand: PairDemands,
         restated: impl Fn() -> placement::Stated + Send + Copy,
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
+        // Who decides is read ahead of the admission and held to its end:
+        // an answer borrows its asking.
+        let decider = self.pair_decider(wire);
+        let asked = if let Some(placement::Decider::Controller(asking)) = &decider {
+            let stated = demand.stated(restated);
+            match self.ask_pd_pair(asking, model_id, inputs, stated) {
+                Some(ask) => Some((ask.await, stated)),
+                None => None,
+            }
+        } else {
+            None
+        };
         // The selection borrows what this admission holds, as it did before
         // it took a call, and takes the call itself by value: a first
-        // selection's is a function item, which is no data in it.
+        // selection's holds two references.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
+        let admitted = match asked {
+            // A pair nobody was asked for: the admission as it stood.
+            None => {
+                self.acquire_pd_pair(sticky_key, move |capacity| {
+                    stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated)
+                })
+                .await
+            }
+            // The admission's first pass places the answer. A pair that
+            // waits for a slot is the gateway's own: every later pass runs
+            // the selection as it stood.
+            Some(held) => {
+                let mut held = Some(held);
+                self.acquire_pd_pair(sticky_key, move |capacity| match held.take() {
+                    Some((answer, stated)) => stage.placed_pd_pair_asked(
+                        model, *inputs, *wire, capacity, *demand, stated, answer,
+                    ),
+                    None => {
+                        stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated)
+                    }
+                })
+                .await
+            }
+        };
+        admitted.map_err(|error| {
+            Self::acquire_failure(model_id, error, |failure| {
+                self.pd_selection_failure(model_id, failure, media)
+            })
+        })
+    }
+
+    /// Who decides a pair's first selection, read once ahead of its
+    /// admission: the gateway's controller where the gateway runs an engine
+    /// and stands under a controller, and the pair is pinned to no wire
+    /// ([`placement::OwnPlacer::decider`]). `None` for a gateway that
+    /// started no engine, which is under no controller, and for a pair
+    /// pinned to a wire, which is asked of nobody: neither reads who
+    /// decides. The registry's engine is read here once more than the
+    /// selection reads it: what a pair nobody is asked for pays.
+    #[inline(always)]
+    fn pair_decider(&self, wire: Option<WireConstraint>) -> Option<placement::Decider> {
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        (own.0.is_some() && wire.is_none()).then(|| own.decider(&self.policy_registry))
+    }
+
+    /// The ask of a pair's two workers where a controller decides
+    /// ([`placement::Asking::ask_pair`]): over the pair index of the
+    /// model's snapshot as it stands now, pinned to no wire, by the
+    /// request's plain facts. No rule of this stage crosses in a frame,
+    /// and the ask goes out ahead of the selection's own narrowing: the
+    /// admission's selection holds the answer to each, over the lists as
+    /// they stand behind the wait. `None` where the index pairs nothing.
+    ///
+    /// Out of line and cold: a pair that no controller is asked for runs
+    /// none of it.
+    #[cold]
+    #[inline(never)]
+    fn ask_pd_pair<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        stated: placement::Stated,
+    ) -> Option<placement::AskPair<'k>> {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        asking.ask_pair(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            &pairs,
+            None,
+            inputs,
+            stated,
+        )
+    }
+
+    /// The prefill admission of one pair selection ([`acquire_prefill`]),
+    /// as both arms of [`Self::admit_pd_pair`] call it: `select` runs at
+    /// the queue's head. Nothing is awaited here: the admission's own
+    /// future is answered.
+    fn acquire_pd_pair<'a, S>(
+        &'a self,
+        sticky_key: Option<&'a str>,
+        select: S,
+    ) -> impl Future<
+        Output = Result<(AdmittedPdPair, PrefillAhead), PrefillAcquireError<PdSelectionFailure>>,
+    > + Send
+           + 'a
+    where
+        S: for<'c> FnMut(
+                Option<&PrefillSelectionContext<'c>>,
+            ) -> Result<PlacedPdPair, PdSelectionFailure>
+            + Send
+            + 'a,
+    {
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
             |(prefill, _, _): &PlacedPdPair| prefill,
-            move |capacity| {
-                stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated)
-            },
+            select,
             // The prefill's worker goes on behind its load, and what its
             // answer owes its send goes with that load. The dispatch makes
             // the decode's guard from its answer.
@@ -1219,12 +1440,6 @@ impl WorkerSelectionStage {
                 ((prefill, decode, runtime), unsent)
             },
         )
-        .await
-        .map_err(|error| {
-            Self::acquire_failure(model_id, error, |failure| {
-                self.pd_selection_failure(model_id, failure, media)
-            })
-        })
     }
 
     /// EPD counterpart of [`Self::admit_pd_pair`]. `stated` states the
@@ -1515,6 +1730,16 @@ struct PairDemands {
 }
 
 impl PairDemands {
+    /// What a pair states of its request to Grand Central
+    /// ([`placement::Stated`]): what `restated` answers, which holds the
+    /// request's caller, under the budget this demand holds where it holds
+    /// one, which is the body's. The selection states it where the engine
+    /// decides, and the ask of a controller states the same.
+    #[inline(always)]
+    fn stated(&self, restated: impl FnOnce() -> placement::Stated) -> placement::Stated {
+        restated().limited(self.context.output_tokens())
+    }
+
     /// The demand of a request that carries pixel media (`pixel_media`, see
     /// [`multimodal::request_needs_vision`]) and whose decode side needs the encoder
     /// (`decode`, see [`decode_needs_vision`]).
@@ -2407,7 +2632,33 @@ impl WorkerSelectionStage {
     /// the attempt's own predicate: a retry's ledger and decoding rule; a
     /// first attempt has none. With no predicate, no media demand and a
     /// request every window holds, no filter is handed and the selection
-    /// runs over the pool as drawn.
+    /// runs over the pool as drawn. `restated` is what the request states
+    /// to Grand Central beside the budget its demand holds: its caller,
+    /// read off the request's input at a first attempt and off the meta
+    /// the build kept at a retry. The placement makes that call where the
+    /// engine decides, and a classic selection never makes it.
+    ///
+    /// `own` is the gateway's own placer, with the registry's engine as
+    /// the caller read it: the engine is read once a request. `answer` is
+    /// what the gateway's controller answered for the attempt, where the
+    /// caller asked it ([`placement::Asking::ask`]). The selection then
+    /// places the request by that answer, under the same filter and over
+    /// the pool as it stands now, and falls to the gateway's own engine
+    /// where the answer names no worker that holds. A caller that asked
+    /// nobody hands a literal none.
+    ///
+    /// Only a request pinned to no wire is asked. A pin is a number the
+    /// gateway gives each worker of its own lists, for the worker's runtime
+    /// and transport. A controller meets a pin only for a row whose
+    /// registration stated that number, so it would refuse a request the
+    /// gateway can place. A retry, which is pinned to its retained plan's
+    /// wire, and a first attempt its route pins stay the gateway's own to
+    /// place.
+    ///
+    /// Laid into each caller by force, which knows where it calls whether
+    /// it holds an engine and an answer: a caller that holds neither runs
+    /// the classic selection with no test of either.
+    #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
         reason = "selection threads every routing input the policy consumes"
@@ -2426,6 +2677,9 @@ impl WorkerSelectionStage {
         cache_namespace: Option<CacheNamespace>,
         wire: Option<WireConstraint>,
         tried: &[String],
+        restated: impl FnOnce() -> placement::Stated,
+        own: placement::OwnPlacer,
+        answer: Option<placement::AskedSingle<'_>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         // What the pool's windows leave of the demand narrows the candidates.
@@ -2455,12 +2709,15 @@ impl WorkerSelectionStage {
             wire,
             candidate_filter,
             tried,
-            move || placement::Stated::of_limit(context.output_tokens()),
+            move || restated().limited(context.output_tokens()),
+            own,
+            answer,
         )
     }
 
     /// A first attempt's selection over a snapshot drawn here, under the
-    /// caller's own filter: the entry of the cases.
+    /// caller's own filter, by the gateway's own placer: the entry of the
+    /// cases.
     #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
@@ -2490,6 +2747,8 @@ impl WorkerSelectionStage {
             candidate_filter,
             &[],
             placement::Stated::nothing,
+            placement::OwnPlacer(self.policy_registry.engine()),
+            None,
         )
         .ok()
         .map(Placed::into_worker)
@@ -2502,6 +2761,10 @@ impl WorkerSelectionStage {
     /// `PlacementInputs::tried`); a first attempt has none. `stated` states
     /// what Grand Central alone reads of the request, and is called
     /// where the engine decides and nowhere else ([`placement::Stated`]).
+    /// `own` and `answer` are [`Self::select_regular`]'s, handed on to the
+    /// placer's own selection ([`placement::OwnPlacer::select_single_of`]).
+    /// Laid into its callers by force, as that selection is.
+    #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
         reason = "selection threads every routing input the policy consumes"
@@ -2520,6 +2783,8 @@ impl WorkerSelectionStage {
         candidate_filter: Option<CandidateFilter<'_>>,
         tried: &[String],
         stated: impl FnOnce() -> placement::Stated,
+        own: placement::OwnPlacer,
+        answer: Option<placement::AskedSingle<'_>>,
     ) -> Result<Placed, placement::SingleMiss> {
         // A retry pins the retained wire, and with it the media pin, the
         // pipeline pin and the hint demand, on top of whatever the caller
@@ -2538,7 +2803,7 @@ impl WorkerSelectionStage {
         // accepts either transport (not HTTP). A retry pins the retained wire.
         // A filter every worker passes costs the selection nothing: it keeps
         // the snapshot as it drew it, with its name on the way to the policy.
-        placement::select_single_of(
+        own.select_single_of(
             &self.worker_registry,
             &self.policy_registry,
             model_id,
@@ -2556,6 +2821,7 @@ impl WorkerSelectionStage {
                 tried,
             },
             stated,
+            answer,
         )
     }
 
@@ -2636,8 +2902,8 @@ impl WorkerSelectionStage {
     ///
     /// Each worker is answered as the placement answers it ([`Placed`]):
     /// the route makes that side's load guard from it. Grand Central
-    /// is told the budget `demand` holds, which is the body's, and where it
-    /// holds none what `restated` answers (see [`Self::admit_pd_pair`]).
+    /// is told what `restated` answers (see [`Self::admit_pd_pair`]), under
+    /// the budget `demand` holds where it holds one, which is the body's.
     ///
     /// Out of line, as it stood before it took that call: built into the
     /// admission's selection, as a function over a call would be, it made
@@ -2651,6 +2917,72 @@ impl WorkerSelectionStage {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         demand: PairDemands,
         restated: impl FnOnce() -> placement::Stated,
+    ) -> Result<PlacedPdPair, PdSelectionFailure> {
+        // A pair no answer is held for: the one body with a literal none,
+        // which is the code this function was.
+        self.pd_pair_placed(
+            model_id,
+            inputs,
+            wire,
+            prefill_capacity,
+            demand,
+            move || demand.stated(restated),
+            None,
+        )
+    }
+
+    /// [`Self::placed_pd_pair`] by the controller's answer the admission
+    /// holds for the pair ([`placement::AskedPair`]): the placement places
+    /// the pair by it, over the same narrowed lists
+    /// ([`placement::select_pair`]). `stated` is what the ask stated of the
+    /// request, and the placement states it again. A pair the narrowing
+    /// refuses keeps that refusal: the answer is dropped unplaced, which
+    /// gives its lease up. A function of its own, out of line: a pair no
+    /// controller answered runs none of it.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, and the controller's answer"
+    )]
+    fn placed_pd_pair_asked(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        demand: PairDemands,
+        stated: placement::Stated,
+        answer: placement::AskedPair<'_>,
+    ) -> Result<PlacedPdPair, PdSelectionFailure> {
+        self.pd_pair_placed(
+            model_id,
+            inputs,
+            wire,
+            prefill_capacity,
+            demand,
+            move || stated,
+            Some(answer),
+        )
+    }
+
+    /// The one body of [`Self::placed_pd_pair`] and
+    /// [`Self::placed_pd_pair_asked`], built into each. `stated` states the
+    /// request to Grand Central, and `answer` is the controller's answer
+    /// where one is held: a literal in both callers, so neither tests it.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, its stated call and the controller's answer"
+    )]
+    fn pd_pair_placed(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        demand: PairDemands,
+        stated: impl FnOnce() -> placement::Stated,
+        answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
         // One snapshot answers both: the pair index, and what the windows
         // of its two pools leave of the context demand. Both pools derive
@@ -2681,11 +3013,8 @@ impl WorkerSelectionStage {
                 wire,
                 prefill_capacity,
                 inputs,
-                move || match demand.context.output_tokens() {
-                    None => restated(),
-                    budget => placement::Stated::of_limit(budget),
-                },
-                None,
+                stated,
+                answer,
             )
         })?;
         Ok((pair.prefill, pair.decode, pair.runtime))
@@ -4032,33 +4361,51 @@ impl SelectionBench {
     /// One regular placement of a request carrying `tokens`, as the stage
     /// runs a first attempt's.
     pub fn place(&self, tokens: Option<&[u32]>) -> Option<Arc<dyn Worker>> {
+        // The selection is laid into this entry, as into the stage's turn,
+        // which hands it values it read from a request. What the selection
+        // tests of a request goes through `black_box` here: read by the
+        // compiler, it would fold away tests a request runs.
+        let (media, admits, wire) = std::hint::black_box((MediaDemands::NONE, None, None));
         self.stage
             .select_regular(
                 &self.model,
                 self.context,
-                MediaDemands::NONE,
-                None,
+                media,
+                admits,
                 None,
                 tokens,
                 None,
                 None,
                 None,
                 None,
-                None,
+                wire,
                 &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
             )
             .ok()
             .map(Placed::into_worker)
     }
 
     /// One pair placement of a request carrying `tokens`, as the stage runs
-    /// a first attempt's: the prefill and the decode paired with it.
+    /// a first attempt's: the prefill and the decode paired with it. The
+    /// turn's own read stands ahead of the selection, as the pair's
+    /// admission makes it (`WorkerSelectionStage::pair_decider`): who
+    /// decides, under an engine alone. A gateway a bench builds stands
+    /// under no controller, so nobody is asked.
     pub fn place_pair(&self, tokens: Option<&[u32]>) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>)> {
         let inputs = PlacementInputs {
             tokens,
             ..Default::default()
         };
         let demand = PairDemands::default().with_context(self.context);
+        // The wire goes through `black_box`: read by the compiler, it would
+        // fold away the test a request's admission runs.
+        let decider = self.stage.pair_decider(std::hint::black_box(None));
+        if let Some(placement::Decider::Controller(_)) = decider {
+            return None;
+        }
         self.stage
             .select_pd_pair(&self.model, inputs, None, None, demand)
             .ok()
@@ -4092,6 +4439,14 @@ impl SelectionBench {
             .map(|(encoders, prefill, ..)| (prefill, encoders.len()))
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/callers.rs"]
+mod callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
+mod pair_callers;
 
 #[cfg(test)]
 mod tests {
@@ -4153,7 +4508,7 @@ mod tests {
             .and_then(|value| value.to_str().ok())
     }
 
-    fn register_pd_workers(
+    pub(super) fn register_pd_workers(
         registry: &WorkerRegistry,
         model_id: &str,
         n: usize,
@@ -5159,8 +5514,1022 @@ mod tests {
                 None,
                 None,
                 &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(stage.policy_registry.engine()),
+                None,
             )
             .expect("a worker")
+    }
+
+    /// The regular stage of a gateway under a controller, on the two targets
+    /// that build a controller's client. Each case runs the stage's own
+    /// entry, so the read of who decides a request is the stage's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod under_controller {
+        use std::sync::mpsc;
+
+        use smg_grand_central::{
+            document::PolicySpec,
+            engine::{Role, WireModes},
+            service::controller::{Controller, Scope, State},
+            store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+            worker_host::{Members, Objects},
+        };
+        use tokio::sync::oneshot;
+
+        use super::*;
+        use crate::{
+            app_context::{
+                worker_follower_tests::{
+                    binding_the_tenant_alone, controller_config, gateway_following, link,
+                    tell_over, until, MODEL, PUSHED,
+                },
+                AppContext,
+            },
+            middleware::TenantRequestMeta,
+            tenant::TenantKey,
+        };
+
+        /// [`controller_holding`] the second of the follower's pushed specs.
+        async fn controller_with_a_spec() -> (Controller, tempfile::NamedTempFile) {
+            controller_holding(PUSHED[1]).await
+        }
+
+        /// A controller for these cases: bound, taking identities as told,
+        /// and holding `spec`. The file it read the spec from is answered
+        /// with it.
+        async fn controller_holding(spec: &str) -> (Controller, tempfile::NamedTempFile) {
+            let file = tempfile::NamedTempFile::new().expect("a spec file");
+            std::fs::write(file.path(), spec).expect("the spec is written");
+            let mut controller = Controller::bind(controller_config())
+                .await
+                .expect("the controller binds");
+            controller
+                .identity_as_told("gateway")
+                .expect("a listener of the configuration");
+            controller
+                .spec_file(file.path())
+                .await
+                .expect("the controller takes the file's spec");
+            (controller, file)
+        }
+
+        /// The regular stage over the registries of `app`.
+        fn stage_of(app: &AppContext) -> WorkerSelectionStage {
+            WorkerSelectionStage::new(
+                Arc::clone(&app.worker_registry),
+                Arc::clone(&app.policy_registry),
+                WorkerSelectionMode::Regular,
+                None,
+            )
+        }
+
+        /// The context of the generate request `body` states for [`MODEL`],
+        /// over the registry of `app`, tokenized: what the stage's turn
+        /// reads of a request.
+        fn ctx_of(app: &AppContext, body: serde_json::Value) -> RequestContext {
+            let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), None, body);
+            ctx.input.model_id = MODEL.to_string();
+            ctx
+        }
+
+        /// A generate request's context, pinned to no wire.
+        fn generate_ctx(app: &AppContext) -> RequestContext {
+            ctx_of(app, serde_json::json!({"model": MODEL, "text": "Hello"}))
+        }
+
+        /// Tells the controller a gRPC worker at `url` that serves
+        /// [`MODEL`] and states `engine_kind`, made ready there as a
+        /// registration makes one. The follower's own fixture states no
+        /// engine kind. Neither states a wire number, as a registrant that
+        /// is no gateway states none.
+        fn tell_engine(
+            holder: &Objects<Members>,
+            store: &Arc<MemoryStore>,
+            url: &str,
+            engine_kind: &str,
+        ) {
+            let stated = WorkerFacts {
+                key: url.to_owned(),
+                engine: url.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                models: vec![MODEL.to_owned()],
+                dp_size: 1,
+                wire_modes: WireModes::GRPC,
+                engine_kind: engine_kind.to_owned(),
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            };
+            let id = holder
+                .upsert(store, stated, Registrant::Control)
+                .expect("the controller's store takes the row")
+                .id();
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder.connect_row(store, id, revision);
+        }
+
+        /// The single worker a turn of the stage selected.
+        fn selected(workers: Option<WorkerSelection>) -> Placed {
+            match workers {
+                Some(WorkerSelection::Single { worker }) => worker,
+                _ => panic!("a single worker"),
+            }
+        }
+
+        /// Whether a turn of the stage counted a selection under the policy
+        /// value `controller`, in the series `counted` renders. A
+        /// controller's placement is counted there, and one the gateway's
+        /// own engine decides under the name of its own policy. Whether a
+        /// placement tells its end says nothing of who placed it: a request
+        /// the gateway's engine decides behind an ask tells the controller
+        /// its end too.
+        fn counted_for_the_controller(
+            counted: &metrics_exporter_prometheus::PrometheusHandle,
+        ) -> bool {
+            let counted = counted.render();
+            let mut selections = counted
+                .lines()
+                .filter(|line| line.starts_with("smg_worker_selection_total{"));
+            selections.any(|line| line.contains("policy=\"controller\""))
+        }
+
+        /// A gateway under a controller asks it for a gRPC single request's
+        /// worker, in the stage's own turn. The controller's decision
+        /// places the request on the gateway's own object of the worker,
+        /// and the stage counts that selection under the policy value
+        /// `controller`. Once the controller is gone the link is cut:
+        /// nothing is asked, and the gateway's own engine decides the next
+        /// request over the list it followed. The case's turns run on one
+        /// thread under a recorder of its own, so the count it reads is the
+        /// case's alone.
+        #[test]
+        fn a_gateway_under_a_controller_asks_it_for_a_grpc_single_requests_worker() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(asked_then_left_alone(&counted));
+            });
+        }
+
+        /// The turns of the case above, under its recorder.
+        async fn asked_then_left_alone(counted: &metrics_exporter_prometheus::PrometheusHandle) {
+            const URL: &str = "grpc://127.0.0.1:8391";
+            let (controller, _spec) = controller_with_a_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+
+                // The controller decides, and its answer names the followed
+                // worker. An answer that comes behind the wait leaves its
+                // request to the gateway's own engine, which is no fault:
+                // the case asks again, so no assertion needs an answer
+                // inside the wait. The first turn the series counts for
+                // the controller is the one its answer placed.
+                let asked = async {
+                    loop {
+                        let mut ctx = generate_ctx(&app);
+                        stage
+                            .execute(&mut ctx)
+                            .await
+                            .expect("a worker for the model");
+                        let placed = selected(ctx.state.workers.take());
+                        assert_eq!(placed.url(), URL);
+                        if counted_for_the_controller(counted) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), asked)
+                    .await
+                    .expect("a placement of the controller's");
+
+                // The controller stops: the session ends, and the gateway
+                // decides by itself over the list it followed.
+                stop.send(()).expect("the controller still serves");
+                until("the session's end", || !link(&app).stands()).await;
+                let mut ctx = generate_ctx(&app);
+                stage
+                    .execute(&mut ctx)
+                    .await
+                    .expect("a worker for the model");
+                let placed = selected(ctx.state.workers.take());
+                assert_eq!(placed.url(), URL);
+                assert!(!placed.tells_end());
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The stage's ask states the request's caller, as its selection
+        /// behind the wait does. The controller's spec binds the tenant
+        /// `auth:acme` alone. So the controller's own answer places that
+        /// tenant's request: a frame that stated no caller is bound to
+        /// nothing there, and the stage would answer by that. Another
+        /// tenant's request is bound to nothing, whoever decides. The
+        /// case's turns run on one thread under a recorder of its own, as
+        /// the first case's do.
+        #[test]
+        fn a_grpc_single_request_asked_of_a_controller_states_its_caller() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(asked_as_its_caller(&counted));
+            });
+        }
+
+        /// The turns of the case above, under its recorder.
+        async fn asked_as_its_caller(counted: &metrics_exporter_prometheus::PrometheusHandle) {
+            const URL: &str = "grpc://127.0.0.1:8396";
+            let spec = binding_the_tenant_alone("auth:acme");
+            let (controller, _spec) = controller_holding(&spec).await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+                let caller = |tenant: &str| TenantRequestMeta::new(TenantKey::new(tenant));
+                let ctx_of = |tenant: &str| {
+                    let mut ctx = generate_ctx(&app);
+                    ctx.input.tenant_request_meta = Some(caller(tenant));
+                    ctx
+                };
+                // The gateway's own engine takes the controller's spec, and
+                // its requests state a tenant from then on.
+                let acme = caller("auth:acme");
+                until("the spec that binds the tenant", || {
+                    let callers = app.policy_registry.callers();
+                    let stated = callers.states(placement::Stated::nothing(), None, Some(&acme));
+                    stated.tenant != 0
+                })
+                .await;
+
+                // The tenant's request is placed, whoever decides. The first
+                // turn the series counts for the controller is one its own
+                // answer placed, by the tenant the ask's frame stated.
+                let asked = async {
+                    loop {
+                        let mut ctx = ctx_of("auth:acme");
+                        stage
+                            .execute(&mut ctx)
+                            .await
+                            .expect("a worker for the tenant's request");
+                        assert_eq!(selected(ctx.state.workers.take()).url(), URL);
+                        if counted_for_the_controller(counted) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), asked)
+                    .await
+                    .expect("a placement of the controller's");
+
+                let mut ctx = ctx_of("auth:other");
+                let unbound = stage
+                    .execute(&mut ctx)
+                    .await
+                    .expect_err("no binding takes another tenant's request");
+                assert_eq!(unbound.status(), StatusCode::NOT_IMPLEMENTED);
+                assert!(ctx.state.workers.is_none());
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A retry of a gRPC single request is the gateway's own to place
+        /// under a controller too. A retry is pinned to its retained plan's
+        /// wire, and this controller's row states no wire number, as a row
+        /// no gateway registered states none: asked, the controller refuses
+        /// the pinned request, and the retry answers 503. So the
+        /// re-selection asks nobody: each retry lands on the followed
+        /// worker by the gateway's own engine, whose placement tells no end
+        /// under this spec.
+        #[tokio::test]
+        async fn a_grpc_retry_pinned_to_its_wire_is_the_gateways_own_under_a_controller() {
+            const URL: &str = "grpc://127.0.0.1:8393";
+            let (controller, _spec) = controller_with_a_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+                // The retained plan's wire is the followed worker's own.
+                let pool = app
+                    .worker_registry
+                    .get_routing_pool(MODEL, RoutingPool::GrpcPipelineRegular);
+                let followed = pool.iter().next().expect("the followed worker");
+                let wire = grpc_wire(followed.metadata().spec.runtime_type);
+
+                // Twenty retries: were one asked, the controller's refusal
+                // would be its answer wherever it came inside the wait.
+                for _ in 0..20 {
+                    let mut ctx = dispatch_ctx(MODEL, wire);
+                    stage
+                        .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                        .await
+                        .expect("a worker for the retry");
+                    let placed = selected(ctx.workers.take());
+                    assert_eq!(placed.url(), URL);
+                    assert!(!placed.tells_end());
+                }
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A first attempt its route pins to a wire is the gateway's own to
+        /// place under a controller too. A request that names an adapter is
+        /// pinned to the one runtime and transport that takes adapters, and
+        /// this controller's row states no wire number: asked, the
+        /// controller refuses the pinned request. So the stage's turn asks
+        /// nobody for it: each request lands on the followed worker, which
+        /// is on that wire, by the gateway's own engine.
+        #[tokio::test]
+        async fn a_grpc_first_attempt_pinned_to_a_wire_is_the_gateways_own_under_a_controller() {
+            const URL: &str = "grpc://127.0.0.1:8394";
+            let (controller, _spec) = controller_with_a_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_engine(&holder, &store, URL, "sglang");
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+
+                for _ in 0..20 {
+                    let body = serde_json::json!({
+                        "model": MODEL,
+                        "text": "Hello",
+                        "lora_path": "an-adapter",
+                    });
+                    let mut ctx = ctx_of(&app, body);
+                    stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect("a worker for the pinned request");
+                    let placed = selected(ctx.state.workers.take());
+                    assert_eq!(placed.url(), URL);
+                    assert!(!placed.tells_end());
+                }
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A controller's shed is a gRPC single request's answer too. The
+        /// controller holds a spec and no worker of the model, and the
+        /// gateway holds a ready gRPC worker its controller was never told.
+        /// The stage answers a request the controller sheds inside the wait
+        /// 503, as it answers a shed of its own engine's: the gateway's own
+        /// engine, which would place that worker, is not asked. A request
+        /// whose answer came behind the wait is decided here and takes that
+        /// worker, so the case asks until one is shed, a thousand requests
+        /// at most. A stage that asked nobody would decide each request in
+        /// no time, and a loop with no end would never hand the turn back
+        /// to the clock that bounds it.
+        #[tokio::test]
+        async fn a_controllers_shed_is_a_grpc_single_requests_answer() {
+            const OWN: &str = "grpc://127.0.0.1:8392";
+            let (controller, _spec) = controller_with_a_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let config = crate::config::RouterConfig {
+                    grand_central: true,
+                    grand_central_address: Some(address.to_string()),
+                    ..crate::config::RouterConfig::default()
+                };
+                let app = AppContext::from_config(config, 60, None, None)
+                    .await
+                    .expect("the gateway starts");
+                until("the session with the controller", || link(&app).stands()).await;
+                let own = regular_worker(OWN, MODEL, UNLABELED);
+                own.set_status(openai_protocol::worker::WorkerStatus::Ready);
+                app.worker_registry
+                    .register(own)
+                    .expect("the gateway's registry takes the worker");
+                let stage = stage_of(&app);
+
+                let shed = async {
+                    for _ in 0..1_000 {
+                        let mut ctx = generate_ctx(&app);
+                        match stage.execute(&mut ctx).await {
+                            Err(refusal) => {
+                                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+                                return;
+                            }
+                            // An answer behind the wait: decided here.
+                            Ok(()) => {
+                                assert_eq!(selected(ctx.state.workers.take()).url(), OWN);
+                            }
+                        }
+                    }
+                    panic!("the controller shed none of a thousand requests");
+                };
+                tokio::time::timeout(Duration::from_secs(10), shed)
+                    .await
+                    .expect("a shed of the controller's");
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The wait for a controller's answer counts against the queue
+        /// bound. The controller here hangs, so a request waits the whole
+        /// wait, and the bound ends half-way through it: the request
+        /// reaches the stage inside the bound and leaves the wait past it.
+        /// The stage refuses it as one held past the bound, 503 under the
+        /// bound's own code, and selects no worker. With no check behind
+        /// the wait the gateway's own engine would place it on the
+        /// followed worker.
+        ///
+        /// The controller is served on a thread of its own, which the case
+        /// holds still while it asks. A turn refused in less than the wait
+        /// was refused at the stage's entry, its thread kept from the
+        /// entry for longer than the bound: the case asks again.
+        #[tokio::test]
+        async fn a_request_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
+            const URL: &str = "grpc://127.0.0.1:8395";
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the controller's runtime");
+            let its_thread = runtime.handle().clone();
+            let (bound, told) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let serving = std::thread::spawn(move || {
+                runtime.block_on(async {
+                    let (controller, _spec) = controller_with_a_spec().await;
+                    let address = controller
+                        .addresses()
+                        .of(Scope::Gateway)
+                        .expect("the gateway scope is mounted");
+                    let parts = (
+                        address,
+                        controller.readiness(),
+                        controller.store(),
+                        controller.workers(),
+                    );
+                    assert!(
+                        bound.send(parts).is_ok(),
+                        "the case waits for the controller"
+                    );
+                    let served = controller.serve(async {
+                        let _ = stopped.await;
+                    });
+                    served.await.expect("the controller stops clean");
+                });
+            });
+            let (address, mut readiness, store, holder) =
+                told.await.expect("the controller is bound");
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+            let app = gateway_following(address, URL).await;
+            let stage = stage_of(&app).with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+
+            // The controller's one thread is held still: its session
+            // stands, and it answers nothing until the case lets it go.
+            let (held, holding) = oneshot::channel::<()>();
+            let (let_go, gone) = mpsc::channel::<()>();
+            drop(its_thread.spawn(async move {
+                assert!(held.send(()).is_ok(), "the case waits for the hold");
+                let _ = gone.recv();
+            }));
+            holding.await.expect("the controller's thread is held");
+            assert!(link(&app).stands());
+
+            let held_past = async {
+                loop {
+                    let accepted = Some(AcceptedAt::clock_now());
+                    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+                    let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
+                    ctx.input.model_id = MODEL.to_string();
+                    let began = Instant::now();
+                    let refused = stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect_err("a request held past the queue bound is refused");
+                    assert!(ctx.state.workers.is_none());
+                    if began.elapsed() >= placement::CONTROLLER_WAIT {
+                        break refused;
+                    }
+                }
+            };
+            let refused = tokio::time::timeout(Duration::from_secs(10), held_past)
+                .await
+                .expect("a request the stage's entry lets in");
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refused),
+                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
+            );
+
+            let_go.send(()).expect("the controller's thread waits");
+            stop.send(()).expect("the controller still serves");
+            // Joined off this thread: the gateway's side of the session's
+            // end runs here.
+            let joined = tokio::task::spawn_blocking(move || serving.join());
+            let ended = joined.await.expect("the join is waited for");
+            ended.expect("the controller's thread ends");
+        }
+
+        /// A controller for a pair's cases: bound, taking identities as
+        /// told, and holding the stock pair spec of two round robins. The
+        /// file it read the spec from is answered with it.
+        async fn controller_with_a_pair_spec() -> (Controller, tempfile::NamedTempFile) {
+            let spec = PolicySpec::pair_presets("round_robin", "round_robin");
+            // The file's reader takes JSON as it takes YAML.
+            let written = serde_json::to_vec(&spec.expect("the pair presets"));
+            let file = tempfile::NamedTempFile::new().expect("a spec file");
+            std::fs::write(file.path(), written.expect("the spec's text"))
+                .expect("the spec is written");
+            let mut controller = Controller::bind(controller_config())
+                .await
+                .expect("the controller binds");
+            controller
+                .identity_as_told("gateway")
+                .expect("a listener of the configuration");
+            controller
+                .spec_file(file.path())
+                .await
+                .expect("the controller takes the file's spec");
+            (controller, file)
+        }
+
+        /// Tells the controller the two gRPC workers of `pair` for
+        /// [`MODEL`]: its prefill, then its decode.
+        fn tell_pair(store: &MemoryStore, holder: &Objects<Members>, pair: [&str; 2]) {
+            tell_over(
+                store,
+                holder,
+                pair[0],
+                Role::Prefill,
+                MODEL,
+                WireModes::GRPC,
+            );
+            tell_over(store, holder, pair[1], Role::Decode, MODEL, WireModes::GRPC);
+        }
+
+        /// The pair stage over the registries of `app`, with no prefill
+        /// admission.
+        fn pair_stage_of(app: &AppContext) -> WorkerSelectionStage {
+            WorkerSelectionStage::new(
+                Arc::clone(&app.worker_registry),
+                Arc::clone(&app.policy_registry),
+                WorkerSelectionMode::PrefillDecode,
+                None,
+            )
+        }
+
+        /// A gateway under the controller at `address`, started and
+        /// following the two workers of the pair the controller was told,
+        /// with its session standing.
+        async fn gateway_following_a_pair(
+            address: std::net::SocketAddr,
+            pair: [&str; 2],
+        ) -> Arc<AppContext> {
+            let config = crate::config::RouterConfig {
+                grand_central: true,
+                grand_central_address: Some(address.to_string()),
+                ..crate::config::RouterConfig::default()
+            };
+            let app = AppContext::from_config(config, 60, None, None)
+                .await
+                .expect("the gateway starts");
+            let app = Arc::new(app);
+            let followed = || {
+                let workers = app.worker_registry.get_all();
+                let stands = |url: &&str| workers.iter().any(|w| w.url() == *url && w.is_healthy());
+                workers.len() == 2 && pair.iter().all(stands)
+            };
+            until("the pair the controller told", followed).await;
+            until("the session with the controller", || link(&app).stands()).await;
+            app
+        }
+
+        /// The two workers a turn of the pair stage selected: the prefill's
+        /// URL, and the decode as its placement answered it.
+        fn selected_pair(workers: Option<WorkerSelection>) -> (String, Placed) {
+            match workers {
+                Some(WorkerSelection::Disaggregated {
+                    prefill, decode, ..
+                }) => (prefill.url().to_owned(), decode),
+                _ => panic!("a pair of workers"),
+            }
+        }
+
+        /// A gateway under a controller asks it for both workers of a gRPC
+        /// pair, ahead of the stage's prefill admission. The controller's
+        /// decision places the pair on the gateway's own objects of the two
+        /// workers, and the stage counts that selection under the policy
+        /// value `controller`. Once the controller is gone the link is cut:
+        /// nothing is asked, and the gateway's own engine decides the next
+        /// pair over the list it followed. The case's turns run on one
+        /// thread under a recorder of its own, as the single request's do.
+        #[test]
+        fn a_gateway_under_a_controller_asks_it_for_a_grpc_pairs_workers() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(a_pair_asked_then_left_alone(&counted));
+            });
+        }
+
+        /// The turns of the case above, under its recorder.
+        async fn a_pair_asked_then_left_alone(
+            counted: &metrics_exporter_prometheus::PrometheusHandle,
+        ) {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8401", "grpc://127.0.0.1:8402"];
+            let (controller, _spec) = controller_with_a_pair_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_pair(&store, &holder, PAIR);
+                let app = gateway_following_a_pair(address, PAIR).await;
+                let stage = pair_stage_of(&app);
+                // One turn of the stage: the pair it selected, which is the
+                // followed pair whoever decides, and its decode's answer.
+                let turn = || async {
+                    let mut ctx = generate_ctx(&app);
+                    stage.execute(&mut ctx).await.expect("a pair for the model");
+                    let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                    assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                    decode
+                };
+
+                // The controller decides once its own lists hold the pair.
+                // An answer behind the wait leaves its pair to the
+                // gateway's own engine, which is no fault: the case asks
+                // again. The first turn the series counts for the
+                // controller is one its answer placed.
+                let asked = async {
+                    loop {
+                        drop(turn().await);
+                        if counted_for_the_controller(counted) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), asked)
+                    .await
+                    .expect("a placement of the controller's");
+
+                // The controller stops: the session ends, and the gateway
+                // decides the pair by itself over the list it followed.
+                stop.send(()).expect("the controller still serves");
+                until("the session's end", || !link(&app).stands()).await;
+                assert!(!turn().await.tells_end());
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A retry of a gRPC pair is the gateway's own to place under a
+        /// controller too, by the rule a single request's retry goes by: a
+        /// retry is pinned to its retained plan's wire, and a request
+        /// pinned to a wire is asked of nobody. So the re-selection asks
+        /// nobody: each retry lands on the followed pair by the gateway's
+        /// own engine, whose decode tells no end under this spec. A pair
+        /// the controller placed would tell it its end.
+        #[tokio::test]
+        async fn a_grpc_pairs_retry_pinned_to_its_wire_is_the_gateways_own_under_a_controller() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8403", "grpc://127.0.0.1:8404"];
+            let (controller, _spec) = controller_with_a_pair_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_pair(&store, &holder, PAIR);
+                let app = gateway_following_a_pair(address, PAIR).await;
+                let stage = pair_stage_of(&app);
+                // The retained plan's wire is the followed prefill's own.
+                let pool = app
+                    .worker_registry
+                    .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
+                let followed = pool.iter().next().expect("the followed prefill");
+                let wire = grpc_wire(followed.metadata().spec.runtime_type);
+
+                // Twenty retries: were one asked, the controller's answer
+                // would place it wherever it came inside the wait.
+                for _ in 0..20 {
+                    let mut ctx = dispatch_ctx(MODEL, wire);
+                    stage
+                        .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                        .await
+                        .expect("a pair for the retry");
+                    let (prefill, decode) = selected_pair(ctx.workers.take());
+                    assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                    assert!(!decode.tells_end());
+                }
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A controller's shed is a gRPC pair's answer too. The controller
+        /// holds the pair spec and no worker of the model, and the gateway
+        /// holds a ready gRPC prefill and decode its controller was never
+        /// told. The stage answers a pair the controller sheds inside the
+        /// wait 503, as it answers a shed of its own engine's: the
+        /// gateway's own engine, which would place those two, is not
+        /// asked, and the prefill admission keeps no claim. A pair whose
+        /// answer came behind the wait is decided here and takes those
+        /// two, so the case asks until one is shed, a thousand pairs at
+        /// most.
+        #[tokio::test]
+        async fn a_controllers_shed_is_a_grpc_pairs_answer() {
+            let (controller, _spec) = controller_with_a_pair_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let config = crate::config::RouterConfig {
+                    grand_central: true,
+                    grand_central_address: Some(address.to_string()),
+                    ..crate::config::RouterConfig::default()
+                };
+                let app = AppContext::from_config(config, 60, None, None)
+                    .await
+                    .expect("the gateway starts");
+                until("the session with the controller", || link(&app).stands()).await;
+                let (prefills, decodes) = register_pd_workers(&app.worker_registry, MODEL, 1);
+                let own = [prefills[0].as_str(), decodes[0].as_str()];
+                let pool = app
+                    .worker_registry
+                    .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
+                let prefill = pool.iter().next().expect("the gateway's own prefill");
+                // One claim a prefill and no queue: a claim a shed pair
+                // kept would refuse the pair behind it.
+                let stage = pd_stage(
+                    Arc::clone(&app.worker_registry),
+                    Arc::clone(&app.policy_registry),
+                    Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
+                );
+
+                let shed = async {
+                    for _ in 0..1_000 {
+                        let mut ctx = generate_ctx(&app);
+                        match stage.execute(&mut ctx).await {
+                            Err(refusal) => {
+                                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+                                assert_eq!(
+                                    error::extract_error_code_from_response(&refusal),
+                                    placement::NO_AVAILABLE_WORKERS_CODE
+                                );
+                                assert!(ctx.state.workers.is_none());
+                                assert!(ctx.state.pd_prefill_guard.is_none());
+                                assert_eq!(prefill.load(), 0);
+                                return;
+                            }
+                            // An answer behind the wait: decided here.
+                            Ok(()) => {
+                                let (placed, decode) = selected_pair(ctx.state.workers.take());
+                                assert_eq!([placed.as_str(), decode.url()], own);
+                            }
+                        }
+                    }
+                    panic!("the controller shed none of a thousand pairs");
+                };
+                tokio::time::timeout(Duration::from_secs(10), shed)
+                    .await
+                    .expect("a shed of the controller's");
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The wait for a controller's answer to a pair counts against the
+        /// queue bound, inside the budget the pair's admission is held to.
+        /// The controller here hangs, so a pair would wait the whole wait,
+        /// and the bound ends half-way through it: the pair reaches the
+        /// stage inside the bound, and the bound ends on it while it
+        /// waits. The stage refuses it as one held past the bound, 503
+        /// under the bound's own code, with no worker selected and no
+        /// claim on the prefill admission. With the wait outside that
+        /// budget the gateway's own engine would place the pair behind the
+        /// wait.
+        ///
+        /// The controller is served on a thread of its own, which the case
+        /// holds still while it asks. A turn refused in less than a quarter
+        /// of the wait was refused at the stage's entry, or with little of
+        /// its bound left: the case asks again. Once the controller is let
+        /// go the next pair is admitted: with one claim a prefill and no
+        /// queue, a claim a refused pair kept would refuse it.
+        #[tokio::test]
+        async fn a_pair_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8405", "grpc://127.0.0.1:8406"];
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the controller's runtime");
+            let its_thread = runtime.handle().clone();
+            let (bound, told) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let serving = std::thread::spawn(move || {
+                runtime.block_on(async {
+                    let (controller, _spec) = controller_with_a_pair_spec().await;
+                    let address = controller
+                        .addresses()
+                        .of(Scope::Gateway)
+                        .expect("the gateway scope is mounted");
+                    let parts = (
+                        address,
+                        controller.readiness(),
+                        controller.store(),
+                        controller.workers(),
+                    );
+                    assert!(
+                        bound.send(parts).is_ok(),
+                        "the case waits for the controller"
+                    );
+                    let served = controller.serve(async {
+                        let _ = stopped.await;
+                    });
+                    served.await.expect("the controller stops clean");
+                });
+            });
+            let (address, mut readiness, store, holder) =
+                told.await.expect("the controller is bound");
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            tell_pair(&store, &holder, PAIR);
+            let app = gateway_following_a_pair(address, PAIR).await;
+            let stage = pd_stage(
+                Arc::clone(&app.worker_registry),
+                Arc::clone(&app.policy_registry),
+                Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
+            )
+            .with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+            let pool = app
+                .worker_registry
+                .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
+            let prefill = pool.iter().next().expect("the followed prefill");
+
+            // The controller's one thread is held still: its session
+            // stands, and it answers nothing until the case lets it go.
+            let (held, holding) = oneshot::channel::<()>();
+            let (let_go, gone) = mpsc::channel::<()>();
+            drop(its_thread.spawn(async move {
+                assert!(held.send(()).is_ok(), "the case waits for the hold");
+                let _ = gone.recv();
+            }));
+            holding.await.expect("the controller's thread is held");
+            assert!(link(&app).stands());
+
+            let held_past = async {
+                loop {
+                    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+                    let accepted = Some(AcceptedAt::clock_now());
+                    let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
+                    ctx.input.model_id = MODEL.to_string();
+                    let began = Instant::now();
+                    let refused = stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect_err("a pair held past the queue bound is refused");
+                    assert!(ctx.state.workers.is_none());
+                    assert!(ctx.state.pd_prefill_guard.is_none());
+                    assert_eq!(prefill.load(), 0);
+                    if began.elapsed() >= placement::CONTROLLER_WAIT / 4 {
+                        break refused;
+                    }
+                }
+            };
+            let refused = tokio::time::timeout(Duration::from_secs(10), held_past)
+                .await
+                .expect("a pair the stage's entry lets in");
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refused),
+                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
+            );
+
+            // The controller answers again, or the gateway's own engine
+            // decides behind its wait: either admits the next pair.
+            let_go.send(()).expect("the controller's thread waits");
+            let mut ctx = generate_ctx(&app);
+            stage
+                .execute(&mut ctx)
+                .await
+                .expect("a pair behind the refused ones");
+            let (admitted, decode) = selected_pair(ctx.state.workers.take());
+            assert_eq!([admitted.as_str(), decode.url()], PAIR);
+
+            stop.send(()).expect("the controller still serves");
+            // Joined off this thread: the gateway's side of the session's
+            // end runs here.
+            let joined = tokio::task::spawn_blocking(move || serving.join());
+            let ended = joined.await.expect("the join is waited for");
+            ended.expect("the controller's thread ends");
+        }
     }
 
     /// Where the gateway started Grand Central, the regular stage's pick
@@ -5326,6 +6695,9 @@ mod tests {
                     None,
                     None,
                     &[],
+                    placement::Stated::nothing,
+                    placement::OwnPlacer(stage.policy_registry.engine()),
+                    None,
                 )
                 .expect("a worker")
         };
@@ -5588,7 +6960,7 @@ mod tests {
     }
 
     /// The retained plan of a retry: one tokenized request carrying `ids`.
-    fn retained_plan(ids: &[u32]) -> ExecutionPlan {
+    pub(super) fn retained_plan(ids: &[u32]) -> ExecutionPlan {
         ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Vllm(
             Box::new(vllm::GenerateRequest {
                 request_id: "retained".to_string(),
@@ -5629,6 +7001,7 @@ mod tests {
             streaming: false,
             created: 0,
             headers: None,
+            caller: None,
             rate_limit_cell: None,
             routing: RoutingSnapshot {
                 context_requirements: ContextRequirements::default(),
@@ -11633,6 +13006,9 @@ mod tests {
                         None,
                         None,
                         &[],
+                        placement::Stated::nothing,
+                        placement::OwnPlacer(stage.policy_registry.engine()),
+                        None,
                     )
                     .expect("a worker is selectable")
                     .into_worker()
@@ -13532,7 +14908,7 @@ mod tests {
 
     // ---- the pre-selection queue timeout ---------------------------------------------------
 
-    fn regular_stage(registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
+    pub(super) fn regular_stage(registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
         WorkerSelectionStage::new(
             registry,
             Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
@@ -13543,13 +14919,16 @@ mod tests {
 
     /// A generate request's context, tokenized, accepted by the gateway at
     /// `accepted` (or carrying no stamp at all).
-    fn prepared_ctx(registry: Arc<WorkerRegistry>, accepted: Option<Instant>) -> RequestContext {
+    pub(super) fn prepared_ctx(
+        registry: Arc<WorkerRegistry>,
+        accepted: Option<Instant>,
+    ) -> RequestContext {
         let body = serde_json::json!({"model": "test-model", "text": "Hello"});
         prepared_ctx_of(registry, accepted, body)
     }
 
     /// [`prepared_ctx`] for the generate request `body` states.
-    fn prepared_ctx_of(
+    pub(super) fn prepared_ctx_of(
         registry: Arc<WorkerRegistry>,
         accepted: Option<Instant>,
         body: serde_json::Value,
@@ -13831,7 +15210,9 @@ mod tests {
 
     /// A prefill/decode stage over `worker_registry` with independent round-robin
     /// prefill and decode policies and no admission.
-    fn round_robin_pd_stage(worker_registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
+    pub(super) fn round_robin_pd_stage(
+        worker_registry: Arc<WorkerRegistry>,
+    ) -> WorkerSelectionStage {
         let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
         policy_registry
             .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));

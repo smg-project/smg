@@ -110,6 +110,48 @@ fn a_pairs_sides_read_the_reports_of_the_snapshot_their_request_is_given() {
     assert!(firsts(&unread).len() > 1, "no report, and one pair alone");
 }
 
+/// Two pairs' frames decided and leased with no dispatch frame between
+/// them take two decodes. A controller's counts of sends take a pair's
+/// decode where its issue is told, under the store's turn, so the second
+/// decision reads the first one's decode a request heavier. A gateway
+/// sends a pair's decode behind its prefill's answer. The pairs decided
+/// meanwhile read that pick, as the classic policy's do: it credits its
+/// winner inside the pick
+/// (`model_gateway/src/policies/least_load.rs:1127-1160`, at main
+/// `57e5dd111`).
+///
+/// The first decode reports an empty queue and the second one token in
+/// its queue, under one snapshot sampled ahead of both frames.
+#[test]
+fn a_second_pairs_frame_ahead_of_the_firsts_decode_dispatch_takes_another_decode() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(least_load_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decodes = ["d0", "d1"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
+    let reports = [("p0", 0), ("d0", 0), ("d1", 1)].map(|(name, queued)| {
+        (
+            format!("http://{name}:8000"),
+            one_rank_load(queued, 0.1, 10.0),
+        )
+    });
+    let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
+    // Both frames stand behind the snapshot's sample: no report ends the
+    // first one's send.
+    let now = Instant::now() + Duration::from_millis(10);
+    let leased = |n: u8| -> (WorkerId, WorkerId) {
+        let frame = at_prefill(n, WireModes::NONE, None);
+        let (decision, ..) = leased_pair_reading(&store, &objects, frame, now, &loads);
+        *pairs_of(&decision).first().expect("a pick")
+    };
+    assert_eq!(leased(7), (prefill, decodes[0]));
+    // No dispatch frame came: the first pair's decode waits for its prefill.
+    assert_eq!(leased(8), (prefill, decodes[1]));
+}
+
 /// A hold of the asking gateway on a side's only worker sheds the pair's
 /// frame under the health filter, on either side: no rule lifts a hold,
 /// where a doubt of a side's every worker is lifted as the last resort.
@@ -349,8 +391,8 @@ fn a_pairs_side_on_no_member_meets_the_stores_word_on_its_term_first() {
         // The row leaves around the holder: the object stands, and neither
         // the standing world nor the store's table lists it.
         let gone = if prefill_gone { p } else { d };
-        let row = store.row(gone).expect("the row");
-        store.remove(gone, row.revision).expect("removed");
+        let row = objects.read_row(gone).expect("the row");
+        store.remove_handed(row).expect("removed");
         assert_eq!(by_term(), [behind, ahead], "no member's");
         assert_eq!(refused(2, false), Some(LeaseRefused::NoMember));
         assert_eq!(MemoryStore::live(&store, GATEWAY), 0, "nothing on file");
@@ -389,8 +431,8 @@ fn a_pair_under_a_world_that_lists_its_sides_is_filed_behind_a_rows_leave() {
             // The row leaves around the holder while the decision holds
             // its world.
             let gone = if prefill_gone { p } else { d };
-            let row = store.row(gone).expect("the row");
-            store.remove(gone, row.revision).expect("removed");
+            let row = objects.read_row(gone).expect("the row");
+            store.remove_handed(row).expect("removed");
             assert!(!store.lists(gone), "the store lists it");
             assert!(world.lists(p) && world.lists(d), "the decision's world");
             assert_eq!([p, d].map(|id| load_of(&objects, id)), [0, 0]);
@@ -690,4 +732,87 @@ fn a_served_pair_with_a_worker_of_unknown_runtime_goes_behind_every_other_pair()
     }
     let either = BTreeSet::from([any, same]);
     assert_eq!(calls, [BTreeSet::from([same]), either]);
+}
+
+/// The pair plan of the case of a served prefill's credit: the prefills'
+/// `least-load` reads their count of sends under a mean prefill of 64
+/// tokens, beside a `prefix-affinity` that writes `spill.uncached_credit`,
+/// and the decodes are drawn.
+fn crediting_pair_plan() -> AppliedSpec {
+    let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {
+            "prefills": {
+              "score": [
+                { "least-load": { "mean_prefill_tokens": 64 } },
+                { "prefix-affinity": { "spill": { "uncached_credit": true } } }
+              ],
+              "pick": "best"
+            },
+            "decodes": { "pick": "random" }
+          },
+          "bindings": [
+            { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
+              "profiles": { "prefill": "prefills", "decode": "decodes" } },
+            { "profile": "prefills" }
+          ]
+        }"#;
+    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// A served pair's prefill sent to a worker that holds the request's head
+/// counts the prompt left to prefill, under a document that writes the
+/// uncached credit: a pair's pick states what its prefill holds, the
+/// prefill side's record keeps the statement, and the prefill's dispatch
+/// is lent it. The first pair meets no holder, and its prefill counts
+/// whole. The second states the same head and as much again behind it,
+/// and its prefill counts the half left. A pick states nothing of a
+/// decode: each decode's send counts whole.
+#[test]
+fn a_served_pairs_prefill_sent_to_a_holder_counts_the_prompt_left_to_prefill() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting_pair_plan())
+        .expect("above the unbound start");
+    let prefill = side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decode = side_member(&store, &objects, "d0", Role::Decode, None);
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let hand = open(&store, GATEWAY);
+    // The `n`th pair, of a prompt of `blocks` blocks of sixteen tokens
+    // whose hashes count up from one: decided, leased, and each side sent
+    // on the pick's first target. The answer is what the pick states.
+    let sent_pair = |n: u8, blocks: u64| {
+        let mut frame = at_prefill(n, WireModes::NONE, None);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.block_hashes = (1..=blocks).collect();
+        facts.hash_kind = proto::HashKind::Token.into();
+        facts.prompt_tokens = (blocks * 16).try_into().expect("a prompt of thousands");
+        let (decision, lease, issued) = leased_pair(&store, &objects, frame, now);
+        assert!(issued.is_some(), "issued with its prefill");
+        for side in [proto::Side::Prefill, proto::Side::Decode] {
+            let word = sent(&lease, side, 0);
+            lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+        }
+        decision.pick().expect("a pair's pick").overlap()
+    };
+    let tokens = |worker: WorkerId| {
+        let count = store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]));
+        let row = Candidate {
+            id: worker,
+            ..Candidate::default()
+        };
+        count.read(&RequestFacts::default(), &row).tokens
+    };
+    let first = sent_pair(1, 256);
+    assert_eq!(first.blocks, 0, "nobody holds the first prompt: {first:?}");
+    assert_eq!((tokens(prefill), tokens(decode)), (4_096, 4_096));
+    let second = sent_pair(2, 512);
+    let held = (second.blocks, second.of);
+    assert_eq!(held, (256, 512), "its prefill holds the head: {second:?}");
+    assert_eq!(tokens(prefill), 4_096 + 4_096, "the half left");
+    assert_eq!(tokens(decode), 4_096 + 8_192, "a decode counts whole");
 }

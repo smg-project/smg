@@ -976,7 +976,7 @@ impl<'a> Half<'a> {
 pub(super) fn paired(
     sides: [Half<'_>; 2],
     table: &PairTable<'_>,
-    words: (bool, bool),
+    (words, canary): ((bool, bool), bool),
     pool: &PoolFacts<'_>,
     scratch: &mut Scratch,
 ) -> Option<Decision> {
@@ -991,7 +991,7 @@ pub(super) fn paired(
     let mut pair = paired_decode::<false>(&decode, table, class, pool, &mut scratch.decode);
     if let Decision::Pick(pick) = &mut pair {
         pick.targets
-            .pair_under(&first, SessionVerdict::None, Placing::Stages);
+            .pair_under(&first, SessionVerdict::None, Placing::Stages, canary);
         pick.trace = taken.trace;
     }
     Some(pair)

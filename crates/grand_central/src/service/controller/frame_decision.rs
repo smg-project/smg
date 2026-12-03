@@ -90,7 +90,9 @@ use super::{
 use crate::{
     document::{spec::AppliedSpec, KeySources},
     engine::{
-        decision::{shed, Decision, DecodePlacing, Pair, Pick, ShedReason, Target, TARGET_WORKER},
+        decision::{
+            shed, Decision, DecodePlacing, Overlap, Pair, Pick, ShedReason, Target, TARGET_WORKER,
+        },
         decision_engine::{DecisionRefused, DecodeRefused},
         explain::shadow::Shadowed,
         framework::{release, EncodeItems, EncodePlaced},
@@ -280,7 +282,7 @@ fn decide_at(
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
-    let (_, _, by_reports) = spec.engine().reads_for(model, phase);
+    let by_reports = spec.engine().refuses_by_reports(model, phase);
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
@@ -802,7 +804,7 @@ fn decide_sides(
     }
     // The decode phase's word carries the pair's decode side, and the
     // encode phase's the encode side of an encode request's pair.
-    let refuses = |phase| spec.engine().reads_for(model, phase).2;
+    let refuses = |phase| spec.engine().refuses_by_reports(model, phase);
     let by_reports = [Phase::Prefill, Phase::Decode].into_iter().any(refuses)
         || (items.is_some() && refuses(Phase::Encode));
     if let Some(place) = place.filter(|_| by_reports) {
@@ -1157,6 +1159,15 @@ pub(crate) fn names_decode(spec: &AppliedSpec, frame: &Checked) -> bool {
 /// The store mints its id, and writes the mark of a pair's lease where it
 /// files one.
 ///
+/// The record keeps what the pick states of its first target
+/// ([`Pick::overlap`]) where a count of sends of the decision's document
+/// credits a send's remainder: the dispatch the file tells later is lent
+/// it, and the count takes that send less what the worker holds, as under
+/// a host that holds its decisions. Under any other document it keeps
+/// none, and a dispatch is lent the pick it always was. A lease issued
+/// under a document that credits nothing is told whole, also behind a
+/// later document that credits.
+///
 /// Inline in both issues: a single's issue stays the code it was before a
 /// pair's shared the record with it.
 #[inline(always)]
@@ -1184,12 +1195,17 @@ fn record_of(
         chars: 0,
         bytes: 0,
     };
+    let stated = if front.credits_a_remainder() {
+        pick.overlap()
+    } else {
+        Overlap::NONE
+    };
     LeaseRecord {
         lease,
         gateway: taken.gateway,
         request: fingerprint(taken.request.id()),
         target: first.id,
-        picked: PickRecord::of(&pick.targets),
+        picked: PickRecord::of(&pick.targets).stating(stated),
         decode: None,
         // An issue states the word of a pick its sessions rule keeps from
         // the profile: a single's, and each side's of a pair.
@@ -1441,16 +1457,26 @@ pub(crate) fn issue_pair(
         filed_side(store, chosen.decode_id, record.term)?;
     }
     // Each side's issue is told where its own word, as filed above, says
-    // that its stages hear: the decision is asked once a side.
+    // that its stages hear: the decision is asked once a side. The counts
+    // of sends take a decode side there too, ahead of the stages
+    // ([`Engine::decode_issued`]): its dispatch frame counts no more. A
+    // count enters a rank it does not know where the standing world lists
+    // the worker, so an issue behind a removal enters none.
     let (prefill_untold, decode_untold) = (record.untold, side.untold);
     let told = |lease: &Lease| {
         let untold = match lease.side {
             Side::Decode => decode_untold,
             Side::Single | Side::Prefill | Side::Encode => prefill_untold,
         };
-        if !untold {
-            stages.on_decision_issued(lease, decision);
+        if untold {
+            return;
         }
+        if lease.side == Side::Decode {
+            if let Some(target) = lease_events::decode_target(decision) {
+                stages.decode_issued(lease, &target, || store.lists(target.id));
+            }
+        }
+        stages.on_decision_issued(lease, decision);
     };
     let lease = store.issue_decided_pair(record, side, told)?;
     Ok(Some((lease, (!later).then(|| side.lease(&lease)))))
@@ -1533,7 +1559,7 @@ pub(crate) fn decide_decode(
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
-    let (_, _, by_reports) = spec.engine().reads_for(model, Phase::Decode);
+    let by_reports = spec.engine().refuses_by_reports(model, Phase::Decode);
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
@@ -1739,7 +1765,23 @@ pub(crate) fn issue_decode(
         filed_decode(store, taken, lease, chosen.decode_id)?;
     }
     let told = |lease: &Lease| {
-        let Some(engine) = issuing(world, lease).filter(|_| hears) else {
+        if !hears {
+            return;
+        }
+        // The counts of sends of the engine in force take the side where
+        // its issue is told, dated as that issue is and whatever stages
+        // stand to hear it ([`Engine::decode_issued`]): its dispatch frame
+        // counts no more. A rank the count does not know is entered as a
+        // pair's first issue enters it ([`issue_pair`]).
+        if let Some(target) = lease_events::decode_target(decision) {
+            let issued = Lease {
+                issued_micros: world.micros(taken.now),
+                ..*lease
+            };
+            let counts = world.spec().engine();
+            counts.decode_issued(&issued, &target, || store.lists(target.id));
+        }
+        let Some(engine) = issuing(world, lease) else {
             return;
         };
         let heard = || issued_later(world, engine, lease, decision, taken.now);

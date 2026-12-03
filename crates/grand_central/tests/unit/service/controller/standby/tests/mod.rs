@@ -141,16 +141,33 @@ fn follow(follower: &Follower, leader: &Log, now: Instant) {
     }
 }
 
-/// What a replica holds, without the instants: its place, its epoch
-/// and its rows.
-fn held(store: &MemoryStore) -> impl PartialEq + std::fmt::Debug {
-    let cut = store.checkpoint();
-    let rows: Vec<_> = cut
-        .rows
-        .into_iter()
-        .map(|row| (row.id, row.facts, row.status, row.revision))
-        .collect();
-    (cut.at, cut.epoch, rows, store.term())
+/// What a replica holds, without the instants: its place, its epoch,
+/// its rows and the term its store reads.
+type Held = (
+    Position,
+    u64,
+    Vec<(WorkerId, WorkerFacts, WorkerStatus, u64)>,
+    u64,
+);
+
+/// What `cut` states of the replica that keeps `store`.
+fn stated(cut: StoreCheckpoint, store: &MemoryStore) -> Held {
+    let rows = cut.rows.into_iter();
+    let rows = rows.map(|row| (row.id, row.facts, row.status, row.revision));
+    (cut.at, cut.epoch, rows.collect(), store.term())
+}
+
+/// What a leader of these cases holds. Its rows are written through
+/// its store's own entries, which keep them.
+fn held(store: &MemoryStore) -> Held {
+    stated(store.checkpoint(), store)
+}
+
+/// What a standby holds. Its store keeps no row its applier wrote:
+/// the holder the applier writes through states each.
+fn held_by(follower: &Follower) -> Held {
+    let cut = follower.objects.checkpoint(&follower.store);
+    stated(cut, &follower.store)
 }
 
 /// The parts of the leader's snapshot at `at`, as its replication scope

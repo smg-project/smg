@@ -27,7 +27,9 @@ use crate::{
 mod carrying;
 mod claims;
 mod conversion;
+mod counted;
 mod draws;
+mod retries;
 mod standing_rows;
 mod turns;
 

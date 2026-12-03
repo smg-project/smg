@@ -41,6 +41,7 @@ use crate::{
     factory::{discover_chat_template_in_dir, processor_chat_template},
     kimi_k2_tokenizer,
     native::{Added, AddedTokens, NativeEncoder},
+    python_chat::PythonChatRenderer,
     tekken,
     traits::{
         past_emitted, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob, Encoder, Encoding,
@@ -581,20 +582,25 @@ impl TiktokenTokenizer {
         let (mut config, tokenizer_config_value) = load_tiktoken_config_from_dir(dir)?;
 
         // Kimi-K2/K2.5/K2.6 specialize the regex and pre-fill 256 reserved
-        // special-token slots starting at `len(mergeable_ranks)`; all other
-        // tiktoken models use the cl100k pattern unchanged. Reuse the
-        // already-parsed tokenizer_config.json so we don't re-read it.
+        // special-token slots starting at `len(mergeable_ranks)`. Other
+        // checkpoints can record their BPE split pattern in tokenizer_config.json.
         let kimi = kimi_k2_tokenizer::matches(tokenizer_config_value.as_ref(), dir);
         let pattern = if kimi {
             kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, ranks.len());
-            kimi_k2_tokenizer::KIMI_K2_PATTERN
+            Cow::Borrowed(kimi_k2_tokenizer::KIMI_K2_PATTERN)
         } else {
-            CL100K_BASE_PATTERN
+            tokenizer_config_value
+                .as_ref()
+                .and_then(|config| config.get("pretokenize_regex"))
+                .and_then(serde_json::Value::as_str)
+                .map_or(Cow::Borrowed(CL100K_BASE_PATTERN), |pattern| {
+                    Cow::Owned(pattern.to_string())
+                })
         };
         Self::from_vocabulary(
             FileVocabulary {
                 ranks,
-                pattern: Cow::Borrowed(pattern),
+                pattern,
                 specials: config.added_tokens,
                 skip_token_ids: config.skip_token_ids,
                 special_tokens: config.special_tokens,
@@ -821,9 +827,8 @@ impl TiktokenTokenizer {
             tracing::info!(path = %EncodePath::Native, "tiktoken encode path");
         }
 
-        // Load chat template — propagate errors for explicit paths,
-        // silently fall back for auto-discovery
-        // A template file stands alone (no `tool_use` beside it).
+        // A template file stands alone (no `tool_use` beside it). A discovered
+        // file that fails to load is still a checkpoint template.
         let chat_template = if let Some(p) = chat_template_path {
             ConfigChatTemplates {
                 default: load_chat_template_from_file(p)?,
@@ -834,7 +839,9 @@ impl TiktokenTokenizer {
         } else {
             ConfigChatTemplates {
                 default: discover_chat_template_in_dir(dir)
-                    .and_then(|p| load_chat_template_from_file(&p).ok().flatten()),
+                    .map(|path| load_chat_template_from_file(&path))
+                    .transpose()?
+                    .flatten(),
                 tool_use: None,
             }
         };
@@ -1796,6 +1803,11 @@ impl TiktokenTokenizer {
             template: &self.chat_template,
         }
     }
+
+    pub(crate) fn missing_chat_renderer(&self) -> Option<&ChatTemplateState> {
+        (matches!(self.renderer, Renderer::Jinja) && !self.chat_template.has_jinja())
+            .then_some(&self.chat_template)
+    }
 }
 
 impl TokenizerTrait for TiktokenTokenizer {
@@ -1860,6 +1872,14 @@ impl TokenizerTrait for TiktokenTokenizer {
     ) -> Result<String> {
         self.apply_with_continuation(messages, params)
             .map(|(text, _)| text)
+    }
+
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        self.chat_template.python_chat_renderer()
+    }
+
+    fn python_chat_startup_failed(&self) -> bool {
+        self.chat_template.python_chat_startup_failed()
     }
 
     fn apply_chat_template_with_encoding(

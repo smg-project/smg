@@ -374,6 +374,10 @@ pub(crate) struct ResponseStreamEventEmitter {
     // Local tool declarations after inline declarations and history are resolved.
     effective_tools: Option<Vec<ResponseTool>>,
     tool_call_items: Vec<ToolCallStreamItem>,
+    /// The highest chat index an entry of `tool_call_items` holds, `None`
+    /// while the list is empty: set where an entry is pushed, cleared where
+    /// the list is taken whole.
+    tool_call_index_high: Option<u32>,
     /// In-flight reasoning item: opened on the first reasoning delta, closed
     /// before the first message/tool item or on finish.
     reasoning_item: Option<ReasoningStreamItem>,
@@ -490,6 +494,7 @@ impl ResponseStreamEventEmitter {
             original_request: None,
             effective_tools: None,
             tool_call_items: Vec::new(),
+            tool_call_index_high: None,
             reasoning_item: None,
             finish_reason: None,
             cut_call: false,
@@ -1073,11 +1078,7 @@ impl ResponseStreamEventEmitter {
         };
         let sequence_number = self.next_sequence();
         let kept: &serde_json::Value = if retain {
-            match self
-                .output_items
-                .iter_mut()
-                .find(|tracked| tracked.output_index == output_index)
-            {
+            match Self::output_slot_mut(&mut self.output_items, output_index) {
                 Some(tracked) => tracked.item_data.insert(item),
                 None => &item,
             }
@@ -1112,11 +1113,7 @@ impl ResponseStreamEventEmitter {
             Cow::Owned(normalized) => normalized,
             Cow::Borrowed(_) => item,
         };
-        if let Some(tracked) = self
-            .output_items
-            .iter_mut()
-            .find(|tracked| tracked.output_index == output_index)
-        {
+        if let Some(tracked) = Self::output_slot_mut(&mut self.output_items, output_index) {
             tracked.item_data = Some(item);
         }
     }
@@ -1130,10 +1127,7 @@ impl ResponseStreamEventEmitter {
         tx: &SseSender,
     ) -> Result<(), String> {
         let sequence_number = self.next_sequence();
-        let kept = self
-            .output_items
-            .iter()
-            .find(|tracked| tracked.output_index == output_index)
+        let kept = Self::output_slot(&self.output_items, output_index)
             .and_then(|tracked| tracked.item_data.as_ref())
             .ok_or_else(|| format!("no kept item at output index {output_index}"))?;
         let event = OutputItemFrame {
@@ -1193,13 +1187,32 @@ impl ResponseStreamEventEmitter {
         self.allocate_output_index_with_prefix(prefix)
     }
 
+    /// Where the slot of `output_index` stands in `slots`. A slot is pushed
+    /// with the next output index and none is taken out or moved, so it
+    /// stands at that index; a list that holds it elsewhere is searched.
+    fn output_slot_at(slots: &[OutputItemState], output_index: usize) -> Option<usize> {
+        match slots.get(output_index) {
+            Some(slot) if slot.output_index == output_index => Some(output_index),
+            _ => slots
+                .iter()
+                .position(|slot| slot.output_index == output_index),
+        }
+    }
+
+    fn output_slot(slots: &[OutputItemState], output_index: usize) -> Option<&OutputItemState> {
+        slots.get(Self::output_slot_at(slots, output_index)?)
+    }
+
+    fn output_slot_mut(
+        slots: &mut [OutputItemState],
+        output_index: usize,
+    ) -> Option<&mut OutputItemState> {
+        slots.get_mut(Self::output_slot_at(slots, output_index)?)
+    }
+
     /// Mark output item as completed and store its data
     pub fn complete_output_item(&mut self, output_index: usize) {
-        if let Some(item) = self
-            .output_items
-            .iter_mut()
-            .find(|i| i.output_index == output_index)
-        {
+        if let Some(item) = Self::output_slot_mut(&mut self.output_items, output_index) {
             item.status = ItemStatus::Completed;
         }
     }
@@ -1283,7 +1296,7 @@ impl ResponseStreamEventEmitter {
     }
 
     pub(crate) fn is_custom_tool(&self, name: &str) -> bool {
-        super::utils::custom_tool_names(self.effective_tools()).contains(name)
+        super::utils::is_custom_tool_name(self.effective_tools(), name)
     }
 
     pub(crate) fn custom_input_events(
@@ -1474,6 +1487,7 @@ impl ResponseStreamEventEmitter {
         // keeps each call before its frame goes out, and the first failure
         // is reported once every call is kept.
         let mut sent = Ok(());
+        self.tool_call_index_high = None;
         for item in std::mem::take(&mut self.tool_call_items) {
             // The call's status as a function call, read before a custom
             // tool's call becomes its item.
@@ -1662,6 +1676,26 @@ impl ResponseStreamEventEmitter {
         Self::send_text_delta_frame(&mut self.delta_frames, self.abandoned, &event, tx).await
     }
 
+    /// Where the entry of chat index `index` stands among the open tool
+    /// calls. An index stands once in the list, so every way to look for it
+    /// answers the same entry: the entry at that index where it holds it,
+    /// none for an index above the highest one an entry holds, and a search
+    /// from the back otherwise (the deltas of a call mostly come together,
+    /// and then its entry is the last).
+    fn tool_call_item_at(&self, index: u32) -> Option<usize> {
+        let items = &self.tool_call_items;
+        let own = usize::try_from(index)
+            .ok()
+            .filter(|&at| items.get(at).is_some_and(|item| item.chat_index == index));
+        if own.is_some() {
+            return own;
+        }
+        if self.tool_call_index_high.is_none_or(|high| index > high) {
+            return None;
+        }
+        items.iter().rposition(|item| item.chat_index == index)
+    }
+
     /// A chat tool-call delta as Responses function_call events; without this
     /// the streamed call is dropped entirely. The call's item is found or
     /// opened (closing the reasoning item first), announced once it has a name
@@ -1671,11 +1705,7 @@ impl ResponseStreamEventEmitter {
         tc: ToolCallParts<'_>,
         tx: &SseSender,
     ) -> Result<(), String> {
-        let pos = match self
-            .tool_call_items
-            .iter()
-            .position(|i| i.chat_index == tc.index)
-        {
+        let pos = match self.tool_call_item_at(tc.index) {
             Some(pos) => pos,
             None => {
                 self.close_reasoning_item(tx).await?;
@@ -1693,6 +1723,7 @@ impl ResponseStreamEventEmitter {
                     arguments: String::new(),
                     added_emitted: false,
                 });
+                self.tool_call_index_high = self.tool_call_index_high.max(Some(tc.index));
                 self.tool_call_items.len() - 1
             }
         };

@@ -35,6 +35,7 @@ mod named_successor;
 mod slow_store;
 mod standing;
 mod stop;
+mod unproven_list;
 mod word_to_leave;
 
 /// A door no thread listens behind, for a case of the door's caller. It

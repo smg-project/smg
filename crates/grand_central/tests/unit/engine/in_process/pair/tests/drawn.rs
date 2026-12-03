@@ -206,6 +206,38 @@ fn every_row_pairs_and_is_admitted_under_one_class_a_side_alone() {
     assert!(!narrowed.one_pair_over(2, 2));
 }
 
+/// A binding that names a canary is asked by no draw of its sides: a draw
+/// is the binding's own profiles', and a pair of it may be its canary's.
+/// The document's words of its drawn pairs say so at their one load, so no
+/// pair's decision asks the binding. The same document less the canary is
+/// asked by its draws, each preset in its own kind of decision.
+#[test]
+fn a_pair_whose_binding_names_a_canary_is_asked_by_no_draw() {
+    for (preset, drawn) in [("power_of_two", [true, false]), ("random", [false, true])] {
+        let document = PolicySpec::pair_presets(preset, preset);
+        let mut document = document.expect("the pair presets");
+        document.generation = 3;
+        let plain = AppliedSpec::validate(&document).expect("a valid document");
+        assert!(plain.engine().pairs_drawn(), "{preset}");
+        assert_eq!(second_word(plain.engine(), [8, 8]), drawn, "{preset}");
+        let mut sides = std::collections::BTreeMap::new();
+        for side in ["prefill", "decode"] {
+            let twin = document.profiles[side].clone();
+            document.profiles.insert(format!("{side}-next"), twin);
+            sides.insert(side, format!("{side}-next"));
+        }
+        let canary = serde_json::json!({ "profiles": sides, "percent": 5 });
+        document.bindings[0].canary = serde_json::from_value(canary).ok();
+        assert!(document.bindings[0].canary.is_some());
+        let says = StageRegistry::builtin().following_first_decisions();
+        let canaried = AppliedSpec::validate_in(&document, &says, &[]);
+        let canaried = canaried.expect("a valid document");
+        assert!(!canaried.engine().pairs_drawn(), "{preset}");
+        let word = second_word(canaried.engine(), [8, 8]);
+        assert_eq!(word, [false; 2], "{preset}");
+    }
+}
+
 #[test]
 fn a_binding_says_at_one_byte_whether_its_pair_draws() {
     use crate::document::spec::Assignment;

@@ -49,7 +49,7 @@ async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() 
         .collect();
     assert_eq!(named(), ids.iter().copied().collect());
     let leave = |id: WorkerId, drain: bool| {
-        let row = store.row(id).expect("the row stands");
+        let row = door.objects.read_row(id).expect("the row stands");
         let request = proto::DeregisterWorkerRequest {
             worker_id: id.0,
             revision: row.revision,
@@ -68,7 +68,7 @@ async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() 
     // The last worker is drained through the replica's own writer,
     // over the same door: no decision behind its answer names a worker.
     let hosted = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM));
-    let last = store.row(ids[2]).expect("the row stands");
+    let last = door.objects.read_row(ids[2]).expect("the row stands");
     let by = Remover::Registrant(&last.maker);
     assert_eq!(
         hosted.drained(by, "grpc://w2:8000", standing(&last)),
@@ -150,7 +150,7 @@ fn two_registrations_that_spell_one_runtime_two_ways_pair() {
     use crate::document::spec::Pairing;
 
     let name = RuntimeType::Generic.as_str();
-    let (store, door) = door();
+    let (_, door) = door();
     let sides = [
         (
             "grpc://10.0.3.1:8000",
@@ -167,7 +167,10 @@ fn two_registrations_that_spell_one_runtime_two_ways_pair() {
         };
         door.register(&operator(), under(TERM), &ask(stated, Mode::Add))
             .expect("one row");
-        let row = store.by_key(url).expect("the registered row");
+        let row = door
+            .objects
+            .read_row_under(url)
+            .expect("the registered row");
         assert_eq!(&row.facts.engine_kind, runtime, "{url}");
     }
     let registry = door.objects.registry();
@@ -226,7 +229,10 @@ fn outside_engines(listed: &[&str], names: &[&str]) -> u32 {
         };
         door.register(&operator(), under(TERM), &ask(stated, Mode::Add))
             .expect("one row");
-        let row = store.by_key(&url).expect("the registered row");
+        let row = door
+            .objects
+            .read_row_under(&url)
+            .expect("the registered row");
         assert_eq!(row.facts.engine_kind, name, "{url}");
     }
     outside(&store, &objects)[0]
@@ -345,7 +351,9 @@ fn a_later_list_and_a_row_written_again_are_counted_by_the_same_reading() {
         };
         door.register(&operator(), under(TERM), &ask(stated, mode))
             .expect("the door takes the row");
-        store.by_key(url).expect("the registered row")
+        door.objects
+            .read_row_under(url)
+            .expect("the registered row")
     };
     store
         .apply(listing(1, &["another"]))
@@ -442,7 +450,7 @@ fn the_count_outside_the_lists_follows_each_write_and_each_generation() {
     assert_eq!(write("http://a:8000", "alpha", "east"), [4, 4]);
     assert_eq!(write("http://a:8000", "beta", "west"), [5, 5]);
     // A row that left is counted no more.
-    let left = store.by_key("http://e:8000").expect("the row");
+    let left = objects.read_row_under("http://e:8000").expect("the row");
     let removed = objects.remove(&store, left.id, left.revision);
     assert!(removed.is_some(), "the row leaves");
     assert_eq!(outside(&store, &objects), [4, 4]);

@@ -119,7 +119,6 @@ Every scorer takes a `weight`: a finite number above zero, 1 by default. The wei
 - A predicted hit must exceed `threshold`.
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or characters over the request's.
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
-- The validator refuses `spill.uncached_credit: true`.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 
@@ -154,7 +153,22 @@ Under an `accounting_ttl_ms` above zero a request the profile sent names its wor
 - Where the deepest block a worker was sent is older than the time, the record names nobody on the request, though a shallower block is newer.
 - The record keys every block. The classic policy keys a dispatch at its first block, at every doubling and at its end, so the record can state a deeper match between two of those.
 
-The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events. The gateway's settings write the three flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
+Under `spill.uncached_credit: true` a send to a worker that holds the request's head counts the prompt left to prefill:
+
+- The profile's tally of sends counts the send at its tokens less the tokens its decision says the worker holds.
+- The count is never under the mean prefill of the profile's `least-load`, or that parameter's default where the profile has none. It is never over the whole prompt.
+- A decode's send, a send that states no size and a send whose decision states no holding count whole.
+- Every reader of the tally reads the remainder: `least-load`, the `sent.` terms of `least-cost`, `resident-work`, `has-room` and a registered stage.
+- Two profiles that differ in the word, or in that mean prefill, keep two tallies.
+- The decision states what the worker holds as a share of the request's blocks. The classic policy subtracts the held tokens themselves.
+- The classic policy credits a remainder to a pick among the deepest holders its gate keeps, and the whole prompt to any other pick. The engine credits by what the picked worker holds, whichever way it was picked.
+- A host that tells the engine a dispatch itself states no holding. Each send counts whole there.
+- Beside a hash index a single request is decided inside a placement map its host lends. Its pick of a worker the request's head names states the head in tokens, for the tally alone. Any other pick there states nothing and counts whole.
+- The classic policy credits a holder of its map the boundary it holds. It observes no match ratio under a hash index, and a host observes none from a map's head.
+- A profile with no reader of the tally keeps none. The word validates there and does nothing.
+- A served controller files what its pick states on the lease's record, under a document that credits. The dispatch it tells later counts the remainder by that statement. A lease issued under a document that credits nothing counts whole.
+
+The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events, and credits a pick on a holder with its remainder under `--balance-uncached-credit`. The gateway's settings write the four flags here. Beside `--cache-index hash` they leave the decay out: the classic hash decision reads none. The classic policy draws from a generator of its thread, so its picks do not replay.
 
 | Parameter | Default | Bound or values |
 |---|---|---|
@@ -166,6 +180,7 @@ The classic `cache_aware` policy decays by the same rule under `--overlap-decay`
 | `spill.abs` | 64 requests | 0 to 4,294,967,295. |
 | `spill.rel` | 1.5 | Finite, 1 or above. |
 | `spill.prefix_margin_tokens` | 0 | 0 to 4,294,967,295. |
+| `spill.uncached_credit` | `false` | `true` counts a send to a holder at the prompt left to prefill. |
 
 ### `kv-pressure`
 
@@ -252,6 +267,16 @@ For example, `terms: { load.queued: 11, candidate.in_flight: 2.5 }` adds 11 for 
 - So a host that can send a request on without reading its prompt reads the text under such a document.
 
 For example, `terms: { load.queued: 11, sent.requests: 11 }` prices a request just sent like one the report already shows queued.
+
+**When a send starts counting.** A send counts from its dispatch, where its host says that the request went out. A pair's decode counts earlier, from the decision that issues its side.
+
+- That is the pair's first decision, which names the decode beside its prefill.
+- Under `plans.pd-pair.decode: after-prefill` it is the decode's own decision. A decode sent with no such decision counts from its dispatch.
+- A controller issues a pair again where a late dispatch files its lease again. The decode counts from that issue too.
+- So a pair decided while an earlier pair's prefill runs reads that pair's decode as sent.
+- A decode that is issued and never sent counts until an event of the next list ends it.
+- A report sampled between that decision and the decode's dispatch ends the count early. A profile's `sent_report_delay_ms` of a prefill's time or more keeps the decode counted through such a report.
+- A `least-load` that a host builds by hand counts every send from its dispatch, a pair's decode among them.
 
 **When a send stops counting.** A send with an entry of its own stops counting at the first of these events, or where the far bound below lets it go:
 

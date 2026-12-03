@@ -1452,7 +1452,7 @@ fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
     let count = counting(&store, 1);
     issued_on(&store, 1, 1, left, t0);
     issued_on(&store, 2, 1, stays, t0);
-    let row = store.row(left).expect("the row");
+    let row = objects.read_row(left).expect("the row");
     let removed = objects.remove(&store, left, row.revision);
     assert!(removed.is_some(), "the row leaves");
     let hand = Hand::new(A);
@@ -1469,7 +1469,10 @@ fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
 /// A pair's dispatch is counted as a single's is: on the side's own
 /// worker, by the generation that stands, whichever issued the lease,
 /// and at no rank of a worker that left. The standing generation states
-/// another limit, so its count is built new.
+/// another limit, so its count is built new. The decodes counted here
+/// stood chosen, so each one's dispatch is its issue. A decode issued with
+/// its prefill was counted where that issue was told: its dispatch frame
+/// enters no count.
 #[test]
 fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stands() {
     let store = Arc::new(MemoryStore::new());
@@ -1487,27 +1490,73 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
         )
     });
     let first = counting(&store, 1);
-    // Two pairs of the first generation, each on a decode of its own.
+    // Two pairs of the first generation whose decodes stand chosen, each
+    // on a decode of its own, and a third whose decode was issued with its
+    // prefill.
     for (id, decode) in [(1, stays), (2, left)] {
-        issued_pair(&store, (id, 1), (prefill, decode), LeaseState::ISSUED, t0);
+        issued_pair(&store, (id, 1), (prefill, decode), LeaseState::Chosen, t0);
     }
+    issued_pair(&store, (3, 1), (prefill, stays), LeaseState::ISSUED, t0);
     let standing = counting_under(&store, 2, Some(60_000));
     assert!(!Arc::ptr_eq(&first, &standing), "a count built new");
-    let row = store.row(left).expect("the row");
+    let row = objects.read_row(left).expect("the row");
     let removed = objects.remove(&store, left, row.revision);
     assert!(removed.is_some(), "the row leaves");
     let hand = Hand::new(A);
-    for id in [1, 2] {
+    for id in [1, 2, 3] {
         let frame = proto::Dispatched {
             side: proto::Side::Decode.into(),
             ..a_dispatched(id)
         };
         dispatched(&store, &hand, &frame, t0).expect("the frame reads");
     }
-    assert_eq!(sends(&standing, stays), 1);
+    assert_eq!(sends(&standing, stays), 1, "the chosen decode's alone");
     assert_eq!(sends(&standing, left), 0);
     assert_eq!(sends(&standing, prefill), 0, "no prefill was sent");
     assert_eq!(sends(&first, stays), 0, "the generation that left");
+}
+
+/// A pair that its prefill's late dispatch files again stands issued once
+/// more, each side that waited. The counts of sends take its decode at
+/// that issue, as at its first, and the decode's own dispatch frame then
+/// enters none. The prefill is counted at its dispatch, as ever.
+#[test]
+fn a_pair_filed_again_counts_its_decode_at_the_issue_told_again() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    tells(&store, &objects);
+    let t0 = Instant::now();
+    let [prefill, decode] = ["p", "a"].map(|key| {
+        ready(
+            &store,
+            &objects,
+            key,
+            COUNTED,
+            Role::Single,
+            WireModes::HTTP,
+        )
+    });
+    let count = counting(&store, 1);
+    issued_pair(&store, (1, 1), (prefill, decode), LeaseState::ISSUED, t0);
+    // The sweep one second behind the pair's dispatch deadline takes it
+    // whole, and its file remembers it.
+    let end = t0 + Duration::from_secs(6);
+    MemoryStore::expire(&store, end);
+    let late = end + Duration::from_secs(30);
+    let hand = Hand::new(A);
+    let said = |side: proto::Side| proto::Dispatched {
+        side: side.into(),
+        ..a_dispatched(1)
+    };
+    dispatched(&store, &hand, &said(proto::Side::Prefill), late).expect("the frame reads");
+    assert_eq!(sends(&count, prefill), 1, "the prefill's own dispatch");
+    assert_eq!(sends(&count, decode), 1, "the decode's issue told again");
+    dispatched(&store, &hand, &said(proto::Side::Decode), late).expect("the frame reads");
+    assert_eq!(
+        sends(&count, decode),
+        1,
+        "the decode's dispatch enters none"
+    );
 }
 
 /// An apply hands the standing generation's sends to the generation it

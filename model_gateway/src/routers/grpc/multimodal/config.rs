@@ -130,6 +130,10 @@ impl MultimodalModelConfig {
     /// processor resolves the configs once per loaded model rather than once
     /// per request.
     pub(crate) fn vision_processors(&self, spec: &dyn ModelProcessorSpec) -> Arc<VisionProcessors> {
+        // `DashMap::entry` takes a shard write lock even on hits.
+        if let Some(built) = self.vision_processors.get(spec.name()) {
+            return Arc::clone(&built);
+        }
         self.vision_processors
             .entry(spec.name())
             .or_insert_with(|| Arc::new(VisionProcessors::build(spec, self)))

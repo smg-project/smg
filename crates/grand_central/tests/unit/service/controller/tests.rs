@@ -287,7 +287,7 @@ async fn a_served_controller_keeps_no_sent_prefixes_of_a_model_whose_workers_lef
             "one model's record, of the workers its picks named: {sent:?}"
         );
         for id in singles.into_iter().chain(sides.map(|(_, id)| id)) {
-            let revision = store.row(id).expect("the row").revision;
+            let revision = workers.read_row(id).expect("the row").revision;
             workers.remove(&store, id, revision).expect("a removal");
         }
         while !records().is_empty() {
@@ -335,7 +335,7 @@ async fn a_served_controller_lays_a_worker_written_through_its_holder() {
             workers.object(row).is_some(),
             "the object stands at the write"
         );
-        let revision = store.row(row).expect("the row").revision;
+        let revision = workers.read_row(row).expect("the row").revision;
         workers.remove(&store, row, revision).expect("a removal");
         assert!(workers.is_empty(), "the object left with its row");
         // The store's own entry: a row, and no object.
@@ -389,10 +389,10 @@ async fn a_served_controller_probes_its_rows_while_it_leads() {
         let written = workers.upsert(&store, stated, Registrant::Control);
         let row = written.expect("the store took the registration").id();
         assert_eq!(
-            store.row(row).map(|row| row.status),
+            workers.told_row(&store, row).map(|row| row.status),
             Some(WorkerStatus::Pending)
         );
-        while store.row(row).map(|row| row.status) != Some(WorkerStatus::Ready) {
+        while workers.told_row(&store, row).map(|row| row.status) != Some(WorkerStatus::Ready) {
             assert!(begun.elapsed() < wait, "no probe readied the row");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

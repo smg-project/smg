@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -613,7 +613,12 @@ async fn read_on_to_cursor<R: LinkReads + Send>(
         .before
         .checked_rem(step)
         .map_or(step, |past| (tied.before - past).max(step));
-    if place > step {
+    // A count that tells as many links before the cursor as share its score, or more,
+    // names no place among them: the cursor was written again behind the read of its
+    // score and stands behind them all. Where they fill a step or more, the read at
+    // that place starts past the cursor and is not asked.
+    let past_the_links = tied.before >= tied.links && tied.links >= step;
+    if place > step && !past_the_links {
         let on = reads.links(Some(cursor), count, place).await?;
         if !holds_none_behind(&on, cursor) && on.ids.iter().any(|id| id == cursor) {
             return Ok(on);
@@ -880,6 +885,11 @@ if ARGV[1] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
 return {}
 ";
 
+/// [`CREATE_ITEM_SCRIPT`] as the client runs it, built once: its text and
+/// the hash the server knows it by are the same at every item write.
+static CREATE_ITEM: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(CREATE_ITEM_SCRIPT));
+
 #[async_trait]
 impl ConversationItemStorage for RedisConversationItemStorage {
     async fn create_item(
@@ -964,8 +974,7 @@ impl ConversationItemStorage for RedisConversationItemStorage {
             .retention_seconds()
             .map(|seconds| seconds.to_string())
             .unwrap_or_default();
-        let script = redis::Script::new(CREATE_ITEM_SCRIPT);
-        let mut invocation = script.key(&key);
+        let mut invocation = CREATE_ITEM.key(&key);
         invocation.arg(retention);
         for (field, value) in &fields {
             invocation.arg(*field).arg(value);
@@ -1297,8 +1306,7 @@ impl RedisResponseStorage {
         fields: &[(&str, String)],
     ) -> ResponseResult<String> {
         let sr = &self.store.schema.responses;
-        let script = redis::Script::new(&store_if_open_script());
-        let mut invocation = script.key(key);
+        let mut invocation = STORE_IF_OPEN.key(key);
         if !sr.is_skipped("raw_response") {
             for item_id in output_item_ids(raw_response) {
                 invocation.key(self.output_item_key(item_id));
@@ -1458,13 +1466,21 @@ impl RedisResponseStorage {
         })
     }
 
-    /// The responses stored under `response_ids`, in that order, those the
-    /// caller's `tenant` may see; with them the ids whose hash is gone (the
-    /// retention took it), which belong in no index any more.
+    /// The responses stored under `response_ids`, in that order, those that
+    /// hold `identifier` and that the caller's `tenant` may see; with them the
+    /// ids whose hash is gone (the retention took it), which belong in no
+    /// index any more.
+    ///
+    /// A store adds an id to the index of the identifier it writes and takes
+    /// it out of no other, so a response stored again under another identifier
+    /// keeps its id in the index of the first. Its record tells the identifier
+    /// it holds: such an id is no response of `identifier`, and it stays in
+    /// that index until its record is gone.
     async fn visible_responses(
         &self,
         conn: &mut Connection,
         response_ids: &[String],
+        identifier: &str,
         tenant: Option<&str>,
     ) -> ResponseResult<(Vec<StoredResponse>, Vec<String>)> {
         if response_ids.is_empty() {
@@ -1487,7 +1503,9 @@ impl RedisResponseStorage {
                 continue;
             }
             let response = self.build_response_from_map(map, &response_ids[i])?;
-            if response.is_visible_to(tenant) {
+            if response.safety_identifier.as_deref() == Some(identifier)
+                && response.is_visible_to(tenant)
+            {
                 out.push(response);
             }
         }
@@ -1711,6 +1729,9 @@ impl ResponseStorage for RedisResponseStorage {
             .get(self.output_item_key(item_id))
             .await
             .map_err(ResponseStorageError::from_redis)?;
+        // `get_response` takes a pooled connection of its own: this one goes
+        // back first, so the lookup holds one connection at a time.
+        drop(conn);
         match response_id {
             Some(id) => self.get_response(&ResponseId(id)).await,
             None => Ok(None),
@@ -1801,16 +1822,17 @@ impl ResponseStorage for RedisResponseStorage {
         let key = self.safety_key(identifier);
         let mut conn = self.conn().await?;
 
-        // The whole index, newest first: the tenant is a field of each
-        // record, so the limit applies after the records the caller may not
-        // see are dropped.
+        // The whole index, newest first: the tenant and the identifier are
+        // fields of each record, so the limit applies after the records the
+        // caller may not see, and those stored again under another
+        // identifier, are dropped.
         let response_ids: Vec<String> = conn
             .zrevrange(&key, 0, -1)
             .await
             .map_err(ResponseStorageError::from_redis)?;
 
         let (mut out, gone) = self
-            .visible_responses(&mut conn, &response_ids, tenant)
+            .visible_responses(&mut conn, &response_ids, identifier, tenant)
             .await?;
         // The ids whose hash the retention took leave the index here, each
         // only while its record is still gone.
@@ -1844,11 +1866,11 @@ impl ResponseStorage for RedisResponseStorage {
             return Ok(0);
         }
 
-        // Only the records the caller may see go; the others keep their
-        // place in the index; the ids whose hash is already gone leave it too,
-        // each only while its record is still gone.
+        // Only the records of this identifier that the caller may see go; the
+        // others keep their place in the index; the ids whose hash is already
+        // gone leave it too, each only while its record is still gone.
         let (visible, gone) = self
-            .visible_responses(&mut conn, &response_ids, tenant)
+            .visible_responses(&mut conn, &response_ids, identifier, tenant)
             .await?;
         if !gone.is_empty() {
             self.take_out_gone(&mut conn, &key, &gone).await?;
@@ -1900,6 +1922,11 @@ fn server_answered(error: &redis::RedisError) -> bool {
     use redis::ErrorKind;
     matches!(error.kind(), ErrorKind::Server(_) | ErrorKind::Extension)
 }
+
+/// [`store_if_open_script`] as the client runs it, built once: its text and
+/// the hash the server knows it by are the same at every conditional write.
+static STORE_IF_OPEN: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(&store_if_open_script()));
 
 /// The script of [`ResponseStorage::store_response_if_open`]: `KEYS[1]` is
 /// the response's hash and `KEYS[2..]` the output-item keys that point at

@@ -20,6 +20,7 @@ pub mod deepseek_v3_2;
 pub mod deepseek_v4;
 pub mod deepseek_v4_1;
 pub mod dots3;
+pub mod ergo;
 pub mod forced;
 pub mod function_gemma;
 pub mod gemma4;
@@ -51,6 +52,7 @@ pub mod plain;
 pub mod qwen2_5;
 pub mod qwen3;
 pub mod registry;
+pub mod ripple;
 pub mod sarashina;
 pub mod seed_oss;
 pub mod steptml;
@@ -63,6 +65,7 @@ pub use deepseek_v3_2::deepseek_v3_2;
 pub use deepseek_v4::deepseek_v4;
 pub use deepseek_v4_1::deepseek_v4_1;
 pub use dots3::dots3;
+pub use ergo::ergo;
 pub use forced::forced;
 pub use function_gemma::function_gemma;
 pub use gemma4::gemma4;
@@ -97,6 +100,7 @@ pub use registry::{
     for_model, for_model_shared, groups, table_for, table_for_card, table_for_name_part,
     thought_table_for_name_part, NamePart, Table,
 };
+pub use ripple::ripple;
 pub use sarashina::sarashina;
 pub use seed_oss::seed_oss;
 pub use steptml::steptml;

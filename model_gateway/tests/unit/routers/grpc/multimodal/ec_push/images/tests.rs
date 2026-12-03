@@ -206,3 +206,58 @@ fn single_encoder_and_mixed_modalities_keep_the_whole_prompt() {
     original.media_refs.as_mut().unwrap().items[1].modality = Modality::Video as i32;
     assert!(split(&request, &assignments, 9).is_none());
 }
+
+/// A group cut out of a whole copy of the request keeps the room of that
+/// copy, a slot for every image and for every id: the count of what a split
+/// copies into its groups.
+#[test]
+fn a_split_gives_each_group_room_for_its_own_images_alone() {
+    let (request, assignments) = fixture();
+    let groups = split(&request, &assignments, 9).unwrap();
+    let (mut items, mut ids) = (0, 0);
+    for group in &groups {
+        let ProtoGenerateRequest::Vllm(child) = &group.request else {
+            panic!()
+        };
+        items += child.media_refs.as_ref().unwrap().items.capacity();
+        ids += match child.input.as_ref().unwrap() {
+            vllm::generate_request::Input::Tokenized(input) => input.input_ids.capacity(),
+            vllm::generate_request::Input::Text(_) => panic!(),
+        };
+    }
+    // Three images over two encoders: one slot an image, and of the seven ids
+    // each group's own (five and six), without the anchors of the other.
+    assert_eq!((items, ids), (3, 11));
+}
+
+/// One split copies each image once and what is left of the request once a
+/// group: a whole copy of the request for every encoder allocates more.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn a_split_copies_each_image_once_and_the_rest_once_a_group() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let mib = 1_u64 << 20;
+    let (mut request, assignments) = fixture();
+    let ProtoGenerateRequest::Vllm(original) = &mut request else {
+        panic!()
+    };
+    original.request_id = "r".repeat(1 << 20);
+    for item in &mut original.media_refs.as_mut().unwrap().items {
+        item.url = "u".repeat(1 << 20);
+    }
+    let bytes = bytes_allocated_during(|| {
+        assert_eq!(split(&request, &assignments, 9).unwrap().len(), 2);
+    });
+    // Three images of 1 MiB and 1 MiB of other fields over two encoders: the
+    // images once and the other fields twice are 5 MiB, where two whole
+    // copies of the request are 8 MiB.
+    assert!(
+        (5 * mib..5 * mib + (64 << 10)).contains(&bytes),
+        "one split allocated {bytes} bytes"
+    );
+}

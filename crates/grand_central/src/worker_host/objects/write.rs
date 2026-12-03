@@ -90,14 +90,22 @@
 //! store's yes and the object's end returns early or unwraps a result.
 //!
 //! A patch tells the store the whole row read back from the object, and
-//! the store writes it whole. It is the table's row with the patch laid
-//! on it while an object states what its row stated: what an object does not
-//! hold as stated is kept beside it. One thing in a controller sets a
+//! the store writes it whole. It is the row the store was last told with
+//! the patch laid on it while an object states what its row stated: what
+//! an object does not hold as stated is kept beside it. One thing in a
+//! controller sets a
 //! fact of an object behind its build: its health loop reads the engine's
 //! KV transfer id again, and the health adapter has the table written
 //! ahead of the probe's status ([`Objects::tell_engine_id`]). A gateway's
 //! refresh of a worker's models sets one in a gateway. Any other change
 //! that sets one writes the table at the row's next patch.
+//!
+//! An object laid in a standing one's place keeps that object's KV
+//! transfer engine state ([`Objects::build_in_place`]): the mark of a
+//! re-read that did not complete, and the id in force where the row the
+//! write leaves states it. So a write of a row drops no re-read that is
+//! owed, and an id a probe reads behind the lay is told. A key's next
+//! life starts from its own registration.
 //!
 //! A status is the object's word ([`mod@super::status`]). A row changed in
 //! place keeps the status its table holds, and the holder tells the store
@@ -314,7 +322,17 @@ impl<G: Generation> Objects<G> {
         before: Option<&mut WorkerRow>,
         term: Option<u64>,
     ) -> Option<MembershipChange> {
-        let built = self.build(row);
+        // A change in place lays its object in the standing one's place,
+        // with that object's KV transfer engine state.
+        let in_place = matches!(
+            change,
+            MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. }
+        );
+        let built = if in_place {
+            self.build_in_place(row)
+        } else {
+            self.build(row)
+        };
         // A key's next life takes its old life's row out with the store's
         // write, and the put ends that life's object: the write is counted
         // from the one to the other ([`Self::leaving`]).
@@ -335,10 +353,7 @@ impl<G: Generation> Objects<G> {
         // The object's status leads. One laid in another's place took the
         // standing object's there, and the table is told it. A new object
         // is built in the status its row starts in.
-        if matches!(
-            change,
-            MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. }
-        ) {
+        if in_place {
             self.tell_row(store, row.id, row.revision, term);
         }
         Some(change)

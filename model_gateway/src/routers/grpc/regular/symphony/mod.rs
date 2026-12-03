@@ -42,13 +42,12 @@
 //! checked at startup and at a worker's registration ([`check_names`]), which also says, once per
 //! model, when the registry's table sets a reasoning name alone in the flags aside
 //! ([`set_aside_by_the_registry`]).
-//! Every request read with `legacy` keeps the older parsers. The response names
-//! the parser that read it in `x-smg-parser`, legacy when the choice was Symphony but no table
-//! took the request, so a client comparing the two can tell which one read each answer (the
-//! gateway sends that header only under `--debug-headers`; the edge removes it otherwise), and the
-//! gateway counts such a request once by the reason (`smg_symphony_fallback_total`,
-//! [`telemetry`]), so an operator can tell how often, and why, before and after the default
-//! changes. What a
+//! Every request read with `legacy` keeps the older parsers, but for a model whose cards mark a
+//! table (`names::reading`). The response names the parser that read it in `x-smg-parser`, so a
+//! client comparing the two can tell which one read each answer (the gateway sends that header
+//! only under `--debug-headers`; the edge removes it otherwise). Under `symphony` no request is
+//! left to the older parsers: the series of such requests (`smg_symphony_fallback_total`,
+//! [`telemetry`]) stay published at zero. What a
 //! request asks of the channels takes a variant of the table rather than another reader: where the
 //! legacy path would run no tool parser (no tools declared, for a provider and a table that read
 //! calls only with them), the table without its calls; with `separate_reasoning: false`, the table without

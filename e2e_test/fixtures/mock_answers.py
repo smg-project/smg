@@ -159,7 +159,7 @@ class MockAnswers:
     @property
     def harmony(self) -> bool:
         """The class's model answers on the Harmony channels (a gpt-oss model:
-        the gateway picks that pipeline by the model's name), so a stated text
+        the gateway reads it by the table its model card marks), so a stated text
         rides on the final channel unless the answer states its channels."""
         return self.worker is not None and "gpt-oss" in self.worker.model_id.lower()
 

@@ -277,16 +277,15 @@ pub mod bench_support {
             }
         }
 
-        /// A single placement as the route's router makes it. The gRPC
-        /// stage calls the plain front. The regular HTTP router first
-        /// reads who decides the request ([`OwnPlacer::decider`]), and
-        /// places it by the gateway's own placer where no controller does:
-        /// a bench's registry is under none.
+        /// A single placement as the route's router makes it. Each router
+        /// reads the engine once and, under an engine alone, who decides
+        /// the request ([`OwnPlacer::decider`]). It places by the gateway's
+        /// own placer where no controller does: a bench's registry is under
+        /// none. The gRPC stage reads a snapshot itself and places over it
+        /// by the same placer.
         ///
-        /// Both routes read the engine once, and under no engine neither
-        /// reads more. So the bench tells its two routes apart under an
-        /// engine alone: a classic cell counts no test of the bench's own,
-        /// and a cell under the engine counts that one test.
+        /// So the bench tells its two routes apart by their pools alone, and
+        /// no cell counts a test of the bench's own.
         #[inline(always)]
         fn single(
             self,
@@ -302,12 +301,9 @@ pub mod bench_support {
                     .select_single(registry, policies, model, pool, None, inputs, stated)
                     .ok();
             }
-            let own = match self {
-                Self::Http => match own.decider(policies) {
-                    Decider::Here(own) => own,
-                    Decider::Controller(_) => return None,
-                },
-                Self::Grpc => own,
+            let own = match own.decider(policies) {
+                Decider::Here(own) => own,
+                Decider::Controller(_) => return None,
             };
             own.select_single(registry, policies, model, pool, None, inputs, stated)
                 .ok()
@@ -495,9 +491,11 @@ pub mod bench_support {
     /// controller's address. The route reads who decides the request, asks
     /// the controller, waits for its answer and places the request by it:
     /// the two halves that router takes around its wait (`Asking::ask`,
-    /// then `AskedSingle::place`). Where no controller decides, the
-    /// gateway's own placer places the request. A function of its own, so
-    /// that every other cell runs the code it ran before this one.
+    /// then the placer's selection over the snapshot as it stands behind
+    /// the wait, `OwnPlacer::select_single_of`, with the answer). Where no
+    /// controller decides, the gateway's own placer places the request. A
+    /// function of its own, so that every other cell runs the code it ran
+    /// before this one.
     pub async fn route_asked(
         registry: &WorkerRegistry,
         policies: &PolicyRegistry,
@@ -511,13 +509,19 @@ pub mod bench_support {
             ..Default::default()
         };
         let (pool, stated) = (RoutingPool::HttpRegular, Stated::nothing);
-        let placed = match OwnPlacer(policies.engine()).decider(policies) {
+        let own = OwnPlacer(policies.engine());
+        let placed = match own.decider(policies) {
             Decider::Here(own) => {
                 own.select_single(registry, policies, model, pool, None, inputs(), stated)
             }
             Decider::Controller(asking) => {
                 let ask = asking.ask(registry, model, pool, None, &inputs(), stated());
-                ask.await.place(registry, policies, model, inputs())
+                let answer = Some(ask.await);
+                let snapshot = registry.get_routing_snapshot(model);
+                let inputs = inputs();
+                own.select_single_of(
+                    registry, policies, model, &snapshot, pool, None, inputs, stated, answer,
+                )
             }
         };
         let worker = placed.ok()?;

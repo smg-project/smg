@@ -58,6 +58,25 @@ The definition is the table below; the `Engine` runs it, and decides everything 
 The tests here are the engine's as much as this format's: they were written against the hand-written
 parser this table replaced, and hold the table to the same events.
 
+## Ripple (`ripple`)
+
+The markers are Qwen3's under the JSON syntax: an optional thought between `<think>` and
+`</think>` that the model opens itself, each tool call between `<tool_call>` and `</tool_call>`
+as one JSON object with `name` and `arguments`, everything else content. The turn opens with
+`<|im_start|>assistant`.
+
+What sets the table apart from `qwen3` is how the family reads a marker out of its place:
+
+- A call's marker inside a thought the model did not close ends the thought and opens the call.
+  `qwen3` reads the whole call as thought text, so the call is lost.
+- A second `<think>` inside the thought is dropped where it stands. `qwen3` shows it as thought
+  text.
+
+Everything else reads as under `qwen3`: a `</think>` in the content stays content, a call with no
+`arguments` member takes an empty object, and a turn with no thought is content.
+The structural tags write a turn as under `qwen3` too: the table carries the layout `qwen3` gives
+the checkpoint.
+
 ## DeepSeek V4.1 (`deepseek_v4_1`)
 
 What this table says beyond the Qwen ones:
@@ -1355,3 +1374,22 @@ wrapper state for the block, an arguments state per call):
   older parser's streamed reading had it (its whole reading put that text in the thought); and a
   thought between `<think>` and `</think>` is read as a thought, where the older parser left it in
   the content with its markers.
+
+## Ergo (`ergo`)
+
+The table reads a turn as the checkpoint's response template describes it, behind a prompt that
+opens the thought and closes it where thinking is off: the thought and the content as written,
+nothing stripped; content on either side of a call; a call that writes no `arguments` member as a
+call with an empty object. The format has no call id: the parser gives each call an id of its own,
+as for every table, and which result answers which call is the chat template's to write.
+
+What the table leaves out, for want of fixtures: no recorded set stands for the family yet, so
+its unit case holds these readings, and nothing holds a shape a served checkpoint may add to them.
+
+The tag of a forced call writes the template's text inside the markers. A table under the JSON
+syntax takes the JSON family's tag where it says nothing else: the opener, a newline,
+`{"name": NAME, "arguments": `, the arguments, `}`, a newline, the closer, which is how the Qwen
+templates write a call. This checkpoint's template writes the object compact and with no newline
+(`<ctrl3>{"name":NAME,"arguments":{…}}<ctrl4>`), and the table's layout says so: its call writes
+the header `{"name":NAME,"arguments":` and the trailer `}`, and the tag takes both. The table
+reads both spellings the same; its unit tests hold the tag and a turn in the template's spelling.

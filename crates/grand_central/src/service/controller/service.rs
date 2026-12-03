@@ -116,14 +116,16 @@ const NO_TERM_LED: &str =
 const TAKE_OVER: &str =
     "this replica's store leads a later term than this call was admitted under: retry";
 
-/// A watch's refusal by a replica that does not lead and is not synced
-/// with a leader's log: a standby behind its leader, and a replica that
-/// follows none.
+/// The refusal of a watch and of the operators' snapshot by a replica that
+/// does not lead and is not synced with a leader's log: a standby behind
+/// its leader, and a replica that follows none.
 const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
 
-/// The operators' snapshot's refusal by a replica that does not lead.
-const STANDBY_SNAPSHOT: &str =
-    "this replica does not lead: a standby's snapshot is not served by this build";
+/// A standby's refusal of an operators' snapshot whose take a term's start
+/// landed under: its header would name a term the rows were not all read
+/// under. A moment: the next call reads the later term.
+const TERM_STARTED: &str =
+    "this replica's store follows a later term than this call was admitted under: retry";
 
 /// A regime stream's refusal by a replica that does not lead.
 const STANDBY_REGIME: &str =
@@ -606,7 +608,8 @@ impl Shared {
     }
 
     /// Takes the snapshot `asked` for, as this replica holds it under
-    /// `term` ([`snapshot::taken`]). The term is the one its caller read:
+    /// `term` ([`snapshot::taken`]): the term it leads, or the one its
+    /// store follows on a standby. The term is the one its caller read:
     /// the act reads no lead, before the take or behind it. One snapshot is
     /// taken at a time, off the runtime's workers, in the turn of the feed's
     /// readers ([`snapshot::in_turn`]), and its rows come by one of the
@@ -942,8 +945,9 @@ fn not_led(refused: NotLed, code: Code, message: &'static str) -> Status {
     }
 }
 
-/// What a watch of the rows asks of a replica that does not lead: whether
-/// it follows its leader in sync. The open of a watch asks it
+/// What a watch of the rows and the operators' snapshot ask of a replica
+/// that does not lead: whether it follows its leader in sync. The open of
+/// a watch and each read of a snapshot's standing ask it
 /// ([`Service::followed`]), and each step of a standby's open watch asks
 /// it again ([`watch_workers::Source`]): one test and one refusal.
 #[derive(Debug)]
@@ -1056,34 +1060,40 @@ impl Service {
     /// told to retry.
     /// So a call that reads this guard is not served under a term the store
     /// does not lead: a membership write, a spec write, its dry run and a
-    /// rollback, a standby's stream and its snapshot here, the operators'
-    /// snapshot through [`Service::watched`], a regime stream's open and a
-    /// watch's open on a replica that leads through [`Service::followed`].
+    /// rollback, a standby's stream and its snapshot here, a regime
+    /// stream's open, and a watch's open and the operators' snapshot on a
+    /// replica that leads through [`Service::followed`].
     /// A session and a `Decide` read the fence alone.
     pub(crate) fn leading(&self, now: Instant) -> Result<u64, Status> {
         self.led(now, Code::FailedPrecondition, "this replica does not lead")
     }
 
-    /// The term the operators' snapshot is served under at `now`. A standby
-    /// serves none in this build, so a replica that does not lead refuses
-    /// it as a standby not yet synced: `UNAVAILABLE`, with the `NotLeader`
-    /// a write's refusal carries, in the same form.
-    fn watched(&self, now: Instant) -> Result<u64, Status> {
-        self.led(now, Code::Unavailable, STANDBY_SNAPSHOT)
-    }
-
-    /// What a watch of the rows opens under at `now`: the term this replica
-    /// leads, once its store leads it. On a standby that is synced with its
+    /// What a watch of the rows opens under at `now`, and what the
+    /// operators' snapshot is asked under: the term this replica leads,
+    /// once its store leads it. On a standby that is synced with its
     /// leader's log it is none ([`Follows::at`]). A standby that is not
-    /// synced refuses the open under the code it refuses the operators'
-    /// snapshot under ([`Service::watched`]), and names the leader it knows.
-    /// An open watch under no term ends by the same refusal.
+    /// synced refuses both, `UNAVAILABLE`, and names the leader it knows:
+    /// the `NotLeader` a write's refusal carries, in the same form. An
+    /// open watch under no term ends by the same refusal.
     fn followed(&self, now: Instant) -> Result<Option<u64>, Status> {
         match self.shared.led(now) {
             Ok(term) => Ok(Some(term)),
             Err(NotLed::Elsewhere { .. }) => self.shared.follows.at(now).map(|()| None),
             Err(refused) => Err(not_led(refused, Code::Unavailable, NOT_SYNCED)),
         }
+    }
+
+    /// What the operators' snapshot is told under at `now`: whether this
+    /// replica leads ([`Service::followed`]), and the term of its store.
+    /// That term is one definition for both: a take sets it on a replica
+    /// that leads, and a term's start or a restore raises it on a standby
+    /// ([`MemoryStore::follow_term`]). A header so names the term its rows
+    /// were read under, never one the election saw ahead of the log.
+    fn told_under(&self, now: Instant) -> Result<(bool, u64), Status> {
+        Ok(match self.followed(now)? {
+            Some(term) => (true, term),
+            None => (false, self.shared.store_term()),
+        })
     }
 
     /// The term this replica leads under at `now`, once its store leads it
@@ -1315,28 +1325,47 @@ impl GrandCentral for Service {
     }
 
     /// The operators' read of what this replica holds ([`snapshot`]): the
-    /// slices this build serves, redacted, under the term this replica
-    /// leads. A replica that does not lead refuses it, synced with its
-    /// leader or not. The request's own rules come behind the lead, each
-    /// field refused by its name, the spec slice of a controller with no
-    /// spec source among them, and a refused request takes no turn. One
-    /// snapshot is taken at a time, off the runtime's workers
+    /// slices this build serves, redacted, under the term of this
+    /// replica's store ([`Service::told_under`]). The leader serves each of
+    /// them. A standby that is synced with its leader's log serves three:
+    /// the worker rows and the spec's status as the log told them, and its
+    /// own cache index's summary. One that is not synced refuses the call
+    /// as it refuses a watch's open ([`Service::followed`]).
+    ///
+    /// The request's own rules come behind that, each field refused by its
+    /// name, the spec slice of a controller with no spec source among
+    /// them. Behind them a standby refuses a request that names a slice of
+    /// its leader's own state, whole and by the slices' names
+    /// ([`SnapshotQuery::refused_by_a_standby`]): `UNAVAILABLE`, with the
+    /// leader it knows. A refused request takes no turn.
+    ///
+    /// One snapshot is taken at a time, off the runtime's workers
     /// ([`snapshot::in_turn`]), and its rows come by one of the roads of
-    /// [`snapshot::read`]. The lead is read again behind that wait: the
-    /// answer is told while this replica still leads the term the call was
-    /// admitted under. A standby is restored on its `Replicate` stream,
-    /// never from this call.
+    /// [`snapshot::read`]. The standing is read again behind that wait:
+    /// the answer is told while this replica stands as the call was
+    /// admitted, leading the same term or following it. A take of the
+    /// lead or a term's start under the wait answers retry. A standby is
+    /// restored on its `Replicate` stream, never from this call.
     async fn get_snapshot(
         &self,
         request: Request<proto::SnapshotRequest>,
     ) -> Result<Response<proto::Snapshot>, Status> {
         self.admit(Call::GetSnapshot, &request)?;
-        let term = self.watched(Instant::now())?;
+        let under = self.told_under(Instant::now())?;
         let asked = snapshot::asked(request.into_inner())?;
         asked.sourced(self.shared.generations.bound())?;
+        let (leads, term) = under;
+        if !leads {
+            if let Some(why) = asked.refused_by_a_standby() {
+                let holder = self.shared.leader(Instant::now()).address;
+                return Err(not_leader(Code::Unavailable, why, holder));
+            }
+        }
         let taken = self.shared.snapshot(asked, term).await?;
-        if self.watched(Instant::now())? != term {
-            return Err(Status::unavailable(TAKE_OVER));
+        let stood = self.told_under(Instant::now())?;
+        if stood != under {
+            let why = if stood.0 { TAKE_OVER } else { TERM_STARTED };
+            return Err(Status::unavailable(why));
         }
         Ok(Response::new(taken))
     }
