@@ -718,7 +718,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
         leasing.engine.loaded(),
         &leased.1,
         &mut leased.0,
-        Some((&held, None)),
+        Some((&held, &held)),
         None,
         call,
         |_| None,
@@ -755,7 +755,7 @@ fn a_pairs_decision_alone_is_its_leasing_forms_and_takes_no_id_and_tells_no_stag
     // behind the held decision, with no lease and no session.
     let mut refused = leasing.asks(&classes, true);
     refused.0.constraints.wire_modes = WireModes::ZMQ;
-    for behind in [None, Some((&held, None))] {
+    for behind in [None, Some((&held, &held))] {
         let declined = super::super::decided(
             leasing.engine.loaded(),
             &refused.1,
