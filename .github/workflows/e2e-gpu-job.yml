@@ -149,6 +149,11 @@ on:
         required: false
         type: string
         default: ""
+      resources:
+        required: false
+        type: string
+        default: ""
+        description: 'AMD resources; default shared, exclusive:true uses the original runner: {"nodes":1,"gpus_per_node":1}'
       enabled:
         description: "Whether this row runs: false skips the job before it takes a runner (a caller's matrix row the changed paths do not reach)"
         required: false
@@ -156,11 +161,52 @@ on:
         default: true
 
 jobs:
+  validate-resources:
+    if: ${{ inputs.enabled && inputs.resources != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      job-timeout: ${{ steps.resources.outputs.job-timeout }}
+    steps:
+      - name: Validate AMD resources
+        id: resources
+        env:
+          RESOURCE_SPEC: ${{ inputs.resources }}
+          RESOURCE_VENDOR: ${{ inputs.gpu_vendor }}
+          EXECUTION_TIMEOUT: ${{ inputs.timeout }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          r = json.loads(os.environ["RESOURCE_SPEC"])
+          if not isinstance(r, dict) or set(r) - {"nodes", "gpus_per_node", "exclusive"}:
+              raise SystemExit("resources supports nodes, gpus_per_node and exclusive")
+          if os.environ["RESOURCE_VENDOR"] != "amd":
+              raise SystemExit("resources requires an AMD job")
+          if type(r.get("nodes", 1)) is not int or r.get("nodes", 1) != 1:
+              raise SystemExit("Actions resources currently requires one node")
+          count = r.get("gpus_per_node")
+          if type(count) is not int or not 1 <= count <= 64:
+              raise SystemExit("gpus_per_node must be an integer from 1 to 64")
+          if type(r.get("exclusive", False)) is not bool:
+              raise SystemExit("exclusive must be a boolean")
+          if not r.get("exclusive", False):
+              minutes = json.loads(os.environ["EXECUTION_TIMEOUT"])
+              if type(minutes) is not int or minutes <= 0:
+                  raise SystemExit("shared job timeout must be a positive integer")
+              # Infra bounds admission at six hours; preserve the caller's
+              # setup/execution allowance after admission. test_timeout still
+              # bounds pytest, and infra bounds the granted lease separately.
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write(f"job-timeout={360 + minutes}\n")
+          PY
   run:
-    if: ${{ inputs.enabled }}
-    runs-on: ${{ inputs.runner }}
-    container: ${{ inputs.container_image != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image), toJSON(inputs.container_options))) || vars.SMG_CI_GPU_CONTAINER_IMAGE }}
-    timeout-minutes: ${{ inputs.timeout }}
+    needs: validate-resources
+    # A skipped validator is expected for legacy callers without resources.
+    if: ${{ !cancelled() && inputs.enabled && (needs.validate-resources.result == 'success' || (inputs.resources == '' && needs.validate-resources.result == 'skipped')) }}
+    runs-on: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && (vars[format('SMG_RUNNER_AMD_SHARED_GPU_{0}', fromJSON(inputs.resources).gpus_per_node)] || format('{0}-gpu-mi300x-shared', fromJSON(inputs.resources).gpus_per_node)) || inputs.runner }}
+    container: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(format('{{"image":{0}}}', toJSON(inputs.container_image || vars.SMG_CI_GPU_CONTAINER_IMAGE))) || (inputs.container_image != '' && fromJSON(format('{{"image":{0},"options":{1}}}', toJSON(inputs.container_image), toJSON(inputs.container_options))) || vars.SMG_CI_GPU_CONTAINER_IMAGE) }}
+    timeout-minutes: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(needs.validate-resources.outputs.job-timeout) || inputs.timeout }}
     permissions:
       contents: read
     env:
@@ -168,6 +214,8 @@ jobs:
       E2E_RUNTIME: ${{ inputs.engine }}
       E2E_STARTUP_PROFILE: ${{ inputs.startup_profile }}
       E2E_GPU_TIER: ${{ inputs.gpu_tier }}
+      AMD_CI_NODES: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && (fromJSON(inputs.resources).nodes || 1) || '' }}
+      AMD_CI_GPU_COUNT: ${{ (inputs.resources != '' && !fromJSON(inputs.resources).exclusive) && fromJSON(inputs.resources).gpus_per_node || '' }}
       E2E_VLLM_KV_BACKEND: ${{ inputs.vllm_kv_backend }}
       E2E_VLLM_MORIIO_MODE: ${{ inputs.vllm_moriio_mode }}
       E2E_VLLM_MORIIO_BACKEND: ${{ inputs.vllm_moriio_backend }}
@@ -189,6 +237,15 @@ jobs:
       SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY: ${{ vars.SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY }}
       ROUTER_LOCAL_MODEL_PATH: /models
     steps:
+      - name: Verify shared GPU admission
+        if: (inputs.resources != '' && !fromJSON(inputs.resources).exclusive)
+        env:
+          GPU_VENDOR: ${{ inputs.gpu_vendor }}
+        run: |
+          test "$GPU_VENDOR" = amd
+          test "$AMD_CI_NODES" = 1
+          : "${AMD_CI_GPU_LEASE_ID:?shared GPU admission hook is missing}"
+          python3 -c 'import os, sys; from pathlib import Path; expected = int(os.environ["AMD_CI_GPU_COUNT"]); actual = len(list(Path("/dev/dri").glob("renderD*"))); sys.exit(0 if actual == expected else f"shared GPU device count mismatch: expected {expected}, got {actual}")'
       - name: Validate Mooncake PD startup contract
         if: inputs.startup_profile == 'vllm-mooncake-pd2'
         env:
