@@ -1,5 +1,5 @@
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -1866,6 +1866,18 @@ impl RankLab {
         panic!("the relay never saw every rank's sequence 0");
     }
 
+    /// [`Self::prime`], then `batches` recorded after every rank's sequence
+    /// 0 once the priming's repeats (duplicates of 0 so far, a restart past
+    /// it) have drained.
+    async fn prime_then_preload(
+        &mut self,
+        batches: impl IntoIterator<Item = common::KvEventBatch>,
+    ) {
+        self.prime().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.relay.preload(batches);
+    }
+
     fn subscribe(&self, cursor: u64) -> Result<BoxStream<common::KvEventBatch>, Status> {
         self.relay.subscribe(common::SubscribeKvEventsRequest {
             start_sequence_number: cursor,
@@ -2496,6 +2508,516 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
         assert_eq!(read(&mut snapshot).await.sequence_number, expected);
         expected += 1;
     }
+}
+
+/// `batches` synthetic batches per rank (sequences `1..=batches`) of
+/// `per_batch` blocks each, for [`KvEventRelay::preload`].
+fn ranked_batches(
+    ranks: i32,
+    batches: u64,
+    per_batch: i64,
+) -> impl Iterator<Item = common::KvEventBatch> {
+    (1..=batches).flat_map(move |seq| {
+        (0..ranks).map(move |rank| common::KvEventBatch {
+            dp_rank: Some(rank),
+            ..synthetic_batch(seq, per_batch)
+        })
+    })
+}
+
+/// A snapshot subscription's chunks, then the next `live` batches as
+/// `(rank, sequence)`: the cut per rank (its last chunk's stamp), the
+/// blocks every chunk claims, and the batches after the chunks.
+async fn snapshot_then_live(
+    stream: &mut BoxStream<common::KvEventBatch>,
+    live: usize,
+) -> (BTreeMap<Option<i32>, u64>, u64, Vec<(Option<i32>, u64)>) {
+    let mut cut = BTreeMap::new();
+    let mut blocks = None;
+    let first_live = loop {
+        let batch = read(stream).await;
+        let Some(marker) = batch.snapshot else {
+            break batch;
+        };
+        assert_eq!(*blocks.get_or_insert(marker.blocks), marker.blocks);
+        cut.insert(batch.dp_rank, batch.sequence_number);
+        if marker.index + 1 == marker.count {
+            break read(stream).await;
+        }
+    };
+    let mut after = vec![(first_live.dp_rank, first_live.sequence_number)];
+    after.extend(tagged(stream, live - 1).await);
+    after.sort_unstable();
+    assert!(
+        timeout(Duration::from_millis(200), stream.next())
+            .await
+            .is_err(),
+        "nothing more than the live batches"
+    );
+    (cut, blocks.unwrap_or_default(), after)
+}
+
+/// A gateway fleet rolling out (four replicas, one subscription per rank
+/// worker: sixteen from zero at once) against a large DP4 state: one
+/// snapshot is cut and built for all of them, the subscribe calls return
+/// at once and the runtime's workers keep ticking while it builds (the
+/// copy runs on the blocking pool in short holds of the lock), every
+/// subscriber gets the same cut, and the live batches after it reach each
+/// exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the measured stalls are this test's report; read them with --nocapture"
+)]
+async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runtime() {
+    const RANKS: i32 = 4;
+    const BATCHES: u64 = 1_000;
+    const PER_BATCH: i64 = 64;
+    const SUBSCRIBERS: usize = 16;
+    let mut lab = start_rank_lab(RANKS, 50).await;
+    lab.prime_then_preload(ranked_batches(RANKS, BATCHES, PER_BATCH))
+        .await;
+    let per_rank = 1 + BATCHES * PER_BATCH as u64;
+
+    // Another task's tick latency on the same runtime while the fleet subscribes.
+    let stop = Arc::new(AtomicBool::new(false));
+    let worst_tick = Arc::new(AtomicU64::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the probe is stopped and awaited below"
+    )]
+    let probe = tokio::spawn({
+        let (stop, worst_tick) = (Arc::clone(&stop), Arc::clone(&worst_tick));
+        async move {
+            while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                worst_tick.fetch_max(micros, Ordering::Relaxed);
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let calls: Vec<_> = (0..SUBSCRIBERS)
+        .map(|_| {
+            let relay = Arc::clone(&lab.relay);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "each subscribe call runs on a runtime worker as the RPC does; awaited below"
+            )]
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let stream = relay.subscribe(common::SubscribeKvEventsRequest {
+                    start_sequence_number: 0,
+                    load_records_before_first_batch: false,
+                    loads_only: false,
+                });
+                (stream.expect("a snapshot"), started.elapsed())
+            })
+        })
+        .collect();
+    let mut streams = Vec::new();
+    let mut slowest_call = Duration::ZERO;
+    for call in calls {
+        let (stream, took) = call.await.expect("the subscribe call ran");
+        slowest_call = slowest_call.max(took);
+        streams.push(stream);
+    }
+    // The first chunk of each is the build done.
+    let mut firsts = Vec::new();
+    for stream in &mut streams {
+        firsts.push(read(stream).await);
+    }
+    stop.store(true, Ordering::Relaxed);
+    probe.await.expect("the probe ran");
+    let worst_tick = Duration::from_micros(worst_tick.load(Ordering::Relaxed));
+    eprintln!(
+        "{SUBSCRIBERS} subscribers over {} blocks: slowest subscribe call {slowest_call:?}, \
+         worst runtime tick {worst_tick:?}",
+        per_rank * RANKS as u64
+    );
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.served_snapshots, counts.snapshots_built),
+        (SUBSCRIBERS as u64, 1),
+        "{counts:?}"
+    );
+    assert!(
+        slowest_call < Duration::from_millis(250),
+        "{slowest_call:?}"
+    );
+    assert!(worst_tick < Duration::from_millis(250), "{worst_tick:?}");
+
+    for seq in BATCHES + 1..=BATCHES + 20 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    for seq in BATCHES + 1..=BATCHES + 5 {
+        lab.publish(1, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    let mut expected: Vec<_> = (BATCHES + 1..=BATCHES + 20)
+        .map(|seq| (Some(0), seq))
+        .chain((BATCHES + 1..=BATCHES + 5).map(|seq| (Some(1), seq)))
+        .collect();
+    expected.sort_unstable();
+    let cut: BTreeMap<_, _> = (0..RANKS).map(|rank| (Some(rank), BATCHES)).collect();
+    for (stream, first) in streams.iter_mut().zip(firsts) {
+        assert_eq!(first.snapshot.as_ref().map(|marker| marker.index), Some(0));
+        let (mut seen, blocks, after) = snapshot_then_live(stream, expected.len()).await;
+        seen.entry(first.dp_rank).or_insert(first.sequence_number);
+        assert_eq!(seen, cut);
+        assert_eq!(blocks, per_rank * RANKS as u64);
+        assert_eq!(after, expected, "every live batch after the cut, once");
+    }
+}
+
+/// A subscriber from zero that comes after the shared snapshot was cut
+/// joins it while another still holds it: the same chunks, then the
+/// batches each rank relayed since the cut from the windows, then live,
+/// each once. Once a window no longer reaches back to the cut, the next
+/// subscriber gets a snapshot of its own.
+#[tokio::test]
+async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    let mut first = lab.subscribe(0).expect("a snapshot");
+    for seq in 101..=105 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    lab.publish(1, 101, &store_payload(101.0, &[-101], None))
+        .await;
+    wait_relayed(&lab.relay, 2 + 200 + 6).await;
+    let mut late = lab.subscribe(0).expect("the same snapshot");
+    let counts = lab.relay.counts();
+    assert_eq!((counts.served_snapshots, counts.snapshots_built), (2, 1));
+
+    let since: Vec<_> = (101..=105)
+        .map(|seq| (Some(0), seq))
+        .chain([(Some(1), 101)])
+        .collect();
+    let cut = BTreeMap::from([(Some(0), 100), (Some(1), 100)]);
+    for stream in [&mut first, &mut late] {
+        let (seen, blocks, after) = snapshot_then_live(stream, since.len()).await;
+        assert_eq!(seen, cut);
+        assert_eq!(blocks, 2 * (1 + 100 * 4));
+        assert_eq!(after, since);
+    }
+    lab.publish(0, 106, &store_payload(106.0, &[-106], None))
+        .await;
+    for stream in [&mut first, &mut late] {
+        assert_eq!(tagged(stream, 1).await, vec![(Some(0), 106)]);
+    }
+
+    // Rank 0's window rolls past the cut: a third subscriber cannot join.
+    for seq in 107..=170 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    wait_relayed(&lab.relay, 2 + 200 + 7 + 64).await;
+    let mut third = lab.subscribe(0).expect("a fresh snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let first_chunk = read(&mut third).await;
+    assert_eq!(
+        (first_chunk.dp_rank, first_chunk.sequence_number),
+        (Some(0), 170)
+    );
+}
+
+/// A subscriber that goes away before its snapshot is ready leaves no work
+/// behind: the build stops (at its next step, or once its copy completes if
+/// it got that far first), the state keeps nothing for it, and the next
+/// subscriber gets a whole snapshot of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_nobody_waits_for_any_more_is_dropped() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 4_000, 64)).await;
+    drop(lab.subscribe(0).expect("a snapshot"));
+    let mut released = false;
+    for _ in 0..250 {
+        released = {
+            let shared = lock(&lab.relay.shared);
+            shared.state.copies_in_flight() == 0 && shared.snapshot_build.strong_count() == 0
+        };
+        if released {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(released, "the build was never released");
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.snapshots_built, counts.snapshots_failed),
+        (1, 0),
+        "{counts:?}"
+    );
+    assert_eq!(counts.snapshots_abandoned, 1, "{counts:?}");
+
+    let mut stream = lab.subscribe(0).expect("a snapshot");
+    lab.publish(0, 4_001, &store_payload(1.0, &[-1], None))
+        .await;
+    let (cut, blocks, after) = snapshot_then_live(&mut stream, 1).await;
+    assert_eq!(cut, BTreeMap::from([(Some(0), 4_000), (Some(1), 4_000)]));
+    assert_eq!(blocks, 2 * (1 + 4_000 * 64));
+    assert_eq!(after, vec![(Some(0), 4_001)]);
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+}
+
+/// A build whose every subscriber left before its first step stops there:
+/// nothing copied, nothing kept, and it counts as abandoned.
+#[tokio::test]
+async fn a_build_nobody_waits_for_stops_before_its_first_step() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let pending = {
+        let mut shared = lock(&lab.relay.shared);
+        let (done, built) = watch::channel(None);
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::new(),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        PendingCopy {
+            shared: Arc::clone(&lab.relay.shared),
+            copy: Some(shared.state.begin_snapshot()),
+            build: Arc::downgrade(&build),
+            done,
+            endpoint: "test".to_string(),
+            oldest: None,
+            holes: 0,
+            unknown_before: 0,
+        }
+    };
+    pending.run();
+    assert_eq!(lab.relay.counts().snapshots_abandoned, 1);
+    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+}
+
+/// A build whose every subscriber left as its copy completed counts as abandoned too.
+#[tokio::test]
+async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandoned() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let (build, pending) = {
+        let mut shared = lock(&lab.relay.shared);
+        let (done, built) = watch::channel(None);
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::new(),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        let pending = PendingCopy {
+            shared: Arc::clone(&lab.relay.shared),
+            copy: Some(shared.state.begin_snapshot()),
+            build: Arc::downgrade(&build),
+            done,
+            endpoint: "test".to_string(),
+            oldest: None,
+            holes: 0,
+            unknown_before: 0,
+        };
+        (build, pending)
+    };
+    SNAPSHOT_COPIED_FOR_TEST
+        .with(|copied| *copied.borrow_mut() = Some(Box::new(move || drop(build))));
+    pending.run();
+    let counts = lab.relay.counts();
+    assert_eq!(counts.snapshots_abandoned, 1, "{counts:?}");
+    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+}
+
+/// A snapshot build that panics ends the subscriber waiting for it with
+/// INTERNAL naming the panic, keeps nothing in the state and counts as
+/// failed; it is not joined, so the next subscriber from zero gets its own.
+#[tokio::test]
+async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let (build, pending) = {
+        let mut shared = lock(&lab.relay.shared);
+        let (done, built) = watch::channel(None);
+        let cut = RankCut {
+            through: 100,
+            unknown_before: 0,
+        };
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::from([(Some(0), cut), (Some(1), cut)]),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        shared.snapshot_build = Arc::downgrade(&build);
+        let pending = PendingCopy {
+            shared: Arc::clone(&lab.relay.shared),
+            copy: Some(shared.state.begin_snapshot()),
+            build: Arc::downgrade(&build),
+            done,
+            endpoint: "test".to_string(),
+            oldest: None,
+            holes: 0,
+            unknown_before: 0,
+        };
+        (build, pending)
+    };
+    let mut joined = lab.subscribe(0).expect("joins the build in flight");
+    // Never polled: it keeps the failed build alive, so the next subscriber finds it.
+    let held = lab.subscribe(0).expect("joins the build in flight");
+    assert_eq!(lab.relay.counts().snapshots_built, 0);
+    drop(build);
+    SNAPSHOT_BUILD_PANIC_FOR_TEST.with(|reason| reason.set(Some("an injected panic")));
+    pending.run();
+    SNAPSHOT_BUILD_PANIC_FOR_TEST.with(|reason| reason.set(None));
+    let status = timeout(Duration::from_secs(5), joined.next())
+        .await
+        .expect("the build's outcome in time")
+        .expect("stream open")
+        .expect_err("the build failed");
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert!(status.message().contains("an injected panic"), "{status}");
+    assert!(joined.next().await.is_none(), "the stream ends");
+    assert_eq!(lab.relay.counts().snapshots_failed, 1);
+    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+
+    let mut next = lab.subscribe(0).expect("a snapshot of its own");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    let mut cut = BTreeMap::new();
+    loop {
+        let chunk = read(&mut next).await;
+        let marker = chunk.snapshot.expect("a chunk");
+        cut.insert(chunk.dp_rank, chunk.sequence_number);
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 100)]));
+    drop(held);
+}
+
+/// A rank that restarted since the cut leaves the build in flight
+/// unjoinable even once its new incarnation passes the old cut: the next
+/// subscriber from zero gets a snapshot of its own, cut at the new cursor.
+#[tokio::test]
+async fn a_restart_since_the_cut_starts_a_new_snapshot() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let _first = lab.subscribe(0).expect("a snapshot");
+    lock(&lab.relay.shared).restart_rank(1, Some(1));
+    lab.relay.preload((0..=110).map(|seq| common::KvEventBatch {
+        dp_rank: Some(1),
+        ..synthetic_batch(seq, 1)
+    }));
+    let mut second = lab.subscribe(0).expect("a snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let mut cut = BTreeMap::new();
+    loop {
+        let chunk = read(&mut second).await;
+        let marker = chunk.snapshot.expect("a chunk");
+        cut.insert(chunk.dp_rank, chunk.sequence_number);
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 110)]));
+}
+
+/// A snapshot subscriber that falls behind the live channel is refilled
+/// from each rank's window after the cut its snapshot carried, each batch
+/// once.
+#[tokio::test]
+async fn a_snapshot_subscriber_that_falls_behind_is_refilled_from_its_cut() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
+    let lab = start_rank_lab(2, 50).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let mut stream = lab.subscribe(0).expect("a snapshot");
+    for batch in ranked_batches(2, 110, 1).skip(200) {
+        lab.relay.preload([batch.clone()]);
+        let receivers = lab.relay.live.receiver_count();
+        let _ = lab
+            .relay
+            .live
+            .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+    }
+    let mut expected: Vec<_> = (101..=110)
+        .flat_map(|seq| [(Some(0), seq), (Some(1), seq)])
+        .collect();
+    expected.sort_unstable();
+    let (cut, _, after) = snapshot_then_live(&mut stream, expected.len()).await;
+    assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 100)]));
+    assert_eq!(after, expected);
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+}
+
+/// While a 2M-block snapshot is copied, another taker of the relay's lock (a
+/// publisher task admitting a batch, a joining subscribe call) waits about
+/// one copy step for it, not the whole copy: the copy holds the lock one
+/// step at a time (a single hold waits 61-100 ms). It does not pin the fair
+/// handoff between steps: parking_lot's eventual fairness bounds the wait
+/// without it. Of three builds, the median's worst wait stays under 25 ms
+/// (50 in a debug build), so one descheduled prober on a loaded runner does
+/// not fail it. Linux only, where its bounds were measured.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the measured wait is this test's report; read it with --nocapture"
+)]
+async fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
+    const RANKS: i32 = 4;
+    const BATCHES: u64 = 8_000;
+    const PER_BATCH: i64 = 64;
+    const BUILDS: usize = 3;
+    let lab = start_rank_lab(RANKS, 50).await;
+    lab.relay.preload(ranked_batches(RANKS, BATCHES, PER_BATCH));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worst_us = Arc::new(AtomicU64::new(0));
+    let prober = std::thread::spawn({
+        let (shared, stop, worst_us) = (
+            Arc::clone(&lab.relay.shared),
+            Arc::clone(&stop),
+            Arc::clone(&worst_us),
+        );
+        move || {
+            let mut taken = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                drop(lock(&shared));
+                let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                worst_us.fetch_max(waited, Ordering::Relaxed);
+                taken += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            taken
+        }
+    });
+    let mut worst = Vec::with_capacity(BUILDS);
+    for _ in 0..BUILDS {
+        worst_us.store(0, Ordering::Relaxed);
+        let started = Instant::now();
+        let mut stream = lab.subscribe(0).expect("a snapshot");
+        let first = timeout(Duration::from_secs(60), stream.next())
+            .await
+            .expect("the snapshot in time")
+            .expect("stream open")
+            .expect("a chunk");
+        assert_eq!(first.snapshot.map(|marker| marker.index), Some(0));
+        let waited = Duration::from_micros(worst_us.load(Ordering::Relaxed));
+        eprintln!(
+            "{} blocks built in {:?}: worst wait for the relay lock {waited:?}",
+            RANKS as u64 * BATCHES * PER_BATCH as u64,
+            started.elapsed()
+        );
+        worst.push(waited);
+    }
+    stop.store(true, Ordering::Relaxed);
+    let taken = prober.join().expect("the prober ran");
+    assert_eq!(lab.relay.counts().snapshots_built, BUILDS as u64);
+    worst.sort_unstable();
+    let bound = Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 25 });
+    assert!(worst[BUILDS / 2] < bound, "{worst:?} over {taken} takes");
 }
 
 /// The normalizer's counters ride on the relay: readable after every
