@@ -111,10 +111,9 @@ async function evaluate({github, context, core}, number, expectedHead) {
           + (files.length !== target.changed_files ? ' Incomplete file list; review required conservatively.' : ''));
         try {
           await notifyReviewers(github, repo, target, reviews);
-        } catch {
-          const warning = `PR #${pull_number}: reviewers could not be notified. Check reviewer access and rerun the workflow.`;
-          core.warning(warning);
-          summaries.push(warning);
+        } catch (error) {
+          core.warning(`PR #${pull_number}: reviewers could not be notified (HTTP ${error.status ?? 'unknown'}): ${error.message}`);
+          summaries.push(`PR #${pull_number}: reviewers could not be notified. See the workflow warnings, then rerun the workflow.`);
         }
       } else {
         summaries.push(`PR #${pull_number}: no changes in the monitored API surfaces.`);

@@ -184,4 +184,13 @@ test('notification failures stay visible without overriding the approval verdict
   assert.equal(f.state.checks.at(-1).conclusion, 'success');
   assert.match(f.state.checks.at(-1).output.summary, /reviewers could not be notified/);
   assert.equal(f.state.warnings.length, 2);
+  assert.match(f.state.warnings[0], /HTTP 422.*Reviews may only be requested from collaborators/);
+  f.state.comments = [];
+  f.github.rest.issues.createComment = async () => {
+    throw Object.assign(new Error('Server Error'), {status: 502});
+  };
+  await evaluate(f, 1, sha);
+  assert.equal(f.state.checks.at(-1).conclusion, 'success');
+  assert.match(f.state.warnings.at(-1), /HTTP 502.*Server Error/);
+  assert.doesNotMatch(f.state.checks.at(-1).output.summary, /Server Error|Check reviewer access/);
 });
