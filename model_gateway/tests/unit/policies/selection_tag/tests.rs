@@ -67,7 +67,7 @@ async fn a_kept_pick_leaves_the_requests_latest_pick_as_it_was() {
                     selection: "cache-aware-default",
                     outcome: MISS,
                 },
-            )
+            );
         });
         (class_for(prefill.as_ref()), class_for(encoder.as_ref()))
     })
