@@ -1426,16 +1426,17 @@ pub(super) fn issued_bare(
 /// A decision written into `whole` beside `later` with no lease, where
 /// the placement it goes into owes its send: the one over a request's
 /// bare facts ([`issued_bare`]), and the one over the single request the
-/// engine's own call made ([`Loaded::placed_or`]) under a document none
-/// of whose counts credits a send's remainder
-/// ([`InForce::owes_made_sends`]). A request made states in its facts the
+/// engine's own call made ([`Loaded::placed_or`]), under a document where
+/// a count of sends is all that takes a word of a lease
+/// ([`InForce::owes_sends_alone`]). A request made states in its facts the
 /// instant and the size its placement states at its send, which its lease
 /// would carry. The decision states what the worker holds, which a lease's
-/// dispatch reads of it: the placement keeps that share for its send. No
+/// dispatch reads of it: the placement keeps that share for its send, and
+/// a count that credits a send's remainder takes the send less it. No
 /// binding of such a document states a sessions rule: one makes the
 /// engine's session table take a lease's words.
 ///
-/// [`InForce::owes_made_sends`]: super::document::InForce
+/// [`InForce::owes_sends_alone`]: super::document::InForce
 #[inline(always)]
 pub(super) fn unleased(decision: Decision, later: bool, whole: &mut Option<(DecideOutcome, bool)>) {
     debug_assert!(

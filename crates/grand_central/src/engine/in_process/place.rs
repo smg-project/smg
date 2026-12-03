@@ -3881,10 +3881,11 @@ impl InProcess {
     /// ([`Placement::owes_events`]). Under a document where a count of
     /// sends is all that takes a word of a lease, and no sample is kept, a
     /// single request the call decides is issued no lease: one decided
-    /// with no request made, and one the call made where no count credits
-    /// a send's remainder (`spill.uncached_credit`). Its placement owes
+    /// with no request made, and one the call made. Its placement owes
     /// its send, and counts it where the send is said
-    /// ([`Placement::sent`]).
+    /// ([`Placement::sent`]). A count that credits a send's remainder
+    /// (`spill.uncached_credit`) takes that send less what its decision
+    /// said the worker holds.
     ///
     /// Every decision of one call runs under the document in force where
     /// the call began. A document put in force during the call decides

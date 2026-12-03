@@ -23,10 +23,10 @@
 //! the function a lease's dispatch counts it by. What it keeps for that
 //! rides the pointer of its encoders, as a controller's tell does
 //! ([`Encoders`]). So does the placement of a single request that call
-//! made, where no count credits a send's remainder: such a count reads
-//! what the decision says the worker holds, and under it a request made
-//! keeps its lease. An owed send states that share all the same: the
-//! count in force at the send may be a later document's.
+//! made. A count that credits a send's remainder reads one thing more of
+//! a dispatch: what the decision says the worker holds. An owed send
+//! states that share too, so such a count takes it as it takes a lease's
+//! dispatch. The count in force at the send may be a later document's.
 //!
 //! **Who makes one.** The host contract has one call for a request, which
 //! answers a placement ([`InProcess::place`], the design's section 8.2).

@@ -1918,8 +1918,7 @@ impl Loaded<'_, '_> {
     ///
     /// A single request that call made holds no lease
     /// ([`single::unleased`]) under a document where a count of sends is
-    /// all that takes a word of a lease and none credits a send's
-    /// remainder: its placement owes its send.
+    /// all that takes a word of a lease: its placement owes its send.
     fn placed_or(
         self,
         maker: &impl LendsLists,
@@ -2059,11 +2058,12 @@ impl Loaded<'_, '_> {
                 // The decision of a request the engine's own call made
                 // (`late`) goes into a placement and nowhere else, as the
                 // decision over its bare facts does. Where a count of
-                // sends is all that takes a word of a lease, and none
-                // credits a send's remainder, it is issued no lease: the
-                // placement owes its send. A host's own maker holds the
+                // sends is all that takes a word of a lease, it is issued
+                // no lease: the placement owes its send, and states what
+                // the decision says its worker holds to a count that
+                // credits a send's remainder. A host's own maker holds the
                 // decision and no placement: its pick keeps its lease.
-                if late.is_some() && self.document.owes_made_sends {
+                if late.is_some() && self.document.owes_sends_alone {
                     single::unleased(decision, later, whole);
                 } else {
                     single::issued_into(self, decision, &request, now, later, whole);
