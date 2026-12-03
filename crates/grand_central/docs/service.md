@@ -551,6 +551,13 @@ The `client` feature turns on `follower` and `controller` together.
 - Its gRPC encode stage asks the service for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait.
   It asks ahead of the stage's prefill admission, as the pair router does.
 
+- An encode request with no item is its pair alone.
+  The stage asks the service for it as the gRPC pair route asks for a pair, and the answer names no encoder.
+  A pair the stage's own rules refuse is passed over.
+
+- Such a pair states its later decode as a gRPC pair does, and the stage asks for that decode again behind the prefill's answer.
+  A request with no item that names its worker is asked so too.
+
 - An encode request's ask states the caller as a pair's does, by the same call.
   Under a spec that matches on the request the service finds an encode request's binding by it, as it finds a pair's.
 
@@ -567,7 +574,7 @@ The `client` feature turns on `follower` and `controller` together.
   A decode the gateway's own engine placed asks the service nothing.
 
 - An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it and is not asked.
-  Nor is one that names its worker.
+  Nor is one that carries an item and names its worker.
   A retry selects its pair alone, and the gateway's own engine decides it.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
@@ -605,8 +612,7 @@ The `client` feature turns on `follower` and `controller` together.
   Until its end the service sheds a request that the refused worker alone can take: one whose binding holds it to labels that worker alone carries.
   The gateway's own engine would place it.
 
-- An encode request with no item is not asked: it is its pair alone, and the gateway's own engine decides it.
-  So it does the pair of the pair router's deep health probe.
+- The pair of the pair router's deep health probe is not asked: the gateway's own engine decides it.
 
 - The pair router's token count is not asked.
   It is a single request over the prefill workers.
