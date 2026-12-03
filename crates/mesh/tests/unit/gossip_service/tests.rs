@@ -266,8 +266,8 @@ fn overlapping_streams_of_one_dialer_add_up() {
 }
 
 /// A relayed probe goes only to a member this node holds, at the address it
-/// holds that member at: a PingReq that names another address is refused,
-/// and nothing is dialed there.
+/// holds that member at: a PingReq that names a member it does not hold, or a
+/// held member at another address, is refused, and nothing is dialed there.
 #[tokio::test]
 async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     use std::{
@@ -310,23 +310,26 @@ async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     )])));
     let own: SocketAddr = "127.0.0.1:0".parse().expect("an address");
     let service = super::GossipService::new(state, own, own, "self");
-    let ask = GossipMessage {
-        payload: Some(Payload::PingReq(PingReq {
-            node: Some(NodeState {
-                name: "elsewhere".to_string(),
-                address: named.to_string(),
-                ..Default::default()
-            }),
-        })),
-    };
 
-    let answer = tokio::time::timeout(
-        Duration::from_secs(10),
-        service.ping_server(tonic::Request::new(ask)),
-    )
-    .await
-    .expect("an answer inside the bound");
-    let status = answer.expect_err("a refusal");
-    assert_eq!(status.code(), tonic::Code::NotFound);
+    // A name no member holds, then the held member's name at another address.
+    for name in ["elsewhere", "member"] {
+        let ask = GossipMessage {
+            payload: Some(Payload::PingReq(PingReq {
+                node: Some(NodeState {
+                    name: name.to_string(),
+                    address: named.to_string(),
+                    ..Default::default()
+                }),
+            })),
+        };
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            service.ping_server(tonic::Request::new(ask)),
+        )
+        .await
+        .expect("an answer inside the bound");
+        let status = answer.expect_err("a refusal");
+        assert_eq!(status.code(), tonic::Code::NotFound, "{name}");
+    }
     assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
