@@ -1,5 +1,6 @@
 //! The cases of a request with a pair's two lists.
 
+mod budget;
 mod by_request;
 pub(super) mod canary;
 mod decode_again;
@@ -55,15 +56,22 @@ fn paired(keyed: bool) -> (&'static InProcess, HeardBy) {
 /// [`paired`] under a document that picks a pair's decode when `decode`
 /// says.
 fn paired_picking(keyed: bool, decode: DecodePick) -> (&'static InProcess, HeardBy) {
-    let heard = HeardBy::default();
-    let kept = Arc::clone(&heard);
+    let (engine, heard, _) = paired_told(keyed, decode);
+    (engine, heard)
+}
+
+/// [`paired_picking`], and the budget each side's pick was given: one
+/// list for both pickers, in the order the sides ran.
+fn paired_told(keyed: bool, decode: DecodePick) -> (&'static InProcess, HeardBy, Budgets) {
+    let (heard, budgets) = (HeardBy::default(), Budgets::default());
+    let (kept, told) = (Arc::clone(&heard), Arc::clone(&budgets));
     let mut stages = StageRegistry::builtin();
     let added = stages.picker("in-order", move || {
         let own = Heard::default();
         kept.lock().push(Arc::clone(&own));
         Box::new(InOrder {
             heard: own,
-            budgets: Budgets::default(),
+            budgets: Arc::clone(&told),
             panics: false,
         })
     });
@@ -89,7 +97,7 @@ fn paired_picking(keyed: bool, decode: DecodePick) -> (&'static InProcess, Heard
     }
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
     let engine = InProcess::new(spec.expect("the stages hold the picker"));
-    (hosted(engine), heard)
+    (hosted(engine), heard, budgets)
 }
 
 /// What the stages heard. The document's two pickers both hear every word

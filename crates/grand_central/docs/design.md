@@ -3347,12 +3347,17 @@ shed option alone (`failure_from` in `model_gateway/src/routers/common/placement
 its lists by the route's filter ahead of every judgment of a worker (the `admitted` test of
 `pair_pass` there).
 
-A single request's
+A call's
 later decision is given what the call has left of the request's budget, and a request with none
 left when a decision is due is shed under `budget`. Where a call holds its request to its rule's
 workers ahead of the first decision, the budget is counted from that hold, and the first decision
-is given what is left. A pair's decisions are each given the whole
-budget.
+is given what is left. A pair's call and an encode request's count as a single request's does:
+one budget a call. A pair's shed under `budget` names no side.
+
+Where one decision more is held to the rule's prefills alone and no budget is left, it is not
+made: the call answers the rule's own shed. A call's first decision may say the wait for a
+prefill's room. Where none of its budget is left once its rule was asked, the call does not wait:
+it is shed under `budget` too.
 
 One answer of a pair stands open there under rule 6. In it the engine's answer is of another kind
 than the gateway's own selection's: a shed as saturated beside anything but its overload shed, or
@@ -3664,8 +3669,9 @@ Two parts of it are **[planned]**:
 One limit is a supplied policy spec's own. A pair's target source holds a side only where that
 side's profile is the plain hash ring: the spec has no word for a side.
 
-An encode request is placed over its three lists as a pair is over its two, each decision given the
-whole budget. Where it carries items its call makes three decisions at most. The later ones are
+An encode request is placed over its three lists as a pair is over its two, and its call's
+decisions spend one budget as a pair's do. Where it carries items its call makes three decisions
+at most. The later ones are
 held to the workers the rule takes on each of its pair's two lists, as a pair's are. That is so
 behind the first decision none of whose targets holds or whose encoder cannot be sent to.
 

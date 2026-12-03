@@ -105,6 +105,11 @@ thread_local! {
 ///
 /// # Errors
 ///
+/// The shed of a request none of whose budget is left when this ask is
+/// due ([`Call::left`]), as for a pair ([`pair::ask`]): under `budget`, on
+/// no side, with no decision made. It answers the call behind an ask
+/// given up for an encoder alone too, which is an ask of the same call.
+///
 /// The decision's shed, its queue or its refusal. Where the prefill
 /// side's filters leave its run nobody and a prefill with an open
 /// partner stands but for the caller's admission limit, the answer is
@@ -112,7 +117,8 @@ thread_local! {
 /// default takes a prefill at that limit, under a profile that lists it
 /// as a hard filter. Behind a call's first ask that answers so, a rule
 /// the request states is asked before the call waits, where the request
-/// names no worker ([`pair::goes_to_the_rule`]).
+/// names no worker ([`pair::goes_to_the_rule`]). The budget's shed
+/// answers the ask behind that rule where none is left, as for a pair.
 ///
 /// `RULE` says whether the request may state a rule, as a pair's ask is
 /// told ([`pair::ask`]): the instance that asks none reads each side of a
@@ -156,8 +162,12 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     call: &mut Call,
     placed: &mut EncodePlaced,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
+    // One budget a call, as a pair's ask counts it ([`pair::ask`]): an
+    // ask behind one given up for an encoder alone is an ask of the same
+    // call, and is given what that call has left.
     let mut made = Made {
         lists: lent,
+        budget_micros: call.left(request)?,
         ..Made::asked(engine, request, call)
     };
     let dated = Cell::new(None);
@@ -299,7 +309,8 @@ pub(super) fn place<'a>(
 /// them, and an ask's shed or wait answers it, as a pair's does
 /// ([`pair::again`]). Where the hold found that nobody the rule takes can
 /// be paired ([`pair::Ahead::nobody`]), the call's first decision takes no
-/// turn of a list of the pair ([`asks_turnless`]). Out of line: a request
+/// turn of a list of the pair ([`asks_turnless`]). The hold's time is the
+/// request's, as a pair's is ([`pair::Ahead::of`]). Out of line: a request
 /// with no rule runs none of it.
 #[inline(never)]
 fn held_first<'a>(
@@ -309,7 +320,7 @@ fn held_first<'a>(
     items: EncodeItems<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let ahead = pair::Ahead::of(engine, request, &lists.pair);
+    let ahead = pair::Ahead::of(engine, request, &lists.pair, call);
     if ahead.takes_of_both {
         call.named = super::Named::ByRule;
     }
