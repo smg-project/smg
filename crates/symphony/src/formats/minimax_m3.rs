@@ -3259,6 +3259,29 @@ mod tests {
                 r#"{"o": {"a": 1}, "days": 3}"#,
                 vec![("", MalformedReason::KeyWrittenTwice)],
             ),
+            // `</o>` closes through the second `<a>` and `<p>` around it: `<p>` stands outside
+            // the repeat, and its close left out is counted as without it, after a value or a
+            // child.
+            (
+                closed("<o><p><a>1</a><a>2</o><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": {"p": {"a": 1}}, "days": 3}"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::OpenAtTheParentsClose),
+                ],
+            ),
+            (
+                closed("<o><p><a>1</a><a><x>2</x></o><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": {"p": {"a": 1}}, "days": 3}"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::OpenAtTheParentsClose),
+                ],
+            ),
         ] {
             let read = |pieces: &[&str]| {
                 drive_to(

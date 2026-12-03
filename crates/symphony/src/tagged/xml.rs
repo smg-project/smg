@@ -408,7 +408,8 @@ impl Assembler {
             self.report(MalformedReason::InvalidArguments, out);
         }
         if whole && !self.between_elements() && self.holds_text_alone() {
-            self.close_left_open(MalformedReason::OpenAtTheParentsClose, "", out);
+            // `end_skip` ended any skip: the element is the model's.
+            self.close_left_open(MalformedReason::OpenAtTheParentsClose, true, "", out);
             if self.too_deep {
                 // The value would nest past the bound: refused, as at the element's own close.
                 self.value.clear();
@@ -761,7 +762,8 @@ impl Assembler {
             // The model left the string open, and the next parameter's tag closes it: the string
             // closes with no bytes of its own, and the tag opens that parameter as a tag after
             // any close does, its bytes carried with the element, so a parameter the call's end
-            // finds begun and empty is refused as anywhere.
+            // finds begun and empty reads as anywhere: refused at the stop, closed empty by the
+            // invoke's close.
             super::left_open(MalformedReason::OpenAtASiblingsTag, out);
             self.close_element("", out);
         }
@@ -1021,19 +1023,24 @@ impl Assembler {
     /// write it ([`Self::close_left_open`]); a container closes with the members it has. One
     /// `Malformed { OpenAtTheParentsClose }` event of no bytes stands before the first
     /// fragment; nothing is refused, every byte the model wrote is in the call, and what
-    /// follows the tag is read in the container the model went back to. A value that would
-    /// nest past [`DEEPEST`] is refused with the tag and the rest of the call, as at its own
-    /// close.
+    /// follows the tag is read in the container the model went back to. Inside a key written
+    /// again ([`Self::skip_repeated`]) the event stands only when an element the tag closes
+    /// through is outside the repeated one: closes left out inside it are not counted. A value
+    /// that would nest past [`DEEPEST`] is refused with the tag and the rest of the call, as at
+    /// its own close.
     fn close_through(&mut self, at: usize, bytes: &str, out: &mut Events) {
+        // The elements left open are those after `at`, the repeated one's are from `skipped` on:
+        // one is outside it when the repeated one is not the first after `at`.
+        let counted = self.skipped.is_none_or(|skipped| skipped > at + 1);
         // The tag's bytes are the source of the first fragment, the close of what the tag found
         // open: a string's closing quote has the bytes that closed it behind it.
         if self.between_elements() {
-            if self.skipped.is_none() {
+            if counted {
                 super::left_open(MalformedReason::OpenAtTheParentsClose, out);
             }
             self.close_element(bytes, out);
         } else {
-            self.close_left_open(MalformedReason::OpenAtTheParentsClose, bytes, out);
+            self.close_left_open(MalformedReason::OpenAtTheParentsClose, counted, bytes, out);
             if self.too_deep {
                 return;
             }
@@ -1049,10 +1056,16 @@ impl Assembler {
     /// would write it ([`Self::close_element`]): its text as its value, by its declared type,
     /// or the empty value of that type. Whitespace alone in an element declared a list or an
     /// object is no value of one, and is dropped. One `Malformed` event of no bytes with `why`
-    /// stands before the fragment; nothing is refused, so the call stays whole. A value that
-    /// would nest the arguments past [`DEEPEST`] is refused as at the element's own close, and
-    /// then no event says the element was closed.
-    fn close_left_open(&mut self, why: MalformedReason, bytes: &str, out: &mut Events) {
+    /// stands before the fragment when the close is `counted`; nothing is refused, so the call
+    /// stays whole. A value that would nest the arguments past [`DEEPEST`] is refused as at the
+    /// element's own close, and then no event says the element was closed.
+    fn close_left_open(
+        &mut self,
+        why: MalformedReason,
+        counted: bool,
+        bytes: &str,
+        out: &mut Events,
+    ) {
         let Some(element) = self.open.last() else {
             return;
         };
@@ -1070,7 +1083,7 @@ impl Assembler {
                 ..
             })
         );
-        if self.skipped.is_none() && !(held && self.past_the_bound(&self.value_at_close(shape))) {
+        if counted && !(held && self.past_the_bound(&self.value_at_close(shape))) {
             super::left_open(why, out);
         }
         self.close_element(bytes, out);

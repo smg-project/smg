@@ -511,13 +511,15 @@ What the syntax says, and what the assembler does with it:
   it would, and what it would have written leaves as its bytes, `Dropped { MalformedCall }`, as
   they arrive. Nothing inside it is counted again or makes the call less whole, and one the call's
   end finds open is dropped with it, with these exceptions, which refuse the rest of the call as
-  they do without the repeat: a nesting past the bound; a close that names the element or one
-  around it while an element inside it is open (an inner close left out), after which every member
-  would land inside the dropped element; a close out of its place inside it whose named element
-  the call's end finds still open; a tag the end cut short between elements inside it; and the
-  call's end finding it, or an element inside it, before its text's close or its first child,
-  where tags read as a value's text may hold members (a streamed string the end finds open is
-  dropped quietly, as the end closes one without the repeat). A third value goes as the second.
+  they do without the repeat: a nesting past the bound; a tag the end cut short between elements
+  inside it; and the call's end finding it, or an element inside it, held for its close or with no
+  child yet, at the stop, or at a marker with the start of a tag in its text, where tags read as a
+  value's text may hold members (at a marker with plain text, and a streamed string anywhere, it
+  is dropped quietly, as the end closes one without the repeat). A close that names it or an
+  element around it while an element inside it is open (an inner close left out) closes through
+  to the element it names, as without the repeat: the skip ends there, the members after it are
+  written, and a close left out of an element outside the repeated one is counted
+  (`OpenAtTheParentsClose`). A third value goes as the second.
   The keys of the objects open are one list for the call, each object's run walked at a tag and
   dropped at its close; past 64 keys an object's run moves to a set.
 - **A top-level null is never written.** The template leaves an argument whose value is `None`
@@ -539,8 +541,9 @@ What the syntax says, and what the assembler does with it:
   no bytes of its own behind one `Malformed { OpenAtASiblingsTag }` event of no bytes (before
   its closing quote, or before a nullable string's value held for its close), and the tag
   opens that parameter as a tag after any close does: a parameter the call's end then finds
-  begun and empty is refused as anywhere, and the call gets no close. Decided at the tag, as a
-  stream must: waiting for the string's own closing tag would hold its bytes back.
+  begun and empty reads as after a string the model closed, refused at the stop and closed empty
+  by the invoke's close. Decided at the tag, as a stream must: waiting for the string's own
+  closing tag would hold its bytes back.
   A tag that names nothing declared there, one with no separator before it, a string with no
   text yet and a string under a list read the tag as the string's text, as before.
 - **The name ends at its quote**, and the invoke tag at `>`; text between the two is refused,
