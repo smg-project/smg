@@ -17,6 +17,12 @@
 //! the one thing an audit adds beside its profiles, where a copied profile
 //! names it.
 //!
+//! A profile the audited spec states for itself runs as the shadow of a
+//! binding that names it for its live decisions, and nowhere else. One
+//! that no binding names so, or that a canary or a binding's own shadow
+//! names, refuses the audit by its name: an audit leaves no change out in
+//! silence.
+//!
 //! The composed document is its own mark ([`marked`]): it is an audit's
 //! where a binding's shadow names a profile under the audit's prefix. No
 //! document an operator hands over writes a profile under that prefix
@@ -52,6 +58,10 @@ const OWN_SHADOW: &str =
 const ENCODE: &str = "the encode side takes no shadow: an audit runs no other encode profile";
 const PLUGIN: &str = "an audit names a plugin of the standing spec as the standing spec states it";
 const NOTHING: &str = "an audit whose profiles are the standing spec's shadows nothing";
+const BESIDE: &str =
+    "a canary or a shadow of the standing spec names this profile, and an audit runs no other in their place: write it as the standing spec states it";
+const UNRUN: &str =
+    "no binding names this profile for its live decisions, so an audit runs it nowhere: write it as the standing spec states it, or leave it out";
 
 /// An audit's refusal at `path`.
 fn refused(path: impl Into<String>, reason: &'static str) -> SpecRejected {
@@ -250,6 +260,20 @@ fn sides(binding: &BindingSpec) -> BTreeMap<&str, &str> {
     }
 }
 
+/// The profiles a binding names beside the ones of its live decisions:
+/// its canary's and its own shadow's.
+fn beside(binding: &BindingSpec) -> impl Iterator<Item = &String> {
+    let canary = binding.canary.iter().flat_map(|canary| {
+        let one = Some(&canary.profile);
+        one.into_iter().chain(canary.profiles.values())
+    });
+    let shadow = binding.shadow.iter().flat_map(|shadow| match shadow {
+        ShadowSpec::Profile(name) => vec![name],
+        ShadowSpec::Sides(sides) => sides.values().collect(),
+    });
+    canary.chain(shadow)
+}
+
 /// The sides of `twin` whose profile is another than the standing
 /// binding's, by what the two profiles state: each side with its
 /// profile's name in the audited spec.
@@ -286,7 +310,9 @@ fn due(
 /// bindings that are not the standing ones place by place, a binding that
 /// differs in more than its profiles, a standing binding that names a
 /// shadow of its own where the audit's is due, an encode side that
-/// differs, and an audit that differs in no profile.
+/// differs, a profile of the audit's own that no binding names for its
+/// live decisions or that a canary or a shadow names, and an audit that
+/// differs in no profile.
 pub(super) fn composed(
     standing: &PolicySpec,
     audited: &PolicySpec,
@@ -336,6 +362,26 @@ pub(super) fn composed(
             None => Some(ShadowSpec::Sides(shadow)),
         };
         shadowed = true;
+    }
+    // A profile the audit states for itself runs as the shadow of a
+    // binding that names it for its live decisions, and nowhere else. One
+    // under a new name that states what the standing side states is the
+    // standing profile again, and runs as it ran.
+    let live: Vec<&str> = twins
+        .iter()
+        .flat_map(|twin| sides(twin).into_values())
+        .collect();
+    let aside: Vec<&String> = twins.iter().flat_map(beside).collect();
+    for (name, profile) in &audited.profiles {
+        if composed.profiles.get(name) == Some(profile) {
+            continue;
+        }
+        if aside.contains(&name) {
+            return Err(refused(format!("profiles.{name}"), BESIDE));
+        }
+        if !live.contains(&name.as_str()) {
+            return Err(refused(format!("profiles.{name}"), UNRUN));
+        }
     }
     if !shadowed {
         return Err(refused("bindings", NOTHING));

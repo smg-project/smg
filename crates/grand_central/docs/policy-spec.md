@@ -69,7 +69,7 @@ score:
 
 [The stages page](stages.md) lists every stage with its settings.
 
-A profile's name is any text of one character or more. A controller keeps one prefix, `audit/`: it adds the profiles of an [audit](guarantees.md#an-audit) under it. It refuses a spec handed to it that writes such a name, by the name.
+A profile's name is any text of one character or more. One prefix is kept, `audit/`: a controller adds the profiles of an [audit](guarantees.md#an-audit) under it. Every host's door refuses a spec handed to it that writes such a name, by the name.
 
 ### The tally of sends
 

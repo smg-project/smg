@@ -987,7 +987,8 @@ impl DocumentManager {
     /// standing document's. The generation is an audit's from then on, in
     /// the status and in the read call, until another document is
     /// enforced. An audit over a standing audit replaces it. One that
-    /// composes the standing document again is no change.
+    /// composes the standing document again is no change, whether its
+    /// document writes no line, the standing one or the next.
     ///
     /// A document that does not run alone, one an audit cannot run beside
     /// the standing document ([`SpecRejected::Audit`]), and a composed
@@ -1034,6 +1035,13 @@ impl DocumentManager {
     /// document passes, then the composition and its text
     /// ([`audit::written`]). A fault of the composition is held as a
     /// pass's is.
+    ///
+    /// The audited document's own line claims the number the composed
+    /// document runs under: the next one, or the standing one where the
+    /// audit composes the standing document again. So the pass holds the
+    /// line to that range and reads no standing digest, which behind an
+    /// audit is the composed document's. Under the standing line any other
+    /// composition is refused as changed under it, by the composed digest.
     fn composing(
         &self,
         standing: (u64, Option<Digest>),
@@ -1041,13 +1049,24 @@ impl DocumentManager {
         document: &[u8],
         format: Format,
     ) -> Result<(Vec<u8>, Digest), SpecRejected> {
-        let (_, audited) = self.pass_keeping(standing, document, format, Line::Next)?;
-        holding(|| {
+        let unguarded = (standing.0, None);
+        let (checked, audited) = self.pass_keeping(unguarded, document, format, Line::Next)?;
+        let (text, digest) = holding(|| {
             let (bytes, form) = stands;
             let stands = form.read(bytes)?;
             let composed = audit::composed(&stands, &audited)?;
             audit::written(composed, standing.0.saturating_add(1))
-        })
+        })?;
+        match standing.1 {
+            Some(stood) if checked.line == standing.0 && stood != digest => {
+                Err(SpecRejected::ChangedUnderItsLine {
+                    generation: standing.0,
+                    offered: digest,
+                    standing: stood,
+                })
+            }
+            _ => Ok((text, digest)),
+        }
     }
 
     /// Applies a retained document again where a spec store is bound: the document of

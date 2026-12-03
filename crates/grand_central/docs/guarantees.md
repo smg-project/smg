@@ -261,13 +261,15 @@ Two counters tell what happened, on the admin listener's `/metrics`:
 - A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
 - The two specs state every other block alike: `view`, `index`, `signals`, `admissions`, `plans`, `explain`, and each `plugins` entry both name. A `plugins` entry is added where a copied profile names it.
 - A binding takes a shadow where its audited profile states something else than its standing one. A pair names its shadows by side, and its encode side takes none.
+- A profile the audited spec states unlike the standing one, or adds, is one a binding names for its live decisions. One that no binding names so, or that a canary or a shadow names, refuses the audit by its name.
 - An audit that would change anything else is refused, by the first path that differs. So is one that differs in no profile, and one that is due beside a shadow the standing binding names itself.
 - The composed spec passes the validator as every spec does. What a shadow cannot do in a build, an audit cannot.
 - The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
 - `GetPolicySpec` answers those bytes with the mode `AUDIT`, under their own digest. They hold no comment and no layout of the standing spec's.
 - The status says `AUDIT` while the audit stands. An `ENFORCE` ends it. A second `AUDIT` replaces it and holds nothing of the first.
+- The same audit sent again changes nothing, whether its spec writes no `generation`, the standing one or the next.
 - A rollback to an audited generation runs it again as an audit. A start reads the mark off the newest file.
-- No spec an operator hands a controller writes a profile under `audit/`. A file, an apply in every mode and a dry run refuse it by the name.
+- No spec handed to a host's door writes a profile under `audit/`. A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
 - A gateway that follows is pushed the composed spec. One that refuses it keeps its spec, and the audit then runs at the controller alone.
 - An audit's agreement is read in the shadow counts, by the standing binding's place.
 - Not built: an audit under a file, so none on a controller with standbys, and a dry run of an audit. `DRY_RUN` checks a spec as an enforce's.

@@ -211,6 +211,59 @@ fn an_audit_that_differs_in_more_than_its_profiles_is_refused_by_the_first_path(
     );
 }
 
+/// A profile the audited spec states for itself runs as the shadow of a
+/// binding that names it for its live decisions, and nowhere else. One
+/// that a canary or a binding's own shadow names, one no binding names and
+/// one the audit adds refuse the audit by their names: an audit leaves no
+/// change out in silence.
+#[test]
+fn a_profile_an_audit_cannot_run_as_a_shadow_refuses_it_by_its_name() {
+    let beside = "a canary or a shadow of the standing spec names this profile, and an audit runs no other in their place: write it as the standing spec states it";
+    let unrun = "no binding names this profile for its live decisions, so an audit runs it nowhere: write it as the standing spec states it, or leave it out";
+    // `PAIRED` with one profile more, and `binding` behind its last binding.
+    let with = |profile: &str, binding: &str| {
+        let stated =
+            format!("  {profile}:\n    filter: [healthy]\n    pick: round-robin\nbindings:\n");
+        format!("{}{binding}", PAIRED.replace("bindings:\n", &stated))
+    };
+    let changed = |document: &str, profile: &str| {
+        let mut audited = read(document);
+        let stated = audited.profiles.get_mut(profile).expect("a profile");
+        stated.filter.clear();
+        audited
+    };
+
+    // A canary's profile, the one difference: no binding's shadow runs it.
+    let canaried = with("try", "    canary: { profile: try, percent: 10 }\n");
+    let (path, said) = refusal(&read(&canaried), &changed(&canaried, "try"));
+    assert_eq!(
+        (path.as_str(), said),
+        ("profiles.try", format!("profiles.try: {beside}"))
+    );
+    // A standing binding's own shadow, where no side is due.
+    let shadowed = with("try", "    shadow: try\n");
+    let (path, _) = refusal(&read(&shadowed), &changed(&shadowed, "try"));
+    assert_eq!(path, "profiles.try");
+    // A profile a binding takes as its shadow, which a canary names too.
+    let both = format!("{PAIRED}    canary: {{ profile: pre, percent: 10 }}\n");
+    let (path, _) = refusal(&read(&both), &changed(&both, "pre"));
+    assert_eq!(path, "profiles.pre");
+
+    // A profile no binding names, stated unlike beside a shadow that is
+    // due, and one the audit adds.
+    let spare = with("spare", "");
+    let mut audited = changed(&spare, "one");
+    let stated = audited.profiles.get_mut("spare").expect("a profile");
+    stated.filter.clear();
+    let (path, said) = refusal(&read(&spare), &audited);
+    assert_eq!(
+        (path.as_str(), said),
+        ("profiles.spare", format!("profiles.spare: {unrun}"))
+    );
+    let (path, _) = refusal(&read(PAIRED), &changed(&spare, "one"));
+    assert_eq!(path, "profiles.spare");
+}
+
 /// The one thing an audit adds beside its profiles is the `plugins` entry
 /// a copied profile names. An entry the standing spec states is stated
 /// alike, whichever profile names it, and one only an unchanged profile

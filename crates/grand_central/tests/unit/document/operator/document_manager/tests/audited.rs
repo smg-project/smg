@@ -140,6 +140,45 @@ fn an_audit_over_a_standing_audit_replaces_it_and_the_same_audit_is_no_change() 
     );
 }
 
+/// An audit's document that writes its own line claims the number its
+/// composed document runs under: the next one, and the standing one once
+/// the audit stands. Sent again under that line it is no change, though
+/// the standing digest is the composed document's and not its own. Any
+/// other audit under the standing line is refused as changed under it, by
+/// the digest of what it composes.
+#[test]
+fn an_audit_that_writes_its_line_is_no_change_when_it_is_sent_again() {
+    let (dir, store, generations) = stored();
+    let (_, least_load) = enforce(&generations, LEAST_LOAD).expect("it runs");
+    let changed = |refused: SpecRejected, line: u64, stood: Digest| match refused {
+        SpecRejected::ChangedUnderItsLine {
+            generation,
+            offered,
+            standing,
+        } => {
+            assert_eq!((generation, standing), (line, stood));
+            assert_ne!(offered, stood);
+        }
+        other => panic!("{other:?}"),
+    };
+    // Generation 1 runs another document than this audit composes.
+    let under_one = audit(&generations, with_line(RANDOM, 1)).expect_err("line 1 stands");
+    changed(under_one, 1, least_load);
+
+    let first = audit(&generations, with_line(RANDOM, 2)).expect("the audit runs");
+    assert_eq!(first.0, 2);
+    let again = audit(&generations, with_line(RANDOM, 2)).expect("no change");
+    assert_eq!(again, first);
+    assert_eq!(names(dir.path()).len(), 2);
+    assert_eq!(standing(&store), (2, Some(first.1)));
+
+    let other = RANDOM.replace("pick: random", "pick: round-robin");
+    let under_two = audit(&generations, with_line(&other, 2)).expect_err("line 2 stands");
+    changed(under_two, 2, first.1);
+    assert_eq!(standing(&store), (2, Some(first.1)));
+    assert_eq!(generations.apply_counts(), applied(2, 2));
+}
+
 /// What an audit is refused by, each with the running generation kept
 /// and nothing on file: no spec store, no standing document, a guard
 /// that names another digest, a document that does not run alone, and
