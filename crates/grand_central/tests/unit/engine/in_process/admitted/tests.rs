@@ -1,0 +1,627 @@
+//! The cases of the admission step of the engine over worker lists: a
+//! request of a held band is judged ahead of its decision, counted and
+//! placed at once, and the lines follow the sends, the load snapshots the
+//! engine's task takes, its upkeep and a later document.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
+    time::Duration,
+};
+
+use serde_json::{json, Value};
+use smg_worker::{
+    identity::{basic::Worker, builder::BasicWorkerBuilder},
+    load::state::one_rank_load_reqs_only,
+    test_support::{no_health_check, ready_worker},
+    worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus, WorkerType},
+};
+use tokio::time::sleep;
+
+use crate::{
+    document::spec::{
+        Admission, AppliedSpec, BindingAdmission, FilterSpec, KeySourceSpec, PolicySpec,
+        RoutingKeySpec,
+    },
+    engine::{
+        decision::Targets,
+        framework::{admission::AdmissionResult, InTheWay, Picker, Place, TieBand},
+        in_process::{
+            lists::PublishedList,
+            task::tests::{monitor, settle, url, MODEL},
+            InProcess, WorkerLists,
+        },
+        view::{Candidate, Phase, RequestFacts},
+        PairAdmission, PairLists, PartnerClasses, PlaceRequest,
+    },
+    policies::consistent_hashing::target_source,
+    stages::{pickers::push_drawn, registry::StageRegistry, Lifecycle},
+    tracking::lease::Side,
+};
+
+/// `document` under the generation `number`, whose first binding names
+/// the admission `batch`: on, under `log-only`, holding every band under
+/// zero, with `lines`.
+fn admitting(mut document: PolicySpec, number: u64, lines: Value) -> PolicySpec {
+    let written = json!({
+        "enabled": true,
+        "lines": lines,
+        "queue_timeout_ms": 1000,
+        "queue_size": 8,
+        "retry_after_s": { "min": 1, "max": 2 },
+    });
+    let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
+    document.generation = number;
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
+    document
+}
+
+fn stock(name: &str) -> PolicySpec {
+    PolicySpec::preset(name).expect("a built-in preset")
+}
+
+/// `document` as applied by a host that states each request's priority
+/// band.
+fn applied(document: &PolicySpec) -> AppliedSpec {
+    let catalog = StageRegistry::builtin().stating_priorities();
+    let applied = AppliedSpec::validate_in(document, &catalog, &[]);
+    applied.expect("the document validates")
+}
+
+/// The engine of `document`, as its host holds it: for the life of the
+/// process.
+fn hosted(document: &PolicySpec) -> &'static InProcess {
+    Box::leak(Box::new(InProcess::new(applied(document))))
+}
+
+fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
+    let urls = (0..workers).map(url);
+    urls.map(|url| ready_worker(&url, MODEL)).collect()
+}
+
+/// What `engine` counted of the admission `batch` in `band`: the requests
+/// that passed, then those it would hold.
+fn counted(engine: &InProcess, band: Option<i32>) -> (u64, u64) {
+    let mut counts = (0, 0);
+    engine.admission_counts(|row| {
+        if row.admission == "batch" && row.band == band {
+            match row.result {
+                AdmissionResult::Passed => counts.0 = row.count,
+                AdmissionResult::WouldHold => counts.1 = row.count,
+            }
+        }
+    });
+    counts
+}
+
+/// Each line of `engine` as a reader is told it: its use, its limit and
+/// the workers it counts.
+fn lines_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
+    let mut lines = Vec::new();
+    engine.admission_lines(|line| {
+        assert_eq!((line.admission, line.model), ("batch", MODEL));
+        assert_eq!(line.line, lines.len(), "the lines in the document's order");
+        lines.push((line.used, line.limit, line.workers));
+    });
+    lines
+}
+
+/// One request of the band `priority` over `lists`, at the decision
+/// `attempt` of its call.
+fn request(priority: i32, attempt: u8, lists: WorkerLists<'_>) -> PlaceRequest<'_> {
+    PlaceRequest {
+        priority,
+        attempt,
+        ..PlaceRequest::of(MODEL, lists)
+    }
+}
+
+/// A request of a band its admission holds is judged against the lines
+/// ahead of its decision and counted by the answer. Under `log-only` it is
+/// placed at once whatever the answer: a request with room for its part
+/// passes, and one with none is counted as one the admission would hold.
+/// A send is in its line from its dispatch on. A request of a band the
+/// admission does not hold is not judged, and neither is a later decision
+/// of a call.
+#[test]
+fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
+    // Two workers of two sends each: the line's limit is four.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = hosted(&admitting(stock("round_robin"), 1, lines));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let sent = |priority: i32, attempt: u8| {
+        let request = request(priority, attempt, WorkerLists::Single(members.lent()));
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Single);
+        placement
+    };
+    let first: Vec<_> = (0..4).map(|_| sent(-100, 0)).collect();
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (4, 0),
+        "each had room for its part"
+    );
+    assert_eq!(lines_of(engine), [(4.0, 4.0, 2)]);
+    let fifth = sent(-100, 0);
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (4, 1),
+        "the line is at its limit"
+    );
+    assert_eq!(lines_of(engine), [(5.0, 4.0, 2)], "placed all the same");
+    // A band under zero that is none of the contract's four is counted
+    // with every other such band.
+    let other = sent(-7, 0);
+    assert_eq!(counted(engine, None), (0, 1));
+    let unheld = [sent(0, 0), sent(100, 0), sent(-100, 1)];
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (4, 1),
+        "a later decision is not judged"
+    );
+    assert_eq!(
+        counted(engine, Some(0)),
+        (0, 0),
+        "no row for a band not held"
+    );
+    assert_eq!(
+        lines_of(engine),
+        [(9.0, 4.0, 2)],
+        "every send is in the line"
+    );
+    drop((first, fifth, other, unheld));
+}
+
+/// The admission of a pair's caller in these cases: every worker is
+/// admitted.
+#[derive(Debug)]
+struct Open;
+
+impl PairAdmission for Open {
+    fn has_capacity(&self, _: usize) -> bool {
+        true
+    }
+
+    fn has_room(&self, _: usize) -> bool {
+        true
+    }
+}
+
+/// A side's list of `count` ready workers of `worker_type`.
+fn side(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worker>]> {
+    let ready = |at: usize| -> Arc<dyn Worker> {
+        let spec = WorkerSpec {
+            worker_type,
+            ..WorkerSpec::new(format!("grpc://{name}-{at}:9000"))
+        };
+        let worker = <BasicWorkerBuilder>::from_spec(spec)
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    (0..count).map(ready).collect()
+}
+
+/// A pair is judged once, ahead of its two sides, over the pool of each:
+/// its prefills' line reads the prefills and its decodes' line the
+/// decodes, and each side's send is in its own side's line. A line that is
+/// at its limit makes the answer for the pair.
+#[test]
+fn a_pair_is_judged_once_over_the_pool_of_each_side() {
+    // Two prefills of one send each, and two decodes of two.
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 1 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 2 },
+    ]);
+    let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let engine = hosted(&admitting(presets, 1, lines));
+    let prefills = side("prefill", WorkerType::Prefill, 2);
+    let decodes = side("decode", WorkerType::Decode, 2);
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let sent = || {
+        let lists = PairLists {
+            prefill: published[0].lent(),
+            decode: published[1].lent(),
+            classes: &classes,
+            admission: &Open,
+            prefill_places: None,
+            decode_places: None,
+            prefill_stalled: &[],
+            prefill_held: &[],
+            decode_stalled: &[],
+            decode_held: &[],
+        };
+        let request = request(-100, 0, WorkerLists::Pair(lists));
+        let mut placement = engine.place(&request).expect("a placement");
+        placement.sent(Side::Prefill);
+        placement.sent(Side::Decode);
+        placement
+    };
+    let first = [sent(), sent()];
+    assert_eq!(counted(engine, Some(-100)), (2, 0), "one answer a pair");
+    assert_eq!(lines_of(engine), [(2.0, 2.0, 2), (2.0, 4.0, 2)]);
+    let third = sent();
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (2, 1),
+        "the prefills' line is full"
+    );
+    assert_eq!(lines_of(engine), [(3.0, 2.0, 2), (3.0, 4.0, 2)]);
+    drop((first, third));
+}
+
+/// One report a worker of the list: the worker at each place with that
+/// many requests waiting, sampled now.
+fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
+    let sampled_at = Some(tokio::time::Instant::now().into_std());
+    let report = |&waiting| WorkerLoadResponse {
+        sampled_at,
+        ..one_rank_load_reqs_only(waiting, 0.0, 0.0)
+    };
+    let stated = waiting.iter().map(report).enumerate();
+    stated.map(|(at, report)| (url(at), report)).collect()
+}
+
+/// The lines read the load snapshots the engine's own task takes of its
+/// host's channel: a list's first ask reads its workers' reports in the
+/// snapshot at hand, and each later snapshot restates the lines with no
+/// request. The task's upkeep takes a worker out of a line once its report
+/// is older than the view's limit. A line that counts no worker has no
+/// room: its gate reads closed for the bands the admission holds.
+#[tokio::test(start_paused = true)]
+async fn the_lines_follow_the_snapshots_and_the_upkeep_of_the_engines_task() {
+    let lines = json!([{ "used": { "load.queued": 1, "sent.requests": 1 }, "capacity": 10 }]);
+    let mut document = admitting(stock("round_robin"), 1, lines);
+    document.view.max_report_age_ms = Some(15_000);
+    let engine = hosted(&document);
+    assert!(
+        engine.spec().needs().loads,
+        "the document asks for the reports"
+    );
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&queued(&[3, 4]));
+    engine.set_loads(channel);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    settle().await;
+    assert!(
+        lines_of(engine).is_empty(),
+        "no line ahead of a model's first ask"
+    );
+    let request = request(-100, 0, WorkerLists::Single(members.lent()));
+    drop(engine.place(&request).expect("a placement"));
+    assert_eq!(lines_of(engine), [(7.0, 20.0, 2)]);
+    assert_eq!(counted(engine, Some(-100)), (1, 0));
+
+    feed.publish(&queued(&[3, 9]));
+    settle().await;
+    assert_eq!(
+        lines_of(engine),
+        [(12.0, 20.0, 2)],
+        "restated by the snapshot"
+    );
+
+    sleep(Duration::from_secs(16)).await;
+    assert_eq!(lines_of(engine), [(0.0, 0.0, 0)], "both reports are stale");
+    drop(engine.place(&request).expect("a placement"));
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 1),
+        "no counted worker, no room"
+    );
+
+    // A fresh report of one worker opens the gate again for that worker.
+    feed.publish(&queued(&[1]));
+    settle().await;
+    assert_eq!(lines_of(engine), [(1.0, 10.0, 1)]);
+    task.abort();
+}
+
+/// A count is its admission's, by name: a later document that keeps the
+/// name goes on from the count, whatever else it changes. A document that
+/// names no admission tells no count. A name that comes back in a later
+/// document starts at zero.
+#[test]
+fn a_count_goes_on_under_a_later_document_that_keeps_its_name() {
+    let lines = || json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let engine = hosted(&admitting(stock("round_robin"), 1, lines()));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = request(-100, 0, WorkerLists::Single(members.lent()));
+        drop(engine.place(&request).expect("a placement"));
+    };
+    (0..3).for_each(|_| place());
+    assert_eq!(counted(engine, Some(-100)), (3, 0));
+
+    let kept = applied(&admitting(stock("random"), 2, lines()));
+    engine.apply(kept).expect("a number above the standing one");
+    assert_eq!(counted(engine, Some(-100)), (3, 0), "the name stands");
+    place();
+    assert_eq!(counted(engine, Some(-100)), (4, 0));
+
+    let mut none = stock("round_robin");
+    none.generation = 3;
+    engine
+        .apply(applied(&none))
+        .expect("a number above the standing one");
+    let mut told = 0;
+    engine.admission_counts(|_| told += 1);
+    assert_eq!(told, 0, "no admission, no count");
+    place();
+
+    let back = applied(&admitting(stock("round_robin"), 4, lines()));
+    engine.apply(back).expect("a number above the standing one");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (0, 0),
+        "a name that comes back"
+    );
+    place();
+    assert_eq!(counted(engine, Some(-100)), (1, 0));
+}
+
+/// A place whose binding names an admission that is on asks more of a
+/// decision than one pick of its picker, and says so by name. The same
+/// admission switched off, and one that no binding names, leaves the
+/// place as it was: one pick.
+#[test]
+fn a_place_under_an_admission_that_is_on_is_not_one_pick() {
+    let lines = || json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let place = |document: &PolicySpec| {
+        let engine = hosted(document);
+        match engine.spec().place_for(MODEL, Phase::Single) {
+            Place::Alone(_) => None,
+            Place::NotAlone { in_the_way, .. } => Some(in_the_way),
+            other => panic!("no place: {other:?}"),
+        }
+    };
+    let on = admitting(stock("round_robin"), 1, lines());
+    assert_eq!(place(&on), Some(InTheWay::Admission));
+    let mut off = on.clone();
+    for admission in off.admissions.values_mut() {
+        admission.enabled = false;
+    }
+    assert_eq!(place(&off), None);
+    let mut unnamed = on;
+    unnamed.bindings[0].admission = None;
+    assert_eq!(place(&unnamed), None);
+}
+
+/// A call that decides again decides the same request: where none of a
+/// decision's targets can be sent to, the call makes three decisions,
+/// and its request is judged and counted once.
+#[test]
+fn a_call_that_decides_again_judges_its_request_once() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = stock("round_robin");
+    let profile = document.profiles.get_mut("round_robin");
+    let filters = &mut profile.expect("the preset's profile").filter;
+    filters.retain(|filter| *filter != FilterSpec::Name("healthy".to_owned()));
+    let engine = hosted(&admitting(document, 1, lines));
+    let list = pool(2);
+    for worker in list.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = request(-100, 0, WorkerLists::Single(members.lent()));
+    assert!(engine.place(&request).is_err(), "no worker can be sent to");
+    let (passed, would_hold) = counted(engine, Some(-100));
+    assert_eq!(passed + would_hold, 1, "three decisions, one judgment");
+}
+
+/// What [`PlacesWithin`] places from inside a decision, and what it keeps
+/// of it.
+struct Within {
+    /// The engine, once it stands.
+    engine: OnceLock<&'static InProcess>,
+    /// The workers of the requests placed from inside: all ready.
+    workers: Arc<[Arc<dyn Worker>]>,
+    /// Whether a pick of this picker stands inside another of its thread.
+    inside: AtomicBool,
+    /// The requests placed from inside that took a worker.
+    placed: AtomicUsize,
+}
+
+/// A picker that names every worker the filters keep, in the list's
+/// order. From inside each pick it is asked for a request it did not
+/// place itself, it places one request of its own, over its own workers.
+struct PlacesWithin(Arc<Within>);
+
+impl fmt::Debug for PlacesWithin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PlacesWithin")
+    }
+}
+
+impl Lifecycle for PlacesWithin {}
+
+impl Picker for PlacesWithin {
+    fn name(&self) -> &'static str {
+        "places-within"
+    }
+
+    fn pick(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        _: &[f32],
+        _: TieBand,
+        out: &mut Targets,
+    ) {
+        let within = &self.0;
+        if !within.inside.swap(true, Ordering::Relaxed) {
+            let engine = within.engine.get().expect("the engine stands");
+            let members = PublishedList::new(Arc::clone(&within.workers));
+            let own = request(-100, 0, WorkerLists::Single(members.lent()));
+            if engine.place(&own).is_ok() {
+                within.placed.fetch_add(1, Ordering::Relaxed);
+            }
+            within.inside.store(false, Ordering::Relaxed);
+        }
+        push_drawn(candidates, kept, out);
+    }
+}
+
+/// A request is judged at the first ask of its own call. A stage may place
+/// a request from inside a decision of its thread, and that decision may
+/// be another call's later ask: the call that asks again is judged once,
+/// and each request placed from inside one of its decisions is judged once
+/// too, at whichever ask it stands inside.
+#[test]
+fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = stock("round_robin");
+    let healthy = FilterSpec::Name("healthy".to_owned());
+    for profile in document.profiles.values_mut() {
+        profile.pick = "places-within".into();
+        profile.filter.retain(|filter| *filter != healthy);
+    }
+    let within = Arc::new(Within {
+        engine: OnceLock::new(),
+        workers: pool(2),
+        inside: AtomicBool::new(false),
+        placed: AtomicUsize::new(0),
+    });
+    let mut catalog = StageRegistry::builtin().stating_priorities();
+    let picker = Arc::clone(&within);
+    let added = catalog.picker("places-within", move || {
+        Box::new(PlacesWithin(Arc::clone(&picker)))
+    });
+    added.expect("a free name");
+    let document = admitting(document, 1, lines);
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+        applied.expect("the document validates"),
+    )));
+    assert!(within.engine.set(engine).is_ok(), "set once");
+    let list = pool(2);
+    for worker in list.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = request(-100, 0, WorkerLists::Single(members.lent()));
+    assert!(engine.place(&request).is_err(), "no worker can be sent to");
+    let inside = within.placed.load(Ordering::Relaxed);
+    assert!(inside >= 2, "the call decided again: {inside} decisions");
+    let judged = u64::try_from(inside).expect("a small count") + 1;
+    let (passed, would_hold) = counted(engine, Some(-100));
+    assert_eq!(
+        passed + would_hold,
+        judged,
+        "the call once, and each request placed from inside it once"
+    );
+}
+
+/// A pair's call that decides again judges its pair once: no prefill can
+/// be sent to, so the call makes every ask it has, and each ask behind the
+/// first decides the same request.
+#[test]
+fn a_pairs_call_that_decides_again_judges_its_pair_once() {
+    let lines = json!([{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    for profile in presets.profiles.values_mut() {
+        let filters = &mut profile.filter;
+        filters.retain(|filter| *filter != FilterSpec::Name("healthy".to_owned()));
+    }
+    let engine = hosted(&admitting(presets, 1, lines));
+    let prefills = side("prefill", WorkerType::Prefill, 2);
+    let decodes = side("decode", WorkerType::Decode, 2);
+    for worker in prefills.iter() {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
+    let lists = PairLists {
+        prefill: published[0].lent(),
+        decode: published[1].lent(),
+        classes: &classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+    let request = request(-100, 0, WorkerLists::Pair(lists));
+    assert!(engine.place(&request).is_err(), "no prefill can be sent to");
+    let (passed, would_hold) = counted(engine, Some(-100));
+    assert_eq!(passed + would_hold, 1, "the call's asks, one judgment");
+}
+
+/// A request that names its worker is judged as any other. Its call makes
+/// one decision and spends its other asks ahead of it: that decision is
+/// the call's first ask all the same.
+#[test]
+fn a_request_that_names_its_worker_is_judged_once() {
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let mut document = stock("round_robin");
+    let keyed = KeySourceSpec {
+        header: Some("x-session".to_owned()),
+        ..KeySourceSpec::default()
+    };
+    document.bindings[0].routing_key = Some(RoutingKeySpec {
+        sources: vec![keyed, target_source()],
+        strip_lineage: false,
+    });
+    let engine = hosted(&admitting(document, 1, lines));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let request = PlaceRequest {
+        headers: &[("x-smg-target-worker", "1")],
+        ..request(-100, 0, WorkerLists::Single(members.lent()))
+    };
+    let placement = engine.place(&request).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &list[1]), "the named worker");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 0),
+        "one decision, one judgment"
+    );
+}
+
+/// A placement that holds no lease states its send by itself, and the
+/// engine in force at the send counts it. Made under a document that turns
+/// no admission on, it may be sent under a later one that turns one on.
+/// The send is then in that document's lines at once, as a dispatch is,
+/// and not first at its worker's next restate.
+#[test]
+fn a_send_that_no_lease_states_is_in_the_lines_of_the_document_in_force() {
+    let engine = hosted(&stock("power_of_two"));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = || {
+        let request = request(-100, 0, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement")
+    };
+    // Placed under no admission: the placement owes its send alone.
+    let mut early = place();
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 100 }]);
+    let on = applied(&admitting(stock("power_of_two"), 2, lines));
+    engine.apply(on).expect("a number above the standing one");
+    // A request of the held band is judged: its list staffs the lines.
+    let mut judged = place();
+    assert_eq!(lines_of(engine), [(0.0, 200.0, 2)]);
+    early.sent(Side::Single);
+    assert_eq!(
+        lines_of(engine),
+        [(1.0, 200.0, 2)],
+        "the send that no lease states"
+    );
+    judged.sent(Side::Single);
+    assert_eq!(lines_of(engine), [(2.0, 200.0, 2)], "a dispatch beside it");
+}

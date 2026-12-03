@@ -4,7 +4,9 @@
 
 The problem is batch work that floods a pool. Low-priority requests fill a prefill pool, and interactive requests wait behind them. Today the engine places such a request or refuses it. It cannot make it wait.
 
-This design changes four things that the crate states today. A spec reserves the block on a binding: here a section at the top holds it, by name. Section 11 of [the design](design.md) reserves the block for a rate limit: here it gets a hold first, and [a limit comes beside the gateway's own](#where-a-rate-limit-fits). Its decision 6 lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band. The contract says a band is 0 without a scheduler: here a gateway with no scheduler states one.
+This design changes four things that the crate stated. Two are on main. A section at the top holds each admission by name, where a spec reserved the block on a binding. Section 11 of [the design](design.md) reserved that block for a rate limit: it now names the list `limits` in it, and [a limit comes beside the gateway's own](#where-a-rate-limit-fits).
+
+Two are still to come. Decision 6 of that design lets a gateway decide by itself when its controller is late: here that gateway places no request of a held band. The contract says a band is 0 without a scheduler: here a gateway with no scheduler states one.
 
 ## What the step does
 
@@ -37,11 +39,11 @@ flowchart TD
 |---|---|---|
 | The third answer | `Decision::Queue` carries a ticket and its longest wait. No built-in issues one, and a host that meets one refuses the request. | An issuer, the tickets' order and a ticket's turn. |
 | The wire | A decision can carry a queue ticket. A gateway can give a ticket up with `Released`. The controller files no ticket. | The controller's word that a turn has come, and the ticket on the ask that follows. |
-| The spec's block | `admission: { enabled }`, on a binding. The validator refuses `true`. | A section of names, a binding's word for one, and every other field. |
-| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one only where its priority scheduler is on. | An admission's word on the bands it holds. |
-| Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | A rule that a spec writes over one side's pool. |
-| The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. | Its use for a pool's room. |
-| Log-only | A `shadow` profile decides beside the live one and is only counted. | Such a mode for a hold. |
+| The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. A host that links the library runs one that is on, under `log-only`. | `enforce`. An admission that is on in an SMG gateway and in the standalone service: each refuses it. |
+| The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one only where its priority scheduler is on. | A band from an SMG gateway whose priority scheduler is off. |
+| Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | A line that reads a signal. The reports' feed under a controller, and in a host that does not spawn the engine's task. |
+| The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A line's `sent.` term reads it. | Nothing more. |
+| Log-only | A `shadow` profile decides beside the live one and is only counted. Under an admission's `log-only` a request is judged and counted, and none is held. | That mode in an SMG gateway and in the standalone service. A judged request's booking of its part. |
 | The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. | The rule for which one holds under the engine. |
 
 ## The class
@@ -71,8 +73,9 @@ Two places for the class were weighed:
 - **The sums.** A line's *use* is `used` summed over the pool's workers. Its *limit* is `(1 - headroom) * capacity`, summed the same way.
 - **Which workers.** A line counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto. Of these it counts the ones with a fresh value of every name it reads. `view.max_report_age_ms` says what fresh is.
 - **The engine's own sends.** A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet. The tally takes every send of the host, whichever profile decided it. So a line counts a request from its send on.
+- **A pick kept from its profile.** A sessions rule that says `rule_placed: untold` keeps its picks from every tally. So this build refuses such a rule beside an admission that is on.
 - **A request's part.** A request adds to a line what its send adds to the line's `sent.` terms: one request, and its prompt's tokens.
-- **Fitting.** A request *fits* a line that stays at or under its limit with that part. A part over a line's whole limit fits where the line stands at or under its `reopen` mark. A request fits where it fits every line.
+- **Fitting.** A request *fits* a line that stands under its limit and stays at or under it with that part. A part over the whole limit fits a line at or under its `reopen` mark, and under its limit. A request fits where it fits every line.
 - **A booking.** A request of a held band that passes, or takes its turn, books its part on every line at once. The booking ends when its send enters the tally, or when the request is given up. On a pair's decode line it ends at the decode's send.
 - **A line that only gates.** A line with no `sent.` term, as one on KV usage, opens and closes and sizes nothing. An admission needs at least one line with a `sent.` term.
 
@@ -80,15 +83,15 @@ Two places for the class were weighed:
 
 **Stale or missing reports close the gate, for the held bands alone.** A worker with no fresh value leaves both sums. A pool with no such worker has no room, so the held bands wait, up to their longest wait. The filter `has-room` is soft there and lets every worker stand: a line is not. No other request reads a line.
 
-**A lower mark opens the gate again.** A line is *crossed* from the moment its use reaches its limit. It clears when its use is at or under its `reopen` mark: `reopen` times the limit. No ticket gets a turn under a crossed line.
+**A lower mark opens the gate again.** A line is *crossed* from the moment its use reaches its limit. It clears when its use is at or under its `reopen` mark: `reopen` times the limit. An empty pool's crossing ends with its first counted worker instead: the line is then read against its limit. No ticket gets a turn under a crossed line.
 
 A lower mark needs no clock. A window of seconds would read one sample under a ten-second poll and a hundred under a stream. One spec would then act differently by host.
 
-**Who computes it, and when.** The engine keeps each line's use and limit for an admission and a model. It restates them at four events: a load report lands, a send is counted or ended, a worker joins or leaves, and a report grows stale. A report restates its own worker's part alone.
+**Who computes it, and when.** The engine keeps each line's use and limit for an admission and a model. It restates them at four events: a load report lands, a send is counted or ended, a worker joins or leaves, and a report grows stale. A report restates its own worker's part alone. A request judged while a restate writes reads the use and the limit that stood ahead of it, never one of each.
 
-Time has no event, so the engine's upkeep finds the stale reports. It runs once a second, and a gate can close that much late. Of the four events, only a send's count is on a request's road: one add a line, for a request of any band.
+Time has no event, so the engine's upkeep finds the stale reports. It runs once a second, and a gate can close that much late. Of the four events, only a send's count is on a request's road, for a request of any band. For each pool its worker stands in, it adds the request and its tokens to the worker's sums and to the pool's, behind one lookup of the worker.
 
-A request of a held band reads its model's latched flag first: whether some line is crossed or a ticket waits. Only with the gate open does it read each line's room: one number a line, four at most. No request walks a pool, and a request outside the held bands reads nothing.
+A request of a held band reads its model's latched flag first: whether some line is crossed or a ticket waits. Only with the gate open does it read each line's room: one number a line, four at most. A request that finds a line at its limit there does not fit it, and it sets the flag for the next. No request walks a pool, and a request outside the held bands reads nothing.
 
 **A line is no second count of the regime frame.** A controller already sums each model's workers for autoscalers: by zone, over every role, once a tick. A line reads one side's pool, by the names its spec picks, at each event and in any host. It starts from the workers that frame counts.
 
@@ -112,7 +115,7 @@ A spec lists its admissions at the top, by name, as it lists its profiles. A bin
 | `queue_timeout_ms` | The longest a ticket waits, from its request's first decision. | 1 to 3599999. | Required with a line |
 | `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required with a line |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required with a line |
-| `share` | The part of a line's room one host may use, where several hosts decide alone. | Above 0, at most 1. | 1 |
+| `share` | The part of a line's room one host may use, where several hosts decide alone. Main refuses a value under 1 on an admission that is on. | Above 0, at most 1. | 1 |
 | `limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's four words. | At most 4. | None |
 
 **An admission states `lines`, `limits` or both.** With no line it holds no request, and the hold's words stay out: `mode` and `priority` at their defaults, the last three unwritten. No build counts a limit yet: an admission that is on and states one is refused.
@@ -344,6 +347,7 @@ Three shed names become public constants among the names the engine keeps, as `b
 `mode: log-only` is the default of an admission that is on. The engine judges each request of a held band as under `enforce`, counts what it would have done, and places the request at once.
 
 - No ticket is issued and no request waits. So it runs in any host that states bands, one that cannot hold a request among them.
+- On main no request books its part: a part reaches a line at the request's send. Requests that arrive together are each judged against the same room, so `would-hold` reads low under a burst. The booking lands with the tickets and their turns.
 - The series of the next section read the same lines. An operator sets the lines on live traffic, then writes `mode: enforce`.
 - The count overstates a hold. Work that `enforce` would have held stays in the pool here, and keeps the lines crossed for longer.
 
@@ -393,7 +397,7 @@ Log lines come at an edge, and none at a request:
 | Held requests fill a gateway. | Each takes a connection, memory and a permit. `queue_size` bounds an admission's, and the start keeps their sum under the gateway's concurrency bound. |
 | Work that nobody marked floods the pool. | Not answered. A request with no band is in band 0, and the default does not hold it. |
 | A line is set too low or too high. | Log-only comes first. `line_use_ratio` shows where the pool stands against the line. |
-| One request is larger than a line's whole limit. | It fits at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait too. |
+| One request is larger than a line's whole limit. | It fits under the limit, at or under the `reopen` mark. So it waits for a quiet pool at the head of the order, and the tickets behind it wait. |
 | A request waits twice: for its turn, then for a prefill slot. | Each wait has its own bound. A line that closes before the slots fill keeps the second wait short. |
 | A long request that was just placed still runs when pressure rises. | By design: the step puts no placed request out. The wire's `Preempt` stays reserved. |
 | The controller is late, gone or replaced. | Only the controller places a held band. The gateway holds such a request and asks again. Other bands are placed as today. |
@@ -404,16 +408,38 @@ Log lines come at an edge, and none at a request:
 ## Cost
 
 - **With the engine off**, nothing: no engine is built.
-- **With no admission on**, no instruction more: that is the bar. The engine settles which models have a binding that names one when the spec is applied.
+- **With no admission on**, the bar is no instruction more. The engine settles which models have a binding that names one when the spec is applied.
+- **Main is over that bar.** Of the six `in_process` cells, `least_load` pays 3.0 instructions more a decision and `bucket` 6.0, by the placing call. The table under this list names every cell that pays, and a later change takes them back.
 - **Under a binding whose admission is on**, every request takes the engine's whole decision, as under a canary. A host that asks for one pick of a picker gets none for that model.
-- **A request outside the held bands** then pays one compare of its band. Its send adds its part to each line: one add a line.
-- **A request of a held band** reads its model's latched flag. With the gate open it also reads each line's room and books its part.
+- **A request outside the held bands** then pays one compare of its band. Its send adds its part to each pool its worker stands in: four adds a pool, behind one lookup of the worker.
+- **A request of a held band** reads its model's latched flag. With the gate open it also reads each line's room and books its part. On main it books nothing yet: [Log-only](#log-only) says what follows from that.
 - **The latch** lives beside the engine's value for the pool's worker lists. A load report restates one worker's part, on the task that follows the load channel. The upkeep takes stale workers out, once a second.
 - **The tally.** A line with a `sent.` term makes its side's profiles keep the tally. Under `least-load` it exists already. Elsewhere every send of such a profile writes one entry more.
 
+| Cell, with no admission in its spec | Instructions more a decision |
+|---|---|
+| `least_load` | 3.0 by the placing call. |
+| `bucket` | 6.0 by the placing call. |
+| `pair_passthrough`, `pair_random` | 15.0 each. |
+| `pair_power_of_two` | 21.5 at 8 workers, 23.2 at 64. |
+| `pair_power_of_two_sessions` | 18.9 at 8 workers, 15.3 at 64. |
+| `pair_round_robin`, `pair_sessions` | 19.0 each. |
+| `pair_bucket` | 19.0 at 8 workers, 18.9 at 64. |
+| `pair_consistent_hashing_no_key` | 18.9 at 8 workers, 19.0 at 64. |
+| `pair_least_load` | 23.0. |
+| `pair_cache_aware` | 30.9 at 8 workers, 24.0 at 64. |
+| `least_load` under a labelled binding | 14.0 by the placing call, 10.0 by `decide_at`. |
+| `signal_cost` | 11.0 by the placing call, 6.0 by `decide_at`. |
+| `sent_cost` | 3.0 by the placing call. |
+| `cache_aware_held_credited` | At 8 workers, 8.0 by the placing call and 4.0 by `decide_at`. At 64, 13.6 by `decide_at`. |
+| `least_load` under a shadow or a canary | 3.0 by the placing call. |
+
+A pair cell is counted by the placing call. Each row was counted with Callgrind at 8 and 64 workers, for the change that landed the lines. That count is older than one test on the send of a placement that holds no lease. `cache_aware_held_credited` runs that test, so its row reads low by it.
+
 The cells to count, head against parent:
 
-- The `in_process` cells `round_robin`, `random`, `passthrough`, `power_of_two`, `least_load` and `bucket`, at 8 and 64 workers. A spec with no admission must cost no instruction more.
+- The `in_process` cells `round_robin`, `random`, `passthrough`, `power_of_two`, `least_load` and `bucket`, at 8 and 64 workers. A spec with no admission must cost no instruction more. Today the cells of the table under Cost pay more.
+- The cells of that table, with no admission: the pair twins, `least_load` under a labelled binding, a shadow or a canary, `signal_cost`, `sent_cost` and `cache_aware_held_credited`.
 - `pair_least_load` with an admission on: a band that is not held, and a held band with the gate open.
 - New cells for a ticket's issue and its turn, and `asked_answered` for a held band under a controller.
 - Pieces 3 and 5 of the build order change the gateway's routes. Each shows the gateway's decision bench with the option off, for every policy, as the design's fifth rule asks.
@@ -455,8 +481,8 @@ The cells to count, head against parent:
 
 Each piece lands alone. The crate comes first, log-only before enforce, and the wire late.
 
-1. **The section's shape.** The section, a binding's name for it, the fields, their checks and the schema. The validator still refuses an admission that is on. The block's doc comment says fairness today, and changes here, with the docs' lines that place the block on a binding.
-2. **The lines, log-only.** The engine keeps an admission's lines and counts what it would hold. `enforce` is still refused. The bench cells show what a spec with no admission pays.
+1. **The section's shape.** On main: pull request #9834. The section, a binding's name for it, the fields, their checks and the schema. It still refused an admission that is on. The block's doc comment and the docs' lines that placed the block on a binding changed there.
+2. **The lines, log-only.** A host that links the library keeps an admission's lines and counts what it would hold. An SMG gateway and the standalone service refuse one that is on until the next piece. `enforce` is still refused. The bench shows what a spec with no admission pays.
 3. **The gateway reads.** It states the band, shows the series and makes the start's refusals. An operator can now set lines on live traffic.
 4. **Enforce in a host's own process.** Tickets, the order, turns, the longest wait, the cap and the close, with the calls above.
 5. **The gateway holds.** Its routes keep a request on a ticket, answer a refusal and close the step at shutdown. Two roads are new there: a route reads a shed's reason, where today it reads `PolicyDeclined` alone, and its retry hint.

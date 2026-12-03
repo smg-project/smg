@@ -66,6 +66,8 @@ use crate::{
     Draw,
 };
 
+#[cfg(feature = "in-process")]
+pub(crate) mod admission;
 mod alone;
 mod binding_labels;
 mod builder;
@@ -6456,6 +6458,15 @@ pub struct Engine {
     /// any other list, a dispatch tells the tallies out of line, which is
     /// right for every list.
     one_whole_count: bool,
+    /// Whether one of the tallies credits a send's remainder, said where
+    /// [`Self::one_whole_count`] is: a dispatch told out of line reads it
+    /// in the place of a walk of the tallies.
+    credits_remainder: bool,
+    /// The admissions of the document that are on, with what the engine
+    /// keeps of their pressure lines ([`Self::admit`]): none under a
+    /// document that turns none on.
+    #[cfg(feature = "in-process")]
+    admitted: Option<Arc<admission::Admitted>>,
     /// Beside each profile, the place in `sent_credits` of the tally its
     /// stages read, where one asked for it at the build.
     #[cfg(feature = "in-process")]
@@ -6651,6 +6662,9 @@ pub(crate) const LABELS: u8 = 16;
 /// ([`Engine::decides_a_pairs_share`]): a host's placing call reads the word
 /// by one test before it asks a pair what its canary answered.
 pub(crate) const PAIR_CANARIES: u8 = 32;
+/// A binding of the generation names an admission that is on
+/// ([`Engine::admit`]).
+pub(crate) const ADMISSIONS: u8 = 64;
 
 /// Which of a profile's leading stages are ranks, read once when the engine
 /// is built: a stage that writes levels ([`ScoreSpread::Levels`]) and whose
@@ -8325,6 +8339,9 @@ impl Engine {
             takers,
             sent_credits: Vec::new(),
             one_whole_count: false,
+            credits_remainder: false,
+            #[cfg(feature = "in-process")]
+            admitted: None,
             #[cfg(feature = "in-process")]
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
@@ -8400,6 +8417,10 @@ impl Engine {
                 Some(stood) => credit.succeed(stood),
                 None => credit.copy_fullest(prior),
             }
+        }
+        #[cfg(feature = "in-process")]
+        if let (Some(own), Some(stood)) = (&self.admitted, &standing.admitted) {
+            own.succeed(stood);
         }
     }
 
@@ -9028,6 +9049,7 @@ impl Engine {
         !self.sent_credits.is_empty()
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
+            && self.seat_flags & ADMISSIONS == 0
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand
@@ -9035,10 +9057,13 @@ impl Engine {
     /// tally that counts every send whole. Called where the list is set:
     /// at the build, at a keep and for the engine that hears on.
     pub(crate) fn count_sends(&mut self) {
-        self.one_whole_count = matches!(
-            self.sent_credits.as_slice(),
-            [one] if !one.credits_remainder()
-        );
+        let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
+        self.credits_remainder = self.sent_credits.iter().any(credits);
+        // An admission's lines take each send behind the tallies, out of
+        // line with them.
+        self.one_whole_count = self.sent_credits.len() == 1
+            && !self.credits_remainder
+            && self.seat_flags & ADMISSIONS == 0;
     }
 
     /// `hears` with the dispatch a count of sends takes. A count takes a

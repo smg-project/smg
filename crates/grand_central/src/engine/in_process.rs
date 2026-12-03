@@ -51,6 +51,7 @@
 //! that read who holds a prompt, the record of the prefixes it sent
 //! ([`overlap`]).
 
+mod admitted;
 mod binding_labels;
 mod budget;
 mod by_canary;
@@ -405,6 +406,11 @@ pub(crate) struct PoolMembers {
     /// ([`Self::affinity`]): read at the list's first such decision, and by
     /// no other.
     affinity: PoolAffinity,
+    /// The model of the list's first request under a document that turns
+    /// an admission on, and that model's pressure lines where a binding of
+    /// it names one ([`Self::lines`]): a word for each pool of a plan the
+    /// list may stand in, since one list may be both of a pair's.
+    lines: [OnceLock<(Box<str>, admitted::LinesWord)>; 2],
 }
 
 /// A word every pick over a pool writes, on cache lines of its own: what
@@ -951,6 +957,7 @@ impl InProcess {
             labelled: OnceLock::new(),
             shadow: OnceLock::new(),
             affinity: PoolAffinity::default(),
+            lines: Default::default(),
         }
     }
 }
@@ -2084,11 +2091,6 @@ impl Loaded<'_, '_> {
                 let counted = || maker.session_counted_under();
                 let spec = &self.document.spec;
                 let lends = |shadow| maker.shadow_ring(spec, shadow);
-                // The engine's own call made the request (`late`): its
-                // decision is kept behind a placement, so the best rows of
-                // its trace are read under a document that keeps a sample
-                // or takes the issue, and under no other.
-                let unread = late.is_some() && !self.document.reads_best_rows();
                 let decided = pair::decided(
                     self,
                     &lists,
@@ -2101,7 +2103,12 @@ impl Loaded<'_, '_> {
                     sends_to,
                     counted,
                     &lends,
-                    unread,
+                    // The engine's own call made the request (`late`): its
+                    // decision is kept behind a placement, so the best rows
+                    // of its trace are read under a document that keeps a
+                    // sample or takes the issue, and under no other. The
+                    // call says by it whether the decision is its first ask.
+                    late,
                 );
                 *whole = Some((decided, later));
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
@@ -2232,7 +2239,7 @@ impl InProcess {
                         counted,
                         &lends,
                         // Its trace is its guard's, which may hand it out.
-                        false,
+                        None,
                     )
                 }
                 _ => single::issued(own, single::over_none(own, &request), &request, now),
@@ -2283,6 +2290,7 @@ impl DecisionEngine for InProcess {
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
+        self.admitted_swept(now);
     }
 
     fn with_spec<R>(&self, read: impl FnOnce(&AppliedSpec) -> R) -> R {

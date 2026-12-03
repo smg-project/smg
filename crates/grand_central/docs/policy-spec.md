@@ -252,18 +252,22 @@ A host that loaded `team-scorer` runs the spec. See [Name a plugin in a spec](ex
 
 ## Admissions
 
-An *admission* is a hold, a list of rate limits, or both, and bindings name it. `admissions` lists up to 16 of them, each under a name written as a signal's name is. No build runs an admission yet. The validator checks each one's shape and refuses one that is on.
+An *admission* is a hold, a list of rate limits, or both, and bindings name it. `admissions` lists up to 16 of them, each under a name written as a signal's name is. The validator checks each one's shape. No build counts a limit yet: an admission that is on and states one is refused.
+
+One that is on under `log-only` runs in a host that links the library. The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`. It places the request at once. An SMG gateway and the standalone service still refuse one that is on. No build holds a request yet, so `enforce` is refused.
+
+A judged request books no part of a line yet: its part reaches the line at its send. So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst. [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
 
 | Field | What it holds | Default |
 |---|---|---|
-| `enabled` | The switch. `true` is refused: no build runs an admission yet. | `false` |
+| `enabled` | The switch. `true` needs a host that states each request's priority band. | `false` |
 | `mode` | `log-only` judges and counts. `enforce` also holds. | `log-only` |
 | `priority` | The priority bands the admission may hold, from `min` to `max`. Write one bound or both. | `{ max: -1 }` |
 | `lines` | The pressure lines of the hold, at most 4. With none, the admission holds no request. | None |
 | `queue_timeout_ms` | The longest a held request waits, from 1 to 3599999. | Required with a line |
 | `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required with a line |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required with a line |
-| `share` | The part of a line's room one host may use: above 0, at most 1. | `1` |
+| `share` | The part of a line's room one host may use: above 0, at most 1. A value under 1 is refused on an admission that is on. | `1` |
 | `limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A line reads one pool as the filter `has-room` reads one worker:
@@ -300,6 +304,20 @@ A limit is a budget for a minute:
 - An admission with no line keeps no order. A binding that names it counts as naming none in these three rules.
 - A spec with no admissions is unchanged, and so is its digest.
 
+An admission that is on is refused as not in this build in these cases:
+
+- Under a host that states no priority band. The example below shows that refusal.
+- Under a host whose catalog says `keying_by_binding`. An SMG gateway and the standalone service both say it, and each keeps the refusal until a gateway shows an admission's counts.
+- In a build without the `in-process` feature, which holds no engine over worker lists.
+- `mode: enforce`.
+- A `share` under 1.
+- A line that reads a signal, in `used` or as its `capacity`.
+- A binding of the `epd` plan that names it.
+- A binding that names it and lists `match.labels`.
+- Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`.
+- A spec where a binding's `sessions.rule_placed` is `untold`. No count takes the send of a pick that such a rule keeps from its profile, and an admission's lines count sends.
+- A limit in its `limits`. No build counts one yet.
+
 ```yaml
 apiVersion: smg.policy/v1
 view:
@@ -325,7 +343,7 @@ bindings:
 
 Here the spec lists one admission and its binding names it. The admission is off, so it changes no decision.
 
-The same admission switched on is refused. The stock stage catalog states no priority band, so it says so:
+The same admission switched on needs a host that states each request's priority band. The stock stage catalog states none, so it says so:
 
 <!-- refused -->
 ```yaml
@@ -378,7 +396,7 @@ bindings:
     admission: shared
 ```
 
-[The admission step](admission.md) is the hold's design, and [the rate limit](rate-limit.md) is the limit's. This section is the spec's shape of both.
+[The admission step](admission.md) is the hold's design, and this section is its first two pieces: the section's shape, and the lines under `log-only`. [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list.
 
 ## Bindings
 
@@ -716,7 +734,7 @@ A binding with no block says the defaults.
 - Under `pd-pair` and `epd` a rule's `sides` can name the one side of the pair it covers, `prefill` or `decode`. A side it leaves out is placed by its profile alone, and the rule reads, claims and writes no pin of that side's session.
 - Under `epd` it places no encode item.
 - A picker that places by session assignment runs on the pair's two sides of `epd`, and is refused on its encode side.
-- `rule_placed: untold` runs in every host: on a single request, and on each side of a pair by that side's own word.
+- `rule_placed: untold` runs in every host: on a single request, and on each side of a pair by that side's own word. The one case apart is a spec with an admission that is on: [Admissions](#admissions) lists that refusal.
 
 | `sessions` field | Default | Meaning |
 |---|---|---|
@@ -1199,7 +1217,9 @@ The validator checks each reserved field for shape and refuses its active use.
 | `canary.tenants` | Any value, under a host that states no tenant. | Tenant ids, each once. |
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
-| `admissions.NAME.enabled` | `true`. No build runs an admission yet. | See [Admissions](#admissions). |
+| `admissions.NAME.enabled` | `true`, under a host that states no band or says `keying_by_binding`. | See [Admissions](#admissions). |
+| `admissions.NAME.mode` | `enforce`. No build holds a request yet. | `log-only`. |
+| `admissions.NAME.share` | A value under 1, on an admission that is on. | Above 0, at most 1. |
 | `admissions.NAME.limits` | A limit of an admission that is on. No build counts a limit yet. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
 | `sessions.issue_session_id` | `true`. | |

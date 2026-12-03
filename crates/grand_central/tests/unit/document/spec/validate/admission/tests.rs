@@ -115,12 +115,18 @@ fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
     assert!(!holding(judged).admissions["held"].holds());
 }
 
-/// No build runs an admission yet: one that is on is refused as not in
-/// this build, behind every check of its shape. A host that states no
-/// priority band is told so at `enabled`, and a host that holds no
-/// request is told so at an `enforce`.
+/// An admission that is on asks two words of its host, behind every check
+/// of its shape. A host that states no priority band is told so at
+/// `enabled`, and a host that holds no request is told so at an `enforce`.
+/// Under a host that states bands the engine over worker lists runs
+/// `log-only`. A build without that engine runs no admission: one that is
+/// on is refused there as not in this build. A host that says
+/// `keying_by_binding` keeps that refusal under either build, word for
+/// word: the word stands in for a gateway and the standalone service,
+/// which both say it, and the piece that lets a gateway read an admission
+/// takes the stand-in out.
 #[test]
-fn an_admission_that_is_on_is_refused_by_name() {
+fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
     let on = |mode: &str| holding(admission(json!({ "enabled": true, "mode": mode })));
     let refused = |document: &PolicySpec, catalog: &StageRegistry| {
         let checked = document.validate_in(catalog, &[]);
@@ -138,8 +144,27 @@ fn an_admission_that_is_on_is_refused_by_name() {
     let bands = StageRegistry::builtin().stating_priorities();
     let told = lacks("admissions.held.mode", ENFORCE_WITH_NO_HOLD);
     assert_eq!(refused(&on("enforce"), &bands), told);
+    #[cfg(feature = "in-process")]
+    assert!(on("log-only").validate_in(&bands, &[]).is_ok());
+    #[cfg(not(feature = "in-process"))]
+    {
+        let told = lacks("admissions.held.enabled", ADMISSION_ON);
+        assert_eq!(refused(&on("log-only"), &bands), told);
+    }
+    // A host that says `keying_by_binding` is answered as before the
+    // engine ran an admission: `enforce` by what the host lacks, and then
+    // either mode by the one refusal of an admission that is on.
+    let keyed = || {
+        StageRegistry::builtin()
+            .stating_priorities()
+            .keying_by_binding()
+    };
+    let told = lacks("admissions.held.mode", ENFORCE_WITH_NO_HOLD);
+    assert_eq!(refused(&on("enforce"), &keyed()), told);
     let told = lacks("admissions.held.enabled", ADMISSION_ON);
-    assert_eq!(refused(&on("log-only"), &bands), told);
+    assert_eq!(refused(&on("log-only"), &keyed()), told);
+    #[cfg(feature = "in-process")]
+    assert_eq!(refused(&on("enforce"), &keyed().holding_requests()), told);
     // A fault of shape outranks what the build lacks.
     let misshapen = holding(admission(json!({ "enabled": true, "queue_size": 0 })));
     assert_eq!(
@@ -149,7 +174,8 @@ fn an_admission_that_is_on_is_refused_by_name() {
 }
 
 /// Under a host that states bands and holds requests, an admission in
-/// `enforce` meets this build's own lack alone.
+/// `enforce` meets this build's own lack alone: no engine holds a request
+/// yet.
 #[cfg(feature = "in-process")]
 #[test]
 fn an_admission_in_enforce_under_a_host_that_holds_is_not_in_this_build_yet() {
@@ -160,8 +186,8 @@ fn an_admission_in_enforce_under_a_host_that_holds_is_not_in_this_build_yet() {
     assert_eq!(
         on.validate_in(&holds, &[]).expect_err("refused"),
         SpecError::NotInBuild {
-            path: "admissions.held.enabled".to_owned(),
-            what: ADMISSION_ON,
+            path: "admissions.held.mode".to_owned(),
+            what: super::super::lines::ENFORCE,
         }
     );
 }
@@ -899,12 +925,13 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
 }
 
 /// The bindings of one admission that take requests of one model state
-/// the same `match.labels`: they read the same workers.
+/// the same `match.labels`: they read the same workers. The labels are a
+/// set, so the order they are listed in says nothing.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_bindings_of_one_admission_state_the_same_labels() {
     let catalog = StageRegistry::builtin().holding_labels();
-    let under = |later: &str| -> PolicySpec {
+    let under = |first: &[&str], later: &[&str]| -> PolicySpec {
         let written = json!({
             "apiVersion": "smg.policy/v1",
             "view": { "labels": ["tier", "zone"] },
@@ -912,18 +939,23 @@ fn the_bindings_of_one_admission_state_the_same_labels() {
             "admissions": { "held": least() },
             "bindings": [
                 {
-                    "match": { "model": "m", "prompt_tokens": { "max": 100 }, "labels": ["tier"] },
+                    "match": { "model": "m", "prompt_tokens": { "max": 100 }, "labels": first },
                     "profile": "p",
                     "admission": "held"
                 },
-                { "match": { "model": "m", "labels": [later] }, "profile": "p", "admission": "held" }
+                { "match": { "model": "m", "labels": later }, "profile": "p", "admission": "held" }
             ]
         });
         serde_json::from_value(written).expect("a well-formed document")
     };
-    assert!(under("tier").validate_in(&catalog, &[]).is_ok());
+    assert!(under(&["tier"], &["tier"])
+        .validate_in(&catalog, &[])
+        .is_ok());
+    assert!(under(&["tier", "zone"], &["zone", "tier"])
+        .validate_in(&catalog, &[])
+        .is_ok());
     assert_eq!(
-        under("zone")
+        under(&["tier"], &["zone"])
             .validate_in(&catalog, &[])
             .expect_err("refused"),
         SpecError::NotAlikeInBuild {

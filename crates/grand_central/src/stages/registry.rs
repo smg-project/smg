@@ -805,8 +805,9 @@ impl StageRegistry {
     /// hold, a held request would be refused where the document says that
     /// it waits. So the validator refuses an admission that is on in
     /// `enforce` by its `mode` under a catalog that does not say this. No
-    /// build takes an admission that is on yet: under this catalog too one
-    /// is refused, as not in this build, and the word changes no decision.
+    /// build holds a request yet: under this catalog too an admission in
+    /// `enforce` is refused, as not in this build, and the word changes no
+    /// decision.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn holding_requests(mut self) -> Self {

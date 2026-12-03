@@ -2955,6 +2955,13 @@ pub(super) struct Call {
     whole: OnceCell<Option<PromptHashes>>,
     /// The asks of the call that took no target.
     spent: usize,
+    /// Whether the call has asked again ([`Self::again`]). An ask behind
+    /// the first decides the same request, and a request is judged
+    /// against its admission once a call ([`first_ask`]). The word is no
+    /// count of the call's asks ([`Self::spent`]): a request that names
+    /// its worker spends them ahead of its one decision ([`target`]), and
+    /// is judged at that one.
+    later: bool,
     /// Whether the call's first ask may be named fewer targets than four:
     /// written by that ask's request, where a ring's walk is named its
     /// first target alone and where a rank may leave rows in front, down
@@ -3021,6 +3028,22 @@ pub(super) struct Call {
     /// is counted from it ([`Call::left`]). `None` for a request that
     /// states no budget: no clock is read for its budget.
     began: Option<Instant>,
+}
+
+/// Whether the decision of `late` is its call's first ask, or a decision
+/// a host asks by itself: the one a request is judged against its
+/// admission at. `late` is the request as the engine's own call made it,
+/// which names its call, and the call says where it asks again
+/// ([`Call::later`]), off the road of a first ask. A single's decision
+/// and a pair's are each handed that request. A host's own maker hands
+/// none: its decision is judged.
+///
+/// The word is the call's own, and no thread's. A stage may place a
+/// request, or ask a decision, from inside a decision of its thread:
+/// that request is judged at the first ask of its own call, inside
+/// another call's later ask too.
+pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
+    !late.is_some_and(|made| made.of_call.is_some_and(|call| call.later))
 }
 
 impl Call {
@@ -3097,6 +3120,7 @@ impl Call {
         }
         self.spent += 1;
         if self.spent < ASKS + usize::from(self.alone.get()) {
+            self.later = true;
             ask(self)
         } else {
             Err(Unplaced::NoWorkers)
