@@ -42,8 +42,8 @@ use crate::{
         proto::{
             busy, controller_frame, decide_answer, decision, gateway_frame, gateway_veto, released,
             Busy, ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
-            GatewayFrame, GatewayVeto, HelloPage, Lease, LeaseAssertion, Released, Side, SpecAck,
-            SpecPush, VetoAssertion, WatchWorkersRequest, Welcome,
+            GatewayFrame, GatewayVeto, HelloPage, Lease, LeaseAssertion, Pin, Released, Side,
+            SpecAck, SpecPush, VetoAssertion, WatchWorkersRequest, Welcome,
         },
         protocol::{
             frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
@@ -92,6 +92,15 @@ const WINDOW_GRAIN: Duration = Duration::from_millis(2);
 const VETO_KINDS: [gateway_veto::Kind; 2] =
     [gateway_veto::Kind::Breaker, gateway_veto::Kind::Liveness];
 
+/// The pins one page lists at most. A pin takes 32 bytes of a page at its
+/// longest as encoded: two fixed numbers, two short ones, no model, and
+/// its entry's tag and length.
+const PAGE_PINS: usize = 1_024;
+
+/// The keys one generation of the link's pins holds at most ([`Pins`]):
+/// its two generations hold what a hello counts.
+const PIN_GENERATION: usize = HELLO_LEASES as usize / 2;
+
 /// A stream's clean end, as the message of the `OK` status the link keeps
 /// of it ([`Link::ended`]).
 const SESSION_ENDED: &str = "the session ended";
@@ -120,8 +129,14 @@ const DECIDE_ENDED: &str = "the decide stream ended";
 /// from the answer its asker took to the report of the lease's end. A
 /// hello to a controller that reads pages counts them, and its pages list
 /// them ([`Link::redial`]): a controller that took the lead holds none of
-/// them otherwise. A pair's lease, an encode request's and a session's
-/// pin are in no page yet.
+/// them otherwise.
+///
+/// The link keeps a session's pin too: the worker each keyed single
+/// request was last sent to, and when, for the keys it sent last.
+/// The pages list them behind the leases, so a controller that
+/// took the lead places the session's next request where its last one
+/// went. A pair's lease, an encode request's and a pair's pin are in no
+/// page yet.
 #[derive(Clone, Debug)]
 pub struct Link {
     shared: Arc<Shared>,
@@ -825,12 +840,86 @@ struct State {
     // was reported of leaves at a hello too, once its controller can file
     // nothing of it.
     leases: FxHashMap<u64, Held>,
+    // Where each keyed single was sent last, by its session key: what a
+    // hello's pages list of pins.
+    pins: Pins,
     // Whether the hello made last sent pages: the hello of the session
     // seated last, made under its dial's turn.
     paged: bool,
     // A controller refused the pages of the hello before, by name: the
     // next hello sends none. The welcome after it clears the word.
     unpaged: bool,
+}
+
+/// Where a keyed single request was sent last: the worker and the rank its
+/// `Dispatched` named, and the instant of that report.
+#[derive(Clone, Copy, Debug)]
+struct Pinned {
+    worker: u64,
+    rank: u32,
+    at: Instant,
+}
+
+/// The session pins a link lists: for each session key, where its last
+/// single request was sent ([`Pinned`]). The pin follows the dispatch, as
+/// a controller's own table does, and it stays behind the request's end:
+/// a page lists a session that idles.
+///
+/// The keys stand in two generations. A dispatch writes the younger one.
+/// Once that holds [`PIN_GENERATION`] keys and a key outside it is sent,
+/// it becomes the older one, and the keys of the older one before it
+/// leave: those no request was sent of while a whole generation of other
+/// keys was. So the two hold 65,536 keys at the most, what a hello counts.
+///
+/// A dispatch pays one write of a map. At most one dispatch in 32,768
+/// turns the generations, and that one pays two more things under the
+/// same lock: a map of a generation's size is made, and the older
+/// generation is freed whole. No pass walks the table.
+///
+/// The link applies no idle time of its own. It lists a key however long
+/// the session idled, and the controller restores none past its rules'
+/// idle time.
+///
+/// The pins stand in the link's state, under the lock a report takes
+/// already, and leave with the link.
+#[derive(Debug, Default)]
+struct Pins {
+    young: FxHashMap<u64, Pinned>,
+    old: FxHashMap<u64, Pinned>,
+}
+
+impl Pins {
+    /// A single request of the session `key` was sent to `to` at `now`.
+    fn sent(&mut self, key: u64, to: (u64, u32), now: Instant) {
+        if self.young.len() >= PIN_GENERATION && !self.young.contains_key(&key) {
+            let next = FxHashMap::with_capacity_and_hasher(PIN_GENERATION, Default::default());
+            self.old = mem::replace(&mut self.young, next);
+        }
+        let (worker, rank) = to;
+        let pinned = Pinned {
+            worker,
+            rank,
+            at: now,
+        };
+        self.young.insert(key, pinned);
+    }
+
+    /// What a hello's pages say of the pins at `now`: each key once, by
+    /// its newest dispatch, with the time since it. The model is stated
+    /// empty: a session's key holds its model already.
+    fn listed(&self, now: Instant) -> Vec<Pin> {
+        let older = self.old.iter();
+        let older = older.filter(|(key, _)| !self.young.contains_key(*key));
+        let said = |(key, pinned): (&u64, &Pinned)| Pin {
+            key: *key,
+            worker_id: pinned.worker,
+            dp_rank: pinned.rank,
+            idle_ms: u32::try_from(now.saturating_duration_since(pinned.at).as_millis())
+                .unwrap_or(u32::MAX),
+            model: String::new(),
+        };
+        self.young.iter().chain(older).map(said).collect()
+    }
 }
 
 /// A single's lease the link holds for its host: what a page says of it.
@@ -983,9 +1072,10 @@ impl State {
     /// one. A line at its bound drops its oldest report for it. No report
     /// is dropped by its age: only the controller knows whether it still
     /// holds the report's lease. A dropped end takes its lease out of the
-    /// table, so the next hello omits it. Where that hello lists another
-    /// lease its controller frees the omitted one. A hello that lists
-    /// none sends no page, and its controller frees nothing by it.
+    /// table, so the next hello omits it. Where that hello sends a page,
+    /// for another lease or for a pin, its controller frees the omitted
+    /// one. A hello that lists no lease and no pin sends no page, and its
+    /// controller frees nothing by it.
     fn wait(&mut self, frame: gateway_frame::Frame) {
         if self.line.len() == LINE {
             let dropped = self.line.pop_front();
@@ -1030,29 +1120,32 @@ impl State {
         self.unpaged |= self.paged && named;
     }
 
-    /// The leases the hello made at `now` lists, where its controller
-    /// reads pages: `offered` is the newest protocol version the `Leader`
-    /// answer of its replica offers. A lease its controller can file
-    /// nothing of leaves the table first ([`Held::lapsed`]). The table is
-    /// pruned here alone: such an entry stays until the first hello past
-    /// that age, however long the session between stands. None is listed
-    /// where the controller reads none, where one refused the pages of
-    /// the hello before, and where the table holds more than a hello
-    /// counts: a list cut short would have the controller free the leases
-    /// it left out.
-    fn listed(&mut self, offered: u32, now: Instant) -> Vec<Held> {
+    /// The leases and the pins the hello made at `now` lists, where its
+    /// controller reads pages: `offered` is the newest protocol version
+    /// the `Leader` answer of its replica offers. A lease its controller
+    /// can file nothing of leaves the table first ([`Held::lapsed`]). The
+    /// table is pruned here alone: such an entry stays until the first
+    /// hello past that age, however long the session between stands.
+    ///
+    /// Nothing is listed where the controller reads no page, where one
+    /// refused the pages of the hello before, and where the table holds
+    /// more leases than a hello counts: a list cut short would have the
+    /// controller free the leases it left out, and so would pages that
+    /// list pins alone.
+    fn listed(&mut self, offered: u32, now: Instant) -> (Vec<Held>, Vec<Pin>) {
         self.leases.retain(|_, held| !held.lapsed(now));
         let held = u32::try_from(self.leases.len()).unwrap_or(u32::MAX);
         let read = offered >= PAGED_FROM && !self.unpaged;
         if read && held > HELLO_LEASES {
             warn!(held, "a hello lists no lease: the link holds too many");
         }
-        self.paged = read && (1..=HELLO_LEASES).contains(&held);
-        if self.paged {
-            self.leases.values().cloned().collect()
-        } else {
-            Vec::new()
+        let (mut leases, mut pins) = (Vec::new(), Vec::new());
+        if read && held <= HELLO_LEASES {
+            leases = self.leases.values().cloned().collect();
+            pins = self.pins.listed(now);
         }
+        self.paged = !(leases.is_empty() && pins.is_empty());
+        (leases, pins)
     }
 }
 
@@ -1189,6 +1282,7 @@ impl Shared {
                 vetoes: FxHashMap::default(),
                 unanswered: Unanswered::default(),
                 leases: FxHashMap::default(),
+                pins: Pins::default(),
                 paged: false,
                 unpaged: false,
             }),
@@ -1375,14 +1469,18 @@ impl Shared {
     ///
     /// Where the session's controller reads pages ([`State::listed`]) the
     /// hello counts the leases the link holds, and the pages list them:
-    /// [`PAGE_LEASES`] a page at most and a frame's bound as encoded, the
-    /// last page saying so. The table is copied under the lock, and the
-    /// frames are made outside it. A lease is listed dispatched where its
-    /// `Dispatched` was reported, on the worker that report named, and
-    /// waiting on the first target of its pick otherwise. No pin is listed.
+    /// [`PAGE_LEASES`] a page at most and a frame's bound as encoded. The
+    /// table is copied under the lock, and the frames are made outside it.
+    /// A lease is listed dispatched where its `Dispatched` was reported, on
+    /// the worker that report named, and waiting on the first target of
+    /// its pick otherwise.
+    ///
+    /// The hello counts the link's pins too ([`Pins`]), and pages of their
+    /// own list them behind the leases, [`PAGE_PINS`] a page at most. The
+    /// last page of all says so.
     fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes, held) = {
+        let (generation, vetoes, (held, pins)) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -1399,9 +1497,9 @@ impl Shared {
         let mut first = hello(gateway_id, floor, generation, vetoes);
         if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
             said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+            said.pin_count = u32::try_from(pins.len()).unwrap_or(u32::MAX);
         }
-        let mut seq = first.seq;
-        let mut frames = vec![first];
+        let mut pages = Vec::new();
         let (mut page, mut size) = (HelloPage::default(), 0);
         for (at, lease) in held.iter().enumerate() {
             let said = lease.asserted(now);
@@ -1409,15 +1507,27 @@ impl Shared {
             // An entry of the page's list, with its tag and its length.
             size += 1 + length_delimiter_len(body) + body;
             page.leases.push(said);
-            let last = at + 1 == held.len();
             // The page leaves where one entry more could pass a bound.
-            if last || page.leases.len() == PAGE_LEASES || size + ENTRY_MAX > MAX_FRAME {
-                page.last = last;
-                seq += 1;
-                let page = gateway_frame::Frame::HelloPage(mem::take(&mut page));
-                frames.push(numbered(seq, floor, page));
+            let whole = page.leases.len() == PAGE_LEASES || size + ENTRY_MAX > MAX_FRAME;
+            if whole || at + 1 == held.len() {
+                pages.push(mem::take(&mut page));
                 size = 0;
             }
+        }
+        for listed in pins.chunks(PAGE_PINS) {
+            pages.push(HelloPage {
+                pins: listed.to_vec(),
+                ..HelloPage::default()
+            });
+        }
+        if let Some(last) = pages.last_mut() {
+            last.last = true;
+        }
+        let mut seq = first.seq;
+        let mut frames = vec![first];
+        for page in pages {
+            seq += 1;
+            frames.push(numbered(seq, floor, gateway_frame::Frame::HelloPage(page)));
         }
         frames
     }
@@ -1551,15 +1661,21 @@ impl Shared {
     /// Queues `frame`, and keeps the table of the leases a hello lists by
     /// it. A dispatch marks its lease with the target it names, in a queue
     /// or in the line: the request was sent, whenever the controller hears
-    /// of it. An end takes its lease out of the table where a session's
-    /// queue takes the report: one that waits in the line stays listed, so
-    /// the next session's controller holds the lease when its end comes.
+    /// of it. Where the lease states a session key, that target is the
+    /// key's pin from here on ([`Pins::sent`]). An end takes its lease out
+    /// of the table where a session's queue takes the report: one that
+    /// waits in the line stays listed, so the next session's controller
+    /// holds the lease when its end comes.
     fn report(&self, frame: gateway_frame::Frame) {
         let mut state = self.state.lock();
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
-            if let Some(held) = state.leases.get_mut(&sent.lease_id) {
-                let named = held.target(sent.target_index).map(|_| sent.target_index);
-                held.sent = named.or(held.sent);
+            let named = state.leases.get_mut(&sent.lease_id).and_then(|held| {
+                let target = held.target(sent.target_index)?;
+                held.sent = Some(sent.target_index);
+                Some((held.lease.session_key, target))
+            });
+            if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
+                state.pins.sent(key, target, Instant::now());
             }
         }
         let lease = ended(&frame);

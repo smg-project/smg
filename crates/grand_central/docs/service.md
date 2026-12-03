@@ -411,7 +411,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A `SpecAck` ends nothing. The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
 - A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`. The controller restores the single leases they list, and `Welcome.leases_restored` counts them.
 - It restores the session pins they list behind the leases, and `Welcome.pins_restored` counts them. Nothing of a pair is restored. [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
-- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3. It lists no pin yet.
+- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3. It lists its sessions' pins behind them: where each keyed single request was last sent.
 
 **`Decide`.**
 

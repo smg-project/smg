@@ -260,15 +260,19 @@ A leader keeps its leases in memory, and no standby follows them. A replica that
 - Its link keeps each single request's lease, from the answer the request took until the report of the lease's end leaves the link. Each `Hello` to a replica whose `Leader` answer offers protocol 3 counts them, and its pages list them.
 - A lease whose dispatch the gateway reported is listed as dispatched, on the worker that report named. Any other is listed as waiting, on the first target of its pick.
 - A lease whose end still waits for a session stays listed. Its controller holds it when the report comes behind the `Welcome`.
-- A link that holds no such lease sends no page, so its controller releases nothing. A link that holds more than 65,536 lists none. A lease no dispatch was reported of leaves the list 120 seconds past its dispatch deadline.
+- A link that holds no such lease and no pin sends no page, so its controller releases nothing. A link that holds more than 65,536 leases lists none, and no pin. A lease no dispatch was reported of leaves the list 120 seconds past its dispatch deadline.
 - A controller that refuses the pages names the page: `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin `HelloPage`. One that reads no page says so behind its `Welcome`. The next `Hello` then sends no page, and the one after it pages again.
 - A replica that answers that it does not lead changes nothing here. Neither does a refusal behind the pages that names none, nor a dial that reads no `Welcome` in time. The next `Hello` pages again, and a lease the first one restored stays on file.
 - A session can lose a lease's `Dispatched` frame. Its controller then holds the lease as waiting, and the next page turns it: the lease is listed as dispatched.
 - A lease listed as waiting can then be sent to another target of its pick. A leader that did not issue the lease files nothing for that `Dispatched` frame.
+- Its link keeps a pin for each session key: the worker and rank the key's last single request was dispatched to, and when. The pin stays behind the request's end, and pages of their own list the pins behind the leases.
+- The link keeps at least the 32,768 keys it sent last, and 65,536 at the most. It applies no idle time: it lists a key however long the session idled, and the controller restores none past its rules' idle time.
+- Pages that list a pin and no lease have the controller release every dispatched single of the gateway it has on file: the link holds none.
 
 **What is not restored yet.**
 
-- A session's pin where its gateway lists none, and no build lists a pin yet. Behind a change of leader such a session is placed anew at its next request.
+- A session's pin where its gateway lists none: a key its link no longer keeps. Behind a change of leader such a session is placed anew at its next request.
+- The worker a gateway's own engine chose. Such a request writes no pin: the link lists the pin of the key's last request its controller placed, where there was one.
 - A pair's pin. The pages list a single request's alone.
 - A pair's two sides, a chosen decode side, an encode request's lease and a lease the gateway's own engine minted. The link lists none of them.
 
