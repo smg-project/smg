@@ -3145,7 +3145,13 @@ impl NativeEncoder {
     /// pays the cut, the Vec per unit and the join for nothing: 5 % of the
     /// cycles and 140 allocations per encode of 2 MB on one core, measured.
     pub(crate) fn worth_the_pool(text: &str) -> bool {
-        text.len() >= PARALLEL_MIN_BYTES && rayon::current_num_threads() > 1
+        Self::worth_the_pool_len(text.len())
+    }
+
+    /// [`Self::worth_the_pool`] for a text of `len` bytes: for a caller that
+    /// adds up the lengths of pieces that do not stand side by side.
+    pub(crate) fn worth_the_pool_len(len: usize) -> bool {
+        len >= PARALLEL_MIN_BYTES && rayon::current_num_threads() > 1
     }
 
     /// The ids of `text` with no added token cut out of it and no frame:

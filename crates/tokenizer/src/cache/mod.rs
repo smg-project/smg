@@ -29,8 +29,8 @@ use anyhow::Result;
 pub use fingerprint::TokenizerFingerprint;
 use l0::L0Lookup;
 pub use l0::{CacheStats, L0Cache};
+use l1::{Deeper, PrefixLookup, SpecialTokenBoundaries, SpecialTokenFrame};
 pub use l1::{L1Cache, L1CacheStats};
-use l1::{PrefixLookup, SpecialTokenBoundaries, SpecialTokenFrame};
 use rayon::prelude::*;
 
 use crate::{
@@ -270,7 +270,8 @@ impl Encoder for CachedTokenizer {
                     Encoding::Plain(tokens)
                 };
                 match l1.lookup_with_seeds(input, &self.special_tokens, add_special_tokens) {
-                    PrefixLookup::Hit(prefix_tokens, hit, deeper) if hit.end < input.len() => {
+                    PrefixLookup::Hit(prefix_tokens, seeds, at) if seeds[at].end < input.len() => {
+                        let (hit, behind) = (seeds[at], &seeds[at + 1..]);
                         // The suffix is encoded after the boundary's token (never as segment 0)
                         // straight into the result: one allocation, one copy of the prefix.
                         // Two boundaries deeper than the match are cached on the way, as the
@@ -291,6 +292,43 @@ impl Encoder for CachedTokenizer {
                         let mut tokens = buffer(&prefix_tokens, hit.end);
                         let mut from = hit;
                         let mut spliced = Ok(());
+                        // Under the pool's rule the segments up to the deepest boundary
+                        // are encoded on the pool, as a miss encodes them, and the same
+                        // two prefixes are cached, their lengths those of the segments
+                        // joined. The calls below encode the one segment up to the next
+                        // boundary on one thread, in front of the call that takes the
+                        // pool: they stay where one segment holds nearly all of the text
+                        // behind the match. A segment that does not come back exact on
+                        // the pool leaves the buffer as it was, for the calls below.
+                        let pooled = match behind {
+                            [next, .., deepest]
+                                if L1Cache::segments_behind_a_match_take_the_pool(
+                                    input, hit.end, behind,
+                                ) =>
+                            {
+                                self.special_tokens
+                                    .segments_on_pool_into(
+                                        Some(&hit),
+                                        behind,
+                                        input,
+                                        inner,
+                                        &mut tokens,
+                                    )
+                                    .ok()
+                                    .and_then(|ends| ends.first().copied())
+                                    .map(|next_end| (next, next_end, deepest))
+                            }
+                            _ => None,
+                        };
+                        let deeper = match pooled {
+                            Some((next, next_end, deepest)) => {
+                                l1.insert_prefix_speculative(next.digest, &tokens[head..next_end]);
+                                l1.insert_prefix(deepest.digest, &tokens[head..]);
+                                from = *deepest;
+                                Deeper::default()
+                            }
+                            None => Deeper::of(behind),
+                        };
                         let learn = [(deeper.next, true), (deeper.deepest, false)];
                         for (seed, speculative) in learn
                             .into_iter()
@@ -1695,5 +1733,127 @@ mod tests {
         // One turn fewer: the plain encoder would not take the pool for the
         // text up to the deepest boundary, and no two segments meet.
         assert!(!segments_of_a_miss_meet(1, 200));
+    }
+
+    /// The fewest turns behind a match that a hit takes the pool for, on the
+    /// pool this is called on: beside the largest of their segments (a
+    /// turn's words with its closing token) the text is still one the plain
+    /// encoder takes the pool for.
+    fn fewest_turns_a_hit_takes_the_pool_for() -> usize {
+        let largest = POOL_TURN.len() - "<|im_start|>".len();
+        (1..)
+            .find(|&turns| {
+                native::NativeEncoder::worth_the_pool_len(POOL_TURN.len() * turns - largest)
+            })
+            .unwrap()
+    }
+
+    /// A request that matches the first turn an earlier request cached,
+    /// through the wrapper, on a pool of two threads, with the text of
+    /// `behind` (called on that pool) between the match and its last word:
+    /// whether two of its segments met inside the encoder, with the ids
+    /// checked against the uncached ones.
+    fn segments_behind_a_match_meet(behind: fn() -> String, patience: u64) -> bool {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let text = format!("{POOL_TURN}{}next", behind());
+            let meeting = Arc::new(MeetingTokenizer::new(std::time::Duration::from_millis(
+                patience,
+            )));
+            let cached = CachedTokenizer::new(meeting.clone(), l1_only_config());
+            cached.encode(&format!("{POOL_TURN}other"), false).unwrap();
+            let uncached = meeting.inner.encode(&text, false).unwrap();
+            meeting.arm();
+            let encoding = cached.encode(&text, false).unwrap();
+            assert_eq!(encoding.token_ids(), uncached.token_ids());
+            meeting.met()
+        })
+    }
+
+    #[test]
+    fn a_long_rest_behind_a_match_encodes_its_segments_on_the_pool() {
+        // Beside its largest segment, the text between the match and the
+        // deepest boundary is right where the plain encoder starts to take
+        // the pool: two of its segments are inside the encoder at once. One
+        // call after the other, the first would wait here in vain.
+        assert!(segments_behind_a_match_meet(
+            || POOL_TURN.repeat(fewest_turns_a_hit_takes_the_pool_for()),
+            30_000
+        ));
+    }
+
+    #[test]
+    fn a_rest_below_the_size_of_the_pool_is_encoded_one_call_after_the_other() {
+        // One turn fewer behind the match: beside its largest segment the
+        // text is below the size, and no two calls meet.
+        assert!(!segments_behind_a_match_meet(
+            || POOL_TURN.repeat(fewest_turns_a_hit_takes_the_pool_for() - 1),
+            200
+        ));
+    }
+
+    #[test]
+    fn a_rest_held_by_one_segment_is_encoded_one_call_after_the_other() {
+        // One long message behind the match, a little above the size the
+        // plain encoder takes the pool from: the pool has nothing to spread
+        // beside it, the calls of one thread encode it, and no two calls meet.
+        assert!(!segments_behind_a_match_meet(
+            || {
+                let words = "a turn of the conversation ".repeat(2 * fewest_turns_worth_the_pool());
+                format!("<|im_start|>{words}<|im_end|>")
+            },
+            200
+        ));
+    }
+
+    #[test]
+    fn a_hit_on_the_pool_caches_the_prefixes_a_hit_off_it_caches() {
+        let pool = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+        };
+        let (two, one) = (pool(2), pool(1));
+        let behind = POOL_TURN.repeat(two.install(fewest_turns_a_hit_takes_the_pool_for));
+        let text = format!("{POOL_TURN}{behind}next");
+        // The two boundaries a hit at the first turn caches: the one right
+        // behind the match (the second turn's opening token) and the deepest.
+        let next = POOL_TURN.len() + "<|im_start|>".len();
+        let deepest = text.len() - "next".len();
+        // What a lookup finds at each of the two after the hit, by a text
+        // that shares the request's boundaries up to there alone.
+        let cached_at = |pool: &rayon::ThreadPool| {
+            pool.install(|| {
+                let cached =
+                    CachedTokenizer::new(Arc::new(SplittingTokenizer::bos()), l1_only_config());
+                cached.encode(&format!("{POOL_TURN}other"), false).unwrap();
+                cached.encode(&text, false).unwrap();
+                [next, deepest].map(|end| {
+                    cached
+                        .l1
+                        .as_ref()
+                        .unwrap()
+                        .longest_prefix_match(
+                            &format!("{}other", &text[..end]),
+                            &["<|im_start|>", "<|im_end|>"],
+                            false,
+                        )
+                        .map(|(ids, matched)| (ids.to_vec(), matched))
+                })
+            })
+        };
+        // On a pool of one thread the segments behind the match are encoded
+        // by the calls one after the other; on a pool of two, on the pool.
+        let on_the_pool = cached_at(&two);
+        assert_eq!(on_the_pool, cached_at(&one));
+        let plain = SplittingTokenizer::bos();
+        for (found, end) in on_the_pool.into_iter().zip([next, deepest]) {
+            let ids = plain.encode(&text[..end], false).unwrap();
+            assert_eq!(found, Some((ids.token_ids().to_vec(), end)));
+        }
     }
 }
