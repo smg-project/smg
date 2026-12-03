@@ -1200,8 +1200,12 @@ pub struct SessionsSpec {
     #[serde(default = "default_inflight_cap")]
     #[schemars(range(min = 1))]
     pub inflight_cap: u16,
-    /// Issue a session id to a request that carries none (default false;
-    /// not in this build: set, it is refused by name).
+    /// Whether a request that brings no key is issued a session id
+    /// (default false). The id is the request's key. The request that
+    /// brings it back, in a header the binding reads its key from, follows
+    /// the pin. The word runs in a host that issues ids, and any other
+    /// refuses it. It is refused too where no header of the key takes an
+    /// id's 32 bytes.
     #[serde(default)]
     pub issue_session_id: bool,
     /// Which pin leads once both of a key's pins are routable (default

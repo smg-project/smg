@@ -204,11 +204,12 @@ pub struct InProcess {
     /// last ([`Self::in_force`]). Written behind the document where a new
     /// one is put in force ([`Self::apply`]).
     applied: AtomicU64,
-    /// Two words of the document in force, in one byte
-    /// ([`InForce::words`]): its pairing ([`Self::pairing`]) and whether it
-    /// keeps a sample ([`Self::keeps_sample`]). Written behind the number
-    /// where a document is put in force ([`Self::apply`]), and nowhere
-    /// else: a host reads either word by one load.
+    /// Three words of the document in force, in one byte
+    /// ([`InForce::words`]): its pairing ([`Self::pairing`]), whether it
+    /// keeps a sample ([`Self::keeps_sample`]) and whether a binding of it
+    /// issues a session id ([`Self::issues_session_ids`]). Written behind
+    /// the number where a document is put in force ([`Self::apply`]), and
+    /// nowhere else: a host reads each word by one load.
     words: AtomicU8,
     /// Held while a change of membership is told and while a new document
     /// is put in force ([`Self::apply`]), so no word is told to a document
@@ -897,6 +898,18 @@ impl InProcess {
     #[must_use]
     pub fn keeps_sample(&self) -> bool {
         document::samples_of(self.words.load(Ordering::Acquire))
+    }
+
+    /// Whether a binding of the document in force issues a session id: its
+    /// sessions rule says `issue_session_id`. One load, and the word turns
+    /// where [`Self::pairing`] turns. Under any other document no request
+    /// is asked an id: the value a host lends a request
+    /// ([`PlaceRequest::issued_session`](crate::engine::PlaceRequest::issued_session))
+    /// is read nowhere. A host that writes its own id onto a request for
+    /// the word alone asks it here first.
+    #[must_use]
+    pub fn issues_session_ids(&self) -> bool {
+        document::issues_of(self.words.load(Ordering::Acquire))
     }
 
     /// Whether some decision of one of `phases` places by a ring under the
