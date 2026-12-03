@@ -435,7 +435,8 @@ struct SelectionInputs<'a> {
     rid_key: Option<String>,
     /// The body's `rid` as the request states it: the placement is handed
     /// it. The routing snapshot keeps it for the retries where the sticky
-    /// key derives from it. Elsewhere no retry reads it and none is copied.
+    /// key derives from it, and for a pair's decode call under a controller
+    /// ([`Self::snapshot`]). Elsewhere no retry reads it and none is copied.
     rid: Option<&'a str>,
     /// Whether the routing snapshot keeps a copy of the text: always without
     /// token ids, and with them only for a policy that reads text next to
@@ -583,7 +584,14 @@ impl<'a> SelectionInputs<'a> {
     /// The selection inputs that survive the request drop, the token ids
     /// excepted (a retry reads them off the retained plan): retry attempts
     /// re-select from these.
-    fn snapshot(&self) -> RoutingSnapshot {
+    ///
+    /// The body's `rid` is kept where the sticky key derives from it, and
+    /// where `asked_again` says that the request's decode may be asked of
+    /// the gateway's controller behind its prefill
+    /// ([`WorkerSelectionStage::keeps_the_id_for_a_decode_call`]). That
+    /// call is made for a body that states a `rid` no key derives from,
+    /// and for no other request.
+    fn snapshot(&self, asked_again: impl FnOnce() -> bool) -> RoutingSnapshot {
         RoutingSnapshot {
             context_requirements: self.context_requirements,
             routing_text: self
@@ -592,7 +600,7 @@ impl<'a> SelectionInputs<'a> {
                 .flatten(),
             rid: self
                 .rid
-                .filter(|_| self.rid_key.is_some())
+                .filter(|_| self.rid_key.is_some() || asked_again())
                 .map(str::to_string),
             cache_namespace: self.cache_namespace,
             needs_vision: self.needs_vision,
@@ -652,7 +660,8 @@ impl WorkerSelectionStage {
             .policy_registry
             .sticky_key(inputs.headers, inputs.rid_key.as_deref())
             .map(str::to_string);
-        ctx.state.routing_snapshot = Some(inputs.snapshot());
+        ctx.state.routing_snapshot =
+            Some(inputs.snapshot(|| self.keeps_the_id_for_a_decode_call()));
 
         // The mode's pick runs here and not in a future of its own: the
         // regular mode awaits its controller's answer alone, where it asks.
@@ -1045,6 +1054,18 @@ impl WorkerSelectionStage {
                 }
             }
             WorkerSelectionMode::PrefillDecode | WorkerSelectionMode::EncodePrefillDecode => {
+                // A `rid` the snapshot kept for a decode's call alone
+                // ([`Self::keeps_the_id_for_a_decode_call`]) derives no key.
+                // A retry drops it: its placement states none of it, and
+                // neither does its decode's call, which reads this snapshot.
+                let rid_key = if ctx.routing.rid.is_none() {
+                    None
+                } else if let Some(key) = rid_key {
+                    Some(key)
+                } else {
+                    ctx.routing.rid = None;
+                    None
+                };
                 let pinned = |worker: &dyn Worker| media.accepts_refs(worker) && admits(worker);
                 let inputs = PlacementInputs {
                     text,
@@ -1111,15 +1132,135 @@ impl WorkerSelectionStage {
     }
 
     /// A pair's decode asked again behind its prefill's answer, for the
-    /// dispatch that sends one request's two sides one behind the other
-    /// ([`placement::decode_again`]). The stage states the request again
-    /// from what outlived it, as a retry's selection does, on the retained
-    /// plan's wire. `first` is the decode the dispatch holds, and `ahead`
-    /// its load guard.
+    /// dispatch that sends one request's two sides one behind the other:
+    /// the call of the gateway's own engine ([`placement::decode_again`]).
+    /// The stage states the request again ([`Self::decode_call`]). `first`
+    /// is the decode the dispatch holds, and `ahead` its load guard.
     ///
     /// The pair index as it stands now is read by the placement's own call,
     /// for a decode Grand Central placed and whose send was not said.
     /// A classic pair reads nothing here.
+    ///
+    /// Answers the guard to keep, and the decode the request moved to where
+    /// it moved, with its client and its gate's claim.
+    pub(crate) fn decode_again(
+        &self,
+        request: &RequestAgain<'_>,
+        first: &Placed,
+        ahead: WorkerLoadGuard,
+    ) -> (Option<MovedDecode>, WorkerLoadGuard) {
+        let ((moved, guard), brought) = self.decode_call(request, first, |call| {
+            placement::decode_again(
+                call.registry,
+                call.policies,
+                call.model_id,
+                call.pairs,
+                call.wire,
+                call.inputs,
+                first,
+                ahead,
+                request.claimed,
+            )
+        });
+        (moved_decode(moved, brought), guard)
+    }
+
+    /// Who decides a pair's decode asked again behind its prefill's answer
+    /// ([`placement::OwnPlacer::decider`]): the gateway's controller where
+    /// this is the pair stage and the gateway stands under one, else the
+    /// gateway's own engine. The dispatch reads it once, for a decode it
+    /// holds ahead of its send. The dispatch of a pair the classic policies
+    /// picked holds none, and reads nothing.
+    ///
+    /// The encode stage asks no controller for a decode again: a controller
+    /// is asked once for an encode request, and the stage keeps no id for a
+    /// decode's call ([`Self::keeps_the_id_for_a_decode_call`]). Its
+    /// dispatch makes the gateway's own engine's call
+    /// ([`Self::decode_again`]).
+    pub(crate) fn decode_decider(&self) -> placement::Decider {
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        if self.mode == WorkerSelectionMode::PrefillDecode {
+            own.decider(&self.policy_registry)
+        } else {
+            placement::Decider::Here(own)
+        }
+    }
+
+    /// Whether the routing snapshot keeps the body's `rid` for a pair's
+    /// decode call ([`Self::ask_decode`]): this is the pair stage, and its
+    /// gateway stands under a controller. The call's frame states the id
+    /// the pair's ask stated, and the body is gone where the call is made.
+    /// The encode stage asks for no decode again ([`Self::decode_decider`]),
+    /// and keeps nothing.
+    ///
+    /// The selection asks this for a body that states a `rid` no sticky key
+    /// derives from ([`SelectionInputs::snapshot`]). Such a request pays
+    /// the test of the stage's mode, and under the pair stage one read of
+    /// who decides. No other request pays for it.
+    fn keeps_the_id_for_a_decode_call(&self) -> bool {
+        self.mode == WorkerSelectionMode::PrefillDecode
+            && matches!(
+                self.pair_decider(None),
+                Some(placement::Decider::Controller(_))
+            )
+    }
+
+    /// The first half of a pair's decode asked of the gateway's controller
+    /// behind its prefill's answer ([`placement::Asking::ask_decode`]):
+    /// what the dispatch calls where the controller decides
+    /// ([`Self::decode_decider`]). The stage states the request again
+    /// ([`Self::decode_call`]), pinned to no wire. The frame so states no
+    /// runtime and no transport, as the pair's own ask states none
+    /// ([`Self::ask_pd_pair`]): the controller knows a worker's runtime by
+    /// its registration alone. The second half holds each decode the
+    /// answer names to the retained plan's wire.
+    ///
+    /// No rule of the stage is asked here: no gate is tried ahead of the
+    /// wait, and no claim crosses it. `None` for a decode that is owed no
+    /// call: the dispatch sends the decode it has.
+    pub(crate) fn ask_decode<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        request: &RequestAgain<'_>,
+        first: &Placed,
+    ) -> Option<placement::AskDecode<'k>> {
+        let (wait, _) = self.decode_call(request, first, |call| {
+            let call = placement::DecodeCall { wire: None, ..call };
+            asking.ask_decode(call, first)
+        });
+        wait
+    }
+
+    /// The second half ([`placement::Asking::decode_placed`]): places the
+    /// pair's decode by the controller's answer, behind the dispatch's wait
+    /// for it. The stage states the request again on the retained plan's
+    /// wire, and its rule is asked of each decode the answer names, best
+    /// first, as the gateway's own engine asks it ([`Self::decode_call`]).
+    /// An answer none of whose decodes holds is given up, and the first
+    /// decode is sent.
+    ///
+    /// Answers as [`Self::decode_again`] does.
+    pub(crate) fn decode_placed(
+        &self,
+        asking: &placement::Asking,
+        request: &RequestAgain<'_>,
+        first: &Placed,
+        ahead: WorkerLoadGuard,
+        asked: placement::AskedDecode<'_>,
+    ) -> (Option<MovedDecode>, WorkerLoadGuard) {
+        let ((moved, guard), brought) = self.decode_call(request, first, |call| {
+            asking.decode_placed(call, first, ahead, request.claimed, asked)
+        });
+        (moved_decode(moved, brought), guard)
+    }
+
+    /// A pair's decode call as this stage states it
+    /// ([`placement::DecodeCall`]), handed to `call`: one statement for the
+    /// call of the gateway's own engine ([`Self::decode_again`]) and for
+    /// both halves of a controller's ([`Self::ask_decode`],
+    /// [`Self::decode_placed`]). The request is stated again from what
+    /// outlived it, as a retry's selection does, on the retained plan's
+    /// wire. `first` is the decode the dispatch holds.
     ///
     /// The route's rule for a decode the request may move to: the request's
     /// ledger admits it, as at every selection; it takes the built request
@@ -1134,14 +1275,14 @@ impl WorkerSelectionStage {
     /// A claim tried for a decode the engine then passes over is given back
     /// at the next try, and at the call's end.
     ///
-    /// Answers the guard to keep, and the decode the request moved to where
-    /// it moved, with its client and its gate's claim.
-    pub(crate) fn decode_again(
+    /// Answers what `call` answered, and what the decode the rule last said
+    /// yes to brings with it ([`moved_decode`]).
+    fn decode_call<R>(
         &self,
         request: &RequestAgain<'_>,
         first: &Placed,
-        ahead: WorkerLoadGuard,
-    ) -> (Option<MovedDecode>, WorkerLoadGuard) {
+        call: impl FnOnce(placement::DecodeCall<'_>) -> R,
+    ) -> (R, Option<Brought>) {
         let model_id = request.model_id;
         // The index the placement reads, kept for the rule: the rule is
         // asked behind that read.
@@ -1212,33 +1353,15 @@ impl WorkerSelectionStage {
             candidate_filter: Some(&takes_the_request),
             tried: request.tried,
         };
-        let (moved, guard) = placement::decode_again(
-            &self.worker_registry,
-            &self.policy_registry,
+        let answer = call(placement::DecodeCall {
+            registry: &self.worker_registry,
+            policies: &self.policy_registry,
             model_id,
-            &pairs,
-            Some(request.wire),
+            pairs: &pairs,
+            wire: Some(request.wire),
             inputs,
-            first,
-            ahead,
-            request.claimed,
-        );
-        let brought = brought.into_inner();
-        let moved = moved.and_then(|decode| {
-            debug_assert!(
-                brought
-                    .as_ref()
-                    .is_some_and(|brought| Arc::ptr_eq(&brought.decode, decode.worker())),
-                "the rule's last yes was to the decode the engine took"
-            );
-            let Brought { client, claim, .. } = brought?;
-            Some(MovedDecode {
-                decode,
-                client,
-                claim,
-            })
         });
-        (moved, guard)
+        (answer, brought.into_inner())
     }
 
     /// Keep known grid-bearing decode identities on vision-capable workers:
@@ -1381,7 +1504,10 @@ impl WorkerSelectionStage {
     /// started no engine, which is under no controller, and for a pair
     /// pinned to a wire, which is asked of nobody: neither reads who
     /// decides. The registry's engine is read here once more than the
-    /// selection reads it: what a pair nobody is asked for pays.
+    /// selection reads it: what a pair nobody is asked for pays. The
+    /// snapshot's keep reads it once more, for a body that states a `rid`
+    /// no sticky key derives from
+    /// ([`Self::keeps_the_id_for_a_decode_call`]).
     #[inline(always)]
     fn pair_decider(&self, wire: Option<WireConstraint>) -> Option<placement::Decider> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
@@ -1627,8 +1753,9 @@ impl WorkerSelectionStage {
 
 /// What a dispatch hands the selection stage to state its request again,
 /// for a pair's decode asked again behind its prefill
-/// ([`WorkerSelectionStage::decode_again`]): what outlived the parsed
-/// request, as a retry's selection reads it.
+/// ([`WorkerSelectionStage::decode_again`], and under a controller the
+/// call's two halves): what outlived the parsed request, as a retry's
+/// selection reads it.
 pub(crate) struct RequestAgain<'a> {
     pub model_id: &'a str,
     pub routing: &'a RoutingSnapshot,
@@ -1656,12 +1783,32 @@ pub(crate) struct MovedDecode {
 }
 
 /// What the route's rule holds for a decode it said yes to, where the
-/// request would move to it ([`WorkerSelectionStage::decode_again`]): the
+/// request would move to it ([`WorkerSelectionStage::decode_call`]): the
 /// decode, its client and its gate's claim.
 struct Brought {
     decode: Arc<dyn Worker>,
     client: BackendClient,
     claim: Option<PdAdmissionGuard>,
+}
+
+/// The decode a call moved the request to, with what the route's rule
+/// brought for it: `moved` is the decode the call took, and `brought` what
+/// the rule's last yes holds. `None` where the call took no other decode
+/// than the first.
+fn moved_decode(moved: Option<Placed>, brought: Option<Brought>) -> Option<MovedDecode> {
+    let decode = moved?;
+    debug_assert!(
+        brought
+            .as_ref()
+            .is_some_and(|brought| Arc::ptr_eq(&brought.decode, decode.worker())),
+        "the rule's last yes was to the decode the call took"
+    );
+    let Brought { client, claim, .. } = brought?;
+    Some(MovedDecode {
+        decode,
+        client,
+        claim,
+    })
 }
 
 /// Whether `held` and `worker` name one worker object.
@@ -5703,8 +5850,8 @@ mod tests {
         use std::sync::mpsc;
 
         use smg_grand_central::{
-            document::PolicySpec,
-            engine::{Role, WireModes},
+            document::{DecodePick, PolicySpec},
+            engine::{Role, WireModes, WorkerId},
             service::controller::{Controller, Scope, State},
             store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
             worker_host::{Members, Objects},
@@ -5721,6 +5868,7 @@ mod tests {
                 AppContext,
             },
             middleware::TenantRequestMeta,
+            routers::grpc::context::LoadGuards,
             tenant::TenantKey,
         };
 
@@ -6703,6 +6851,591 @@ mod tests {
             let joined = tokio::task::spawn_blocking(move || serving.join());
             let ended = joined.await.expect("the join is waited for");
             ended.expect("the controller's thread ends");
+        }
+
+        /// A controller for a later decode's cases: bound, taking
+        /// identities as told, and holding the stock pair spec of two round
+        /// robins with two things of the cases' own. A pair's decode is
+        /// picked behind its prefill, so a pair states its later decode and
+        /// its decode stands chosen. And the engine keeps every decision an
+        /// id names. The file it read the spec from is answered with it.
+        async fn controller_picking_the_decode_later() -> (Controller, tempfile::NamedTempFile) {
+            let spec = PolicySpec::pair_presets("round_robin", "round_robin");
+            let mut spec = spec.expect("the pair presets");
+            spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+            spec.explain.sample = 1;
+            // The file's reader takes JSON as it takes YAML.
+            let written = serde_json::to_string(&spec).expect("the spec's text");
+            controller_holding(&written).await
+        }
+
+        /// Tells the controller a gRPC worker of `role` at `url` that serves
+        /// [`MODEL`], made ready there as a registration makes one, and
+        /// answers the id of the row it keeps of it. The row states no
+        /// engine kind and no wire number, as [`tell_over`]'s does.
+        fn tell_row(
+            holder: &Objects<Members>,
+            store: &Arc<MemoryStore>,
+            url: &str,
+            role: Role,
+        ) -> WorkerId {
+            let stated = WorkerFacts {
+                key: url.to_owned(),
+                engine: url.to_owned(),
+                incarnation: 1,
+                role,
+                models: vec![MODEL.to_owned()],
+                dp_size: 1,
+                wire_modes: WireModes::GRPC,
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            };
+            let id = holder
+                .upsert(store, stated, Registrant::Control)
+                .expect("the controller's store takes the row")
+                .id();
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder.connect_row(store, id, revision);
+            id
+        }
+
+        /// The controller's own count on its object of the worker `row`. A
+        /// side that is issued or dispatched books one there, a decode that
+        /// stands chosen books none, and a side's end or its release gives
+        /// the count back.
+        fn counted_on(holder: &Objects<Members>, row: WorkerId) -> usize {
+            let object = holder.object(row);
+            let object = object.expect("the controller holds the row's object");
+            let worker = holder.registry().get(&object);
+            worker.expect("the object stands").load()
+        }
+
+        /// Waits until the gateway's own engine holds its controller's spec
+        /// that picks the decode behind its prefill: the push has come.
+        async fn later_in_force(app: &AppContext) {
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            let later = || engine.spec().decode_pick() == DecodePick::AfterPrefill;
+            until("the controller's spec in force", later).await;
+        }
+
+        /// The gateway's side of its controller, as a pair's dispatch reads
+        /// it for a decode it asks again.
+        fn asking(stage: &WorkerSelectionStage) -> placement::Asking {
+            match stage.decode_decider() {
+                placement::Decider::Controller(asking) => asking,
+                placement::Decider::Here(_) => panic!("the gateway is under a controller"),
+            }
+        }
+
+        /// The retained plan's wire of a pair the gateway follows: the
+        /// followed prefill's own.
+        fn followed_wire(app: &AppContext) -> WireConstraint {
+            let pool = app
+                .worker_registry
+                .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
+            let followed = pool.iter().next().expect("the followed prefill");
+            grpc_wire(followed.metadata().spec.runtime_type)
+        }
+
+        /// What one turn of the pair stage leaves a dispatch: the selection,
+        /// the prefill's load ahead of its send, and the routing snapshot.
+        struct Turn {
+            workers: WorkerSelection,
+            prefill: PrefillAhead,
+            routing: RoutingSnapshot,
+        }
+
+        /// One turn of the pair stage for a generate request of [`MODEL`]
+        /// whose body states `rid`, where it states one.
+        async fn turn_of(
+            stage: &WorkerSelectionStage,
+            app: &AppContext,
+            rid: Option<&str>,
+        ) -> Turn {
+            let mut ctx = generate_ctx(app);
+            states_rid(&mut ctx, rid);
+            stage.execute(&mut ctx).await.expect("a pair for the model");
+            Turn {
+                workers: ctx.state.workers.take().expect("the selection"),
+                prefill: ctx
+                    .state
+                    .pd_prefill_guard
+                    .take()
+                    .expect("the prefill's load"),
+                routing: ctx.state.routing_snapshot.take().expect("the snapshot"),
+            }
+        }
+
+        /// Sets the `rid` the body of `ctx`'s generate request states.
+        fn states_rid(ctx: &mut RequestContext, rid: Option<&str>) {
+            let RequestType::Generate(request) = &mut ctx.input.request_type else {
+                panic!("a generate request");
+            };
+            Arc::make_mut(request).rid = rid.map(str::to_owned);
+        }
+
+        /// What a pair's dispatch states of its request again for its
+        /// decode's call, over what a turn left it.
+        fn request_again<'a>(
+            routing: &'a RoutingSnapshot,
+            ledger: &'a AttemptLedger,
+            wire: WireConstraint,
+        ) -> RequestAgain<'a> {
+            RequestAgain {
+                model_id: MODEL,
+                routing,
+                headers: None,
+                tokens: &[1, 2, 3],
+                wire,
+                tried: &[],
+                ledger,
+                claimed: false,
+            }
+        }
+
+        /// A gRPC pair's decode is asked of the gateway's controller behind
+        /// its prefill's answer, by the call's two halves. Under a spec that
+        /// picks the decode behind its prefill the controller's answer
+        /// comes under the prefill's lease alone, and the pair's decode
+        /// stands chosen. The prefill's send is said, and the call goes out
+        /// behind it on the one stream. The controller takes the call under
+        /// a dispatched prefill alone: it issues the decode's side by it,
+        /// and counts the request on the decode from the call on. So it
+        /// heard the prefill's dispatch first. It knows one decode and
+        /// names it again: the first decode stands through the second half
+        /// and its send, to the pair's end.
+        ///
+        /// The controller's rows state no runtime. It would shed a frame
+        /// that stated the retained plan's wire: the call's frame states
+        /// none.
+        ///
+        /// A selection whose answer came late is the gateway's own, and a
+        /// call that issued nothing leaves its decode as first decided:
+        /// both are passed over, and the next pair asked.
+        ///
+        /// The pair stage alone asks so. The encode stage of the same
+        /// gateway asks its own engine for a decode again.
+        #[tokio::test]
+        async fn a_grpc_pairs_later_decode_is_asked_of_its_controller() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8411", "grpc://127.0.0.1:8412"];
+            let (controller, _spec) = controller_picking_the_decode_later().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let rows = [
+                    tell_row(&holder, &store, PAIR[0], Role::Prefill),
+                    tell_row(&holder, &store, PAIR[1], Role::Decode),
+                ];
+                let app = gateway_following_a_pair(address, PAIR).await;
+                later_in_force(&app).await;
+                let stage = pair_stage_of(&app);
+                let asking = asking(&stage);
+                let encode_stage = WorkerSelectionStage::new(
+                    Arc::clone(&app.worker_registry),
+                    Arc::clone(&app.policy_registry),
+                    WorkerSelectionMode::EncodePrefillDecode,
+                    None,
+                );
+                let own = matches!(encode_stage.decode_decider(), placement::Decider::Here(_));
+                assert!(own, "the encode stage asks its own engine again");
+                let wire = followed_wire(&app);
+                let ledger = AttemptLedger::default();
+                // The controller's counts on the prefill and on the decode.
+                let read = || rows.map(|row| counted_on(&holder, row));
+
+                let kept = async {
+                    let mut placed = 0;
+                    while placed < 4 {
+                        until("the controller's counts to stand at none", || {
+                            read() == [0, 0]
+                        })
+                        .await;
+                        let Turn {
+                            workers,
+                            prefill,
+                            routing,
+                        } = turn_of(&stage, &app, None).await;
+                        let decode = workers.decode().expect("a pair's decode");
+                        assert_eq!(decode.url(), PAIR[1]);
+                        let _sent = prefill.sent();
+                        let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
+                        let request = request_again(&routing, &ledger, wire);
+                        let Some(wait) = stage.ask_decode(&asking, &request, decode) else {
+                            continue;
+                        };
+                        let asked = wait.await;
+                        if read() != [1, 1] {
+                            continue;
+                        }
+                        let mut moved = None;
+                        guards.map_decode(|ahead| {
+                            let (decode, guard) =
+                                stage.decode_placed(&asking, &request, decode, ahead, asked);
+                            moved = decode;
+                            guard
+                        });
+                        assert!(moved.is_none(), "the decode named again stands");
+                        assert_eq!(read(), [1, 1], "the answer placed keeps its issue");
+                        guards.map_decode(|ahead| decode.sent(ahead));
+                        assert_eq!(read(), [1, 1], "the decode's send books nothing more");
+                        placed += 1;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(20), kept)
+                    .await
+                    .expect("the controller names the pair's decode again");
+                until("the pairs' ends to leave the controller's counts", || {
+                    read() == [0, 0]
+                })
+                .await;
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// An answer none of whose decodes takes the built request is given
+        /// up. A controller's pair under a spec that picks the decode
+        /// behind its prefill, its prefill's send said: the first half of
+        /// the call is awaited, and the controller counts the request on
+        /// the decode it issued by it. The dispatch here states a wire that
+        /// forwards media references, which no decode of the pair takes.
+        /// So the second half takes no decode: the controller's count on
+        /// the decode is back at none, while its prefill stays booked. The
+        /// first decision's decode stands at the gateway.
+        #[tokio::test]
+        async fn a_decode_calls_answer_that_takes_no_built_request_is_given_up() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8417", "grpc://127.0.0.1:8418"];
+            let (controller, _spec) = controller_picking_the_decode_later().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let rows = [
+                    tell_row(&holder, &store, PAIR[0], Role::Prefill),
+                    tell_row(&holder, &store, PAIR[1], Role::Decode),
+                ];
+                let app = gateway_following_a_pair(address, PAIR).await;
+                later_in_force(&app).await;
+                let stage = pair_stage_of(&app);
+                let asking = asking(&stage);
+                let forwards_refs = WireConstraint {
+                    requires_media_refs: true,
+                    ..followed_wire(&app)
+                };
+                let ledger = AttemptLedger::default();
+                let read = || rows.map(|row| counted_on(&holder, row));
+
+                let released = async {
+                    loop {
+                        until("the controller's counts to stand at none", || {
+                            read() == [0, 0]
+                        })
+                        .await;
+                        let Turn {
+                            workers,
+                            prefill,
+                            routing,
+                        } = turn_of(&stage, &app, None).await;
+                        let decode = workers.decode().expect("a pair's decode");
+                        let _sent = prefill.sent();
+                        let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
+                        let request = request_again(&routing, &ledger, forwards_refs);
+                        let Some(wait) = stage.ask_decode(&asking, &request, decode) else {
+                            continue;
+                        };
+                        let asked = wait.await;
+                        if read() != [1, 1] {
+                            continue;
+                        }
+                        let mut moved = None;
+                        guards.map_decode(|ahead| {
+                            let (decode, guard) =
+                                stage.decode_placed(&asking, &request, decode, ahead, asked);
+                            moved = decode;
+                            guard
+                        });
+                        assert!(moved.is_none(), "the first decode stands");
+                        until("the release of what the answer issued", || read() == [1, 0]).await;
+                        break;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(20), released)
+                    .await
+                    .expect("the controller answers a decode call");
+                until("the pair let go to leave the controller's counts", || {
+                    read() == [0, 0]
+                })
+                .await;
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A request that leaves inside the wait for its controller's
+        /// answer leaves nothing behind. A controller's pair under a spec
+        /// that picks the decode behind its prefill, its prefill's send
+        /// said: the first half of the call is polled once, so its frame is
+        /// out, and dropped before its answer is read, as a dispatch is
+        /// dropped whose client went. The decode's guard, the prefill's
+        /// load and the pair's two answers go with it. The controller's
+        /// counts on the prefill and on the decode are back at none: it
+        /// heard the pair's ends, and what its late answer issued was given
+        /// back. The gateway's own counts on its two workers stand at none
+        /// too.
+        ///
+        /// A selection whose answer came late is the gateway's own: its
+        /// first half asks nothing and is ready at once. Such a pair is
+        /// passed over, and the next pair asked.
+        #[tokio::test]
+        async fn a_grpc_pair_that_leaves_inside_the_wait_leaves_nothing_at_its_controller() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8413", "grpc://127.0.0.1:8414"];
+            let (controller, _spec) = controller_picking_the_decode_later().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let rows = [
+                    tell_row(&holder, &store, PAIR[0], Role::Prefill),
+                    tell_row(&holder, &store, PAIR[1], Role::Decode),
+                ];
+                let app = gateway_following_a_pair(address, PAIR).await;
+                later_in_force(&app).await;
+                let stage = pair_stage_of(&app);
+                let asking = asking(&stage);
+                let wire = followed_wire(&app);
+                let ledger = AttemptLedger::default();
+                let read = || rows.map(|row| counted_on(&holder, row));
+                let own = PAIR.map(|url| {
+                    let own = app.worker_registry.get_by_url(url);
+                    own.expect("the gateway follows the worker")
+                });
+
+                let left = async {
+                    loop {
+                        until("the controller's counts to stand at none", || {
+                            read() == [0, 0]
+                        })
+                        .await;
+                        let Turn {
+                            workers,
+                            prefill,
+                            routing,
+                        } = turn_of(&stage, &app, None).await;
+                        let decode = workers.decode().expect("a pair's decode");
+                        let sent = prefill.sent();
+                        let guards = LoadGuards::behind_prefill(&workers, None, 1);
+                        let request = request_again(&routing, &ledger, wire);
+                        let Some(mut wait) = stage.ask_decode(&asking, &request, decode) else {
+                            continue;
+                        };
+                        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                        if Future::poll(wait.as_mut(), &mut context).is_ready() {
+                            continue;
+                        }
+                        // The client goes: the dispatch is dropped inside
+                        // the wait, with all it holds.
+                        drop(wait);
+                        drop((guards, sent));
+                        drop(workers);
+                        break;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(20), left)
+                    .await
+                    .expect("a pair of the controller's waits for its decode's answer");
+                until(
+                    "the pair's leaving to clear the controller's counts",
+                    || read() == [0, 0],
+                )
+                .await;
+                assert_eq!(own.each_ref().map(|worker| worker.load()), [0, 0]);
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The id a gRPC pair's decode call states, under a controller and
+        /// the gateway's default flags. The sticky override is off, so no
+        /// key derives of a body's `rid`.
+        ///
+        /// - The pair stage's snapshot keeps the body's `rid` all the same,
+        ///   and the decode's call states it, with no key: the id its
+        ///   pair's ask stated. The regular stage of the same gateway keeps
+        ///   none.
+        /// - A pair's retry states none of an id so kept, as it stated none
+        ///   before the keep. The gateway's own engine decides a retry, and
+        ///   files each decision it keeps under the id it is stated: a
+        ///   placement that states an id is filed under it, and the retry
+        ///   is filed under none. The retry drops the id from its snapshot,
+        ///   so its decode's call states none either.
+        /// - Once the controller is gone the same engine decides a first
+        ///   selection, and files it under the id its body states. Its
+        ///   decode's call states that id too: one request has one id. That
+        ///   pair's decode stands chosen, and its call goes the same road:
+        ///   the first half asks nothing and is ready at once, and the
+        ///   second half is the engine's own call, which keeps the first
+        ///   decode.
+        #[tokio::test]
+        async fn a_grpc_pairs_decode_call_states_the_id_its_pairs_ask_stated() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8415", "grpc://127.0.0.1:8416"];
+            const OWN_ID: &str = "conversation-1_t2";
+            const KEPT: &str = "conversation-2_t1";
+            const STATED: &str = "conversation-3_t1";
+            const ALONE: &str = "conversation-4_t1";
+            /// The id a decode's call states, and whether a key derives
+            /// from it.
+            fn id_stated(call: placement::DecodeCall<'_>) -> (Option<String>, bool) {
+                let inputs = call.inputs;
+                (inputs.rid.map(str::to_owned), inputs.rid_key.is_some())
+            }
+            let (controller, _spec) = controller_picking_the_decode_later().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_pair(&store, &holder, PAIR);
+                let app = gateway_following_a_pair(address, PAIR).await;
+                later_in_force(&app).await;
+                let engine = app.policy_registry.engine().expect("the engine runs");
+                let stage = pair_stage_of(&app);
+                let wire = followed_wire(&app);
+                let ledger = AttemptLedger::default();
+                let no_key = app.policy_registry.derive_rid_key(Some(OWN_ID)).is_none();
+                assert!(no_key, "the sticky override is off");
+
+                // The keep, and what the decode's call states of it.
+                let Turn {
+                    workers,
+                    prefill,
+                    routing,
+                } = turn_of(&stage, &app, Some(OWN_ID)).await;
+                assert_eq!(routing.rid.as_deref(), Some(OWN_ID));
+                let decode = workers.decode().expect("a pair's decode");
+                let request = request_again(&routing, &ledger, wire);
+                let (stated, _) = stage.decode_call(&request, decode, id_stated);
+                assert_eq!(stated, (Some(OWN_ID.to_owned()), false));
+                drop((prefill, workers));
+                let mut ctx = generate_ctx(&app);
+                states_rid(&mut ctx, Some(OWN_ID));
+                // No single worker stands: the turn is refused behind its
+                // snapshot's making.
+                let refused = stage_of(&app).execute(&mut ctx).await;
+                assert!(refused.is_err(), "the gateway follows a pair alone");
+                let kept = ctx.state.routing_snapshot.take().expect("the snapshot");
+                assert_eq!(kept.rid, None, "the regular stage keeps no id");
+
+                // A placement that states an id is filed under it, and a
+                // retry whose snapshot holds a kept id under none.
+                let states = PlacementInputs {
+                    rid: Some(STATED),
+                    ..PlacementInputs::default()
+                };
+                let demand = PairDemands::new(false, false);
+                let nothing = placement::Stated::nothing;
+                let placed = stage.placed_pd_pair(MODEL, states, Some(wire), None, demand, nothing);
+                drop(placed.expect("the gateway's own engine places the pair"));
+                assert!(engine.explained(STATED.as_bytes()).is_some());
+                let mut ctx = dispatch_ctx(MODEL, wire);
+                ctx.routing.rid = Some(KEPT.to_owned());
+                stage
+                    .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                    .await
+                    .expect("a pair for the retry");
+                assert!(
+                    engine.explained(KEPT.as_bytes()).is_none(),
+                    "a retry states none of an id kept for a decode's call"
+                );
+                assert_eq!(ctx.routing.rid, None, "the retry drops that id");
+                let retried = ctx.workers.as_ref().expect("the retry's pair");
+                let decode = retried.decode().expect("a pair's decode");
+                let request = request_again(&ctx.routing, &ledger, wire);
+                let (stated, _) = stage.decode_call(&request, decode, id_stated);
+                assert_eq!(stated, (None, false), "nor does its decode's call");
+                drop(ctx);
+
+                // The controller is gone: the gateway's own engine decides.
+                stop.send(()).expect("the controller still serves");
+                until("the session's end", || !link(&app).stands()).await;
+                let Turn {
+                    workers,
+                    prefill,
+                    routing,
+                } = turn_of(&stage, &app, Some(ALONE)).await;
+                assert_eq!(routing.rid.as_deref(), Some(ALONE));
+                assert!(engine.explained(ALONE.as_bytes()).is_some());
+                let decode = workers.decode().expect("a pair's decode");
+                assert!(decode.owed_behind_prefill(), "the decode stands chosen");
+                let _sent = prefill.sent();
+                let mut guards = LoadGuards::behind_prefill(&workers, None, 1);
+                let request = request_again(&routing, &ledger, wire);
+                let (stated, _) = stage.decode_call(&request, decode, id_stated);
+                let own = (Some(ALONE.to_owned()), false);
+                assert_eq!(stated, own, "its decode's call states that id too");
+                let asking = asking(&stage);
+                let wait = stage.ask_decode(&asking, &request, decode);
+                let mut wait = wait.expect("the decode stands chosen");
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                let asked = Future::poll(wait.as_mut(), &mut context);
+                let std::task::Poll::Ready(asked) = asked else {
+                    panic!("the first half of the engine's own pair asks nothing");
+                };
+                let mut moved = None;
+                guards.map_decode(|ahead| {
+                    let (decode, guard) =
+                        stage.decode_placed(&asking, &request, decode, ahead, asked);
+                    moved = decode;
+                    guard
+                });
+                assert!(
+                    moved.is_none(),
+                    "the engine's own call keeps the first decode"
+                );
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
         }
     }
 
@@ -17043,7 +17776,7 @@ mod tests {
             (
                 inputs.demand.refs_stripped_decode,
                 inputs.media.refs_stripped_decode,
-                inputs.snapshot().language_model_reads_grids,
+                inputs.snapshot(|| false).language_model_reads_grids,
             )
         };
         assert_eq!(gathered(&pd), (true, true, false));
