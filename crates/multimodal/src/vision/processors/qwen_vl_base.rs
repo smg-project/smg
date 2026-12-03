@@ -583,12 +583,26 @@ impl QwenVLProcessorBase {
 
     /// The ceiling of `max_video_tokens` (768 where unset) of a config that
     /// sets `cap_pixels_per_frame`, the two keys the reference video
-    /// processor reads; `None` where the cap is unset or false.
+    /// processor reads; `None` where the cap is unset or false. An integral
+    /// float counts as its integer; a value that is no token count leaves
+    /// the frames uncapped, as without the keys, and is named in a warning.
     fn video_frame_cap(config: &PreProcessorConfig) -> Option<usize> {
-        config
+        if !config
             .get_extra::<bool>("cap_pixels_per_frame")
             .unwrap_or(false)
-            .then(|| config.get_extra::<usize>("max_video_tokens").unwrap_or(768))
+        {
+            return None;
+        }
+        match config.extra_usize("max_video_tokens") {
+            Ok(tokens) => Some(tokens.unwrap_or(768)),
+            Err(value) => {
+                tracing::warn!(
+                    %value,
+                    "max_video_tokens is not a token count; the video frames are not capped"
+                );
+                None
+            }
+        }
     }
 
     /// The bound of a clip of `num_frames` frames: `video_max_pixels`, or,

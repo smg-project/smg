@@ -785,6 +785,29 @@ mod tests {
         );
     }
 
+    /// The cap read from the JSON of a config: a ceiling written as an
+    /// integral float bounds the frames as the integer does, and a ceiling
+    /// that is no token count leaves them as a config without the cap gets
+    /// them.
+    #[test]
+    fn a_frame_cap_read_from_json_takes_an_integral_float_and_skips_a_bad_value() {
+        let resize_of = |tokens: &str| {
+            let config = PreProcessorConfig::from_json(&format!(
+                r#"{{"size": {{"shortest_edge": 4096, "longest_edge": 25165824}},
+                    "cap_pixels_per_frame": true, "max_video_tokens": {tokens}}}"#
+            ))
+            .unwrap();
+            Qwen3VLProcessor::from_config_for(&config, Modality::Video)
+                .inner
+                .smart_resize_video(4, 480, 640)
+                .unwrap()
+        };
+        assert_eq!(resize_of("64.0"), (192, 288));
+        assert_eq!(resize_of("64"), (192, 288));
+        assert_eq!(resize_of("\"many\""), (480, 640));
+        assert_eq!(resize_of("-1"), (480, 640));
+    }
+
     #[test]
     fn test_qwen3_vl_video_config_uses_size_edges() {
         let config = PreProcessorConfig {
