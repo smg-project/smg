@@ -41,6 +41,17 @@ fn byte_fallback_full_with(
     extra_decoders: Vec<serde_json::Value>,
     extra_tokens: &[(&str, u32)],
 ) -> Arc<dyn crate::TokenizerTrait> {
+    let definition = byte_fallback_full_definition(extra_decoders, extra_tokens);
+    let native =
+        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
+    Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native))
+}
+
+/// The `tokenizer.json` of [`byte_fallback_full_with`].
+fn byte_fallback_full_definition(
+    extra_decoders: Vec<serde_json::Value>,
+    extra_tokens: &[(&str, u32)],
+) -> serde_json::Value {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     vocab.insert("x".into(), serde_json::json!(1));
@@ -56,17 +67,14 @@ fn byte_fallback_full_with(
         serde_json::json!({"type": "Fuse"}),
     ];
     decoders.extend(extra_decoders);
-    let definition = serde_json::json!({
+    serde_json::json!({
         "version": "1.0", "added_tokens": [{
             "id": 258, "content": "[EOS]", "special": true, "single_word": false,
             "lstrip": false, "rstrip": false, "normalized": false
         }],
         "model": {"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab},
         "decoder": {"type": "Sequence", "decoders": decoders}
-    });
-    let native =
-        tokenizers::Tokenizer::from_bytes(serde_json::to_vec(&definition).unwrap()).unwrap();
-    Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(native))
+    })
 }
 
 /// The byte tokens of `text` in the full-byte fixture.
@@ -3583,6 +3591,308 @@ fn decode_stream_skips_a_special_token_a_decoder_step_also_takes_away() {
             "\u{FFFD}x",
             "prompt {prompt:?} skip={skip}"
         );
+    }
+}
+
+/// The strip of the first space takes a space once, at the start of the
+/// text: a space byte behind a prompt that ends with one, the leading space
+/// of a piece behind a space byte, and a space behind a prompt of byte
+/// tokens alone stream as the whole decode reads them.
+#[test]
+fn decode_stream_keeps_a_space_the_strip_takes_off_only_at_the_start() {
+    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
+    let tokenizer = byte_fallback_full_with(strip, &[(" so", 260)]);
+    // 34 is the space byte, 99 the byte of `a`, 1 is `x`.
+    let rows: [(&[u32], &[u32], &str); 5] = [
+        (&[34], &[34], " "),
+        (&[], &[260, 34, 260], "so  so"),
+        (&[34], &[260, 34, 260], " so  so"),
+        (&[99], &[34, 1], " x"),
+        (&[99], &[260], " so"),
+    ];
+    for skip in [true, false] {
+        for (prompt, steps, want) in rows {
+            let chunks = decode_stream_chunks(&tokenizer, prompt, steps, skip);
+            assert_eq!(
+                chunks.concat(),
+                want,
+                "prompt {prompt:?} steps {steps:?} skip={skip}: {chunks:?}"
+            );
+        }
+    }
+}
+
+/// A space byte the strip takes off at the start of the text sends no text:
+/// where later bytes make its run invalid, the whole decode renders it as a
+/// replacement character, and so does the stream, with no prompt, behind a
+/// prompt of that byte (alone or before an id that renders nothing) and
+/// behind a special token the stream skips. A lone
+/// space piece the strip takes off stands in no run: the run behind it is
+/// lost at its fourth byte, as without it.
+#[test]
+fn decode_stream_sends_the_replacement_of_a_stripped_space_byte_its_run_loses() {
+    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
+    let tokenizer = byte_fallback_full_with(strip, &[(" ", 261)]);
+    // 34 is the space byte, 167, 197, 191 and 153 the bytes A5, C3, BD and
+    // 97, 258 is `[EOS]`, 261 a lone space, 1 is `x` and 5000 no token.
+    let run: &[u32] = &[167, 197, 191, 153, 1];
+    let behind = |head: &[u32]| [head, run].concat();
+    let lost = |n: usize| "\u{FFFD}".repeat(n) + "x";
+    let rows: [(&[u32], Vec<u32>, bool); 9] = [
+        (&[], behind(&[34]), false),
+        (&[], behind(&[34]), true),
+        (&[34], run.to_vec(), false),
+        (&[34], run.to_vec(), true),
+        (&[34, 5000], run.to_vec(), false),
+        (&[34, 5000], run.to_vec(), true),
+        (&[34, 258], run.to_vec(), true),
+        (&[], behind(&[258, 34]), true),
+        (&[258], behind(&[34]), true),
+    ];
+    for (prompt, steps, skip) in &rows {
+        let chunks = decode_stream_chunks(&tokenizer, prompt, steps, *skip);
+        assert_eq!(
+            chunks.concat(),
+            lost(5),
+            "prompt {prompt:?} steps {steps:?} skip={skip}: {chunks:?}"
+        );
+    }
+    for skip in [true, false] {
+        let chunks = decode_stream_chunks(&tokenizer, &[], &behind(&[261]), skip);
+        assert_eq!(
+            chunks[..5].concat(),
+            "\u{FFFD}".repeat(4),
+            "skip={skip}: {chunks:?}"
+        );
+        assert_eq!(chunks.concat(), lost(4), "skip={skip}: {chunks:?}");
+    }
+}
+
+/// A space byte the strip took off at the start of the text stays owed while
+/// its run is open, also behind bytes that rendered text: an invalid byte
+/// that collapses the run streams the replacement character of that space
+/// too, one for each byte of the run past the text already sent.
+#[test]
+fn decode_stream_sends_the_replacement_of_a_stripped_space_byte_behind_sent_text() {
+    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
+    let tokenizer = byte_fallback_full_with(strip, &[(" so", 260)]);
+    // 34 is the space byte, 67 and 171 the bytes 41 (`A`) and A9, 260 is ` so`.
+    let ids: &[u32] = &[34, 34, 67, 171, 260];
+    let whole = "\u{FFFD}".repeat(4) + " so";
+    assert_eq!(tokenizer.decode(ids, false).unwrap(), whole);
+    // The second space and `A` were sent ahead of the invalid byte: each
+    // stands for one of the four replacement characters.
+    let sent = " A\u{FFFD}\u{FFFD} so";
+    for skip in [true, false] {
+        let chunks = decode_stream_chunks(&tokenizer, &[], ids, skip);
+        assert_eq!(chunks.concat(), sent, "skip={skip}: {chunks:?}");
+    }
+    let (sequence, stream) = both_ways(&tokenizer, ids);
+    assert_eq!((sequence.as_str(), stream.as_str()), (sent, sent));
+}
+
+/// The text of a sequence and of a stream over `ids` with no prompt: the two
+/// ways must read the same.
+fn both_ways(tokenizer: &Arc<dyn crate::TokenizerTrait>, ids: &[u32]) -> (String, String) {
+    let (deltas, finish) = sequence_deltas(tokenizer, ids, false);
+    let chunks = decode_stream_chunks(tokenizer, &[], ids, false);
+    (deltas.concat() + &finish, chunks.concat())
+}
+
+/// A space byte the stream sent stays sent where the strip would take it off
+/// at the start of a window: a run behind it that turns invalid streams one
+/// replacement character for each byte past the sent one, as behind any
+/// sent text, and the space is not sent again.
+#[test]
+fn a_sent_space_byte_the_strip_takes_off_at_a_window_start_stays_sent() {
+    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
+    let tokenizer = byte_fallback_full_with(strip, &[]);
+    // 1 is `x`, 34 the space byte, 167, 197, 191 and 153 the bytes A5, C3,
+    // BD and 97.
+    let want = "x \u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}x".to_string();
+    let ids = [1, 34, 167, 197, 191, 153, 1];
+    assert_eq!(both_ways(&tokenizer, &ids), (want.clone(), want));
+}
+
+/// The stream sends at each step the next characters of the whole decode and
+/// takes no text back: two space bytes it sent stay spaces where a later
+/// invalid byte makes their run three replacement characters in the whole
+/// decode, and the run streams one, for the byte past them.
+#[test]
+fn spaces_sent_ahead_of_an_invalid_byte_stay_sent() {
+    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
+    let tokenizer = byte_fallback_full_with(strip, &[]);
+    // 1 is `x`, 34 the space byte and 191 the byte BD.
+    let want = "x  \u{FFFD}x".to_string();
+    assert_eq!(
+        both_ways(&tokenizer, &[1, 34, 34, 191, 1]),
+        (want.clone(), want)
+    );
+}
+
+/// Every space byte a sequence reads between two texts reaches its text: the
+/// strip of a leading space takes the first space of the whole text alone,
+/// none at the start of a window.
+#[test]
+fn sequence_sends_every_space_a_window_start_strip_would_drop() {
+    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
+    let tokenizer = byte_fallback_full_with(strip, &[(" so", 260)]);
+    // 1 is `x`, 34 the space byte and 260 the piece ` so`.
+    let (deltas, finish) = sequence_deltas(&tokenizer, &[1, 34, 34, 34, 260], false);
+    assert_eq!(
+        deltas.concat() + &finish,
+        "x    so",
+        "{deltas:?} {finish:?}"
+    );
+}
+
+/// A run of space bytes the strip would take off at each window start costs
+/// each step a bounded window on both ways, with and without a special token
+/// between the bytes: the ids the renders read grow with the run, not with
+/// its square, and every space reaches the text.
+#[test]
+fn a_run_of_space_bytes_renders_a_bounded_window_each_step() {
+    use crate::huggingface::rendered_ids;
+    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
+    let tokenizer = byte_fallback_full_with(strip, &[]);
+    // 1 is `x`, 34 the space byte and 258 is `[EOS]`.
+    for run in [500, 1_000] {
+        for special in [false, true] {
+            let mut ids = vec![1];
+            for _ in 0..run {
+                ids.extend_from_slice(if special { &[34, 258][..] } else { &[34][..] });
+            }
+            for skip in [true, false] {
+                let whole = tokenizer.decode(&ids, skip).unwrap();
+                let before = rendered_ids();
+                let (deltas, finish) = sequence_deltas(&tokenizer, &ids, skip);
+                let sequence = rendered_ids() - before;
+                let before = rendered_ids();
+                let chunks = decode_stream_chunks(&tokenizer, &[], &ids, skip);
+                let stream = rendered_ids() - before;
+                let case = format!("run={run} special={special} skip={skip}");
+                assert_eq!(deltas.concat() + &finish, whole, "{case}");
+                assert_eq!(chunks.concat(), whole, "{case}");
+                for (way, rendered) in [("sequence", sequence), ("stream", stream)] {
+                    assert!(
+                        rendered <= 8 * ids.len() as u64,
+                        "{case}: the {way} renders read {rendered} ids for {} tokens",
+                        ids.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A space byte a strip takes off is no head of a literal: behind a prompt
+/// whose bytes lost their run, the replacement characters of the prompt
+/// stay text already sent, as in the whole decode.
+#[test]
+fn decode_stream_takes_no_stripped_space_byte_for_the_head_of_a_literal() {
+    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
+    let tokenizer = byte_fallback_full_with(strip, &[("\u{FFFD}", 259)]);
+    let rows: [(&[u32], &[u32], &str); 5] = [
+        (&[232, 34, 241, 193], &[191, 1], "\u{FFFD}x"),
+        (&[232, 34, 241, 193], &[191, 191, 1], "\u{FFFD}\u{FFFD}x"),
+        (&[153, 34, 241, 193], &[191, 1], "\u{FFFD}x"),
+        (&[259, 232, 34, 241, 193], &[191, 1], "\u{FFFD}x"),
+        (&[258, 232, 34, 241, 193], &[191, 1], "\u{FFFD}x"),
+    ];
+    for skip in [true, false] {
+        for (prompt, steps, want) in rows {
+            let chunks = decode_stream_chunks(&tokenizer, prompt, steps, skip);
+            assert_eq!(
+                chunks.concat(),
+                want,
+                "prompt {prompt:?} steps {steps:?} skip={skip}: {chunks:?}"
+            );
+        }
+    }
+}
+
+/// A configuration that names an ordinary token as a special token makes
+/// the stream drop nothing the decode keeps: whether the decode skips an
+/// id is asked of the tokenizer by the id.
+#[test]
+fn decode_stream_keeps_an_ordinary_token_a_configuration_names_special() {
+    let dir = tempfile::tempdir().unwrap();
+    let strip = serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
+    let definition = byte_fallback_full_definition(vec![strip], &[]);
+    std::fs::write(dir.path().join("tokenizer.json"), definition.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"pad_token": "<0x20>"}"#,
+    )
+    .unwrap();
+    let path = dir.path().join("tokenizer.json");
+    let tokenizer: Arc<dyn crate::TokenizerTrait> =
+        Arc::new(crate::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
+    assert_eq!(
+        tokenizer.get_special_tokens().pad_token.as_deref(),
+        Some("<0x20>")
+    );
+    let mut steps = vec![167];
+    for _ in 0..3 {
+        steps.extend([232, 153, 167]);
+    }
+    steps.push(1);
+    let want = format!("{}x", "\u{65e5}".repeat(4));
+    for skip in [true, false] {
+        let chunks = decode_stream_chunks(&tokenizer, &[34, 232, 153], &steps, skip);
+        assert_eq!(chunks.concat(), want, "skip={skip}: {chunks:?}");
+    }
+}
+
+/// Every tokenizer of the crate, and the cache around it, says by the id
+/// what the decode with the skip leaves out: an id between two others is
+/// left out where the decode of the three reads as the decode of the two.
+#[test]
+fn every_tokenizer_says_which_ids_the_skip_leaves_out() {
+    let replace =
+        vec![serde_json::json!({"type": "Replace", "pattern": {"String": "[EOS]"}, "content": ""})];
+    let tiktoken = tempfile::tempdir().unwrap();
+    std::fs::write(tiktoken.path().join("tiktoken.model"), "YQ== 0\nYg== 1\n").unwrap();
+    std::fs::write(
+        tiktoken.path().join("tokenizer_config.json"),
+        r#"{"added_tokens_decoder": {
+            "2": {"content": "<|end|>", "special": true},
+            "3": {"content": "<|sep|>", "special": false}
+        }}"#,
+    )
+    .unwrap();
+
+    let full = byte_fallback_full_tokenizer(Vec::new());
+    assert_skips_as_decode("full-byte", full, &[232], &[153, 167]);
+    let replaced = byte_fallback_full_tokenizer(replace);
+    assert_skips_as_decode("full-byte, [EOS] replaced", replaced, &[232], &[153, 167]);
+    let tiktoken = crate::tiktoken::TiktokenTokenizer::from_dir(tiktoken.path()).unwrap();
+    assert_skips_as_decode("tiktoken", Arc::new(tiktoken), &[0], &[1]);
+    assert_skips_as_decode("mock", Arc::new(mock::MockTokenizer::new()), &[1], &[2]);
+}
+
+/// Asserts, of every id below 1001 that `tokenizer` knows, bare and behind
+/// the cache, that it is left out between `before` and `after` exactly where
+/// the tokenizer says the skip leaves it out.
+fn assert_skips_as_decode(
+    name: &str,
+    tokenizer: Arc<dyn crate::TokenizerTrait>,
+    before: &[u32],
+    after: &[u32],
+) {
+    let cached: Arc<dyn crate::TokenizerTrait> = Arc::new(crate::cache::CachedTokenizer::new(
+        tokenizer.clone(),
+        crate::cache::CacheConfig::default(),
+    ));
+    for (form, under) in [
+        (name.to_string(), tokenizer),
+        (format!("{name}, cached"), cached),
+    ] {
+        let around = |ids: &[u32]| under.decode(&[before, ids, after].concat(), true).unwrap();
+        for id in (0..=1000).filter(|&id| under.id_to_token(id).is_some()) {
+            let left_out = around(&[id]) == around(&[]);
+            assert_eq!(under.skips_special_token(id), left_out, "{form}: id {id}");
+        }
     }
 }
 

@@ -28,8 +28,11 @@ pub(crate) const INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET: usize = 5;
 /// open is still open decodes its own tokens alone, as a text of their own.
 /// A character the prompt leaves open streams whole where the first tokens
 /// complete it, except behind the default step of the trait where the
-/// tokenizer renders a cut sequence as one replacement character; no other
-/// prompt byte reaches the text.
+/// tokenizer renders a cut sequence as one replacement character. Where the
+/// last prompt ids render no text (a space byte the decoder strips off the
+/// start of a text), their byte run stays open as well: a later byte that
+/// leaves it invalid streams one replacement character for each of its
+/// bytes, the prompt's among them, as the decode of the whole text reads.
 pub struct DecodeStream {
     /// The incremental decode of the stream, seeded with the end of the
     /// prompt.

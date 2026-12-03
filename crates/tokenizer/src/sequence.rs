@@ -90,8 +90,8 @@ fn replacement_run(text: &str, ids: usize) -> bool {
 /// the stream skips and an id the vocabulary lacks render none, every
 /// other id does. An id that renders nothing alone may still render in a
 /// run, as a space byte does that a strip of the first space takes off a
-/// text of its own; whether the stream skips it is read from the special
-/// tokens, since a step of the decoder may take away the text of a special
+/// text of its own; whether the stream skips it is asked of the tokenizer by
+/// the id, since a step of the decoder may take away the text of a special
 /// token that is not skipped as well.
 fn renders_in_window(
     tokenizer: &dyn TokenizerTrait,
@@ -100,24 +100,10 @@ fn renders_in_window(
 ) -> bool {
     match tokenizer.decode(&[id], skip_special_tokens) {
         Ok(text) if !text.is_empty() => true,
-        Ok(_) => tokenizer.id_to_token(id).is_some_and(|token| {
-            let special = tokenizer.get_special_tokens();
-            let named = [
-                &special.bos_token,
-                &special.eos_token,
-                &special.unk_token,
-                &special.sep_token,
-                &special.pad_token,
-                &special.cls_token,
-                &special.mask_token,
-            ];
-            !skip_special_tokens
-                || !named
-                    .into_iter()
-                    .flatten()
-                    .chain(&special.additional_special_tokens)
-                    .any(|name| *name == token)
-        }),
+        Ok(_) => {
+            tokenizer.id_to_token(id).is_some()
+                && !(skip_special_tokens && tokenizer.skips_special_token(id))
+        }
         Err(_) => false,
     }
 }
@@ -235,8 +221,11 @@ impl Sequence {
     /// leaves open as text still to come, and starts behind a seed of whole
     /// byte-token characters as at the start of a text; a stream does
     /// neither: its first token keeps the leading space it has behind the
-    /// prompt, and a prompt byte reaches its text only in a character the
-    /// prompt leaves open and the stream's own tokens complete.
+    /// prompt, and a character the prompt leaves open streams whole where
+    /// the stream's own tokens complete it. A context that renders no text
+    /// (a space byte the decoder strips off) leaves its byte run open: a
+    /// later byte that leaves the run invalid streams one replacement
+    /// character for each of its bytes, the context's among them.
     pub(crate) fn behind_context(
         tokenizer: Arc<dyn TokenizerTrait>,
         context: Vec<TokenIdType>,
@@ -421,7 +410,10 @@ impl Sequence {
         if marks == 0 {
             return None;
         }
-        let heads = (0..pending).filter(|&head| renders(&open[head]));
+        // The first id of a literal renders a character of its own (a lead
+        // byte or a piece): a space byte a strip takes off is no head.
+        let heads = (0..pending)
+            .filter(|&head| decode(&open[head..=head]).is_some_and(|text| !text.is_empty()));
         heads.into_iter().find_map(|head| {
             (pending + 1..=open.len()).find_map(|end| {
                 let (cut, _) = open[head..end].split_at(end - head - 1);

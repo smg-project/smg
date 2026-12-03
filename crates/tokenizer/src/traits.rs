@@ -262,6 +262,16 @@ pub(crate) fn past_emitted(decoded: &str, prefix: &str) -> DecodeStep {
 pub trait Decoder: Send + Sync {
     fn decode(&self, token_ids: &[TokenIdType], skip_special_tokens: bool) -> Result<String>;
 
+    /// Whether [`decode`](Self::decode) with `skip_special_tokens` leaves the
+    /// token `id` out: a special token it skips. A backend answers from the
+    /// mark of its skipped ids; the default reads an id whose text the skip
+    /// alone takes away, which misses a special token a step of the decoder
+    /// also takes away.
+    fn skips_special_token(&self, id: TokenIdType) -> bool {
+        self.decode(&[id], true).is_ok_and(|text| text.is_empty())
+            && self.decode(&[id], false).is_ok_and(|text| !text.is_empty())
+    }
+
     /// Whether the configured decoder contains ByteFallback byte-run buffering.
     fn uses_byte_fallback(&self) -> bool {
         false
