@@ -194,6 +194,8 @@ impl TokenSpeedScheduler for MockScheduler {
                     .then(|| usize::try_from(req.top_logprobs_num).unwrap_or(0)),
                 // This proto carries no scores row for requested token ids.
                 score_ids: Vec::new(),
+                named_logprobs: req.return_logprob.then(|| i64::from(req.top_logprobs_num)),
+                named_score_ids: req.token_ids_logprob.clone(),
                 pin: req.data_parallel_rank,
                 rendezvous,
                 media: Box::new(move || media),
@@ -847,6 +849,7 @@ fn logprobs(logprobs: LogProbs) -> ts::OutputLogProbs {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
     use tokio::sync::watch;
     use tonic::Code;
 
@@ -924,6 +927,50 @@ mod tests {
             Err(status) => status,
             Ok(_) => panic!("the malformed media item was accepted"),
         }
+    }
+
+    /// A call on this wire that takes a scripted answer leaves what it asked
+    /// under its worker ([`script::asked`]): a request that names no `n`
+    /// reads 0 there, the top logprobs come from `return_logprob` with
+    /// `top_logprobs_num` as the request names it (-1 here, where the worker
+    /// serves no alternative), and the ids to score are kept though an
+    /// answer of this wire has no scores row.
+    #[tokio::test]
+    async fn a_scripted_call_leaves_what_it_asked() {
+        let (service, _stop) = service(65_475);
+        script::enqueue(
+            &service.name,
+            vec![
+                script::Answer::parse(&json!({"output_ids": [21, 22], "logprobs": [-0.1, -0.2]}))
+                    .expect("an answer"),
+            ],
+        )
+        .expect("a registered worker");
+        let mut req = request("ts-asked", &[3, 4, 5]);
+        req.return_logprob = true;
+        req.top_logprobs_num = -1;
+        req.token_ids_logprob = vec![42, 5];
+        let mut stream = service
+            .generate(Request::new(req))
+            .await
+            .expect("accepted")
+            .into_inner();
+        while let Some(frame) = stream.next().await {
+            frame.expect("a frame");
+        }
+
+        assert_eq!(
+            script::asked(&service.name),
+            Some(vec![json!({
+                "request_id": "ts-asked",
+                "prompt_ids": [3, 4, 5],
+                "n": 0,
+                "max_new_tokens": 2,
+                "stream": true,
+                "logprobs": -1,
+                "score_ids": [42, 5],
+            })])
+        );
     }
 
     /// The prompt `[1, 9, 9, 2]`: one image under tokens 1..=2.
