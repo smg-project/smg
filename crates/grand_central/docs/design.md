@@ -5169,11 +5169,14 @@ the pair's runtime.
 
 A target the gateway passes over for its own circuit breaker says the gateway's veto of that
 worker on `Session`. The veto is of the breaker's kind and stands for what is left of the
-breaker's open window. The controller then answers that gateway the worker no more until the
-window ends, and answers every other gateway as before. The veto ends by its length or with its
-session, and no lift is sent: a breaker that lets requests through sooner leaves it standing
-until then. The gateway says no veto of the liveness kind: under a controller it runs no liveness
-sweep.
+breaker's open window. The controller then answers that gateway the worker no more while the
+veto stands, and answers every other gateway as before. The veto ends by its length, with its
+session, or by the gateway's lift. A status the controller tells is laid on the gateway's own
+object by the task that follows the watch, and a status that turns ready puts an open breaker
+on trial ahead of its window. Behind each event of a worker it lays, and behind a snapshot,
+that task lifts the veto of a worker whose breaker lets a request through again: the lift
+follows the breaker, not the status. The gateway says no veto of the liveness kind: under a
+controller it runs no liveness sweep.
 
 The veto is said only where another worker stands: one the controller can still answer this
 gateway. It is ready by its status, the gateway dials it, it states every wire the refused worker
@@ -5194,12 +5197,14 @@ name's until they end. A window still open says its veto again at its next targe
 A controller sheds a request all of whose workers its gateway vetoed, and the gateway takes that
 shed for the request's answer. So no veto empties a list by itself. A list can still go empty
 under a veto that stands: its other workers leave, turn not ready, or go behind the controller's
-own breaker. The controller then sheds that gateway's requests of the list until the veto ends.
+own breaker. The controller then sheds that gateway's requests of the list until the veto ends
+or is lifted.
 
-A breaker that lets a request through sooner leaves the veto standing. Until its end the
-controller sheds a request that the refused worker alone can take, where the gateway's own engine
-would place it. For the gateway that is a request whose binding holds it to labels that worker
-alone carries. A host that states a demand on a frame meets it by the demand too.
+A breaker that lets a request through with nothing told of its worker leaves the veto standing
+to the window's end. Until then the controller sheds a request that the refused worker alone can
+take, where the gateway's own engine would place it. For the gateway that is a request whose
+binding holds it to labels that worker alone carries. A host that states a demand on a frame
+meets it by the demand too.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,

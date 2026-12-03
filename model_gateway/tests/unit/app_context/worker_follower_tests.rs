@@ -3169,9 +3169,9 @@ async fn the_controller_names(app: &AppContext, url: &str) {
         .unwrap_or_else(|_| panic!("timed out waiting for an answer that names {url}"));
 }
 
-/// The open window the case gives a breaker: long enough for the counts it
-/// takes inside the window, and short enough to wait out.
-const WINDOW: Duration = Duration::from_secs(2);
+/// The open window the case gives a breaker: far longer than the case
+/// runs, so a veto that ends inside it ended by the gateway's lift.
+const WINDOW: Duration = Duration::from_secs(60);
 
 /// Fails `object`, a gateway's own object of a worker, until its circuit
 /// breaker opens.
@@ -3192,9 +3192,11 @@ fn fails_until_its_breaker_opens(object: &Arc<dyn Worker>) {
 /// the gateway says its veto: the controller's snapshot counts one. Inside
 /// the breaker's window the controller answers that worker to this gateway
 /// no more, though the gateway's own breaker would let it through again,
-/// and it answers the worker to the other gateway. The veto ends with the
-/// window and no lift is said: the snapshot counts none, and the
-/// controller answers the worker to the first gateway again.
+/// and it answers the worker to the other gateway. The controller then
+/// writes the worker's row again. The gateway lays it, and behind that lay
+/// it lifts the veto of a worker its breaker lets through: far inside the
+/// window the snapshot counts none, and the controller answers the worker
+/// to the first gateway again.
 #[tokio::test]
 async fn a_gateway_says_its_breakers_veto_and_is_answered_that_worker_no_more() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");
@@ -3252,7 +3254,7 @@ async fn a_gateway_says_its_breakers_veto_and_is_answered_that_worker_no_more() 
         }
 
         // The worker fails the first gateway until its breaker opens: the
-        // breaker of that gateway's own object, here with a short window.
+        // breaker of that gateway's own object, here with the case's window.
         let workers = app.worker_registry.get_all();
         let object = workers.iter().find(|worker| worker.url() == refused);
         let object = object.expect("the gateway's own object of the worker");
@@ -3264,6 +3266,7 @@ async fn a_gateway_says_its_breakers_veto_and_is_answered_that_worker_no_more() 
         };
         let breaker = CircuitBreaker::with_config_and_label(settings, refused.clone());
         basic.circuit_breaker.store(Arc::new(breaker));
+        let opened = Instant::now();
         fails_until_its_breaker_opens(object);
 
         // The next answer that names the worker is passed over, and the
@@ -3289,16 +3292,28 @@ async fn a_gateway_says_its_breakers_veto_and_is_answered_that_worker_no_more() 
         assert_eq!(standing, 1, "the counts were read inside the window");
         assert!(here.iter().all(|url| *url == other), "{here:?}");
 
-        // The veto ends with the window, and the controller answers the
-        // worker to the first gateway again.
-        let ended = async {
+        // The controller writes the worker's row again, and the gateway's
+        // follower lays it. The gateway's breaker lets the worker through,
+        // so behind that lay it lifts its veto: far inside the window the
+        // controller counts none, and it answers the worker to the first
+        // gateway again.
+        let row = holder.read_row_under(&refused).expect("the row stands");
+        let again = holder.patch(
+            &store,
+            row.id,
+            smg_grand_central::store::WorkerPatch::default(),
+            row.revision,
+        );
+        again.expect("the controller's store takes the row");
+        let lifted = async {
             while vetoes_the_controller_holds(control).await != 0 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(WITHIN, ended)
+        tokio::time::timeout(WITHIN, lifted)
             .await
-            .unwrap_or_else(|_| panic!("timed out waiting for the veto's end"));
+            .unwrap_or_else(|_| panic!("timed out waiting for the gateway's lift"));
+        assert!(opened.elapsed() < WINDOW / 2, "far inside the window");
         the_controller_names(&app, &refused).await;
 
         stop.send(()).expect("the controller still serves");
