@@ -1938,6 +1938,212 @@ async fn every_client_names_identity_so_a_server_compressing_unasked_answers_in_
     );
 }
 
+/// The client of a server entry follows no redirect to another address: a
+/// redirect answer comes back as it is, and no header of the entry reaches the
+/// address it names (a 308 keeps the method, the body and every header but the
+/// authorization and cookie ones on a hop to another address).
+#[tokio::test]
+async fn a_redirect_answer_comes_back_and_no_entry_header_reaches_its_address() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        thread,
+    };
+    fn read_head(socket: &mut TcpStream) -> String {
+        let mut head = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    // The address the redirect names: it counts the requests that carry the
+    // entry's header.
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let keyed = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&keyed);
+    thread::spawn(move || {
+        let (mut socket, _) = target.accept().unwrap();
+        let head = read_head(&mut socket);
+        if head
+            .lines()
+            .any(|line| line.to_ascii_lowercase().starts_with("x-api-key:"))
+        {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        let _ =
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let moved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let moved_addr = moved.local_addr().unwrap();
+    thread::spawn(move || {
+        let (mut socket, _) = moved.accept().unwrap();
+        read_head(&mut socket);
+        let answer = format!(
+            "HTTP/1.1 308 Permanent Redirect\r\nLocation: http://{target_addr}/target\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = socket.write_all(answer.as_bytes());
+    });
+
+    let headers = HashMap::from([("x-api-key".to_string(), "the entry key".to_string())]);
+    let client = build_http_client(None, None, &headers).unwrap();
+    let answer = client
+        .post(format!("http://{moved_addr}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(keyed.load(Ordering::SeqCst), 0);
+    assert_eq!(answer.status(), 308);
+}
+
+/// A redirect inside the origin of the entry (its scheme, host and port, as
+/// a server mounted under a path answers the slash form) is followed.
+#[tokio::test]
+async fn a_redirect_inside_the_origin_of_the_entry_is_followed() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+    // The head and the two body bytes of one request, read before the answer.
+    fn read_request(socket: &mut TcpStream) {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(end) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                if seen.len() >= end + 4 + 2 {
+                    break;
+                }
+            }
+            let n = socket.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    thread::spawn(move || {
+        let answers = [
+            format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/mcp/\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        ];
+        for answer in answers {
+            let (mut socket, _) = server.accept().unwrap();
+            read_request(&mut socket);
+            let _ = socket.write_all(answer.as_bytes());
+        }
+    });
+
+    let client = build_http_client(None, None, &HashMap::new()).unwrap();
+    let answer = client
+        .post(format!("http://{addr}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.url().path(), "/mcp/");
+}
+
+/// A server that answers its first request with a 307 to the location
+/// `location` writes from its own address and every later one with a 200, and
+/// counts the connections it takes.
+fn redirecting_server(
+    location: impl Fn(std::net::SocketAddr) -> String,
+) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        thread,
+    };
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let first = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n\r\n",
+        location(addr)
+    );
+    let taken = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&taken);
+    thread::spawn(move || {
+        for socket in server.incoming() {
+            let Ok(mut socket) = socket else { break };
+            if counted.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = socket.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = socket.write_all(first.as_bytes());
+        }
+    });
+    (addr, taken)
+}
+
+/// A redirect to another host on the same port comes back as it is.
+#[tokio::test]
+async fn a_redirect_to_another_host_on_the_same_port_comes_back() {
+    let (addr, taken) = redirecting_server(|addr| format!("http://localhost:{}/mcp/", addr.port()));
+    let client = build_http_client(None, None, &HashMap::new()).unwrap();
+    let answer = client
+        .post(format!("http://{addr}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.status(), 307);
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+}
+
+/// A redirect to another scheme on the same host and port comes back as it is.
+#[tokio::test]
+async fn a_redirect_to_another_scheme_on_the_same_host_and_port_comes_back() {
+    let (addr, taken) = redirecting_server(|addr| format!("https://{addr}/mcp/"));
+    let client = build_http_client(None, None, &HashMap::new()).unwrap();
+    let answer = client
+        .post(format!("http://{addr}/mcp"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(answer.status(), 307);
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+}
+
 /// A server that answers every call. With a gate it first says that the call
 /// reached it and then waits to be released.
 struct Whoami(Option<[Arc<tokio::sync::Notify>; 2]>);
