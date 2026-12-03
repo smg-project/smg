@@ -148,7 +148,13 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
 - **Slow joiner.** A ZMQ subscriber sees nothing published before it joined, so the relay asks the
   engine's replay for everything from zero at start, after a detected publisher restart, and when
   a subscription from zero finds it holding nothing; what the replay no longer has is marked in the
-  snapshot and the gateway keeps the rank degraded until the next resync.
+  snapshot and the gateway keeps the rank degraded until the next resync. The replay is asked a
+  page at a time, each page from after the last batch the pages before brought, and each page is
+  relayed as it comes: a vLLM replay ROUTER on ZMQ's default 1,000-message send high-water mark
+  (vLLM before v0.33) drops what the mark does not hold of its one-burst answer, end marker
+  included. An end marker on a page under the mark ends the replay; one replay, every page's waits
+  included, takes at most four replay timeouts and 64 pages, and a gap's replay stops at the gap's
+  end.
 - **Publisher restarts** are read by rules that hold on every wire (the sequence goes backwards on
   the socket, the engine's startup clear arrives under a passed sequence, the counter is back at 0
   or 1 under a larger cursor); each ends live streams with `DATA_LOSS` and starts a new incarnation.
