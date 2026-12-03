@@ -21,7 +21,11 @@ use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 
 #[cfg(feature = "controller")]
-use crate::engine::{sticky_sessions::SessionVerdict, CacheIndexes};
+use crate::engine::{
+    explain::shadow::{ShadowCount, ShadowsRead},
+    sticky_sessions::SessionVerdict,
+    CacheIndexes,
+};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -1308,6 +1312,17 @@ impl MemoryStore {
             lifecycle_faults: self.lifecycle_faults(),
             engine_faults: self.world.load().applied().faults(),
         }
+    }
+
+    /// The shadow counts of the store's engine, each with what it grew by
+    /// since `last` read it (`Loaded::shadow_growth`): the counts of the
+    /// document the store's newest world holds, the one in force on its
+    /// engine. A controller's scrape reads them, under the lock it holds
+    /// `last` by. The read takes no lock of the store and none of a
+    /// decision.
+    #[cfg(feature = "controller")]
+    pub(crate) fn shadow_growth(&self, last: &mut ShadowsRead, each: impl FnMut(ShadowCount, u64)) {
+        self.world.load().front().shadow_growth(last, each);
     }
 
     /// A worker's row is gone (removed, or replaced by a new incarnation):

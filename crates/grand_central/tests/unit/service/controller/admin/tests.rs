@@ -15,10 +15,13 @@ use tower::ServiceExt;
 use super::{router, Admin, VERSION};
 use crate::{
     document::{AppliedSpec, PolicySpec},
-    engine::view::Role,
+    engine::{decision::ShadowKind, view::Role},
     service::controller::{
         decision_slots::tests::holder,
-        metrics::{LoadTotals, Metrics},
+        metrics::{
+            tests::{count_shadows, shadowed},
+            LoadTotals, Metrics,
+        },
         readiness::{tests::fenced, Phase},
     },
     store::{MemoryStore, Registrant, WorkerFacts},
@@ -190,4 +193,30 @@ async fn the_scrape_reads_the_stores_counts_at_each_render() {
     flips.store(3, Ordering::Relaxed);
     let (_, _, body) = get(app, "/metrics").await;
     assert!(body.contains("smg_grand_central_overload_flips_total 3"));
+}
+
+/// The scrape hands the render the store whose engine counts the shadow
+/// decisions. Under a document whose binding names a shadow the endpoint
+/// shows the binding's series at zero, by the text a gateway's endpoint
+/// shows them under. A shadow a deciding thread counts is on the next
+/// scrape.
+#[tokio::test]
+async fn the_scrape_shows_the_shadow_decisions_the_stores_engine_counted() {
+    let (_elector, _phase, _steps, reader) = fenced();
+    let store = Arc::new(MemoryStore::new());
+    store.apply(shadowed(1)).expect("above the unbound start");
+    let app = router(Admin {
+        readiness: reader,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::clone(&store),
+        outside: Arc::new(|| [0; 2]),
+    });
+    let agreed = "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"}";
+    let (_, _, scrape) = get(app.clone(), "/metrics").await;
+    assert!(scrape.contains(&format!("{agreed} 0\n")), "{scrape}");
+    count_shadows(&store, ShadowKind::Agreed, 3);
+    let (_, _, scrape) = get(app, "/metrics").await;
+    assert!(scrape.contains(&format!("{agreed} 3\n")), "{scrape}");
 }

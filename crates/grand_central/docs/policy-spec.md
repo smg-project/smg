@@ -922,7 +922,7 @@ A `single` binding can name a second profile, as in `shadow: next`.
 
 - The count is a position's: a binding past the sixteenth counts with the sixteenth.
 - A gateway that runs the spec in its own process shows the counts on its metrics endpoint, as `smg_policy_shadow_decisions_total`.
-- A served controller counts its shadows and shows no count yet.
+- A served controller shows its counts on its own metrics endpoint, under the same name. [The service's metrics](metrics.md#the-services-metrics) has what a replica counts.
 - Each scrape reads the engine once, and no request does.
 - A binding that names a shadow has its series from the first scrape: the four kinds, for each side it is counted by.
 - A single request's decision whose lease fails to issue counts no shadow.

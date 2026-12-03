@@ -5577,7 +5577,8 @@ side's at a decode decided again, where a host decides in its own process. It co
 side, a decode decided again apart. A side its binding's sessions rule or its picker's
 assignment places has no shadow decision yet: it is counted as skipped. A host reads the shadow
 counts in one call of the engine (`InProcess::shadow_counts`). A gateway shows them at each
-scrape of its metrics endpoint, as the series `smg_policy_shadow_decisions_total`. A gateway
+scrape of its metrics endpoint, as the series `smg_policy_shadow_decisions_total`. A served
+controller shows its own under that name at each scrape of its endpoint. A gateway
 takes a document that names a pair's shadows, and a served controller asks no side's
 shadow. The explain sample is kept by the served controller, and by the engine in a gateway's
 process for a single request and a pair's first decision. There an encode request decided with
