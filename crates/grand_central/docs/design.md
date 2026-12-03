@@ -2383,8 +2383,8 @@ Its pick keeps the first decision's word of the prefill side for its guard and i
 A controller's file keeps a word for each side of a pair: the record's own for the prefill side, and the decode side's with that side.
 So a controller tells each side of a pair by its own word, as a host that holds its decisions does.
 It takes a document whose rule states `untold` under `pd-pair`.
-No wire and no replication entry carries the word yet: a single's lease that a stock controller restores from a gateway's hello pages reads as one its profile was told of.
-The store's restore door files a record as its caller wrote it, with no decode side.
+No wire and no replication entry carries the word yet: a lease that a stock controller restores from a gateway's hello pages reads as one its profile was told of, each side of a pair's too.
+The store's restore door files a record as its caller wrote it, and a pair's decode side with it.
 
 Under the `epd` plan a rule runs on the pair's two sides the same way and places no item.
 An item is placed by its side's policy, and the encode phase takes none of the rule's needs.
@@ -3935,7 +3935,7 @@ Its data stands in an in-memory store (`store/memory.rs`), in the worker crate's
   Under a tree index a single request reads no record, unless its profile is named no row and is handed its column whole.
   While the index holds no block, a single request of token blocks that is named its rows can be decided in the controller's own tree of sent prefixes (section 4.5)
 
-- leases: not replicated to a standby: a replica that takes the lead learns a gateway's single leases from the pages behind its hello;
+- leases: not replicated to a standby: a replica that takes the lead learns a gateway's single leases and its pairs' from the pages behind its hello, where they list them;
   a lease that counts for its session key steps that key's count on its worker's object, which a controller's in-flight cap reads (10.2);
   a single request's session pins are the engine's own table, one for the store's life, and a replica that takes the lead restores the ones a gateway's pages list
 
@@ -3962,8 +3962,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 - `Session` (stream): served in part: hello, dispatched, completed, released and a gateway's veto.
   The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters.
   The gateway's answer is kept.
-  A controller restores the single leases a gateway lists on the pages behind its hello, on protocol 3, and the session pins they list behind them: nothing of a pair.
-  The reference link lists its single leases there, and its sessions' pins behind them.
+  A controller restores the single leases and the pairs' sides a gateway lists on the pages behind its hello, on protocol 3, and the session pins they list behind them: no pair's pin.
+  The reference link lists its single leases there, no pair's yet, and its sessions' pins behind them.
   A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask.
   It says the veto of its own circuit breaker there
 
@@ -5144,8 +5144,9 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 - The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
   every classic test of the gateway with the engine on (the bar's fourth point) is not met yet
 
-- The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases from the pages behind its hello, and no pair's lease;
+- The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello, and the reference link lists no pair's yet;
   a session restores the single requests' pins those pages list too, and the reference link lists them, for at least the 32,768 keys it sent last and 65,536 at the most;
+  a controller started anew restores none of either, since it numbers its workers anew and the pages name a worker by its id;
   a standby serves the snapshot's worker rows, spec status and cache index summary, and refuses its leader's health, loads, sessions, leases and gateways by name, since no entry of the log carries them (section 10.1)
 
 - The controller on the one engine and the worker crate's structures: a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists;

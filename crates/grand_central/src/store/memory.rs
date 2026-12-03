@@ -2663,12 +2663,18 @@ pub(crate) enum Listed {
     /// On file under its key already: nothing was written, whatever
     /// worker its page names. It stands as held, and is counted.
     OnFile,
-    /// Its dispatch is owed, at this place of the pick its file knows: it
-    /// is held for that dispatch, or waits for it on file.
-    Sent(u8),
+    /// A dispatch is owed, at this place of the pick its file knows: the
+    /// lease is held for that dispatch, or waits for it on file. The
+    /// record's own side comes first, a single's lease or a pair's
+    /// prefill, then a pair's decode side: each where its page says it
+    /// was sent.
+    Sent([Option<u8>; 2]),
     /// Of a term above the store's, or under an id that names no file. So
-    /// too where its file remembers a pair's lease under the key, or a
-    /// pick that does not hold the page's target.
+    /// too where its file remembers a single's lease under the key and the
+    /// pages list a pair's, or a pair's where they list a single's, or a
+    /// pick that does not hold a target the pages name. So too where the
+    /// pages list alone the decode of a pair its file remembers with that
+    /// side ended.
     Refused,
 }
 
@@ -2894,6 +2900,30 @@ fn waits(found: &Sides, side: Side) -> bool {
 fn takes_dispatch(found: &Sides, side: Side) -> bool {
     waits(found, side)
         || (side == Side::Decode && found.decode.is_some_and(|decode| decode.state.is_chosen()))
+}
+
+/// The place each listed side's target holds in the pick of `found`, the
+/// lease as its file knows it ([`Sides::place_of`]): the record's own side
+/// first, a single's lease or a pair's prefill, then a pair's decode side.
+/// `page` is the lease as a gateway's pages state it. A pair whose prefill
+/// ended at its gateway lists no prefill, and that side has no place.
+/// `None` where the pick holds no target a listed side names, and where
+/// one of the two is a single's lease and the other a pair's.
+#[cfg(feature = "controller")]
+fn listed_places(found: &Sides, page: &Sides) -> Option<[Option<u8>; 2]> {
+    match (found.decode, page.decode) {
+        (None, None) => Some([Some(found.place_of(page, Side::Single)?), None]),
+        (Some(_), Some(_)) => {
+            let decode = found.place_of(page, Side::Decode)?;
+            let prefill = if page.record.state.is_issued() {
+                Some(found.place_of(page, Side::Prefill)?)
+            } else {
+                None
+            };
+            Some([prefill, Some(decode)])
+        }
+        _ => None,
+    }
 }
 
 /// The lease `found`, both its parts, as the dispatch deadline's end left
@@ -3614,6 +3644,25 @@ impl Leases {
         self.remembered.forget(key);
         self.dispatched(counts, key, dispatch, at)?;
         Some(stood)
+    }
+
+    /// The side a dispatch read at `now` takes up again on the pair's
+    /// lease on file under `key` ([`Self::taken_up`]): the one the
+    /// deadline's pass ended beside its other side in flight. The lease
+    /// bears that pass's mark, and the file remembers it inside its age,
+    /// with that side read as issued. `None` for any other lease.
+    #[cfg(feature = "controller")]
+    fn due_side(&mut self, key: &Key, now: Instant) -> Option<Side> {
+        let place = self.records.get(key)?.decode;
+        if !self.decodes.get(place, key)?.due_ended {
+            return None;
+        }
+        let kept = self.remembered.get(key, now)?.sides;
+        Some(if kept.record.state.is_issued() {
+            Side::Prefill
+        } else {
+            Side::Decode
+        })
     }
 
     /// The pair's lease under `key` left the file at the end of `side`,
@@ -5004,39 +5053,57 @@ impl MemoryStore {
         held
     }
 
-    /// Lays `record`, a single's lease that a gateway's `Hello` pages
-    /// list, among the leases its file remembers, as one the end of its
-    /// dispatch deadline took at `now` ([`Remembered::keep`]): a served
-    /// controller's restore. A dispatch handed for it then files it by the
-    /// road of a dispatch said late ([`Leases::filed_again`]): the file
-    /// holds it again, booked, and the engine hears its issue ahead of
-    /// that dispatch. A lease listed while it waits for its dispatch stays
+    /// Lays `page`, a lease that a gateway's `Hello` pages list, among the
+    /// leases its file remembers, as one the end of its dispatch deadline
+    /// took at `now` ([`Remembered::keep`]): a served controller's
+    /// restore. A dispatch handed for it then files it by the road of a
+    /// dispatch said late ([`Leases::filed_again`]): the file holds it
+    /// again, booked, and the engine hears its issue ahead of that
+    /// dispatch. A lease listed while it waits for its dispatch stays
     /// remembered until its own `Dispatched` comes, inside the file's two
     /// bounds. No engine is told here, and no lease on file is ended.
     ///
+    /// The lease is a single's, or a pair's with its decode side. A pair's
+    /// sides are laid in the states the page hands: a decode side chosen
+    /// stands chosen, and a prefill that ended at its gateway stands
+    /// ended, so the decode's dispatch files the pair. A page states no
+    /// canary, so a pair laid from one says none.
+    ///
     /// A lease on file under the record's key stays as its file holds it,
     /// and so does one the file remembers under it: each knows more of the
-    /// lease than a page says. A record of a term above the store's, or
-    /// whose id names no file yet, is laid nowhere.
+    /// lease than a page says. One word of a page stands over a remembered
+    /// pair: where the page lists the decode alone, a remembered prefill
+    /// that still waits reads ended, and the decode's dispatch files the
+    /// pair. Where the decode the file remembers had ended, the page
+    /// restores nothing ([`Listed::Refused`]). A record of a term above the
+    /// store's, or whose id names no file yet, is laid nowhere.
     ///
-    /// `sent` is the page's word that the gateway sent the request. Its
-    /// dispatch is then owed at the place the page's target holds in the
-    /// pick the file knows ([`Listed::Sent`]): the page's own pick of one
-    /// target, or the pick of the lease the file remembers or holds as it
-    /// waits. A remembered pick that holds no such target restores nothing
-    /// ([`Listed::Refused`]). A lease on file whose pick holds none stays
-    /// as held, and is counted ([`Listed::OnFile`]): it stands, whatever
-    /// its page names. Until that dispatch is applied the lease is held
-    /// outside the bound of the file's places ([`Remembered::hold`]), so
-    /// no later lay lets it go. One that waits on file takes a whole new
-    /// dispatch deadline from `now`, written and queued as a waiting
-    /// lease's is: no pass ends it into a place ahead of its dispatch.
+    /// `sent` is the pages' word that the gateway sent the request: the
+    /// record's own side first, then a pair's decode side. Each dispatch
+    /// is then owed at the place the page's target holds in the pick the
+    /// file knows ([`Listed::Sent`]): the page's own pick of one target,
+    /// or the pick of the lease the file remembers or holds. A remembered
+    /// pick that holds no such target restores nothing
+    /// ([`Listed::Refused`]). On file, a side is owed its dispatch where
+    /// one still moves it: a side that waits, a decode that stands chosen,
+    /// or a side the deadline's pass ended beside one in flight, which its
+    /// dispatch takes up again ([`Leases::taken_up`]). A lease on file
+    /// that is owed none stays as held, and is counted
+    /// ([`Listed::OnFile`]): it stands, whatever its page names.
+    /// Until a dispatch is applied the lease is held outside the bound of
+    /// the file's places ([`Remembered::hold`]), so no later lay lets it
+    /// go: one laid here, and what the file remembers of one on file a
+    /// side of which that dispatch takes up again. One a side of which
+    /// waits on file takes a whole new dispatch deadline from `now`,
+    /// written and queued as a waiting lease's is: no pass ends it into a
+    /// place ahead of its dispatch.
     ///
     /// A lease laid while it waits holds the page's one target, as the
     /// first of its pick. A `Dispatched` at another index finds no target
     /// there, and files nothing.
     #[cfg(feature = "controller")]
-    pub(crate) fn remember(&self, record: LeaseRecord, sent: bool, now: Instant) -> Listed {
+    pub(crate) fn remember(&self, page: Sides, sent: [bool; 2], now: Instant) -> Listed {
+        let (record, [sent_own, sent_decode]) = (page.record, sent);
         // The file the id names for good, asked under a file's turn, as an
         // issue asks it ([`Self::issue_filed`]).
         let (id, files) = (record.lease.id, self.files.len());
@@ -5052,47 +5119,86 @@ impl MemoryStore {
             return Listed::Refused;
         }
         let key = (record.gateway, id);
-        if let Some(held) = leases.records.get_mut(&key).map(|held| &mut held.record) {
-            let waits = sent && held.decode.is_none() && held.state == LeaseState::ISSUED;
-            let Some(place) = waits.then(|| held.place_of(&record)).flatten() else {
-                return Listed::OnFile;
+        let on_file = leases.records.get(&key);
+        if let Some(found) = on_file.map(|held| leases.sides(&key, held)) {
+            let own_side = if found.decode.is_some() {
+                Side::Prefill
+            } else {
+                Side::Single
             };
-            // Its dispatch is owed and handed in this step. The lease
-            // waits one whole deadline for it from here, so no pass ends
-            // it into a place ahead of that word.
-            let deadline = now + DISPATCH_TTL;
-            held.dispatch_deadline = deadline;
-            leases.queue(deadline, key);
-            return Listed::Sent(place);
+            // A side the deadline's pass ended beside one in flight reads
+            // released on file: its dispatch takes it up again.
+            let due = leases.due_side(&key, now);
+            let moves = |side| takes_dispatch(&found, side) || due == Some(side);
+            let [own, decode] = listed_places(&found, &page).unwrap_or_default();
+            let own = own.filter(|_| sent_own && moves(own_side));
+            let decode = decode.filter(|_| sent_decode && moves(Side::Decode));
+            if own.is_none() && decode.is_none() {
+                return Listed::OnFile;
+            }
+            // A dispatch is owed and handed in this step. A side that
+            // waits has one whole deadline for it from here, so no pass
+            // ends it into a place ahead of that word. A decode that
+            // stands chosen waits under none.
+            let waiting = waits(&found, own_side) || waits(&found, Side::Decode);
+            if let Some(held) = leases.records.get_mut(&key).filter(|_| waiting) {
+                let deadline = now + DISPATCH_TTL;
+                held.record.dispatch_deadline = deadline;
+                leases.queue(deadline, key);
+            }
+            // The dispatch that takes a side up again reads what the file
+            // remembers of the lease: that is held outside the bound of
+            // the file's places until the word is applied.
+            if due.is_some() {
+                if let Some(kept) = leases.remembered.get(&key, now) {
+                    let (sides, keyed, canary) = (kept.sides, kept.keyed, kept.canary);
+                    leases.remembered.hold(key, sides, keyed, canary, now);
+                }
+            }
+            return Listed::Sent([own, decode]);
         }
         let known = leases.remembered.get(&key, now);
-        let known = known.map(|kept| (kept.sides, kept.keyed));
-        let page = Sides {
-            record,
-            decode: None,
-        };
-        let (found, keyed) = known.unwrap_or((page, true));
-        let single = found.decode.is_none();
-        let Some(place) = found.record.place_of(&record).filter(|_| single) else {
+        let known = known.map(|kept| (kept.sides, kept.keyed, kept.canary));
+        // A page says no canary.
+        let (mut found, keyed, canary) = known.unwrap_or((page, true, false));
+        let Some([own, decode]) = listed_places(&found, &page) else {
             return Listed::Refused;
         };
-        if sent {
-            leases.remembered.hold(key, found, keyed, now);
-            return Listed::Sent(place);
+        // A page that lists a pair's decode alone says its prefill ended
+        // at the gateway. A remembered prefill that still waits takes that
+        // end, so the decode's dispatch files the pair. Where the decode
+        // the file remembers had ended, no dispatch moves the lease: the
+        // page restores nothing.
+        let ended = page.decode.is_some() && !page.record.state.is_issued();
+        if ended && found.record.state.is_issued() {
+            if !takes_dispatch(&found, Side::Decode) {
+                return Listed::Refused;
+            }
+            found.record.state = page.record.state;
+            leases
+                .remembered
+                .settle(&key, Side::Prefill, page.record.state);
         }
-        // A page's lease is a single's: it says no canary.
+        if sent_own || sent_decode {
+            leases.remembered.hold(key, found, keyed, canary, now);
+            let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
+            return Listed::Sent(owed);
+        }
         if known.is_none() && leases.remembered.keep(key, found, true, false, now) {
             leases.next_due.ask();
         }
         Listed::Laid
     }
 
-    /// The ids of `gateway`'s single leases on file that stand dispatched:
-    /// what a served controller's restore asks ahead of its pages' inverse
-    /// rule. A pair's lease is none of them, since no page lists one, and
-    /// neither is a lease that waits for its dispatch, which its deadline
-    /// ends. A file that holds no lease in flight of the gateway is not
-    /// walked.
+    /// The sides of `gateway`'s leases on file that stand dispatched: what
+    /// a served controller's restore asks ahead of its pages' inverse
+    /// rule. A single's lease is named with no side. With `pairs`, each
+    /// dispatched side of a pair's lease is named too: the caller's pages
+    /// list a pair's side, so its gateway's build lists pairs. Without it
+    /// a pair's lease is none of them, since such a gateway's pages list
+    /// none. A side that waits for its dispatch is none either: its
+    /// deadline ends it. A file that holds no lease in flight of the
+    /// gateway is not walked.
     ///
     /// **This read takes the turn a decision takes**, a file at a time.
     /// One hold reads [`on_file::SIDES_A_TURN`] records at most, and the
@@ -5107,13 +5213,13 @@ impl MemoryStore {
     /// caller's second release finds nothing. A lease passed over stays on
     /// file, as before this read was made.
     #[cfg(feature = "controller")]
-    pub(crate) fn dispatched_singles(&self, gateway: GatewayId) -> Vec<LeaseId> {
-        let single = |(key, held): (&Key, &Held)| {
-            let record = &held.record;
-            let sent = matches!(record.state, LeaseState::Dispatched { .. });
-            (key.0 == gateway && record.decode.is_none() && sent).then_some(key.1)
-        };
-        let mut sent = Vec::new();
+    pub(crate) fn dispatched_sides(
+        &self,
+        gateway: GatewayId,
+        pairs: bool,
+    ) -> Vec<(LeaseId, Option<Side>)> {
+        let sent = |state: LeaseState| matches!(state, LeaseState::Dispatched { .. });
+        let mut sides = Vec::new();
         for at in 0..self.files.len() {
             for from in (0..).step_by(on_file::SIDES_A_TURN) {
                 let leases = self.turn_of(at);
@@ -5121,10 +5227,23 @@ impl MemoryStore {
                     break;
                 }
                 let part = leases.records.iter().skip(from);
-                sent.extend(part.take(on_file::SIDES_A_TURN).filter_map(single));
+                let part = part.take(on_file::SIDES_A_TURN);
+                for (key, held) in part.filter(|(key, _)| key.0 == gateway) {
+                    let found = leases.sides(key, held);
+                    let Some(decode) = found.decode else {
+                        sides.extend(sent(found.record.state).then_some((key.1, None)));
+                        continue;
+                    };
+                    let live = [
+                        (Side::Prefill, found.record.state),
+                        (Side::Decode, decode.state),
+                    ];
+                    let live = live.into_iter().filter(|(_, state)| pairs && sent(*state));
+                    sides.extend(live.map(|(side, _)| (key.1, Some(side))));
+                }
             }
         }
-        sent
+        sides
     }
 
     /// The gateways are gone past their grace: every lease of each released
