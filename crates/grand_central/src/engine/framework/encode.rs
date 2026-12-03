@@ -535,6 +535,53 @@ pub(super) struct EncodeScratch {
     bounded: Vec<u32>,
     /// The offered encoders a spread's next chunk may take ([`light`]).
     among: Vec<u32>,
+    /// Whether the pass decided its pair, and then whether it held each
+    /// side to the places above: the prefill's, then the decode's. `None`
+    /// from the pass's start, and behind a pass that answered ahead of its
+    /// pair. An entry that asks the pair's side shadows reads it right
+    /// behind the pass ([`Scratch::beside_encode_pair`]).
+    pair_under: Option<[bool; 2]>,
+}
+
+#[cfg(feature = "in-process")]
+impl Scratch {
+    /// Asks `ask` right behind an encode request's pass, with the
+    /// constraints the pass decided its pair under and this scratch as the
+    /// pair's decision left it. That is what an entry needs for the pair's
+    /// side shadows, which read what their live sides read. `cx` and
+    /// `decode_cx` are the two the pass was handed. A side the pass held to
+    /// places of its own is stated those places, which stand in the encode
+    /// side's buffers: the prefills of a class with an open encoder, the
+    /// decodes that take images.
+    ///
+    /// `None`, with nothing asked, where the pass decided no pair: it
+    /// answered ahead of it, as a decline or a gap. The word is the last
+    /// pass's on this scratch, so a caller asks behind its own pass and
+    /// nowhere else.
+    pub(crate) fn beside_encode_pair<R>(
+        &mut self,
+        (cx, decode_cx): (&Constraints<'_>, &Constraints<'_>),
+        ask: impl FnOnce(&Constraints<'_>, &Constraints<'_>, &mut Self) -> R,
+    ) -> Option<R> {
+        // The buffers leave the scratch while the asking writes it, as they
+        // leave it for the pass.
+        let side = self.encode.take()?;
+        let asked = side.pair_under.map(|[prefill, decode]| {
+            let prefill_held = Constraints {
+                places: Some(side.prefill_places.as_slice()),
+                ..*cx
+            };
+            let decode_held = Constraints {
+                places: Some(side.decode_places.as_slice()),
+                ..*decode_cx
+            };
+            let cx = if prefill { &prefill_held } else { cx };
+            let decode_cx = if decode { &decode_held } else { decode_cx };
+            ask(cx, decode_cx, self)
+        });
+        self.encode = Some(side);
+        asked
+    }
 }
 
 /// The places of a side of the pair whose rows the pass admits in part:
@@ -1346,6 +1393,9 @@ impl Engine {
         // pair entry takes the scratch whole while they hold its sides'
         // places.
         let mut side = scratch.encode.take().unwrap_or_default();
+        // Its word of the pair is this decision's too: one an earlier
+        // decision left goes here.
+        side.pair_under = None;
         let decision = self.encode_pair(
             facts, pool, pools, encode, items, cx, decode_cx, encode_cx, unmet, scratch, &mut side,
             placed,
@@ -1462,6 +1512,8 @@ impl Engine {
         // pair's alone: the pair entry answers it over the pools as handed,
         // and no pass of the encode side is laid for it.
         if !items.lays_a_pass(pixels) {
+            // Decided under the constraints as handed: no side is held.
+            side.pair_under = Some([false; 2]);
             return self.decide_pair(facts, pool, pools, cx, decode_cx, scratch);
         }
         let encode_facts = RequestFacts {
@@ -1704,6 +1756,11 @@ impl Engine {
             };
             decode_cx = &decode_held;
         }
+        // The pair is decided under each side's places where this pass
+        // held it to them: the word an entry reads behind the pass, for
+        // the pair's side shadows ([`Scratch::beside_encode_pair`]). No
+        // line below writes the scratch that decision leaves.
+        side.pair_under = Some([!every_prefill, !every_decode]);
         // The pair's pick is read where its decision stands, and that
         // decision is returned: taking the pick out and putting it back
         // copies it twice.

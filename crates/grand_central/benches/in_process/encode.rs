@@ -411,9 +411,11 @@ pub(super) fn runs(run: &Run) -> bool {
     if !name.starts_with("encode_") {
         return false;
     }
-    // A shadow profile decides beside a single request's decision, and the
-    // rule for a list over its thresholds is a pair's cell's to run.
-    assert!(run.shadow == Shadowed::No, "an encode cell runs no shadow");
+    // A shadow at a binding of another model is a single request's cell's
+    // to name, and the rule for a list over its thresholds is a pair's
+    // cell's to run.
+    let other = run.shadow == Shadowed::Other;
+    assert!(!other, "an encode cell names no shadow at another model");
     assert!(run.labels == 0, "an encode cell lists no label");
     assert!(run.admission.is_none(), "an encode cell names no admission");
     assert!(
@@ -451,7 +453,10 @@ pub(super) fn runs(run: &Run) -> bool {
     let fewest = if prepared { ITEMS } else { 1 };
     let encoders = side("encoder", (run.workers / 8).max(fewest), WorkerType::Encode);
     ENCODERS.store(encoders.len(), Ordering::Relaxed);
-    let document = document();
+    let mut document = document();
+    if run.shadow == Shadowed::Twin {
+        pair::shadow_each_side(&mut document);
+    }
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
