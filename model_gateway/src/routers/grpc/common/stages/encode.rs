@@ -71,7 +71,7 @@ use crate::routers::{
         context::{ClientSelection, EncodeOutputs, RequestContext, RequestType, WorkerSelection},
         multimodal::{
             assemble_media_refs, assemble_tokenspeed_for_encode, assembly_error_response,
-            check_forwarded_references,
+            check_forwarded_hosts, check_forwarded_references,
             ec_push::{push_destination, ImageFanout, PushEncodePlan},
             media_plan_chat, media_plan_messages, mm_rdma_exporter, worker_supports_ec_transfer,
             MmRefsError, MultimodalIntermediate,
@@ -639,6 +639,12 @@ pub(crate) fn plan_prepared_input(
         ));
     }
     check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
+    // The encode worker fetches the references as written: their hosts are
+    // held to the media fetch policy as far as each URL's own text says.
+    if let Some(multimodal) = ctx.components.multimodal.as_deref() {
+        check_forwarded_hosts(&plan, &multimodal.media_connector)
+            .map_err(PreparedInputError::MediaRefs)?;
+    }
     let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;
     // The prepared-input wire carries a reference's URL and detail alone:
     // an item's per-item hints have no field there, so a hinted request is

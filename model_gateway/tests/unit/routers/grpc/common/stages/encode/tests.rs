@@ -612,7 +612,11 @@ mod prepared_input_plan {
         routers::{
             common::snapshot::WorkerRegistry,
             error::extract_error_code_from_response,
-            grpc::{backend_client::BasicWorkerBuilder, context::EncodeWorkerAssignment},
+            grpc::{
+                backend_client::BasicWorkerBuilder,
+                context::EncodeWorkerAssignment,
+                multimodal::{MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings},
+            },
         },
         server::health::prepared_pipeline_ready as pipeline_ready,
     };
@@ -725,6 +729,63 @@ mod prepared_input_plan {
             plan_prepared_input(&hinted),
             Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported))
         ));
+    }
+
+    /// The encode worker fetches a prepared request's references as written,
+    /// so their hosts are held to the media fetch policy before the plan is
+    /// made: the router-side fetch's sentence under its code, the item named.
+    #[test]
+    fn a_prepared_input_url_is_held_to_the_media_fetch_policy() {
+        let multimodal = MultimodalComponents::new(
+            Arc::new(MultimodalConfigRegistry::new()),
+            None,
+            None,
+            &MultimodalSettings::default(),
+        )
+        .expect("components");
+        let mut components = test_components();
+        Arc::get_mut(&mut components)
+            .expect("the components have one owner")
+            .multimodal = Some(Arc::new(multimodal));
+        let plan_for = |url: &str| {
+            let request = serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": "https://media.example/1.png"}},
+                        {"type": "image_url", "image_url": {"url": url}}
+                    ]
+                }]
+            }))
+            .unwrap();
+            plan_prepared_input(&RequestContext::for_chat(
+                Arc::new(request),
+                None,
+                "test-model".into(),
+                Arc::clone(&components),
+            ))
+        };
+
+        let Err(PreparedInputError::MediaRefs(err)) = plan_for("http://127.0.0.1:8000/1.png")
+        else {
+            panic!("a loopback host is refused");
+        };
+        assert_eq!(err.code(), "invalid_multimodal_request");
+        assert_eq!(
+            err,
+            MmRefsError::InvalidReference {
+                index: 1,
+                cause: "media host '127.0.0.1' resolves to 127.0.0.1, a loopback address, which \
+                        media is not fetched from unless private media hosts are allowed"
+                    .to_string(),
+            }
+        );
+        let prepared = plan_for("https://media.example/2.png")
+            .ok()
+            .flatten()
+            .expect("a public name is planned");
+        assert_eq!(prepared.hashes().len(), 2);
     }
 
     #[test]
