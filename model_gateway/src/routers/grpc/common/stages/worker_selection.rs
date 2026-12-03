@@ -1419,8 +1419,9 @@ impl WorkerSelectionStage {
     /// placement makes that call where the engine decides, and a classic
     /// selection never makes it. A first selection hands the call that
     /// states the request's caller, which rides with two references. A
-    /// retry hands what its first answer kept of the body, and states a
-    /// pair's caller again under the spec in force at that attempt.
+    /// retry hands what its first answer kept of the body, and states the
+    /// request's caller again under the spec in force at that attempt: a
+    /// pair's, and an encode request's.
     ///
     /// Under a controller a pair pinned to no wire is asked ahead of the
     /// admission ([`Self::ask_pd_pair`]), and the wait is awaited here,
@@ -12146,8 +12147,8 @@ mod tests {
     /// request is traced under the binding's own, `live` and `later`. That
     /// holds for a request that carries an image and for one that carries
     /// none: each is traced by both rows, the prefill's and then the
-    /// decode's. The mode states no caller, so the check refuses the
-    /// canary by `tenants`, by its path.
+    /// decode's. The mode states a request's caller too: a canary by
+    /// `tenants` stands in the file of those cases (`encode_callers`).
     #[tokio::test]
     async fn an_encode_request_is_placed_by_its_bindings_canary_by_a_header() {
         use smg_grand_central::document::PolicySpec;
@@ -12187,12 +12188,6 @@ mod tests {
             ..RouterConfig::default()
         };
         let stages = config.stage_table(None);
-        let by_tenants = document(r#""tenants":["auth:acme"]"#);
-        let refused = config.hosted_policy(&by_tenants, &stages);
-        let said = refused.err().map(|refused| refused.to_string());
-        let said = said.unwrap_or_default();
-        let begins = "bindings[0].canary.tenants: a canary by tenants on a binding of the epd plan";
-        assert!(said.starts_with(begins), "{said}");
         let by_header = document(r#""header":{"name":"x-canary","values":["on"]}"#);
         let spec = config.hosted_policy(&by_header, &stages);
         let spec = spec.expect("the gateway's check takes a canary under the epd plan");

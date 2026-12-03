@@ -2,8 +2,9 @@
 //! encode mode's selection: a first selection off the request's input, with
 //! an item and with none, and a retry off the meta its context kept. The
 //! spec in force is checked by the gateway's own check over its own table.
-//! Its `epd` bindings give one tenant a prefill profile of its own, and the
-//! bands over `default` another.
+//! Under one spec, `epd` bindings give one tenant a prefill profile of its
+//! own, and the bands over `default` another. Under the other, the one
+//! reader of a tenant is the canary of the spec's one `epd` binding.
 
 use smg_grand_central::{document::PolicySpec, engine::Scorer, stages::StageRegistry};
 
@@ -31,18 +32,20 @@ use crate::{
 const MODEL: &str = "test-model";
 
 /// An encode stage over one encoder, one prefill and one decode of
-/// [`MODEL`], whose engine finds an encode request's binding by the
-/// request's caller. The spec's three `epd` bindings differ in their
-/// prefill profile: the requests of [`OWN_TENANT`] go to `own`, every other
-/// request in the band of `interactive` or over it to `high`, and the rest
-/// to `rest`. Each of the three profiles holds a scorer that says its name.
+/// [`MODEL`], under a spec of the `bindings` given. Each profile of `says`
+/// holds a scorer that says the profile's name, and each profile of
+/// `turns` takes turns. The bindings name a profile of `says` for a pair's
+/// prefill side, so a selection says which profile picked its prefill.
 ///
 /// The spec is checked as a gateway checks the one it hosts
 /// (`RouterConfig::hosted_policy`), over the table of a gateway in the
-/// encode mode whose scheduler is on (`RouterConfig::stage_table`): the
-/// check takes a tenant and a band in the `match` of an `epd` binding.
-/// Every tenant's highest class is `system`.
-fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
+/// encode mode whose scheduler is on (`RouterConfig::stage_table`). Every
+/// tenant's highest class is `system`.
+fn stage_under(
+    says: &[&'static str],
+    turns: &[&str],
+    bindings: &str,
+) -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let registry = ec_registry(
         MODEL,
         &[
@@ -53,29 +56,23 @@ fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     );
     let said = Said::default();
     let mut stages = StageRegistry::builtin();
-    for word in ["own", "high", "rest"] {
+    let mut profiles = Vec::new();
+    for &word in says {
         let heard = Arc::clone(&said);
-        let says = move || -> Box<dyn Scorer> { Box::new(SaysProfile(Arc::clone(&heard), word)) };
-        stages.scorer(word, says).expect("a free name");
+        let scorer = move || -> Box<dyn Scorer> { Box::new(SaysProfile(Arc::clone(&heard), word)) };
+        stages.scorer(word, scorer).expect("a free name");
+        profiles.push(format!(r#""{word}":{{"score":["{word}"],"pick":"best"}}"#));
     }
-    let sides = |prefill: &str| {
-        let profiles = format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
-        format!(r#""plan":"epd","profiles":{profiles}"#)
-    };
-    let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+    for name in turns {
+        profiles.push(format!(
+            r#""{name}":{{"filter":["healthy"],"pick":"round-robin"}}"#
+        ));
+    }
+    let profiles = profiles.join(",");
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
-            "profiles":{{"own":{{"score":["own"],"pick":"best"}},
-                         "high":{{"score":["high"],"pick":"best"}},
-                         "rest":{{"score":["rest"],"pick":"best"}},
-                         "items":{turns},"later":{turns}}},
-            "bindings":[
-              {{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
-              {{"match":{{"model":"*","priority":{{"min":1}}}},{high}}},
-              {{"match":{{"model":"*"}},{rest}}}]}}"#,
-        own = sides("own"),
-        high = sides("high"),
-        rest = sides("rest"),
+            "profiles":{{{profiles}}},
+            "bindings":[{bindings}]}}"#
     );
     let document: PolicySpec = serde_json::from_str(&text).expect("a policy spec");
     let config = RouterConfig {
@@ -110,6 +107,44 @@ fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
         None,
     );
     (stage, registry, said)
+}
+
+/// [`stage_under`] a spec whose engine finds an encode request's binding by
+/// the request's caller. Its three `epd` bindings differ in their prefill
+/// profile: the requests of [`OWN_TENANT`] go to `own`, every other request
+/// in the band of `interactive` or over it to `high`, and the rest to
+/// `rest`. The check takes a tenant and a band in the `match` of an `epd`
+/// binding.
+fn encode_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
+    let sides = |prefill: &str| {
+        let profiles = format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
+        format!(r#""plan":"epd","profiles":{profiles}"#)
+    };
+    let bindings = format!(
+        r#"{{"match":{{"model":"*","tenant":"{OWN_TENANT}"}},{own}}},
+           {{"match":{{"model":"*","priority":{{"min":1}}}},{high}}},
+           {{"match":{{"model":"*"}},{rest}}}"#,
+        own = sides("own"),
+        high = sides("high"),
+        rest = sides("rest"),
+    );
+    stage_under(&["own", "high", "rest"], &["items", "later"], &bindings)
+}
+
+/// [`stage_under`] a spec whose one reader of a tenant is a canary. Its one
+/// `epd` binding matches by no fact of the request, and its canary takes
+/// the requests of [`OWN_TENANT`]: the binding's own prefill profile is
+/// `live`, and the canary's is `next`. The check takes a canary by
+/// `tenants` on an `epd` binding, and holds its list to the gateway's
+/// tenant keys.
+fn canary_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
+    let binding = format!(
+        r#"{{"match":{{"model":"*"}},"plan":"epd",
+            "profiles":{{"encode":"items","prefill":"live","decode":"later"}},
+            "canary":{{"profiles":{{"prefill":"next","decode":"after"}},
+                       "tenants":["{OWN_TENANT}"]}}}}"#
+    );
+    stage_under(&["live", "next"], &["items", "later", "after"], &binding)
 }
 
 /// A generate request's context for [`MODEL`], of the caller `tenant` in
@@ -202,6 +237,46 @@ async fn an_encode_requests_retry_is_decided_by_the_binding_its_caller_names() {
             };
             retry.caller = Some(TenantRequestMeta::new(TenantKey::new(next)));
             retry.headers = None;
+            stage.reselect(&mut retry, &plan).await.expect("a retry");
+            assert_eq!(said_since(&said), [next_profile], "{row}, as {next}");
+        }
+    }
+}
+
+/// An encode request is placed under its binding's canary by `tenants`,
+/// under a spec whose one reader of a tenant is that canary: the mode
+/// states the request's tenant there too. The canary's profile picks the
+/// prefill of a request of the listed tenant, and the binding's own picks
+/// every other request's and that of a request that states no caller, with
+/// an image and with none. A retry selects its pair alone and states the
+/// caller again off the meta its context kept: it is the canary's where
+/// that meta names the listed tenant, and the binding's own where it names
+/// another.
+#[tokio::test]
+async fn an_encode_request_is_placed_by_its_bindings_canary_by_tenants() {
+    let (stage, registry, said) = canary_stage();
+    let plan = retained_plan(&[1, 2, 3]);
+    for pictured in [true, false] {
+        for (tenant, profile) in [
+            (Some(OWN_TENANT), "next"),
+            (Some("auth:other"), "live"),
+            (None, "live"),
+        ] {
+            let mut first = encode_ctx(&registry, tenant, None, pictured);
+            stage.execute(&mut first).await.expect("a placement");
+            let row = format!("{tenant:?}, an image: {pictured}");
+            assert_eq!(said_since(&said), [profile], "{row}");
+            assert_eq!(encoders_of(&first), usize::from(pictured), "{row}");
+
+            let mut retry = Box::new(first).into_dispatch().expect("the build");
+            stage.reselect(&mut retry, &plan).await.expect("a retry");
+            assert_eq!(said_since(&said), [profile], "{row}, a retry");
+
+            let (next, next_profile) = match tenant {
+                Some(OWN_TENANT) => ("auth:third", "live"),
+                _ => (OWN_TENANT, "next"),
+            };
+            retry.caller = Some(TenantRequestMeta::new(TenantKey::new(next)));
             stage.reselect(&mut retry, &plan).await.expect("a retry");
             assert_eq!(said_since(&said), [next_profile], "{row}, as {next}");
         }

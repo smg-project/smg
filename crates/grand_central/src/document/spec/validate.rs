@@ -1420,10 +1420,6 @@ const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
 /// it behind the key's path ([`canary_lacks`]).
 const ENCODE_SIDE_OF_A_CANARY: &str = "a canary profile of the encode side";
 
-/// What a canary under the `epd` plan may not list, as its refusal prints
-/// it behind the list's path ([`canary_lacks`]).
-const TENANTS_OF_AN_EPD_CANARY: &str = "a canary by tenants on a binding of the epd plan";
-
 /// What this build lacks for the canary of the binding `b`, by the path
 /// that asks it: `None` for the canary of a binding of one profile, in
 /// any host, and for the canary of a binding of a plan of several sides
@@ -1447,10 +1443,9 @@ const TENANTS_OF_AN_EPD_CANARY: &str = "a canary by tenants on a binding of the 
 /// each item's encoder runs the binding's own encode profile whichever
 /// profile decides the pair. So such a canary names a profile for the
 /// prefill side, for the decode side or for both, and `profiles.encode`
-/// is refused by its own path. An encode request states no caller yet,
-/// in any host: its binding's match reads none ([`UnderAPlan::EPD`]). So
-/// such a canary by tenants would take no encode request, and its list
-/// is refused by its own path.
+/// is refused by its own path. Such a canary by tenants takes the encode
+/// requests of its tenants, under a host that states each request's
+/// tenant: that word is said of an encode request too.
 ///
 /// A canary of one `profile` under a plan of several sides is in no build.
 /// A document wrote it so before a canary named its sides, and it is
@@ -1470,14 +1465,8 @@ fn canary_lacks(
         PlanName::PdPair | PlanName::Epd if cx.follows_first_decisions => {
             // The `pd-pair` plan holds no encode side: the key is refused
             // there with the canary's profiles ([`canary_sides`]).
-            if canary.profiles.contains_key("encode") {
-                let path = at.sub("profiles").field("encode");
-                return Some((path, ENCODE_SIDE_OF_A_CANARY));
-            }
-            // An encode request states no caller yet: its canary takes none
-            // by one, and the list is refused by its own path.
-            let listed = b.plan == Some(PlanName::Epd) && !canary.tenants.is_empty();
-            return listed.then(|| (at.field("tenants"), TENANTS_OF_AN_EPD_CANARY));
+            let encode = canary.profiles.contains_key("encode");
+            return encode.then(|| (at.sub("profiles").field("encode"), ENCODE_SIDE_OF_A_CANARY));
         }
         PlanName::PdPair => "a canary under the pd-pair plan",
         PlanName::Epd => "a canary under the epd plan",

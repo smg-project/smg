@@ -1111,7 +1111,6 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`. The canary decides the requests of those tenants. An id is compared byte for byte, and an empty one is refused.
 - A request that states no tenant is decided by the binding's own profile.
 - `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. An SMG gateway states it, and an id there is a tenant key, by that section's rules. The standalone service states it.
-- An encode request is the exception. It states no caller yet, so the validator refuses a `canary` by `tenants` on an `epd` binding at `canary.tenants`.
 - `header` names a header and its values, as in `canary: { profile: next, header: { name: x-canary, values: ["on"] } }`. The canary decides the requests that carry it.
 - The header is read as [`match.header`](#a-header) reads it. It is listed in `view.headers`. With no `values` its presence is enough, an empty value too.
 - A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.
@@ -1177,7 +1176,6 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 | Path | What is refused |
 |---|---|
 | `canary.tenants` | A canary by tenants under a host that states no request's tenant. |
-| `canary.tenants` | A canary by tenants on an `epd` binding: an encode request states no caller yet. |
 | `canary` | A canary of one `profile` under a pair's plan. |
 | `canary.profiles.encode` | A canary profile for the encode side of `epd`. |
 | `canary` | A canary on a `pd-pair` or an `epd` binding in a spec that matches on a fact of the request. |

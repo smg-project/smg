@@ -65,7 +65,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 
 Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
 
-The two `stating` calls are said of every request the host places, under any plan. A pair's request states its tenant and its band too, and a `pd-pair` binding matches by them.
+The two `stating` calls are said of every request the host places, under any plan. A pair's request and an encode request state their tenant and their band too, and a `pd-pair` or an `epd` binding matches by them.
 
 `asking_by_placing_calls` is a sum. It says each word the placing calls keep with nothing more asked of their host. Today those are `keying_by_binding`, `following_first_decisions` and one word with no call of its own. By that word the engine over worker lists keeps a table of holders for each profile that reads rows of its own.
 

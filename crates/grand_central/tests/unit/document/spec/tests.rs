@@ -2977,24 +2977,23 @@ fn a_canary_names_its_profiles_as_its_binding_does() {
     let refused = third.validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
     assert_eq!(not_in_build(&third), (at(""), lacks));
-    // An encode request states no caller yet. So under `epd` a canary by
-    // tenants is refused by the list's own path, also over a catalog that
-    // states a request's tenant. A pair's is taken there.
+    // A canary by tenants under `epd` is taken as a pair's is, over a
+    // catalog that states a request's tenant: an encode request states its
+    // caller as a pair does. Over a catalog that states none, the list is
+    // refused by its own path, as under every plan.
+    let listed = r#"{"profiles":{"decode":"q"},"tenants":["acme"]}"#;
+    let (path, what) = (at(".tenants"), "a canary by tenants");
+    let refused = epd(listed).validate_in(&says, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
     let stated = StageRegistry::builtin().following_first_decisions();
     let stated = stated.stating_tenants();
-    let listed = r#"{"profiles":{"decode":"q"},"tenants":["acme"]}"#;
-    let (path, what) = (
-        at(".tenants"),
-        "a canary by tenants on a binding of the epd plan",
-    );
-    let refused = epd(listed).validate_in(&stated, &[]).err();
-    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    assert_eq!(epd(listed).validate_in(&stated, &[]).err(), None);
     assert_eq!(pair(listed).validate_in(&stated, &[]).err(), None);
     // The list is a lack the check notes: a fault of the document's shape
     // answers ahead of it, as ahead of every `epd` canary before.
     let stray = r#"{"profiles":{"decode":"nope"},"tenants":["acme"]}"#;
     let (path, name) = (at(".profiles.decode"), "nope".to_owned());
-    let refused = epd(stray).validate_in(&stated, &[]).err();
+    let refused = epd(stray).validate_in(&says, &[]).err();
     assert_eq!(refused, Some(SpecError::UnknownProfileAt { path, name }));
     // Not in this build under any catalog: one profile under a pair's
     // plan, also where the catalog says the word.
