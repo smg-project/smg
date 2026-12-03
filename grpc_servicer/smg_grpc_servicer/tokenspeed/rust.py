@@ -57,7 +57,7 @@ import multiprocessing
 import os
 import signal
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.constrained_decoding import (
@@ -530,13 +530,14 @@ def default_kv_events_config(
     environ: Mapping[str, str] | None = None,
     model_config: Any = None,
     unless: Callable[[], str | None] | None = None,
+    exclude: Iterable[int | None] = (),
 ) -> str | None:
     """Turn TokenSpeed's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or None: the
     shared rule (``rust_lifecycle.apply_kv_events_default``) with
     :func:`default_kv_events_json` at a free port of this host, one per
     attention-DP rank (each publishes at the port after its predecessor's),
-    applied to the server args before the facts and the schedulers are built
+    clear of the gRPC port and of ``exclude``, applied to the server args before the facts and the schedulers are built
     from them, unless the engine cannot serve the publisher for this model
     (:func:`kv_events_unpublishable`, on ``model_config`` when the caller has
     TokenSpeed's ``ModelConfig`` already): then the publisher stays off and
@@ -549,6 +550,7 @@ def default_kv_events_config(
         environ=environ,
         ranks=EngineConfigView(server_args).server_args.attention_dp_size or 1,
         unless=unless or (lambda: kv_events_unpublishable(server_args, model_config)),
+        exclude=exclude,
     )
 
 
@@ -904,7 +906,7 @@ class TokenSpeedLauncher(RustLauncher):
             self._cached_model_config = _model_config(args)
         return self._cached_model_config
 
-    def kv_events_default(self, args: Any) -> str | None:
+    def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
         # An encode worker runs the vision tower only, with no KV cache to
         # publish from: its server args are left as given (the Python server's
         # rule). The engine's word is asked on the model config the facts read
@@ -917,7 +919,7 @@ class TokenSpeedLauncher(RustLauncher):
             self._kv_events_left_off = kv_events_left_off(reason) if reason else None
             return reason
 
-        return default_kv_events_config(args, unless=unpublishable)
+        return default_kv_events_config(args, unless=unpublishable, exclude=exclude)
 
     def facts(self, args: Any) -> dict[str, Any]:
         facts = {**model_facts(args, self.model_config(args)), **server_facts(args)}

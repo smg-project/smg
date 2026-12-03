@@ -2372,7 +2372,7 @@ def test_the_switch_refuses_a_host_with_no_free_publisher_port_as_the_rust_path_
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
     refusal = "no block of 1 consecutive free ports for the KV event publishers"
 
-    def no_block(ranks=1):
+    def no_block(ranks=1, exclude=()):
         raise rust_lifecycle.ServicerConfigError(
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
@@ -2540,3 +2540,20 @@ def test_model_info_advertises_the_encoder_cache_connector():
         "ec_producer",
         [],
     )
+
+
+def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):
+    """``serve`` names the ports it is about to bind (the metrics port among
+    them, which ``target.port`` does not cover): the launcher passes them on
+    to the publishers' draw."""
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    args = argparse.Namespace(model="org/m", port=50051)
+    assert rust.VllmLauncher().kv_events_default(args, exclude=(29100,)) is not None
+    assert {50051, 29100} <= asked[-1]

@@ -475,7 +475,7 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
     monkeypatch.delenv(tokenspeed_rust.KV_EVENTS_ENV, raising=False)
     refusal = "no block of 1 consecutive free ports for the KV event publishers"
 
-    def no_block(ranks=1):
+    def no_block(ranks=1, exclude=()):
         raise rust_lifecycle.ServicerConfigError(
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )

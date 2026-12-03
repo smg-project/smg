@@ -55,7 +55,7 @@ import multiprocessing
 import os
 import signal
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.constrained_decoding import (
@@ -99,6 +99,7 @@ from smg_grpc_servicer.sglang.model_artifacts import (
 from smg_grpc_servicer.sglang.scheduler_metrics import (
     SchedulerMetricsEndpoint,
     serve_scheduler_metrics,
+    sidecar_port,
 )
 from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, media_warmup, warmup_inputs, warmup_wire
 
@@ -319,21 +320,24 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
 
 
 def default_kv_events_config(
-    server_args: Any, environ: Mapping[str, str] | None = None
+    server_args: Any,
+    environ: Mapping[str, str] | None = None,
+    exclude: Iterable[int | None] = (),
 ) -> str | None:
     """Turn SGLang's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or None: the
     shared rule (``rust_lifecycle.apply_kv_events_default``) with
     :func:`default_kv_events_json` at a free port of this host, one per
-    scheduler (each publishes at the port after its predecessor's), applied
-    to the server args before the facts and the schedulers are built from
-    them."""
+    scheduler (each publishes at the port after its predecessor's), clear of
+    the gRPC port and of ``exclude``, applied to the server args before the
+    facts and the schedulers are built from them."""
     return apply_kv_events_default(
         server_args,
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
         ranks=EngineConfigView(server_args).server_args.scheduler_count,
+        exclude=exclude,
     )
 
 
@@ -584,8 +588,13 @@ class SglangLauncher(RustLauncher):
     def prepare(self, args: Any) -> None:
         prepare_model_metadata(args)
 
-    def kv_events_default(self, args: Any) -> str | None:
-        return default_kv_events_config(args)
+    def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
+        return default_kv_events_config(args, exclude=exclude)
+
+    def listener_ports(self, args: Any) -> tuple[int, ...]:
+        # The scheduler metrics endpoint (``launch``, under --enable-metrics)
+        # binds the sidecar's port once the ranks started.
+        return (sidecar_port(args),) if getattr(args, "enable_metrics", False) else ()
 
     def facts(self, args: Any) -> dict[str, Any]:
         """Share the resolved model config between model facts and the wire dtype label."""

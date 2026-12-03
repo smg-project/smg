@@ -55,6 +55,7 @@ from smg_grpc_servicer.sglang.scheduler_launcher import (
     launch_scheduler_process_only,
     terminate_scheduler_processes,
 )
+from smg_grpc_servicer.sglang.scheduler_metrics import sidecar_port
 from smg_grpc_servicer.sglang.scheduler_watchdog import wait_for_scheduler_shutdown
 from smg_grpc_servicer.sglang.servicer import SGLangSchedulerServicer
 from smg_grpc_servicer.sglang.warmup import WARMUP_ENV, warmup_inputs, warmup_wire
@@ -151,6 +152,17 @@ def handshake_model_info(server_args: ServerArgs, scheduler_info: dict, facts: A
     }
 
 
+def _http_sidecar_ports(
+    server_args: Any, on_request_manager_ready: Callable | None
+) -> tuple[int, ...]:
+    """The port SGLang's HTTP sidecar (/metrics, admin and profiling) binds
+    once ``on_request_manager_ready`` fires (:func:`sidecar_port`). Empty
+    without the callback: then nothing starts the sidecar."""
+    if on_request_manager_ready is None:
+        return ()
+    return (sidecar_port(server_args),)
+
+
 async def serve_grpc(
     server_args: ServerArgs,
     model_info: dict | None = None,
@@ -200,8 +212,13 @@ async def serve_grpc(
         # servicer are built from them, so SubscribeKvEvents relays the events
         # a cache-aware router routes by (the rule, the opt-out and the log
         # line of `RustLauncher.serve`); a host with no free block of ports
-        # is refused here as on the Rust path.
-        if default_kv_events_config(server_args) is not None:
+        # is refused here as on the Rust path. The publishers' ports are drawn
+        # clear of SGLang's HTTP sidecar too: the embedding process binds it
+        # from `on_request_manager_ready`, after the schedulers started,
+        # whether or not metrics are on. The gRPC port is kept clear by the
+        # draw itself.
+        sidecar = _http_sidecar_ports(server_args, on_request_manager_ready)
+        if default_kv_events_config(server_args, exclude=sidecar) is not None:
             announce_kv_events_default("SGLang", KV_EVENTS_ENV, logger)
         prepare_model_metadata(server_args)
     except ServicerConfigError as error:

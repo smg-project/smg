@@ -1540,3 +1540,37 @@ def test_launcher_facts_share_resolved_dtype(monkeypatch, dtype):
     facts = rust.SglangLauncher().facts(args)
     assert calls == [args]
     assert json.loads(facts["server_args_json"])["multimodal_encoder_dtype"] == dtype
+
+
+def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):
+    """``serve`` names the ports it is about to bind (the metrics port among
+    them, which ``target.port`` does not cover): the launcher passes them on
+    to the publishers' draw."""
+    asked: list = []
+
+    def endpoint(ranks=1, exclude=()):
+        asked.append(set(exclude))
+        return "tcp://*:20000"
+
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    args = _server_args(kv_events_config=None)
+    assert rust.SglangLauncher().kv_events_default(args, exclude=(29100,)) is not None
+    assert {30011, 29100} <= asked[-1]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "ports"),
+    [
+        ({"enable_metrics": True}, (30012,)),
+        ({"enable_metrics": True, "smg_http_sidecar_port": 29300}, (29300,)),
+        ({"enable_metrics": False}, ()),
+        ({}, ()),
+    ],
+    ids=["default-port", "named-port", "metrics-off", "no-flag"],
+)
+def test_the_launcher_names_the_scheduler_metrics_port_it_binds_beside_the_engine(overrides, ports):
+    """Under --enable-metrics the launcher serves the scheduler's metrics at
+    the sidecar's port once the ranks started (``launch``), after the port
+    draws: ``serve`` keeps them clear of it."""
+    assert rust.SglangLauncher().listener_ports(_server_args(**overrides)) == ports

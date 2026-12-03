@@ -26,7 +26,7 @@ def test_object_storage_metadata_is_prepared_before_native_publish(server_mod, m
     class Published(Exception):
         pass
 
-    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args: None)
+    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args, exclude=(): None)
     monkeypatch.setattr(
         server_mod, "prepare_model_metadata", lambda args: calls.append(args.model_path)
     )
@@ -48,7 +48,7 @@ def test_object_storage_download_failure_is_a_startup_configuration_error(server
     def denied(_args):
         raise ServicerConfigError("object storage access denied")
 
-    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args: None)
+    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args, exclude=(): None)
     monkeypatch.setattr(server_mod, "prepare_model_metadata", denied)
     args = SimpleNamespace(model_path="s3://bucket/checkpoint", disaggregation_mode="null")
     with pytest.raises(SystemExit) as error:
@@ -815,7 +815,7 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
     monkeypatch.delenv(sglang_rust.KV_EVENTS_ENV, raising=False)
     refusal = "no block of 1 consecutive free ports for the KV event publishers"
 
-    def no_block(ranks=1):
+    def no_block(ranks=1, exclude=()):
         raise rust_lifecycle.ServicerConfigError(
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
@@ -830,6 +830,42 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
     assert raised.value.code == 2
     assert refusal in caplog.text and "--kv-events-config" in caplog.text
     launched.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("hook", "sidecar_port", "excluded"),
+    [
+        (True, None, {50052}),
+        (True, 29300, {29300}),
+        (False, None, set()),
+    ],
+    ids=["default-port", "named-port", "no-hook"],
+)
+def test_the_python_path_draws_the_publishers_clear_of_sglangs_http_sidecar(
+    monkeypatch, server_mod, hook, sidecar_port, excluded
+):
+    """SGLang's embedding process binds its HTTP sidecar from
+    `on_request_manager_ready`, after the schedulers started and so after the
+    publishers' ports were drawn, at --smg-http-sidecar-port or else the gRPC
+    port + 1: the draw is told to keep clear of it. Without the hook nothing
+    binds there, and nothing extra is excluded."""
+    from smg_grpc_servicer import rust_lifecycle
+
+    asked: list = []
+
+    def recorded(server_args, exclude=()):
+        asked.append(set(exclude))
+        raise rust_lifecycle.ServicerConfigError("the draw is where this test stops")
+
+    monkeypatch.setattr(server_mod, "default_kv_events_config", recorded)
+    server_args = _serving_server(monkeypatch, server_mod, [], scheduler_exited=False)
+    server_args.smg_http_sidecar_port = sidecar_port
+    callback = AsyncMock() if hook else None
+    with pytest.raises(SystemExit):
+        asyncio.run(
+            server_mod.serve_grpc(server_args, model_info={}, on_request_manager_ready=callback)
+        )
+    assert asked == [excluded]
 
 
 def test_the_sidecar_note_on_the_rust_servicer_names_metrics_and_warns_when_asked_for(

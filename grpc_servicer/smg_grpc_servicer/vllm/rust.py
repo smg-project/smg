@@ -48,7 +48,7 @@ import json
 import logging
 import multiprocessing
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.constrained_decoding import structural_tag_vocabulary
@@ -245,7 +245,9 @@ def ec_transfer_facts(vllm_config: Any) -> dict[str, Any]:
 
 
 def default_kv_events_config(
-    args: argparse.Namespace, environ: Mapping[str, str] | None = None
+    args: argparse.Namespace,
+    environ: Mapping[str, str] | None = None,
+    exclude: Iterable[int | None] = (),
 ) -> Any | None:
     """Turn vLLM's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or None.
@@ -255,8 +257,8 @@ def default_kv_events_config(
     cores are built from it: the typed ``KVEventsConfig`` once ``vllm.config``
     is importable, else the JSON form the launcher's parser takes; the ZMQ
     endpoint at a free port of this host, one per data-parallel engine (each
-    publishes at the port after its predecessor's); vLLM's own defaults for
-    the rest (the topic).
+    publishes at the port after its predecessor's), clear of the gRPC port
+    and of ``exclude``; vLLM's own defaults for the rest (the topic).
     """
     return apply_kv_events_default(
         args,
@@ -264,6 +266,7 @@ def default_kv_events_config(
         env_name=KV_EVENTS_ENV,
         environ=environ,
         ranks=int(getattr(args, "data_parallel_size", None) or 1),
+        exclude=exclude,
     )
 
 
@@ -691,8 +694,10 @@ class VllmLauncher(RustLauncher):
     def prepare(self, args: argparse.Namespace) -> None:
         configure_logging()
 
-    def kv_events_default(self, args: argparse.Namespace) -> Any | None:
-        return default_kv_events_config(args)
+    def kv_events_default(
+        self, args: argparse.Namespace, exclude: Iterable[int | None] = ()
+    ) -> Any | None:
+        return default_kv_events_config(args, exclude=exclude)
 
     def facts(self, args: argparse.Namespace) -> dict[str, Any]:
         from vllm.engine.arg_utils import AsyncEngineArgs
