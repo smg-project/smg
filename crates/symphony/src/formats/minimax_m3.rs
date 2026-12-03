@@ -1596,6 +1596,10 @@ mod tests {
                     "content": {"type": "string"},
                     "o": {"type": "object", "properties": {
                         "k": {"type": "string"}, "q": {"type": "integer"}}},
+                    "note": {"type": ["string", "null"]},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "days": {"type": "array", "items": {"type": "object", "properties": {
+                        "name": {"type": "string"}, "count": {"type": "integer"}}}},
                 }}),
             )
         };
@@ -1616,6 +1620,32 @@ mod tests {
                 format!("{sep}<o>{sep}<k>v{sep}<q>3{sep}</q>{sep}</o>"),
                 value!({"o": {"k": "v", "q": 3}}),
                 true,
+            ),
+            // In an object that is a list's item, the sibling is found through the list.
+            (
+                format!(
+                    "{sep}<days>{sep}<item>{sep}<name>Mon{sep}<count>3{sep}</count>{sep}</item>\
+                     {sep}</days>"
+                ),
+                value!({"days": [{"name": "Mon", "count": 3}]}),
+                true,
+            ),
+            // A nullable string is ended the same way, as text or as the null it spells.
+            (
+                format!("{sep}<note>nu{sep}<path>p{sep}</path>"),
+                value!({"note": "nu", "path": "p"}),
+                true,
+            ),
+            (
+                format!("{sep}<note>null{sep}<path>p{sep}</path>"),
+                value!({"note": null, "path": "p"}),
+                true,
+            ),
+            // A string that is a list's item has no siblings: any tag in it is its text.
+            (
+                format!("{sep}<tags>{sep}<item>a{sep}<b>c{sep}</item>{sep}</tags>"),
+                value!({"tags": ["a<b>c"]}),
+                false,
             ),
             // A tag that names nothing declared beside the string is its text.
             (
