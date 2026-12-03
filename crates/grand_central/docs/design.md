@@ -2114,8 +2114,7 @@ scorer and under another picker.
    the decision names the same workers, issues the same lease and tells each stage the same as
    the decision over the built request. Under a document where a count of sends is all that
    takes a lease's event, and no sample is kept, the bare decision issues no lease. Neither does
-   the decision over a single request that the one call built, where no count credits a send's
-   remainder (section 6). No routing
+   the decision over a single request that the one call built (section 6). No routing
    key is derived, no block is hashed, no ring is asked, and the decision reads no header. A
    document that keeps a sample keeps one as on the whole pass. The list's value keeps the
    place's answer beside the profile one pick decides (5.2). A host's own maker states its
@@ -2423,9 +2422,9 @@ request the one call decides has none, with no request made (section 5.6) or wit
 call built: its placement owes its send. `sent` counts that send in every count of sends in
 force, by the function a lease's dispatch counts it by, with the same worker, rank, instant and
 size. A count that credits a send's remainder (`spill.uncached_credit`) reads one thing more of
-a dispatch, what the decision says the worker holds: under such a count a request the call built
-keeps its lease. A send owed under no lease states that share too, so a count of a later document
-that credits a remainder counts what is left of it. Every other pick of a document whose counts
+a dispatch, what the decision says the worker holds. A send owed under no lease states that share
+too, so a request the call built holds no lease under such a count either, and a count of a later
+document that credits a remainder counts what is left of it. Every other pick of a document whose counts
 alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and
 the pick of a host that takes its own decisions.
 Where the session table alone takes one, a pick the table is told nothing

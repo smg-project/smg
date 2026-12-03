@@ -9010,37 +9010,24 @@ impl Engine {
     /// and the size. So under such a document a single request that is
     /// decided with none made is issued no lease: its placement owes its
     /// send, and counts it by [`Self::sent`]. A single request the
-    /// engine's own call made is issued none either, where every count
-    /// counts a send whole ([`Self::owes_made_sends`]). A pair keeps its
+    /// engine's own call made is issued none either. A pair keeps its
     /// lease: a count takes its decode where that side's issue is told
     /// ([`Self::decode_issued`]).
     ///
     /// A count that credits a send's remainder reads one thing more of a
     /// dispatch: what its decision states the worker holds
     /// ([`Self::dispatched_held`]). Such a send loses nothing under no
-    /// lease: the profile's prefix stage writes the credit and reads the
-    /// request, so a request of that profile is made and keeps its lease,
-    /// and a decision with none made states no holding.
+    /// lease. A placement that owes its send states that share too,
+    /// beside the rank, the instant and the size, by the test a lease's
+    /// dispatch reads it by, and the count takes the send less it
+    /// ([`Self::sent`]). The count in force at the send may be a later
+    /// document's, and one that credits. A decision with no request made
+    /// states no holding.
     #[cfg(feature = "in-process")]
     pub(crate) fn owes_sends_alone(&self) -> bool {
         !self.sent_credits.is_empty()
             && !self.hears.intersects(EventSet::LEASE)
             && self.explain_sample == 0
-    }
-
-    /// Whether a single request the engine's own call made is issued no
-    /// lease, as one decided with none made is: a count of sends is all
-    /// that takes a lease's word ([`Self::owes_sends_alone`]), and no
-    /// count credits a send's remainder ([`Self::credits_a_remainder`]).
-    /// Under a count that credits one a request made keeps its lease,
-    /// whose dispatch states what its decision says the worker holds
-    /// ([`Self::dispatched_held`]). A placement that owes its send states
-    /// that share too, beside the rank, the instant and the size
-    /// ([`Self::sent`]): the count in force at its send may be a later
-    /// document's, and one that credits.
-    #[cfg(feature = "in-process")]
-    pub(crate) fn owes_made_sends(&self) -> bool {
-        self.owes_sends_alone() && !self.credits_a_remainder()
     }
 
     /// Says how a dispatch tells the tallies of sends as they stand
