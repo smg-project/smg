@@ -1,8 +1,13 @@
-# Router with Ingress and TLS.
+# Router with Ingress and TLS. The Ingress publishes the data port, so the
+# control plane is served on the admin port and the serving routes require
+# the shared key, from an existing Secret (auth.existingSecret).
 # Usage: helm install smg deploy/helm/smg -f deploy/helm/smg/examples/with-ingress.yaml
 router:
   workerUrls:
     - http://worker-1:8000
+  # The control-plane routes move to this port; <fullname>-router-admin
+  # exposes it inside the cluster, the ingress never does.
+  adminPort: 9001
   ingress:
     enabled: true
     className: nginx
@@ -18,3 +23,6 @@ router:
       - secretName: smg-tls
         hosts:
           - smg.example.com
+auth:
+  # The serving routes' shared key, from an existing Secret.
+  existingSecret: smg-auth

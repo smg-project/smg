@@ -5,6 +5,12 @@ Router:
   Metrics:  http://{{ $fullname }}-router:{{ .Values.router.metrics.port }}/metrics
   Policy:   {{ .Values.router.policy }}
 
+{{- if not (or .Values.auth.apiKey .Values.auth.existingSecret (.Values.auth.controlPlane).apiKeys (.Values.auth.controlPlane).existingSecret) }}
+
+WARNING: the chart sets no API key (auth.apiKey, auth.existingSecret or auth.controlPlane): a router
+that takes no key another way answers every route, its control plane among them, without one.
+{{- end }}
+
 {{- if (.Values.grandCentral).enabled }}
 
 Grand Central:
