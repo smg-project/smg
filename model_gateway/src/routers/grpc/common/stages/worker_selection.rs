@@ -6537,6 +6537,19 @@ mod tests {
             app
         }
 
+        /// Waits until the gateway's own engine holds the spec of
+        /// [`controller_with_a_pair_spec`]: the push has come. Until then
+        /// that engine binds no pair plan, and a pair it places by itself
+        /// is refused.
+        async fn pair_spec_in_force(app: &AppContext) {
+            let spec = PolicySpec::pair_presets("round_robin", "round_robin");
+            let pushed = spec.expect("the pair presets").digest();
+            let pushed = pushed.expect("the presets' digest");
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            let held = || engine.spec().digest() == Some(pushed);
+            until("the controller's pair spec in force", held).await;
+        }
+
         /// The two workers a turn of the pair stage selected: the prefill's
         /// URL, and the decode as its placement answered it.
         fn selected_pair(workers: Option<WorkerSelection>) -> (String, Placed) {
@@ -6655,6 +6668,7 @@ mod tests {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
                 tell_pair(&store, &holder, PAIR);
                 let app = gateway_following_a_pair(address, PAIR).await;
+                pair_spec_in_force(&app).await;
                 let stage = pair_stage_of(&app);
                 // The retained plan's wire is the followed prefill's own.
                 let pool = app
@@ -7601,7 +7615,7 @@ mod tests {
         let (open, _server) = scripted_stream(vec![chunk(0, "a")], "0").await;
         let mut stream = tracked(open, &selection, &guards);
         assert!(matches!(stream.next().await, Some(Ok(_))));
-        stream.abort_past_stop();
+        stream.abort_past_stop(|| (0, 0));
         drop(guards);
         assert_eq!(
             said()[9..],

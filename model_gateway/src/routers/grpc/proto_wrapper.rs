@@ -821,11 +821,12 @@ pub enum ProtoStream {
 ///
 /// A clean end states the request's tokens ahead of its report
 /// ([`RequestEnd::add_tokens`]): the prompt's count and the output's, as
-/// the frames the stream passed stated them. A failure states none.
-/// Neither does a stream its reader's own stop ended: the frames that
-/// passed ahead of the stop are not its whole count. One of a batch's
-/// streams adds its part through the end the batch shares, and one that
-/// states none leaves the batch's count a lower bound.
+/// the frames the stream passed stated them. A failure states none. A
+/// stream its reader's own stop ended states the two counts its reader
+/// hands ([`ProtoStream::abort_past_stop`]): the frames that passed hold
+/// the engine's tail past the stop too. One of a batch's streams adds its
+/// part through the end the batch shares, and one that states none leaves
+/// the batch's count a lower bound.
 pub struct ReportedStream {
     inner: ProtoStream,
     end: CountedEnd,
@@ -1593,24 +1594,30 @@ impl ProtoStream {
 
     /// The reader's own stop ended the generation while the engine streamed
     /// on. The answer is whole, so the stream tells Grand Central the
-    /// worker's 200 as at a clean end ([`ReportedStream`]), with no tokens:
-    /// the frames that passed are not its whole count. It is then dropped
-    /// un-marked, which aborts the engine's tail.
+    /// worker's 200 as at a clean end ([`ReportedStream`]), behind the two
+    /// counts `counted` hands: the output its client is told, and the
+    /// prompt whole as the reader read it. A chat's usage drops the prompt
+    /// tokens its provider does not bill, and a message's usage states the
+    /// cache hit apart: the end states the prompt whole, as a clean end
+    /// does. The two take the place of the layer's own, whole: the frames
+    /// that passed hold the engine's tail past the stop. The stream is then
+    /// dropped un-marked, which aborts that tail.
     ///
     /// A streaming reader's stream over a classic request is the watch for
     /// its client over the tracked layer over its worker's own stream, and
     /// a decode side lays its stamp over that. Such a stream holds no layer
     /// to tell through: it is tested for that shape in line and dropped as
     /// before. A stream of any other shape walks its layers out of line.
+    /// `counted` is asked where a layer tells, and by no other stream.
     #[inline]
-    pub(crate) fn abort_past_stop(mut self) {
+    pub(crate) fn abort_past_stop(mut self, counted: impl Fn() -> (u32, u32)) {
         let plain = self.has_only_watch_and_tracking()
             || matches!(
                 &self,
                 Self::DecodeSide(side) if side.inner.has_only_watch_and_tracking()
             );
         if !plain {
-            self.tell_stop();
+            self.tell_stop(&counted);
         }
     }
 
@@ -1625,11 +1632,12 @@ impl ProtoStream {
     }
 
     /// [`Self::abort_past_stop`] for a stream that may hold the layer, out
-    /// of line: the layers are walked, and the layer tells the good end.
+    /// of line: the layers are walked, and the layer tells the good end
+    /// behind the reader's counts.
     #[inline(never)]
-    fn tell_stop(&mut self) {
+    fn tell_stop(&mut self, counted: &dyn Fn() -> (u32, u32)) {
         if let Some(reported) = self.reported() {
-            (reported.end.tokens_in, reported.end.tokens_out) = (0, 0);
+            (reported.end.tokens_in, reported.end.tokens_out) = counted();
             reported.met(None);
         }
     }
