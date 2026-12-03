@@ -2285,11 +2285,12 @@ impl Table {
     }
 
     /// The request's keys of the record of sent prefixes into `keys`: one
-    /// a block ([`PrefixPredictor::fold_into`]). Under a tree index a
-    /// request of token ids that holds no whole block has no key
+    /// a block ([`PrefixPredictor::fold_into`]). Under either kind of
+    /// index a request of token ids that holds no whole block has no key
     /// ([`Self::under_one_block`]): the classic policy's tree stores a
-    /// prompt's whole pages and none of a prompt under one page, and its
-    /// accounting keys a prompt's whole blocks. Under a hash index the
+    /// prompt's whole pages and none of a prompt under one page, its
+    /// accounting keys a prompt's whole blocks, and its placement map keys
+    /// no prompt shorter than its first boundary. Under a hash index the
     /// keys are one a boundary of the view the request reaches, the fold
     /// through the boundary's last whole block ([`Self::depths`]), as a
     /// consistent-hash stage keys a prefix: the heads the classic policy
@@ -2301,11 +2302,11 @@ impl Table {
     /// windows of its text, since such an index keys token ids. The record
     /// names a request with no key nobody and takes no placement for it.
     fn fold_keys(&self, keys: &mut Vec<u64>, facts: &RequestFacts<'_>) {
+        if self.under_one_block(facts) {
+            return keys.clear();
+        }
         let hashes = facts.block_hashes;
         let Some(boundaries) = self.boundaries.as_deref() else {
-            if self.under_one_block(facts) {
-                return keys.clear();
-            }
             return PrefixPredictor::fold_into(keys, facts.namespace_seed, hashes);
         };
         // No key lies past the deepest boundary.

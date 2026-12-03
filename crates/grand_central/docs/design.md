@@ -994,6 +994,7 @@ Under either, the routing settings translate to a `prefix-affinity` threshold of
 Where a host lends no table, and at every phase but the single one, for a side of a pair as for a request asked alone there, the engine follows classic by its record of sent prefixes: under an index of the kind `hash` the record is keyed at `view.boundaries` alone.
 So a request of token ids can go back to the worker its head at a boundary was sent to.
 A request that carries fewer block hashes than its first boundary has whole blocks, or one hashed by its text, is recorded nowhere.
+Neither is a request of token ids that holds no whole block: classic's map keys no prompt shorter than its first boundary.
 Several things differ from classic there.
 The engine keeps no time to live: as a rule a placement stays until the record's size bound takes it.
 As a rule it keeps every worker sent a head as its holder, where classic keeps three.
@@ -1049,9 +1050,10 @@ That record has three faults, each seen on a cluster (section 13.3):
    So under a tree index a side's column holds what its own side sent, and nothing of a request of its phase that was asked alone and named its rows.
    One that was handed its column whole can write the model's record as the side can, and the side's column can read it.
 
-   Under a tree index the record keys nothing of a request of token ids that holds no whole block.
+   Under either kind of index the record keys nothing of a request of token ids that holds no whole block.
    Such a request is named nobody and written for nobody.
    Classic's tree stores a prompt's whole pages and none of a prompt under one page, and its accounting keys a prompt's whole blocks.
+   Under a hash index it shows where the first boundary is one block: classic's placement map keys no prompt shorter than its first boundary.
    A block is counted by the size that hashed the prompt.
    On a served controller that is the size the frame states, whatever size the controller itself holds of the model.
 

@@ -264,6 +264,8 @@ The crate's engine reads `kind`, `max_size` and `ttl_s`, for a pool whose profil
 
 - Under `hash`, the record holds nothing for a request that carries fewer block hashes than the first boundary has whole blocks, or for one hashed by its text.
 
+- Under either kind, the record holds nothing for a request of token ids that holds no whole block: it carries one hash and states fewer tokens than one block.
+
 - A boundary of more whole blocks than `max_block_hashes` keys nothing.
   A key ends at the last whole block under its boundary, and a request that holds those blocks reaches it.
   As a rule every worker sent a head stays its holder until the bound takes the placement.

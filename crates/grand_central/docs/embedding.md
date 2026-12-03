@@ -811,7 +811,7 @@ The lists below take the rows in that order.
 - Under a `tree` index a text request can be recorded too, by the hashes of its windows.
   Under `hash` it is not recorded.
 
-- Under a `tree` index a request of token ids that holds no whole block is not recorded and is named none.
+- Under either kind of index a request of token ids that holds no whole block is not recorded and is named none.
   A block is counted by the size the request was hashed by: on a controller, the size its frame states.
 
 - On a pair's side a controller keys a prompt by the blocks its gateway hashed, where the classic policy reads the configured page.
