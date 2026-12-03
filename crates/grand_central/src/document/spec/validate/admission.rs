@@ -145,16 +145,16 @@ fn check_admission(
     // The longest wait, the cap and the retry range have no default: each
     // is an operator's promise, and one left out is refused by its path.
     let reason = "a whole number from 1 to 3599999";
-    match admission.max_wait_ms {
+    match admission.queue_timeout_ms {
         Some(ms) if (1..=MAX_ADMISSION_WAIT_MS).contains(&ms) => {}
-        Some(ms) => return Err(at.bad("max_wait_ms", ms, reason)),
-        None => return Err(at.bad("max_wait_ms", UNSET, reason)),
+        Some(ms) => return Err(at.bad("queue_timeout_ms", ms, reason)),
+        None => return Err(at.bad("queue_timeout_ms", UNSET, reason)),
     }
     let reason = "a whole number from 1 to 65535";
-    match admission.max_held {
-        Some(0) => return Err(at.bad("max_held", 0, reason)),
+    match admission.queue_size {
+        Some(0) => return Err(at.bad("queue_size", 0, reason)),
         Some(_) => {}
-        None => return Err(at.bad("max_held", UNSET, reason)),
+        None => return Err(at.bad("queue_size", UNSET, reason)),
     }
     let range_at = at.sub("retry_after_s");
     match &admission.retry_after_s {

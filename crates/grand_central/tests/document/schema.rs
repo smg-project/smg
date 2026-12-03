@@ -418,9 +418,9 @@ fn the_schema_names_every_section_and_refuses_unknown_properties() {
     // that states no line, no longest wait, no cap or no retry range.
     assert_eq!(defs["Admission"].get("required"), None);
     assert_eq!(field("Admission", "lines")["maxItems"], 4);
-    assert_eq!(field("Admission", "max_wait_ms")["minimum"], 1);
-    assert_eq!(field("Admission", "max_wait_ms")["maximum"], 3_599_999);
-    assert_eq!(field("Admission", "max_held")["minimum"], 1);
+    assert_eq!(field("Admission", "queue_timeout_ms")["minimum"], 1);
+    assert_eq!(field("Admission", "queue_timeout_ms")["maximum"], 3_599_999);
+    assert_eq!(field("Admission", "queue_size")["minimum"], 1);
     assert_eq!(field("Admission", "share")["exclusiveMinimum"], 0);
     assert_eq!(field("Admission", "share")["maximum"], 1);
     assert_eq!(field("AdmissionLine", "used")["minProperties"], 1);
