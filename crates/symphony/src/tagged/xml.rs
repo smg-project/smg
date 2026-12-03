@@ -570,13 +570,14 @@ impl Assembler {
     /// containers above it close whole at the end without it. Inside a string the tool declares,
     /// the tag of a parameter declared beside it closes the string first
     /// ([`Self::at_a_siblings_tag`]).
-    fn open_tag(&mut self, key: &str, mut bytes: String, declared: &Declared, out: &mut Events) {
+    fn open_tag(&mut self, key: &str, bytes: String, declared: &Declared, out: &mut Events) {
         if self.at_a_siblings_tag(key, declared) {
-            // The model left the string open, and the next parameter's tag closes it: the tag's
-            // bytes stand behind the closing quote, and the tag opens that parameter.
+            // The model left the string open, and the next parameter's tag closes it: the string
+            // closes with no bytes of its own, and the tag opens that parameter as a tag after
+            // any close does, its bytes carried with the element, so a parameter the call's end
+            // finds begun and empty is refused as anywhere.
             super::left_open(MalformedReason::OpenAtASiblingsTag, out);
-            self.close_element(&bytes, declared, out);
-            bytes.clear();
+            self.close_element("", declared, out);
         }
         match self.open.last().map(|element| element.shape) {
             Some(Shape::Leaf(_)) => {

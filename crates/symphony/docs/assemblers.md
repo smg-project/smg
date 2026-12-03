@@ -514,10 +514,12 @@ What the syntax says, and what the assembler does with it:
   its text begun, an opening tag behind the template's separator that names a parameter the
   tool declares beside the string (in the object around it, not the string's own) ends the
   string there: the model left its closing tag out, and the template never writes the
-  separator inside a value. The string's bytes already streamed stand, its closing quote
-  carries the tag's bytes, and the tag opens that parameter, behind one
-  `Malformed { OpenAtASiblingsTag }` event of no bytes; the call stays whole. Decided at the
-  tag, as a stream must: waiting for the string's own closing tag would hold its bytes back.
+  separator inside a value. The string's bytes already streamed stand, the string closes with
+  no bytes of its own behind one `Malformed { OpenAtASiblingsTag }` event of no bytes (before
+  its closing quote, or before a nullable string's value held for its close), and the tag
+  opens that parameter as a tag after any close does: a parameter the call's end then finds
+  begun and empty is refused as anywhere, and the call gets no close. Decided at the tag, as a
+  stream must: waiting for the string's own closing tag would hold its bytes back.
   A tag that names nothing declared there, one with no separator before it, a string with no
   text yet and a string under a list read the tag as the string's text, as before.
 - **The name ends at its quote**, and the invoke tag at `>`; text between the two is refused,

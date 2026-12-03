@@ -1651,6 +1651,37 @@ mod tests {
                 malformed(&events) == [(String::new(), MalformedReason::OpenAtASiblingsTag)];
             assert_eq!(read_at_a_sibling, ended_at_a_sibling, "{body}: {events:?}");
         }
+        // A sibling's tag the call's end finds with nothing after it: the model began the
+        // parameter and wrote none of it, so it is refused as a tag cut short and the call gets
+        // no close, at the invoke's close and at the stop alike.
+        let head = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"write_file\">{sep}<path>a.txt{sep}\
+             <content>"
+        );
+        for output in [
+            head.clone(),
+            format!("{head}{sep}</invoke>\n{sep}</tool_call>"),
+        ] {
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            let events = read(&[&output]);
+            assert_eq!(bytes(&events), output, "{output}: every byte in one event");
+            assert_eq!(
+                said.calls,
+                [("write_file".to_string(), r#"{"path": "a.txt""#.to_string())],
+                "{output}"
+            );
+            assert_eq!(
+                malformed(&events)
+                    .into_iter()
+                    .map(|(_, why)| why)
+                    .collect::<Vec<_>>(),
+                [
+                    MalformedReason::OpenAtASiblingsTag,
+                    MalformedReason::TagCutShort
+                ],
+                "{output}"
+            );
+        }
         // The path's bytes streamed as they came; the content's tag added its close after them.
         let events = read(&[&call(&format!(
             "{sep}<path>a.txt{sep}<content>hi{sep}</content>"

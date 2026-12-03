@@ -112,11 +112,7 @@ impl Declared {
     /// property may be named `item` too, so the schema's shape decides, not the segment). Nothing
     /// when the path leads nowhere in the schema.
     pub(crate) fn kind_at(&self, function: &str, path: &[&str]) -> Option<Kind> {
-        let root = self.schema(function)?;
-        let mut schema = root;
-        for segment in path {
-            schema = below(root, schema, segment)?;
-        }
+        let (root, schema) = self.schema_at(function, path)?;
         Kind::of(root, schema)
     }
 
@@ -124,17 +120,19 @@ impl Declared {
     /// read as [`Self::kind_at`] reads a path: a parameter, or a property of an object inside
     /// one.
     pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
-        let Some(root) = self.schema(function) else {
-            return false;
-        };
+        self.schema_at(function, path).is_some()
+    }
+
+    /// The schema `function` declares at `path` below its parameters, with the parameters'
+    /// root its `$ref`s point into, walked as [`Self::kind_at`] says.
+    #[inline]
+    fn schema_at(&self, function: &str, path: &[&str]) -> Option<(&Value, &Value)> {
+        let root = self.schema(function)?;
         let mut schema = root;
         for segment in path {
-            match below(root, schema, segment) {
-                Some(next) => schema = next,
-                None => return false,
-            }
+            schema = below(root, schema, segment)?;
         }
-        true
+        Some((root, schema))
     }
 }
 

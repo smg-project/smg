@@ -288,11 +288,12 @@ malformed_reasons! {
     /// parameter the tool declares beside it, behind the template's separator: the value's
     /// closing tag never came, the next parameter's did. The template writes the separator
     /// before every tag of its own and never inside a value, so the tag is structure: the
-    /// string is closed there, its closing quote with the tag's bytes behind it, and the tag
-    /// opens that parameter. Every byte the model wrote is in the call, and the call stays
-    /// whole. The event carries no bytes and stands before the closing quote. The reason is its
-    /// own so that the rate of the reading can be counted: had the model meant the tag as the
-    /// string's text, the string ends early.
+    /// string is closed there with no bytes of its own, and the tag opens that parameter, its
+    /// bytes carried with it as any tag's. Every byte the model wrote is in the call. The event
+    /// carries no bytes and stands before the fragment that ends the value: a string's closing
+    /// quote, or a nullable string's whole value where it was held for its close. The reason is
+    /// its own so that the rate of the reading can be counted: had the model meant the tag as
+    /// the string's text, the string ends early.
     OpenAtASiblingsTag => "a string value left open at the tag of a parameter declared beside it",
 }
 
