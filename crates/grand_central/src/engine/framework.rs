@@ -995,9 +995,9 @@ pub trait Picker: Lifecycle + Debug {
     /// the call holds none of its requests, and each decision asks the
     /// rule of its pick alone.
     ///
-    /// A pair, and an encode request, is held where either picker of its
-    /// pair's binding takes turns: one decision of a pair turns both
-    /// lists. The call asks its rule of every prefill and then of every
+    /// A pair, and an encode request, is held where a picker that may
+    /// decide a side of its pair takes turns: one decision of a pair turns
+    /// both lists. The call asks its rule of every prefill and then of every
     /// decode ahead of the first decision, unless the request names its
     /// worker. A list of which the rule refuses a worker and takes
     /// another is decided whole among the workers it takes: the crate's
@@ -8745,10 +8745,11 @@ impl Engine {
         self.needs
     }
 
-    /// Whether the rows of a decision under the pair binding of `model`
-    /// may be written with no read of a worker object where every worker
-    /// of its lists is available: a pair's two lists, or with `encode` the
-    /// three of a request the encode side lays its pass for
+    /// Whether the rows of a decision under the pair binding the request
+    /// of `facts` takes ([`Self::pair_entry_of`]) may be written with no
+    /// read of a worker object where every worker of its lists is
+    /// available: a pair's two lists, or with `encode` the three of a
+    /// request the encode side lays its pass for
     /// ([`EncodeItems::lays_a_pass`]). No stage of a profile the decision
     /// runs, live or shadow, and no sessions rule reads a row's requests
     /// in flight or a count of its sessions. Each such profile holds the
@@ -8784,21 +8785,29 @@ impl Engine {
     /// one no binding of which stands by one byte more. A count of a
     /// session's requests stays the document's need: where a stage of any
     /// profile reads one, no decision rests.
+    ///
+    /// An encode request's decision asks it, by the binding that decision
+    /// runs under: its request's own, as its pair's first decision's is.
+    /// So where a request's facts choose among a model's pair bindings, a
+    /// request under a binding whose profiles read no count rests beside
+    /// one whose profiles read it.
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn rows_stand_under(&self, model: &str, encode: impl FnOnce() -> bool) -> bool {
-        self.rows_stand_by(|| self.pair_entry(model), encode)
+    pub(crate) fn rows_stand_under(
+        &self,
+        facts: &RequestFacts<'_>,
+        encode: impl FnOnce() -> bool,
+    ) -> bool {
+        self.rows_stand_by(|| self.pair_entry_of(facts), encode)
     }
 
     /// [`Self::rows_stand_under`] for a pair's decision of `facts`, by the
     /// binding that decision runs under: its request's own
     /// ([`Self::pair_entry_of`]), at a pair's first decision and at a
-    /// decode decided after its prefill. So where a request's facts choose
-    /// among a model's pair bindings, a pair under a binding whose profiles
-    /// read no count rests beside one whose profiles read it. Where one
-    /// binding takes the model's every request, it is the binding
-    /// [`Self::rows_stand_under`] asks. Where a document's pair bindings
-    /// differ in their word, a request none of them takes does not rest.
+    /// decode decided after its prefill. Where one binding takes the
+    /// model's every request, it is that binding. Where a document's pair
+    /// bindings differ in their word, a request none of them takes does
+    /// not rest.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn pair_rows_stand(&self, facts: &RequestFacts<'_>) -> bool {
@@ -9219,8 +9228,8 @@ impl Engine {
     /// does not shed it: `false` where the model's prefill resolves to no
     /// binding. One lookup of the binding, asked off every decision that
     /// places: by the call of a pair that names its worker where no decode
-    /// can be sent to, and by the encode entry where the overload veto left
-    /// no encoder open.
+    /// can be sent to.
+    #[cfg(feature = "in-process")]
     pub(crate) fn steers_all_vetoed(&self, model: &str) -> bool {
         let entry = self.resolve(model, Phase::Prefill);
         entry.is_some_and(|(entry, _, _)| entry.vetoed == AllVetoed::Steer)
@@ -9382,13 +9391,31 @@ impl Engine {
     /// states: the first binding its prefill lookup can take
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
     /// for what a model's pair bindings state alike: the plan, the decode
-    /// profile and the word for a pool the overload veto empties. Every
-    /// question of a pair's decode side asked ahead of a request runs under
-    /// it. A decode decided after its prefill finds its request's own
-    /// binding first ([`Self::pair_entry_of`]), and runs under this one
-    /// where none of the model's pair bindings takes that request.
+    /// profile, the encode profile of the `epd` plan and the word for a
+    /// pool the overload veto empties. Every question of a pair's decode
+    /// side or of its encode side asked ahead of a request runs under it.
+    /// A decode decided after its prefill finds its request's own binding
+    /// first ([`Self::pair_entry_of`]), and runs under this one where none
+    /// of the model's pair bindings takes that request.
     fn pair_first_taker(&self, model: &str) -> Option<&Entry> {
         self.first_taker(model, Phase::Prefill).and_then(paired)
+    }
+
+    /// Every pair binding a request of `model` can take: its one pair
+    /// binding where one takes the model's every request
+    /// ([`Self::pair_entry`]), and else each binding its requests can take
+    /// whose plan pairs ([`Self::takers`]). It answers a question of a
+    /// model alone that their prefill profiles answer apart, and that a
+    /// call asks ahead of a request's facts: the answer then holds for
+    /// whichever of them the request takes. None where no pair binding
+    /// names the model.
+    #[cfg(feature = "in-process")]
+    fn pair_takers<'a>(&'a self, model: &'a str) -> impl Iterator<Item = &'a Entry> {
+        let one = self.pair_entry(model);
+        let asked = one.is_none().then(|| self.takers(model, Phase::Prefill));
+        let asked = asked.into_iter().flatten();
+        let asked = asked.filter_map(|(entry, _)| paired(entry));
+        one.into_iter().chain(asked)
     }
 
     /// The profile that picks the decode side of a pair of `model`, by
@@ -10041,56 +10068,97 @@ impl Engine {
         self.some_take_turns
     }
 
-    /// Whether the picker of either profile of `model`'s pair binding takes
-    /// turns ([`Picker::takes_turns`]): its prefill profile's, or its decode
-    /// profile's, each by the build's reading, as [`Self::turns_for`] reads
-    /// one. `false` where no pair binding matches. One decision of a pair
-    /// turns both of its lists, so either side's word holds the two. The
-    /// call that places a request asks it of a pair and of an encode
-    /// request that state a route's rule and name no worker, once, ahead of
-    /// the first decision. Under a document none of whose pickers takes
-    /// turns it looks no binding up.
+    /// Whether a picker that may decide a side of a pair of `model` takes
+    /// turns ([`Picker::takes_turns`]), each by the build's reading, as
+    /// [`Self::turns_for`] reads one: the prefill profile's or the decode
+    /// profile's of a pair binding the model's requests can take
+    /// ([`Self::pair_takers`]), or of that binding's canary
+    /// ([`Canary::sides`]). `false` where no pair binding matches. One
+    /// decision of a pair turns both of its lists, so either side's word
+    /// holds the two. The call that places a request asks it of a pair and
+    /// of an encode request that state a route's rule and name no worker,
+    /// once, ahead of the first decision. Under a document none of whose
+    /// pickers takes turns it looks no binding up.
     ///
-    /// A single request has an exception here that a pair needs no twin
-    /// of: a model whose first binding asks a fact of the request
-    /// ([`Self::turns_for`]). A document that matches by such a fact is
-    /// refused a plan of several sides, so no pair is bound under one.
+    /// The call asks ahead of its request's facts, so the answer is one
+    /// for the model. A pair its binding's canary takes is decided by the
+    /// canary's profiles. Where a request's facts choose among a model's
+    /// pair bindings, a pair is decided by the profiles of the binding it
+    /// takes. So a call is held where any of those pickers takes turns. A
+    /// request that is then decided under pickers that keep no order is
+    /// decided among its rule's workers all the same, as the gateway's own
+    /// selection narrows a list ahead of its policy: it pays the rule's
+    /// pass ahead. A single request keeps its exception for a model whose
+    /// first binding asks a fact of the request ([`Self::turns_for`]).
+    ///
+    /// A model's one pair binding whose own picker takes turns answers as
+    /// it did, by the same reads: its canary is read behind them, and the
+    /// bindings a request's facts choose among out of line.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn pair_turns_for(&self, model: &str) -> bool {
         self.some_take_turns
-            && self.pair_entry(model).is_some_and(|entry| {
-                let turns = |index: u16| self.takes_turns.get(usize::from(index)) == Some(&true);
-                live_sides(&entry.binding).into_iter().any(turns)
-            })
+            && match self.pair_entry(model) {
+                Some(entry) => self.turns_a_side(entry),
+                None => self.asked_pair_turns(model),
+            }
     }
 
-    /// Whether the picker of each profile of `model`'s pair binding is the
-    /// crate's own rotation, by the word of the builder that made the
-    /// engine's pickers ([`Self::made_by_a_catalog`]): its prefill
-    /// profile's, then its decode profile's, as [`Self::turns_for`] reads
-    /// one. Neither where no pair binding matches. The call that places a
-    /// request asks it for a pair or an encode request nobody can take,
-    /// ahead of the first decision of that call: the sides it then says
-    /// take no turn of a list ([`Scratch::turnless`]). No word a host's
-    /// own picker says of itself tells how it turns, so its side is not
-    /// said.
+    /// Whether a picker that may decide a side of a pair under `entry`'s
+    /// binding takes turns: one of its own two profiles', or one of its
+    /// canary's ([`Self::pair_turns_for`]).
+    #[cfg(feature = "in-process")]
+    #[inline]
+    fn turns_a_side(&self, entry: &Entry) -> bool {
+        let turns = |index: u16| self.takes_turns.get(usize::from(index)) == Some(&true);
+        let next = || entry.canary.as_ref().map(Canary::sides);
+        live_sides(&entry.binding).into_iter().any(turns)
+            || next().is_some_and(|sides| sides.into_iter().any(turns))
+    }
+
+    /// [`Self::pair_turns_for`] where no one binding takes the model's
+    /// every request: whether any pair binding its requests can take holds
+    /// such a picker ([`Self::pair_takers`]). Out of line: a model with
+    /// one pair binding walks nothing.
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    fn asked_pair_turns(&self, model: &str) -> bool {
+        let mut takers = self.pair_takers(model);
+        takers.any(|entry| self.turns_a_side(entry))
+    }
+
+    /// Whether the picker of each side of a pair of `model` is the crate's
+    /// own rotation, by the word of the builder that made the engine's
+    /// pickers ([`Self::made_by_a_catalog`]): the prefill side's, then the
+    /// decode side's, as [`Self::turns_for`] reads one. Neither where no
+    /// pair binding matches. The call that places a request asks it for a
+    /// pair or an encode request nobody can take, ahead of the first
+    /// decision of that call: the sides it then says take no turn of a
+    /// list ([`Scratch::turnless`]). No word a host's own picker says of
+    /// itself tells how it turns, so its side is not said.
     ///
-    /// Under a binding that names a canary, a side is said where the
-    /// canary's profile of it is the crate's own rotation too
-    /// ([`Canary::sides`]): a pair the canary takes is decided by the
-    /// canary's profiles, under the word its call said ahead of that
-    /// decision.
+    /// A side is said where every profile that may decide it is the
+    /// rotation's. Under a binding that names a canary, that is the
+    /// canary's profile of the side too ([`Canary::sides`]): a pair the
+    /// canary takes is decided by the canary's profiles. Where a request's
+    /// facts choose among a model's pair bindings, it is that side's
+    /// profile of each of them ([`Self::pair_takers`]). The word is said
+    /// ahead of the decision that finds the request's binding and asks its
+    /// canary.
     #[cfg(feature = "in-process")]
     pub(crate) fn pair_sides_turn_a_set(&self, model: &str) -> [bool; 2] {
-        self.pair_entry(model).map_or([false; 2], |entry| {
-            let turns = |index: u16| self.set_turns.get(usize::from(index)) == Some(&true);
+        let turns = |index: u16| self.set_turns.get(usize::from(index)) == Some(&true);
+        let said = self.pair_takers(model).map(|entry| {
             let own = live_sides(&entry.binding).map(turns);
             entry.canary.as_ref().map_or(own, |canary| {
                 let next = canary.sides().map(turns);
                 [own[0] && next[0], own[1] && next[1]]
             })
-        })
+        });
+        // One binding that does not turn a side's set unsays that side.
+        let every = said.reduce(|every, one| [every[0] && one[0], every[1] && one[1]]);
+        every.unwrap_or([false; 2])
     }
 
     /// The test the standing pass of the decision's profile asks of a row

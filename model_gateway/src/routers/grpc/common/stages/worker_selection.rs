@@ -10989,6 +10989,146 @@ mod tests {
         );
     }
 
+    /// The encode mode states what a binding's match reads of a request: the
+    /// prompt's size, by its token ids, and its headers. So the gateway's
+    /// own check takes a spec whose `epd` bindings match on a prompt's size
+    /// and on a header, and Grand Central places an encode request under
+    /// the binding its request takes. Through the stage's entry point, a
+    /// request that carries an image and one that carries none are each
+    /// traced under the label of that binding's prefill profile: `long` for
+    /// a prompt of eight token ids or more, `gold` for the header
+    /// `x-tier: gold`, and `short` for every other request. The mode
+    /// states no caller, and the check refuses a tenant in the `match` of
+    /// an `epd` binding by its path.
+    #[tokio::test]
+    async fn an_encode_request_is_placed_by_the_binding_its_size_or_its_header_names() {
+        use smg_grand_central::document::PolicySpec;
+
+        use crate::{
+            config::{
+                types::{RoutingKeyOverrideConfig, RoutingMode},
+                RouterConfig,
+            },
+            observability::cache_trace,
+            routers::common::placement::tests::engine_on,
+        };
+
+        // No profile is named for its side: a row is written under the
+        // label the engine gives its profile.
+        let sides = |prefill: &str| {
+            let profiles =
+                format!(r#"{{"encode":"items","prefill":"{prefill}","decode":"later"}}"#);
+            format!(r#""plan":"epd","profiles":{profiles}"#)
+        };
+        let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+        let document = |first: &str| -> PolicySpec {
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-tier"]}},
+                    "profiles":{{"gold":{turns},"items":{turns},"later":{turns},
+                                 "long":{turns},"short":{turns}}},
+                    "bindings":[
+                      {{"match":{{{first}}},{long}}},
+                      {{"match":{{"header":{{"name":"x-tier","values":["gold"]}}}},{gold}}},
+                      {{{rest}}}]}}"#,
+                long = sides("long"),
+                gold = sides("gold"),
+                rest = sides("short"),
+            );
+            serde_json::from_str(&text).expect("the spec parses")
+        };
+        let config = RouterConfig {
+            mode: RoutingMode::EncodePrefillDecode {
+                encode_urls: vec![],
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            policy: PolicyConfig::RoundRobin,
+            connection_mode: ConnectionMode::Grpc,
+            ..RouterConfig::default()
+        };
+        let stages = config.stage_table(None);
+        let by_tenant = document(r#""tenant":"auth:acme""#);
+        let refused = config.hosted_policy(&by_tenant, &stages);
+        assert_eq!(
+            refused.err().map(|refused| refused.to_string()).as_deref(),
+            Some(
+                "bindings[0].match.tenant: a tenant match on a binding of the epd plan \
+                 is not in this build"
+            )
+        );
+        let by_size = document(r#""prompt_tokens":{"min":8}"#);
+        let spec = config.hosted_policy(&by_size, &stages);
+        let spec = spec.expect("the gateway's check takes the epd plan beside a match");
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine_on(&policies, spec);
+        let registry = ec_registry(
+            "test-model",
+            &[
+                (9060, WorkerType::Encode, "ECCPUConnector"),
+                (9061, WorkerType::Prefill, "ECCPUConnector"),
+                (9062, WorkerType::Decode, "ECCPUConnector"),
+            ],
+        );
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        for (tokens, tier, prefill) in [
+            (8, None, "long"),
+            (8, Some("gold"), "long"),
+            (7, Some("gold"), "gold"),
+            (7, Some("bronze"), "short"),
+            (7, None, "short"),
+        ] {
+            for pictured in [true, false] {
+                let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+                ctx.state.preparation = Some(PreparationOutput::Generate {
+                    original_text: None,
+                    token_ids: vec![7; tokens],
+                });
+                if let Some(tier) = tier {
+                    let mut headers = HeaderMap::new();
+                    headers.insert("x-tier", tier.parse().expect("a header value"));
+                    ctx.input.headers = Some(headers);
+                }
+                if pictured {
+                    ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                }
+                let rows = cache_trace::scope(true, async {
+                    let placed = stage.execute(&mut ctx).await;
+                    assert!(placed.is_ok(), "the engine places the request");
+                    cache_trace::captured_selections()
+                })
+                .await;
+                let shape = format!("{tokens} token ids, {tier:?}, an image {pictured}");
+                let first = rows.first().expect("the prefill's row");
+                assert_eq!(first["policy"].as_str(), Some(prefill), "{shape}");
+                assert_eq!(
+                    first["worker"].as_str(),
+                    Some("grpc://127.0.0.1:9061"),
+                    "{shape}"
+                );
+                let encoders = match ctx.state.workers.as_ref().expect("a selection") {
+                    WorkerSelection::Disaggregated {
+                        encode_assignments: Some(encoders),
+                        ..
+                    } => encoders.len(),
+                    WorkerSelection::Disaggregated { .. } => 0,
+                    WorkerSelection::Single { .. } => panic!("a pair, {shape}"),
+                };
+                assert_eq!(encoders, usize::from(pictured), "{shape}");
+            }
+        }
+    }
+
     /// A retry of the encode mode states the request's budget again. The
     /// body dropped at the build and this mode's snapshot keeps no budget,
     /// so the retry states what the attempt before stated, off that

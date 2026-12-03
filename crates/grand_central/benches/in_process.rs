@@ -537,6 +537,16 @@ const CELLS: &[Cell] = &[
         words: encode::words,
         ..Cell::PLAIN
     },
+    // The same request behind a binding that asks a prompt's size: its
+    // pass runs under the binding its request takes, past the one that
+    // asks.
+    Cell {
+        name: "encode_round_robin_by_size",
+        document: || behind_a_size(encode::of("round_robin")),
+        request: encode::request,
+        words: encode::words,
+        ..Cell::PLAIN
+    },
     Cell {
         name: "encode_signal_cost",
         document: signals::encode_document,
@@ -1096,7 +1106,14 @@ fn drawn_by_size() -> PolicySpec {
 /// binding takes each pair, past the one that asks. Both bindings name the
 /// preset's decode profile.
 fn pair_by_size(name: &str) -> PolicySpec {
-    let mut document = pair::of(name);
+    behind_a_size(pair::of(name))
+}
+
+/// `document`, a pair's or an encode request's, behind a binding that
+/// takes the model's prompts of a million tokens and more for a second
+/// prefill profile, a copy of the document's own. Both bindings name the
+/// document's other profiles.
+fn behind_a_size(mut document: PolicySpec) -> PolicySpec {
     let prefill = document.profiles.get("prefill").cloned();
     let prefill = prefill.expect("the pair's prefill profile");
     document.profiles.insert("long".to_owned(), prefill);
