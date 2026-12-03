@@ -209,8 +209,9 @@ impl Targets {
     }
 
     /// States what the first target holds of the request. A list led anew
-    /// ([`Self::lead`]) says nothing of its new first target.
-    #[cfg(any(test, feature = "in-process"))]
+    /// ([`Self::lead`]) says nothing of its new first target. A file of
+    /// leases states it too, on the pick it lends with a dispatch whose
+    /// record kept the statement (`Sides::with_held_single`).
     pub(crate) fn state(&mut self, overlap: Overlap) {
         self.overlap = overlap;
     }
@@ -248,7 +249,9 @@ impl Targets {
     /// The decision that put the request on that decode stands: the call
     /// found the decode again, by the claim that decision made for the key
     /// or by its own stages, and placed nothing. A list that names another
-    /// decode first placed the side anew, and keeps its own word.
+    /// decode first placed the side anew, and keeps its own word. The
+    /// canary's bit is this call's own in either case
+    /// ([`DecodePlacing::under_canary`]): the call asked the canary itself.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn decode_placed_as(&mut self, held: &Pair) {
         let named = |pair: Pair| (pair.decode_id, pair.decode_dp_rank);
@@ -256,9 +259,11 @@ impl Targets {
         if first.map(named) != Some(named(*held)) {
             return;
         }
+        let word = held.decode_placing.0 & !DecodePlacing::CANARY;
         for target in &mut self.items[..usize::from(self.len)] {
             if let Some(pair) = &mut target.pair {
-                pair.decode_placing = held.decode_placing;
+                let own = pair.decode_placing.0 & DecodePlacing::CANARY;
+                pair.decode_placing.0 = word | own;
             }
         }
     }
@@ -285,10 +290,21 @@ impl Targets {
     /// pair's prefill holds behind this turn. The entries past the count
     /// are not rewritten, as [`Self::clear`] leaves them. No accessor goes
     /// past the count.
-    pub(crate) fn pair_under(&mut self, prefill: &Target, decode: SessionVerdict, placed: Placing) {
+    ///
+    /// `canary` is the answer of the binding's canary at the decision that
+    /// made the list, and every pair states it
+    /// ([`DecodePlacing::under_canary`]).
+    pub(crate) fn pair_under(
+        &mut self,
+        prefill: &Target,
+        decode: SessionVerdict,
+        placed: Placing,
+        canary: bool,
+    ) {
         // Taken by the first pair: the pairs behind it read none.
         let mut verdict = DecodeVerdict::of(decode);
-        let placing = DecodePlacing(self.placing as u8);
+        let bit = if canary { DecodePlacing::CANARY } else { 0 };
+        let placing = DecodePlacing(self.placing as u8 | bit);
         for target in &mut self.items[..usize::from(self.len)] {
             *target = Target {
                 position: prefill.position,
@@ -586,13 +602,22 @@ pub enum OverlapSource {
     /// tokens for a request hashed by its token ids and characters for one
     /// hashed by its text, a host's marker in neither.
     Tree,
+    /// The head of the request a placement map its host lends holds for
+    /// the worker, under a hash index: the head's tokens of the request's
+    /// token ids, a host's marker in neither. It is stated for a count of
+    /// sends that credits a send's remainder, and under no other
+    /// document. It is no reading of a cache series: the classic policy
+    /// observes no match ratio under a hash index.
+    Map,
 }
 
 /// What a pick states of its first target: how much of the request the
 /// worker holds, of how much, and where the two counts were read. Under
-/// every source but a tree they are leading blocks of the request's
-/// blocks. A host observes its cache series from them: the share held is
-/// `blocks` over `of` under every source, and a miss reads zero of `of`.
+/// every source but a tree and a placement map they are leading blocks of
+/// the request's blocks. A host observes its cache series from them: the
+/// share held is `blocks` over `of` under every source, and a miss reads
+/// zero of `of`. A map's statement ([`OverlapSource::Map`]) is the one a
+/// host observes no series from.
 /// `of` is zero only where nothing is stated ([`Overlap::NONE`]): a request
 /// counts as one block at the least.
 ///
@@ -607,7 +632,10 @@ pub enum OverlapSource {
 /// request's pair, or a pick the binding's sessions rule keeps from the
 /// profile. A single request decided inside a placement map its host
 /// lends under a hash index states no share, as the classic policy
-/// observes no match ratio under that index.
+/// observes no match ratio under that index. Under a count of sends that
+/// credits a send's remainder its pick of a worker the head names states
+/// the head ([`OverlapSource::Map`]): the count reads how much of the
+/// prompt the worker holds from it, and a host observes no series from it.
 /// [`Engine::decide`](crate::engine::Engine::decide) itself states nothing.
 ///
 /// A request decided inside a tree its host lends is given the rows the
@@ -692,6 +720,19 @@ impl Overlap {
             OverlapSource::Tree
         };
         Self::halved(matched, of, source, margin_held)
+    }
+
+    /// The head of a request that a placement map its host lends holds for
+    /// the worker, as a pick of a worker the head named states it under a
+    /// count that credits a send's remainder ([`OverlapSource::Map`]):
+    /// `head` tokens of the request's `of` token ids. Halved as blocks are
+    /// ([`Self::halved`]). A head of nothing states nothing.
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) fn in_map(head: u32, of: u32) -> Self {
+        if head == 0 {
+            return Self::NONE;
+        }
+        Self::halved(head, of, OverlapSource::Map, false)
     }
 
     /// `held` of `of` read from `source`, both counts halved together, by
@@ -787,6 +828,11 @@ pub(crate) enum Placing {
 /// It is a byte with a name for each word, and no enum: every value of
 /// the byte is a word's or reads as the stages', so the byte tells nothing
 /// of whether a target names a pair, and a pick is laid out as it was.
+///
+/// One bit beside the word says that the binding's canary decided the pair
+/// ([`Self::under_canary`]). The word's two readers read the byte less
+/// that bit. The whole byte of such a pair is equal to none of the three
+/// constants.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DecodePlacing(u8);
 
@@ -799,11 +845,13 @@ impl DecodePlacing {
     /// The rule placed the side alone and keeps it from the profile
     /// ([`RulePlaced::Untold`]).
     pub const RULE_UNTOLD: Self = Self(Placing::RuleUntold as u8);
+    /// The bit of a pair the binding's canary decided, beside the word.
+    const CANARY: u8 = 4;
 
     /// Who placed the side ([`PlacedBy`]).
     #[must_use]
     pub const fn placed_by(self) -> PlacedBy {
-        match self {
+        match Self(self.0 & !Self::CANARY) {
             Self::RULE | Self::RULE_UNTOLD => PlacedBy::Rule,
             _ => PlacedBy::Stages,
         }
@@ -813,7 +861,18 @@ impl DecodePlacing {
     /// it of a single.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) const fn untold(self) -> bool {
-        self.0 == Self::RULE_UNTOLD.0
+        self.0 & !Self::CANARY == Self::RULE_UNTOLD.0
+    }
+
+    /// Whether the binding's canary decided the pair: both of its sides
+    /// ran under the canary's profiles, each side the canary leaves out
+    /// under the binding's own. It is the answer of the canary's test at
+    /// the decision that made the pick: a pair's first decision says its
+    /// own, and a decode decided again says its own, whatever the pair it
+    /// is held by said.
+    #[must_use]
+    pub const fn under_canary(self) -> bool {
+        self.0 & Self::CANARY != 0
     }
 }
 
@@ -1130,6 +1189,22 @@ pub const TARGET_WORKER: &str = "target-worker";
 /// it.
 pub const BINDING: &str = "binding";
 
+/// The name a request is shed under ([`ShedReason::FlowLimit`]) where the
+/// admission that would hold it holds its cap of tickets. A caller that
+/// reads the name answers that the hold is full, with the retry hint. No
+/// build sheds under it yet.
+pub const ADMISSION: &str = "admission";
+
+/// The name a request is declined under ([`ShedReason::PolicyDeclined`])
+/// where it would take a ticket behind the close of the step: its host is
+/// shutting down. No build declines under it yet.
+pub const ADMISSION_CLOSED: &str = "admission-closed";
+
+/// The name kept for a request that a limit of its admission refuses: the
+/// list `limits` of an admission is reserved for a rate limit. No build
+/// sheds under it yet.
+pub const ADMISSION_LIMIT: &str = "admission-limit";
+
 /// The name a request that names its profile is declined under
 /// ([`ShedReason::PolicyDeclined`]): its binding says `override: allowed`,
 /// and the name is of no profile that binding could name. The call that
@@ -1141,9 +1216,10 @@ pub const PROFILE_OVERRIDE: &str = "profile-override";
 /// engine sheds or declines under that no stock stage bears. The registry
 /// takes a host's stage of such a name, and no document can name that
 /// stage, so a host asks this of a name before it ships a stage. The public
-/// [`BINDING`], [`TARGET_WORKER`] and [`PROFILE_OVERRIDE`] are among the
-/// words. A stock stage's name is none of them: the registry itself refuses
-/// a host's stage under one. The name is matched whole and by case. A later
+/// [`BINDING`], [`TARGET_WORKER`], [`PROFILE_OVERRIDE`], [`ADMISSION`],
+/// [`ADMISSION_CLOSED`] and [`ADMISSION_LIMIT`] are among the words. A
+/// stock stage's name is none of them: the registry itself refuses a
+/// host's stage under one. The name is matched whole and by case. A later
 /// release may keep more names.
 #[must_use]
 pub fn refuses_under(name: &str) -> bool {
@@ -1309,12 +1385,15 @@ pub(crate) const CONTROLLER: &str = "controller";
 /// [`refuses_under`] of a name before it ships a stage. Under
 /// [`CONTROLLER`] the client's door also reads a stage of the
 /// controller's own document.
-pub(crate) const KEPT: [&str; 31] = [
+pub(crate) const KEPT: [&str; 34] = [
     WIRES,
     SUBSET_HINT,
     PLACES,
     TARGET_WORKER,
     BINDING,
+    ADMISSION,
+    ADMISSION_CLOSED,
+    ADMISSION_LIMIT,
     PROFILE_OVERRIDE,
     VISION,
     REFERENCES,

@@ -139,12 +139,17 @@ fn a_document_says_what_a_single_request_is_asked_first() {
         assert!(alone_under(&engine), "{name}");
         assert_eq!(first_under(&engine), SingleFirst::Place, "{name}");
     }
-    let whole = ["power_of_two", "least_load", "cache_aware"];
+    let whole = ["least_load", "cache_aware"];
     for name in whole.into_iter().chain(["prefix_hash", "manual"]) {
         let engine = preset(name);
         assert!(!alone_under(&engine), "{name}");
         assert_eq!(first_under(&engine), SingleFirst::Decision, "{name}");
     }
+    // The preset whose picker draws two rows is asked that draw
+    // ([`super::drawn`] holds each test of the word).
+    let drawn = preset("power_of_two");
+    assert!(!alone_under(&drawn), "power_of_two");
+    assert_eq!(first_under(&drawn), SingleFirst::Drawn, "power_of_two");
     // One pick decides `bucket`'s single place, and that pick takes the
     // lease its scorer books by: a decision is asked.
     let booked = preset("bucket");

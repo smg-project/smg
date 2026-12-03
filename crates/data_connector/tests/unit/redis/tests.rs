@@ -177,6 +177,97 @@ async fn the_take_out_keeps_an_id_whose_record_stands_and_takes_one_whose_record
     conn.del::<_, ()>(&record).await.expect("the record leaves");
 }
 
+/// A response stored again under another identifier is a response of that one
+/// alone, on a live server: its id stays in the index of the first identifier,
+/// and the list and the delete by the first reach it no more; the list by the
+/// second answers it and the record reads by its id.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_response_stored_again_under_another_identifier_leaves_the_reach_of_the_first() {
+    let Ok(url) = std::env::var("DATA_CONNECTOR_TEST_REDIS_URL") else {
+        return;
+    };
+    let storage = RedisResponseStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 1,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days: None,
+        })
+        .expect("a pool is built without a connection"),
+    );
+
+    // Names of this run alone: one response, stored under a first identifier
+    // and then again under a second.
+    let mut response = StoredResponse::new(None);
+    let run = response.id.0.clone();
+    let (first, second) = (format!("sid_first_{run}"), format!("sid_second_{run}"));
+    for identifier in [&first, &second] {
+        response.safety_identifier = Some(identifier.clone());
+        storage
+            .store_response(response.clone())
+            .await
+            .expect("a store");
+    }
+    // What the stores leave: the index of the first still holds the id. The
+    // pool holds one connection, so this read gives it back before the store
+    // asks for it again.
+    let index = storage.safety_key(&first);
+    let left: Vec<String> = {
+        let mut conn = storage.conn().await.expect("connect");
+        conn.zrange(&index, 0, -1).await.expect("the index")
+    };
+    assert_eq!(
+        left,
+        [run.as_str()],
+        "the id stays in the index of the first"
+    );
+
+    let listed = storage
+        .list_identifier_responses(&first, None, None)
+        .await
+        .expect("the list by the first");
+    assert!(
+        listed.is_empty(),
+        "the list by the first answers a response of the second"
+    );
+    let went = storage
+        .delete_identifier_responses(&first, None)
+        .await
+        .expect("the delete by the first");
+    assert_eq!(
+        went, 0,
+        "the delete by the first takes a response of the second"
+    );
+    let read = storage
+        .get_response(&response.id)
+        .await
+        .expect("the read by id");
+    assert_eq!(
+        read.and_then(|stored| stored.safety_identifier),
+        Some(second.clone()),
+        "the record stands and holds the second"
+    );
+    let listed = storage
+        .list_identifier_responses(&second, None, None)
+        .await
+        .expect("the list by the second");
+    let listed: Vec<&str> = listed.iter().map(|stored| stored.id.0.as_str()).collect();
+    assert_eq!(listed, [run.as_str()], "the list by the second answers it");
+
+    // The names of this run leave the server.
+    let went = storage
+        .delete_identifier_responses(&second, None)
+        .await
+        .expect("the delete by the second");
+    assert_eq!(went, 1, "the delete by the second takes it");
+    let mut conn = storage.conn().await.expect("connect");
+    conn.del::<_, ()>(&index)
+        .await
+        .expect("the index of the first leaves");
+}
+
 /// A server error as the client reads it off the wire.
 fn server_error(line: &str) -> redis::RedisError {
     redis::parse_redis_value(format!("-{line}\r\n").as_bytes())
@@ -1498,6 +1589,119 @@ async fn a_read_on_whose_cursor_left_its_step_takes_every_step_from_the_first() 
     assert_eq!((index.asked, index.counted), (vec![1, 1, 1], 1));
 }
 
+/// A scripted index whose count tells more links before a cursor than share its score:
+/// what a cursor written again between the read of its score and the count leaves.
+struct TellsAPlacePastTheLinks {
+    index: ScriptedIndex,
+    /// The links of the score the count tells, where not those of the index.
+    links: Option<usize>,
+}
+
+impl LinkReads for TellsAPlacePastTheLinks {
+    fn newest_first(&self) -> bool {
+        self.index.newest_first()
+    }
+
+    async fn links(
+        &mut self,
+        after: Option<&str>,
+        count: usize,
+        skip: usize,
+    ) -> ConversationItemResult<Links> {
+        self.index.links(after, count, skip).await
+    }
+
+    async fn tied(&mut self, after: &str) -> ConversationItemResult<Tied> {
+        let tied = self.index.tied(after).await?;
+        let links = self.links.unwrap_or(tied.links);
+        Ok(Tied {
+            before: tied.before + links,
+            links,
+        })
+    }
+
+    async fn rows(
+        &mut self,
+        ids: &[String],
+        items: &mut Vec<ConversationItem>,
+        limit: usize,
+    ) -> ConversationItemResult<usize> {
+        self.index.rows(ids, items, limit).await
+    }
+}
+
+/// 64 links that share the score of K and read before it, K, then three rows, under a
+/// count that tells a place past the links of the score, `links` of them where set.
+fn a_cursor_behind_64_tied_links(links: Option<usize>) -> TellsAPlacePastTheLinks {
+    let mut tied: Vec<_> = (0..64).map(|i| (format!("S{i}"), true)).collect();
+    tied.push(("K".to_string(), true));
+    tied.extend((0..3).map(|i| (format!("A{i}"), true)));
+    TellsAPlacePastTheLinks {
+        index: ScriptedIndex {
+            links: tied,
+            ties: 64,
+            leaves: None,
+            moves: None,
+            newer: 0,
+            newest_first: false,
+            asked: Vec::new(),
+            counted: 0,
+        },
+        links,
+    }
+}
+
+/// A count that tells more links before the cursor than share its score names no place:
+/// where those links fill more than one step no read is asked at it, and the further
+/// reads take every step from the first, so the page lists the row a walk of every step
+/// lists.
+#[tokio::test]
+async fn a_place_past_the_links_of_the_score_asks_no_read_of_its_own() {
+    // The count tells the 65 links of the index and 129 before the cursor.
+    let mut index = a_cursor_behind_64_tied_links(None);
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let rows: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!((rows, ended), (vec!["A0"], false));
+    // The first read, then the two steps that reach the cursor: none at the place told.
+    assert_eq!((index.index.asked, index.index.counted), (vec![1, 1, 1], 1));
+}
+
+/// Where the links of the score fill no step, the walk of every step has no step to
+/// take, so the read at the place is still asked: it alone can hold the cursor, and the
+/// page lists the row behind it.
+#[tokio::test]
+async fn a_place_past_links_that_fill_no_step_is_still_read() {
+    // The count tells 8 links of the score and 72 before the cursor: the place is 64,
+    // where K stands.
+    let mut index = a_cursor_behind_64_tied_links(Some(8));
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let rows: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!((rows, ended), (vec!["A0"], false));
+    // The first read and the read at the place told.
+    assert_eq!((index.index.asked, index.index.counted), (vec![1, 1], 1));
+}
+
+/// Where the links of the score fill exactly one step, the read at the place starts past
+/// the cursor and the walk of every step has no step to take: no further read is asked,
+/// and the page lists nothing of the first read while more may follow, as with that read.
+#[tokio::test]
+async fn a_place_past_links_that_fill_one_step_asks_no_read_of_its_own() {
+    // The count tells 32 links of the score and 96 before the cursor: the place is 96,
+    // past K, which stands at 64.
+    let mut index = a_cursor_behind_64_tied_links(Some(32));
+    let (items, ended) = list_walk(&mut index, Some("K".to_string()), 1)
+        .await
+        .unwrap();
+    let rows: Vec<&str> = items.iter().map(|item| item.id.0.as_str()).collect();
+    assert_eq!((rows, ended), (Vec::<&str>::new(), false));
+    // The first read alone: none at the place told and no step to walk.
+    assert_eq!((index.index.asked, index.index.counted), (vec![1], 1));
+}
+
 /// The place the index tells, on a live server and in both orders: of five links that
 /// share a score, with one link of an earlier score and one of a later beside them, it
 /// tells five links and how many of them read before the cursor in the order of the
@@ -1569,6 +1773,46 @@ async fn the_index_tells_the_place_of_a_cursor_among_the_links_of_its_score_in_b
         .del::<_, ()>(&key)
         .await
         .expect("the index of this run leaves");
+}
+
+/// A lookup by an output item answers from a pool of one connection: the read of the
+/// item key gives its connection back before the record is read.
+#[tokio::test]
+#[ignore = "requires a live Redis server; set DATA_CONNECTOR_TEST_REDIS_URL and run with -- --ignored"]
+async fn a_lookup_by_an_output_item_holds_one_connection_at_a_time() {
+    let Ok(url) = std::env::var("DATA_CONNECTOR_TEST_REDIS_URL") else {
+        return;
+    };
+    let storage = RedisResponseStorage::new(
+        RedisStore::new(RedisConfig {
+            url,
+            pool_max: 1,
+            op_timeout_secs: 5,
+            schema: None,
+            retention_days: None,
+        })
+        .expect("a pool is built without a connection"),
+    );
+
+    // A record of this run alone, with one output item.
+    let mut response = StoredResponse::new(None);
+    let item = format!("msg_{}", response.id.0);
+    response.raw_response = json!({"output": [{"type": "message", "id": item}]});
+    storage
+        .store_response(response.clone())
+        .await
+        .expect("the record is stored");
+
+    let found = storage
+        .find_response_by_output_item(&item)
+        .await
+        .expect("the lookup answers from a pool of one");
+    assert_eq!(found.map(|stored| stored.id.0), Some(response.id.0.clone()));
+
+    storage
+        .delete_response(&response.id)
+        .await
+        .expect("the record of this run leaves");
 }
 
 /// A page behind a cursor lists its count while rows follow it, also where 32 links

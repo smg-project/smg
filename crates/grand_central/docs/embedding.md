@@ -55,6 +55,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A pair's first pick states the same of its prefill, which its first target names, from the prefills' column. It states nothing of its decode.
 - Nothing is stated for a pair's decode decided again, nor for an encode request's pair. An encode request that names a worker and is answered as a pair states what a pair does.
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
+- Under a hash index a single request decided inside a placement map its host lends states nothing. Under `spill.uncached_credit` its pick of a worker the request's head names states the head in tokens (`OverlapSource::Map`). A host observes no cache series from that source.
 - The word on the prefix margin stays `false`.
 - `Engine::decide` states nothing, and the controller's `Decide` answer does not carry it.
 
@@ -69,8 +70,10 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`). Its column holds the match in whole blocks, a tree a side.
 - A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
 - `InProcess::place` hashes no block of a pair's prompt where both of its lists hold a tree and the request names its entry by token ids.
-- A host whose policies keep no such tree takes `engine::LentTrees` for them, over six answers of its own (`engine::TreeHost`). It hands the engine `engine::EngineCaches`, which lends a single request's two trees and its placement map.
+- A host whose policies keep no such tree takes `engine::LentTrees` for them, over six answers of its own (`engine::TreeHost`). It hands the engine `engine::EngineCaches`, which lends a single request's two trees and its placement map, and each side of a pair a token tree of the side's own.
+- `LentTrees` keeps a side's trees in a map of their own in the model's store, made at the side's first ask. `TreeHost::hold_to_size` is called for the store's own map and for each side's map: a host that keeps a tree's size by its model's name reads the map called last.
 - `LentTrees` is made over the worker crate's registry (`WorkerRegistry`) alone: a host's own registry type does not build in. Such a registry's subscription can close while it stands, and the task that takes a lost worker out of the trees would end there.
+- `LentTrees` pages its token trees by the block size of the document in force. Hand `LentTrees::lend` the size the document's applied form answers (`AppliedSpec::block_size`): a follow reads the page from its document, and a retirement lets go of the stores of another page.
 
 [Engine example](../tests/unit/engine/framework/tests/profile_run.rs) · [InProcess API](../src/engine/in_process.rs) · [DecisionGuard API](../src/tracking/decision_guard.rs)
 
@@ -106,6 +109,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - `InProcess::spec` answers a `SpecHandle`: a counted reference that reads as the spec, and keeps showing the spec it was asked under.
 - Ask `place_for` and `not_alone` of the handle. Hand it to `InProcess::pick` and `InProcess::pick_among` with the profile it answered.
+- `InProcess::labelled_count` counts the workers of a lent list that the labels of a model's binding leave. A host that weighs its lists by the workers a request may be placed on reads it. Where it answers nothing, the list's size stands.
 - A host that reads one word of the spec at each request asks `DecisionEngine::with_spec`, which borrows the spec for the call.
 - Two words have a door of their own, read by one load: `InProcess::pairing` is the spec's `plans.pd-pair.pairing`, and `InProcess::keeps_sample` says whether its `explain.sample` is not zero.
 - Both turn where a spec is put in force, behind the spec and its number. So a decision that began ahead of an apply can read the next word beside the spec before.
@@ -120,12 +124,13 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 ## Worker objects
 
-A host built with `worker-host` can keep a worker object for each membership row.
+A host built with `worker-host` can keep a worker object for each membership row. A host whose `Watcher` opened on a link keeps none for a row that names another gateway: see [Following a controller's workers](service.md#following-a-controllers-workers).
 
 - Make the holder with `Objects::new(registry)`.
 - A host that names models itself hands the holder those names with `Objects::with_model_aliases`. Each object's card then carries the aliases that name its model, as a registration on that host adds them. The stock controller hands none.
 - A host that dials workers hands the holder its own HTTP clients with `Objects::with_http_clients`. Each object that dials over HTTP then takes its client from them: the host's request timeout, its idle timeout and its TLS settings. A client certificate in them is presented to every such worker.
 - A gRPC worker's object and one of the host-local wire take no client from them. The stock controller hands none: its discovery's workers take its found clients, and a worker a `RegisterWorker` call registered keeps the worker crate's own.
+- A host with breaker settings of its own hands the holder those settings with `Objects::with_circuit_breaker`. Each object is then built with them, and one laid in a standing object's place keeps that object's breaker. The stock controller hands none: its objects run on the worker crate's default.
 - Write each row through the holder's write calls: `Objects::upsert`, `Objects::patch` and `Objects::remove`.
 - A host that files leases over the holder gives the store the holder's reader of counts once: `store.counted_by(move |row| objects.count_of(row))`. The call answers whether the store kept the reader: the first one stays.
 - A lease then counts on its worker's object from its booking to its end. With no reader, a lease books no count.
@@ -153,7 +158,7 @@ The crate defaults to `wasm`. Use `default-features = false` for the library wit
 | `wasm` | The WebAssembly plugin host. | |
 | `in-process` | `InProcess`, the engine over a host's worker objects. | |
 | `operator` | The operators' door for a host's own process. It builds no server, and it builds on every target. | |
-| `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. | |
+| `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. A host whose `Watcher` opened on a link keeps none for another gateway's row. | |
 | `protocol` | The service's protocol as code: the generated contract, and what its two sides write over it. | |
 | `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `protocol` |
 | `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `protocol` |
@@ -236,6 +241,8 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - It books the new first target and gives the decode five seconds to dispatch.
 - A dispatch on a chosen side can also book a target from the original pick. An index outside the pick books none, and the side stays chosen.
 - `MemoryStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
+- A lease the sweep took whole stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most. A dispatch in that time files it again, books each side that waited and answers `true`. A pair takes its prefill's dispatch for that.
+- A dispatch that names `Side::Encode` on a pair's lease dispatches no side. Said while the prefill waits, it keeps the lease out of `MemoryStore::expire` until the prefill's dispatch, a release or the end of its gateway.
 
 `issue_decode` refuses with a reason:
 
@@ -353,8 +360,12 @@ The lists below take the rows in that order.
 
 - An embedded host can use the store's own entries for health and leases.
 - One that keeps no worker objects writes a row as a decided change (`MemoryStore::follow`). Its own write hands that call the default place, `Position::default()`. A journaled store journals that write only under a term it took.
+- The store keeps each row that call lays, and reads it back at the row's next change.
 - That host reads no row of the store: it keeps the rows it handed the store. `MemoryStore::epoch` gives it the epoch of the store's last write.
-- It can hand the row before a change with the change (`MemoryStore::follow_handed`). The store then reads no row of its own table for that write. A host that writes a row this way writes every later change of that row this way too.
+- It can hand the row before a change with the change (`MemoryStore::follow_handed`). The store then keeps no row of that member: its revision and its status alone. A host that writes a row this way writes every later change of that row this way too.
+- A member written that way takes no change through `MemoryStore::follow`: the store kept no row to read back, and the change is not written. A status of it by that call is written where the store tells no journal, and not where it tells one.
+- A snapshot that drops such a member (`MemoryStore::restore_from`, `MemoryStore::watch_from`) files nothing of it, and its key's session pins leave at once. The rows a snapshot lays are kept, until `follow_handed` writes over them.
+- A snapshot can hold such a member's key again under a new id, as for a worker that restarted. The key's session pins leave then too: the store kept no row to tell the worker by.
 - It feeds cache events through the worker host, under the `worker-host` feature.
 - It hands the holder of its worker objects the KV tables (`worker_host::KvTables`, `Objects::with_kv_tables`). `worker_host::KvHost` over that holder gives each event subscription its row.
 - The holder makes a row's lane where it states the row's facts, and retires it where the row leaves. A row has a lane under its first model, while its signals ask for events.
@@ -443,3 +454,13 @@ These calls belong to a host's own code, not to a spec.
 - Over a pair's two lists, or an encode request's three, the one name decides the prefill side and the decode side. The placement keeps it: `Placement::decode_again` goes by the same profile, and the host hands the name once.
 - For such a binding `needs_for`, `needs_for_phase` and `needs_rows` hold every profile's needs. A host that feeds what they say feeds a named request too.
 - A name the binding cannot take declines the request under `profile-override` (`engine::PROFILE_OVERRIDE`). [The policy spec](policy-spec.md#a-request-that-names-its-profile) has the rules.
+
+**A pair's canary.**
+
+- A host says that it hands a pair's later decode the pair's first decision where it validates a spec: its catalog is `StageRegistry::builtin().following_first_decisions()`. Over any other catalog the validator refuses a `canary` on a `pd-pair` binding.
+- A host that places through `InProcess::place` keeps the word there: `Placement::decode_again` asks the decode with the decision the placement holds. A guard's own decode call does the same.
+- Each placing call keeps the word so. A host that asks the engine by them alone says their sum, `StageRegistry::asking_by_placing_calls`, and no single word. An SMG gateway does.
+- A host that decides over its own lists hands the first decision's seed to `Engine::decide_decode_held`.
+- `Engine::decide_decode` and `PairLists::decide` are handed no first decision. A pair with no key under `percent` is decided there by the binding's own decode profile, so a host on either does not say the word.
+- A pair says whether the canary decided it in its decode byte: `DecodePlacing::under_canary`. A placement labels each side by the profile that ran it, in `Placement::profile` and `Placement::decode_profile`.
+- [The policy spec](policy-spec.md#a-canary-profile) has the rules.

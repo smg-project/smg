@@ -1355,3 +1355,22 @@ wrapper state for the block, an arguments state per call):
   older parser's streamed reading had it (its whole reading put that text in the thought); and a
   thought between `<think>` and `</think>` is read as a thought, where the older parser left it in
   the content with its markers.
+
+## Ergo (`ergo`)
+
+The table reads a turn as the checkpoint's response template describes it, behind a prompt that
+opens the thought and closes it where thinking is off: the thought and the content as written,
+nothing stripped; content on either side of a call; a call that writes no `arguments` member as a
+call with an empty object. The format has no call id: the parser gives each call an id of its own,
+as for every table, and which result answers which call is the chat template's to write.
+
+What the table leaves out, for want of fixtures: no recorded set stands for the family yet, so
+its unit case holds these readings, and nothing holds a shape a served checkpoint may add to them.
+
+The tag of a forced call does not write the template's text inside the markers. A table under the
+JSON syntax takes the JSON family's tag: the opener, a newline, `{"name": NAME, "arguments": `, the
+arguments, `}`, a newline, the closer, which is how the Qwen templates write a call. This
+checkpoint's template writes the object compact and with no newline
+(`<ctrl3>{"name":NAME,"arguments":{…}}<ctrl4>`), so a forced call carries two newlines and the
+wrapper's blanks that the template does not write. The table reads both spellings the same; its
+unit tests hold the tag as it stands and a turn in the template's spelling.

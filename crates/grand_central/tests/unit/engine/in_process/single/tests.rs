@@ -494,7 +494,7 @@ fn a_refused_turn_falls_to_the_kept_workers_rotation_at_every_size() {
 /// of `shape`: that many ranks of one data-parallel engine in their
 /// order, or a worker that registered no rank for a `1`. Beside it,
 /// each worker's engine by its place in the list.
-fn engines(shape: &[usize]) -> (Arc<[Arc<dyn Worker>]>, Vec<usize>) {
+pub(crate) fn engines(shape: &[usize]) -> (Arc<[Arc<dyn Worker>]>, Vec<usize>) {
     let address = |engine: usize| format!("http://engine-{engine}:8000");
     let rank = |engine: usize, rank: usize, size: usize| -> Arc<dyn Worker> {
         let worker = <BasicWorkerBuilder>::new(address(engine))
@@ -2266,6 +2266,67 @@ fn under_kv_pressure_a_hash_request_goes_by_load_and_is_still_written() {
     both.sort();
     for end in [64, 256] {
         assert_eq!(holders_of(&map, &said, end), both, "the head of {end}");
+    }
+}
+
+/// Between two holders of a conversation's deepest head a turn goes to the
+/// one with the least expected wait, whatever overlap decay the settings
+/// name: beside a hash index the settings write no decay, so a decay of
+/// 0.01 and of 1.0 decide as none does. The quick holder waits on 10,000
+/// tokens at 100,000 a second, a tenth of a second. The slow one waits on
+/// 2,000 at 1,000 a second, two seconds: the shorter backlog, which a
+/// decay written into the stage would rank first. The classic policy's
+/// hash decision reads no decay: it picks among the live holders of the
+/// deepest boundary by expected wait (`select_worker_hash` and
+/// `select_final_from_affinity`, model_gateway/src/policies/cache_aware.rs).
+#[test]
+fn two_holders_of_a_head_under_a_hash_index_are_told_apart_by_wait_under_any_decay() {
+    use crate::document::routing_settings::{PolicySettings, RoutingSettings};
+    for decay in [0.0, 0.01, 1.0] {
+        let mut policy = PolicySettings::of_label("cache_aware").expect("a policy of that name");
+        if let PolicySettings::CacheAware {
+            overlap_decay,
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut policy
+        {
+            *overlap_decay = decay;
+            *cache_index = IndexKind::Hash;
+            *cache_boundaries = vec![256];
+        }
+        let settings = RoutingSettings {
+            policy,
+            ..RoutingSettings::default()
+        };
+        let mut document = settings.policy_document().expect("the settings translate");
+        document.generation = 1;
+        let (engine, _map) = lending_under(&document);
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        // Every send is decided at one instant: a holder's lifetime is
+        // counted from it, whatever the pace of the test's run.
+        let now = Instant::now();
+        let (said, holders) = holders_of_one_head(&engine, &list, 2, now);
+        let (quick, slow) = (holders[0], holders[1]);
+        let reports = || {
+            let reports = (0..4_u32).map(|at| {
+                let (queued, rate) = if at == quick {
+                    (10_000, 100_000.0)
+                } else if at == slow {
+                    (2_000, 1_000.0)
+                } else {
+                    (50_000, 1_000.0)
+                };
+                let url = format!("http://worker-{at}:8000");
+                (url, one_rank_load(queued, 0.1, rate))
+            });
+            LoadSnapshot::from_loads_for_test(reports.collect())
+        };
+        for seed in 0..8 {
+            let went = sent_by_map_at(&engine, &members, &said, seed, Some(reports()), now);
+            assert_eq!(went, quick, "a decay of {decay}, seed {seed}");
+        }
     }
 }
 

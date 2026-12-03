@@ -71,19 +71,12 @@ use crate::{
 
 /// The start's one line for the families of requests that the policy
 /// document in force binds no plan for (`RouterConfig::left_out`). Each
-/// record is said once: its families by the names a document spells their
-/// plans with, then the routing settings' refusal where the record holds
-/// one. The code is the one such a request is answered.
+/// record is said once, in the Grand Central crate's own form: its
+/// families by the names a document spells their plans with, then the
+/// routing settings' refusal where the record holds one. The code is the
+/// one such a request is answered.
 fn left_out_line(left: &[LeftOut]) -> String {
-    let record = |record: &LeftOut| {
-        let plans: Vec<&str> = record.plans.iter().map(|plan| plan.name()).collect();
-        let plans = plans.join(", ");
-        match &record.refusal {
-            Some(refusal) => format!("{plans} ({refusal})"),
-            None => plans,
-        }
-    };
-    let records: Vec<String> = left.iter().map(record).collect();
+    let records: Vec<String> = left.iter().map(ToString::to_string).collect();
     format!(
         "the policy spec in force binds no plan for the requests that need these plans: {}. Each such request is answered 501 {NO_PLAN_BOUND_CODE}",
         records.join("; ")
@@ -852,9 +845,9 @@ impl AppContextBuilder {
         // listener, so a document that is refused ends the start in its own
         // words. The engine is started last, from the document that was
         // checked here. A host's table is made the gateway's first, with
-        // the word that this process lends its ring
-        // (`RouterConfig::hosted_stages`).
-        let policy_stages = policy_stages.map(|own| RouterConfig::hosted_stages(Some(own)));
+        // this gateway's own words (`RouterConfig::stage_table`): it lends
+        // its ring, states a request's caller and judges a caller's match.
+        let policy_stages = policy_stages.map(|own| router_config.stage_table(Some(own)));
         let policy = Self::policy_in_force(&router_config, policy_stages.as_ref())?;
         // The maker of every later spec takes the very table that check
         // read: a spec a worker's `policy` label builds is validated over it.
@@ -1170,7 +1163,7 @@ impl AppContextBuilder {
     /// validated against `stages`. A host's table holds the stock stages and
     /// the host's own, so a supplied document may name both. With no table
     /// the document is validated against the stock one. Either table is one
-    /// `RouterConfig::hosted_stages` made, and the routing settings are
+    /// `RouterConfig::stage_table` made, and the routing settings are
     /// asked over the same table. `None` where the configuration leaves the
     /// classic policies in place.
     ///
@@ -1225,8 +1218,10 @@ impl AppContextBuilder {
             return Ok(None);
         }
         // One table for the settings' planner and for the check: the one
-        // this start was handed, or the stock one of this process.
-        let stages = stages.unwrap_or_else(|| RouterConfig::stock_stages());
+        // this start was handed, or the stock one of this gateway. The
+        // stock one is made either way: a table's making is a start's cost.
+        let stock = config.stage_table(None);
+        let stages = stages.unwrap_or(&stock);
         let document = config
             .policy_document_in_force_over(stages)
             .map_err(|refused| format!("Grand Central: {refused}"))?;
@@ -1241,13 +1236,7 @@ impl AppContextBuilder {
         if config.policy_spec.is_none() && entries.any(|entry| entry.kind == IndexKind::Hash) {
             let block = spec.block_size().max(1);
             let most = u32::try_from(spec.max_block_hashes()).unwrap_or(u32::MAX);
-            let past: Vec<u32> = document
-                .view
-                .boundaries
-                .iter()
-                .copied()
-                .filter(|boundary| boundary / block > most)
-                .collect();
+            let past = spec.boundaries_past_hashes();
             if !past.is_empty() {
                 let reach = u64::from(most) * u64::from(block);
                 tracing::warn!(
@@ -1319,7 +1308,7 @@ impl AppContextBuilder {
     /// worker's `policy` label. It is checked as the start checks its own
     /// (`RouterConfig::hosted_policy_with_labels`). The maker owns a copy of
     /// the settings and `stages`, the table the start was handed, or the
-    /// stock one where it was handed none, as `RouterConfig::hosted_stages`
+    /// stock one where it was handed none, as `RouterConfig::stage_table`
     /// makes either.
     ///
     /// The registry is handed it with the engine and puts each spec it makes
@@ -1328,7 +1317,7 @@ impl AppContextBuilder {
     /// document.
     fn respec(config: &RouterConfig, stages: Option<StageRegistry>) -> crate::policies::Respec {
         let config = config.clone();
-        let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
+        let stages = stages.unwrap_or_else(|| config.stage_table(None));
         Box::new(move |labels, generation| {
             config.hosted_policy_with_labels(labels, generation, &stages)
         })
@@ -1479,9 +1468,12 @@ impl AppContextBuilder {
             // card, as its registration settings reach a registered one's.
             // A followed worker that dials over HTTP takes its client from a
             // cache of this gateway's settings, less its client certificate.
+            // Its breaker takes the settings a registered worker's takes: the
+            // registration settings' own, the off switch inside them.
             let objects = Objects::new(Arc::clone(registry))
                 .with_connector(Arc::clone(&self.engine_connector))
                 .with_model_aliases(config.model_aliases.clone())
+                .with_circuit_breaker(config.registration_settings().circuit_breaker)
                 .with_http_clients(Arc::new(WorkerHttpClientCache::new(
                     config.followed_worker_http_client_settings(),
                 )));
@@ -1498,7 +1490,7 @@ impl AppContextBuilder {
             let mut keeper = LinkKeeper::start(settings, store, Arc::clone(&objects), || {});
             // A pushed spec is checked over a table the gateway's maker
             // made, as the start's own spec is.
-            let stages = stages.unwrap_or_else(|| RouterConfig::hosted_stages(None));
+            let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
             // The registry's cell is the keeper's: a request's ask of the
             // controller goes through the link, and names each worker by
@@ -1519,9 +1511,10 @@ impl AppContextBuilder {
     /// two steps, in their order and with nothing added (`policy_in_force`,
     /// then `start_engine`). It is not a second start. `stages` is
     /// the table a host would bring, where the test brings one. It is read
-    /// as the test made it: the gateway's own word is in it only where the
-    /// test made it by `RouterConfig::hosted_stages`. A configuration that
-    /// leaves Grand Central off starts nothing.
+    /// as the test made it: the gateway's own words and its judge are in
+    /// it only where the test made it by `RouterConfig::stage_table`,
+    /// and they are those of the configuration it was made by. A
+    /// configuration that leaves Grand Central off starts nothing.
     /// The engine is handed the test's worker registry and its load
     /// monitor's channel. Such a context keeps no cache-event monitor, so
     /// the engine is handed none, and the trees it is lent where its
@@ -2277,6 +2270,26 @@ mod tests {
     /// (`model_gateway/src/policies/cache_aware.rs`, `select_worker_hash`).
     #[tokio::test]
     async fn the_start_lends_the_engine_the_placement_map_a_hash_index_reads() {
+        a_start_reads_the_placement_map_it_lends(false).await;
+    }
+
+    /// Under the uncached credit beside a hash index the start runs its
+    /// engine, and a conversation is placed as it is with the word unset.
+    /// A turn that goes back to its holder states the head the map names,
+    /// for the engine's count of sends alone: no turn observes a match
+    /// ratio.
+    ///
+    /// The classic policy books a holder of its map the prompt less the
+    /// boundary it holds, and observes no match ratio there
+    /// (`model_gateway/src/policies/cache_aware.rs`, `select_worker_hash`).
+    #[tokio::test]
+    async fn the_start_under_the_uncached_credit_beside_a_hash_index_observes_no_match_ratio() {
+        a_start_reads_the_placement_map_it_lends(true).await;
+    }
+
+    /// One start of the two cases above: where `credits`, under the
+    /// uncached credit.
+    async fn a_start_reads_the_placement_map_it_lends(credits: bool) {
         use std::time::Instant;
 
         use kv_index::{hash_token_head, live_holders_in};
@@ -2294,11 +2307,13 @@ mod tests {
         if let PolicyConfig::CacheAware {
             cache_index,
             cache_boundaries,
+            balance_uncached_credit,
             ..
         } = &mut policy
         {
             *cache_index = CacheIndexKind::Hash;
             *cache_boundaries = vec![64, 256];
+            *balance_uncached_credit = credits;
         }
         let mut config = config_with_policy(policy);
         config.grand_central = true;
@@ -2721,10 +2736,13 @@ mod tests {
     /// the engine is lent, and a side of a pair in the engine's record of
     /// sent prefixes. With boundaries a request reaches, the start runs its
     /// engine and says no line of the index: not at its step with Grand
-    /// Central off, under the tree kind or over a supplied document, not
-    /// where the check refuses the start, and not where the gateway starts.
+    /// Central off, under the tree kind, over a supplied document or under
+    /// the uncached credit, not where the check refuses the start, and not
+    /// where the gateway starts.
     #[tokio::test]
     async fn the_start_under_the_hash_index_runs_its_engine_and_says_nothing_of_it() {
+        use smg_grand_central::document::Override;
+
         use crate::observability::logging::test_support::every_line;
         let logs = every_line();
         use crate::config::{validation::ConfigValidator, CacheIndexKind, PolicyConfig};
@@ -2765,29 +2783,37 @@ mod tests {
         assert!(matches!(step(&off), Ok(None)));
         assert!(matches!(step(&of_kind(CacheIndexKind::Tree)), Ok(Some(_))));
         let supplied = RouterConfig {
-            policy_spec: Some(document),
+            policy_spec: Some(document.clone()),
             ..hashed.clone()
         };
         assert!(matches!(step(&supplied), Ok(Some(_))));
-        assert!(!logs.contain(LINE), "a step of the start said it");
-        // A setting the check refuses: the settings translate, and the start
-        // ends by the refusal alone. The uncached credit beside a hash index
-        // is not in this build.
-        let mut refused = hashed.clone();
+        // The uncached credit beside the hash index is a setting the check
+        // takes: a holder's pick inside the lent map states its head.
+        let mut credited = hashed.clone();
         if let PolicyConfig::CacheAware {
             balance_uncached_credit,
             ..
-        } = &mut refused.policy
+        } = &mut credited.policy
         {
             *balance_uncached_credit = true;
         }
         assert!(
-            refused.policy_document_in_force().is_ok(),
-            "the settings translate"
+            matches!(step(&credited), Ok(Some(_))),
+            "the check takes the uncached credit beside a hash index"
         );
+        assert!(!logs.contain(LINE), "a step of the start said it");
+        // A document the check refuses: the start ends by the refusal alone.
+        // The gateway hands the engine no profile a request names, so its
+        // check refuses a document that lets a request name one.
+        let mut overriding = document;
+        overriding.bindings[0].profile_override = Override::Allowed;
+        let refused = RouterConfig {
+            policy_spec: Some(overriding),
+            ..hashed.clone()
+        };
         assert!(
             matches!(step(&refused), Err(refusal) if refusal.starts_with("Grand Central: ")),
-            "the check refuses the uncached credit beside a hash index"
+            "the check refuses a request that names its profile"
         );
         assert!(!logs.contain(LINE), "a refused start said it");
 
@@ -2910,7 +2936,7 @@ mod tests {
         let left_out = |config: &RouterConfig| {
             let document = config.policy_document_in_force();
             let document = document.expect("the settings' document");
-            let left = config.left_out(&document, RouterConfig::stock_stages());
+            let left = config.left_out(&document, &config.stage_table(None));
             left.expect("the planner's answer")
         };
         // The override's headers leave the routing key header out. The

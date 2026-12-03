@@ -469,7 +469,8 @@ fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
 
 /// What a controller still refuses of a canary, by the catalog it
 /// validates a document over: a canary under a pair's plan, by its path
-/// and its words. A share and a list of tenants on a binding of one
+/// and its words, also over a catalog that says a later decode is handed
+/// its pair's first decision. A share and a list of tenants on a binding of one
 /// profile are served. The stock table alone, which says no word of its
 /// host, refuses the tenants by their path.
 #[test]
@@ -491,13 +492,24 @@ fn a_controller_still_refuses_a_canary_under_a_pairs_plan() {
           "bindings": [
             { "match": { "model": "*" }, "plan": "pd-pair",
               "profiles": { "prefill": "live", "decode": "live" },
-              "canary": { "profile": "next", "percent": 5 } }
+              "canary": { "profiles": { "decode": "next" }, "percent": 5 } }
           ]
         }"#,
     )
     .expect("a policy document");
-    let at = "bindings[0].canary".to_owned();
-    assert_eq!(refused(&pair, &served), (at, "a canary under a pair plan"));
+    let at = || "bindings[0].canary".to_owned();
+    let lacks = "a canary under the pd-pair plan";
+    assert_eq!(refused(&pair, &served), (at(), lacks));
+    // The stock table refuses it too: no catalog takes a pair's canary but
+    // one that says a later decode is handed its pair's first decision.
+    assert_eq!(refused(&pair, &stock), (at(), lacks));
+    let says = StageRegistry::builtin().following_first_decisions();
+    assert!(pair.validate_in(&says, &[]).is_ok());
+    // The controller takes that word off whatever catalog it is handed: it
+    // decides a later decode off a file of leases, which keeps no word of
+    // the pair's first decision.
+    let served_over = Controller::served_catalog(says);
+    assert_eq!(refused(&pair, &served_over), (at(), lacks));
     // A share on a binding of one profile is served.
     let share = document("random", "random", r#""percent": 5"#);
     assert!(share.validate_in(&served, &[]).is_ok());

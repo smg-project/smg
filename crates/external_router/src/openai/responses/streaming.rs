@@ -1302,7 +1302,7 @@ pub(super) fn handle_streaming_with_tool_interception(
         let mut session = McpToolSession::new_with_headers(
             &orchestrator_clone,
             mcp_servers.clone(),
-            &session_request_id,
+            session_request_id,
             forwarded_headers.clone(),
         );
         if let Some(tools) = original_request.tools.as_deref() {

@@ -25,8 +25,8 @@
 //!
 //! This module is a child of the framework's because it reads private
 //! items of that module as they stand: the engine's fields `sessions`,
-//! `takers`, `profiles`, `keepers`, `hears` and `sent_alone`, its method
-//! `with_sends`,
+//! `takers`, `profiles`, `keepers`, `hears` and `one_whole_count`, its
+//! method `with_sends`,
 //! [`StagePlace`] and its method `stage`, the method `of` of [`Takers`],
 //! and under `in-process` the engine's field `born`, its method
 //! `heard_on` and the method `profile` of [`StagePlace`].
@@ -195,7 +195,7 @@ impl Engine {
         let Some(first) = self.sent_credits.first() else {
             return;
         };
-        if self.sent_alone {
+        if self.one_whole_count {
             // One count that counts every send whole is the common
             // document: its record runs in line behind the caller's
             // telling. The word may be stale to no and never to yes: a
@@ -209,6 +209,34 @@ impl Engine {
         } else {
             self.credit_dispatch(lease, target, side, since_decision_micros, present, holding);
         }
+    }
+
+    /// The counts' part of a pair's decode, taken where the side's issue is
+    /// told: with its prefill at the pair's first decision, or at its decode
+    /// call. Each count of sends takes the decode's send there, dated at
+    /// the issue and whole, by the function a dispatch enters it by
+    /// ([`Self::dispatched_held`]). A host can make a decode's guard ahead
+    /// of its send, and sends the decode behind its prefill's answer. The
+    /// pairs decided in between read the decode in the count, as the
+    /// classic policy credits a pick where it is decided.
+    ///
+    /// The side's dispatch then tells the counts nothing
+    /// ([`lease_events::pair`](crate::engine::lease_events::pair)). A side
+    /// that stood chosen is issued by its dispatch and counted there, and
+    /// so is a decode sent to another target than the pick's first. A
+    /// served controller issues a pair again where a late dispatch files
+    /// its lease again, and counts the decode at that issue too. A
+    /// decode that is issued and never sent counts until its worker's next
+    /// report or the count's time limit: no word takes a send back.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn decode_issued(
+        &self,
+        decode: &Lease,
+        target: &Target,
+        present: impl Fn() -> bool,
+    ) {
+        self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
     }
 
     /// Out of line: a document of several counts is rare, and so is one

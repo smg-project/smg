@@ -6,8 +6,18 @@
 //! prompt. One asks which documents are given the load snapshot. Two ask
 //! [`decide_alone`] for a prefill and for a decode frame that stands alone.
 
+use smg_worker::kv_events::port::BatchOutcome;
+
 use super::*;
-use crate::engine::in_process::LendsLists;
+use crate::{
+    engine::{
+        decision::{Overlap, OverlapSource},
+        in_process::LendsLists,
+    },
+    service::controller::worker_objects::WorkerObjects,
+    store::Signals,
+    worker_host::tests::stored_chain,
+};
 
 /// A decision whose stages refuse by no report reads no place, though its
 /// decider lent one: a frame left under another file's watch stays there
@@ -694,8 +704,8 @@ fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
     assert_eq!([refused(1), refused(3)], [behind, ahead], "a member's");
     // The row leaves around the holder: the object stands, and neither
     // the standing world nor the store's table lists its worker.
-    let row = store.row(worker).expect("the row");
-    store.remove(worker, row.revision).expect("removed");
+    let row = objects.read_row(worker).expect("the row");
+    store.remove_handed(row).expect("removed");
     assert_eq!([refused(1), refused(3)], [behind, ahead], "no member's");
     assert_eq!(refused(2), Some(LeaseRefused::NoMember));
     assert_eq!(store.live(GATEWAY), 0, "a lease went on file");
@@ -726,8 +736,8 @@ fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
         // The row leaves around the holder while the decision holds its
         // world: that world lists the worker, and the store's lookup does
         // no more.
-        let row = store.row(worker).expect("the row");
-        store.remove(worker, row.revision).expect("removed");
+        let row = objects.read_row(worker).expect("the row");
+        store.remove_handed(row).expect("removed");
         assert!(world.lists(worker), "the decision's world");
         assert!(!store.lists(worker), "the store lists it");
         assert_eq!(load_of(&objects, worker), 0, "a lease books the count");
@@ -742,4 +752,180 @@ fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
     let ended = ReleaseReason::ClientGone;
     assert!(store.released(GATEWAY, lease.id, None, ended));
     assert_eq!((store.live(GATEWAY), load_of(&objects, worker)), (0, 0));
+}
+
+/// A document of one profile whose `least-load` reads its count of sends
+/// under a mean prefill of 64 tokens, beside a `prefix-affinity` that
+/// writes `spill.uncached_credit` as `credit` says.
+fn crediting(credit: bool) -> AppliedSpec {
+    let document = format!(
+        r#"{{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {{ "p": {{
+            "score": [
+              {{ "least-load": {{ "mean_prefill_tokens": 64 }} }},
+              {{ "prefix-affinity": {{ "spill": {{ "uncached_credit": {credit} }} }} }}
+            ],
+            "pick": "best"
+          }} }},
+          "bindings": [{{ "profile": "p" }}]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&document).expect("a document of this build");
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// The tokens the count of sends in force holds on `worker`, read under
+/// no report and at the clock's start: no send is ended or aged.
+fn sent_tokens(store: &MemoryStore, worker: WorkerId) -> u64 {
+    let count = store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]));
+    let row = Candidate {
+        id: worker,
+        ..Candidate::default()
+    };
+    count.read(&RequestFacts::default(), &row).tokens
+}
+
+/// A served send to a worker that holds the request's head counts the
+/// prompt left to prefill, under a document that writes the uncached
+/// credit. The controller's index of cache events says that its one
+/// worker stored a chain of 256 blocks. A request states those blocks and
+/// as many again behind them: its pick states half of its blocks held, by
+/// the index, the lease's record keeps the statement, and the dispatch the
+/// file tells is lent it. The send counts the half left. Under the same
+/// document with the word off the record keeps no statement, and the send
+/// counts whole.
+#[test]
+fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit() {
+    for credit in [true, false] {
+        // The store is lent its holder's indexes, as a controller's build
+        // lends them.
+        let store = Arc::new(MemoryStore::new());
+        let workers = WorkerObjects::new(Arc::clone(&store));
+        store.lend_cache_indexes(workers.cache_indexes());
+        let (objects, tables) = (workers.holder(), workers.kv_tables());
+        store
+            .apply(crediting(credit))
+            .expect("above the unbound start");
+        let key = "http://events:8000".to_owned();
+        let facts = WorkerFacts {
+            key: key.clone(),
+            engine: key,
+            incarnation: 1,
+            wire_modes: WireModes::HTTP,
+            models: vec![BOOKED.to_owned()],
+            dp_size: 1,
+            signals: Signals {
+                events: true,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        };
+        let worker = written_ready(&store, &objects, facts);
+        let head: Vec<u64> = (1..=256).collect();
+        assert_eq!(
+            stored_chain(&tables, worker, 1, &head),
+            BatchOutcome::Applied
+        );
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let hand = open(&store, GATEWAY);
+        // A prompt of 512 blocks of sixteen tokens whose first 256 are
+        // the stored ones: decided, leased and sent on its pick's first
+        // target.
+        let mut frame = frame_for(BOOKED, 1, 1);
+        let facts = frame.facts.as_mut().expect("the case's frame has facts");
+        facts.block_hashes = (1..=512).collect();
+        facts.hash_kind = proto::HashKind::Token.into();
+        facts.prompt_tokens = 512 * 16;
+        let request = Checked::new(frame).expect("a frame the record holds");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let (stated, lease) = store.deciding(|world| {
+            let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            let stated = decision.pick().expect("a pick over a ready list").overlap();
+            let filed = issue(&store, world, &taken, 1, &decision, booked);
+            let lease = filed.expect("the store files it");
+            (stated, lease.expect("a pick's lease"))
+        });
+        assert_eq!(lease.booked, worker, "its one worker");
+        let held = (stated.blocks, stated.of, stated.source);
+        let half = (256, 512, OverlapSource::Index);
+        assert_eq!(held, half, "the index names the head's holder");
+        let word = sent(&lease, proto::Side::Single, 0);
+        lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+        let left = if credit { 4_096 } else { 8_192 };
+        assert_eq!(sent_tokens(&store, worker), left, "the word {credit}");
+    }
+}
+
+/// A served dispatch that takes a target behind its pick's first counts
+/// whole under the credit: a pick states what its first target holds, and
+/// nothing of another. The record of a pick of two workers keeps that the
+/// first holds three quarters of a prompt of 4,096 tokens. A dispatch on
+/// the first counts the quarter left, and one on the second the whole
+/// prompt. The record of the same pick that keeps no statement counts
+/// whole on the first too.
+#[test]
+fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting(true))
+        .expect("above the unbound start");
+    let (first, second) = (member(&store, &objects, 0), member(&store, &objects, 1));
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let hand = open(&store, GATEWAY);
+    let mut targets = Targets::new();
+    for id in [first, second] {
+        targets.push(Target {
+            id,
+            ..Target::default()
+        });
+    }
+    let stated = Overlap {
+        blocks: 192,
+        of: 256,
+        source: OverlapSource::Index,
+        ..Overlap::NONE
+    };
+    // The lease `id` filed under `picked`, and its dispatch on the pick's
+    // target at `index`.
+    let sent_at = |id: u64, picked: PickRecord, index: u32| {
+        let filed = store.issue(LeaseRecord {
+            lease: Lease {
+                id: LeaseId(id),
+                tokens: 4_096,
+                ..Lease::default()
+            },
+            gateway: GATEWAY,
+            request: id,
+            target: first,
+            picked,
+            decode: None,
+            untold: false,
+            term: 1,
+            issued_at: now,
+            dispatch_deadline: now + DISPATCH_TTL,
+            state: LeaseState::ISSUED,
+        });
+        assert_eq!(filed, Ok(()));
+        let word = proto::Dispatched {
+            target_index: index,
+            ..a_dispatched(id)
+        };
+        lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+    };
+    let stating = PickRecord::of(&targets).stating(stated);
+    sent_at(1, stating, 0);
+    assert_eq!(sent_tokens(&store, first), 1_024, "the quarter left");
+    sent_at(2, stating, 1);
+    assert_eq!(sent_tokens(&store, second), 4_096, "behind the first");
+    sent_at(3, PickRecord::of(&targets), 0);
+    let whole = sent_tokens(&store, first);
+    assert_eq!(whole, 1_024 + 4_096, "a record that keeps no statement");
 }

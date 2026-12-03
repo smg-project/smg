@@ -5,12 +5,14 @@
 use serde_json::{json, Map, Value};
 
 use crate::{
-    content_parsers::{Content, ContentParser},
+    content_parsers::{
+        shares_values, validate_transform_strings, Content, ContentParser, TRANSFORM_STEPS,
+    },
     error::{PyErrorKind, Taint, Unsupported},
     load_response_template, py,
     pyre::{
         self,
-        parse::{ReadError, Regex},
+        parse::{ReadError, Regex, NAME_STEPS, NUMBER_STEPS, WALKED_NAMES},
         Found, Match, Memo, Pattern, Role,
     },
     response_parser::{coerce, schema_types},
@@ -415,6 +417,107 @@ fn deeply_nested_groups_are_refused() {
         assert!(load_response_template(&template(3_000)).is_err());
     };
     worker.spawn(run).unwrap().join().unwrap();
+}
+
+/// A group name is found by a walk of the first `WALKED_NAMES` names and,
+/// behind them, by one search of a map: a lookup takes no more steps than
+/// that, however many names the pattern holds. Each name here is looked up
+/// three times (where its group opens, where its reference is read, and
+/// where the reference is resolved at the end); the last name opens a
+/// second time and stays one group. No lookup goes uncounted, and each
+/// reference reads the group of its name.
+#[test]
+fn a_group_name_is_found_in_a_bounded_number_of_steps() {
+    for names in [16, 128, 1_024] {
+        let source: Vec<String> = (0..names)
+            .map(|i| format!("(?P<g{i}>a)"))
+            .chain((0..names).map(|i| format!("(?P=g{i})")))
+            .chain([format!("|(?P<g{}>a)", names - 1)])
+            .collect();
+        NAME_STEPS.with(|steps| steps.set(0));
+        let regex = Regex::parse(&source.concat()).unwrap();
+        let steps = NAME_STEPS.with(std::cell::Cell::get);
+        assert_eq!((regex.names.len(), regex.groups), (names, names));
+        let node = format!("{:?}", regex.node);
+        let read: Vec<usize> = node
+            .split("Backref(")
+            .skip(1)
+            .map(|rest| rest.split_once(')').unwrap().0.parse().unwrap())
+            .collect();
+        assert_eq!(read, (1..=names).collect::<Vec<_>>());
+        let lookups = 3 * names + 1;
+        assert!(
+            (lookups..=lookups * (WALKED_NAMES + 1)).contains(&steps),
+            "{names} names: {steps} steps"
+        );
+    }
+}
+
+/// A new group name takes the first group number above the count that
+/// holds no name. A branch-reset group sets the count back for every
+/// branch, so a new name finds the numbers named before it in its way: the
+/// reader moves past them by their run, in one search a name, however many
+/// branches the group holds. The numbers stay those of a walk: the first
+/// pattern fills the gap between two runs and then passes all three.
+#[test]
+fn a_new_group_name_is_numbered_in_one_search() {
+    let numbers = |source: &str| -> Vec<usize> {
+        let regex = Regex::parse(source).unwrap();
+        regex.names.iter().map(|&(_, group)| group).collect()
+    };
+    assert_eq!(
+        numbers("(?|(?P<a>x)(y)(?P<b>z)|(?P<c>w)|(?P<d>v))"),
+        [1, 3, 2, 4]
+    );
+    for branches in [16, 128, 1_024] {
+        let source: Vec<String> = (0..branches).map(|i| format!("(?P<g{i}>a)")).collect();
+        NUMBER_STEPS.with(|steps| steps.set(0));
+        let found = numbers(&format!("(?|{})", source.join("|")));
+        let steps = NUMBER_STEPS.with(std::cell::Cell::get);
+        assert_eq!(found, (1..=branches).collect::<Vec<_>>());
+        assert_eq!(steps, branches, "{branches} branches");
+    }
+}
+
+/// The checks of a transform at the load take a bounded number of steps: the
+/// search for a placeholder reads each byte of a string once, and the paths
+/// of the placeholders are compared with their neighbours in sorted order. A
+/// string that mixes a placeholder with other text is refused, also where the
+/// placeholder stands behind a brace pair that is no path, and two
+/// placeholders that share a value are found, also where they are equal.
+#[test]
+fn a_transform_is_checked_in_a_bounded_number_of_steps() {
+    for bits in [4_usize, 7, 10] {
+        let size = 1_usize << bits;
+        let mixed = format!("{}a}}", "{".repeat(size));
+        TRANSFORM_STEPS.with(|steps| steps.set(0));
+        let refused = validate_transform_strings("fields.content", &json!(mixed));
+        let steps = TRANSFORM_STEPS.with(std::cell::Cell::get);
+        assert!(refused.is_err());
+        assert!(steps <= mixed.len(), "{size} braces: {steps} steps");
+
+        let distinct: Vec<String> = (0..size).map(|i| format!("{{content.k{i}}}")).collect();
+        let shared = [distinct.clone(), vec!["{content.k0.inner}".to_owned()]].concat();
+        let twice = [distinct.clone(), vec![distinct[0].clone()]].concat();
+        for (paths, shares) in [(distinct, false), (shared, true), (twice, true)] {
+            TRANSFORM_STEPS.with(|steps| steps.set(0));
+            let found = shares_values(&json!(paths), true, ContentParser::Json);
+            let steps = TRANSFORM_STEPS.with(std::cell::Cell::get);
+            assert_eq!(found, shares);
+            assert!(
+                steps <= 4 * size * bits,
+                "{} paths: {steps} steps",
+                paths.len()
+            );
+        }
+    }
+
+    // A placeholder behind a brace pair that is no path is found all the same, and such a pair
+    // alone is no placeholder.
+    let behind = validate_transform_strings("fields.content", &json!("{two words} {content.a}"));
+    assert!(behind.is_err());
+    let alone = validate_transform_strings("fields.content", &json!("{two words}"));
+    assert!(alone.is_ok());
 }
 
 /// Parse errors name the field and what failed, never the model output:

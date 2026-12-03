@@ -1271,8 +1271,8 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
 
-    /// Report worker-reported token usage by authenticated tenant on HTTP
-    /// workers (`smg_tenant_tokens_total` and
+    /// Report worker-reported token usage by authenticated tenant on regular
+    /// HTTP workers (`smg_tenant_tokens_total` and
     /// `smg_tenant_token_usage_outcomes_total`). Only configured
     /// `tenant_api_keys` tenants are labelled.
     #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]

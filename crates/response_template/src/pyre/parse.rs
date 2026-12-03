@@ -13,7 +13,10 @@
 //!
 //! [`Pattern::new`]: super::Pattern::new
 
-use std::{collections::HashMap, fmt};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+};
 
 use super::{Escape, Look, Node, Other, Quantifier, Set};
 use crate::py;
@@ -81,6 +84,26 @@ const MEANINGFUL: [(u32, char); 9] = [
 /// tree, recurses once per level; a template from a model's
 /// `tokenizer_config.json` must not be able to overflow the stack.
 const MAX_GROUP_DEPTH: usize = 100;
+
+/// The group names a lookup finds by a walk of the list. The names behind
+/// them stand in a map, so that no lookup walks more names than these.
+pub(crate) const WALKED_NAMES: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// The steps the reader took to find group names, one a name of the list
+    /// it compared and one a search of the map: for a test to count.
+    pub(crate) static NAME_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The searches the reader made for a group number that holds no name, one
+    /// a new group name: for a test to count.
+    pub(crate) static NUMBER_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One step of a name lookup, counted in tests alone.
+fn name_step() {
+    #[cfg(test)]
+    NAME_STEPS.with(|steps| steps.set(steps.get() + 1));
+}
 
 /// The 14 POSIX class names, as `standardise_name` writes them.
 const POSIX_NAMES: [&str; 14] = [
@@ -187,8 +210,11 @@ struct Reader {
     group_count: usize,
     /// `group_index`: name to number, in the order names are first used.
     group_index: Vec<(String, usize)>,
-    /// `group_name`: number to name.
-    group_name: HashMap<usize, String>,
+    /// The pairs of `group_index` behind its first `WALKED_NAMES`, by name.
+    group_by_name: BTreeMap<String, usize>,
+    /// The group numbers that hold a name, as runs of neighbours: the first
+    /// number of a run to its last.
+    named_runs: BTreeMap<usize, usize>,
     open_groups: Vec<usize>,
     open_group_count: HashMap<usize, usize>,
     /// Names and numbers to resolve at the end. A backreference's node holds
@@ -208,7 +234,8 @@ impl Reader {
             global_flags,
             group_count: 0,
             group_index: Vec::new(),
-            group_name: HashMap::new(),
+            group_by_name: BTreeMap::new(),
+            named_runs: BTreeMap::new(),
             open_groups: Vec::new(),
             open_group_count: HashMap::new(),
             references: Vec::new(),
@@ -786,15 +813,25 @@ impl Reader {
         let group = match known {
             Some(group) => group,
             None => {
-                loop {
-                    self.group_count += 1;
-                    if name.is_none() || !self.group_name.contains_key(&self.group_count) {
-                        break;
-                    }
-                }
+                self.group_count += 1;
                 if let Some(name) = name {
+                    #[cfg(test)]
+                    NUMBER_STEPS.with(|steps| steps.set(steps.get() + 1));
+                    // The count moves past the numbers that hold a name by
+                    // their run: a branch-reset group sets it back for every
+                    // branch, and a walk would pass each of them again.
+                    let from = self.group_count;
+                    let (first, number) = match self.named_runs.range(..=from).next_back() {
+                        Some((&first, &last)) if last + 1 >= from => (first, from.max(last + 1)),
+                        _ => (from, from),
+                    };
+                    let last = self.named_runs.remove(&(number + 1)).unwrap_or(number);
+                    self.named_runs.insert(first, last);
+                    self.group_count = number;
+                    if self.group_index.len() >= WALKED_NAMES {
+                        self.group_by_name.insert(name.to_owned(), self.group_count);
+                    }
                     self.group_index.push((name.to_owned(), self.group_count));
-                    self.group_name.insert(self.group_count, name.to_owned());
                 }
                 self.group_count
             }
@@ -812,8 +849,14 @@ impl Reader {
     fn group_number(&self, name: &str) -> Option<usize> {
         self.group_index
             .iter()
+            .take(WALKED_NAMES)
+            .inspect(|_| name_step())
             .find(|(n, _)| n == name)
             .map(|&(_, g)| g)
+            .or_else(|| {
+                name_step();
+                self.group_by_name.get(name).copied()
+            })
     }
 
     /// `Info.is_open_group` (version 0).

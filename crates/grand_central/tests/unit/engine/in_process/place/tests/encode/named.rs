@@ -19,6 +19,10 @@
 //! asked of. The cases of a header reader that panics and of a request
 //! that names no worker hold the engine to its own word, and name no line.
 
+use smg_worker::{
+    identity::builder::BasicWorkerBuilder, model_card::ModelCard, test_support::no_health_check,
+};
+
 use super::{
     super::target::{missed_on, Counted, MISSED, TARGET},
     *,
@@ -63,6 +67,47 @@ fn keeps_its_encoders(document: &mut PolicySpec) {
 /// the pair read the target source.
 fn rings() -> &'static InProcess {
     stock("consistent_hashing", "consistent_hashing")
+}
+
+/// [`rings`] whose binding holds its workers to those that carry
+/// `tier=gold`, under a host whose catalog says that it holds a binding's
+/// labels.
+fn gold_rings() -> &'static InProcess {
+    let ring = "consistent_hashing";
+    let presets = PolicySpec::epd_presets("power_of_two", ring, ring);
+    let mut document = presets.expect("presets");
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// Three lists of ready workers that carry `tier=gold` where `carries`
+/// says so: the prefills, the decodes, the encoders. Every prefill pairs
+/// with every decode.
+fn gold_lists(carries: [&[bool]; 3]) -> Three {
+    let mut three = Three::of(carries.map(<[bool]>::len), |_, _| false);
+    for (list, carries) in carries.into_iter().enumerate() {
+        let ready = |(at, &gold): (usize, &bool)| -> Arc<dyn Worker> {
+            let made = <BasicWorkerBuilder>::new(format!("http://gold-{list}-{at}:8000"))
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check());
+            let made = if gold {
+                made.label("tier", "gold")
+            } else {
+                made
+            };
+            let worker = made.build();
+            worker.set_status(WorkerStatus::Ready);
+            Arc::new(worker)
+        };
+        three.workers[list] = carries.iter().enumerate().map(ready).collect();
+        let listed = Arc::clone(&three.workers[list]);
+        three.published[list] = PublishedList::with_facts(listed, |_| FixedFacts::default());
+    }
+    three
 }
 
 /// An encode request of one item over `lists` that carries `headers`.
@@ -1604,5 +1649,126 @@ fn the_numbers_count_among_the_workers_that_meet_the_pairs_part_of_a_demand() {
         let number = place.to_string();
         let pair = at(&number, by_reference, item);
         assert_eq!(pair, Ok((place, place)), "by reference, {place}");
+    }
+}
+
+/// An encode request that names its worker is not held ahead of its first
+/// ask, under a picker that takes turns too: its count asked the rule.
+/// Here the prefills' side reads the number and the decodes turn, over one
+/// worker a list, and the rule refuses the prefill. The count asks the
+/// rule of the prefill and of the decode and counts no prefill, so the
+/// call goes on as one that names no worker: the rule is asked of the
+/// first decision's pick and of the prefill once more behind it, and the
+/// request is shed under the rule's name. Held ahead, the prefill would be
+/// asked once more.
+#[test]
+fn an_encode_request_whose_number_counts_no_prefill_is_not_held_ahead_of_its_first_ask() {
+    let engine = stock("consistent_hashing", "round_robin");
+    let three = Three::of([1, 1, 1], |_, _| false);
+    let asked = Cell::new(0_u32);
+    let rule = |worker: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        worker_id(worker) != three.id(0, 0)
+    };
+    let headers = [(TARGET, "0")];
+    let request = PlaceRequest {
+        admits: Some(&rule),
+        ..carrying(three.lists((&[PLAIN; 1], &[1; 1])), &headers)
+    };
+    let ruled = Err(Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    });
+    assert_eq!(
+        (placed(engine, &three, &request, 1), asked.get()),
+        (ruled, 5)
+    );
+}
+
+/// An encode request that names its worker takes no turn of a list of its
+/// pair where its rule alone left no prefill to count, as a pair takes
+/// none, with an item or with none. Here the prefills' side reads the
+/// number and the decodes turn, over three prefills, three decodes and two
+/// encoders, and the rule refuses every prefill. Run 600 times, two
+/// requests with no rule and then one such request: the requests with no
+/// rule go 400, 400 and 400 on the decodes, and each such request is shed
+/// under the rule's name.
+#[test]
+fn a_named_encode_request_whose_rule_leaves_no_prefill_to_count_takes_no_turn_of_a_list() {
+    /// A request over `lists` that carries `headers`: of one item where
+    /// `item` says so, and with its three lists alone otherwise.
+    fn asked<'a>(
+        lists: EncodeLists<'a>,
+        headers: &'a dyn HeaderRead,
+        item: bool,
+    ) -> PlaceRequest<'a> {
+        let carries = carrying(lists, headers);
+        PlaceRequest {
+            encode: carries.encode.filter(|_| item),
+            ..carries
+        }
+    }
+    for item in [true, false] {
+        let engine = stock("consistent_hashing", "round_robin");
+        let three = Three::of([3, 3, 2], |_, _| false);
+        let no_prefill = |worker: &dyn Worker| {
+            let id = worker_id(worker);
+            (0..3).all(|place| three.id(0, place) != id)
+        };
+        let key = [(MANUAL_SESSION_HEADER, "talk-1")];
+        let headers = [(MANUAL_SESSION_HEADER, "talk-1"), (TARGET, "0")];
+        let ruled = Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            emptied_by: "admits",
+            retry_after_secs: 1,
+            side: None,
+        });
+        let items = usize::from(item);
+        let mut decodes = [0_usize; 3];
+        for _ in 0..600 {
+            for _ in 0..2 {
+                let plain = asked(three.lists((&[PLAIN; 2], &[1, 1, 1])), &key, item);
+                let (_, decode) = placed(engine, &three, &plain, items).expect("a placement");
+                decodes[decode] += 1;
+            }
+            let request = PlaceRequest {
+                admits: Some(&no_prefill),
+                ..asked(three.lists((&[PLAIN; 2], &[1, 1, 1])), &headers, item)
+            };
+            assert_eq!(
+                placed(engine, &three, &request, items),
+                ruled,
+                "item: {item}"
+            );
+        }
+        assert_eq!(decodes, [400; 3], "item: {item}");
+    }
+}
+
+/// An encode request whose binding lists labels counts its pair as a
+/// labelled pair's request does: on each side the number counts the
+/// workers the labels leave out too. A number that reaches a worker that
+/// carries them on both sides is placed there. One that reaches a worker
+/// they leave out is shed under the target's name, for the side of that
+/// worker, the prefills' first. A request that names no worker goes to
+/// workers that carry the labels on each of its three lists.
+#[test]
+fn a_labelled_encode_requests_number_counts_the_workers_its_labels_leave_out() {
+    let engine = gold_rings();
+    // Prefills 0 and 1 carry the label, decodes 1 and 2, and encoder 1.
+    let three = gold_lists([&[true, true, false], &[false, true, true], &[false, true]]);
+    let at = |number: &str| named(engine, &three, three.lists((&[PLAIN; 2], &[1; 3])), number);
+    assert_eq!(at("1"), Ok((1, 1)));
+    assert_eq!(at("0"), Err(missed_on(PairSide::Decode)));
+    assert_eq!(at("2"), Err(missed_on(PairSide::Prefill)));
+    for key in ["talk-1", "talk-2", "talk-3", "talk-4"] {
+        let headers = [(MANUAL_SESSION_HEADER, key)];
+        let request = carrying(three.lists((&[PLAIN; 2], &[1; 3])), &headers);
+        let placement = engine.place(&request).expect("a placement");
+        let (prefill, decode, encoders) = three.places(&placement);
+        assert!(prefill < 2 && decode > 0, "{key}: ({prefill}, {decode})");
+        assert_eq!(encoders, [1], "{key}: the encoder that carries the label");
     }
 }

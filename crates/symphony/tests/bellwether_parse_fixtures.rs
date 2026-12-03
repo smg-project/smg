@@ -630,6 +630,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // MiniCPM5: the model writes its own `<think>`, as Qwen3 does; thinking off closes it in the
     // prompt.
     ("minicpm5-2b", GenerationPrompt::ModelWritesTheThought),
+    // MiniCPM5-1B and its Base and SFT checkpoints: the prompt shapes of MiniCPM5-2B.
+    ("minicpm5-1b", GenerationPrompt::ModelWritesTheThought),
+    ("minicpm5-1b-base", GenerationPrompt::ModelWritesTheThought),
+    ("minicpm5-1b-sft", GenerationPrompt::ModelWritesTheThought),
     // colgrep-agent-2B (a MiniCPM5-2B fine-tune) writes the MiniCPM5-2B base template: the same
     // prompt shapes, the model writing its own `<think>`.
     ("colgrep-agent-2b", GenerationPrompt::ModelWritesTheThought),
@@ -959,9 +963,9 @@ impl Recorded for Table {
             Self::Qwen3 | Self::Qwen2_5 => KNOWN_DIFFERENCES,
             Self::Qwen3Tagged | Self::Qwen3TaggedDirect => KNOWN_TAGGED_DIFFERENCES,
             // Seed-OSS, Hy4, Olmo 3, Llama 4, xLAM, the json table, Kimi K3, Muse Spark, K2-Horizon,
-            // Inkling, Gemma 4, LongCat, gpt-oss and the plain table read neither of the probes'
-            // Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>` block
-            // stays content, as the reference says.
+            // Inkling, Gemma 4, LongCat, gpt-oss, Ergo and the plain table read neither of the
+            // probes' Qwen markers: `</think>` stays reasoning text and the fenced `<tool_call>`
+            // block stays content, as the reference says.
             Self::SeedOss
             | Self::Hy4
             | Self::Olmo3
@@ -980,6 +984,7 @@ impl Recorded for Table {
             | Self::MistralV13
             | Self::LongCat
             | Self::GptOss
+            | Self::Ergo
             | Self::Plain => &[],
             // Ling and GLM read `<tool_call>` and `</think>`, so their two probes are the
             // tagged ones' (no call comes of the fence); IQuest, Hy V3 (whose `<tool_call>` opens a

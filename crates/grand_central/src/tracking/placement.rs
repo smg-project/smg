@@ -15,13 +15,14 @@
 //! and read no clock, but for a placement that owes its send.
 //!
 //! **A send owed under no lease.** Under a document where a count of sends
-//! is all that takes a word of a lease, a count reads of a lease its
-//! dispatch alone: the rank, the instant and the size. A request the one
-//! call decides with none made is issued no lease there, and its placement
-//! owes its send ([`Placement::taken`]): [`Placement::sent`] counts it in
-//! every count of sends in force, by the function a lease's dispatch counts
-//! it by. What it keeps for that rides the pointer of its encoders, as a
-//! controller's tell does ([`Encoders`]).
+//! is all that takes a word of a lease, a count reads of a single request's
+//! lease its dispatch alone: the rank, the instant and the size. A single
+//! request the one call decides with none made is issued no lease there,
+//! and its placement owes its send ([`Placement::taken`]). That send,
+//! said by [`Placement::sent`], enters every count of sends in force, by
+//! the function a lease's dispatch counts it by. What it keeps for that
+//! rides the pointer of its encoders, as a controller's tell does
+//! ([`Encoders`]).
 //!
 //! **Who makes one.** The host contract has one call for a request, which
 //! answers a placement ([`InProcess::place`], the design's section 8.2).
@@ -553,7 +554,10 @@ pub struct Placement<'a> {
     pub profile: &'static str,
     /// The label of the profile that picks a pair's decode side: the
     /// binding's decode profile, and its one profile where it names no
-    /// other. What a host counts the decode side under. `None` for a single
+    /// other. For a pair the binding's canary decided it is the canary's
+    /// profile of that side
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// What a host counts the decode side under. `None` for a single
     /// request. Neither constructor reads one: the call that places a pair
     /// writes it, under the document it decided with.
     pub decode_profile: Option<&'static str>,
@@ -561,9 +565,13 @@ pub struct Placement<'a> {
     /// ([`Overlap`]): how much of the request that worker holds, of how
     /// much. The two counts are leading blocks, or inside a lent tree the
     /// match's tokens or chars. A host observes its cache series from it,
-    /// once a placement that states one. A pick states it of its first target's
-    /// worker alone ([`Pick::overlap`](crate::engine::Pick::overlap)), so
-    /// it stands here where the request goes to that worker. A single
+    /// once a placement that states one. The head a lent placement map
+    /// names is the one statement a host observes no series from
+    /// ([`OverlapSource::Map`](crate::engine::OverlapSource::Map)): it
+    /// stands for a count of sends that credits a send's remainder. A pick
+    /// states its overlap of its first target's worker alone
+    /// ([`Pick::overlap`](crate::engine::Pick::overlap)), so the statement
+    /// stands here where the request goes to that worker. A single
     /// request's first target is the one such. A pair's pick states what
     /// its prefill holds and nothing of its decode, and every target of a
     /// pair names that prefill: a pair sent to a later one is stated the
@@ -617,7 +625,8 @@ impl Placement<'_> {
     /// answered them at `now`
     /// ([`Decided::Whole`](crate::engine::Decided::Whole)), and the workers
     /// its host read at that target's positions in its lists, `decode` for
-    /// a pair.
+    /// a pair. The answer is read in the room its call keeps it in: the
+    /// one place it is written to from there is a lease's guard.
     ///
     /// A lease the answer carries is held from here, under the gateway of
     /// the engine's own process, and its dispatch names `index`
@@ -650,7 +659,7 @@ impl Placement<'_> {
     )]
     pub(crate) fn taken(
         engine: Loaded<'static, '_>,
-        decided: DecideOutcome,
+        decided: &DecideOutcome,
         later: bool,
         now: Instant,
         index: usize,
@@ -677,10 +686,20 @@ impl Placement<'_> {
         // freed there. The walk that places a request is refused nothing
         // here: it hands an index it read off the pick.
         let leased = decided.lease.is_some();
-        let mut held = Held(leased.then(|| {
+        let mut held = Held(if leased {
             let (door, gateway) = (engine.object, GatewayId::LOCAL);
-            Box::new(DecisionGuard::holding(door, gateway, decided, later, now))
-        }));
+            // The guard's room is taken first and the guard written into
+            // it, the decision out of its call's room: made as a value and
+            // boxed behind, the guard was written twice, behind the
+            // decision's own way out of that room. No closure holds the
+            // decision ahead of the test: one that stands out of line is
+            // handed it as a copy on every road.
+            let room = Box::new_uninit();
+            let guard = DecisionGuard::holding(door, gateway, decided.copied(), later, now);
+            Some(Box::write(room, guard))
+        } else {
+            None
+        });
         let (profile, target) = (profile?, target?);
         let encoders = match held.guard_mut() {
             Some(held) => {
@@ -759,6 +778,19 @@ impl Placement<'_> {
             named: None,
             held,
         })
+    }
+
+    /// The request's items go out to their encoders from here, ahead of
+    /// its pair's send: the controller whose lease the placement holds
+    /// for the pair is told so, at `now` ([`DecisionGuard::encode_out`]).
+    /// The call that places an encode request by its controller's answer
+    /// says it, once ([`Asked::place`](crate::engine::Asked::place)). A
+    /// placement that holds no lease says nothing.
+    #[cfg(feature = "follower")]
+    pub(crate) fn encode_out(&mut self, now: Instant) {
+        if let Some(held) = self.held.guard_mut() {
+            held.encode_out(now);
+        }
     }
 
     /// Makes this placement tell `link`'s controller each side's end: for

@@ -15,7 +15,7 @@ use tokio::{
 
 use super::{super::lead::tests::lasting, *};
 use crate::{
-    engine::view::{WireModes, WorkerId},
+    engine::view::{Role, WireModes, WorkerId},
     service::{
         controller::{worker_objects::FoundDial, Config},
         elector::{ElectError, Elector},
@@ -137,7 +137,10 @@ impl Replica {
     }
 
     fn status(&self, row: WorkerId) -> Option<WorkerStatus> {
-        self.store.row(row).map(|row| row.status)
+        self.workers
+            .holder()
+            .told_row(&self.store, row)
+            .map(|row| row.status)
     }
 
     /// The object of `row` with its id in the registry.
@@ -162,6 +165,12 @@ impl Replica {
     ) -> Option<ProbeAnswer> {
         let (id, worker) = self.object(row)?;
         Some(adapter.probe_outcome(&id, passed, worker.revision(), worker.status()))
+    }
+
+    /// The probes counted under `worker_type`, as the prober's reader
+    /// gives them: failed, then passed.
+    fn counted(&self, worker_type: WorkerType) -> [u64; 2] {
+        (self.prober.counts())().counts[ProbeTotals::slot(worker_type)]
     }
 
     /// Tells the stop: whether the prober's task ended clean.
@@ -255,6 +264,68 @@ async fn a_standby_probes_nothing() {
     time::sleep(INTERVAL * 3).await;
     assert_eq!(replica.connector.connects(), 0, "a standby dialed");
     assert_eq!(replica.status(row), Some(WorkerStatus::Pending));
+    assert_eq!(
+        (replica.prober.counts())(),
+        ProbeTotals::default(),
+        "a standby counted a probe"
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+/// Each completed probe counts once, under the worker type of the object
+/// probed and by its result, as the worker crate's own series counts it.
+#[tokio::test(start_paused = true)]
+async fn a_probe_counts_under_its_objects_type_and_its_result() {
+    let mut replica = Replica::new().expect("a replica");
+    replica.lead().expect("a term");
+    let regular = replica.register(facts(A, 3));
+    let decode = replica.register(WorkerFacts {
+        role: Role::Decode,
+        ..facts(B, 3)
+    });
+    let ready = |row| replica.status(row) == Some(WorkerStatus::Ready);
+    assert!(comes(|| ready(regular) && ready(decode)).await);
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 1]);
+    assert_eq!(replica.counted(WorkerType::Decode), [0, 1]);
+    assert_eq!(replica.counted(WorkerType::Prefill), [0, 0]);
+
+    replica.engine.set_health(Ok(says(false)));
+    time::sleep(INTERVAL + INTERVAL / 2).await;
+    assert_eq!(replica.counted(WorkerType::Regular), [1, 1]);
+    assert_eq!(replica.counted(WorkerType::Decode), [1, 1]);
+    assert_eq!(
+        replica.counted(WorkerType::Prefill),
+        [0, 0],
+        "a type with no object counts nothing"
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+/// An outcome that comes back behind its term's end is counted and not
+/// written: the worker crate counts a probe whatever its sink answers.
+#[tokio::test(start_paused = true)]
+async fn an_outcome_behind_its_terms_end_is_counted() {
+    let mut replica = Replica::new().expect("a replica");
+    let row = replica.register(facts(A, 1));
+    let term = replica.take().expect("a term");
+    // The term's sink with a word of the case's own: the replica's word
+    // names no term, so no loop probes beside the outcome below.
+    let (word, led) = watch::channel(Some(term));
+    let lead: Arc<dyn Lead> = Arc::new(ElectedLead::new(replica.elector.fence(), led));
+    let sink = replica.prober.counted(lead, term);
+    let (id, worker) = replica.object(row).expect("the row's object");
+
+    word.send_replace(None);
+    assert_eq!(
+        sink.probe_outcome(&id, false, worker.revision(), worker.status()),
+        ProbeAnswer::Stale
+    );
+    assert_eq!(replica.status(row), Some(WorkerStatus::Pending));
+    assert_eq!(
+        replica.counted(WorkerType::Regular),
+        [1, 0],
+        "a stale outcome counts"
+    );
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
@@ -322,12 +393,14 @@ async fn an_outcome_behind_its_terms_end_is_not_written() {
         }),
         "under its term the adapter writes"
     );
-    let stood = replica.store.row(row).expect("the row");
+    let stood = replica
+        .workers
+        .holder()
+        .told_row(&replica.store, row)
+        .expect("the row");
     let stands = |replica: &Replica| {
-        replica
-            .store
-            .row(row)
-            .is_some_and(|row| (row.status, row.revision) == (stood.status, stood.revision))
+        let told = replica.store.told_status(row, stood.revision);
+        told == Some(stood.status)
     };
 
     word.send_replace(None);

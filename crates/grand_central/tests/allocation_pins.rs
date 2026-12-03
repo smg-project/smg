@@ -24,7 +24,10 @@
 //!
 //! Two pins read frees: a decision that spans a write frees nothing on its
 //! thread, and a held request frees its lease's guard, once. The allocator
-//! here counts each thread's frees for them.
+//! here counts each thread's frees for them. One pin reads bytes: what a
+//! file of leases holds of the leases it remembers behind the ends their
+//! dispatch deadlines gave. The allocator counts the bytes a thread holds
+//! for it.
 //!
 //! One pin is of the token index: its fused walk of one page allocates one
 //! list. It stands here because this target declares the counting allocator.
@@ -65,9 +68,30 @@ fn frees() -> usize {
     FREES.with(Cell::get)
 }
 
-/// The pins' counting allocator, which counts each thread's frees too. The
-/// count of frees is this executable's own. A bench registers [`Counting`]
-/// itself, and a count there would stand in every free the bench measures.
+thread_local! {
+    /// The bytes this thread asked of the allocator, and the bytes it gave
+    /// back, each by the size its call stated. Constants without a
+    /// destructor, as the count of frees.
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+    static GIVEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The bytes the calling thread holds of the allocator: what it asked less
+/// what it gave back, by the sizes its calls stated. A size class the
+/// allocator rounds a call up to is none of it.
+fn bytes_held() -> usize {
+    ASKED.with(Cell::get).wrapping_sub(GIVEN.with(Cell::get))
+}
+
+/// `bytes` more stand in `count`, one of the thread's two byte counts.
+fn stepped(count: &'static std::thread::LocalKey<Cell<usize>>, bytes: usize) {
+    count.with(|count| count.set(count.get().wrapping_add(bytes)));
+}
+
+/// The pins' counting allocator, which counts each thread's frees too, and
+/// the bytes it holds. Both counts are this executable's own. A bench
+/// registers [`Counting`] itself, and a count there would stand in every
+/// free the bench measures.
 struct CountingFrees(Counting);
 
 #[expect(
@@ -76,22 +100,27 @@ struct CountingFrees(Counting);
 )]
 unsafe impl GlobalAlloc for CountingFrees {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        stepped(&ASKED, layout.size());
         // SAFETY: the same layout contract as the caller's, forwarded to the allocator counted over.
         unsafe { self.0.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        stepped(&ASKED, layout.size());
         // SAFETY: the same layout contract as the caller's.
         unsafe { self.0.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         FREES.with(|frees| frees.set(frees.get() + 1));
+        stepped(&GIVEN, layout.size());
         // SAFETY: `ptr` came from `alloc` with this layout.
         unsafe { self.0.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        stepped(&ASKED, new_size);
+        stepped(&GIVEN, layout.size());
         // SAFETY: `ptr` came from `alloc` with this layout; the caller upholds `new_size`.
         unsafe { self.0.realloc(ptr, layout, new_size) }
     }
@@ -734,6 +763,59 @@ fn a_lease_filed_dispatched_and_completed_at_the_store_allocates_nothing() {
         assert_eq!(store.live(gateway), 0, "a completed lease left the file");
         assert_eq!(allocations, 0, "{n} members: a lease's life allocated");
     }
+}
+
+/// What a file holds of the leases it remembers behind the ends their
+/// dispatch deadlines gave, measured: 4,096 leases, the most a file
+/// remembers, each ended by one sweep. The bytes are the ones that sweep
+/// left held: each remembered lease, the table that finds one by its key
+/// and the order of the ends. The record a lease left on its file stays
+/// with the file's own room, and is none of them. A full file holds under
+/// 2 MiB for the leases it remembers, as the guarantees page states, and
+/// under 416 bytes a lease. Where the case was written it read 1,581,136
+/// bytes, 386 a lease: 304 of the lease itself, the rest its place in the
+/// table and in the order, and 64 bytes once for the two tables' own
+/// room. A lease's record has kept what its pick states of its first
+/// target since: 8 bytes in each of its two pick records. The case reads
+/// 1,646,672 bytes, 402 a lease, 320 of them the lease itself.
+#[test]
+fn a_file_that_remembers_4096_leases_holds_under_two_mebibytes_for_them() {
+    const LEASES: u64 = 4_096;
+    const SPAN: Duration = Duration::from_secs(5);
+    let (store, ids) = store_of(8);
+    let (began, gateway) = (Instant::now(), GatewayId(7));
+    let term = MemoryStore::term(&store);
+    for (request, &worker) in (0..LEASES).zip(ids.iter().cycle()) {
+        let filed = store.issue(LeaseRecord {
+            lease: {
+                let mut held_lease = Lease::default();
+                // An id of the host's own minting: the high bit.
+                held_lease.id = LeaseId(1 << 63 | request);
+                held_lease
+            },
+            gateway,
+            request,
+            target: worker,
+            picked: PickRecord::default(),
+            decode: None,
+            untold: false,
+            term,
+            issued_at: began,
+            dispatch_deadline: began + SPAN,
+            state: LeaseState::ISSUED,
+        });
+        assert_eq!(filed, Ok(()), "the store files the lease");
+    }
+    let before = bytes_held();
+    let ended = store.expire(began + SPAN).len();
+    let held = bytes_held() - before;
+    assert_eq!(u64::try_from(ended), Ok(LEASES), "each waited out its span");
+    assert_eq!(store.live(gateway), 0, "an ended lease left the file");
+    let a_lease = u64::try_from(held).expect("a count of bytes") / LEASES;
+    assert!(
+        (256..416).contains(&a_lease) && held < 2 * 1024 * 1024,
+        "a full file holds {held} bytes for the leases it remembers, {a_lease} a lease"
+    );
 }
 
 #[test]

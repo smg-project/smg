@@ -1668,7 +1668,7 @@ mod under_a_controller {
             let mut document = supplied(pairing, shed);
             document.generation = engine.spec().generation() + 1;
             let spec = router_config
-                .hosted_policy(&document, RouterConfig::stock_stages())
+                .hosted_policy(&document, &router_config.stage_table(None))
                 .expect("the pushed spec is checked");
             let put = policies.put_pushed(engine, workers, document, spec);
             assert!(put.is_ok(), "the engine takes its next number");

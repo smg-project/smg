@@ -65,7 +65,7 @@ impl Replica {
 
     /// Remove the row at `url` through the holder.
     fn remove(&self, url: &str) {
-        let row = self.store.by_key(url).expect("a row");
+        let row = self.objects.read_row_under(url).expect("a row");
         let removed = self.objects.remove(&self.store, row.id, row.revision);
         assert!(removed.is_some());
     }
@@ -169,7 +169,7 @@ fn a_decision_over_a_lent_list_names_its_targets_by_their_rows_ids() {
     assert!(first != WorkerId(0) && second != WorkerId(0));
     // A decision takes a worker that is ready: its connect signal.
     for url in [SINGLE_0, SINGLE_1] {
-        let row = replica.store.by_key(url).expect("a row");
+        let row = replica.objects.read_row_under(url).expect("a row");
         replica
             .objects
             .connect_row(&replica.store, row.id, row.revision);

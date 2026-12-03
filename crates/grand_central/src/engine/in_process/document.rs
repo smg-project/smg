@@ -135,6 +135,17 @@ pub(in crate::engine) struct InForce {
     /// held to the workers that carry its binding's labels ahead of its
     /// decision ([`super::binding_labels::decide`]).
     pub(super) holds_labels: bool,
+    /// Whether one pick decides a labelled place of the document for a
+    /// request the engine's own call states
+    /// ([`single::labelled`](super::single::labelled)): a single place
+    /// where nothing but its binding's labels stands in the way, under one
+    /// of the crate's own pickers that pick among a part of a list
+    /// ([`Engine::picks_labelled`](crate::engine::Engine::picks_labelled)),
+    /// and a document that takes no word on a lease and keeps no sample
+    /// ([`Self::leases_or_samples`]), as a pick leaves no record. Read
+    /// once, here: under any other document a request made pays one test
+    /// of this word.
+    pub(super) picks_labelled: bool,
     /// Whether a made single request is asked a word ahead of its
     /// decision: a stage of the document reads a named signal
     /// ([`Self::signals`]), or a binding of it holds its workers to labels
@@ -272,6 +283,19 @@ pub(super) enum SingleFirst {
     /// target source ([`AppliedSpec::names_target`]), and the request's
     /// number is read ahead of a decision.
     Target,
+    /// The request's place by its picker's draw of two rows, ahead of the
+    /// request's maker: that draw decides every single place the document
+    /// names ([`Engine::singles_drawn`](crate::engine::Engine::singles_drawn)),
+    /// no binding names a source of a routing value
+    /// ([`AppliedSpec::names_key_source`]), so no request states a key,
+    /// and a count of sends is all that takes a word of a lease
+    /// ([`InForce::owes_sends_alone`]), so the place owes its send and
+    /// nothing of a plain request is built for it. Where the draw is not
+    /// asked of a list, or names no worker, the decision the request's
+    /// bare facts are given names the place, with no request made. A
+    /// request that is not plain, or that states a route's rule, is asked
+    /// a decision.
+    Drawn,
 }
 
 /// The bits of [`InForce::words`] that say the document's pairing: one of
@@ -340,6 +364,8 @@ impl InForce {
             SingleFirst::Target
         } else if !leases_or_samples && engine.singles_alone() {
             SingleFirst::Place
+        } else if owes_sends_alone && !spec.names_key_source() && engine.singles_drawn() {
+            SingleFirst::Drawn
         } else {
             SingleFirst::Decision
         };
@@ -352,6 +378,7 @@ impl InForce {
             labels: labels::of(&spec),
             signals: needs.signal_cells,
             holds_labels,
+            picks_labelled: !leases_or_samples && engine.picks_labelled(),
             asks_ahead: needs.signal_cells || holds_labels,
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
@@ -796,6 +823,19 @@ impl<'d> Loaded<'_, 'd> {
     #[inline]
     pub(crate) fn hearing(self, generation: u64) -> Option<Stood<'d>> {
         self.document.hearing(generation)
+    }
+
+    /// Whether a count of sends of the document this decision runs under
+    /// credits a send's remainder ([`Engine::credits_a_remainder`]). A
+    /// controller asks it where it files a pick's lease: the record keeps
+    /// what the pick states of its first target under that word alone, for
+    /// the dispatch its file tells later.
+    ///
+    /// [`Engine::credits_a_remainder`]: crate::engine::Engine::credits_a_remainder
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn credits_a_remainder(self) -> bool {
+        self.document.spec.engine().credits_a_remainder()
     }
 
     /// Whether the document this value holds is the one in force on its

@@ -203,10 +203,10 @@ fn the_entry_is_asked_for_once_and_only_where_the_host_lends_a_tree() {
 /// prefixes alone, is written for the second worker in that tree and named
 /// it again, and not the index's holder. Asked at the other side's phase,
 /// or as a single request, it is lent no tree and named nobody: the index
-/// names such a reader nothing. The gateway lends a tree for a single
-/// request's phase alone (`EngineCaches::token_tree` in
-/// `model_gateway/src/policies/lent_trees.rs`): a host of its own may lend
-/// one for a side's.
+/// names such a reader nothing. The crate's own owner of lent trees lends
+/// a tree for a side's phase too, a tree a side (`EngineCaches::token_tree`
+/// in `crates/grand_central/src/engine/in_process/lent_trees.rs`): a
+/// gateway lends through it.
 #[test]
 fn a_reader_of_a_tree_alone_asked_a_sides_phase_is_decided_in_that_phases_tree() {
     /// A host that hands its index of cache events whenever it is asked

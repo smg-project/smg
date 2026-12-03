@@ -517,7 +517,7 @@ mod tests {
     /// The rule asked before the decode and the count of the preprocessing
     /// are one: the patch grid of the tensor, under every branch of the
     /// resize, the center crop and the pad mode, also where the crop is
-    /// larger than a side of the image, which the processor leaves as it is.
+    /// larger than a side of the image, which the processor fills up to it.
     #[test]
     fn the_rule_before_the_decode_counts_the_tensor_under_every_branch() {
         use image::{DynamicImage, Rgb, RgbImage};

@@ -392,29 +392,40 @@ async fn a_welcome_tells_the_grace_period_of_its_sessions_table() {
 /// and a range that shares none has no version to speak. A gateway
 /// that offers the older version alone is welcomed on it, by the
 /// welcome a hello of this build's own version reads but for that
-/// number.
+/// number. The version before the older one is spoken no more: a range
+/// that ends at it shares none.
 #[tokio::test]
 async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_build() {
-    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (1, 2));
+    assert_eq!((PROTOCOL_FLOOR, PROTOCOL_VERSION), (2, 3));
     let ranges = [
-        (1, 1, 1),
-        (1, 2, 2),
         (2, 2, 2),
-        (2, 9, 2),
-        (0, 1, 1),
-        (0, 9, 2),
+        (2, 3, 3),
+        (3, 3, 3),
+        (3, 9, 3),
+        (0, 2, 2),
+        (1, 2, 2),
+        (0, 9, 3),
     ];
     for (min, max, chosen) in ranges {
         assert_eq!(spoken(min, max), Some(chosen), "{min} to {max}");
     }
-    for (min, max) in [(0, 0), (3, 4), (3, 1), (2, 1), (u32::MAX, u32::MAX)] {
+    let none = [
+        (0, 0),
+        (1, 1),
+        (0, 1),
+        (4, 5),
+        (4, 2),
+        (3, 2),
+        (u32::MAX, u32::MAX),
+    ];
+    for (min, max) in none {
         assert_eq!(spoken(min, max), None, "{min} to {max}");
     }
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
     let mut welcomes = Vec::new();
-    for (min, max) in [(2, 2), (1, 1), (1, 2)] {
+    for (min, max) in [(3, 3), (2, 2), (2, 3)] {
         let mut session = open(bed.addr).await;
         let mut offered = hello(GATEWAY);
         if let Some(Frame::Hello(hello)) = offered.frame.as_mut() {
@@ -430,7 +441,7 @@ async fn a_hello_is_welcomed_on_the_newest_version_its_range_shares_with_this_bu
     let [own, older, both] = &welcomes[..] else {
         panic!("three welcomes");
     };
-    assert_eq!((own.protocol, older.protocol, both.protocol), (2, 1, 2));
+    assert_eq!((own.protocol, older.protocol, both.protocol), (3, 2, 3));
     let numbered = proto::Welcome {
         protocol: own.protocol,
         ..older.clone()
@@ -485,7 +496,24 @@ async fn a_stream_begins_with_a_hello_of_its_own_gateway_in_a_version_this_build
         session.status().await,
         (
             Code::FailedPrecondition,
-            "no protocol version in common: the gateway speaks 3 to 4, this controller 1 to 2"
+            "no protocol version in common: the gateway speaks 4 to 5, this controller 2 to 3"
+                .to_owned()
+        )
+    );
+
+    // The version this build spoke two numbers ago: a gateway that offers
+    // it alone upgrades before its controller.
+    let mut session = open(bed.addr).await;
+    let mut behind = hello(GATEWAY);
+    if let Some(Frame::Hello(hello)) = behind.frame.as_mut() {
+        (hello.protocol_min, hello.protocol_max) = (1, 1);
+    }
+    session.send(behind).await;
+    assert_eq!(
+        session.status().await,
+        (
+            Code::FailedPrecondition,
+            "no protocol version in common: the gateway speaks 1 to 1, this controller 2 to 3"
                 .to_owned()
         )
     );
@@ -635,6 +663,80 @@ async fn the_floors_word_logs_one_line_a_rising_floor() {
         logged.contains("gateway=gateway-a floor=3 term=1"),
         "{logged}"
     );
+}
+
+/// A gateway's floor leaves a fresh leader's list unproven. The
+/// election's own thread takes the first lead over no row, which starts
+/// the list unproven. A gateway that remembers a term of the run before
+/// says it at its `Hello`: the leader leaves the lease and takes it again
+/// above the floor. That take proved no row: the word and its first bound
+/// stand, and the gateway's watch, which resumes from a position of the
+/// run before, is held under the new term.
+#[tokio::test]
+async fn a_floor_that_makes_a_fresh_leader_take_again_leaves_its_list_unproven() {
+    /// Waits until the store of `shared` entered `term` and its replica
+    /// leads under it: the take's report tells the store the take, then
+    /// its term.
+    async fn leads_under(shared: &Shared, store: &MemoryStore, term: u64) {
+        let begun = Instant::now();
+        while store.term() != term || shared.leading(Instant::now()) != Some(term) {
+            let waited = begun.elapsed();
+            assert!(waited < Duration::from_secs(5), "no lead under {term}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    let Bed {
+        elector,
+        standing,
+        shared,
+        store,
+        addr,
+        _serving,
+    } = bed(PATIENT).await;
+    let mut running = shared.elect(elector, standing).expect("a thread");
+    leads_under(&shared, &store, 1).await;
+    let first = Instant::now();
+    assert!(store.list_unproven(first), "the first take found no row");
+
+    let mut session = open(addr).await;
+    let mut high = hello(GATEWAY);
+    high.term_floor = 5;
+    session.send(high).await;
+    let refusal = "the gateway's term floor 5 is above this controller's term 1";
+    assert_eq!(
+        session.status().await,
+        (Code::FailedPrecondition, refusal.to_owned())
+    );
+    leads_under(&shared, &store, 6).await;
+    // The word stands, and its bound is the first take's: that take came
+    // ahead of `first`.
+    assert!(store.list_unproven(Instant::now()), "a take proved no row");
+    assert!(!store.list_unproven(first + MemoryStore::UNPROVEN_FOR));
+
+    let channel = Channel::from_shared(format!("http://{addr}"))
+        .expect("a uri")
+        .connect()
+        .await
+        .expect("the listener accepts");
+    let mut resumed = Request::new(proto::WatchWorkersRequest {
+        resume_seq: 1_000,
+        resume_term: 5,
+        ..Default::default()
+    });
+    resumed
+        .metadata_mut()
+        .insert(ENTRY, GATEWAY.parse().expect("an ASCII value"));
+    let mut client = GrandCentralClient::new(channel);
+    let opened = client.watch_workers(resumed).await;
+    let mut watch = opened.expect("the watch opens").into_inner();
+    let heard = timeout(Duration::from_millis(200), watch.message()).await;
+    assert!(heard.is_err(), "a held watch tells nothing: {heard:?}");
+
+    running.stop();
+    timeout(Duration::from_secs(20), running.ended())
+        .await
+        .expect("the election thread ends within 20 s of its stop");
 }
 
 /// The floors one process says spend a budget of terms. Fifteen of

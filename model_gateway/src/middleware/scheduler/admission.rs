@@ -217,3 +217,7 @@ fn carry_permit(response: &mut Response, permit: SchedulerPermit) {
 #[cfg(test)]
 #[path = "../../../tests/unit/middleware/scheduler/admission/permit_tests.rs"]
 mod permit_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/middleware/scheduler/admission/priority_tests.rs"]
+mod priority_tests;

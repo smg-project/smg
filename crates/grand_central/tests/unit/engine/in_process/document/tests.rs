@@ -303,7 +303,7 @@ fn a_send_to_a_worker_that_stands_no_more_is_not_taken_over_at_an_apply() {
 
 /// The `cache_aware` preset under the generation `number`, with its tree
 /// index. Where `credits`, its `prefix-affinity` writes the uncached
-/// credit: beside a hash index that word is not in this build.
+/// credit.
 fn cache_aware_under(number: u64, credits: bool) -> AppliedSpec {
     use crate::document::spec::{ScoreSpec, ScoreStage};
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -518,6 +518,43 @@ fn the_two_words_a_host_reads_by_one_load_turn_where_a_document_is_put_in_force(
     let refused = engine.apply(worded(4, Pairing::Off, 0));
     assert!(refused.is_err(), "a number not above the standing one");
     assert_eq!(said(&engine), (Pairing::Strict, true), "what stood");
+}
+
+/// Whether some decision of one of a request's phases places by a ring
+/// under the document in force ([`InProcess::needs_ring`]). The whole
+/// document's word is read first: under a document with no ring picker no
+/// phase needs one. Where a ring picker stands under the single phase
+/// alone, a single request needs the ring and a pair's two phases need
+/// none: a ring that another phase's profile alone needs is not read for
+/// them. A request of several phases needs it where one of them does. The
+/// word is the document's in force, and turns where one is applied.
+#[test]
+fn a_request_needs_a_ring_where_a_decision_of_its_phases_places_by_one() {
+    use crate::engine::view::Phase;
+
+    let plain = || PolicySpec::preset("round_robin").expect("a built-in preset");
+    let checked = |mut document: PolicySpec, number: u64| {
+        document.generation = number;
+        AppliedSpec::validate(&document).expect("the document validates")
+    };
+    let (single, pair) = ([Phase::Single], [Phase::Prefill, Phase::Decode]);
+    let engine = InProcess::new(checked(plain(), 1));
+    assert!(!engine.needs_ring(&single), "no ring picker");
+    assert!(!engine.needs_ring(&pair), "no ring picker");
+
+    // A ring picker under the single phase alone, ahead of a plain
+    // binding of every phase.
+    let mut ringed = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    let mut rest = plain();
+    ringed.profiles.append(&mut rest.profiles);
+    ringed.bindings[0].matcher.phase = vec![Phase::Single];
+    ringed.bindings.append(&mut rest.bindings);
+    let applied = engine.apply(checked(ringed, 2));
+    applied.expect("a number above the standing one");
+    assert!(engine.needs_ring(&single), "the single phase's picker");
+    assert!(!engine.needs_ring(&pair), "another phase's ring");
+    assert!(engine.needs_ring(&[Phase::Prefill, Phase::Single]));
+    assert!(!engine.needs_ring(&[]), "no phase");
 }
 
 /// A word of a lease issued under a document that was replaced since is

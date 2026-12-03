@@ -37,6 +37,9 @@ enum Provider {
 
 /// The worker discovery flags, under the gateway's names.
 /// The gateway's peer discovery and routing flags, `--router-selector` and `--model-alias`, stay there.
+/// Three of the gateway's worker flags stand here too, for the workers a
+/// discovery finds: how long a starting worker is waited for
+/// ([`StartTiming`]).
 #[derive(Clone, clap::Args)]
 #[group(skip)]
 pub(crate) struct DiscoveryFlags {
@@ -127,6 +130,21 @@ pub(crate) struct DiscoveryFlags {
     /// (default: 30)
     #[arg(long, help_heading = "Service Discovery")]
     discovery_check_interval_secs: Option<u64>,
+
+    /// Timeout in seconds for the startup and registration of a discovered
+    /// worker, positive (default: 1800)
+    #[arg(long, help_heading = "Service Discovery")]
+    worker_startup_timeout_secs: Option<u64>,
+
+    /// Grace period in seconds before the first startup check of a
+    /// discovered worker (default: 0)
+    #[arg(long, help_heading = "Service Discovery")]
+    worker_startup_delay: Option<u64>,
+
+    /// Interval in seconds between the startup checks of a discovered
+    /// worker, positive (default: 30)
+    #[arg(long, help_heading = "Service Discovery")]
+    worker_startup_check_interval: Option<u64>,
 
     /// Slurm job name whose nodes are regular workers, for
     /// `--discovery-provider slurm` (can be specified multiple times)
@@ -278,6 +296,33 @@ impl fmt::Debug for ClientTls {
     }
 }
 
+/// How long a registration waits for a found worker that is still
+/// starting, in whole seconds: what the start's three timing flags state,
+/// under a gateway's names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StartTiming {
+    /// How long a starting worker is polled before its registration fails:
+    /// `--worker-startup-timeout-secs`.
+    pub(super) timeout_secs: u64,
+    /// How long a found worker is left alone ahead of its first probe:
+    /// `--worker-startup-delay`.
+    pub(super) delay_secs: u64,
+    /// The pause between two probes of a starting worker:
+    /// `--worker-startup-check-interval`.
+    pub(super) check_interval_secs: u64,
+}
+
+/// A start that states none of the three: a gateway's defaults.
+impl Default for StartTiming {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 1800,
+            delay_secs: 0,
+            check_interval_secs: 30,
+        }
+    }
+}
+
 impl fmt::Debug for DiscoveryFlags {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DiscoveryFlags")
@@ -296,11 +341,11 @@ impl DiscoveryFlags {
         }
     }
 
-    /// The selected provider with its roles, its key and its client
-    /// identity, or `None` where no flag selects one. The identity's files
-    /// are read here, once. The key's two variables are read through `env`, and
-    /// only for a selected provider: a variable left set for another program
-    /// fails no start that has no use for it.
+    /// The selected provider with its roles, its key, its client identity
+    /// and its startup timing, or `None` where no flag selects one. The
+    /// identity's files are read here, once. The key's two variables are
+    /// read through `env`, and only for a selected provider: a variable
+    /// left set for another program fails no start that has no use for it.
     pub(crate) fn configured(
         &self,
         env: impl Fn(&str) -> Option<OsString>,
@@ -308,10 +353,37 @@ impl DiscoveryFlags {
         let Some(settings) = self.settings()? else {
             return Ok(None);
         };
+        let timing = self.start_timing()?;
         let credential = self.credential_with_env(env)?;
         let dial = self.client_tls()?;
         let found = DiscoverySettings::new(settings, self.roles(), credential)?;
-        Ok(Some(found.dialing_with(dial)))
+        Ok(Some(found.dialing_with(dial).starting_by(timing)))
+    }
+
+    /// How long a found worker that is still starting is waited for: the
+    /// three timing flags, each a gateway's default where it is absent
+    /// ([`StartTiming::default`]). A timeout or a check interval of zero is
+    /// refused under its flag, as a gateway's validator refuses each. A
+    /// delay of zero dials a found worker at once.
+    fn start_timing(&self) -> Result<StartTiming, ConfigError> {
+        let stock = StartTiming::default();
+        let positive = |flag, stated: Option<u64>, stock| match stated {
+            Some(0) => Err(refuse(flag, "must be positive")),
+            stated => Ok(stated.unwrap_or(stock)),
+        };
+        Ok(StartTiming {
+            timeout_secs: positive(
+                "--worker-startup-timeout-secs",
+                self.worker_startup_timeout_secs,
+                stock.timeout_secs,
+            )?,
+            delay_secs: self.worker_startup_delay.unwrap_or(stock.delay_secs),
+            check_interval_secs: positive(
+                "--worker-startup-check-interval",
+                self.worker_startup_check_interval,
+                stock.check_interval_secs,
+            )?,
+        })
     }
 
     /// The selected provider's settings, or `None` where no flag selects one.
@@ -413,12 +485,24 @@ impl DiscoveryFlags {
             ));
         }
         if provider.is_none() {
-            // The key and the client identity are for discovered workers
-            // alone.
+            // The key, the client identity and the startup timing are for
+            // discovered workers alone.
             for (flag, given) in [
                 (
                     "--discovery-check-interval-secs",
                     self.discovery_check_interval_secs.is_some(),
+                ),
+                (
+                    "--worker-startup-timeout-secs",
+                    self.worker_startup_timeout_secs.is_some(),
+                ),
+                (
+                    "--worker-startup-delay",
+                    self.worker_startup_delay.is_some(),
+                ),
+                (
+                    "--worker-startup-check-interval",
+                    self.worker_startup_check_interval.is_some(),
                 ),
                 ("--api-key", self.api_key.is_some()),
                 ("--api-key-file", self.api_key_file.is_some()),

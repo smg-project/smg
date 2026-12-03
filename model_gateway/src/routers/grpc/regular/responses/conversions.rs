@@ -105,16 +105,84 @@ pub(crate) fn responses_to_chat(
     responses_to_chat_with_tools(req, None)
 }
 
-/// [`responses_to_chat`] for the MCP tool loop: the MCP tools the loop offers
-/// join the request's function tools while that list is being built, so the
-/// request holds one list, wrapped once, and no iteration copies the schemas
-/// again. The list is present even when both are empty, as the loop has
-/// always sent it.
-pub(super) fn responses_to_chat_with_mcp_tools(
+/// What a tool loop has folded of its request so far: the chat messages of
+/// the instructions and of the first `items` input items. The loop grows its
+/// request at the end alone (`build_next_request`), so a later turn folds the
+/// items behind those and copies no earlier item again.
+#[derive(Default)]
+pub(super) struct FoldedInput {
+    messages: Vec<ChatMessage>,
+    items: usize,
+    started: bool,
+    /// The fold met no image: the loop keeps nothing and converts whole.
+    whole: bool,
+}
+
+/// [`responses_to_chat`] for a turn of the MCP tool loop. The MCP tools the
+/// loop offers join the request's function tools while that list is being
+/// built, so the request holds one list, wrapped once, and no iteration copies
+/// the schemas again; the list is present even when both are empty, as the
+/// loop has always sent it. The input is folded over what the turns before
+/// this one folded: the fold is a left fold over the input items, so the
+/// messages kept from the last turn are the fold of the items that turn saw,
+/// and this turn folds the items behind them alone. The request holds a
+/// copy of the kept messages; an image's text is shared between the two, so
+/// it is copied once a request, not once a turn. A plain text input converts
+/// as it always did: the loop turns it into items on its first build. So does
+/// a loop whose first fold holds no image: a copy shares no other text, so
+/// the kept list would cost such a loop a copy of every appended item and
+/// its own lifetime; its first turn hands the folded messages to the request
+/// and every later turn converts whole.
+pub(super) fn responses_to_chat_in_tool_loop(
     req: &ResponsesRequest,
     mcp_chat_tools: &[Tool],
+    folded: &mut FoldedInput,
 ) -> Result<ChatCompletionRequest, ConversionError> {
-    responses_to_chat_with_tools(req, Some(mcp_chat_tools))
+    let ResponseInput::Items(items) = &req.input else {
+        return responses_to_chat_with_tools(req, Some(mcp_chat_tools));
+    };
+    if folded.whole {
+        return responses_to_chat_with_tools(req, Some(mcp_chat_tools));
+    }
+    if !folded.started || items.len() < folded.items {
+        folded.messages.clear();
+        folded.items = 0;
+        folded.started = true;
+        push_instructions(&mut folded.messages, req);
+    }
+    for item in items.iter().skip(folded.items) {
+        push_item(&mut folded.messages, item)?;
+        folded.items += 1;
+    }
+    if !folded.messages.iter().any(holds_image) {
+        folded.whole = true;
+        let messages = std::mem::take(&mut folded.messages);
+        return chat_request_over(req, messages, Some(mcp_chat_tools));
+    }
+    chat_request_over(req, folded.messages.clone(), Some(mcp_chat_tools))
+}
+
+/// Whether a folded message holds an image, the part whose text a copy of
+/// the message shares. An image part of a user message alone counts: a loop
+/// whose first fold holds another media part, or an image in a message of
+/// another role, converts whole.
+fn holds_image(message: &ChatMessage) -> bool {
+    matches!(
+        message,
+        ChatMessage::User { content: MessageContent::Parts(parts), .. }
+            if parts.iter().any(|part| matches!(part, ContentPart::ImageUrl { .. }))
+    )
+}
+
+/// The system message of the request's instructions, where it has them.
+fn push_instructions(messages: &mut Vec<ChatMessage>, req: &ResponsesRequest) {
+    if let Some(instructions) = &req.instructions {
+        messages.push(ChatMessage::System {
+            content: MessageContent::Text(instructions.clone()),
+            name: None,
+            ext: Default::default(),
+        });
+    }
 }
 
 fn responses_to_chat_with_tools(
@@ -124,13 +192,7 @@ fn responses_to_chat_with_tools(
     let mut messages = Vec::new();
 
     // 1. Add system message if instructions provided
-    if let Some(instructions) = &req.instructions {
-        messages.push(ChatMessage::System {
-            content: MessageContent::Text(instructions.clone()),
-            name: None,
-            ext: Default::default(),
-        });
-    }
+    push_instructions(&mut messages, req);
 
     // 2. Convert input to chat messages
     match &req.input {
@@ -152,6 +214,16 @@ fn responses_to_chat_with_tools(
         }
     }
 
+    chat_request_over(req, messages, mcp_chat_tools)
+}
+
+/// The chat request over the folded messages of `req`: the tail both roads of
+/// the conversion share.
+fn chat_request_over(
+    req: &ResponsesRequest,
+    messages: Vec<ChatMessage>,
+    mcp_chat_tools: Option<&[Tool]>,
+) -> Result<ChatCompletionRequest, ConversionError> {
     // Ensure we have at least one message
     if messages.is_empty() {
         return Err(ConversionError::NoMessages);
@@ -159,7 +231,7 @@ fn responses_to_chat_with_tools(
 
     // 3. Extract function tools from ResponseTools; the tool loop's MCP tools
     // join them here, while the list is still being built (see
-    // `responses_to_chat_with_mcp_tools` and `chat_tools`).
+    // `responses_to_chat_in_tool_loop` and `chat_tools`).
     let (tools, tool_choice) = chat_tools(req, mcp_chat_tools);
 
     // 4. Build ChatCompletionRequest
@@ -729,15 +801,20 @@ fn merge_message_content(a: MessageContent, b: MessageContent) -> MessageContent
             a.push_str(&b);
             MessageContent::Text(a)
         }
-        (a, b) => MessageContent::Parts(
-            [a, b]
-                .into_iter()
-                .flat_map(|content| match content {
-                    MessageContent::Text(text) => vec![ContentPart::Text { text }],
-                    MessageContent::Parts(parts) => parts,
-                })
-                .collect(),
-        ),
+        // Add the parts of `b` to the list `a` already holds instead of
+        // building a new list from both: the parts held move only when the
+        // list grows, not at every merge of a turn of many items.
+        (a, b) => {
+            let mut parts = match a {
+                MessageContent::Text(text) => vec![ContentPart::Text { text }],
+                MessageContent::Parts(parts) => parts,
+            };
+            match b {
+                MessageContent::Text(text) => parts.push(ContentPart::Text { text }),
+                MessageContent::Parts(more) => parts.extend(more),
+            }
+            MessageContent::Parts(parts)
+        }
     }
 }
 

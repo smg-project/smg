@@ -253,6 +253,43 @@ fn a_first_row_without_a_rate_drains_at_the_mean_of_the_rows_behind_it() {
     assert_eq!(ll.mean_rate(&pool, &kept(3), |c| c.load.as_ref()), 4_500.0);
 }
 
+/// Where one row states no rate and another holds no report, both drain
+/// at the one mean of the rates stated. The first row states no rate and
+/// idles. The second holds no report: its four requests wait
+/// 4 x 1,024 / 4,500 = 0.91 s over the idle peers' baseline, ahead of the
+/// peer whose one request waits 1.02 s. At the default of 2,000 they
+/// would wait 2.05 s, behind it.
+#[test]
+fn a_row_without_a_report_drains_at_the_mean_a_row_without_a_rate_waits_for() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [
+        candidate(0, 0),
+        candidate(1, 4),
+        candidate(2, 0),
+        candidate(3, 0),
+    ];
+    pool[0].load = Some(LoadRow {
+        live_rate: 0,
+        ..report(0, 0)
+    });
+    pool[2].load = Some(LoadRow {
+        live_rate: 8_000,
+        ..report(0, 0)
+    });
+    pool[3].load = Some(LoadRow {
+        live_rate: 1_000,
+        ..report(1, 0)
+    });
+    let mut scores = [0.0f32; 4];
+    ll.score(&RequestFacts::default(), &pool, &kept(4), &mut scores);
+    assert_eq!(
+        (scores[0], scores[2]),
+        (1.0, 1.0),
+        "the idle rows cost nothing"
+    );
+    assert!(scores[1] < 1.0 && scores[1] > scores[3], "{scores:?}");
+}
+
 /// Reports that state no rate at all drain at the default rate, a
 /// number: the rows rank by their work.
 #[test]

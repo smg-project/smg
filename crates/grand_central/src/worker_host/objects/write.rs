@@ -90,9 +90,10 @@
 //! store's yes and the object's end returns early or unwraps a result.
 //!
 //! A patch tells the store the whole row read back from the object, and
-//! the store writes it whole. It is the table's row with the patch laid
-//! on it while an object states what its row stated: what an object does not
-//! hold as stated is kept beside it. One thing in a controller sets a
+//! the store writes it whole. It is the row the store was last told with
+//! the patch laid on it while an object states what its row stated: what
+//! an object does not hold as stated is kept beside it. One thing in a
+//! controller sets a
 //! fact of an object behind its build: its health loop reads the engine's
 //! KV transfer id again, and the health adapter has the table written
 //! ahead of the probe's status ([`Objects::tell_engine_id`]). A gateway's

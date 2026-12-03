@@ -13,6 +13,17 @@
 //! that names a prompt's holders and the demands' door all run among
 //! those workers, by the rule of a request held to places.
 //!
+//! One place is decided ahead of a request's making, for a request the
+//! engine's own call states: that of a binding that asks nothing but its
+//! labels, under one of the crate's own pickers that pick among a part of
+//! a list (`single::labelled`). Under the rotation it takes the next turn
+//! of the list's cut: the rotation a whole decision held to those workers
+//! turns where it keeps them all. Under the picker that picks in a list's
+//! order it takes the cut's first worker that is eligible, and under one
+//! that draws a draw among the eligible ones. The pick keeps no record:
+//! under a document that keeps a sample or takes a word on a lease the
+//! request is made. A host's own maker makes its request too, as before.
+//!
 //! The places are the list's own cut: the positions of the rows that carry
 //! a mask are made once a list, beside its records
 //! ([`PoolRecords::carrying_among`]), and a request borrows them. A
@@ -44,12 +55,12 @@ use std::{cell::Cell, sync::Arc, time::Instant};
 
 use smg_worker::load::state::LoadSnapshot;
 
-use super::{place::Made, signals, single, Loaded, PoolMembers};
+use super::{lists::LentList, place::Made, signals, single, InProcess, Loaded, PoolMembers};
 use crate::engine::{
     decision::{Decision, ShedReason, BINDING_LABELS},
     decision_engine::{Request, RequestMaker},
     explain::shadow::Shadowed,
-    view::Constraints,
+    view::{Constraints, Phase},
 };
 
 thread_local! {
@@ -177,4 +188,51 @@ fn behind(
         return signals::lend(own, request, members, maker, late, loads, now, said);
     }
     own.decide_with_loads(request, members, maker, late, loads, now, said)
+}
+
+impl InProcess {
+    /// How many workers of `list` the labels leave a request of `model` at
+    /// `phase`: the workers that carry every label of the binding that
+    /// takes the model's every request there
+    /// ([`Engine::binding`](crate::engine::Engine::binding)). A host that
+    /// weighs its lists by the workers a request may be placed on reads
+    /// it, as an SMG gateway does where it draws a router family.
+    ///
+    /// `None` where no one count holds for every request of the model at
+    /// the phase, and the host weighs the list as it did:
+    ///
+    /// - The document holds no binding to labels: one read of a flag.
+    /// - The binding that takes the model's every request lists none.
+    /// - No one binding takes them: its first asks a fact of the request,
+    ///   or none names the model.
+    /// - The binding's plan places no request of the phase: a pair's phase
+    ///   under a single binding, the single phase under a pair's.
+    ///
+    /// The count is the length of the list's own cut for the binding's
+    /// labels, made once a list: the cut the engine holds a request of the
+    /// binding to. No worker is read here, and no worker's health, as a
+    /// list's length reads none. A count of nought is a list over which
+    /// every such request is shed under the labels' name,
+    /// `binding-labels`.
+    ///
+    /// The list's value is made at its first asking, here or at a request,
+    /// under the document in force at the call.
+    ///
+    /// # Panics
+    ///
+    /// A list lent with facts of another count than its workers is an
+    /// error of the program, refused where the list's value is made, as a
+    /// pick refuses it ([`Self::pick`]).
+    #[must_use]
+    pub fn labelled_count(&self, model: &str, phase: Phase, list: LentList<'_>) -> Option<usize> {
+        let document = self.in_force();
+        let own = self.under(&document);
+        let spec = &own.document.spec;
+        let mask = spec.engine().labels_for(model, phase)?;
+        let records = own.members_of(list).records(spec, &own.clock);
+        // A request held to no place yet is held to the cut itself:
+        // nothing is written into the list handed.
+        let mut none = Vec::new();
+        Some(records.carrying_among(mask, None, &mut none).len())
+    }
 }

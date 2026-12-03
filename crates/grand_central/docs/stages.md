@@ -163,10 +163,12 @@ Under `spill.uncached_credit: true` a send to a worker that holds the request's 
 - The decision states what the worker holds as a share of the request's blocks. The classic policy subtracts the held tokens themselves.
 - The classic policy credits a remainder to a pick among the deepest holders its gate keeps, and the whole prompt to any other pick. The engine credits by what the picked worker holds, whichever way it was picked.
 - A host that tells the engine a dispatch itself states no holding. Each send counts whole there.
-- Beside a hash index the validator refuses the word. A single request decided inside a placement map the host lends states no share, and the classic policy credits a holder of its map the boundary it holds.
-- A served controller refuses the word too. Its store keeps no pick's word of what a worker holds.
+- Beside a hash index a single request is decided inside a placement map its host lends. Its pick of a worker the request's head names states the head in tokens, for the tally alone. Any other pick there states nothing and counts whole.
+- The classic policy credits a holder of its map the boundary it holds. It observes no match ratio under a hash index, and a host observes none from a map's head.
+- A profile with no reader of the tally keeps none. The word validates there and does nothing.
+- A served controller files what its pick states on the lease's record, under a document that credits. The dispatch it tells later counts the remainder by that statement. A lease issued under a document that credits nothing counts whole.
 
-The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events, and credits a pick on a holder with its remainder under `--balance-uncached-credit`. The gateway's settings write the four flags here. The classic policy draws from a generator of its thread, so its picks do not replay.
+The classic `cache_aware` policy decays by the same rule under `--overlap-decay` and draws by the same rule under `--selection-temperature`. It books a dispatch for `--selection-accounting-ttl-ms` beside its index of cache events, and credits a pick on a holder with its remainder under `--balance-uncached-credit`. The gateway's settings write the four flags here. Beside `--cache-index hash` they leave the decay out: the classic hash decision reads none. The classic policy draws from a generator of its thread, so its picks do not replay.
 
 | Parameter | Default | Bound or values |
 |---|---|---|
@@ -265,6 +267,16 @@ For example, `terms: { load.queued: 11, candidate.in_flight: 2.5 }` adds 11 for 
 - So a host that can send a request on without reading its prompt reads the text under such a document.
 
 For example, `terms: { load.queued: 11, sent.requests: 11 }` prices a request just sent like one the report already shows queued.
+
+**When a send starts counting.** A send counts from its dispatch, where its host says that the request went out. A pair's decode counts earlier, from the decision that issues its side.
+
+- That is the pair's first decision, which names the decode beside its prefill.
+- Under `plans.pd-pair.decode: after-prefill` it is the decode's own decision. A decode sent with no such decision counts from its dispatch.
+- A controller issues a pair again where a late dispatch files its lease again. The decode counts from that issue too.
+- So a pair decided while an earlier pair's prefill runs reads that pair's decode as sent.
+- A decode that is issued and never sent counts until an event of the next list ends it.
+- A report sampled between that decision and the decode's dispatch ends the count early. A profile's `sent_report_delay_ms` of a prefill's time or more keeps the decode counted through such a report.
+- A `least-load` that a host builds by hand counts every send from its dispatch, a pair's decode among them.
 
 **When a send stops counting.** A send with an entry of its own stops counting at the first of these events, or where the far bound below lets it go:
 

@@ -57,8 +57,9 @@ fn a_registration_of_several_ranks_writes_a_row_a_rank_and_answers_each() {
     let made = made_of(&told);
     assert_eq!(made.len(), 3);
     for (rank, made) in (0..3_u16).zip(&made) {
-        let stored = store
-            .by_key(&format!("{URL}@{rank}"))
+        let stored = door
+            .objects
+            .read_row_under(&format!("{URL}@{rank}"))
             .expect("the rank's row");
         assert_eq!(
             *made,
@@ -80,8 +81,9 @@ fn a_registration_of_several_ranks_writes_a_row_a_rank_and_answers_each() {
         (3, 4, 3)
     );
     for (rank, made) in made_of(&again).iter().enumerate() {
-        let stored = store
-            .by_key(&format!("{URL}@{rank}"))
+        let stored = door
+            .objects
+            .read_row_under(&format!("{URL}@{rank}"))
             .expect("the rank's row");
         assert_eq!(
             *made,
@@ -100,7 +102,7 @@ fn the_modes_of_a_registration_of_several_ranks_hold_for_the_engine() {
     let (store, door) = door();
     let register =
         |spec: proto::WorkerSpec, mode| door.register(&operator(), under(TERM), &ask(spec, mode));
-    let rank = |rank: u16| store.by_key(&format!("{URL}@{rank}"));
+    let rank = |rank: u16| door.objects.read_row_under(&format!("{URL}@{rank}"));
 
     let none = register(wide(URL, 2), Mode::Replace).expect_err("no rank stands");
     assert_eq!(none.code(), Code::NotFound);
@@ -110,7 +112,7 @@ fn the_modes_of_a_registration_of_several_ranks_hold_for_the_engine() {
     assert_eq!(store.epoch(), 1);
 
     // A worker that comes back ranked loses its plain row.
-    let plain = store.by_key(URL).expect("the plain row");
+    let plain = door.objects.read_row_under(URL).expect("the plain row");
     let told = register(wide(URL, 2), Mode::Upsert).expect("ranked");
     let made = made_of(&told);
     assert!(
@@ -121,7 +123,7 @@ fn the_modes_of_a_registration_of_several_ranks_hold_for_the_engine() {
         ),
         "{made:?}"
     );
-    assert!(store.by_key(URL).is_none());
+    assert!(door.objects.read_row_under(URL).is_none());
     assert_eq!((store.epoch(), told.membership_epoch), (4, 4));
 
     let stands = register(wide(URL, 2), Mode::Add).expect_err("a rank stands");
@@ -197,7 +199,10 @@ fn a_registration_of_one_rank_over_an_engine_that_stands_as_ranks_is_refused() {
     assert_eq!(store.epoch(), 2);
 
     for at in 0..2 {
-        let row = store.by_key(&format!("{URL}@{at}")).expect("a rank");
+        let row = door
+            .objects
+            .read_row_under(&format!("{URL}@{at}"))
+            .expect("a rank");
         let leave = proto::DeregisterWorkerRequest {
             worker_id: row.id.0,
             revision: row.revision,
@@ -208,7 +213,7 @@ fn a_registration_of_one_rank_over_an_engine_that_stands_as_ranks_is_refused() {
     }
     door.register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
         .expect("the plain row");
-    assert!(store.by_key(URL).is_some());
+    assert!(door.objects.read_row_under(URL).is_some());
 }
 
 /// A one-rank replacement or upsert over ranks another maker laid is
@@ -278,8 +283,8 @@ fn a_term_lost_between_two_ranks_leaves_the_first_rank_and_its_audit_line() {
         (refused.code(), refused.message()),
         (Code::Unavailable, super::super::LEADS_NO_TERM)
     );
-    assert!(store.by_key(&format!("{URL}@0")).is_some());
-    assert!(store.by_key(&format!("{URL}@1")).is_none());
+    assert!(door.objects.read_row_under(&format!("{URL}@0")).is_some());
+    assert!(door.objects.read_row_under(&format!("{URL}@1")).is_none());
 
     let logged = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
     let lines: Vec<&str> = logged.lines().collect();
@@ -317,7 +322,7 @@ fn losing(width: u32) -> (Arc<MemoryStore>, MembershipCalls, Arc<LosesTheLead>) 
 /// row.
 #[test]
 fn a_term_lost_behind_a_write_in_place_stops_the_next_ranks_write() {
-    let (store, door, journal) = losing(2);
+    let (_, door, journal) = losing(2);
     journal.holds.store(0, Ordering::Relaxed);
     let relabelled = proto::WorkerSpec {
         labels: [("tier".to_owned(), "gold".to_owned())].into(),
@@ -331,7 +336,10 @@ fn a_term_lost_behind_a_write_in_place_stops_the_next_ranks_write() {
         (Code::Unavailable, super::super::LEADS_NO_TERM)
     );
     let labels = |rank: u32| {
-        let row = store.by_key(&format!("{URL}@{rank}")).expect("the rank");
+        let row = door
+            .objects
+            .read_row_under(&format!("{URL}@{rank}"))
+            .expect("the rank");
         row.facts.labels.len()
     };
     assert_eq!((labels(0), labels(1)), (1, 0));
@@ -341,7 +349,7 @@ fn a_term_lost_behind_a_write_in_place_stops_the_next_ranks_write() {
 /// the rank a narrower registration no longer states.
 #[test]
 fn a_term_lost_ahead_of_a_removal_leaves_the_rank_that_would_leave() {
-    let (store, door, journal) = losing(3);
+    let (_, door, journal) = losing(3);
     journal.holds.store(1, Ordering::Relaxed);
     let refused = door
         .register(&operator(), under(TERM), &ask(wide(URL, 2), Mode::Upsert))
@@ -351,8 +359,8 @@ fn a_term_lost_ahead_of_a_removal_leaves_the_rank_that_would_leave() {
         (Code::Unavailable, super::super::LEADS_NO_TERM)
     );
     let width = |rank: u32| {
-        store
-            .by_key(&format!("{URL}@{rank}"))
+        door.objects
+            .read_row_under(&format!("{URL}@{rank}"))
             .map(|row| row.facts.dp_size)
     };
     assert_eq!((width(0), width(1), width(2)), (Some(2), Some(2), Some(3)));
@@ -378,7 +386,10 @@ pub(super) fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCall
         (lost.code(), lost.message()),
         (Code::Unavailable, super::super::LEADS_NO_TERM)
     );
-    assert_eq!((store.epoch(), store.all_rows().1.len()), (1, 1));
+    assert_eq!(
+        (store.epoch(), door.objects.all_rows(&store).1.len()),
+        (1, 1)
+    );
     MemoryStore::set_term(store.as_ref(), TERM + 2);
     (store, door)
 }
@@ -392,7 +403,10 @@ pub(super) fn led_again_behind_a_lost_add() -> (Arc<MemoryStore>, MembershipCall
 fn an_add_called_again_behind_a_lost_lead_lays_the_ranks_it_left() {
     use proto::rank_row::Made;
     let (store, door) = led_again_behind_a_lost_add();
-    let first = store.by_key(&format!("{URL}@0")).expect("the first rank");
+    let first = door
+        .objects
+        .read_row_under(&format!("{URL}@0"))
+        .expect("the first rank");
     let add = || door.register(&operator(), under(TERM + 2), &ask(wide(URL, 3), Mode::Add));
 
     let told = add().expect("the same add");
@@ -405,8 +419,14 @@ fn an_add_called_again_behind_a_lost_lead_lays_the_ranks_it_left() {
         ),
         "{made:?}"
     );
-    assert_eq!(store.by_key(&format!("{URL}@0")).as_ref(), Some(&first));
-    assert_eq!((store.epoch(), store.all_rows().1.len()), (3, 3));
+    assert_eq!(
+        door.objects.read_row_under(&format!("{URL}@0")).as_ref(),
+        Some(&first)
+    );
+    assert_eq!(
+        (store.epoch(), door.objects.all_rows(&store).1.len()),
+        (3, 3)
+    );
 
     let whole = add().expect_err("the engine stands whole");
     assert_eq!(whole.code(), Code::AlreadyExists);
@@ -434,7 +454,10 @@ fn an_add_called_again_with_another_label_is_refused_and_writes_nothing() {
         .register(&operator(), under(TERM + 2), &ask(labelled, Mode::Add))
         .expect_err("the first rank stands with other labels");
     assert_eq!(refused.code(), Code::AlreadyExists);
-    assert_eq!((store.epoch(), store.all_rows().1.len()), (1, 1));
+    assert_eq!(
+        (store.epoch(), door.objects.all_rows(&store).1.len()),
+        (1, 1)
+    );
 }
 
 /// A registration states at most 64 ranks. At the bound, with every rank

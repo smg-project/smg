@@ -446,6 +446,19 @@ pub struct StageRegistry {
     /// that carry its labels (`Self::holding_labels`, in a build with the
     /// `in-process` feature).
     holds_labels: bool,
+    /// Whether the host holds a request on a ticket until its turn
+    /// (`Self::holding_requests`, in a build with the `in-process`
+    /// feature).
+    holds_requests: bool,
+    /// Whether the host finds a pair's binding by the request it decides.
+    /// The standalone controller does not: what it reads of a pair ahead
+    /// of a frame's facts it asks of the model alone. So a pair's plan
+    /// beside a binding that matches by a fact of the request is in no
+    /// build of that host.
+    pairs_by_request: bool,
+    /// Whether the host hands a pair's decode decided again the pair's
+    /// first decision ([`Self::following_first_decisions`]).
+    follows_first_decisions: bool,
     /// The host's own judge of a document, where it handed one
     /// ([`Self::judged_by`]).
     judge: Option<Judge>,
@@ -505,6 +518,9 @@ impl StageRegistry {
             keys_by_binding: false,
             names_profiles: false,
             holds_labels: false,
+            holds_requests: false,
+            pairs_by_request: true,
+            follows_first_decisions: false,
             judge: None,
             own: 0,
         }
@@ -513,8 +529,9 @@ impl StageRegistry {
     /// The catalog of a host that states each request's tenant. The host
     /// owes one thing for the word: the tenant its own check of the caller
     /// resolved for a request stands in the request it hands the engine
-    /// (`PlaceRequest::tenant`, or [`RequestFacts::tenant`] where the host
-    /// makes the facts itself).
+    /// (`PlaceRequest::tenant`, or its fingerprint in
+    /// `PlaceRequest::tenant_hash`, or [`RequestFacts::tenant`] where the
+    /// host makes the facts itself).
     ///
     /// The validator takes a binding that states `match.tenant` over this
     /// catalog, and a binding's canary by `tenants`. Over any other it
@@ -611,28 +628,40 @@ impl StageRegistry {
     /// The catalog of a host that judges a document itself, ahead of the
     /// validator's own checks. `judge` refuses a document for a reason of
     /// the host's own: a field no request of that host can hold, or one
-    /// its settings leave out. A later call replaces the judge.
+    /// its settings leave out. A later call replaces the judge, and
+    /// [`Self::judged_also_by`] keeps it.
     ///
     /// The validator asks the judge first, at every door that validates
     /// over this catalog, and answers a refusal as it answers its own. The
-    /// doors are a start and a relabel ([`PolicySpec::validate_in`]), the
-    /// operator door's apply, enforce, dry run and roll back, a record's
-    /// entry, the dry run of a host with no store, and a document a
-    /// controller pushes. At each one the refusal is in the judge's words
+    /// doors are a start and a later document ([`PolicySpec::validate_in`]),
+    /// the operator door's apply, enforce, dry run and roll back, a
+    /// record's entry, the dry run of a host with no store, and a document
+    /// a controller pushes. At each one the refusal is in the judge's words
     /// and the document in force stays.
     ///
+    /// Where a binding says `override: allowed`, the validator checks the
+    /// document once more for each profile a request may name, with that
+    /// binding's profile written as the named one and its canary left out.
+    /// The judge is asked of each such document too. A refusal there
+    /// leaves that profile out of those a request may name, and the
+    /// document stands.
+    ///
     /// What a judge may assume: the document is as it was read, and nothing
-    /// of it is checked yet. The judge is asked on any thread and more than
-    /// once a document: of the standing document again, of a record and of
-    /// a rollback too. It reads the document against its host's settings.
-    /// It waits for nothing and takes no lock a request holds. A judge that
-    /// panics is held where a door holds a document's fault, as a stage's
-    /// check that panics is.
+    /// of it is checked yet. At the operator door, a record's entry, a
+    /// rollback and a push, its `generation` is the number the door wrote
+    /// and not the document's own line. The judge is asked on any thread
+    /// and more than once a document: of the standing document again, of a
+    /// record and of a rollback too. It reads the document against its
+    /// host's settings. It waits for nothing and takes no lock a request
+    /// holds. A judge that panics is held where a door holds a document's
+    /// fault, as a stage's check that panics is.
     ///
     /// A judge builds no stage, so the table keeps its number: an engine
     /// keeps a profile's stages from one document to the next over a
     /// judged table as over that table with no judge. No request reads the
-    /// catalog, and a table with no judge pays one test a validation.
+    /// catalog, and a table with no judge pays one test at each pass of the
+    /// validator's entry: one a validation, and one more for each document
+    /// a named profile is checked as.
     #[must_use]
     pub fn judged_by(
         mut self,
@@ -640,6 +669,20 @@ impl StageRegistry {
     ) -> Self {
         self.judge = Some(Box::new(judge));
         self
+    }
+
+    /// [`Self::judged_by`] for a host that is handed a catalog another hand
+    /// may have judged: the judge the catalog holds stays and is asked
+    /// first, and `judge` is asked of a document that one took. A document
+    /// either refuses is refused, in the words of the one that refused it.
+    /// Over a catalog that holds no judge, `judge` alone is asked.
+    #[must_use]
+    pub fn judged_also_by(
+        mut self,
+        judge: impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static,
+    ) -> Self {
+        let earlier = self.judge.take().unwrap_or_else(|| Box::new(|_| Ok(())));
+        self.judged_by(move |document| earlier(document).and_then(|()| judge(document)))
     }
 
     /// The host's own word on `document`, where the catalog holds a judge:
@@ -748,6 +791,28 @@ impl StageRegistry {
         self.holds_labels
     }
 
+    /// The catalog of a host that holds requests: it keeps a request an
+    /// admission holds, with its connection, until the request's turn, and
+    /// asks the engine again with its ticket.
+    ///
+    /// An admission in `enforce` is for such a host: under one that cannot
+    /// hold, a held request would be refused where the document says that
+    /// it waits. So the validator refuses an admission that is on in
+    /// `enforce` by its `mode` under a catalog that does not say this. No
+    /// build takes an admission that is on yet: under this catalog too one
+    /// is refused, as not in this build, and the word changes no decision.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn holding_requests(mut self) -> Self {
+        self.holds_requests = true;
+        self
+    }
+
+    /// Whether the host holds a request on a ticket until its turn.
+    pub(crate) fn holds_requests(&self) -> bool {
+        self.holds_requests
+    }
+
     /// The catalog of a host that asks the engine by its placing calls
     /// alone: `InProcess::place`, `InProcess::place_by`,
     /// `InProcess::place_overriding` and `InProcess::place_asked`, with
@@ -756,10 +821,14 @@ impl StageRegistry {
     /// a request (`RequestMaker`).
     ///
     /// The word is a sum. It says each word those calls keep with nothing
-    /// more asked of their host, and today that is one:
+    /// more asked of their host, and today that is two:
     ///
     /// - [`Self::keying_by_binding`]. Each call makes the request itself,
     ///   and reads its key off the binding that takes it.
+    /// - [`Self::following_first_decisions`]. A pair's decode decided again
+    ///   is asked of the placement its first call answered
+    ///   (`Placement::decode_again`), under the guard that holds the pair's
+    ///   first decision.
     ///
     /// A word joins the sum only where the placing calls keep it by
     /// themselves, and a case through `InProcess::place` shows that they
@@ -776,7 +845,64 @@ impl StageRegistry {
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn asking_by_placing_calls(self) -> Self {
-        self.keying_by_binding()
+        self.keying_by_binding().following_first_decisions()
+    }
+
+    /// The catalog of a host that finds a pair's binding by its model
+    /// alone, as the standalone controller does: the validator refuses
+    /// through it a plan of several sides in a document that matches by a
+    /// fact of the request, by the plan's path.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn without_pairs_by_request(mut self) -> Self {
+        self.pairs_by_request = false;
+        self
+    }
+
+    /// Whether the host finds a pair's binding by the request it decides.
+    pub(crate) fn finds_pairs_by_request(&self) -> bool {
+        self.pairs_by_request
+    }
+
+    /// The catalog of a host that hands a pair's decode decided again the
+    /// pair's first decision. The host owes one thing for the word: that
+    /// decode is asked with what its first decision held. A host that
+    /// places through `InProcess::place` keeps the word there: the call's
+    /// guard holds that decision. So does each placing call, and their sum
+    /// says the word (`StageRegistry::asking_by_placing_calls`): a named
+    /// request is decided under a document that holds no canary, both
+    /// times, and a controller's answer is decided no decode again by this
+    /// engine. A host that decides over its own lists
+    /// hands the first decision's seed to `Engine::decide_decode_held`.
+    /// Two entries are handed no first decision, `PairLists::decide` and
+    /// `Engine::decide_decode`: a host that decides a later decode by
+    /// either does not say the word.
+    ///
+    /// The validator takes a `canary` on a `pd-pair` binding over this
+    /// catalog: a pair's canary decides both of the pair's decisions, so a
+    /// decode decided again follows its first decision. Over any other it
+    /// refuses the canary as not in this build, by its path, so no host
+    /// takes a word it does not keep. The standalone controller takes the
+    /// word off the catalog it is handed: it decides a decode again off a
+    /// file of leases, and a lease keeps no word of the pair's first
+    /// decision.
+    #[must_use]
+    pub fn following_first_decisions(mut self) -> Self {
+        self.follows_first_decisions = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::following_first_decisions`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn following_no_first_decision(mut self) -> Self {
+        self.follows_first_decisions = false;
+        self
+    }
+
+    /// Whether the host hands a pair's decode decided again the pair's
+    /// first decision.
+    pub(crate) fn follows_first_decisions(&self) -> bool {
+        self.follows_first_decisions
     }
 
     /// Adds a filter under `name`: a document names it as it names a
@@ -1070,8 +1196,9 @@ fn find<'a, T: ?Sized, B, F>(
 /// the table's number. The host says whether it states a request's tenant
 /// and its priority band, whether it lends its ring, whether it keys a
 /// request by its own binding, whether it hands the engine a profile's
-/// name and whether it holds a binding's labels. A factory has nothing to
-/// print.
+/// name, whether it holds a binding's labels, whether it finds a pair's
+/// binding by its request and whether it hands a later decode its pair's
+/// first decision. A factory has nothing to print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -1085,6 +1212,9 @@ impl fmt::Debug for StageRegistry {
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
             .field("holds_labels", &self.holds_labels)
+            .field("holds_requests", &self.holds_requests)
+            .field("pairs_by_request", &self.pairs_by_request)
+            .field("follows_first_decisions", &self.follows_first_decisions)
             .field("judged", &self.judge.is_some())
             .field("own", &self.own)
             .finish()

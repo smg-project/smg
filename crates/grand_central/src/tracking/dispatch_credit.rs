@@ -73,6 +73,14 @@ pub(crate) struct SentSettings {
 /// profile that decides no request would give a count of its own no read
 /// from its decisions.
 ///
+/// A send enters the count at its dispatch. A pair's decode enters where
+/// its side's issue is told: with its prefill at the pair's first decision,
+/// or at its decode call. So it counts ahead of a send that waits for its
+/// prefill's answer, and the pairs decided meanwhile read it. A decode that
+/// stood chosen enters at its dispatch, as does one sent to another target
+/// than its pick's first. A decode that is issued and never sent counts
+/// until its row's next report or the time limit.
+///
 /// Under a profile whose `prefix-affinity` writes `spill.uncached_credit`
 /// a send counts the prompt its worker still has to prefill, as the
 /// classic policy books a hit: the tokens its lease states less the tokens

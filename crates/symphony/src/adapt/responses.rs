@@ -27,7 +27,7 @@
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/adapters.md`.
 
-use std::mem;
+use std::{collections::BTreeSet, mem};
 
 use openai_protocol::responses::{
     IncompleteDetails, IncompleteReason, ResponseContentPart, ResponseOutputItem,
@@ -233,6 +233,12 @@ pub struct Stream {
     held: String,
     /// How many reasoning items have opened, for their ids.
     reasoning_items: u32,
+    /// The open call that started while no other call was open: its index and its position in
+    /// `records`.
+    alone: Option<(u32, usize)>,
+    /// The open calls that started beside an open one: the index of each and its position in
+    /// `records`.
+    beside: BTreeSet<(u32, usize)>,
 }
 
 /// One item of the stream and what its events said.
@@ -266,6 +272,8 @@ impl Stream {
             message: None,
             held: String::new(),
             reasoning_items: 0,
+            alone: None,
+            beside: BTreeSet::new(),
         }
     }
 
@@ -476,14 +484,29 @@ impl Stream {
             output_index: index,
             item: call_item(call.clone(), "in_progress"),
         });
+        let opened = (call.index, self.records.len());
+        if self.alone.is_none() && self.beside.is_empty() {
+            self.alone = Some(opened);
+        } else {
+            self.beside.insert(opened);
+        }
         self.records.push(Record::Call { index, call });
     }
 
-    /// The position of the open item of call `call`, if it has one.
+    /// The position of the first open item of call `call`, if it has one. The call that started
+    /// alone opened ahead of every call that started beside it.
     fn open_call(&self, call: u32) -> Option<usize> {
-        self.records.iter().position(|record| {
-            matches!(record, Record::Call { call: started, .. } if started.index == call && !started.ended)
-        })
+        if let Some((index, position)) = self.alone {
+            #[cfg(test)]
+            super::fold::COMPARED.with(|compared| compared.set(compared.get() + 1));
+            if index == call {
+                return Some(position);
+            }
+        }
+        self.beside
+            .range((call, 0)..=(call, usize::MAX))
+            .next()
+            .map(|&(_, position)| position)
     }
 
     /// A fragment into its call's open item; content when the call has no open item.
@@ -516,6 +539,11 @@ impl Stream {
     fn complete_call(&mut self, position: usize, status: &str, out: &mut Vec<StreamEvent>) {
         if let Record::Call { index, call } = &mut self.records[position] {
             call.ended = true;
+            if self.alone == Some((call.index, position)) {
+                self.alone = None;
+            } else {
+                self.beside.remove(&(call.index, position));
+            }
             out.push(StreamEvent::FunctionCallArgumentsDone {
                 output_index: *index,
                 item_id: call.id.clone(),
@@ -1416,5 +1444,135 @@ mod tests {
         );
         assert!(out.is_empty(), "{out:?}");
         assert!(done.is_none());
+    }
+
+    #[test]
+    fn a_fragment_and_an_end_cost_one_compare_whatever_the_calls_before() {
+        use super::super::fold::COMPARED;
+
+        let said = |output: &Output| -> Vec<(String, String, String)> {
+            let text = |value: &Value| value.as_str().expect("a string").to_string();
+            wire(&output.items)
+                .as_array()
+                .expect("an array")
+                .iter()
+                .map(|item| {
+                    (
+                        text(&item["call_id"]),
+                        text(&item["name"]),
+                        text(&item["arguments"]),
+                    )
+                })
+                .collect()
+        };
+        let row = |id: &str, name: &str, arguments: &str| {
+            (id.to_string(), name.to_string(), arguments.to_string())
+        };
+        // Calls out of the place their index names keep their readings: the whole answer gives a
+        // fragment and an end to the first call of the index, the stream to the first open one.
+        let from_one = [
+            call(1, "get_weather"),
+            call(2, "get_time"),
+            arguments(2, r#"{"zone":"CET"}"#),
+            arguments(1, r#"{"city":"Paris"}"#),
+            end(2),
+            end(1),
+            finish(FinishReason::Stop, 2),
+        ];
+        let both = [
+            row("call_1", "get_weather", r#"{"city":"Paris"}"#),
+            row("call_2", "get_time", r#"{"zone":"CET"}"#),
+        ];
+        assert_eq!(said(&output("resp_1", &from_one)), both);
+        assert_eq!(
+            said(&stream("resp_1", &from_one).1.expect("an output")),
+            both
+        );
+        let twice = [
+            call(0, "get_weather"),
+            call(0, "get_time"),
+            arguments(0, r#"{"city":"#),
+            end(0),
+            arguments(0, r#""Paris"}"#),
+            end(0),
+            finish(FinishReason::Stop, 2),
+        ];
+        assert_eq!(
+            said(&output("resp_2", &twice)),
+            [
+                row("call_0", "get_weather", r#"{"city":"Paris"}"#),
+                row("call_0", "get_time", ""),
+            ]
+        );
+        assert_eq!(
+            said(&stream("resp_2", &twice).1.expect("an output")),
+            [
+                row("call_0", "get_weather", r#"{"city":"#),
+                row("call_0", "get_time", r#""Paris"}"#),
+            ]
+        );
+        // The first call of an index may stand apart and ahead of the call at the place the index
+        // names: the whole answer gives a fragment and an end to it.
+        let ahead = [
+            call(1, "get_weather"),
+            call(1, "get_time"),
+            arguments(1, r#"{"city":"Paris"}"#),
+            end(1),
+            finish(FinishReason::Stop, 2),
+        ];
+        assert_eq!(
+            said(&output("resp_4", &ahead)),
+            [
+                row("call_1", "get_weather", r#"{"city":"Paris"}"#),
+                row("call_1", "get_time", ""),
+            ]
+        );
+        // One index started three times, at no place it names: the whole answer keeps the first
+        // of them, the stream the first that is still open.
+        let thrice = [
+            call(7, "get_weather"),
+            call(7, "get_time"),
+            call(7, "get_date"),
+            end(7),
+            arguments(7, r#"{"city":"Paris"}"#),
+            end(7),
+            finish(FinishReason::Stop, 3),
+        ];
+        assert_eq!(
+            said(&output("resp_5", &thrice)),
+            [
+                row("call_7", "get_weather", r#"{"city":"Paris"}"#),
+                row("call_7", "get_time", ""),
+                row("call_7", "get_date", ""),
+            ]
+        );
+        assert_eq!(
+            said(&stream("resp_5", &thrice).1.expect("an output")),
+            [
+                row("call_7", "get_weather", ""),
+                row("call_7", "get_time", r#"{"city":"Paris"}"#),
+                row("call_7", "get_date", ""),
+            ]
+        );
+
+        // Two fragments and an end a call: three compares a call, fold and stream, at every size.
+        let compared = [8usize, 64, 512].map(|calls| {
+            let count = u32::try_from(calls).expect("a small count");
+            let mut events = Vec::new();
+            for index in 0..count {
+                events.push(call(index, "get_weather"));
+                events.push(arguments(index, r#"{"city":"#));
+                events.push(arguments(index, r#""Paris"}"#));
+                events.push(end(index));
+            }
+            events.push(finish(FinishReason::Stop, count));
+            COMPARED.with(|compared| compared.set(0));
+            assert_eq!(output("resp_3", &events).items.len(), calls);
+            let whole = COMPARED.with(|compared| compared.replace(0));
+            let streamed = stream("resp_3", &events).1.expect("an output");
+            assert_eq!(streamed.items.len(), calls);
+            (calls, whole, COMPARED.with(|compared| compared.get()))
+        });
+        assert_eq!(compared, [(8, 24, 24), (64, 192, 192), (512, 1536, 1536)]);
     }
 }

@@ -63,6 +63,15 @@ impl MemoryStore {
         files.map(|at| self.turn_of(at).due.len()).sum()
     }
 
+    /// What the files remember behind the ends their dispatch deadlines
+    /// gave, summed: the leases, then the places of the ends' order. No
+    /// door tells either.
+    pub(in crate::store) fn remembered(&self) -> (usize, usize) {
+        let files = 0..self.files.len();
+        let held = files.map(|at| self.turn_of(at).remembered.held());
+        held.fold((0, 0), |sum, held| (sum.0 + held.0, sum.1 + held.1))
+    }
+
     /// The length of the files' lists of places, summed: in each the most
     /// pairs that stood at once.
     pub(in crate::store) fn places(&self) -> usize {
@@ -95,31 +104,32 @@ impl MemoryStore {
 /// store's trait held, for a case that fills a store with no holder of
 /// worker objects. Each takes the write's hold, decides by the rule
 /// every writer decides by and hands the one body the change
-/// ([`MemoryStore::decided`]), as a holder's write call does. They
-/// leave with the table.
+/// ([`MemoryStore::decided`]) as a door that hands no row before
+/// ([`Door::Bare`]): the store keeps the rows the road lays, and the
+/// road's next write reads them back. A write of the road over a member
+/// a holder wrote does not fit.
 impl MemoryStore {
-    /// The cases' road: a registration by a control call. It leaves with
-    /// the table.
+    /// The cases' road: a registration by a control call.
     pub(crate) fn upsert(&self, facts: WorkerFacts) -> MembershipChange {
         self.upsert_by(facts, Registrant::Control)
     }
 
     /// The cases' road: a registration or its refresh by `maker`, decided
-    /// over the table's own row. It leaves with the table.
+    /// over the row the store kept.
     pub(crate) fn upsert_by(&self, facts: WorkerFacts, maker: Registrant) -> MembershipChange {
         let workers = self.writing_under(None);
         let standing = workers.by_key.get(&facts.key);
         let standing = standing.and_then(|id| workers.rows.get(id));
-        let standing = standing.map(|held| &held.row);
+        let standing = standing.and_then(Row::kept);
         let now = Instant::now();
         let (change, row) = WorkerRow::laid_over(facts, standing, maker, now);
-        let fits = self.decided(workers, now, change, Some(row), None);
+        let fits = self.decided(workers, now, change, Some(row), None, Door::Bare);
         assert!(fits, "a change decided under the membership lock fits");
         change
     }
 
     /// The cases' road: a patch of the row `id` where it stands at
-    /// `revision`. It leaves with the table.
+    /// `revision` and the store kept it.
     pub(crate) fn patch(
         &self,
         id: WorkerId,
@@ -127,26 +137,26 @@ impl MemoryStore {
         revision: u64,
     ) -> Option<MembershipChange> {
         let mut workers = self.writing_under(None);
-        let mut row = workers.guarded(id, revision)?.row.clone();
+        let mut row = workers.guarded(id, revision)?.kept()?.clone();
         patch.laid_on(&mut row.facts);
         row.revision += 1;
         let change = MembershipChange::Relabelled { id };
-        self.decided(workers, Instant::now(), change, Some(row), None)
+        self.decided(workers, Instant::now(), change, Some(row), None, Door::Bare)
             .then_some(change)
     }
 
     /// The cases' road: the removal of the row `id` where it stands at
-    /// `revision`. It leaves with the table.
+    /// `revision`.
     pub(crate) fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
         let mut workers = self.writing_under(None);
         workers.guarded(id, revision)?;
         let change = MembershipChange::Removed { id };
-        self.decided(workers, Instant::now(), change, None, None)
+        self.decided(workers, Instant::now(), change, None, None, Door::Bare)
             .then_some(change)
     }
 
     /// The cases' road: a status of the row `id` where it stands at
-    /// `revision`, as a holder tells one. It leaves with the table.
+    /// `revision`, as a holder tells one.
     pub(crate) fn set_status(
         &self,
         id: WorkerId,
@@ -154,9 +164,8 @@ impl MemoryStore {
         revision: u64,
     ) -> Option<MembershipChange> {
         let mut workers = self.writing_under(None);
-        let from = workers.guarded(id, revision)?.row.status;
-        // This road hands no models: the journal is told the table's
-        // row's.
+        let from = workers.guarded(id, revision)?.status();
+        // This road hands no models: the journal is told the kept row's.
         match workers.set_status(id, status, None) {
             StatusSet::Moved => Some(MembershipChange::StatusChanged {
                 id,
@@ -168,49 +177,129 @@ impl MemoryStore {
     }
 }
 
-/// The cases' road to read the table of records: the three read entries the
-/// store's trait held and the store's own cut, for a case that reads a
-/// store's table. Each reads the table as the removed entry did and
-/// states no rule. They leave with the table.
+/// The cases' road around a holder, over a member its holder wrote. The
+/// store keeps no row of such a member, so the road above does not fit
+/// there. A case that moves a holder's row with no turn of the holder
+/// hands the row the holder states, as the holder's own write does
+/// ([`MemoryStore::follow_objects`]). The store takes the write, and the
+/// holder's object stands as it stood.
+#[cfg(feature = "worker-host")]
 impl MemoryStore {
-    /// The cases' road: the row under `id`, copied whole. It leaves with
-    /// the table.
-    pub(crate) fn row(&self, id: WorkerId) -> Option<WorkerRow> {
-        self.workers.lock().rows.get(&id).map(|row| row.row.clone())
+    /// Around a holder: a patch of the row `before` states, where the
+    /// member stands at that row's revision.
+    pub(crate) fn patch_handed(
+        &self,
+        mut before: WorkerRow,
+        patch: WorkerPatch,
+    ) -> Option<MembershipChange> {
+        let mut row = before.clone();
+        patch.laid_on(&mut row.facts);
+        row.revision += 1;
+        let change = MembershipChange::Relabelled { id: row.id };
+        let seen = Some(before.revision);
+        let fits = self.follow_objects(change, Some(row), seen, Some(&mut before), None);
+        fits.then_some(change)
     }
 
-    /// The cases' road: the row under a registration key, whatever its
-    /// incarnation. It leaves with the table.
+    /// Around a holder: the removal of the row `before` states, where the
+    /// member stands at that row's revision.
+    pub(crate) fn remove_handed(&self, mut before: WorkerRow) -> Option<MembershipChange> {
+        let change = MembershipChange::Removed { id: before.id };
+        let seen = Some(before.revision);
+        let fits = self.follow_objects(change, None, seen, Some(&mut before), None);
+        fits.then_some(change)
+    }
+
+    /// Around a holder: a registration by a control call under the key of
+    /// the row `before` states, decided over that row: its refresh in
+    /// place, or the key's next life.
+    pub(crate) fn upsert_handed(
+        &self,
+        facts: WorkerFacts,
+        mut before: WorkerRow,
+    ) -> Option<MembershipChange> {
+        let now = Instant::now();
+        let (change, row) = WorkerRow::laid_over(facts, Some(&before), Registrant::Control, now);
+        let seen = Some(before.revision);
+        let fits = self.follow_objects(change, Some(row), seen, Some(&mut before), None);
+        fits.then_some(change)
+    }
+}
+
+/// The cases' road to read the table of records: the three read entries the
+/// store's trait held and the store's own cut, for a case that reads the
+/// rows a store kept: the ones a door that hands no row before laid
+/// ([`Door::Bare`]). A member a holder wrote has no row here: a case reads
+/// it by the holder's own reader.
+impl MemoryStore {
+    /// The cases' road: the row the store kept under `id`, copied whole.
+    pub(crate) fn row(&self, id: WorkerId) -> Option<WorkerRow> {
+        let workers = self.workers.lock();
+        workers.rows.get(&id).and_then(Row::kept).cloned()
+    }
+
+    /// The cases' road: the row the store kept under a registration key,
+    /// whatever its incarnation.
     pub(crate) fn by_key(&self, key: &str) -> Option<WorkerRow> {
         let workers = self.workers.lock();
         let id = workers.by_key.get(key)?;
-        workers.rows.get(id).map(|row| row.row.clone())
+        workers.rows.get(id).and_then(Row::kept).cloned()
     }
 
-    /// The cases' road: every row with the epoch it stands at, by
-    /// registration key. It leaves with the table.
+    /// The cases' road: the id of every member, in id order, whether
+    /// the store kept its row or its holder states it. A holder's cases
+    /// alone ask it.
+    #[cfg(feature = "worker-host")]
+    pub(crate) fn members(&self) -> Vec<WorkerId> {
+        let workers = self.workers.lock();
+        let mut members: Vec<WorkerId> = workers.rows.keys().copied().collect();
+        members.sort_unstable_by_key(|id| id.0);
+        members
+    }
+
+    /// The cases' road: the revision the member under `id` stands at and
+    /// the status the store holds for it, whether the store kept its row
+    /// or its holder states it.
+    pub(crate) fn revision_and_status(&self, id: WorkerId) -> Option<(u64, WorkerStatus)> {
+        let workers = self.workers.lock();
+        let held = workers.rows.get(&id)?;
+        Some((held.revision(), held.status()))
+    }
+
+    /// The cases' road: every row the store kept, with the epoch the
+    /// store stands at, by registration key.
     pub(crate) fn all_rows(&self) -> (u64, Vec<WorkerRow>) {
         let (epoch, mut rows) = {
             let workers = self.workers.lock();
-            let rows: Vec<WorkerRow> = workers.rows.values().map(|row| row.row.clone()).collect();
+            let rows = workers.rows.values().filter_map(Row::kept);
+            let rows: Vec<WorkerRow> = rows.cloned().collect();
             (workers.epoch, rows)
         };
         rows.sort_by(|a, b| a.facts.key.cmp(&b.facts.key));
         (epoch, rows)
     }
 
-    /// The cases' road: the table's rows as one journaled write left
-    /// them, with that write's position. It leaves with the table.
+    /// The cases' road: the rows the store kept as one journaled write
+    /// left them, with that write's position.
     pub(crate) fn checkpoint(&self) -> StoreCheckpoint {
         let (at, epoch, mut rows) = {
             let workers = self.workers.lock();
             let head = self.journal.as_ref().map(|journal| journal.head());
-            let rows: Vec<WorkerRow> = workers.rows.values().map(|row| row.row.clone()).collect();
+            let rows = workers.rows.values().filter_map(Row::kept);
+            let rows: Vec<WorkerRow> = rows.cloned().collect();
             (head.unwrap_or_default(), workers.epoch, rows)
         };
         rows.sort_by(|a, b| a.facts.key.cmp(&b.facts.key));
         StoreCheckpoint { at, epoch, rows }
     }
+}
+
+/// A member's entry is two words in the table, whichever door laid it:
+/// the revision and the status a holder's member states, or the box a
+/// kept row stands in.
+#[test]
+fn a_members_entry_is_two_words() {
+    assert_eq!(size_of::<Row>(), 16);
 }
 
 #[test]

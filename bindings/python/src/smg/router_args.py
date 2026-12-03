@@ -600,8 +600,9 @@ class RouterArgs:
     # Kubernetes Pod label containing the worker's prefill/decode pairing protocol
     pairing_protocol_label: str = "smg.ai/pairing-protocol"
     # Which parser reads a chat completion's reasoning and tool calls: Symphony ("symphony",
-    # the default) for the models its registry knows, or the per-model parsers ("legacy"); a
-    # request's X-SMG-Parser header overrides it
+    # the default) for the models its registry knows, or the per-model parsers ("legacy"; a
+    # model whose cards mark a table is read by that table under either choice); a request's
+    # X-SMG-Parser header overrides it
     parser: str = "symphony"
     # Seconds a PD dispatch waits for a slot in the decode engine's running
     # window before shedding; 0 sheds immediately
@@ -2302,8 +2303,8 @@ class RouterArgs:
             action="store_true",
             default=False,
             help=(
-                "Report worker-reported token usage by authenticated tenant on HTTP"
-                " workers (smg_tenant_tokens_total and"
+                "Report worker-reported token usage by authenticated tenant on regular"
+                " HTTP workers (smg_tenant_tokens_total and"
                 " smg_tenant_token_usage_outcomes_total). Only configured"
                 " tenant_api_keys tenants are labelled."
             ),

@@ -369,8 +369,12 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same four words, over the
+    /// their host. Every controller says the same five words, over the
     /// stock build's stages and over a host's own.
+    ///
+    /// It finds a pair's binding by its model alone, so the validator
+    /// refuses through it a pair's plan beside a match on a fact of the
+    /// request.
     ///
     /// It states each request's tenant and its priority band: a decision's
     /// facts take both off the frame of the client that asks. The
@@ -397,12 +401,20 @@ impl Controller {
     /// follows a controller and does not say the word on its own catalog
     /// refuses a pushed sessions rule beside such a match, by the rule's
     /// path, and keeps the document it ran.
+    ///
+    /// It takes one word off whatever catalog it is handed: that a decode
+    /// decided again is handed its pair's first decision. It decides that
+    /// decode off its file of leases, where a decode call names a lease
+    /// and no first decision: the validator refuses a pair's canary
+    /// through it, which follows that decision.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
+            .without_pairs_by_request()
             .stating_tenants()
             .stating_priorities()
             .holding_labels()
             .keying_by_binding()
+            .following_no_first_decision()
     }
 
     /// Validates the configuration, installs the process crypto provider,
@@ -1051,8 +1063,16 @@ impl Controller {
             Ok(())
         });
         // The load monitor's counts are read where they are rendered: the
-        // reader is taken ahead of the monitor's task.
-        let loads = Arc::new(monitor.counts());
+        // reader is taken ahead of the monitor's task. The prober's count
+        // of its probes joins the same read, taken ahead of its task.
+        let loads = {
+            let (loads, probes) = (monitor.counts(), prober.counts());
+            Arc::new(move || {
+                let mut totals = loads();
+                totals.probes = probes();
+                totals
+            })
+        };
         if let Some(port) = follows {
             info!(
                 controller_id = %config.controller_id,

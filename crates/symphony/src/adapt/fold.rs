@@ -3,7 +3,16 @@
 //! means for a whole response is decided here once; each adapter renders the fold in its API's
 //! shape.
 
+use std::collections::BTreeMap;
+
 use crate::event::{Event, FinishReason};
+
+#[cfg(test)]
+thread_local! {
+    /// The calls whose index was compared to find the call of an argument fragment or of an end,
+    /// in the fold and in the Responses stream, for a test to count.
+    pub(super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// What a whole event sequence said.
 #[derive(Clone, Debug, Default)]
@@ -45,6 +54,9 @@ pub(super) struct Finish {
 /// The fold of `events`.
 pub(super) fn fold<'a, 'd: 'a>(events: impl IntoIterator<Item = &'a Event<'d>>) -> Folded {
     let mut folded = Folded::default();
+    // The place of the first call of each index, among the calls that started at another place
+    // than their index names: empty while the calls are numbered in the order they start.
+    let mut apart = BTreeMap::new();
     for event in events {
         match event {
             Event::Content(text) | Event::Malformed { text, .. } => {
@@ -62,6 +74,10 @@ pub(super) fn fold<'a, 'd: 'a>(events: impl IntoIterator<Item = &'a Event<'d>>) 
                 index, id, name, ..
             } => {
                 folded.reasoning_ended = true;
+                let place = folded.calls.len();
+                if usize::try_from(*index).ok() != Some(place) {
+                    apart.entry(*index).or_insert(place);
+                }
                 folded.calls.push(Call {
                     index: *index,
                     id: id.clone(),
@@ -71,7 +87,7 @@ pub(super) fn fold<'a, 'd: 'a>(events: impl IntoIterator<Item = &'a Event<'d>>) 
                 });
             }
             Event::ToolCallArguments { index, json, .. } => {
-                match folded.calls.iter_mut().find(|call| call.index == *index) {
+                match first_call(&mut folded.calls, &apart, *index) {
                     Some(call) => call.arguments.push_str(json),
                     None => {
                         folded.content.push_str(json);
@@ -82,7 +98,7 @@ pub(super) fn fold<'a, 'd: 'a>(events: impl IntoIterator<Item = &'a Event<'d>>) 
                 }
             }
             Event::ToolCallEnd { index, .. } => {
-                if let Some(call) = folded.calls.iter_mut().find(|call| call.index == *index) {
+                if let Some(call) = first_call(&mut folded.calls, &apart, *index) {
                     call.ended = true;
                 }
             }
@@ -98,4 +114,25 @@ pub(super) fn fold<'a, 'd: 'a>(events: impl IntoIterator<Item = &'a Event<'d>>) 
         }
     }
     folded
+}
+
+/// The first call of `index` in `calls`: the call at the place the index names where it has
+/// that index, or the call at the place `apart` keeps for the index, whichever stands first.
+fn first_call<'c>(
+    calls: &'c mut [Call],
+    apart: &BTreeMap<u32, usize>,
+    index: u32,
+) -> Option<&'c mut Call> {
+    let named = usize::try_from(index).ok().filter(|&place| {
+        calls.get(place).is_some_and(|call| {
+            #[cfg(test)]
+            COMPARED.with(|compared| compared.set(compared.get() + 1));
+            call.index == index
+        })
+    });
+    let place = match apart.get(&index) {
+        Some(&kept) if named.is_none_or(|named| kept < named) => kept,
+        _ => named?,
+    };
+    calls.get_mut(place)
 }

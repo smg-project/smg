@@ -12,7 +12,10 @@ use crate::{
     types::{Modality, RgbFrameRef},
     vision::{
         preprocessor_config::PreProcessorConfig,
-        processor::{PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor},
+        processor::{
+            reserve_video_buffer, PreprocessedEncoderInputs, VideoBuffer, VideoClipOptions,
+            VisionPreProcessor,
+        },
         rgb_runs::RgbSplitter,
         transforms::{
             pil_to_filter, resize_bicubic_torch_aa_rgb, resize_rgb_bytes, rgb_bytes,
@@ -386,6 +389,7 @@ fn encode<F: RgbSource>(
     params: Params,
     pixels: &Pixels,
     values: &mut Vec<u8>,
+    is_video: bool,
 ) -> Result<Patches, TransformError> {
     let first = frames.first().ok_or(TransformError::EmptyBatch)?;
     let source_size = first.dimensions();
@@ -409,6 +413,16 @@ fn encode<F: RgbSource>(
         "GLM features",
     )?;
     let expected = product(&[count, features], "GLM patch output size")?;
+    if is_video {
+        reserve_video_buffer(VideoBuffer::OutputElements(expected))?;
+        if do_resize && (content_w, content_h) != (source_size.0 as usize, source_size.1 as usize) {
+            let resized_bytes = product(
+                &[frames.len().min(params.temporal), content_h, content_w, 3],
+                "GLM resized temporal group bytes",
+            )?;
+            reserve_video_buffer(VideoBuffer::ScratchBytes(resized_bytes))?;
+        }
+    }
     let refused =
         |error| TransformError::ReserveRefused(format!("cannot reserve GLM patch output: {error}"));
     if values.capacity() == 0 {
@@ -496,7 +510,7 @@ fn preprocess_video_frames<F: RgbSource>(
         .ok_or(TransformError::EmptyBatch)?
         .dimensions();
     let mut values = Vec::new();
-    let patches = encode(frames, frames.len(), params, pixels, &mut values)?;
+    let patches = encode(frames, frames.len(), params, pixels, &mut values, true)?;
     let fps = clip.sample_fps;
     if !fps.is_finite() || fps <= 0.0 {
         return Err(shape(format!("GLM video fps must be positive, got {fps}")));
@@ -702,6 +716,7 @@ impl VisionPreProcessor for Glm53FlashProcessor {
                 params,
                 &self.pixels,
                 &mut values,
+                false,
             )?;
             grids.extend([
                 patches.grid.0 as i64,
@@ -1006,6 +1021,24 @@ mod tests {
         assert_eq!(explicit.max_pixels, 50_000 * ppt);
     }
 
+    /// A clip's floor follows the checkpoint's video token key and leaves
+    /// the ceiling alone; a floor above the ceiling is refused.
+    #[test]
+    fn video_floor_follows_the_checkpoint_video_token_key() {
+        let ppt = 2 * 28 * 28;
+        let mut explicit = video_config();
+        explicit
+            .extra
+            .insert("min_video_tokens".into(), serde_json::json!(64));
+        let params = Params::from_config(&explicit, true).unwrap();
+        assert_eq!(params.min_pixels, 64 * ppt);
+        assert_eq!(params.max_pixels, MAX_VIDEO_TOKENS * ppt);
+
+        let above = serde_json::json!(MAX_VIDEO_TOKENS + 1);
+        explicit.extra.insert("min_video_tokens".into(), above);
+        assert!(Params::from_config(&explicit, true).is_err());
+    }
+
     #[test]
     fn geometry_matches_reference_edge_cases() {
         let params = Params::from_config(&config(MAX_VIDEO_TOKENS), true).unwrap();
@@ -1174,7 +1207,7 @@ mod tests {
                     })
                     .collect();
                 let mut values = vec![0xAA];
-                encode(&clip, count, params, &pixels, &mut values).unwrap();
+                encode(&clip, count, params, &pixels, &mut values, true).unwrap();
 
                 let (patch, merged) = (params.patch, params.merge * params.patch);
                 let mut expected = vec![0xAA];

@@ -11,7 +11,10 @@
 
 use std::collections::BTreeSet;
 
-use smg::observability::{metrics::Metrics, metrics_server::start_metrics_server};
+use smg::observability::{
+    metrics::{metrics_labels, Metrics},
+    metrics_server::start_metrics_server,
+};
 use smg_worker::metrics::writers::{Metrics as WorkerMetrics, WorkerHandles};
 
 use crate::metrics::recorder;
@@ -53,6 +56,22 @@ async fn every_smg_family_has_help_text() {
     WorkerMetrics::record_worker_cb_transition(worker, "closed", "open");
     // A worker of its own: the lag histogram test counts the samples on the workers it names.
     WorkerMetrics::record_kv_event_lag("grpc://worker-help:50051", 0.004);
+    // A tenant of its own: tenant_token_metrics_test checks tenant-specific series on the shared recorder.
+    Metrics::record_tenant_tokens(
+        "tenant-help",
+        "model-help",
+        metrics_labels::ENDPOINT_CHAT,
+        10,
+        5,
+        Some(2),
+        None,
+    );
+    Metrics::record_tenant_usage_outcome(
+        "tenant-help",
+        "model-help",
+        metrics_labels::ENDPOINT_CHAT,
+        metrics_labels::USAGE_OUTCOME_REPORTED,
+    );
 
     let body = smg::server::http_client()
         .get(format!("http://{addr}/metrics"))

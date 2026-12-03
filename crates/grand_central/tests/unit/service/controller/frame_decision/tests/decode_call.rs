@@ -180,22 +180,57 @@ fn a_decode_call_answers_no_decode_then_the_decodes_emptied_then_none_dialed() {
     assert!(shed_of(&answer).is_some(), "{answer:?}");
 }
 
-/// The pair plan's document whose sides go by the least load, the best
-/// first, among the workers the health filter keeps.
-fn least_load_pair_plan() -> AppliedSpec {
-    let document = r#"{
-      "apiVersion": "smg.policy/v1",
-      "generation": 1,
-      "profiles": {
-        "side": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" }
-      },
-      "bindings": [
-        { "match": { "phase": ["prefill", "decode"] }, "plan": "pd-pair",
-          "profiles": { "prefill": "side", "decode": "side" } }
-      ]
-    }"#;
-    let document: PolicySpec = serde_json::from_str(document).expect("a document of this build");
-    staged(&document, &StageRegistry::builtin())
+/// A decode call's pick is counted where its issue is told, and its
+/// dispatch frame adds nothing. Two pairs' calls are decided and issued
+/// with no dispatch frame between them. The second reads the first one's
+/// decode a request heavier, and takes the other decode.
+///
+/// The first decode's dispatch frame then comes. Each of the two decodes
+/// holds one send, so a third pair's call takes the first again.
+///
+/// The first decode reports an empty queue and the second one token in
+/// its queue, under one snapshot sampled ahead of every call.
+#[test]
+fn a_decode_call_ahead_of_the_last_calls_dispatch_frame_takes_another_decode() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(least_load_pair_plan())
+        .expect("above the unbound start");
+    MemoryStore::set_term(&store, 1);
+    side_member(&store, &objects, "p0", Role::Prefill, None);
+    let decodes = ["d0", "d1"].map(|name| side_member(&store, &objects, name, Role::Decode, None));
+    let reports = [("p0", 0), ("d0", 0), ("d1", 1)].map(|(name, queued)| {
+        (
+            format!("http://{name}:8000"),
+            one_rank_load(queued, 0.1, 10.0),
+        )
+    });
+    let loads = LoadSnapshot::from_loads_for_test(reports.into_iter().collect());
+    // The word to the engine of a frame applied to a lease, and a session's
+    // hand at the files: no decider is at work here, so the hand applies
+    // the frame.
+    lifecycle::tells(&store, &objects);
+    let hand = Hand::new(GATEWAY);
+    // Every call stands behind the snapshot's sample: no report ends a
+    // send.
+    let now = Instant::now() + Duration::from_millis(10);
+    // The `n`th pair's decode call behind its prefill's dispatch: the
+    // pair's lease and the decode the call takes.
+    let called = |n: u8| -> (Lease, WorkerId) {
+        let (_, pair) = held_pair_at(&store, &objects, (n, 0), now);
+        let frame = at_call(n, pair.id, WireModes::NONE, None);
+        let (decision, issued) = leased_call_reading(&store, &objects, frame, now, &loads);
+        issued.expect("a pick's issue");
+        (pair, pairs_of(&decision).first().expect("a pick").1)
+    };
+    let (first, decode) = called(1);
+    assert_eq!(decode, decodes[0]);
+    // No dispatch frame came: the first pair's decode has not been sent.
+    assert_eq!(called(2).1, decodes[1]);
+    let frame = sent(&first, proto::Side::Decode, 0);
+    lifecycle::dispatched(&store, &hand, &frame, now).expect("the frame reads");
+    assert_eq!(called(3).1, decodes[0], "the dispatch frame adds nothing");
 }
 
 /// A decode call's request is given the load monitor's snapshot as its
@@ -503,8 +538,8 @@ fn a_decode_calls_pick_under_a_world_that_lists_its_decode_is_issued_behind_the_
         assert_eq!(pairs_of(&decision), [(p, d)], "its one pair");
         // The row leaves around the holder while the decision holds its
         // world.
-        let row = store.row(d).expect("the row");
-        store.remove(d, row.revision).expect("removed");
+        let row = objects.read_row(d).expect("the row");
+        store.remove_handed(row).expect("removed");
         assert!(!store.lists(d), "the store lists it");
         assert!(world.lists(d), "the decision's world");
         assert_eq!(load_of(&objects, d), 0, "a chosen side books a count");

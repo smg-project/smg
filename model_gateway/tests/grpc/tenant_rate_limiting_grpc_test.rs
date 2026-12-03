@@ -397,14 +397,12 @@ async fn feature_disabled_is_a_no_op() {
 /// (`crates/tokenizer/src/mock.rs`) renders a minimal `role: content`
 /// template, so a `route_chat` mirror of this case would reach the reserve
 /// stage; the mechanics it would exercise are the ones Completion already
-/// proves. Harmony and PD dispatch are also not covered:
-/// Harmony needs a harmony-flavored model registered so `HarmonyDetector`
-/// routes into it, and PD needs a distinct prefill+decode worker pair --
-/// both larger harness investments than this suite carries for its other
-/// cases, and the underlying reserve/settle mechanics they'd exercise are
-/// identical to what's already proven above and in the pipeline's own
-/// `tests/rate_limit_reserve.rs` (which drives `RateLimitReserveStage` directly
-/// rather than through a real backend).
+/// proves. PD dispatch is also not covered: it needs a distinct
+/// prefill+decode worker pair -- a larger harness investment than this
+/// suite carries for its other cases, and the underlying reserve/settle
+/// mechanics it'd exercise are identical to what's already proven above
+/// and in the pipeline's own `tests/rate_limit_reserve.rs` (which drives
+/// `RateLimitReserveStage` directly rather than through a real backend).
 #[tokio::test]
 async fn completion_denial_reaches_the_client() {
     let grpc_port = start_mock_grpc_worker(4).await;

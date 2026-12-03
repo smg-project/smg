@@ -12,7 +12,7 @@
 
 use std::{ops::Deref, sync::Arc};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
 
 use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
@@ -33,8 +33,9 @@ use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
 /// where it asks the decode again and where it retries the request.
 ///
 /// Further facts add their fields: a host makes the record by
-/// [`Self::of_limit`] or [`Self::nothing`], since no literal of it builds
-/// outside this crate.
+/// [`Self::of_limit`] or [`Self::nothing`], and adds the request's caller
+/// by [`Self::of_caller`], since no literal of it builds outside this
+/// crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stated {
@@ -42,6 +43,12 @@ pub struct Stated {
     /// the limit: one answer's, whatever the request's count of samples or
     /// prompts. Zero states none.
     pub max_output_tokens: u32,
+    /// The request's priority band. A request of no class is in band zero.
+    pub priority: i32,
+    /// The fingerprint of the request's tenant, as the host's own check of
+    /// the caller resolved it: [`fingerprint`](crate::engine::fingerprint)
+    /// of the tenant's id. Zero states none.
+    pub tenant: u64,
 }
 
 impl Stated {
@@ -57,7 +64,36 @@ impl Stated {
     pub fn of_limit(limit: Option<u32>) -> Self {
         Self {
             max_output_tokens: limit.unwrap_or(0),
+            ..Self::default()
         }
+    }
+
+    /// The same record for a request of the tenant whose fingerprint is
+    /// `tenant` (zero: of none), in the priority band `priority`. A host
+    /// whose catalog says it states the two facts
+    /// ([`StageRegistry::stating_tenants`](crate::stages::StageRegistry::stating_tenants),
+    /// [`StageRegistry::stating_priorities`](crate::stages::StageRegistry::stating_priorities))
+    /// hands them on with its request
+    /// ([`PlaceRequest::tenant_hash`](crate::engine::PlaceRequest::tenant_hash),
+    /// [`PlaceRequest::priority`](crate::engine::PlaceRequest::priority)).
+    #[inline]
+    #[must_use]
+    pub fn of_caller(mut self, tenant: u64, priority: i32) -> Self {
+        self.tenant = tenant;
+        self.priority = priority;
+        self
+    }
+
+    /// The same record under the limit `limit`, where it is one: a route
+    /// that reads a request's limit apart from its caller states the two
+    /// together. `None` keeps the record's own limit.
+    #[inline]
+    #[must_use]
+    pub fn limited(mut self, limit: Option<u32>) -> Self {
+        if let Some(limit) = limit {
+            self.max_output_tokens = limit;
+        }
+        self
     }
 }
 
@@ -568,11 +604,15 @@ impl Placed {
 
     /// This answer's load guard, made ahead of its send: the worker is
     /// counted from now, under the key [`Self::guard`] counts under, and
-    /// the engine hears nothing yet. For a pair's decode, whose guard a
-    /// route makes at the selection and whose request goes out behind its
-    /// prefill. [`Self::sent`] says the send. A guard dropped unsent says
-    /// nothing: the answer's own drop lets its side go, which the engine
-    /// hears as a release.
+    /// the engine hears nothing of the guard. For a pair's decode, whose
+    /// guard a route makes at the selection and whose request goes out
+    /// behind its prefill. [`Self::sent`] says the send.
+    ///
+    /// The engine's counts of sends hold a decode issued with its prefill
+    /// from that issue. A guard dropped unsent says nothing: the answer's
+    /// own drop lets its side go, which the engine hears as a release. Its
+    /// counts of sends keep such a decode until its worker's next report
+    /// or the count's time limit.
     #[inline]
     pub fn ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
@@ -805,7 +845,21 @@ impl ByEngine {
             return (None, ahead);
         }
         let asked = ask(side, self.stated, &ahead);
-        let Some(worker) = asked.filter(|worker| !ahead.counts(worker)) else {
+        self.moved(held, asked, ahead)
+    }
+
+    /// Where a decode call took `taken`: the answer the request moves to,
+    /// which takes this answer's side, and `ahead` moved onto that worker.
+    /// The first decode stands, with `ahead` as it came, where the call
+    /// took no worker and where it took the one `ahead` counts.
+    #[inline(always)]
+    fn moved(
+        &self,
+        mut held: MutexGuard<'_, Option<Box<PlacementSide>>>,
+        taken: Option<Arc<dyn Worker>>,
+        ahead: WorkerLoadGuard,
+    ) -> (Option<Placed>, WorkerLoadGuard) {
+        let Some(worker) = taken.filter(|worker| !ahead.counts(worker)) else {
             return (None, ahead);
         };
         let Some(side) = held.take() else {
@@ -820,6 +874,38 @@ impl ByEngine {
         let routing_key = self.routing_key.as_deref();
         let moved = Placed::by_side(worker, side, routing_key, self.stated);
         (Some(moved), guard)
+    }
+
+    /// The first half of a decode asked of a controller, out of line as
+    /// [`Self::decode_again`] is. The side is held while `ask` makes the
+    /// call's frame, and what `ask` answers leaves with the lock let go.
+    /// A side that a guard took already was sent, and a decode that does
+    /// not stand chosen is owed no call: `ask` is handed neither.
+    #[cfg(feature = "follower")]
+    #[inline(never)]
+    fn decode_asked<F>(&self, ask: impl FnOnce(&PlacementSide, Stated) -> F) -> Option<F> {
+        let held = self.side.lock();
+        let side = held.as_deref().filter(|side| side.decode_chosen())?;
+        Some(ask(side, self.stated))
+    }
+
+    /// The second half, out of line: [`Self::decode_again`] with no test
+    /// of whether the decode stands chosen. Behind a first half it stands
+    /// chosen for nobody, and the side's own second half reads the call's
+    /// turn.
+    #[cfg(feature = "follower")]
+    #[inline(never)]
+    fn decode_placed(
+        &self,
+        ahead: WorkerLoadGuard,
+        place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
+    ) -> (Option<Placed>, WorkerLoadGuard) {
+        let mut held = self.side.lock();
+        let Some(side) = held.as_mut() else {
+            return (None, ahead);
+        };
+        let taken = place(side, self.stated, &ahead);
+        self.moved(held, taken, ahead)
     }
 }
 
@@ -838,6 +924,7 @@ impl Placed {
     ///
     /// The answer's side stays locked while `ask` runs: `ask` must not call
     /// back into this answer.
+    #[must_use = "the moved answer keeps the decode's side, and the guard counts the request"]
     #[inline]
     pub fn decode_again(
         &self,
@@ -847,6 +934,72 @@ impl Placed {
         match &self.engine {
             None => (None, ahead),
             Some(first) => first.decode_again(ahead, ask),
+        }
+    }
+
+    /// The first half of [`Self::decode_again`] for a host that runs under
+    /// a controller, where this answer is the pair's decode:
+    /// [`Self::decode_placed`] is the second, and the host waits between
+    /// the two. `ask` is handed the answer's side of the pair and what the
+    /// request stated at the first decision. It states the request again
+    /// and answers the future of the side's first half
+    /// ([`PlacementSide::decode_asked`]), which holds no lock and borrows
+    /// nothing of the side.
+    ///
+    /// Answers what `ask` answered. `None`, with `ask` not called, where no
+    /// call is owed: an answer of the host's own pick, which pays the test
+    /// of its one empty word; a side a guard took, which was sent; and a
+    /// decode that does not stand chosen, which the engine booked with its
+    /// prefill. The first decode then stands, and no second half is made.
+    ///
+    /// The answer's side is locked for the time of `ask` alone: no lock of
+    /// the answer crosses the host's wait. `ask` must not call back into
+    /// this answer.
+    ///
+    /// A future dropped unawaited leaves the call's turn taken: the decode
+    /// stands chosen for nobody, and its send then says nothing of it.
+    #[cfg(feature = "follower")]
+    #[must_use = "the first half's future is awaited, and the second half takes its answer"]
+    #[inline]
+    pub fn decode_asked<F>(&self, ask: impl FnOnce(&PlacementSide, Stated) -> F) -> Option<F> {
+        self.engine.as_ref()?.decode_asked(ask)
+    }
+
+    /// The second half of [`Self::decode_again`] for a host that runs
+    /// under a controller: called once, behind the future of the first
+    /// ([`Self::decode_asked`]). `place` is handed the answer's side, what
+    /// the request stated at the first decision and `ahead`. It states the
+    /// request again, over its lists as they stand now, places the decode
+    /// by the answer the host waited for
+    /// ([`PlacementSide::decode_placed`]), and answers the worker that
+    /// half took, or `None` where it took none.
+    ///
+    /// Answers as [`Self::decode_again`] does: the decode the request
+    /// moved to, with `ahead` moved onto that worker; or none and `ahead`
+    /// as it came where the first decode stands, which is where the half
+    /// took no worker and where it took the one `ahead` counts. Whether
+    /// the decode stands chosen is not asked here: behind a first half it
+    /// stands chosen for nobody, and the side's own second half reads the
+    /// call's turn.
+    ///
+    /// `place` is not called for a side a guard took across the wait,
+    /// whose send ended the call, nor for an answer of the host's own
+    /// pick. The asked answer then falls with `place`, and what it issued
+    /// is released by name.
+    ///
+    /// The answer's side is locked for the time of `place` alone. `place`
+    /// must not call back into this answer.
+    #[cfg(feature = "follower")]
+    #[must_use = "the moved answer keeps the decode's side, and the guard counts the request"]
+    #[inline]
+    pub fn decode_placed(
+        &self,
+        ahead: WorkerLoadGuard,
+        place: impl FnOnce(&mut PlacementSide, Stated, &WorkerLoadGuard) -> Option<Arc<dyn Worker>>,
+    ) -> (Option<Self>, WorkerLoadGuard) {
+        match &self.engine {
+            None => (None, ahead),
+            Some(first) => first.decode_placed(ahead, place),
         }
     }
 

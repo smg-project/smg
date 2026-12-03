@@ -131,9 +131,8 @@ use crate::{
 /// which says the word ([`RoutingSettings::policy_document_in`]). The
 /// encode mode of many routers also leaves them out where the controller's
 /// check refuses the document of both families, whatever it refuses: a main
-/// prefix ring the view carries no block for and a main policy setting the
-/// build does not run are two such. The mode's own document is checked
-/// where it is applied.
+/// prefix ring the view carries no block for is one such. The mode's own
+/// document is checked where it is applied.
 /// Under the sticky override a gateway of many routers leaves a family out
 /// the same way in every mode, where the override places the main policy
 /// or a side of the pair: the controller's check refuses the document of
@@ -437,6 +436,8 @@ pub enum PolicySettings {
         /// The KV usage of one worker past which affinity is given up.
         overload_token_usage_threshold: f32,
         /// The decay of an overlap score by the worker's waiting prefill.
+        /// The document carries it under the tree index alone: the
+        /// classic hash index reads no decay.
         overlap_decay: f32,
         /// The temperature of the pick. Zero takes the best candidate.
         selection_temperature: f32,
@@ -672,6 +673,21 @@ pub struct LeftOut {
     /// passed over for equal refusals share one record. `None` where the
     /// settings passed no such plan over, as under a supplied document.
     pub refusal: Option<RoutingSettingsError>,
+}
+
+/// A record as one line for a person: its families by the names a document
+/// spells their plans with, then the settings' refusal in parentheses where
+/// the record holds one. A host that decides reads [`LeftOut::plans`] and
+/// [`LeftOut::refusal`], not this text.
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plans: Vec<&str> = self.plans.iter().map(|plan| plan.name()).collect();
+        let plans = plans.join(", ");
+        match &self.refusal {
+            Some(refusal) => write!(f, "{plans} ({refusal})"),
+            None => f.write_str(&plans),
+        }
+    }
 }
 
 /// The families of requests, each by the narrowest plan that binds it, in

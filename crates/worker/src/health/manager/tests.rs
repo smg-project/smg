@@ -3917,3 +3917,273 @@ async fn the_loop_turns_at_once_for_a_due_worker_beside_a_free_slot() {
     };
     assert!(probed.is_ok(), "the worker left out was not probed");
 }
+
+/// A `WorkerJobs` with a line as the job queue's: a removal waits there for
+/// a slot, first come first served, and is recorded once it has one; so does
+/// a label refresh where `refresh_waits` is set. It starts with no slot.
+struct GatedJobs {
+    slots: tokio::sync::Semaphore,
+    refresh_waits: AtomicBool,
+    asked: AtomicUsize,
+    removed: parking_lot::Mutex<Vec<String>>,
+    refreshed: parking_lot::Mutex<Vec<String>>,
+}
+
+impl Default for GatedJobs {
+    fn default() -> Self {
+        Self {
+            slots: tokio::sync::Semaphore::new(0),
+            refresh_waits: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
+            removed: parking_lot::Mutex::new(Vec::new()),
+            refreshed: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl GatedJobs {
+    /// Waits in the line for a slot and keeps it.
+    async fn slot(&self) {
+        self.slots
+            .acquire()
+            .await
+            .expect("the line is never closed")
+            .forget();
+    }
+
+    /// Gives every hand-over a slot from now on.
+    fn open(&self) {
+        self.slots.add_permits(1 << 16);
+    }
+}
+
+#[async_trait]
+impl WorkerJobs for GatedJobs {
+    async fn refresh_worker_labels(
+        &self,
+        url: String,
+        _asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        if self.refresh_waits.load(Ordering::SeqCst) {
+            self.slot().await;
+        }
+        self.refreshed.lock().push(url);
+        Ok(true)
+    }
+
+    async fn add_worker(
+        &self,
+        _spec: WorkerSpec,
+        _mode: WorkerRegistrationMode,
+        _asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn remove_workers_at(
+        &self,
+        url: String,
+        _guards: Vec<(WorkerId, u64)>,
+        _asker: WorkerJobAsker,
+    ) -> Result<(), String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.slot().await;
+        self.removed.lock().push(url);
+        Ok(())
+    }
+
+    fn job_in_flight(&self, _url: &str) -> bool {
+        false
+    }
+}
+
+/// A job queue with no free slot does not hold the loop: a worker registered
+/// behind a removal the queue did not take is probed, the removal waits its turn
+/// and is handed over once the queue takes it, and the shutdown ends.
+#[tokio::test]
+async fn a_removal_the_queue_has_no_slot_for_waits_its_turn_and_holds_no_probe() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let serving = Arc::new(AtomicBool::new(true));
+    let failing_hits = Arc::new(AtomicUsize::new(0));
+    let late_hits = Arc::new(AtomicUsize::new(0));
+    let failing_url = start_health_stub(failing, failing_hits).await;
+    let late_url = start_health_stub(serving, late_hits.clone()).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let jobs = Arc::new(GatedJobs::default());
+    let mut manager = WorkerManager::maybe_start(
+        registry.clone(),
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone() as Arc<dyn WorkerJobs>),
+        true,
+        false,
+    )
+    .expect("health checks on: the manager runs");
+
+    let failed = probed_worker_with(&failing_url, ConnectionMode::Http, 1, 1);
+    failed.set_status(WorkerStatus::Ready);
+    registry.register(failed.clone()).unwrap();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        "the failing worker's removal was not asked of the queue",
+        || jobs.asked.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+
+    registry
+        .register(probed_worker_with(&late_url, ConnectionMode::Http, 1, 1))
+        .unwrap();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        "a worker registered behind a removal without a slot was not probed",
+        || late_hits.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+    assert!(
+        jobs.removed.lock().is_empty(),
+        "the queue took no removal yet"
+    );
+
+    jobs.open();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        "the waiting removal was not handed over once the queue took it",
+        || !jobs.removed.lock().is_empty(),
+    )
+    .await;
+    assert!(
+        jobs.removed
+            .lock()
+            .iter()
+            .all(|url| url == failed.base_url()),
+        "every removal names the failed worker's address"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+        .await
+        .expect("the shutdown ends while nothing waits");
+}
+
+/// The shutdown ends while the queue has no slot for a removal: the loop
+/// that owes it hears the shutdown. The removal that waited is not lost: the
+/// queue takes it once it has a slot.
+#[tokio::test]
+async fn the_shutdown_ends_while_the_queue_has_no_slot_for_a_removal() {
+    let failing_url = start_health_stub(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let jobs = Arc::new(GatedJobs::default());
+    let mut manager = WorkerManager::maybe_start(
+        registry.clone(),
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone() as Arc<dyn WorkerJobs>),
+        true,
+        false,
+    )
+    .expect("health checks on: the manager runs");
+
+    let failed = probed_worker_with(&failing_url, ConnectionMode::Http, 1, 1);
+    failed.set_status(WorkerStatus::Ready);
+    let failed_url = failed.base_url().to_string();
+    registry.register(failed).unwrap();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        "the failing worker's removal was not asked of the queue",
+        || jobs.asked.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+        .await
+        .expect("the shutdown ends while the queue has no slot");
+    assert!(jobs.removed.lock().is_empty(), "the queue took no removal");
+
+    jobs.open();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        "the removal that waited at the end of the loop was not handed over",
+        || !jobs.removed.lock().is_empty(),
+    )
+    .await;
+    assert_eq!(
+        *jobs.removed.lock(),
+        [failed_url],
+        "one removal, of the failed worker"
+    );
+}
+
+/// A hand-over that finds no slot keeps its place in the line: the wrapper
+/// answers its caller at once, the queue is asked each once, and as slots
+/// free it takes the removal and the label refresh in the order they came.
+/// One that still waits when the loop ends is waited out.
+#[tokio::test]
+async fn a_hand_over_without_a_slot_keeps_its_place_in_the_line() {
+    let jobs = Arc::new(GatedJobs::default());
+    jobs.refresh_waits.store(true, Ordering::SeqCst);
+    let wrapper = LoopJobs::new(jobs.clone() as Arc<dyn WorkerJobs>);
+
+    wrapper
+        .remove_workers_at(
+            "http://first:8000".to_string(),
+            Vec::new(),
+            WorkerJobAsker::Health,
+        )
+        .await
+        .expect("a removal that waits is no error");
+    assert_eq!(
+        wrapper
+            .refresh_worker_labels("http://second:8000".to_string(), WorkerJobAsker::Health)
+            .await,
+        Ok(true)
+    );
+    wrapper
+        .remove_workers_at(
+            "http://third:8000".to_string(),
+            Vec::new(),
+            WorkerJobAsker::Health,
+        )
+        .await
+        .expect("a removal that waits is no error");
+    assert_eq!(jobs.asked.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        wrapper.waiting.lock().len(),
+        3,
+        "all three wait in the line"
+    );
+    assert!(jobs.removed.lock().is_empty());
+    assert!(jobs.refreshed.lock().is_empty());
+
+    jobs.slots.add_permits(1);
+    wrapper.next_handed().await;
+    assert_eq!(*jobs.removed.lock(), ["http://first:8000"]);
+    assert!(jobs.refreshed.lock().is_empty(), "the refresh came second");
+
+    jobs.slots.add_permits(1);
+    wrapper.next_handed().await;
+    assert_eq!(*jobs.refreshed.lock(), ["http://second:8000"]);
+    assert_eq!(jobs.removed.lock().len(), 1, "the third still waits");
+
+    wrapper.wait_out();
+    assert!(
+        wrapper.waiting.lock().is_empty(),
+        "the task took what waited"
+    );
+    jobs.slots.add_permits(1);
+    for _ in 0..64 {
+        if jobs.removed.lock().len() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *jobs.removed.lock(),
+        ["http://first:8000", "http://third:8000"]
+    );
+    assert_eq!(
+        jobs.asked.load(Ordering::SeqCst),
+        2,
+        "each removal was asked once"
+    );
+}

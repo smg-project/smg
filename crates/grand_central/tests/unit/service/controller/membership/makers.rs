@@ -7,7 +7,7 @@ use super::*;
 
 #[test]
 fn a_row_keeps_the_maker_its_registration_gave_it() {
-    let (store, door) = door();
+    let (_, door) = door();
     // A control call's row says no maker on the wire.
     let by_hand = row_of(
         &door
@@ -15,7 +15,10 @@ fn a_row_keeps_the_maker_its_registration_gave_it() {
             .expect("registered"),
     );
     assert_eq!(by_hand.maker, None);
-    let held = store.row(WorkerId(by_hand.id)).expect("the row");
+    let held = door
+        .objects
+        .read_row(WorkerId(by_hand.id))
+        .expect("the row");
     assert_eq!(held.maker, Registrant::Control);
     // A provider's registration makes the row its own, and the answer
     // shows whose it is.
@@ -52,7 +55,7 @@ fn a_row_keeps_the_maker_its_registration_gave_it() {
     );
     assert_ne!(again.id, made.id);
     assert_eq!(again.maker, shown);
-    let held = store.row(WorkerId(again.id)).expect("the row");
+    let held = door.objects.read_row(WorkerId(again.id)).expect("the row");
     assert_eq!(held.maker, maker);
 }
 
@@ -126,7 +129,7 @@ fn a_caller_that_did_not_make_a_row_changes_nothing_of_it() {
     );
     // Nothing was written, and the maker's own call goes through.
     assert_eq!(store.epoch(), epoch);
-    let held = store.row(WorkerId(made.id)).expect("the row");
+    let held = door.objects.read_row(WorkerId(made.id)).expect("the row");
     assert_eq!(held.revision, made.revision);
     door.relabel(&operator(), &maker, TERM, &patch)
         .expect("the maker patches its row");
@@ -227,7 +230,7 @@ fn a_provider_acting_as_maker_takes_only_its_own_guarded_row() {
     hosted
         .found_one(&maker, URL, &|_| found_facts())
         .expect("found");
-    let made = store.by_key(URL).expect("the found row");
+    let made = door.objects.read_row_under(URL).expect("the found row");
     let other = "grpc://10.0.0.6:8000";
     door.register(&operator(), under(TERM), &ask(spec(other), Mode::Add))
         .expect("registered");
@@ -244,7 +247,7 @@ fn a_provider_acting_as_maker_takes_only_its_own_guarded_row() {
     // own under another key, which is told so.
     let by = Remover::Registrant(&maker);
     let seen = standing(&made);
-    let control = store.by_key(other).expect("the control row");
+    let control = door.objects.read_row_under(other).expect("the control row");
     denied(hosted.gone(by, other, standing(&control)), "a control call");
     denied(
         hosted.gone(Remover::Registrant(&found("pods/b")), URL, seen),
@@ -279,19 +282,19 @@ fn a_provider_acting_as_maker_takes_only_its_own_guarded_row() {
         hosted.gone(by, URL, seen),
         Ok(MembershipWriteOutcome::Removed(made.id))
     );
-    assert!(store.row(made.id).is_none());
+    assert!(door.objects.read_row(made.id).is_none());
     assert_eq!(store.epoch(), epoch + 1);
     // The old guard still names the previous row at this URL.
     hosted
         .found_one(&found("pods/c"), URL, &|_| found_facts())
         .expect("found again");
-    let again = store.by_key(URL).expect("the new row");
+    let again = door.objects.read_row_under(URL).expect("the new row");
     assert_ne!(again.id, made.id);
     assert_eq!(
         hosted.gone(by, URL, seen),
         Err(MembershipWriteRefused::Moved)
     );
-    assert_eq!(store.by_key(URL), Some(again));
+    assert_eq!(door.objects.read_row_under(URL), Some(again));
 }
 
 #[test]

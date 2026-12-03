@@ -4798,7 +4798,7 @@ const SEARCHED_ALLOWED_REFERENCES: usize = 16;
 /// are left, one by one for the last of them, as a search for each reference
 /// would compare them. The walk ends with the last reference found, so a
 /// list with no function reference reads no declared name.
-fn first_undeclared_function<'a>(
+pub(crate) fn first_undeclared_function<'a>(
     allowed: &'a [ToolReference],
     mut declared: impl Iterator<Item = &'a str>,
 ) -> Option<&'a str> {
@@ -4862,21 +4862,21 @@ fn bare_function_names<'a>(
 
 #[cfg(test)]
 thread_local! {
-    /// The declared names this thread read to check an allowed list: the work
-    /// a unit test counts, with the harness running each test on a thread of
-    /// its own.
+    /// The declared names this thread read to check a tool choice, in this
+    /// file and in `chat.rs`: the work a unit test counts, with the harness
+    /// running each test on a thread of its own.
     static DECLARED_NAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts one declared name read on this thread.
 #[cfg(test)]
-fn count_declared_name_read() {
+pub(crate) fn count_declared_name_read() {
     DECLARED_NAMES_READ.with(|count| count.set(count.get() + 1));
 }
 
 /// The declared names this thread read so far.
 #[cfg(test)]
-fn declared_names_read() -> u64 {
+pub(crate) fn declared_names_read() -> u64 {
     DECLARED_NAMES_READ.with(std::cell::Cell::get)
 }
 

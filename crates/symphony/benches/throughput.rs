@@ -499,6 +499,23 @@ fn setup(c: &mut Criterion) {
             });
         }
     }
+    // GPT-OSS has one anchor, and a continued prompt ends past it, in the open message behind
+    // its header: the setup must not read the turns before the anchor there either.
+    let continued = format!(
+        "<|start|>assistant<|channel|>final<|message|>{}",
+        &prose()[..256]
+    );
+    for kilobytes in [8_usize, 32, 128] {
+        let mut turns = String::from("<|start|>user<|message|>");
+        while turns.len() < kilobytes << 10 {
+            turns.push_str(&prose());
+        }
+        let prompt = format!("{turns}<|end|>{continued}");
+        let name = format!("gpt_oss_continued_{kilobytes}k");
+        group.bench_with_input(BenchmarkId::new("engine", name), &prompt, |b, prompt| {
+            b.iter(|| black_box(engine(Table::GptOss, prompt, &tools)));
+        });
+    }
     group.finish();
 }
 

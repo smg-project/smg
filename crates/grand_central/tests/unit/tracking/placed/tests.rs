@@ -136,3 +136,22 @@ fn an_answer_that_states_keeps_no_side() {
     let plain = Placed::stating(worker(1), None, Stated::nothing());
     assert!(!plain.owed_behind_prefill());
 }
+
+/// What a request states of its caller rides with its limit: each call
+/// writes its own words and keeps the other's, in either order. A limit
+/// left out leaves the record as it came.
+#[test]
+fn a_callers_facts_ride_with_the_limit_a_request_states() {
+    let caller = Stated::nothing().of_caller(7, -1);
+    assert_eq!(
+        (caller.tenant, caller.priority, caller.max_output_tokens),
+        (7, -1, 0)
+    );
+    let both = caller.limited(Some(64));
+    assert_eq!(
+        (both.tenant, both.priority, both.max_output_tokens),
+        (7, -1, 64)
+    );
+    assert_eq!(both.limited(None), both);
+    assert_eq!(Stated::of_limit(Some(64)).of_caller(7, -1), both);
+}

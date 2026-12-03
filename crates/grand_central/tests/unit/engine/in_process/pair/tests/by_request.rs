@@ -1,0 +1,201 @@
+//! The cases of a host's pair under a document whose pair bindings ask a
+//! fact of the request. The pair's first decision runs under the binding
+//! its request takes: by the engine's entry for a whole decision, by the
+//! guard's, and by the pair's draws. The decode a guard asks again runs the
+//! one decode profile the model's pair bindings name. A pair's rows rest
+//! by the word of the binding its request takes.
+
+use super::*;
+use crate::document::spec::Bounds;
+
+/// The fewest token ids of a prompt the document's first binding takes.
+const LONG: u32 = 4_096;
+
+/// The place of the decode profile among the document's three, which
+/// stand in the order of their names: `decode`, `long`, `prefill`.
+const DECODE: u16 = 0;
+
+/// The place of the prefill profile of the first binding, `long`.
+const LONG_PREFILL: u16 = 1;
+
+/// The place of the prefill profile of the second binding, `prefill`.
+const PREFILL: u16 = 2;
+
+/// No standing veto of the host on either list.
+const UNMASKED: [[&[u32]; 2]; 2] = [[&[], &[]], [&[], &[]]];
+
+/// A host of `prefills` and `decodes` workers under the pair presets
+/// `prefill` and `decode`, stated by two bindings. A prompt of [`LONG`]
+/// token ids or more pairs under the prefill profile `long`, a copy of the
+/// preset's, and every other request under `prefill`. Both bindings name
+/// the one decode profile.
+fn by_size(prefill: &str, decode: &str, prefills: usize, decodes: usize) -> Host {
+    let mut document = PolicySpec::pair_presets(prefill, decode).expect("the pair presets");
+    let long = document.profiles["prefill"].clone();
+    document.profiles.insert("long".to_owned(), long);
+    let mut first = document.bindings[0].clone();
+    first.matcher.prompt_tokens = Some(Bounds {
+        min: Some(LONG),
+        max: None,
+    });
+    first
+        .profiles
+        .insert("prefill".to_owned(), "long".to_owned());
+    document.bindings.insert(0, first);
+    host_of(document, prefills, decodes)
+}
+
+/// The host's request of `tokens` token ids for a pair over its lists,
+/// every pair open, its decode sent `later` or with its prefill.
+fn sized<'a>(host: &'a Host, classes: &'a PartnerClasses, tokens: u32, later: bool) -> Asks<'a> {
+    let mut stated = host.asks(classes, later);
+    stated.0.facts = RequestFacts {
+        prompt_tokens: tokens,
+        ..facts()
+    };
+    stated
+}
+
+/// The place of the profile that ran a decision's pick, as its trace
+/// names it.
+fn ran(decision: &Decision) -> u16 {
+    decision.pick().expect("a pick").trace.profile
+}
+
+/// A host's pair is decided under the binding its request takes, by the
+/// engine's entry for a whole decision: the pick's trace names that
+/// binding's prefill profile, and the pair names a worker of each list.
+#[test]
+fn a_hosts_pair_is_decided_under_the_binding_its_request_takes() {
+    let host = by_size("round_robin", "round_robin", 2, 2);
+    let classes = every(2, 2);
+    for (tokens, prefill) in [
+        (LONG, LONG_PREFILL),
+        (u32::MAX, LONG_PREFILL),
+        (LONG - 1, PREFILL),
+        (0, PREFILL),
+    ] {
+        let asks = sized(&host, &classes, tokens, false);
+        let outcome = leased(&host, &asks, Instant::now());
+        assert_eq!(ran(&outcome.decision), prefill, "{tokens} token ids");
+        let (prefill, decode) = host.picked(&outcome.decision);
+        assert!(prefill < 2 && decode < 2, "{tokens} token ids");
+    }
+}
+
+/// The decode a guard asks again behind its prefill asks no fact of the
+/// request its call makes. Whichever binding the first decision ran under,
+/// and whichever the call's request would take, the call runs the model's
+/// one decode profile: its trace names that profile, and its pick keeps
+/// the prefill the guard holds and the decode that prefill was paired with.
+#[test]
+fn the_guards_decode_call_runs_the_one_decode_profile_whatever_its_request_states() {
+    let host = by_size("round_robin", "round_robin", 1, 2);
+    let classes = every(1, 2);
+    for (first, again, prefill) in [(LONG, 9, LONG_PREFILL), (9, LONG, PREFILL)] {
+        let (asks, now) = (sized(&host, &classes, first, true), Instant::now());
+        let guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now);
+        let mut guard = guard.expect("a decision");
+        assert_eq!(ran(guard.decision()), prefill, "{first} token ids");
+        let held = host.picked(guard.decision());
+        guard.dispatched(now);
+
+        let asks = sized(&host, &classes, again, true);
+        let called = *guard.decide_decode_under(&asks, now).expect("a decision");
+        assert!(!guard.decode_chosen(), "the call picked");
+        assert_eq!(ran(&called), DECODE, "{first} then {again} token ids");
+        assert_eq!(host.picked(&called), held, "{first} then {again} token ids");
+    }
+}
+
+/// A pair whose two sides pick of two is decided by its draws under a
+/// match too, by the two profiles of the binding its request takes. Each
+/// seed's pair writes two records a side, its trace names that binding's
+/// prefill profile, and its answer is the one the whole pass gives the same
+/// request.
+#[test]
+fn a_hosts_pair_under_a_match_is_decided_by_its_draws() {
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let host = by_size("power_of_two", "power_of_two", 8, 8);
+    let every_prefill: Vec<u32> = (0..8).collect();
+    for (tokens, prefill) in [(LONG, LONG_PREFILL), (LONG - 1, PREFILL)] {
+        for seed in 0..32 {
+            let stated = RequestFacts {
+                seed,
+                prompt_tokens: tokens,
+                ..facts()
+            };
+            let decide = |places: [Option<&[u32]>; 2]| {
+                let free = Constraints::default();
+                host.decide_stated(&OPEN, (stated, None), free, places, UNMASKED)
+            };
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let drawn = decide([None, None]);
+            assert_eq!(
+                RECORDS_WRITTEN.with(Cell::get),
+                4,
+                "{tokens} token ids, seed {seed}: the pair is decided by its draws"
+            );
+            assert_eq!(ran(&drawn), prefill, "{tokens} token ids, seed {seed}");
+            // A host that holds the request to every place of its prefill
+            // list narrows nothing, and its pair is decided whole.
+            let whole = decide([Some(&every_prefill[..]), None]);
+            assert_eq!(
+                format!("{drawn:?}"),
+                format!("{whole:?}"),
+                "{tokens} token ids, seed {seed}"
+            );
+        }
+    }
+}
+
+/// A pair's rows rest by the word of the binding its request takes. The
+/// document's first binding scores its prefills by their load, and its
+/// second runs the round-robin profile on both sides. A short prompt's
+/// pair is the second's: it is written with no read of a worker object,
+/// and each seed's pick names, target for target, the workers the same
+/// pair names under that binding alone. A long prompt's pair is the
+/// first's, whose stages score: it reads every worker object.
+#[test]
+fn a_pair_under_a_match_rests_by_the_binding_its_request_takes() {
+    let pair = |prefill| PolicySpec::pair_presets(prefill, "round_robin").expect("the presets");
+    let mut sized = pair("round_robin");
+    let scored = pair("least_load").profiles["prefill"].clone();
+    sized.profiles.insert("long".to_owned(), scored);
+    let mut first = sized.bindings[0].clone();
+    first.matcher.prompt_tokens = Some(Bounds {
+        min: Some(LONG),
+        max: None,
+    });
+    first
+        .profiles
+        .insert("prefill".to_owned(), "long".to_owned());
+    sized.bindings.insert(0, first);
+    let documents = [pair("round_robin"), sized.clone(), sized];
+    let hosts = documents.map(|document| host_of(document, 4, 4));
+    // What a worker object alone knows: a request in flight a side.
+    for host in &hosts {
+        host.prefills[1].increment_load();
+        host.decodes[2].increment_load();
+    }
+    let [alone, rests, scores] = &hosts;
+    for seed in 0..32 {
+        let said = |host: &Host, tokens: u32| {
+            let stated = RequestFacts {
+                seed,
+                prompt_tokens: tokens,
+                ..facts()
+            };
+            let free = Constraints::default();
+            let decision = host.decide_stated(&OPEN, (stated, None), free, [None, None], UNMASKED);
+            let pick = decision.pick().expect("a pair is picked");
+            (format!("{:?}", pick.targets), binding_rest::counts_read())
+        };
+        let short = said(rests, LONG - 1);
+        assert_eq!(short, said(alone, LONG - 1), "seed {seed}");
+        assert_eq!(short.1, [0, 0], "seed {seed}: no object is read");
+        let long = said(scores, LONG);
+        assert_eq!(long.1, [1, 1], "seed {seed}: its stages score");
+    }
+}

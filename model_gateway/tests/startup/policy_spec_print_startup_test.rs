@@ -163,10 +163,10 @@ fn a_setting_no_document_says_is_one_sentence_on_stderr_and_a_failing_exit() {
     );
 }
 
-/// The uncached credit beside a hash index is the one flag set whose
-/// document the controller does not run yet.
+/// The uncached credit beside a hash index prints its document, and this
+/// gateway's check takes it: no word on stderr, and a passing exit.
 #[test]
-fn a_document_this_build_does_not_run_prints_with_the_controllers_word() {
+fn the_uncached_credit_beside_a_hash_index_prints_its_document() {
     let answer = print(&[
         "--cache-index",
         "hash",
@@ -175,17 +175,13 @@ fn a_document_this_build_does_not_run_prints_with_the_controllers_word() {
         "--balance-uncached-credit",
     ])
     .expect("the binary runs");
-    assert_eq!(answer.status.code(), Some(1));
+    assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
+    assert_eq!(text(&answer.stderr), "");
     let document: PolicySpec =
         serde_yaml::from_slice(&answer.stdout).expect("stdout is the document");
     assert_ne!(
         document,
         PolicySpec::preset("cache_aware").expect("a preset")
-    );
-    let stderr = text(&answer.stderr);
-    assert!(
-        is_one_sentence_headed(&stderr, "profiles.cache_aware.score[1].prefix-affinity: "),
-        "{stderr}"
     );
 }
 

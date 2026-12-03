@@ -9,16 +9,21 @@
 //! thresholds its own load monitor judges overload by, and each card with
 //! the host's own names for its model. A door reads the row
 //! that stands off it ([`mod@read`]).
+//!
+//! A host that follows a controller is told every row, also one that
+//! names another gateway as the one that dials it. Its watcher tells the
+//! holder the host's own gateway ([`Objects::follow_as`]). The holder then
+//! keeps its entry of such a row, which is the row's record, and puts no
+//! object of it in the registry. So no list of the host holds a worker
+//! the host cannot dial.
 
-#[cfg(feature = "in-process")]
-use std::sync::atomic::AtomicU64;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
-            AtomicBool, AtomicU32,
+            AtomicBool, AtomicU32, AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
         Arc,
@@ -30,7 +35,7 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
-    health::overload::OverloadThresholds,
+    health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
     identity::basic::{BasicWorker, Worker},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
@@ -46,7 +51,7 @@ use super::object::runtime;
 #[cfg(feature = "in-process")]
 use super::reach::{ListReach, Reach};
 use super::{
-    found::{as_built, engine_of},
+    found::{as_built, engine_of, untold_engine_id},
     kv_tables::KvTables,
     membership_writer::RowRevision,
     object::{
@@ -68,7 +73,7 @@ use crate::{
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
-    store::{MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
+    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerRow},
     tracking::HostCount,
 };
 
@@ -137,6 +142,11 @@ struct Held {
     /// status copy and a standby's kept instant still go by the object's
     /// id, in two lookups. Hashed as the store's table of rows is: a
     /// lease's booking reads it ([`Objects::count_of`]).
+    ///
+    /// The entry of a row its host does not dial stands alone
+    /// ([`Objects::put_beside`]). Its id is the one the registry reserved
+    /// for the row's URL, and the registry holds no object under it. The
+    /// object in the entry is the row's record, as every entry's is.
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     /// An object's row, by the object's id in the registry.
     rows: HashMap<ObjectId, Laid>,
@@ -246,6 +256,11 @@ fn place_of(object: &Arc<dyn Worker>) -> usize {
 
 /// A replica's worker objects: for every row of the membership store that
 /// stands one object in the registry, and none beside.
+///
+/// One row is held apart: a row that names another gateway, on a host
+/// whose watcher told the holder its own. The holder keeps that row's
+/// entry, and the registry holds no object of it. Its id
+/// ([`Self::object`]) is the one the registry reserved for the row's URL.
 ///
 /// Every writer of a row writes through the holder: a door's write call,
 /// a standby's applier, a watcher's, and a restore. Each builds the
@@ -381,8 +396,16 @@ pub struct Objects<G> {
     /// dials over HTTP takes its client from, where the host handed them
     /// ([`Self::with_http_clients`]).
     http_clients: Option<Arc<WorkerHttpClientCache>>,
+    /// The host's own breaker settings, which every object is built with,
+    /// where the host handed them ([`Self::with_circuit_breaker`]).
+    breaker: Option<CircuitBreakerConfig>,
     /// Whether the object of a host-local row is built with its checks off.
     host_local_unchecked: bool,
+    /// The gateway this host is at the controller it follows, as that
+    /// controller keys it ([`Self::follow_as`]). Zero while no watcher
+    /// told one, which names no gateway of a controller: every row is then
+    /// one the host dials. Read where a row is put ([`Self::put_beside`]).
+    own_gateway: AtomicU64,
     /// The host's own names for models, an alias to its model, where the
     /// host handed them ([`Self::with_model_aliases`]). A card built from
     /// a row carries the ones that name its model.
@@ -508,7 +531,9 @@ impl<G: Generation> Objects<G> {
             found: None,
             found_clients: None,
             http_clients: None,
+            breaker: None,
             host_local_unchecked: false,
+            own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
             model_aliases: HashMap::new(),
             overload_defaults: None,
             defaults_on: AtomicBool::new(true),
@@ -517,6 +542,39 @@ impl<G: Generation> Objects<G> {
             leaving: AtomicU32::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
+        }
+    }
+
+    /// Tell the holder which gateway its host is at the controller it
+    /// follows: `own`, as that controller keys it. From here on a row that
+    /// names another gateway as the one that dials it is put as an entry
+    /// alone ([`Self::put_beside`]). The host's registry gets no object of
+    /// a worker the host cannot dial, and no list of the host holds one.
+    /// A row every gateway reaches, and one that names `own`, is put as
+    /// before.
+    ///
+    /// A watcher tells it ahead of each stream it opens on a link, from
+    /// the subject the link's welcome echoes. A holder that was told none
+    /// puts an object for every row. That is a gateway with no
+    /// controller, a controller's own holder, and a host whose watch
+    /// opens on a bare client. An entry stands as it was put until its
+    /// row is put again: a host's gateway is one for its process's life.
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host's watcher tells it")
+    )]
+    pub(crate) fn follow_as(&self, own: GatewayId) {
+        self.own_gateway.store(own.0, Release);
+    }
+
+    /// Whether this host dials a row that states `from`. While no watcher
+    /// told the holder a gateway, it dials every row. Behind that word it
+    /// dials a row every gateway reaches, and one that names the gateway
+    /// told.
+    fn dials_row(&self, from: Reachability) -> bool {
+        match (from, self.own_gateway.load(Acquire)) {
+            (Reachability::Any, _) => true,
+            (Reachability::Gateway(only), own) => own == GatewayId::LOCAL.0 || own == only.0,
         }
     }
 
@@ -616,6 +674,25 @@ impl<G: Generation> Objects<G> {
     #[must_use]
     pub fn with_http_clients(mut self, clients: Arc<WorkerHttpClientCache>) -> Self {
         self.http_clients = Some(clients);
+        self
+    }
+
+    /// Build each object with `settings`, the host's own breaker settings:
+    /// so a worker of another's list is held back, and tried again, where
+    /// a worker the host registers is. A row states no breaker settings of
+    /// its own, so every object takes these.
+    ///
+    /// A host that hands none builds its objects on the worker crate's
+    /// default: five failures in a row open a breaker for 30 seconds, each
+    /// within 60 seconds of the one before, and two successes in a row
+    /// close it. The stock controller hands none.
+    ///
+    /// An object takes the settings at its build. One laid in a standing
+    /// object's place is built with the same settings, so it keeps that
+    /// object's breaker: its count of failures and its open window.
+    #[must_use]
+    pub fn with_circuit_breaker(mut self, settings: CircuitBreakerConfig) -> Self {
+        self.breaker = Some(settings);
         self
     }
 
@@ -764,7 +841,8 @@ impl<G: Generation> Objects<G> {
 
     /// The row the object under `object` stands for, with the revision it
     /// was built from; `None` for an id the holder laid no object under, or
-    /// one whose object ended.
+    /// one whose object ended. The id reserved for a row its host does not
+    /// dial answers that row.
     pub fn standing(&self, object: &ObjectId) -> Option<RowRevision> {
         let held = self.held.read();
         held.rows.get(object).map(|laid| laid.remainder.standing)
@@ -837,7 +915,9 @@ impl<G: Generation> Objects<G> {
         self.held.read().by_object.get(&place_of(object)).copied()
     }
 
-    /// The registry's id of the object that stands for `row`.
+    /// The registry's id of the object that stands for `row`. For a row
+    /// its host does not dial it is the id the registry reserved for the
+    /// row's URL: no object stands under it.
     pub fn object(&self, row: WorkerId) -> Option<ObjectId> {
         let held = self.held.read();
         held.objects.get(&row).map(|(id, _)| id.clone())
@@ -1019,6 +1099,7 @@ impl<G: Generation> Objects<G> {
             return;
         };
         let Some(object) = self.registry.get(&id) else {
+            self.copy_status_alone(store, row, &id);
             return;
         };
         let write = |object: &Arc<dyn Worker>| {
@@ -1040,6 +1121,37 @@ impl<G: Generation> Objects<G> {
         {
             self.date_status(&id, revision, dating);
         }
+    }
+
+    /// [`Self::copy_status`] for an entry that stands alone
+    /// ([`Self::put_alone`]): the registry holds no object under `id`, so
+    /// no write of it takes the told status. The entry's object is the
+    /// row's record, and a status written on that object would publish
+    /// its worker's series. So the entry takes an object built again from
+    /// its row in the status the table holds, where that is another than
+    /// its own. Nothing is registered, and nothing is told.
+    fn copy_status_alone(&self, store: &MemoryStore, row: WorkerId, id: &ObjectId) {
+        let standing = { self.held.read().rows.get(id).cloned() };
+        let Some(standing) = standing else {
+            return;
+        };
+        let at = standing.remainder.standing;
+        let Some(told) = store.told_status(at.row, at.revision) else {
+            return;
+        };
+        if status(told) == standing.object.status() {
+            return;
+        }
+        let mut read = standing.remainder.row(standing.object.as_ref());
+        read.status = told;
+        let object = self.build_again(&read);
+        let laid = Laid {
+            count: host_count::of(&object),
+            since: Arc::new(Since::new(object.status(), Instant::now())),
+            object,
+            ..standing
+        };
+        self.held.write().replace(row, Some((id.clone(), laid)));
     }
 
     /// Date the status of the object under `id`, behind a status write of
@@ -1075,13 +1187,35 @@ impl<G: Generation> Objects<G> {
         self.registry.apply_if_revision(id, revision, date);
     }
 
-    /// Drop the object held for the row `id`, where one is.
+    /// Drop the object held for the row `id`, where one is. An entry that
+    /// stands alone ([`Self::put_beside`]) leaves with the id the registry
+    /// reserved for its URL: no worker ever stood under it.
+    ///
+    /// Only a reservation that names the entry's own id is released.
+    /// Where another writer took the entry's object out, the registry
+    /// forgot the id of its URL with it. The id the URL names then is one
+    /// a put reserved ahead of this end, and that put's object goes under
+    /// it.
     fn end(&self, id: WorkerId) {
         let Some(held) = self.object(id) else {
             return;
         };
         // The registry first: the entry stands while its event is sent.
-        self.registry.remove(&held);
+        if self.registry.remove(&held).is_none() {
+            // The URL is copied out: nothing is taken under the entries' lock.
+            let url = {
+                let entries = self.held.read();
+                let laid = entries.rows.get(&held);
+                laid.map(|laid| laid.object.url().to_owned())
+            };
+            let own = |url: &String| {
+                let reserved = self.registry.get_id_by_url_or_reservation(url);
+                reserved.as_ref() == Some(&held)
+            };
+            if let Some(url) = url.filter(own) {
+                self.registry.release_reservation(&url);
+            }
+        }
         self.held.write().leave(id);
     }
 
@@ -1095,8 +1229,11 @@ impl<G: Generation> Objects<G> {
     /// row's facts and revision to be the ones its object states
     /// ([`Self::stands`]), so nothing a generation's lists, pair classes or
     /// encode columns are derived from moves here, and the registry is not
-    /// written. The object stays, and its count with it.
+    /// written. The object stays, and its count with it. An entry that
+    /// stands alone states no rank and takes no lane here either
+    /// ([`Self::put_alone`]).
     fn restate(&self, row: &WorkerRow) {
+        let dialed = self.dials_row(row.facts.reachable_from);
         let held = &mut *self.held.write();
         let standing = held.objects.get(&row.id);
         let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
@@ -1108,7 +1245,9 @@ impl<G: Generation> Objects<G> {
             ..standing
         };
         held.replace(row.id, Some((id, laid)));
-        held.state(row);
+        if dialed {
+            held.state(row);
+        }
     }
 
     /// Build the object of `row` for a lay that writes no row, where
@@ -1159,8 +1298,11 @@ impl<G: Generation> Objects<G> {
     ///
     /// Where the row states another id, or none, its writer's word stands.
     /// The object holds the row's id in a state of its own, with the mark
-    /// as it stands at the lay: its next probe that passes reads the
-    /// engine again, and the tell writes what that read finds.
+    /// as it stands at the lay. It is marked too where the standing object
+    /// holds an id no row states ([`untold_engine_id`]): that id leaves
+    /// with the object, and no tell would write it. A marked object's next
+    /// probe that passes reads the engine again, and the tell writes what
+    /// that read finds.
     fn build_in_place(&self, row: &WorkerRow) -> Arc<dyn Worker> {
         let standing = self.object_of(row.id);
         let standing = standing
@@ -1174,7 +1316,10 @@ impl<G: Generation> Objects<G> {
         if object.kv_engine_id() == in_force {
             object.share_kv_engine_state(standing);
         } else {
-            object.set_kv_engine_id_confirmed(standing.kv_engine_id_confirmed());
+            // An id in force that no row states leaves with the standing
+            // object: the engine is read again for it.
+            let owed = !standing.kv_engine_id_confirmed() || untold_engine_id(standing).is_some();
+            object.set_kv_engine_id_confirmed(!owed);
         }
         Arc::new(object)
     }
@@ -1207,6 +1352,11 @@ impl<G: Generation> Objects<G> {
             if !external(&row.facts.engine_kind) && self.defaults_on.load(Relaxed) {
                 worker = worker.overload_defaults(defaults);
             }
+        }
+        // The host's own breaker settings, where it handed them: a row
+        // states none of its own.
+        if let Some(settings) = &self.breaker {
+            worker = worker.circuit_breaker_config(settings.clone());
         }
         // The registry's signal sender: the object says its connect signal
         // and each move of its liveness veto to the collector's loop.
@@ -1254,6 +1404,9 @@ impl<G: Generation> Objects<G> {
     /// object ends, and the last stands until a later row of the cut takes
     /// its address.
     ///
+    /// A row its host does not dial is put as its entry alone, and the
+    /// registry is written nothing ([`Self::put_alone`]).
+    ///
     /// The entry keeps the handle of the object's count beside it
     /// ([`host_count::of`]). An object laid in another's place counts on a
     /// running state of its own until the registry's write hands it the
@@ -1285,6 +1438,11 @@ impl<G: Generation> Objects<G> {
         if let Some(other) = self.standing(&id).filter(others) {
             self.end(other.row);
             id = self.registry.reserve_id_for_url(&row.facts.key);
+        }
+        // A row this host does not dial stands as its entry alone.
+        if !self.dials_row(row.facts.reachable_from) {
+            self.put_alone(row, object, beside);
+            return;
         }
         // The row's own object under another URL leaves first too.
         if self.object(row.id).is_some_and(|own| own != id) {
@@ -1345,6 +1503,43 @@ impl<G: Generation> Objects<G> {
             // state it took there: the entry answers its own count.
             self.held.write().replace(row.id, Some((id, laid)));
         }
+    }
+
+    /// [`Self::put_beside`] for a row its host does not dial, by the
+    /// gateway a watcher told the holder ([`Self::follow_as`]): the entry
+    /// alone. The registry is written no object, so no list of the host
+    /// holds the worker and no event of the registry tells it.
+    ///
+    /// What stands for the row leaves first, its object in the registry
+    /// with it. A row that turned away from this host takes its worker out
+    /// of the host's lists here. An object another writer left under the
+    /// URL leaves too, where a lay would take its place: the row states
+    /// who dials the address.
+    ///
+    /// The entry then stands under the id the registry reserves for the
+    /// row's URL, with `object` as the row's record. The row before a
+    /// later change is read back from it, as from every entry, so the
+    /// store takes that change. A row that turns to this host is put in
+    /// the entry's place, and its object registered under that id.
+    ///
+    /// The entry states no rank and takes no lane in the KV tables
+    /// ([`Held::state`]): its engine sends this host no batch. Its object
+    /// is never dialed, bound or probed. A build starts none of the three,
+    /// and what does (a route, a health loop, a load monitor) finds its
+    /// workers in the registry.
+    fn put_alone(&self, row: &WorkerRow, object: Arc<dyn Worker>, beside: RowRemainder) {
+        self.end(row.id);
+        let mut id = self.registry.reserve_id_for_url(&row.facts.key);
+        if self.registry.remove(&id).is_some() {
+            id = self.registry.reserve_id_for_url(&row.facts.key);
+        }
+        let laid = Laid {
+            remainder: Arc::new(beside),
+            count: host_count::of(&object),
+            since: Arc::new(Since::new(object.status(), Instant::now())),
+            object,
+        };
+        self.held.write().replace(row.id, Some((id, laid)));
     }
 
     /// Release the overload verdict `laid` took over from `standing`, the

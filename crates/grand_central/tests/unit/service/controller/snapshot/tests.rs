@@ -341,6 +341,7 @@ fn a_requests_fields_are_read_in_the_contracts_order() {
         models: vec![String::new()],
         plain_identifiers: true,
         limit: 0,
+        session_keys: Vec::new(),
     };
     let refused = asked(request.clone()).expect_err("refused");
     assert_eq!(refused.message(), "slices: 11 names no slice");
@@ -494,7 +495,7 @@ fn rows_past_a_pages_bytes_are_left_out_and_said() {
         let wide = format!("grpc://{n}.{}:8000", "u".repeat(PAGE_BYTES / 2));
         laid(&objects, &store, &wide, "model-a");
     }
-    let cut = store.checkpoint();
+    let cut = objects.checkpoint(&store);
     let (page, truncated) = rows(&cut.rows, &ROWS, Instant::now());
     assert_eq!((page.len(), truncated), (1, true));
     assert!(page[0].url.starts_with("grpc://0."));
@@ -563,7 +564,7 @@ fn the_rows_read_for_one_call_are_the_cuts_rows() {
     for (n, model) in models.into_iter().enumerate() {
         laid(&objects, &store, &url(n), model);
     }
-    let cut = store.checkpoint();
+    let cut = objects.checkpoint(&store);
     let filters = [
         Vec::new(),
         vec!["model-b".to_owned()],
@@ -948,7 +949,7 @@ fn a_snapshots_rows_are_the_previous_wire_rows() {
     ] {
         laid(&objects, &store, key, model);
     }
-    let cut = Arc::new(store.checkpoint());
+    let cut = Arc::new(objects.checkpoint(&store));
     let now = Instant::now() + Duration::from_secs(1);
     for models in [Vec::new(), vec!["a".to_owned()], vec!["none".to_owned()]] {
         for limit in [0, 1, 2, 3, usize::MAX] {

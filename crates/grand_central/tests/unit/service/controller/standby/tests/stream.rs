@@ -755,7 +755,7 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
 #[tokio::test]
 async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
     a_page_and_one(&leader.0);
@@ -790,9 +790,10 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
     assert_eq!(standby.follower.place(), leader.1.head());
-    assert_eq!(held(&own.0), held(&leader.0));
-    // The holder the replica decides over counts an object a row.
-    assert_eq!(standby.shared.objects.len(), own.0.all_rows().1.len());
+    assert_eq!(held_by(&standby.follower), held(&leader.0));
+    // The holder the replica decides over counts an object for each
+    // row its leader holds.
+    assert_eq!(standby.shared.objects.len(), leader.0.all_rows().1.len());
     let lag = standby.shared.sync(Instant::now()).map(|(age, _)| age);
     assert!(lag.is_some(), "a restore is a frame applied");
     // One stream and no other call: the snapshot rode it. The leader's
@@ -812,7 +813,7 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
     };
 
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     let leader = led();
     let leading = door(&leader);
     leading
@@ -837,7 +838,7 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
-    assert_eq!(held(&own.0), held(&leader.0));
+    assert_eq!(held_by(&standby.follower), held(&leader.0));
     let following = &standby.shared.generations;
     assert_eq!(
         spec_document(following.document(0).expect("held")),
@@ -853,13 +854,13 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     };
 
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     // The standby follows a leader's first writes.
     let leader = led();
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    let before = held(&own.0);
+    let before = held_by(&standby.follower);
     // The leader moves on and takes a document. Its snapshot is two parts,
     // and the first states its generation, as a leader's first part does.
     a_page_and_one(&leader.0);
@@ -944,7 +945,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
         let why = ended.why.unwrap_or_default();
         assert!(why.contains(said), "{what}: {why}");
         assert_eq!(standby.follower.place(), place, "{what}");
-        assert_eq!(held(&own.0), before, "{what}");
+        assert_eq!(held_by(&standby.follower), before, "{what}");
         // The first part stated a generation: none of it is held.
         assert_eq!(following.standing_sent(), None, "{what}");
     }
@@ -964,7 +965,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
-    assert_eq!(held(&own.0), held(&leader.0));
+    assert_eq!(held_by(&standby.follower), held(&leader.0));
     assert_eq!(
         spec_document(following.document(0).expect("held")),
         spec_document(leading.document(0).expect("held"))
@@ -979,7 +980,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
 #[tokio::test]
 async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     // The standby follows a leader's first writes, and the leader moves
     // on: its snapshot is two parts, and the first two events its log
     // holds past the standby's place are ones that land there.
@@ -987,7 +988,7 @@ async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    let before = held(&own.0);
+    let before = held_by(&standby.follower);
     a_page_and_one(&leader.0);
     let parts = snapshot(&leader, now);
     assert_eq!(parts.len(), 2);
@@ -1073,7 +1074,7 @@ async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path
         assert_eq!((ended.next, ended.applied), (Next::Wait, landed), "{what}");
         assert_eq!(ended.why.as_deref(), Some(said), "{what}");
         assert_eq!(standby.follower.place(), place, "{what}");
-        assert_eq!(held(&own.0), before, "{what}");
+        assert_eq!(held_by(&standby.follower), before, "{what}");
     }
 }
 
@@ -1362,14 +1363,14 @@ async fn a_restore_ends_the_ask_and_the_next_hello_names_the_place_restored() {
 #[tokio::test]
 async fn a_snapshot_the_log_does_not_follow_is_left_and_the_lease_read_again() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     // The standby followed a leader into term 9.
     let leader = led();
     leader.0.set_term(9);
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    let before = held(&own.0);
+    let before = held_by(&standby.follower);
     // A replica that still believes it leads term 1 restores it.
     let parts = snapshot(&led(), now);
     standing.send_replace(bed.holds("leader-1", 9));
@@ -1391,7 +1392,7 @@ async fn a_snapshot_the_log_does_not_follow_is_left_and_the_lease_read_again() {
         "{why}"
     );
     assert_eq!(standby.follower.place(), place);
-    assert_eq!(held(&own.0), before);
+    assert_eq!(held_by(&standby.follower), before);
 }
 
 #[tokio::test]

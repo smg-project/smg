@@ -2,15 +2,16 @@
 //! monitor's counts, the decide call's, the store's and the holder's count
 //! of the members outside a list (design 14 names the rest, which arrive
 //! with the scopes, the replication and the election), and the engine's
-//! family of the panics it held, as a gateway names it. They live on a
+//! family of the panics it held and the worker crate's count of health
+//! probes, each as a gateway names it. They live on a
 //! recorder of the controller's own, not the process global, so a gateway
 //! that embeds the controller keeps its recorder and two controllers in
 //! one test process keep theirs; the admin listener renders it in the
 //! Prometheus text form. The monitor's counts are read from the worker
-//! crate at each render, the decide call's from their atomics, the store's
-//! from the store and the members outside a list from the holder of the
-//! worker objects, so none carries a recorder handle and a decision writes
-//! no series.
+//! crate at each render, the probes' from the prober, the decide call's
+//! from their atomics, the store's from the store and the members outside
+//! a list from the holder of the worker objects, so none carries a
+//! recorder handle and a decision writes no series.
 
 use std::{
     sync::{
@@ -23,7 +24,11 @@ use std::{
 use metrics::{Counter, Gauge, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, PrometheusRecorder};
 use parking_lot::Mutex;
-use smg_worker::load::counts::{FailureTotals, PollTotals};
+use smg_worker::{
+    load::counts::{FailureTotals, PollTotals},
+    metrics_labels::{CB_FAILURE, CB_SUCCESS},
+    worker::WorkerType,
+};
 
 use super::{
     decision_slots::DecideStats,
@@ -99,7 +104,9 @@ pub const DECIDE_BUSY_TOTAL: &str = "smg_grand_central_decide_busy_total";
 /// of a replica under a shared lease has not landed yet. Its gateway
 /// decides such a request. `no_member` is a side issued on a worker that is no
 /// member of the store: neither the decision's world nor the store's own
-/// lookup lists it, and the side got no lease.
+/// lookup lists it, and the side got no lease. A request that a leader
+/// answers so while its list of workers is unproven is none of these: the
+/// `unspecified` reason of [`DECIDE_BUSY_TOTAL`] alone counts it.
 pub const DECIDE_NO_DECISION_TOTAL: &str = "smg_grand_central_decide_no_decision_total";
 /// Decide requests that carried more block hashes than their generation
 /// reads of them: decided over the first ones, the rest hashed for nothing.
@@ -158,6 +165,11 @@ pub const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_tot
 /// issue among them. A live decision's panic also counts as a request
 /// with no decision ([`DECIDE_NO_DECISION_TOTAL`], `fault`).
 pub const POLICY_FAULTS_TOTAL: &str = "smg_policy_faults_total";
+/// Health probes that completed, by `worker_type` and `result`: the worker
+/// crate's own series, under its name and its labels, as a gateway
+/// renders it. A replica counts the probes of the terms it leads. A pair
+/// of labels joins the render at its first probe, as it does on a gateway.
+pub(crate) const WORKER_HEALTH_CHECKS_TOTAL: &str = "smg_worker_health_checks_total";
 
 /// The controller's series and the handle that renders them.
 pub(crate) struct Metrics {
@@ -170,6 +182,10 @@ pub(crate) struct Metrics {
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
     loads: LoadCounters,
+    /// The health probes by worker type and result, in the order of
+    /// [`ProbeTotals`]. Each joins the recorder at its first count, so a
+    /// pair that never counted renders no series.
+    probes: [[OnceLock<Counter>; 2]; 4],
     decides: DecideCounters,
     /// The members outside a list: `engines`, then `zones`.
     outside: [Gauge; 2],
@@ -195,8 +211,9 @@ struct SpecSeries {
     rejected: Counter,
 }
 
-/// What the load monitor's polls did and how often an overload verdict of a
-/// worker changed: one read of the worker crate's counts, for a render.
+/// What the load monitor's polls did, how often an overload verdict of a
+/// worker changed and how the health probes ended: one read of the counts
+/// kept beside the worker objects, for a render.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LoadTotals {
     /// The monitor's polls, as its one read answers them.
@@ -204,6 +221,39 @@ pub(crate) struct LoadTotals {
     /// The overload verdicts that changed, as the monitor's registry counts
     /// its edges.
     pub(crate) overload_flips: u64,
+    /// The health probes that completed, as the prober counts them.
+    pub(crate) probes: ProbeTotals,
+}
+
+/// The health probes that completed on this replica, by the worker type of
+/// the object probed and by result: one read of the prober's count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProbeTotals {
+    /// In the order of [`Self::TYPES`], then failed and passed.
+    pub(crate) counts: [[u64; 2]; 4],
+}
+
+impl ProbeTotals {
+    /// The worker types, in the order of the counts.
+    pub(crate) const TYPES: [WorkerType; 4] = [
+        WorkerType::Regular,
+        WorkerType::Prefill,
+        WorkerType::Decode,
+        WorkerType::Encode,
+    ];
+    /// The `result` label of a failed probe and of a passed one, in the
+    /// order of the counts: the worker crate's own words.
+    const RESULTS: [&str; 2] = [CB_FAILURE, CB_SUCCESS];
+
+    /// The place of `worker_type` in the counts.
+    pub(crate) const fn slot(worker_type: WorkerType) -> usize {
+        match worker_type {
+            WorkerType::Regular => 0,
+            WorkerType::Prefill => 1,
+            WorkerType::Decode => 2,
+            WorkerType::Encode => 3,
+        }
+    }
 }
 
 /// The `reason` labels of a failed poll or read, in the order of
@@ -474,6 +524,7 @@ impl Metrics {
             lag,
             restores,
             loads,
+            probes: Default::default(),
             decides,
             outside,
             overload_flips,
@@ -540,6 +591,7 @@ impl Metrics {
             .set(sample.lag.map_or(0.0, |lag| lag.as_secs_f64()));
         self.restores.absolute(sample.restores);
         self.observe_loads(loads);
+        self.observe_probes(&loads.probes);
         if let Some(spec) = self.spec.get() {
             let counts = spec.generations.apply_counts();
             spec.generation.set(spec.generations.generation() as f64);
@@ -624,6 +676,43 @@ impl Metrics {
         loads.rows.absolute(polled.rows);
         loads.values_dropped.absolute(polled.values_dropped);
         self.overload_flips.absolute(totals.overload_flips);
+    }
+
+    /// Sets the health probes' counters from one read of the prober's
+    /// count. A counter joins the recorder at its first count: a worker
+    /// type and result that never counted render no series, as on a
+    /// gateway, whose series the worker crate writes at a probe.
+    fn observe_probes(&self, totals: &ProbeTotals) {
+        let types = self.probes.iter().zip(totals.counts);
+        for ((cells, counts), worker_type) in types.zip(ProbeTotals::TYPES) {
+            let results = cells.iter().zip(counts).zip(ProbeTotals::RESULTS);
+            for ((cell, count), result) in results {
+                if count > 0 {
+                    cell.get_or_init(|| self.probe_counter(worker_type, result))
+                        .absolute(count);
+                }
+            }
+        }
+    }
+
+    /// The counter of the probes of `worker_type` that ended in `result`,
+    /// registered under the worker crate's name, description and labels: a
+    /// case holds the three against that crate's own write.
+    fn probe_counter(&self, worker_type: WorkerType, result: &'static str) -> Counter {
+        self.recorder.describe_counter(
+            KeyName::from_const_str(WORKER_HEALTH_CHECKS_TOTAL),
+            None,
+            "Health check results by worker_type and result".into(),
+        );
+        let labels = vec![
+            Label::new("worker_type", worker_type.as_str()),
+            Label::new("result", result),
+        ];
+        let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+        self.recorder.register_counter(
+            &Key::from_parts(WORKER_HEALTH_CHECKS_TOTAL, labels),
+            &metadata,
+        )
     }
 
     /// Moves the state gauge: `1` on `now`, `0` on the others.

@@ -363,6 +363,10 @@ fn function_gemma() -> Box<dyn Parser> {
     ))
 }
 
+fn ergo() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Ergo.format(), Declared::default()))
+}
+
 fn forced() -> Box<dyn Parser> {
     Box::new(Engine::new(
         formats::forced(),
@@ -1127,6 +1131,12 @@ const FORMATS: &[Subject] = &[
         table: Some(Table::FunctionGemma),
     },
     Subject {
+        name: "ergo",
+        new: ergo,
+        outputs: ERGO_OUTPUTS,
+        table: Some(Table::Ergo),
+    },
+    Subject {
         name: "qwen3, its calls as a shape",
         new: qwen3_shaped,
         outputs: QWEN3_OUTPUTS,
@@ -1721,6 +1731,23 @@ const FUNCTION_GEMMA_OUTPUTS: &[&str] = &[
     "<start_function_call>call:get_weather{} trailing<end_function_call>",
     "<start_function_call>call:f{a:<esc",
     "Hello!",
+];
+
+/// The Ergo table: a thought and a call; an empty thought and two calls with nothing between;
+/// content and a call without its `arguments`; a thought and an answer; an answer alone; text
+/// after a call; the thought's closer with no opener; a call cut short; a thought the end cuts;
+/// and nothing. Each entry with a thought opens it itself.
+const ERGO_OUTPUTS: &[&str] = &[
+    "<ctrl1>Need the weather.<ctrl2><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4>",
+    "<ctrl1><ctrl2><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4><ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Rome\"}}<ctrl4>",
+    "Let me look.<ctrl3>{\"name\": \"get_time\"}<ctrl4>",
+    "<ctrl1>The user greets me.<ctrl2>Hello!",
+    "Hello!",
+    "<ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}<ctrl4>Done.",
+    "a plan<ctrl2>Sure.",
+    "<ctrl3>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+    "<ctrl1>The user gre",
+    "",
 ];
 
 /// The forced call's arguments alone, as the engine writes them under the gateway's schema for a
@@ -3031,6 +3058,7 @@ const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
         "function gemma",
         "<start_function_call>call:get_weather{}<end_function_call>",
     ),
+    ("ergo", "<ctrl3>{\"name\": \"get_weather\"}<ctrl4>"),
     ("olmo3", "<function_calls>get_weather()</function_calls>"),
     ("lfm2.5", "<|tool_call_start|>[get_weather()]<|tool_call_end|>"),
     ("mistral v13", "[TOOL_CALLS]get_weather[ARGS]{}"),
