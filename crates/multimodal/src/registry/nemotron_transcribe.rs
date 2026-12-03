@@ -31,7 +31,7 @@ pub(crate) mod transcription {
         Wording: verbatim, including fillers and repetitions. \
         Formatting: punctuation and capitalization. Output: transcript only.";
 
-    /// Nemotron-3.5-Transcribe: the instruction, then the audio, in the user
+    /// Nemotron-3.5-Transcribe: the audio and the instruction in the user
     /// turn, with thinking off; no system prompt and no continuation.
     pub(crate) struct NemotronTranscribe;
 

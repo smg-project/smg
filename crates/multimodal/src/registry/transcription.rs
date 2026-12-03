@@ -38,8 +38,9 @@ pub trait TranscriptionFamily: Send + Sync {
     /// Post-process raw model output into the transcript text.
     fn parse_transcript(&self, raw: &str) -> String;
 
-    /// The text placed ahead of the audio in the user turn, or `None` when
-    /// the turn holds the audio alone.
+    /// The text that goes with the audio in the user turn (the audio part
+    /// first; the family's template places the text ahead of the audio
+    /// anchor), or `None` when the turn holds the audio alone.
     fn instruction(&self) -> Option<&'static str> {
         None
     }

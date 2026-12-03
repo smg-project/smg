@@ -93,7 +93,7 @@ impl PipelineStage for TranscriptionPreparationStage {
 }
 
 /// Build the chat-shaped request for one audio file: an optional sanitized
-/// system prompt, the audio as a user turn (behind the family's instruction,
+/// system prompt, the audio as a user turn (ahead of the family's instruction,
 /// if it has one), the family's template flags, and — when a language is
 /// given — an assistant continuation that forces the transcript (via the
 /// generic `continue_final_message` prefill). Greedy, single-choice,
@@ -130,12 +130,16 @@ fn build_chat_request(
             format: audio_format(audio),
         },
     };
+    // The audio goes first: a template that takes one string a message gets
+    // the parts joined by a newline, and moves a leading audio anchor behind
+    // the text with one space, which is how the family's processor renders
+    // them; a text first would keep the newline.
     let parts = match family.instruction() {
         Some(text) => vec![
+            audio_part,
             ContentPart::Text {
                 text: text.to_string(),
             },
-            audio_part,
         ],
         None => vec![audio_part],
     };
