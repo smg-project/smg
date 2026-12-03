@@ -2269,21 +2269,43 @@ impl Table {
         })
     }
 
+    /// Whether a request of token ids holds no whole block: it carries one
+    /// hash, and its host counted fewer ids than one block holds. The size
+    /// is the one that hashed the prompt: the request's own where it states
+    /// one, else the view's ([`RequestFacts::block_size_or`]). The size a
+    /// host's index knows by then is not asked. Such a request's one hash
+    /// is of what it has, which is no block's hash. A request whose host
+    /// states no count of its ids is read as holding a block, and so is
+    /// one that carries a second hash, whatever count its host states.
+    fn under_one_block(&self, facts: &RequestFacts<'_>) -> bool {
+        facts.hash_kind == HashKind::Token
+            && facts.block_hashes.len() < 2
+            && facts.prompt_tokens != 0
+            && facts.prompt_tokens < facts.block_size_or(self.block)
+    }
+
     /// The request's keys of the record of sent prefixes into `keys`: one
-    /// a block ([`PrefixPredictor::fold_into`]). Under a hash index they
-    /// are one a boundary of the view the request reaches, the fold through
-    /// the boundary's last whole block ([`Self::depths`]), as a
+    /// a block ([`PrefixPredictor::fold_into`]). Under a tree index a
+    /// request of token ids that holds no whole block has no key
+    /// ([`Self::under_one_block`]): the classic policy's tree stores a
+    /// prompt's whole pages and none of a prompt under one page, and its
+    /// accounting keys a prompt's whole blocks. Under a hash index the
+    /// keys are one a boundary of the view the request reaches, the fold
+    /// through the boundary's last whole block ([`Self::depths`]), as a
     /// consistent-hash stage keys a prefix: the heads the classic policy
     /// keys its placement map by. A boundary counts in whole blocks, where
     /// the classic policy asks for its every token. A request of token ids
     /// reaches a boundary that holds a whole block where it carries a hash
     /// for each block under it. A request that carries fewer hashes than
     /// the first depth counts has no key, and neither has one hashed by
-    /// windows of its text, since such an index keys token ids: the record
-    /// names it nobody and takes no placement for it.
+    /// windows of its text, since such an index keys token ids. The record
+    /// names a request with no key nobody and takes no placement for it.
     fn fold_keys(&self, keys: &mut Vec<u64>, facts: &RequestFacts<'_>) {
         let hashes = facts.block_hashes;
         let Some(boundaries) = self.boundaries.as_deref() else {
+            if self.under_one_block(facts) {
+                return keys.clear();
+            }
             return PrefixPredictor::fold_into(keys, facts.namespace_seed, hashes);
         };
         // No key lies past the deepest boundary.

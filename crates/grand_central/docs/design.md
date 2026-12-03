@@ -1159,6 +1159,19 @@ For what it sent itself it keeps a record of its own: a hash table behind one lo
    of its phase that was asked alone and named its rows. One that was handed its column whole
    can write the model's record as the side can, and the side's column can read it.
 
+   Under a tree index the record keys nothing of a request of token ids that holds no whole block.
+   Such a request is named nobody and written for nobody.
+   Classic's tree stores a prompt's whole pages and none of a prompt under one page, and its accounting keys a prompt's whole blocks.
+   A block is counted by the size that hashed the prompt.
+   On a served controller that is the size the frame states, whatever size the controller itself holds of the model.
+
+   A second limit stands on a pair's side that its host lends no tree, as a served controller's is.
+   The record keys a prompt by the blocks its gateway hashed.
+   A gateway hashes by the size its workers registered, and by the configured page where they registered none.
+   Classic's tree reads the configured page alone, so the two answers part where the two sizes differ.
+   Under a registered size of 16 and a page of 64, a prompt of 48 tokens sent again stays on its pair here and goes by load in classic.
+   Under 64 and 16 it is the reverse.
+
 One more limit is in its reading of record A: it asks the index by at most the first 256 blocks of
 a prompt, where classic asks by every block. Two conversations alike in their first 4,096 tokens
 then tie. A local probe showed it (18 of 32 next turns kept, where classic kept every one); the

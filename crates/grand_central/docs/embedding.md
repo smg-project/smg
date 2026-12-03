@@ -428,6 +428,8 @@ The lists below take the rows in that order.
 - As a rule the record stands across a new spec. A new spec can start a model's record anew: one that states another `kind` for the model's index, or other `view.boundaries` under a `hash` index.
 - A standby starts with an empty record.
 - Under a `tree` index a text request can be recorded too, by the hashes of its windows. Under `hash` it is not recorded.
+- Under a `tree` index a request of token ids that holds no whole block is not recorded and is named none. A block is counted by the size the request was hashed by: on a controller, the size its frame states.
+- On a pair's side a controller keys a prompt by the blocks its gateway hashed, where the classic policy reads the configured page. Where the two sizes differ the two can answer apart. [The cache records](design.md#45-the-cache-records) has the limit.
 - Readers of the record wait for a writer. Under many callers that never pause, a fleet whose requests mostly grow decides slower than one that reads no record.
 - A host with a store of its own keeps a `tree` index's record with the crate's `PrefixPredictor`. It folds a request's keys once (`PrefixPredictor::fold_into`), reads by a shared reference, and writes with a tick of the host's clock.
 
