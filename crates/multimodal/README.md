@@ -146,15 +146,23 @@ The test run has two settings of its own (`SMG_REQUIRE_TURBOJPEG` and
 - `opencv-video` – the OpenCV video backend; it needs OpenCV's headers and libraries at
   build time.
 - `heif` – optional HEIF, HEIC and AVIF image decoding via `libheif-rs`
-  (`embedded-libheif` + `image`). `libheif` is compiled from vendored source (requires
-  `cmake`, a C++ compiler and `pkg-config`; no system `libheif-dev` needed), while codec
-  decoding uses system libraries detected at build time (on Debian/Ubuntu: `libde265-dev`
-  for HEIF/HEIC/HEVC and `libdav1d-dev` and/or `libaom-dev` for AVIF/AV1, with matching
-  runtime shared libraries on deployment hosts). If codec development libraries are absent
-  at build time, the crate still compiles and HEIF/HEIC/AVIF inputs return a typed error
-  at runtime. Enabling `heif` statically links vendored `libheif` (LGPL-3.0) and links
-  optional codec libraries such as `libde265` (LGPL-3.0); keep it off for pure Apache-2.0
-  builds.
+  (`embedded-libheif`). `libheif` is compiled from vendored source (requires `cmake`, a
+  C++ compiler (`g++` or `clang++`), and `pkg-config`; no system `libheif-dev` needed),
+  while codec decoding uses system libraries detected at build time. On Debian/Ubuntu:
+  - build time: `libde265-dev` (HEIF/HEIC/HEVC) and `libdav1d-dev` and/or `libaom-dev`
+    (AVIF/AV1)
+  - runtime (deployment hosts): matching shared libraries (`libde265-0`, `libdav1d7`
+    and/or `libaom3`, `libstdc++6`, plus any optional helper libraries detected by
+    `libheif`'s CMake at build time such as `libsharpyuv0` and `libjpeg8`)
+  If codec development libraries are absent at build time, the crate still compiles and
+  HEIF/HEIC/AVIF inputs return a typed error at runtime.
+  **Licensing:** `embedded-libheif` statically links vendored `libheif` (LGPL-3.0) and
+  enables CMake auto-detection for all known codecs (`WITH_X265=ON`, `WITH_X264=ON`,
+  `WITH_LIBDE265=ON`, `WITH_DAV1D=ON`, etc.), so the resulting binary's license depends on
+  which codec `-dev` packages are installed on the build host (for example, GPL-2.0 if
+  `libx265-dev` or `libx264-dev` are present, LGPL-3.0 for `libheif` and `libde265`). Keep
+  `heif` disabled (the default) for pure Apache-2.0 builds, and avoid installing GPL codec
+  `-dev` packages on build hosts when GPL linking is undesired.
 
 ## Testing
 

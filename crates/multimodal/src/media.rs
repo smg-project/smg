@@ -18,8 +18,6 @@ use image::{
     codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
     ImageDecoder as _,
 };
-#[cfg(feature = "heif")]
-use libheif_rs::integration::image::register_all_decoding_hooks;
 #[cfg(feature = "opencv-video")]
 use opencv::{
     core::{Mat, Vector},
@@ -1028,15 +1026,10 @@ impl MediaConnector {
 
     /// Validate and wrap encoded image bytes into an [`ImageFrame`] for lazy pixel decoding.
     ///
-    /// Standard image formats enabled on the `image` crate (PNG, JPEG, GIF, BMP, ICO, TIFF,
-    /// WebP, PNM, farbfeld, QOI, Radiance HDR, DDS, OpenEXR) are supported by default.
-    /// Enabling the optional `heif` Cargo feature adds HEIF, HEIC, and AVIF decoding via
-    /// `libheif-rs` (`embedded-libheif` + `image`), where `libheif` is compiled from vendored
-    /// source (LGPL-3.0) and codec decoding uses system libraries (`libde265-dev` for
-    /// HEIF/HEIC/HEVC and `libdav1d-dev` / `libaom-dev` for AVIF/AV1 at build time, with
-    /// matching runtime shared libraries on deployment hosts). Without the `heif` feature—or
-    /// if codec development libraries were absent at build time—HEIF/HEIC/AVIF inputs cleanly
-    /// return [`MediaConnectorError::Image`] instead of crashing.
+    /// Supports the `image` crate formats enabled by default, plus HEIF, HEIC, and AVIF when
+    /// built with the optional `heif` feature (see `crates/multimodal/README.md` for system
+    /// codec dependencies and licensing). Without `heif` or matching codec libraries, HEIF/HEIC/AVIF
+    /// inputs cleanly return [`MediaConnectorError::Image`].
     pub fn decode_image(
         bytes: Bytes,
         detail: ImageDetail,
@@ -5923,6 +5916,9 @@ fn skip_ppm_whitespace_and_comments(bytes: &[u8], pos: &mut usize) {
     }
 }
 
+#[cfg(feature = "heif")]
+mod heif;
+
 #[cfg(test)]
 mod tests;
 
@@ -5947,23 +5943,14 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 
 /// Registers optional image format decoding hooks with the `image` crate once per process.
 ///
-/// Under the optional `heif` feature (`libheif-rs` with `embedded-libheif` + `image`), this
-/// installs the HEIF, HEIC, and AVIF decoding hooks so [`open_image_reader`] can probe headers
-/// and decode those containers. Without `heif`, this is a no-op.
-///
-/// When `heif` is enabled, `libheif` is built from vendored source (LGPL-3.0; no system
-/// `libheif-dev` required), while codec decoding uses system libraries installed at build time
-/// (on Debian/Ubuntu: `libde265-dev` for HEIF/HEIC/HEVC and `libdav1d-dev` and/or `libaom-dev`
-/// for AVIF/AV1, with matching runtime shared libraries `libde265-0`, `libdav1d7`/`libaom3`,
-/// `libstdc++6`, plus any optional helper libraries detected by `libheif`'s CMake at build
-/// time such as `libsharpyuv0` and `libjpeg8`). If codec development libraries are absent at
-/// build time, compilation still succeeds and decoding HEIF/HEIC/AVIF returns
-/// [`MediaConnectorError::Image`] cleanly.
+/// Under the optional `heif` feature, installs HEIF, HEIC, and AVIF hooks backed by
+/// `libheif-rs` (see `crates/multimodal/README.md` for dependencies and licensing); otherwise
+/// a no-op.
 fn ensure_image_decoders_registered() {
     #[cfg(feature = "heif")]
     {
         static REGISTER_HEIF_DECODERS: Once = Once::new();
-        REGISTER_HEIF_DECODERS.call_once(register_all_decoding_hooks);
+        REGISTER_HEIF_DECODERS.call_once(heif::register_decoding_hooks);
     }
 }
 

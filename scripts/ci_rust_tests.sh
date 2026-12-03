@@ -34,13 +34,13 @@ set -euo pipefail
 # call) fails the caller's assignment instead of shrinking a shard silently.
 shopt -s inherit_errexit
 
-# shard | path filter | extra setup (comma-separated: golden, ffmpeg, turbojpeg, postgres, wasm-fixtures, policy-guest, policy-import) | test step timeout (minutes)
+# shard | path filter | extra setup (comma-separated: golden, ffmpeg, turbojpeg, heif, postgres, wasm-fixtures, policy-guest, policy-import) | test step timeout (minutes)
 SHARDS='
 gateway-unit rust-gateway    ffmpeg                 20
 gateway-integration rust-gateway -                 20
 bindings     rust-bindings   -                      20
 tokenizer    rust-tokenizer  -                      20
-multimodal   rust-multimodal golden,ffmpeg,turbojpeg 20
+multimodal   rust-multimodal golden,ffmpeg,turbojpeg,heif 20
 symphony     rust-symphony   -                      20
 agentic      rust-agentic    postgres,wasm-fixtures 20
 protocols    rust-protocols  -                      20
@@ -149,7 +149,8 @@ commands_of() {
             echo "-p llm-tokenizer"
             echo "-p llm-tokenizer --features tokenizers-v1" ;;
         multimodal)
-            echo "-p llm-multimodal" ;;
+            echo "-p llm-multimodal"
+            echo "-p llm-multimodal --lib --features heif :: media::tests::heif" ;;
         symphony)
             # Nothing else in the shard depends on the template crate, so its feature set here is exactly
             # its symphony feature: a second invocation of it alone would build and run the same units again.

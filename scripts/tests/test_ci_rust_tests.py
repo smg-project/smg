@@ -576,7 +576,7 @@ class ShardTableTests(unittest.TestCase):
                 {
                     "shard": "multimodal",
                     "filter": "rust-multimodal",
-                    "needs": "golden,ffmpeg,turbojpeg",
+                    "needs": "golden,ffmpeg,turbojpeg,heif",
                     "test_timeout": 20,
                 }
             ],
