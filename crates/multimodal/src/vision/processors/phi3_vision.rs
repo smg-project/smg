@@ -625,6 +625,8 @@ mod tests {
 
         let processor = Phi3VisionProcessor::from_preprocessor_config(&config);
         assert_eq!(processor.num_crops, 8);
+        assert_eq!(processor.mean, [0.5, 0.5, 0.5]);
+        assert_eq!(processor.std, [0.5, 0.5, 0.5]);
     }
 
     #[test]
