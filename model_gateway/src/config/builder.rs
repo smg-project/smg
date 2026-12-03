@@ -361,6 +361,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn disable_pd_admission(mut self, disabled: bool) -> Self {
+        self.config.disable_pd_admission = disabled;
+        self
+    }
+
     pub fn disable_load_monitoring(mut self, disabled: bool) -> Self {
         self.config.disable_load_monitoring = disabled;
         self

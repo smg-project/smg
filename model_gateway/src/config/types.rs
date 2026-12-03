@@ -343,6 +343,9 @@ pub struct RouterConfig {
     /// that report no running window.
     #[serde(default = "default_pd_admission_wait_secs")]
     pub pd_admission_wait_secs: u64,
+    /// Leave PD admission to the decode engine even when it reports a running window.
+    #[serde(default)]
+    pub disable_pd_admission: bool,
     /// Restore the conditional load-monitor poll gate: only poll worker groups
     /// when a load-aware routing policy, `engine_metrics`, or overload
     /// protection needs the data. Default `false` — the monitor polls every
@@ -2058,6 +2061,7 @@ impl Default for RouterConfig {
             worker_warmup_thin_ratio: default_worker_warmup_thin_ratio(),
             worker_warmup_divert_every: default_worker_warmup_divert_every(),
             pd_admission_wait_secs: default_pd_admission_wait_secs(),
+            disable_pd_admission: false,
             disable_load_monitoring: false,
             worker_overload_protection: default_worker_overload_protection(),
             worker_overload_waiting_requests: default_worker_overload_waiting_requests(),
