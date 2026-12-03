@@ -277,17 +277,17 @@ fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Optio
     }
     let string = move || match values {
         Values::Python => python_string(),
-        Values::Quoted => quoted_string(),
+        Values::Quoted | Values::QuotedStrings => quoted_string(),
         Values::Json => json_string(),
     };
     Some(match shape(schema, definitions, string)? {
         ("boolean", _) => match values {
-            Values::Python | Values::Quoted => words(&["True", "False"]),
+            Values::Python | Values::Quoted | Values::QuotedStrings => words(&["True", "False"]),
             Values::Json => words(&["true", "false"]),
         },
         ("null", _) => Grammar::ConstString(
             match values {
-                Values::Python | Values::Quoted => "None",
+                Values::Python | Values::Quoted | Values::QuotedStrings => "None",
                 Values::Json => "null",
             }
             .to_string(),
@@ -297,7 +297,7 @@ fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Optio
 }
 
 /// An `enum` value as the dialect quotes it: in either quote under Python, each with its own
-/// escaping; under the quoted dialect the double-quoted form is the option as written, since
+/// escaping; under the quoted dialects the double-quoted form is the option as written, since
 /// the reader keeps the text between double quotes as it stands and decodes no escape there
 /// (a backslash is a character of the option, wherever it stands), and it is offered only when
 /// the option holds no double quote, the single-quoted form (a Python literal, escapes decoded)
@@ -308,7 +308,7 @@ fn quoted(option: &str, values: Values) -> Vec<Grammar> {
             Grammar::ConstString(format!("\"{}\"", escape(option, '"'))),
             Grammar::ConstString(format!("'{}'", escape(option, '\''))),
         ],
-        Values::Quoted => {
+        Values::Quoted | Values::QuotedStrings => {
             let mut forms = Vec::with_capacity(2);
             if !option.contains('"') {
                 forms.push(Grammar::ConstString(format!("\"{option}\"")));
@@ -328,7 +328,7 @@ fn python_string() -> Grammar {
     Grammar::Regex(r#""([^"\\]|\\.)*"|'([^'\\]|\\.)*'"#.to_string())
 }
 
-/// A string under the quoted dialect: between double quotes any text but a double quote, as the
+/// A string under the quoted dialects: between double quotes any text but a double quote, as the
 /// reader takes it (no escape is decoded there, so none is written, and a backslash stands
 /// anywhere, right before the closing quote included); or a single-quoted Python string, which
 /// the reader decodes.
@@ -762,6 +762,35 @@ mod tests {
             );
             assert!(payload.contains(&pair), "{key}: {payload}");
         }
+    }
+
+    #[test]
+    fn the_quoted_strings_spelling_writes_a_value_as_the_quoted_one_does() {
+        // A string between double quotes as written, the other quote as Python's, and the
+        // words of a boolean and of null as Python's: what the template writes.
+        let root = value!({});
+        let definitions = Definitions::of(&root);
+        for schema in [
+            value!({"type": "string"}),
+            value!({"enum": ["C:\\tmp", "say \"hi\""]}),
+            value!({"type": "boolean"}),
+            value!({"type": "null"}),
+        ] {
+            assert_eq!(
+                value(&schema, definitions, Values::QuotedStrings).to_json(),
+                value(&schema, definitions, Values::Quoted).to_json(),
+                "{schema}"
+            );
+        }
+        assert_eq!(
+            value(
+                &value!({"type": "null"}),
+                definitions,
+                Values::QuotedStrings
+            )
+            .to_json(),
+            value!({"type": "const_string", "value": "None"})
+        );
     }
 
     #[test]

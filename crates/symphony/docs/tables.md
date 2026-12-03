@@ -872,6 +872,20 @@ base checkpoints' template (`llama-4-scout-17b-16e`), which writes JSON objects 
 the python markers, another format no table reads yet; and the structural tag of a forced call,
 which writes the bare list as the `xlam` table's does and is not yet proven on an engine.
 
+## LFM2.5, the quoted values (`lfm2.5_quoted`)
+
+The `lfm2.5` table (its markers, rows, turn opener and the bound on a JSON answer's whitespace)
+for a template that writes a string argument between double quotes as it is, with no escape
+(`[open(path="C:\tmp\", title="the "draft" copy")]`), and every other value as Python writes
+it (`True`, `None`, `3`, `['a', 'b']`). Its calls read in `Dialect::LFM2_5_QUOTED`
+(`Values::QuotedStrings`): the text between the double quotes reads as written and is always a
+string, whatever the tool declares (`"None"` is that word, `"3"` those digits), a value that
+ends in a backslash closes at its quote, a quote inside a value reads as the Llama 4 section
+says, and a value written bare, a single-quoted string included, reads as Python's. The
+structural tag of a forced call writes a string between double quotes as it is, `True`,
+`False` and `None` as Python does, and a list as JSON (`["a", "b"]`, `[true, null]`) where the
+template writes Python's repr (`['a', 'b']`, `[True, None]`); the reader takes both.
+
 ## Sarashina (`sarashina`)
 
 - **One state, no markers, a list of Python dicts.** As `xlam`, `json` and `llama4`, the output
