@@ -2175,11 +2175,26 @@ impl InProcess {
                     let counted = || maker.session_counted_under();
                     let spec = &own.document.spec;
                     let lends = |shadow| maker.shadow_ring(spec, shadow);
+                    // The first decision as the pair's decision reads it:
+                    // itself, or a copy that states the key the holder of
+                    // the host's guard says ([`pair::counted_as`]). The
+                    // copy is made here, where a key is said: a pair's
+                    // first decision shares the body below and pays for
+                    // none.
+                    let (first, key) = held;
+                    let keyed;
+                    let lent = match key {
+                        Some(hash) => {
+                            keyed = pair::counted_as(first, &request.facts, hash);
+                            &keyed
+                        }
+                        None => first,
+                    };
                     pair::decided(
                         own,
                         &lists,
                         &mut request,
-                        Some(held),
+                        Some((first, lent)),
                         loads,
                         now,
                         |page| maker.token_key(page),

@@ -1627,21 +1627,19 @@ pub(super) fn decode_session(facts: &RequestFacts<'_>) -> Session {
 
 /// A pair's first decision as its decode decided again reads it: `held`,
 /// with the session its host counts the request under on its first decode.
-/// That is the first decision's own where nobody says another, and `key`
-/// is `None`. The holder of the host's load guard says the key that guard
-/// counts under by its fingerprint, `0` for no key
+/// That is the first decision's own where nobody says another: the decode
+/// entry then hands the first decision itself, and makes no copy here. The
+/// holder of the host's load guard says the key that guard counts under by
+/// its fingerprint, `hash`, `0` for no key
 /// ([`Placed::decode_again`](crate::tracking::Placed::decode_again)): the
 /// session is then that key's, under the request's model. A route's guard
 /// counts under the route's own key where the first decision named none,
 /// so the two can differ.
-fn counted_as<'a>(
+pub(super) fn counted_as<'a>(
     held: &HeldDecision<'a>,
     facts: &RequestFacts<'_>,
-    key: Option<u64>,
+    hash: u64,
 ) -> HeldDecision<'a> {
-    let Some(hash) = key else {
-        return *held;
-    };
     let session_key = Identity::hashed(hash);
     let session = decode_session(&RequestFacts {
         session_key,
@@ -2211,7 +2209,7 @@ pub(super) fn decided<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
-    held: Option<(&HeldDecision<'_>, Option<u64>)>,
+    held: Option<(&HeldDecision<'_>, &HeldDecision<'_>)>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
@@ -2224,16 +2222,18 @@ pub(super) fn decided<'p, 'h>(
     // A guard's decode call holds its pair's decision. The target taken is
     // handed on: it says whether the pair is its canary's ([`Held`]). The
     // decision itself is handed on for the session its host counts the
-    // request under. The decision reads that session as the holder of the
-    // host's guard says it ([`counted_as`]), and the pick's issue reads
-    // the first decision as it stands.
-    let (held, key) = held.unzip();
-    let lent = held.map(|held| counted_as(held, &request.facts, key.flatten()));
+    // request under. It is handed twice. The decision reads the second,
+    // which states that session as the holder of the host's guard says it
+    // ([`counted_as`]). The pick's issue reads the first, the decision as
+    // it stands. The two are one where nobody says another key. Both are
+    // references: a copy made here would be moved at a pair's first
+    // decision too, which holds none.
+    let (held, lent) = held.unzip();
     let target = held.map(|held| held.target);
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
-    let pair = (target, lent.as_ref());
+    let pair = (target, lent);
     let decision = decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
     );
