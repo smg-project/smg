@@ -750,6 +750,7 @@ class RouterArgs:
     tokenizer_cache_l1_max_memory: int = 50 * 1024 * 1024  # 50MB
     tokenizer_path: str | None = None
     tool_call_parser: str | None = None
+    trust_remote_code: bool = False
     # Tenant resolution: trust an upstream tenant header (tenant_header_name names it)
     trust_tenant_header: bool = False
     upstream_http2: bool = False
@@ -2811,6 +2812,12 @@ class RouterArgs:
             type=str,
             default=None,
             help="Chat template path (optional): an existing, non-empty template file",
+        )
+        tokenizer_group.add_argument(
+            f"--{prefix}trust-remote-code",
+            action="store_true",
+            default=RouterArgs.trust_remote_code,
+            help="Allow Python chat rendering from --tokenizer-path or, if unset, --model-path",
         )
         tokenizer_group.add_argument(
             f"--{prefix}disable-tokenizer-autoload",

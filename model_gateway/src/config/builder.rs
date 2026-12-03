@@ -721,6 +721,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn trust_remote_code(mut self, trust: bool) -> Self {
+        self.config.trust_remote_code = trust;
+        self
+    }
+
     /// Alias → canonical model ID map applied to locally created workers.
     pub fn model_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.config.model_aliases = aliases;

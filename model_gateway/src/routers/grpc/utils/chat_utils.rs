@@ -19,7 +19,7 @@ use llm_tokenizer::{
         ChatTemplateContentFormat, ChatTemplateParams, PreparedTools, TemplateFailure,
         TemplateRefusal, ThinkingKeyName,
     },
-    traits::{Encoding, PromptEncoding, Tokenizer},
+    traits::{ChatTemplateOutput, Encoding, PromptEncoding, Tokenizer},
     StopRules, StopSequenceConfig, StopSequenceDecoder,
 };
 use openai_protocol::{
@@ -1679,7 +1679,7 @@ impl From<PromptError> for String {
 ///
 /// Returns the flat prompt only. A renderer that must encode the prompt itself
 /// (Kimi-K3) cannot be honored through this entry point; the gRPC pipeline
-/// uses `process_chat_messages_with_placeholders` and encodes what it
+/// uses `render_chat_blocking` and encodes what it
 /// returns, and a caller outside it takes
 /// [`process_chat_messages_with_encoding`].
 pub fn process_chat_messages(
@@ -1841,10 +1841,47 @@ fn call_text_bytes(call: &FunctionCallResponse) -> usize {
     call.name.len() + call.arguments.as_ref().map_or(0, String::len)
 }
 
-/// [`process_chat_messages_with_kept_calls`] for the chat preparation: in
-/// place under [`RENDER_OFFLOAD_MIN_BYTES`] of message text; from there on as
-/// one job on the blocking pool behind the [`encode_permits`], so a long
-/// render holds no runtime thread. `rendered` is [`request_as_rendered`] of
+type ChatRenderResult = (ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>);
+
+enum ChatRender {
+    Ready(ChatRenderResult),
+    Python(PreparedChat),
+}
+
+impl ChatRender {
+    async fn finish(
+        self,
+        tokenizer: &dyn Tokenizer,
+        placeholder_tokens: Option<&PlaceholderTokens>,
+    ) -> Result<ChatRenderResult, PromptError> {
+        match self {
+            Self::Ready(result) => Ok(result),
+            Self::Python(prepared) => {
+                let renderer = tokenizer.python_chat_renderer().ok_or_else(|| {
+                    PromptError::TemplateFailed("Python chat renderer is unavailable".into())
+                })?;
+                let rendered = renderer
+                    .render(
+                        &prepared.messages,
+                        prepared.params(),
+                        prepared.assistant_prefix.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| PromptError::of_render(&error))?;
+                Ok(finish_chat_render(
+                    placeholder_tokens,
+                    rendered,
+                    prepared.forced_calls,
+                ))
+            }
+        }
+    }
+}
+
+/// Render in place under [`RENDER_OFFLOAD_MIN_BYTES`] of message text. From
+/// there on, run the Rust preparation and rendering on the blocking pool
+/// behind the [`encode_permits`]. A Python render is awaited on the request
+/// task after preparation. `rendered` is [`request_as_rendered`] of
 /// `request`: the request itself is shared with the job, a narrowed copy is
 /// lent to it and handed back with the render, and neither is copied. The
 /// job runs inside the span the request's task is in, so a line the render
@@ -1874,13 +1911,13 @@ pub(crate) async fn render_chat_blocking<'a, T, D>(
     call_turns: &(dyn Fn() -> CallTurns + Sync),
     needs_tool_descriptions: &(dyn Fn() -> bool + Sync),
     owned_askers: impl FnOnce() -> (T, D),
-) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError>
+) -> Result<ChatRenderResult, PromptError>
 where
     T: Fn() -> CallTurns + Send + 'static,
     D: Fn() -> bool + Send + 'static,
 {
     if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
-        return process_chat_messages_with_kept_calls(
+        return render_or_prepare_chat(
             rendered,
             &**tokenizer,
             placeholder_tokens,
@@ -1888,7 +1925,9 @@ where
             provider,
             call_turns,
             needs_tool_descriptions,
-        );
+        )?
+        .finish(tokenizer.as_ref(), placeholder_tokens)
+        .await;
     }
     let narrowed = match std::mem::replace(rendered, std::borrow::Cow::Borrowed(&**request)) {
         std::borrow::Cow::Owned(narrowed) => Some(narrowed),
@@ -1908,7 +1947,7 @@ where
     let job = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
         let _permit = permit;
-        let render = process_chat_messages_with_kept_calls(
+        let render = render_or_prepare_chat(
             narrowed.as_ref().unwrap_or(&*shared),
             &*on_pool,
             placeholders.as_ref(),
@@ -1919,7 +1958,7 @@ where
         );
         (render, narrowed)
     }));
-    match job.await {
+    let render = match job.await {
         Ok((render, narrowed)) => {
             if let Some(narrowed) = narrowed {
                 *rendered = std::borrow::Cow::Owned(narrowed);
@@ -1930,7 +1969,7 @@ where
             Ok(panic) => std::panic::resume_unwind(panic),
             Err(_) => {
                 *rendered = request_as_rendered(request);
-                process_chat_messages_with_kept_calls(
+                render_or_prepare_chat(
                     rendered,
                     &**tokenizer,
                     placeholder_tokens,
@@ -1941,7 +1980,34 @@ where
                 )
             }
         },
+    }?;
+    render.finish(tokenizer.as_ref(), placeholder_tokens).await
+}
+
+fn render_or_prepare_chat(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+    call_turns: &dyn Fn() -> CallTurns,
+    needs_tool_descriptions: &dyn Fn() -> bool,
+) -> Result<ChatRender, PromptError> {
+    let prepared = prepare_chat_template(
+        request,
+        tokenizer,
+        placeholder_tokens,
+        media_order,
+        provider,
+        call_turns,
+        needs_tool_descriptions,
+    )?;
+    if tokenizer.python_chat_renderer().is_some() {
+        return Ok(ChatRender::Python(prepared));
     }
+    prepared
+        .render_sync(tokenizer, placeholder_tokens)
+        .map(ChatRender::Ready)
 }
 
 /// [`process_chat_messages_with_placeholders`] with what the prepared set of
@@ -1972,151 +2038,176 @@ pub(crate) fn process_chat_messages_with_kept_calls(
     provider: ProviderProfile,
     call_turns: &dyn Fn() -> CallTurns,
     needs_tool_descriptions: &dyn Fn() -> bool,
-) -> Result<(ProcessedMessages, PromptEncoding, Option<Arc<ForcedCalls>>), PromptError> {
-    let (rendered, forced_calls) = {
-        // Get content format and transform messages accordingly: the format
-        // of the template this request renders through, which a checkpoint
-        // may pick by whether the request declares tools.
-        let content_format =
-            tokenizer.chat_template_content_format_for_request(request.tools.is_some());
-        let mut transformed_messages = process_content_format_keyed(
-            &request.messages,
-            content_format,
-            placeholder_tokens,
-            media_order,
-            call_turns,
-        )?;
+) -> Result<ChatRenderResult, PromptError> {
+    prepare_chat_template(
+        request,
+        tokenizer,
+        placeholder_tokens,
+        media_order,
+        provider,
+        call_turns,
+        needs_tool_descriptions,
+    )?
+    .render_sync(tokenizer, placeholder_tokens)
+}
 
-        // Process tool call arguments in assistant messages. Renderers that
-        // parse `arguments` strings themselves with the reference's tolerance,
-        // and templates that write them as the text the request sent, get
-        // them as written; every other template gets the parsed object the
-        // Transformers docs expect.
-        if !tokenizer.renderer_capabilities().raw_tool_call_arguments {
-            process_tool_call_arguments(&mut transformed_messages);
-        }
+struct PreparedChat {
+    messages: Vec<Value>,
+    tools: Option<Arc<PreparedTools>>,
+    forced_calls: Option<Arc<ForcedCalls>>,
+    kwargs: HashMap<String, Value>,
+    thinking: Option<bool>,
+    add_generation_prompt: bool,
+    continue_final_message: bool,
+    assistant_prefix: Option<String>,
+}
 
-        // The tools as the template reads them, prepared once per distinct
-        // tool set and shared by every request that carries the same tools.
-        // A template that joins the description of every declared tool to a
-        // text renders no tool that holds none: where the table that reads
-        // the model says so, such a tool is handed with the empty text. The
-        // table is asked only where a declared tool holds no description.
-        let described = request
-            .tools
-            .as_deref()
-            .filter(|tools| tools.iter().any(|tool| tool.function.description.is_none()))
-            .filter(|_| needs_tool_descriptions())
-            .map(with_empty_descriptions);
-        let (prepared_tools, forced_calls) = described
-            .as_deref()
-            .or(request.tools.as_deref())
-            .map(prepare_tools_with_calls)
-            .transpose()?
-            .unzip();
-
-        let combined_template_kwargs =
-            build_chat_template_kwargs(request, provider, tokenizer.thinking_key_name(), |name| {
-                tokenizer.template_reads(name)
-            });
-
-        // A renderer may constrain JSON responses: the actual response format
-        // and the continuation the render will take (an explicit template
-        // argument over the request field) decide the check.
-        if matches!(
-            request.response_format,
-            Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
-        ) {
-            let continuation = combined_template_kwargs
-                .get("continue_final_message")
-                .and_then(Value::as_bool)
-                .unwrap_or(request.continue_final_message);
-            let assistant_prefix = transformed_messages
-                .last()
-                .filter(|message| continuation && message["role"] == "assistant")
-                .and_then(|message| message["content"].as_str());
-            tokenizer
-                .renderer_capabilities()
-                .validate_json_response(request.separate_reasoning, assistant_prefix)
-                .map_err(|error| PromptError::Refused(error.to_string()))?;
-        }
-
-        let final_template_kwargs = if combined_template_kwargs.is_empty() {
-            None
-        } else {
-            Some(&combined_template_kwargs)
-        };
-
-        let continues_final_assistant = request.continues_final_assistant();
-        // Renderers that continue a trailing assistant message natively
-        // (Jinja templates, cut right after the message as transformers
-        // does; DeepSeek-V4.1: rendered without EOS and without a generation
-        // header) keep the message and are called without a generation
-        // prompt; other templates get the message popped and its content
-        // appended after the generation prompt as a prefix.
-        let native_continuation = continues_final_assistant
-            && tokenizer
-                .renderer_capabilities()
-                .native_assistant_continuation;
-
-        let params = ChatTemplateParams {
-            // A continued final message decides its header by the renderer
-            // (none natively, the emulation's otherwise); any other request's
-            // header is its own `add_generation_prompt`, `true` when absent.
-            add_generation_prompt: if continues_final_assistant {
-                !native_continuation
-            } else {
-                request.adds_generation_prompt()
-            },
-            continue_final_message: native_continuation,
-            tools: prepared_tools.as_deref().map(PreparedTools::tools),
-            prepared_tools: prepared_tools.as_deref(),
-            template_kwargs: final_template_kwargs,
-            // The tokenizer applies the toggle under the template's own key.
-            thinking: resolve_template_thinking(request, provider),
+impl PreparedChat {
+    fn params(&self) -> ChatTemplateParams<'_> {
+        ChatTemplateParams {
+            add_generation_prompt: self.add_generation_prompt,
+            continue_final_message: self.continue_final_message,
+            tools: self.tools.as_deref().map(PreparedTools::tools),
+            prepared_tools: self.tools.as_deref(),
+            template_kwargs: (!self.kwargs.is_empty()).then_some(&self.kwargs),
+            thinking: self.thinking,
             ..Default::default()
-        };
+        }
+    }
 
-        // Handle assistant prefix for continue_final_message
-        let assistant_prefix = if continues_final_assistant && !native_continuation {
-            // Pop the last message to render it as the prefix. A trailing
-            // assistant role implies a non-empty list, so the `else` arm is
-            // only defensive.
-            let Some(mut last_msg) = transformed_messages.pop() else {
-                return Ok((
-                    ProcessedMessages {
-                        text: String::new(),
-                        unbilled_prompt_tokens: 0,
-                        continued_final_message: false,
-                        generation_prompt: false,
-                    },
-                    PromptEncoding::FromText,
-                    None,
-                ));
-            };
-            last_msg
+    fn render_sync(
+        mut self,
+        tokenizer: &dyn Tokenizer,
+        placeholder_tokens: Option<&PlaceholderTokens>,
+    ) -> Result<ChatRenderResult, PromptError> {
+        let rendered = tokenizer
+            .apply_chat_template_with_encoding_owned(
+                std::mem::take(&mut self.messages),
+                self.params(),
+                self.assistant_prefix.as_deref(),
+            )
+            .map_err(|error| PromptError::of_render(&error))?;
+        Ok(finish_chat_render(
+            placeholder_tokens,
+            rendered,
+            self.forced_calls,
+        ))
+    }
+}
+
+fn prepare_chat_template(
+    request: &ChatCompletionRequest,
+    tokenizer: &dyn Tokenizer,
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    media_order: MediaPartOrder,
+    provider: ProviderProfile,
+    call_turns: &dyn Fn() -> CallTurns,
+    needs_tool_descriptions: &dyn Fn() -> bool,
+) -> Result<PreparedChat, PromptError> {
+    let content_format =
+        tokenizer.chat_template_content_format_for_request(request.tools.is_some());
+    let mut messages = process_content_format_keyed(
+        &request.messages,
+        content_format,
+        placeholder_tokens,
+        media_order,
+        call_turns,
+    )?;
+    let capabilities = tokenizer.renderer_capabilities();
+    // The Transformers contract gives renderers parsed objects for history
+    // arguments. Some native renderers and Jinja templates read the raw string.
+    if !capabilities.raw_tool_call_arguments {
+        process_tool_call_arguments(&mut messages);
+    }
+
+    // Supply the empty description where the selected template requires one.
+    let described = request
+        .tools
+        .as_deref()
+        .filter(|tools| tools.iter().any(|tool| tool.function.description.is_none()))
+        .filter(|_| needs_tool_descriptions())
+        .map(with_empty_descriptions);
+    let (tools, forced_calls) = described
+        .as_deref()
+        .or(request.tools.as_deref())
+        .map(prepare_tools_with_calls)
+        .transpose()?
+        .unzip();
+    let mut kwargs =
+        build_chat_template_kwargs(request, provider, tokenizer.thinking_key_name(), |name| {
+            tokenizer.template_reads(name)
+        });
+    if tokenizer
+        .python_chat_renderer()
+        .is_some_and(|renderer| !renderer.declares(REASONING_EFFORT_KEY))
+    {
+        // Forward explicit template kwargs. The request's API-level effort
+        // becomes a Python kwarg only when the method declares it.
+        if let Some(effort) = request
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|args| args.get(REASONING_EFFORT_KEY))
+        {
+            kwargs.insert(REASONING_EFFORT_KEY.to_string(), effort.clone());
+        } else {
+            kwargs.remove(REASONING_EFFORT_KEY);
+        }
+    }
+
+    if matches!(
+        request.response_format,
+        Some(ResponseFormat::JsonObject | ResponseFormat::JsonSchema { .. })
+    ) {
+        let continuation = kwargs
+            .get("continue_final_message")
+            .and_then(Value::as_bool)
+            .unwrap_or(request.continue_final_message);
+        let assistant_prefix = messages
+            .last()
+            .filter(|message| continuation && message["role"] == "assistant")
+            .and_then(|message| message["content"].as_str());
+        capabilities
+            .validate_json_response(request.separate_reasoning, assistant_prefix)
+            .map_err(|error| PromptError::Refused(error.to_string()))?;
+    }
+
+    // A continued assistant turn stays in the conversation when the
+    // renderer can keep it open. Otherwise append its text after the header.
+    let continues = request.continues_final_assistant();
+    let native_continuation = continues && capabilities.native_assistant_continuation;
+    let assistant_prefix = if continues && !native_continuation {
+        messages.pop().and_then(|mut message| {
+            message
                 .get_mut("content")
                 .map(Value::take)
                 .and_then(prefill_text)
-        } else {
-            None
-        };
-
-        // Apply chat template with the (now possibly shorter) list of messages.
-        // The prefill goes into the same call so the text and its encoding are
-        // produced together and cannot drift apart.
-        let rendered = tokenizer
-            .apply_chat_template_with_encoding_owned(
-                transformed_messages,
-                params,
-                assistant_prefix.as_deref(),
-            )
-            .map_err(|e| PromptError::of_render(&e))?;
-        (rendered, forced_calls.flatten())
+        })
+    } else {
+        None
     };
+    Ok(PreparedChat {
+        messages,
+        tools,
+        forced_calls: forced_calls.flatten(),
+        kwargs,
+        thinking: resolve_template_thinking(request, provider),
+        add_generation_prompt: if continues {
+            !native_continuation
+        } else {
+            request.adds_generation_prompt()
+        },
+        continue_final_message: native_continuation,
+        assistant_prefix,
+    })
+}
 
+fn finish_chat_render(
+    placeholder_tokens: Option<&PlaceholderTokens>,
+    rendered: ChatTemplateOutput,
+    forced_calls: Option<Arc<ForcedCalls>>,
+) -> ChatRenderResult {
     let text = anchor_rendered_markers(placeholder_tokens, &rendered.encoding, rendered.text);
-    Ok((
+    (
         ProcessedMessages {
             text,
             unbilled_prompt_tokens: rendered.unbilled_prompt_tokens,
@@ -2125,7 +2216,7 @@ pub(crate) fn process_chat_messages_with_kept_calls(
         },
         rendered.encoding,
         forced_calls,
-    ))
+    )
 }
 
 /// The stop rules of a request, built once: its stop strings (visible when `no_stop_trim`,

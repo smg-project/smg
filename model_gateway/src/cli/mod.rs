@@ -1648,6 +1648,10 @@ struct ModelArgs {
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
 
+    /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
+    #[arg(long, help_heading = "Tokenizer")]
+    trust_remote_code: bool,
+
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
     disable_tokenizer_autoload: bool,

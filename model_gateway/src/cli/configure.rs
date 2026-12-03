@@ -1378,6 +1378,7 @@ impl CliArgs {
             .maybe_model_path(self.model.model_path.as_ref())
             .maybe_tokenizer_path(self.model.tokenizer_path.as_ref())
             .maybe_chat_template(self.model.chat_template.as_ref())
+            .trust_remote_code(self.model.trust_remote_code)
             .model_aliases(model_aliases)
             .maybe_oracle(oracle)
             .maybe_postgres(postgres)

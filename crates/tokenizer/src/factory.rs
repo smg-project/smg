@@ -1,12 +1,21 @@
-use std::{fs::File, io::Read, path::Path, sync::Arc};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Read},
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::{Error, Result};
 use tracing::debug;
 
 use crate::{
-    chat_template::{load_chat_template_from_file, ConfigChatTemplates},
-    hub::download_tokenizer_from_hf,
+    chat_template::{
+        load_chat_template_from_file, ChatTemplateLoadError, ChatTemplateState,
+        ConfigChatTemplates, PythonChatFailure,
+    },
+    hub::{download_tokenizer_snapshot, TokenizerSnapshot},
     huggingface::HuggingFaceTokenizer,
+    python_chat::{NoCustomRenderer, PythonChatRenderer},
     tekken,
     tiktoken::{has_tiktoken_file, is_tiktoken_file, TiktokenTokenizer},
     traits,
@@ -138,12 +147,7 @@ pub fn create_tokenizer_with_chat_template(
         Some("json") if tekken::is_tekken_file(path) => Ok(Arc::new(
             TiktokenTokenizer::from_tekken_file_with_chat_template(path, chat_template_path)?,
         ) as Arc<dyn traits::Tokenizer>),
-        Some("json") => {
-            let tokenizer =
-                HuggingFaceTokenizer::from_file_with_chat_template(file_path, chat_template_path)?;
-
-            Ok(Arc::new(tokenizer) as Arc<dyn traits::Tokenizer>)
-        }
+        Some("json") => create_huggingface_tokenizer(file_path, chat_template_path),
         Some("model") | Some("tiktoken") => {
             // Check if it's a tiktoken file (tiktoken.model / *.tiktoken) before assuming SentencePiece
             if is_tiktoken_file(path) {
@@ -161,7 +165,7 @@ pub fn create_tokenizer_with_chat_template(
         }
         _ => {
             // Try to auto-detect by reading file content
-            auto_detect_tokenizer(file_path)
+            auto_detect_tokenizer(file_path, chat_template_path)
         }
     };
 
@@ -169,7 +173,7 @@ pub fn create_tokenizer_with_chat_template(
 }
 
 fn has_qwen2_tokenizer_class(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("tokenizer_config.json"))
+    fs::read_to_string(dir.join("tokenizer_config.json"))
         .ok()
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
         .and_then(|config| {
@@ -182,7 +186,10 @@ fn has_qwen2_tokenizer_class(dir: &Path) -> bool {
 }
 
 /// Auto-detect tokenizer type by examining file content
-fn auto_detect_tokenizer(file_path: &str) -> Result<Arc<dyn traits::Tokenizer>> {
+fn auto_detect_tokenizer(
+    file_path: &str,
+    chat_template_path: Option<&str>,
+) -> Result<Arc<dyn traits::Tokenizer>> {
     let mut file = File::open(file_path)?;
     let mut buffer = vec![0u8; 512]; // Read first 512 bytes for detection
     let bytes_read = file.read(&mut buffer)?;
@@ -190,8 +197,7 @@ fn auto_detect_tokenizer(file_path: &str) -> Result<Arc<dyn traits::Tokenizer>> 
 
     // Check for JSON (HuggingFace format)
     if is_likely_json(&buffer) {
-        let tokenizer = HuggingFaceTokenizer::from_file(file_path)?;
-        return Ok(Arc::new(tokenizer));
+        return create_huggingface_tokenizer(file_path, chat_template_path);
     }
 
     // Check for GGUF magic number
@@ -209,6 +215,17 @@ fn auto_detect_tokenizer(file_path: &str) -> Result<Arc<dyn traits::Tokenizer>> 
     Err(Error::msg(format!(
         "Unable to determine tokenizer type for file: {file_path}"
     )))
+}
+
+fn create_huggingface_tokenizer(
+    file_path: &str,
+    chat_template_path: Option<&str>,
+) -> Result<Arc<dyn traits::Tokenizer>> {
+    let tokenizer = match chat_template_path {
+        Some(path) => HuggingFaceTokenizer::from_file_with_chat_template(file_path, Some(path))?,
+        None => HuggingFaceTokenizer::from_file(file_path)?,
+    };
+    Ok(Arc::new(tokenizer))
 }
 
 /// Check if the buffer likely contains JSON data
@@ -265,8 +282,11 @@ fn is_likely_sentencepiece(buffer: &[u8]) -> bool {
 /// ([`discover_processor_chat_template_in_dir`]). Any other `.jinja` file
 /// comes last. `None` leaves the config's template, or none.
 pub fn discover_chat_template_in_dir(dir: &Path) -> Option<String> {
-    use std::fs;
-
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
     let jinja_path = dir.join("chat_template.jinja");
     if jinja_path.exists() {
         return jinja_path.to_str().map(|s| s.to_string());
@@ -344,7 +364,7 @@ pub(crate) fn processor_chat_template(
 /// loaders read: a string, or a list of named templates (see
 /// `ConfigChatTemplates`). The file fallbacks serve a config without one.
 fn config_has_chat_template(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("tokenizer_config.json"))
+    fs::read_to_string(dir.join("tokenizer_config.json"))
         .ok()
         .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
         .is_some_and(|config| ConfigChatTemplates::read(config.get("chat_template")).is_some())
@@ -453,8 +473,30 @@ pub async fn create_tokenizer_async_with_chat_template(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn traits::Tokenizer>> {
-    // Each parse below runs off the runtime (see `off_the_runtime`); the
-    // download is awaited here, so it stops when this future is dropped.
+    load_tokenizer(model_name_or_path, chat_template_path, None).await
+}
+
+/// Load a registered checkpoint and allow a Python renderer according to the
+/// gateway's remote-code policy.
+pub async fn create_registered_tokenizer(
+    model_name_or_path: &str,
+    chat_template_path: Option<&str>,
+    trust_remote_code: bool,
+) -> Result<Arc<dyn traits::Tokenizer>> {
+    load_tokenizer(
+        model_name_or_path,
+        chat_template_path,
+        Some(trust_remote_code),
+    )
+    .await
+}
+
+async fn load_tokenizer(
+    model_name_or_path: &str,
+    chat_template_path: Option<&str>,
+    registration_trust_remote_code: Option<bool>,
+) -> Result<Arc<dyn traits::Tokenizer>> {
+    // Parse off the runtime. Await the download here so it stops when this future is dropped.
     // Check if it's a file path
     let path = Path::new(model_name_or_path);
     if path.exists() {
@@ -462,10 +504,21 @@ pub async fn create_tokenizer_async_with_chat_template(
             model_name_or_path.to_owned(),
             chat_template_path.map(str::to_owned),
         );
-        return off_the_runtime(move || {
+        let tokenizer = off_the_runtime(move || {
             create_tokenizer_with_chat_template(&source, chat_template.as_deref())
         })
-        .await;
+        .await?;
+        if let Some(trust_remote_code) = registration_trust_remote_code {
+            let dir = if path.is_dir() {
+                path
+            } else {
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            };
+            load_python_fallback(&*tokenizer, dir, None, trust_remote_code).await;
+        }
+        return Ok(tokenizer);
     }
 
     // Check if it's a GPT model name that should use Tiktoken
@@ -489,16 +542,27 @@ pub async fn create_tokenizer_async_with_chat_template(
     }
 
     // Try to download tokenizer files from HuggingFace
-    match download_tokenizer_from_hf(model_name_or_path).await {
-        Ok(cache_dir) => {
-            let (name, chat_template) = (
+    match download_tokenizer_snapshot(path).await {
+        Ok(snapshot) => {
+            let (cache_dir, name, chat_template) = (
+                snapshot.dir.clone(),
                 model_name_or_path.to_owned(),
                 chat_template_path.map(str::to_owned),
             );
-            off_the_runtime(move || {
+            let tokenizer = off_the_runtime(move || {
                 create_tokenizer_from_downloaded_dir(&cache_dir, &name, chat_template.as_deref())
             })
-            .await
+            .await?;
+            if let Some(trust_remote_code) = registration_trust_remote_code {
+                load_python_fallback(
+                    &*tokenizer,
+                    &snapshot.dir,
+                    Some(&snapshot),
+                    trust_remote_code,
+                )
+                .await;
+            }
+            Ok(tokenizer)
         }
         Err(e) => Err(Error::msg(format!(
             "Failed to download tokenizer from HuggingFace: {e}"
@@ -517,6 +581,142 @@ async fn off_the_runtime<T: Send + 'static>(parse: impl FnOnce() -> T + Send + '
     match runtime.spawn_blocking(parse).await {
         Ok(parsed) => parsed,
         Err(ended) => std::panic::resume_unwind(ended.into_panic()),
+    }
+}
+
+fn missing_chat_renderer(tokenizer: &dyn traits::Tokenizer) -> Option<&ChatTemplateState> {
+    if let Some(hf) = tokenizer.as_any().downcast_ref::<HuggingFaceTokenizer>() {
+        hf.missing_chat_renderer()
+    } else {
+        tokenizer
+            .as_any()
+            .downcast_ref::<TiktokenTokenizer>()?
+            .missing_chat_renderer()
+    }
+}
+
+async fn load_python_fallback(
+    tokenizer: &dyn traits::Tokenizer,
+    dir: &Path,
+    snapshot: Option<&TokenizerSnapshot>,
+    trust_remote_code: bool,
+) {
+    let Some(state) = missing_chat_renderer(tokenizer) else {
+        return;
+    };
+    if !trust_remote_code {
+        state.set_python_fallback(Err(PythonChatFailure::Unavailable(
+            "Python chat rendering requires --trust-remote-code and the startup tokenizer source (set by --tokenizer-path or --model-path)"
+                .to_string(),
+        )));
+        return;
+    }
+    let template_dir = dir.to_path_buf();
+    let result = async {
+        off_the_runtime(move || confirm_jinja_absent(&template_dir)).await?;
+        let checkpoint = std::path::absolute(dir)?;
+        if !checkpoint.join("tokenizer_config.json").is_file()
+            && !checkpoint.join("config.json").is_file()
+        {
+            return Err(NoCustomRenderer(
+                "checkpoint has no tokenizer or model configuration for AutoTokenizer".to_string(),
+            )
+            .into());
+        }
+        if let Some(snapshot) = snapshot {
+            snapshot.download_python_modules().await?;
+        }
+        PythonChatRenderer::load(&checkpoint).await
+    }
+    .await;
+    match &result {
+        Ok(_) => tracing::info!(source = %dir.display(), "loaded Python chat renderer"),
+        Err(error) if error.is::<NoCustomRenderer>() => {
+            tracing::debug!(source = %dir.display(), %error, "no custom Python chat renderer");
+        }
+        Err(error) => {
+            tracing::warn!(source = %dir.display(), error = %format!("{error:#}"), "could not load Python chat renderer");
+        }
+    }
+    // The tokenizer remains available for plain encoding.
+    state.set_python_fallback(result.map_err(|error| {
+        let message = format!("{error:#}");
+        if error.is::<NoCustomRenderer>() || error.is::<ChatTemplateLoadError>() {
+            PythonChatFailure::Unavailable(message)
+        } else {
+            PythonChatFailure::Startup(message)
+        }
+    }));
+}
+
+/// Only a checkpoint with no Jinja can attempt Python. A configured value
+/// the existing loaders cannot use, including a named template with an
+/// unrecognized name, is still a template.
+fn confirm_jinja_absent(dir: &Path) -> Result<()> {
+    match fs::read_to_string(dir.join("tokenizer_config.json")) {
+        Ok(content) => {
+            let config: serde_json::Value = serde_json::from_str(&content).map_err(|error| {
+                ChatTemplateLoadError::new(format!(
+                    "Failed to parse tokenizer_config.json: {error}"
+                ))
+            })?;
+            if config
+                .get("chat_template")
+                .is_some_and(|value| !value.is_null())
+            {
+                return Err(ChatTemplateLoadError::new(
+                    "tokenizer_config.json has no supported chat_template entry",
+                )
+                .into());
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ChatTemplateLoadError::new(format!(
+                "Failed to read tokenizer_config.json: {error}"
+            ))
+            .into());
+        }
+    }
+    for directory in [dir.to_path_buf(), dir.join("additional_chat_templates")] {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if directory != dir && error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(ChatTemplateLoadError::new(format!(
+                    "Failed to check checkpoint for chat templates: {error}"
+                ))
+                .into())
+            }
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "jinja")
+                || path
+                    .file_name()
+                    .is_some_and(|name| name == "chat_template.json")
+            {
+                return Err(ChatTemplateLoadError::new(format!(
+                    "Checkpoint chat template has no usable entry: {}",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bundles on the worker RPC carry tokenizer data and Jinja, but no Python modules.
+pub fn note_worker_bundle(tokenizer: &dyn traits::Tokenizer, dir: &Path) {
+    if let Some(state) = missing_chat_renderer(tokenizer) {
+        let reason = match confirm_jinja_absent(dir) {
+            Ok(()) => "worker tokenizer bundles do not carry Python modules; make the checkpoint available to the gateway".to_string(),
+            Err(error) => error.to_string(),
+        };
+        state.set_python_fallback(Err(PythonChatFailure::Unavailable(reason)));
     }
 }
 
