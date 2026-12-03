@@ -10,6 +10,7 @@ use super::{
     *,
 };
 use crate::{
+    config::PolicyConfig,
     policies::selection_tag::{self, PickClass},
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
@@ -73,7 +74,10 @@ async fn a_reselection_forgets_the_failed_attempts_pick() {
     })
     .await;
     assert_eq!(before, Some(failed));
-    assert_eq!(after, None, "the retry carries no class of the failed attempt");
+    assert_eq!(
+        after, None,
+        "the retry carries no class of the failed attempt"
+    );
 }
 
 /// A cache-aware reselection tags the worker it chose, so the retry's

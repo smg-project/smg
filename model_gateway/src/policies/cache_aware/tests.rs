@@ -1186,7 +1186,7 @@ fn token_tree_selection_records_branch_and_match_ratio_metrics() {
         "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 3",
         // The full hit goes to its holder, the novel prompt is a miss; the
         // thin match's pick is either worker (a holder or not), one decision.
-        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1",
+        "smg_selection_decisions_total{model=\"unknown\",selection=\"cache-aware-default\",outcome=\"miss\"} 1",
     ] {
         assert!(
             rendered.lines().any(|l| l == series),
@@ -1200,7 +1200,7 @@ fn token_tree_selection_records_branch_and_match_ratio_metrics() {
         .sum();
     assert_eq!(decisions, 3, "{rendered}");
     assert!(
-        rendered.lines().any(|l| l.starts_with("smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"}")),
+        rendered.lines().any(|l| l.starts_with("smg_selection_decisions_total{model=\"unknown\",selection=\"cache-aware-default\",outcome=\"deepest_holder\"}")),
         "{rendered}"
     );
 }
@@ -3026,8 +3026,8 @@ fn an_event_driven_decision_observes_its_match_ratio() {
         "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.9\"} 1",
         "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"1\"} 2",
         "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 2",
-        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 1",
-        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1",
+        "smg_selection_decisions_total{model=\"unknown\",selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 1",
+        "smg_selection_decisions_total{model=\"unknown\",selection=\"cache-aware-default\",outcome=\"miss\"} 1",
     ] {
         assert!(
             rendered.lines().any(|line| line == series),
@@ -3084,7 +3084,7 @@ async fn a_prefill_pick_tags_the_request_and_a_decode_pick_records_nothing() {
         .collect();
     assert_eq!(
         decisions,
-        ["smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 1"],
+        ["smg_selection_decisions_total{model=\"unknown\",selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 1"],
         "{rendered}"
     );
 }

@@ -714,7 +714,7 @@ fn a_streamed_answer_files_its_first_token_under_its_picks_class() {
         Metrics::record_streaming_metrics(answer(Some(Duration::from_millis(120)), None));
     });
     let rendered = handle.render();
-    let labels = "selection=\"cache-aware-default\",outcome=\"deepest_holder\"";
+    let labels = "model=\"m1\",selection=\"cache-aware-default\",outcome=\"deepest_holder\"";
     for series in [
         format!("{SELECTION_TIME_TO_FIRST_TOKEN_SECONDS}_bucket{{{labels},le=\"0.1\"}} 0"),
         format!("{SELECTION_TIME_TO_FIRST_TOKEN_SECONDS}_bucket{{{labels},le=\"0.15\"}} 1"),
