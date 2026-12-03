@@ -128,6 +128,13 @@ struct Handed {
 /// engine keeps of such a call is this and a piece, however long the call.
 const HELD: usize = 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`Engine::wrapping_tags`] looked at for prose before a closing tag: what that
+    /// question costs, for a test to count.
+    pub(crate) static PROSE_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The bytes after the `<` of a closing tag a wrapping stay holds while it reads one between a
 /// block's calls ([`Engine::wrapping_tags`]): a longer run that has not closed is the stay's
 /// text.
@@ -1178,6 +1185,10 @@ impl Engine {
         // began in it: a tag begun in an earlier piece has every byte so far held.
         let mut plain = 0;
         let mut began: Option<usize> = None;
+        // How far this piece was looked at for prose before a closing tag, and whether prose
+        // was found: each byte is looked at once, however many tags follow it in the piece.
+        let mut scanned = 0;
+        let mut prose = false;
         for (at, c) in text.char_indices() {
             let spells = match self.stay.tag.as_mut() {
                 None => {
@@ -1225,8 +1236,16 @@ impl Engine {
                 // model wrote it: begun in this piece it stays in the run it stands in, begun
                 // in an earlier one the bytes held go on as text.
                 let before = here.unwrap_or(plain);
-                let in_prose =
-                    self.stay.begun || text[plain..before].contains(|c: char| !c.is_whitespace());
+                // The run since `plain` is the stay's prose once a byte of it is not
+                // whitespace; the bytes up to `scanned` were looked at already.
+                let from = scanned.max(plain);
+                if !self.stay.begun && !prose && from < before {
+                    #[cfg(test)]
+                    PROSE_ASKED.with(|asked| asked.set(asked.get() + before - from));
+                    prose = text[from..before].contains(|c: char| !c.is_whitespace());
+                    scanned = before;
+                }
+                let in_prose = self.stay.begun || prose;
                 if in_prose {
                     if here.is_none() {
                         self.wrapping(Cow::Owned(format!("<{tag}>")), why, out);

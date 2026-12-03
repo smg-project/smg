@@ -1949,6 +1949,28 @@ mod tests {
         }
     }
 
+    /// Whether a closing tag between a block's invokes stands in prose is asked of each byte of a
+    /// piece once, however many tags follow: a piece of spaces, a word and as many closing tags,
+    /// fed whole, costs work in proportion to its length, where asking the run before each tag
+    /// would cost the square of it. The tags are the prose's, as the model wrote them.
+    #[test]
+    fn prose_before_the_tags_between_invokes_is_asked_of_each_byte_once() {
+        let n = 2_000;
+        let piece = format!("{}x{}", " ".repeat(n), "</a>".repeat(n));
+        let output = format!("</mm:think><tool_call>\n{piece}\n</tool_call>");
+        crate::engine::PROSE_ASKED.with(|asked| asked.set(0));
+        let events = run_with(get_weather(), "", &[&output]);
+        let asked = crate::engine::PROSE_ASKED.with(|asked| asked.get());
+        assert!(
+            asked <= piece.len(),
+            "{asked} bytes asked of a {}-byte piece",
+            piece.len()
+        );
+        assert_eq!(bytes(&events), output);
+        assert!(reported(&events).is_empty(), "{:?}", reported(&events));
+        assert_eq!(shown(&events).as_deref(), Some(piece.trim_start()));
+    }
+
     /// A closing tag between a block's invokes is held while it is read, up to 128 bytes: a
     /// longer run that has not closed is no tag's name, and is the stay's text from there,
     /// released as it arrives. Fed a byte at a time, the bytes no event has accounted for stay
