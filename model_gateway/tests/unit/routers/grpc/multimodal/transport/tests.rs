@@ -294,7 +294,14 @@ fn the_one_pass_wire_write_is_the_default_and_its_switch_turns_it_off() {
     }
     let pools = Mode::Regular.multimodal_wire_pools();
     assert_eq!(
-        shared_image_wire_dtype_over(&registry, "qwen3-vl", pools, &DtypeOverrides::default()),
+        image_wire_facts_over(
+            &registry,
+            "qwen3-vl",
+            pools,
+            Some(&DtypeOverrides::default()),
+            &|| false
+        )
+        .dtype,
         Some(EncoderDtype::BFloat16),
         "the fleet agrees on one dtype"
     );
@@ -308,7 +315,7 @@ fn the_one_pass_wire_write_is_the_default_and_its_switch_turns_it_off() {
         None
     };
     assert_eq!(
-        mm_shared_image_wire_dtype_over(&registry, "qwen3-vl", pools),
+        mm_image_wire_facts_over(&registry, "qwen3-vl", pools).dtype,
         expected,
         "the stages see the fleet's wire dtype unless the switch turns the one-pass write off"
     );
@@ -341,7 +348,7 @@ fn the_image_wire_cap_holds_only_for_an_inline_grpc_fleet() {
                 ))
                 .expect("register");
         }
-        image_wire_cap_over(&registry, "qwen3-vl", pools, rdma_lane_stages)
+        image_wire_facts_over(&registry, "qwen3-vl", pools, None, rdma_lane_stages).cap
     };
     let grpc = |url: &str, runtime: RuntimeType, transport: Option<TransportMode>| WorkerSpec {
         connection_mode: ConnectionMode::Grpc,
@@ -505,8 +512,9 @@ fn the_wire_dtype_is_resolved_over_the_pools_a_modes_pixels_can_reach() {
     ] {
         registry.register(worker).expect("register");
     }
-    let over =
-        |pools: &[RoutingPool]| shared_image_wire_dtype_over(&registry, "qwen3-vl", pools, &plain);
+    let over = |pools: &[RoutingPool]| {
+        image_wire_facts_over(&registry, "qwen3-vl", pools, Some(&plain), &|| false).dtype
+    };
     assert_eq!(
         over(Mode::Regular.multimodal_wire_pools()),
         Some(EncoderDtype::BFloat16)
@@ -648,5 +656,52 @@ fn local_shm_namespace_id_resolves_on_linux() {
     assert!(
         dev.parse::<u64>().is_ok(),
         "st_dev component must be numeric, got {id:?}"
+    );
+}
+
+/// One walk serves the three answers and each reads the pool to its own end:
+/// the transparency rule ends at the second worker of a fleet that mixes
+/// runtimes, while the dtype and the byte bound still read the worker after
+/// it, which takes its pixels as files.
+#[test]
+fn each_wire_answer_reads_the_pools_to_its_own_end() {
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::identity::basic::ConnectionMode;
+
+    use crate::routers::{common::snapshot::WorkerRegistry, grpc::mode::Mode};
+
+    let registry = WorkerRegistry::new();
+    let fleet = [
+        (RuntimeType::Vllm, Some(TransportMode::Inline)),
+        (RuntimeType::Sglang, None),
+        (RuntimeType::Trtllm, None),
+    ];
+    for (i, (runtime, transport)) in fleet.into_iter().enumerate() {
+        let url = format!("grpc://wire-{i}:8000");
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::from_spec(WorkerSpec {
+                    connection_mode: ConnectionMode::Grpc,
+                    runtime_type: runtime,
+                    multimodal_tensor_transport: transport,
+                    ..WorkerSpec::new(url.as_str())
+                })
+                .model(ModelCard::new("qwen3-vl"))
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check())
+                .build(),
+            ))
+            .expect("register");
+    }
+    let pools = Mode::Regular.multimodal_wire_pools();
+    let plain = DtypeOverrides::default();
+    assert_eq!(
+        image_wire_facts_over(&registry, "qwen3-vl", pools, Some(&plain), &|| false),
+        ImageWireFacts {
+            dtype: None,
+            cap: None,
+            transparency: TransparencyPolicy::KeepAlpha,
+        },
+        "the TRT-LLM worker behind the mixed pair ends the dtype and the byte bound"
     );
 }

@@ -272,7 +272,7 @@ For example, `terms: { load.queued: 11, sent.requests: 11 }` prices a request ju
 
 - That is the pair's first decision, which names the decode beside its prefill.
 - Under `plans.pd-pair.decode: after-prefill` it is the decode's own decision. A decode sent with no such decision counts from its dispatch.
-- A controller issues a pair again where a late dispatch files its lease again. The decode counts from that issue too.
+- A controller issues a side again where a late dispatch files its lease again: both sides of a pair, or its decode alone behind the prefill's end. The decode counts from that issue too.
 - So a pair decided while an earlier pair's prefill runs reads that pair's decode as sent.
 - A decode that is issued and never sent counts until an event of the next list ends it.
 - A report sampled between that decision and the decode's dispatch ends the count early. A profile's `sent_report_delay_ms` of a prefill's time or more keeps the decode counted through such a report.

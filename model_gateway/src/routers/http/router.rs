@@ -405,8 +405,8 @@ impl Router {
     /// Asks the controller this gateway is under for the worker of one
     /// request, over the pool [`Self::select_worker_for_model`] places
     /// over, and answers the wait. The route waits on it in its own frame
-    /// and places its request by the answer
-    /// ([`placement::AskedSingle::place`]).
+    /// and hands the answer to its selection
+    /// ([`Self::select_asked_worker_for_model`]).
     fn ask_worker<'k>(
         &self,
         asking: &'k placement::Asking,
@@ -418,6 +418,29 @@ impl Router {
         asking.ask(&self.worker_registry, model_id, pool, None, inputs, stated)
     }
 
+    /// [`Self::select_worker_for_model`] by `asked`, the answer of the
+    /// gateway's controller, behind the route's wait for it
+    /// ([`Self::ask_worker`]). The same pool is read anew: the answer names
+    /// the registry's objects of now. The placer's selection states the
+    /// request again and places it by the answer
+    /// ([`placement::OwnPlacer::select_single_of`]).
+    fn select_asked_worker_for_model(
+        &self,
+        own: placement::OwnPlacer,
+        asked: placement::AskedSingle<'_>,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> placement::Stated,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        let pool = RoutingPool::HttpRegular;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        let snapshot = workers.get_routing_snapshot(model_id);
+        let answer = Some(asked);
+        own.select_single_of(
+            workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
+        )
+    }
+
     /// Select a local, realtime-capable worker for the given model, as the
     /// handle a realtime session keeps to its end.
     ///
@@ -427,12 +450,17 @@ impl Router {
     /// regular HTTP workers advertising the `realtime` label, so realtime
     /// traffic never lands on a worker that can't serve it. Such a set-up
     /// reads the registry's engine once and nothing more of the engine's.
-    async fn select_realtime_worker(
+    ///
+    /// `caller` looks up the record of the set-up's caller, which the
+    /// tenant's layer left on the request. The engine's arm alone makes that
+    /// call, and only under a spec that reads a caller.
+    async fn select_realtime_worker<'m>(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
+        caller: impl FnOnce() -> Option<&'m TenantRequestMeta>,
     ) -> Result<Arc<dyn ExternalWorker>, Response> {
-        if let Some(placed) = self.place_realtime_session(model_id, headers) {
+        if let Some(placed) = self.place_realtime_session(model_id, headers, caller) {
             return placed;
         }
         WorkerSelector::new(&self.worker_registry)
@@ -454,7 +482,8 @@ impl Router {
     /// single binding over the regular HTTP pool, among the workers
     /// advertising the `realtime` label, which is the route's rule
     /// ([`PlacementInputs::candidate_filter`]). It states its headers and
-    /// no text.
+    /// its caller, and no text. The caller's record is looked up where the
+    /// spec in force reads a caller, and nowhere else.
     ///
     /// The gateway's own placer decides it, under a controller too: the
     /// controller is not asked, holds no lease of the set-up and counts no
@@ -471,10 +500,11 @@ impl Router {
     /// is. A REST route resolved an alias already. A WebSocket upgrade and
     /// a WebRTC call name the model as the client wrote it, and with no
     /// engine a worker's card takes such a name.
-    fn place_realtime_session(
+    fn place_realtime_session<'m>(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
+        caller: impl FnOnce() -> Option<&'m TenantRequestMeta>,
     ) -> Option<Result<Arc<dyn ExternalWorker>, Response>> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         // With no engine nothing more is read.
@@ -489,7 +519,12 @@ impl Router {
             ..PlacementInputs::default()
         };
         let pool = RoutingPool::HttpRegular;
-        let selected = own.select_single_uncounted(workers, policies, model_id, pool, inputs)?;
+        // The set-up's caller, for the engine alone: the placement makes
+        // this call, and the meta is looked up inside it.
+        let callers = policies.callers();
+        let stated = || callers.states_by(placement::Stated::nothing(), headers, caller);
+        let selected =
+            own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated)?;
         let site = "Router::select_realtime_worker";
         let placed = self.selected_or_refusal(site, model_id, model_id, selected);
         Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
@@ -498,6 +533,7 @@ impl Router {
     async fn route_realtime_rest<T: RealtimeRestRequest + Sync>(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &T,
         endpoint: &'static str,
         endpoint_label: &'static str,
@@ -505,7 +541,7 @@ impl Router {
         let requested_model = body.model().unwrap_or_default();
         let canonical_model = self.worker_registry.resolve_model_alias(requested_model);
         let model = canonical_model.as_deref().unwrap_or(requested_model);
-        let worker = self.select_realtime_worker(model, headers).await;
+        let worker = self.select_realtime_worker(model, headers, || caller).await;
 
         if let Some(canonical_model) = canonical_model.as_deref() {
             let mut body = body.clone();
@@ -905,7 +941,8 @@ impl Router {
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else.
                 placement::Decider::Controller(asking) => {
-                    self.ask_worker_for_attempt(attempt, &asking, served).await
+                    self.ask_worker_for_attempt(attempt, own, &asking, served)
+                        .await
                 }
             }
         };
@@ -981,7 +1018,9 @@ impl Router {
 
     /// The worker of one attempt of a gateway under a controller: the
     /// controller is asked, its answer waited for, and the request placed
-    /// by it.
+    /// by it, by the route's own selection
+    /// ([`Self::select_asked_worker_for_model`]). `own` is the gateway's own
+    /// placer, as the route read it where it learned who decides.
     ///
     /// The placement stands in two halves around the wait, each over the
     /// attempt's inputs as the lease lends them
@@ -993,6 +1032,7 @@ impl Router {
     async fn ask_worker_for_attempt<T: GenerationRequest>(
         &self,
         attempt: &TypedAttempt<'_, T>,
+        own: placement::OwnPlacer,
         asking: &placement::Asking,
         model_id: &str,
     ) -> Result<placement::Placed, placement::SingleMiss> {
@@ -1005,9 +1045,13 @@ impl Router {
             self.ask_worker(asking, model_id, &inputs, stated)
         });
         let asked = ask.await;
-        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
-        Self::with_attempt_inputs(attempt, |inputs, _| {
-            asked.place(workers, policies, model_id, inputs)
+        Self::with_attempt_inputs(attempt, |inputs, request| {
+            // Stated again as the gateway's own placer states it, the
+            // caller with it: the engine places the answer by one request.
+            let stated = move || placement::Stated::of_limit(request.max_output_tokens());
+            let (headers, caller) = (attempt.headers, attempt.caller);
+            let stated = placement::stating(&self.policy_registry, headers, caller, stated);
+            self.select_asked_worker_for_model(own, asked, model_id, inputs, stated)
         })
     }
 
@@ -1559,7 +1603,7 @@ impl Router {
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else.
                 placement::Decider::Controller(asking) => {
-                    self.ask_transcription_worker(attempt, &asking).await
+                    self.ask_transcription_worker(attempt, own, &asking).await
                 }
             }
         };
@@ -1737,9 +1781,12 @@ impl Router {
     /// asked over the model's HTTP pool as a read of its snapshot gives it,
     /// and an empty pool is refused there, unasked. Behind the wait the
     /// route reads the snapshot anew, as a typed request's placement does
-    /// ([`placement::AskedSingle::place`]): the answer is placed over that
-    /// read, which judges the refusal too
-    /// ([`Self::select_transcription_worker`]).
+    /// ([`Self::select_asked_worker_for_model`]): the route's selection
+    /// places the answer over that read
+    /// ([`placement::OwnPlacer::select_single_of`]), which judges the
+    /// refusal too ([`Self::select_transcription_worker`]). `own` is the
+    /// gateway's own placer, as the route read it where it learned who
+    /// decides.
     ///
     /// The placement stands in two halves around the wait, each over the
     /// attempt's inputs as [`Self::with_transcription_inputs`] lends them:
@@ -1747,6 +1794,7 @@ impl Router {
     async fn ask_transcription_worker(
         &self,
         attempt: &TranscriptionAttempt<'_>,
+        own: placement::OwnPlacer,
         asking: &placement::Asking,
     ) -> Result<placement::Placed, Response> {
         let model_id = attempt.model_id;
@@ -1770,9 +1818,15 @@ impl Router {
         // object of a worker the registry has since laid again, under the
         // address it left.
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
-        let policies = &self.policy_registry;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
         let placed = Self::with_transcription_inputs(attempt, |inputs| {
-            asked.place_of(policies, model_id, &snapshot, inputs)
+            // Stated again with its caller, as the gateway's own placer
+            // states a transcription.
+            let (stated, answer) = (placement::Stated::nothing, Some(asked));
+            let stated = placement::stating(policies, inputs.headers, attempt.caller, stated);
+            own.select_single_of(
+                workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
+            )
         });
         placed.map_err(|miss| self.transcription_refusal(model_id, snapshot.pool(pool), miss))
     }
@@ -3140,10 +3194,13 @@ impl Router {
                 // as a value: no borrow of the request's body stands across
                 // the wait.
                 placement::Decider::Controller(asking) => {
-                    let (workers, policies) = (&self.worker_registry, &self.policy_registry);
                     let stated = self.streamed_caller(&req);
                     let ask = self.ask_worker(&asking, served, &inputs, stated);
-                    ask.await.place(workers, policies, served, inputs)
+                    let asked = ask.await;
+                    // The selection states the caller again where it places
+                    // the answer, under the spec in force behind the wait.
+                    let stated = || self.streamed_caller(&req);
+                    self.select_asked_worker_for_model(own, asked, served, inputs, stated)
                 }
             }
         };
@@ -3678,10 +3735,12 @@ impl RouterTrait for Router {
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/sessions",
             metrics_labels::ENDPOINT_REALTIME_SESSIONS,
@@ -3692,10 +3751,12 @@ impl RouterTrait for Router {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/client_secrets",
             metrics_labels::ENDPOINT_REALTIME_CLIENT_SECRETS,
@@ -3706,10 +3767,12 @@ impl RouterTrait for Router {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/transcription_sessions",
             metrics_labels::ENDPOINT_REALTIME_TRANSCRIPTION,
@@ -3730,8 +3793,11 @@ impl RouterTrait for Router {
         );
 
         let auth_header = header_utils::extract_auth_header(Some(&parts.headers), None);
+        // The caller's record stays on the request's parts: the selection
+        // looks it up where the engine decides.
+        let caller = || parts.extensions.get::<TenantRequestMeta>();
         let worker = self
-            .select_realtime_worker(model, Some(&parts.headers))
+            .select_realtime_worker(model, Some(&parts.headers), caller)
             .await;
 
         handle_realtime_ws(
@@ -3775,8 +3841,9 @@ impl RouterTrait for Router {
         );
 
         let auth_header = header_utils::extract_auth_header(Some(&parts.headers), None);
+        let caller = || parts.extensions.get::<TenantRequestMeta>();
         let worker = self
-            .select_realtime_worker(&parsed.model, Some(&parts.headers))
+            .select_realtime_worker(&parsed.model, Some(&parts.headers), caller)
             .await;
 
         let bind_addr = self
@@ -9828,6 +9895,7 @@ mod tests {
         let guard = placed.guard(None);
         let hook = Box::new(|bytes: Bytes| ChunkStep {
             last: bytes.as_ref() == b"data: [DONE]\n\n",
+            rest: Vec::new(),
             bytes,
         });
         // The upstream stays open behind the chunk the hook ends at.

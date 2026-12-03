@@ -114,7 +114,7 @@ const README_DOCUMENTS: usize = 2;
 const DOCUMENTS: usize = 2;
 
 /// The documents the policy spec's page shows running, counted the same way.
-const PAGE_DOCUMENTS: usize = 9;
+const PAGE_DOCUMENTS: usize = 10;
 
 /// The documents the stages' page shows running, counted the same way.
 const STAGES_DOCUMENTS: usize = 1;
@@ -154,8 +154,8 @@ const BENCHMARKS_DOCUMENTS: usize = 0;
 const README_COMMANDS: usize = 4;
 
 /// The documents the pages show refused: two stand on the guarantees page
-/// and three on the policy spec's page.
-const REFUSALS: usize = 5;
+/// and four on the policy spec's page.
+const REFUSALS: usize = 6;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that

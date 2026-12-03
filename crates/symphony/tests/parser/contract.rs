@@ -143,6 +143,10 @@ fn hy_v3() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::HyV3.format(), keyed_tools()))
 }
 
+fn zaya() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Zaya.format(), keyed_tools()))
+}
+
 fn longcat() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::LongCat.format(), keyed_tools()))
 }
@@ -292,6 +296,13 @@ fn lfm2_5() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Lfm2_5.format(), Declared::default()))
 }
 
+fn lfm2_5_quoted() -> Box<dyn Parser> {
+    Box::new(Engine::new(
+        Table::Lfm2_5Quoted.format(),
+        Declared::default(),
+    ))
+}
+
 fn llama4() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Llama4.format(), recorded_tools()))
 }
@@ -365,6 +376,10 @@ fn function_gemma() -> Box<dyn Parser> {
 
 fn ergo() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Ergo.format(), Declared::default()))
+}
+
+fn ripple() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Ripple.format(), Declared::default()))
 }
 
 fn forced() -> Box<dyn Parser> {
@@ -843,6 +858,12 @@ fn shaped_tags() -> Box<dyn Parser> {
 
 const FORMATS: &[Subject] = &[
     Subject {
+        name: "ripple",
+        new: ripple,
+        outputs: RIPPLE_OUTPUTS,
+        table: Some(Table::Ripple),
+    },
+    Subject {
         name: "qwen3",
         new: qwen3,
         outputs: QWEN3_OUTPUTS,
@@ -853,6 +874,12 @@ const FORMATS: &[Subject] = &[
         new: qwen3_tagged,
         outputs: QWEN3_TAGGED_OUTPUTS,
         table: Some(Table::Qwen3Tagged),
+    },
+    Subject {
+        name: "zaya",
+        new: zaya,
+        outputs: ZAYA_OUTPUTS,
+        table: Some(Table::Zaya),
     },
     Subject {
         name: "qwen2.5",
@@ -949,6 +976,12 @@ const FORMATS: &[Subject] = &[
         new: lfm2_5,
         outputs: LFM_OUTPUTS,
         table: Some(Table::Lfm2_5),
+    },
+    Subject {
+        name: "lfm2.5_quoted",
+        new: lfm2_5_quoted,
+        outputs: LFM_OUTPUTS,
+        table: Some(Table::Lfm2_5Quoted),
     },
     Subject {
         name: "llama4",
@@ -1323,6 +1356,11 @@ const M3_OUTPUTS: &[&str] = &[
      ]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"g\">]<]minimax[>[</invoke>\n\
      ]<]minimax[>[</tool_call>",
     "</mm:think><tool_call>\n<invoke name=\"get_weather\"><city>Par",
+    // A declared string left open before the tag of a parameter declared beside it, then a
+    // value of the sibling's own; cut, the stream ends right after that tag too.
+    "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
+     <city>Par]<]minimax[>[<days>3]<]minimax[>[</days>]<]minimax[>[<opts>]<]minimax[>[<unit>C\
+     ]<]minimax[>[<city>x]<]minimax[>[</opts>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
     // The block's close inside a string value: at the top, nested in an object, and with the
     // start of a tag held before the invoke's own closing tag.
     "</mm:think><tool_call>\n<invoke name=\"get_weather\"><city>Par</tool_call>",
@@ -2095,6 +2133,24 @@ const DSML_OUTPUTS: &[&str] = &[
      </｜DSML｜ invoke>\n</｜DSML｜ calls>",
 ];
 
+/// The ZAYA1 table: a thought and a call; two calls; Qwen's own call block, which is text to the
+/// family; a call cut short; an answer alone; a thought and an answer; a thought the end cuts; and
+/// nothing.
+const ZAYA_OUTPUTS: &[&str] = &[
+    "<think>\nThe user asks about Paris.\n</think>\n\n<zyphra_tool_call>\n<function=get_weather>\n\
+     <parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n\
+     </zyphra_tool_call>",
+    "<zyphra_tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n\
+     </zyphra_tool_call>\n<zyphra_tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n\
+     </parameter>\n</function>\n</zyphra_tool_call>",
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    "<zyphra_tool_call>\n<function=get_weather>\n<parameter=city>\nPar",
+    "Hello!",
+    "<think>\nThe user greets me.\n</think>\n\nHello!",
+    "<think>\nThe user gre",
+    "",
+];
+
 /// Outputs in the tagged syntax: the recorded shapes, and the cuts and faults the assembler
 /// names.
 const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
@@ -2125,6 +2181,23 @@ const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
      </parameter>\n</function>\n</tool_call>",
     "<think>\nThe format is <tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n\
      </parameter>\n</function>\n</tool_call>",
+];
+
+/// The Ripple table: a thought, content and a call; a call inside a thought the model did not
+/// close; a second thought opener in the thought and a thought closer in the content; a call
+/// without its `arguments`; an answer alone; a thought and an answer; text after a call; a call
+/// cut short; a thought the end cuts; and nothing.
+const RIPPLE_OUTPUTS: &[&str] = &[
+    "<think>\nThe user asks about Paris.\n</think>\nLet me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    "<think>\nI ask the tool.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    "<think>\none <think>two\n</think>\nthree </think>four",
+    "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>",
+    "Hello!",
+    "<think>\nThe user greets me.\n</think>\nHello!",
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\nDone.",
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+    "<think>\nThe user gre",
+    "",
 ];
 
 const QWEN3_OUTPUTS: &[&str] = &[
@@ -2674,9 +2747,10 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
     let mut finished = false;
     // Whether the last event was the word of a call, or a string in it, that the stream's stop
     // closed (`Malformed { OpenAtTheStop }`, of no bytes), or of a string the call's closing
-    // marker closed (`Malformed { OpenAtTheMarker }`): the fragment right after it may close the
-    // string with no byte of the output behind it, since the model's own end of output, or of
-    // the call, is what closed it.
+    // marker closed (`Malformed { OpenAtTheMarker }`) or the tag of a parameter declared beside
+    // it closed (`Malformed { OpenAtASiblingsTag }`): the fragment right after it may close the
+    // string with no byte of the output behind it, since the model's own end of output, of the
+    // call, or of the value is what closed it, its bytes the call's or the next parameter's.
     let mut after_the_stops_word = false;
     for (at, event) in events.iter().enumerate() {
         let place = || format!("{name}: {text:?} cut at {cuts:?}, event {at}: {event:?}");
@@ -2703,9 +2777,10 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                     // A fragment that closes a string the arguments so far left open carries the
                     // bytes that closed it, the model's quote, closing tag or token: a closing
                     // quote with no byte of the output behind it (none, or whitespace alone) is
-                    // one the reader made up for a value the model never closed. The one
-                    // exception is the model's own end of output: the stop has no bytes, and the
-                    // word right before the fragment says the stop closed the string.
+                    // one the reader made up for a value the model never closed. The exception
+                    // is a string the model's own end closed (of output, of the call, or of the
+                    // value at a sibling's tag), whose bytes are no byte of the string: the word
+                    // right before the fragment says so.
                     assert!(
                         !closes_an_open_string(so_far, json)
                             || !source.text.trim().is_empty()
@@ -2778,12 +2853,15 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
             }
             Event::Malformed { text, why } => {
                 // The word of a call, or a string in it, that the stream's stop closed, or of a
-                // string the call's closing marker closed: the fragment right after it may close
-                // the string with no bytes behind it, and the call's arguments at its end are
-                // whole JSON, which the end checks as for a call no word was said about.
+                // string the call's closing marker or a sibling parameter's tag closed: the
+                // fragment right after it may close the string with no bytes behind it, and the
+                // call's arguments at its end are whole JSON, which the end checks as for a call
+                // no word was said about.
                 let stops_word = matches!(
                     why,
-                    MalformedReason::OpenAtTheStop | MalformedReason::OpenAtTheMarker
+                    MalformedReason::OpenAtTheStop
+                        | MalformedReason::OpenAtTheMarker
+                        | MalformedReason::OpenAtASiblingsTag
                 ) && text.text.is_empty();
                 after_the_stops_word = stops_word;
                 // A word of a reading that costs the call nothing (a closing tag that names
@@ -3036,6 +3114,7 @@ fn calls_are_numbered_from_zero_in_order_with_ids_that_count_from_a_nonce_of_the
 const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
     ("qwen3", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>\n"),
     ("qwen2.5", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
+    ("ripple", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
     (
         "qwen3 tagged",
         "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",

@@ -13,8 +13,8 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{connect_info::ConnectInfo, Request, State},
-    http::{header::InvalidHeaderName, Extensions, HeaderMap, HeaderName},
+    extract::{connect_info::ConnectInfo, FromRequestParts, Request, State},
+    http::{header::InvalidHeaderName, request::Parts, Extensions, HeaderMap, HeaderName},
     middleware::Next,
     response::Response,
 };
@@ -213,6 +213,26 @@ fn attach_route_request_meta(
     }
     request.extensions_mut().insert(request_meta);
     Ok(())
+}
+
+/// The request's route meta, taken off the request for a handler whose
+/// route only lends it on, as a realtime session's set-up does. No copy is
+/// made, where the `Extension` extractor clones the meta. A request that
+/// carries none gives none.
+///
+/// Nothing behind such a handler reads the request for its meta: the
+/// extractor of the body is all that follows.
+pub(crate) struct TakenRouteRequestMeta(pub(crate) Option<RouteRequestMeta>);
+
+impl<S> FromRequestParts<S> for TakenRouteRequestMeta
+where
+    S: Send + Sync,
+{
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
+        Ok(Self(parts.extensions.remove::<RouteRequestMeta>()))
+    }
 }
 
 impl TenantResolutionState {

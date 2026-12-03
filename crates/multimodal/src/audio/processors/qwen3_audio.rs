@@ -804,7 +804,7 @@ mod tests {
     #[test]
     fn reads_preprocessor_and_nested_model_config() {
         let preprocessor = PreProcessorConfig::from_json(
-            r#"{"sampling_rate": 16000, "feature_size": 64, "n_fft": 320, "hop_length": 80, "n_samples": 4800000}"#,
+            r#"{"sampling_rate": 16000, "feature_size": 64, "n_fft": 320, "hop_length": 80, "n_samples": 4800000, "padding_value": 0.25}"#,
         )
         .unwrap();
         let params = Qwen3AudioParams::from_configs(
@@ -818,6 +818,7 @@ mod tests {
         assert_eq!(params.n_fft, 320);
         assert_eq!(params.hop_length, 80);
         assert_eq!(params.n_window, 64);
+        assert_eq!(params.padding_value, 0.25);
         assert_eq!(params.max_samples, None);
 
         let truncating_preprocessor = PreProcessorConfig::from_json(
@@ -827,6 +828,13 @@ mod tests {
         let params =
             Qwen3AudioParams::from_configs(&serde_json::json!({}), &truncating_preprocessor);
         assert_eq!(params.max_samples, Some(4_800_000));
+
+        let chunked_preprocessor = PreProcessorConfig::from_json(
+            r#"{"sampling_rate": 16000, "chunk_length": 30, "truncation": true}"#,
+        )
+        .unwrap();
+        let params = Qwen3AudioParams::from_configs(&serde_json::json!({}), &chunked_preprocessor);
+        assert_eq!(params.max_samples, Some(480_000));
 
         let params = Qwen3AudioParams::from_configs(
             &serde_json::json!({

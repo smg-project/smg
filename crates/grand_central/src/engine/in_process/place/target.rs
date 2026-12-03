@@ -364,7 +364,7 @@ pub(super) fn single<'a>(
 /// ([`KeySources::target`](crate::document::KeySources::target)).
 pub(super) fn number(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
     let sources = spec.key_sources_for(request.model, request.phase())?;
-    sources.target_by(&super::ByKeptName(request.headers))
+    sources.target_by(&super::ByKeptName::of(request))
 }
 
 /// What holds a pair to the workers its request names: the number

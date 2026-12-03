@@ -64,8 +64,9 @@
 //! states the field in its frame over a session of protocol 2 or later
 //! (`DecisionGuard::asked`), as the placing call's own frame does
 //! (`InProcess::place_asked`): the controller issues the prefill alone, and
-//! the decode is booked at its send. Over a session of protocol 1 the frame
-//! states none, and the controller issues both sides at the first ask.
+//! the decode is booked at its send. Over a session welcomed on a version
+//! the hello did not offer the frame states none, and the controller issues
+//! both sides at the first ask.
 //! A decode is asked again over a link by a call that waits: the placing
 //! call's two halves (`Placement::decode_asked`, then `decode_placed`), and
 //! the handle's own for a host that asked it by itself
@@ -810,11 +811,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// with that prefill stands on a controller's file from here while the
     /// prefill runs, and has the deadline's span from the prefill's end.
     ///
-    /// The deadline does not run for an encode request placed by its
-    /// controller's answer (`Asked::place`, under the feature `follower`):
-    /// that call says the encode side's dispatch where it takes the
-    /// answer, and the controller's file keeps the pair's lease from there
-    /// until this word, however long the encode runs.
+    /// An encode request placed by its controller's answer, where the
+    /// placement names an encoder, has the encode side's dispatch said by
+    /// that call (`Asked::place`, under the feature `follower`). A
+    /// controller that hears it inside the lease's deadline keeps the
+    /// pair's lease from there until this word, however long the encode
+    /// runs. The deadline runs as for any lease where the placement names
+    /// no encoder, and where that word reaches the controller behind it.
     pub fn dispatched(&mut self, now: Instant) {
         self.owed = self.dispatch(self.owed, self.target.id, now);
     }
@@ -1053,9 +1056,10 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// offered. The controller then issues the prefill's lease alone. The
     /// handle's decode stands chosen ([`Self::decode_chosen`]), its send
     /// books it ([`Self::dispatched_decode`]), and a decode never sent
-    /// leaves with its prefill under no word. Over a session of protocol 1
-    /// the frame states none, and a controller that predates the word reads
-    /// none: either issues both sides, and the handle holds them as issued.
+    /// leaves with its prefill under no word. Over a session welcomed on a
+    /// version the hello did not offer the frame states none, and a
+    /// controller that predates the word reads none: either issues both
+    /// sides, and the handle holds them as issued.
     /// [`Self::decode_chosen`] tells the two answers apart, and not which
     /// of the two causes brought the second. The link tests no word of a
     /// later decode under the lock its frame is queued under, since the
@@ -1092,12 +1096,11 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// takes a session whose welcome chose protocol 2, or a later version
     /// the link's hello offered.
     ///
-    /// A request that states a demand over a session on protocol 1 is
-    /// answered [`DecisionUnavailable::Unsent`] with [`Error::OutOfRange`]
-    /// before anything is sent, and its host decides it itself. Its
-    /// controller may read no demand, and would then pick among workers
-    /// the demand rules out. So is one over a version the hello did not
-    /// offer.
+    /// A request that states a demand over a session welcomed on a version
+    /// the hello did not offer is answered [`DecisionUnavailable::Unsent`]
+    /// with [`Error::OutOfRange`] before anything is sent, and its host
+    /// decides it itself. Its controller may read no demand, and would then
+    /// pick among workers the demand rules out.
     ///
     /// A shed keeps the stage of the demand that left nobody
     /// (`Shed::emptied_by`), as the door in process names it, and three
@@ -1351,8 +1354,8 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[cold]
     #[inline(never)]
     fn demands_sendable(link: &Link) -> Result<(), DecisionUnavailable> {
-        // A controller on protocol 1 reads no demand, and a welcome on a
-        // version the hello did not offer says nothing of it. One on
+        // A controller older than protocol 2 reads no demand, and a welcome
+        // on a version the hello did not offer says nothing of it. One on
         // protocol 2 holds a demand on every frame, or ends the stream by
         // the field's name where its build reads none on that frame. So no
         // demand is dropped on the way.

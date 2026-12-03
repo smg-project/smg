@@ -35,8 +35,8 @@
 //! the call. Its wait goes to the rule. It is not asked that one decision
 //! more.
 //!
-//! Under a binding either of whose two pickers takes turns, the rule is
-//! asked of both lists ahead of the call's first decision ([`Ahead`]). A
+//! Where a picker that may decide a side of the pair takes turns, the rule
+//! is asked of both lists ahead of the call's first decision ([`Ahead`]). A
 //! list of which it refuses a worker and takes another is lent with the
 //! rule's places from that decision on ([`held_first`]): the request's
 //! turn of that list goes among them. The routine behind an ask then
@@ -501,11 +501,11 @@ pub(super) fn unnamed<'a>(
 
 /// Whether the first decision of a pair that left its hold takes no turn
 /// of a list ([`unnamed`]), over the pair's two `lists`, a pair's own or
-/// an encode request's. The request states a rule, a picker of its pair's
-/// binding takes turns, and a prefill of the lists pairs with a decode:
-/// the hold's own opening ([`Ahead::of`]). Under pickers that keep no
-/// order no turn is taken, and over lists where nothing pairs the first
-/// decision refuses the request ahead of any pick.
+/// an encode request's. The request states a rule, a picker that may
+/// decide a side of its pair takes turns, and a prefill of the lists pairs
+/// with a decode: the hold's own opening ([`Ahead::of`]). Under pickers
+/// that keep no order no turn is taken, and over lists where nothing pairs
+/// the first decision refuses the request ahead of any pick.
 ///
 /// And the rule alone left the count nobody: `ruled_out` says whether the
 /// same count, asking no rule, counts a prefill. It is asked behind the
@@ -528,10 +528,11 @@ pub(super) fn nobody_named(
 /// What a route's rule takes of a pair's two lists, asked ahead of the
 /// call's first ask: for a pair, and for an encode request over the
 /// pair's two of its three lists ([`super::encode`]), that states a rule,
-/// under a binding either of whose two pickers takes turns
-/// ([`Engine::pair_turns_for`](crate::engine::Engine::pair_turns_for)).
-/// One decision of a pair turns both lists, so either side's picker holds
-/// the two.
+/// where a picker that may decide a side of its pair takes turns
+/// ([`Engine::pair_turns_for`](crate::engine::Engine::pair_turns_for)):
+/// either picker of a pair binding its model's requests can take, or of
+/// that binding's canary. One decision of a pair turns both lists, so
+/// either side's picker holds the two.
 ///
 /// The rule is asked of the prefills, then of the decodes, among the
 /// places the caller states for each ([`taken_ahead`]): of every such
@@ -566,9 +567,9 @@ pub(super) fn nobody_named(
 /// Nothing is asked here over lists none of whose prefills pairs with a
 /// decode ([`nothing_pairs`]): no decision can pair there, whatever a rule
 /// takes, and the call's first decision refuses the request with no rule
-/// asked. Nor under a binding neither of whose pickers takes turns: the
-/// rule is then asked of a decision's targets, and of the two lists where
-/// no target holds ([`again`]).
+/// asked. Nor where no picker that may decide a side of the pair takes
+/// turns: the rule is then asked of a decision's targets, and of the two
+/// lists where no target holds ([`again`]).
 #[derive(Default)]
 pub(super) struct Ahead {
     /// The places of the prefills the rule takes, where it refuses one.
@@ -594,7 +595,7 @@ pub(super) struct Ahead {
 
 impl Ahead {
     /// Asks `request`'s rule of `lists` ahead of its call's first ask,
-    /// under a pair binding one of whose pickers takes turns.
+    /// where a picker that may decide a side of its pair takes turns.
     pub(super) fn of(
         engine: Loaded<'_, '_>,
         request: &PlaceRequest<'_>,

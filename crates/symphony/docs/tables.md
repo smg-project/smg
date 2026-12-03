@@ -58,6 +58,25 @@ The definition is the table below; the `Engine` runs it, and decides everything 
 The tests here are the engine's as much as this format's: they were written against the hand-written
 parser this table replaced, and hold the table to the same events.
 
+## Ripple (`ripple`)
+
+The markers are Qwen3's under the JSON syntax: an optional thought between `<think>` and
+`</think>` that the model opens itself, each tool call between `<tool_call>` and `</tool_call>`
+as one JSON object with `name` and `arguments`, everything else content. The turn opens with
+`<|im_start|>assistant`.
+
+What sets the table apart from `qwen3` is how the family reads a marker out of its place:
+
+- A call's marker inside a thought the model did not close ends the thought and opens the call.
+  `qwen3` reads the whole call as thought text, so the call is lost.
+- A second `<think>` inside the thought is dropped where it stands. `qwen3` shows it as thought
+  text.
+
+Everything else reads as under `qwen3`: a `</think>` in the content stays content, a call with no
+`arguments` member takes an empty object, and a turn with no thought is content.
+The structural tags write a turn as under `qwen3` too: the table carries the layout `qwen3` gives
+the checkpoint.
+
 ## DeepSeek V4.1 (`deepseek_v4_1`)
 
 What this table says beyond the Qwen ones:
@@ -429,6 +448,14 @@ What this table says beyond the DSML one:
   `<tool_call>` and after `</invoke>`), `invoke` one call's arguments, read by the XML assembler
   (`tagged::xml`); a second invoke before the first closed ends the first,
   and the block's close ends an invoke still open.
+- **A block's closer behind the separator, outside a block, is dropped.** `</invoke>` or
+  `</tool_call>` with the separator right before it, in the content before, between or after
+  blocks, is the template's markup the model left there: dropped with the separator, the text
+  around it kept (`Hello ]<]minimax[>[</invoke>world` reads `Hello world`), and nothing counted.
+  Without the separator right before it the closer is the answer's text, a marker out of place,
+  and inside the thought it is the thought's text. A request that shows call markup (no tools,
+  `tool_choice: none`) keeps the closer as the model wrote it. The other markers out of place
+  keep that rule, `</mm:think>` after text among them.
 
 ## Step 3 (`steptml`)
 
@@ -852,6 +879,20 @@ What the table leaves open: a live reading on an engine (owed with the family's 
 base checkpoints' template (`llama-4-scout-17b-16e`), which writes JSON objects back to back behind
 the python markers, another format no table reads yet; and the structural tag of a forced call,
 which writes the bare list as the `xlam` table's does and is not yet proven on an engine.
+
+## LFM2.5, the quoted values (`lfm2.5_quoted`)
+
+The `lfm2.5` table (its markers, rows, turn opener and the bound on a JSON answer's whitespace)
+for a template that writes a string argument between double quotes as it is, with no escape
+(`[open(path="C:\tmp\", title="the "draft" copy")]`), and every other value as Python writes
+it (`True`, `None`, `3`, `['a', 'b']`). Its calls read in `Dialect::LFM2_5_QUOTED`
+(`Values::QuotedStrings`): the text between the double quotes reads as written and is always a
+string, whatever the tool declares (`"None"` is that word, `"3"` those digits), a value that
+ends in a backslash closes at its quote, a quote inside a value reads as the Llama 4 section
+says, and a value written bare, a single-quoted string included, reads as Python's. The
+structural tag of a forced call writes a string between double quotes as it is, `True`,
+`False` and `None` as Python does, and a list as JSON (`["a", "b"]`, `[true, null]`) where the
+template writes Python's repr (`['a', 'b']`, `[True, None]`); the reader takes both.
 
 ## Sarashina (`sarashina`)
 
@@ -1367,10 +1408,21 @@ as for every table, and which result answers which call is the chat template's t
 What the table leaves out, for want of fixtures: no recorded set stands for the family yet, so
 its unit case holds these readings, and nothing holds a shape a served checkpoint may add to them.
 
-The tag of a forced call does not write the template's text inside the markers. A table under the
-JSON syntax takes the JSON family's tag: the opener, a newline, `{"name": NAME, "arguments": `, the
-arguments, `}`, a newline, the closer, which is how the Qwen templates write a call. This
-checkpoint's template writes the object compact and with no newline
-(`<ctrl3>{"name":NAME,"arguments":{…}}<ctrl4>`), so a forced call carries two newlines and the
-wrapper's blanks that the template does not write. The table reads both spellings the same; its
-unit tests hold the tag as it stands and a turn in the template's spelling.
+The tag of a forced call writes the template's text inside the markers. A table under the JSON
+syntax takes the JSON family's tag where it says nothing else: the opener, a newline,
+`{"name": NAME, "arguments": `, the arguments, `}`, a newline, the closer, which is how the Qwen
+templates write a call. This checkpoint's template writes the object compact and with no newline
+(`<ctrl3>{"name":NAME,"arguments":{…}}<ctrl4>`), and the table's layout says so: its call writes
+the header `{"name":NAME,"arguments":` and the trailer `}`, and the tag takes both. The table
+reads both spellings the same; its unit tests hold the tag and a turn in the template's spelling.
+
+## ZAYA1 (`zaya`)
+
+The turn is Qwen 3.5's under the tagged syntax: a thought between `<think>` and `</think>`, and
+each tool call in the tags `<function=NAME>` and `<parameter=KEY>`, each value on a line of its
+own. Where Qwen writes `<tool_call>` and `</tool_call>` around a call, the family writes
+`<zyphra_tool_call>` and `</zyphra_tool_call>`, and Qwen's own markers are text to it.
+
+The table is `qwen3`'s under the tagged syntax with those two markers in place of Qwen's, built
+by the same function, so everything else reads and writes as under `qwen3`. The checkpoints'
+template ends the generation prompt inside an open thought, as Qwen 3.5's does.

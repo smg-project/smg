@@ -348,8 +348,8 @@ fn frame<G: Generation>(
     // engine's own call's to decline, and so are items beside a table of
     // another length than its list. A decode call is a pair's: it states
     // no item, whatever its request. Its word is older than protocol 2, and
-    // a controller of protocol 1 may predate it: the call is asked over a
-    // session of protocol 2 or a later one. The link holds that for the
+    // a controller older than that version may predate it: the call is asked
+    // over a session of protocol 2 or a later one. The link holds that for the
     // session that takes the frame, under its lock (`Link::ask`): the read
     // here spares the making of a frame that would not leave.
     let declined = match (decode_of, &request.lists) {

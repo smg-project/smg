@@ -241,7 +241,9 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - It books the new first target and gives the decode five seconds to dispatch.
 - A dispatch on a chosen side can also book a target from the original pick. An index outside the pick books none, and the side stays chosen.
 - `MemoryStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
-- A lease the sweep took whole stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most. A dispatch in that time files it again, books each side that waited and answers `true`. A pair takes its prefill's dispatch for that.
+- A lease the sweep took off its file stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most. A dispatch in that time files it again, books each side that waited and answers `true`.
+- A pair takes its prefill's dispatch for that, or its decode's where the prefill had ended. A pair with a side in flight stays on file: the side the sweep ended there takes no later dispatch.
+- A pair with a side released as `ReleaseReason::Abandoned` ahead of the sweep is not kept so.
 - A dispatch that names `Side::Encode` on a pair's lease dispatches no side. Said while the prefill waits, it keeps the lease out of `MemoryStore::expire` until the prefill's dispatch, a release or the end of its gateway.
 
 `issue_decode` refuses with a reason:
@@ -468,3 +470,16 @@ These calls belong to a host's own code, not to a spec.
 - `Engine::decide_decode` is handed no first decision. A pair with no key under `percent` is decided there by the binding's own decode profile, so a host on it does not say the word.
 - A pair says whether the canary decided it in its decode byte: `DecodePlacing::under_canary`. A placement labels each side by the profile that ran it, in `Placement::profile` and `Placement::decode_profile`.
 - [The policy spec](policy-spec.md#a-canary-profile) has the rules.
+
+**A session id the engine issues.**
+
+- A host says that it issues ids where it validates a spec: its catalog is `StageRegistry::builtin().issuing_session_ids()`. Over any other catalog the validator refuses `issue_session_id`.
+- The host lends each request a value: `request.issued_session = Some(&issued)`, where `issued` is `engine::IssuedSession::over(&headers, own)`. `own` names the header that holds the host's own id of the request.
+- The engine asks the value at one place: where the binding's rule issues ids and the request brings no key. The id is derived of that header's value, and it is the request's routing key.
+- A request that is lent no value is issued no id. It stays keyless, as under a rule that issues none.
+- The host owes that header for the word to act. A request that bears none is issued nothing and stays keyless.
+- A host that writes its own id onto a request for this word alone asks `InProcess::issues_session_ids` first: one load.
+- `IssuedSession::id` then holds the id. The host hands it to its client, which sends it back under the header that `KeySources::issues` names.
+- The host's owned answer takes both from the value: `Placed::issuing`. It says them where the host writes its response: `Placed::issued_session` and `Placed::issued_session_header`.
+- One own id is one session id. A host may lend a request a new value at each call: each answers the same id.
+- A request that was not placed may hold an id with no pin under it. [The policy spec](policy-spec.md#a-session-id-the-engine-issues) has the rules.

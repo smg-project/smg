@@ -157,6 +157,13 @@ impl InProcess {
     ) {
         let document = self.document.load();
         let engine = document.spec.engine();
+        // The lines of an admission that is on read the snapshot first,
+        // under the task's catch: each worker's new report restates its
+        // part ([`Self::admitted_loads`]).
+        if engine.admitted().is_some() {
+            let now = tokio::time::Instant::now().into_std();
+            let _restated = self.held(|| self.admitted_loads(newest, now));
+        }
         if !engine.keeps_loads() {
             return;
         }

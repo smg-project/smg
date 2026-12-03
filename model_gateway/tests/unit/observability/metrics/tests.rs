@@ -1936,7 +1936,8 @@ fn time_per_router_record_contended() {
 
 /// The chat path's remaining per-request records (the selection, the
 /// cache-aware decision, the index lookup, the routing-key source, the
-/// admission gauges, the body path, the early release) render the same
+/// admission gauges, the body path, the early release, the images of a
+/// request) render the same
 /// through kept handles as through a key built per record: the same
 /// series with the same values. A second pass through kept handles,
 /// under another recorder, renders them again: the reset between the
@@ -1982,6 +1983,9 @@ fn the_per_request_records_render_the_same_through_kept_handles() {
         Metrics::record_request_body_path("buffered", "no_available_worker");
         Metrics::record_request_buffers_released_early(300);
         Metrics::record_request_buffers_released_early(200);
+        Metrics::record_mm_request_images("m1", "none", 0);
+        Metrics::record_mm_request_images("m1", "none", 0);
+        Metrics::record_mm_request_images("m2", "inline", 3);
     };
     let built = render_with_recorder(|| {
         handles::force_on_this_thread(Some(false));
@@ -2012,6 +2016,8 @@ fn the_per_request_records_render_the_same_through_kept_handles() {
         "smg_kv_index_lookup_seconds_count{index=\"chain\"} 2",
         "smg_kv_index_lookup_seconds_count{index=\"reference\"} 1",
         "smg_kv_index_lookup_seconds_sum{index=\"reference\"} 0.000008",
+        "smg_mm_request_images_count{model=\"m1\",source_class=\"none\"} 2",
+        "smg_mm_request_images_sum{model=\"m2\",source_class=\"inline\"} 3",
         "smg_routing_key_source_total{source=\"header\"} 1",
         "smg_admission_queue_depth 1",
         "smg_admission_inflight 1",

@@ -367,8 +367,8 @@ impl Gateway {
     /// where Grand Central places the request
     /// ([`InProcess::labelled_count`](smg_grand_central::engine::InProcess::labelled_count)).
     /// A regular family that holds no such worker then takes no request:
-    /// its router would shed each one under the labels' name while the
-    /// other family holds a worker for it.
+    /// its router would shed each one under the labels' name while
+    /// another family has weight.
     ///
     /// The draw states what a regular router's placement states: the
     /// model's own name behind an alias, and the single phase. The count
@@ -383,12 +383,13 @@ impl Gateway {
     ///   label, or no one binding takes the model's every request (the
     ///   call's own page lists each case). Nothing for one pool is nothing
     ///   for every pool, so the next is not asked.
-    /// - Where the labels leave no regular family a worker: the drawn
-    ///   family's router sheds the request under the labels' name, as
-    ///   before. With every weight at zero the default router would answer
-    ///   in its place.
+    /// - Where that leaves no family a weight: the drawn family's router
+    ///   sheds the request under the labels' name, as before. With every
+    ///   weight at zero the default router would answer in its place.
     ///
-    /// A pair family keeps its pools' sizes.
+    /// A pair family keeps its pools' sizes. Beside regular families that
+    /// hold no labelled worker it takes the model's every request, and its
+    /// route refuses them where the spec binds no pair plan.
     fn by_labelled_workers(
         &self,
         model: Option<&str>,
@@ -408,7 +409,6 @@ impl Gateway {
         let canonical = self.worker_registry.resolve_model_alias(model);
         let model = canonical.as_deref().unwrap_or(model);
         let mut labelled = weights;
-        let mut carried = 0;
         for (weight, family) in labelled.iter_mut().zip(&ROUTER_FAMILIES) {
             let [pool @ (RoutingPool::HttpRegular | RoutingPool::GrpcPipelineRegular)] =
                 family.pools
@@ -423,9 +423,8 @@ impl Gateway {
                 return weights;
             };
             *weight = count;
-            carried += count;
         }
-        if carried == 0 {
+        if labelled.iter().all(|weight| *weight == 0) {
             weights
         } else {
             labelled
@@ -1227,6 +1226,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1237,7 +1237,7 @@ impl RouterTrait for Gateway {
         };
         let model = body.model.as_deref();
         self.dispatch(model, miss, |router| async move {
-            router.route_realtime_session(headers, body).await
+            router.route_realtime_session(headers, caller, body).await
         })
         .await
     }
@@ -1245,6 +1245,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1255,7 +1256,9 @@ impl RouterTrait for Gateway {
         };
         let model = body.session.model.as_deref();
         self.dispatch(model, miss, |router| async move {
-            router.route_realtime_client_secret(headers, body).await
+            router
+                .route_realtime_client_secret(headers, caller, body)
+                .await
         })
         .await
     }
@@ -1263,6 +1266,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1274,7 +1278,7 @@ impl RouterTrait for Gateway {
         let model = body.model.as_deref();
         self.dispatch(model, miss, |router| async move {
             router
-                .route_realtime_transcription_session(headers, body)
+                .route_realtime_transcription_session(headers, caller, body)
                 .await
         })
         .await
@@ -1599,13 +1603,14 @@ mod tests {
             ),
             (
                 gateway
-                    .route_realtime_session(None, &body(json!({"type": "realtime"})))
+                    .route_realtime_session(None, None, &body(json!({"type": "realtime"})))
                     .await,
                 "No router available for realtime session request",
             ),
             (
                 gateway
                     .route_realtime_client_secret(
+                        None,
                         None,
                         &body(json!({"session": {"type": "realtime"}})),
                     )
@@ -1615,6 +1620,7 @@ mod tests {
             (
                 gateway
                     .route_realtime_transcription_session(
+                        None,
                         None,
                         &body(json!({"type": "transcription"})),
                     )

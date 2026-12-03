@@ -42,7 +42,7 @@ const DIGESTS: &[(&str, &str)] = &[
     // admission of its own that is off.
     (
         "pair-and-single-admissions.yaml",
-        "sha256:68a833b43df26e3207ae79c8bfbdc941b0f7309b95d744a7c3623c1ebff87d17",
+        "sha256:29a1f48b2c544817d8a9a0a9e574752f83bb7f8e084597141b65c744877fc2d4",
     ),
 ];
 

@@ -89,7 +89,8 @@ impl Engine {
     /// ([`Self::pair_first_taker`]), which is an encode request's too. The
     /// pair bindings a model's requests can take list their labels alike,
     /// by the spec's check: so the first answers for the one a request's
-    /// facts choose, and for a decode decided again, which asks no fact.
+    /// facts choose, at a pair's first decision and at a decode decided
+    /// again, whichever binding that call's request takes.
     /// Zero where that binding lists no label, and where no pair binding
     /// takes the model. Cold and out of line: asked for a pair under a
     /// document that holds a binding to labels, and for one that names its

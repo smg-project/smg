@@ -29,15 +29,15 @@ admissions:
       - pool: decode
         used: { sent.requests: 1 }
         capacity: 8
-    max_wait_ms: 60000
-    max_held: 500
+    queue_timeout_ms: 60000
+    queue_size: 500
     retry_after_s: { min: 10, max: 30 }
   singles:
     lines:
       - used: { load.queued: 1, sent.requests: 1 }
         capacity: 4
-    max_wait_ms: 30000
-    max_held: 100
+    queue_timeout_ms: 30000
+    queue_size: 100
     retry_after_s: { min: 5, max: 15 }
 bindings:
   - match: { model: "*", phase: [prefill, decode] }

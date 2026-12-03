@@ -53,6 +53,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
+| `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
@@ -60,17 +61,31 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | `keying_by_binding` | It reads a request's key by the binding that takes the request: through `InProcess::place` or `InProcess::place_overriding`, or by `AppliedSpec::key_sources_of` in its own maker. | A `sessions` rule in a spec that matches on a fact of the request. |
 | `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked` and what their answers hand on. No maker of its own makes a request. | What its sum opens. Today that is what `keying_by_binding` and `following_first_decisions` open. |
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` binding. |
-| `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. No build takes an admission that is on yet. |
+| `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. No build holds a request yet. |
 
-Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls, the second where its priority scheduler is on. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls, the second where its priority scheduler is on. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+
+The two `stating` calls are said of every request the host places, under any plan. A pair's request states its tenant and its band too, and a `pd-pair` binding matches by them.
 
 `asking_by_placing_calls` is a sum. It says each word the placing calls keep with nothing more asked of their host. Today those are `keying_by_binding` and `following_first_decisions`.
 
+A catalog that says `keying_by_binding` is refused an admission that is on, as the SMG gateway and the standalone service are. The word stands in for those two hosts until a gateway shows an admission's counts.
+
+A host that links the library runs an admission under `mode: log-only`. This holds there in this build:
+
+- `InProcess::admission_counts` tells the host each admission's counts, by band and by answer. `InProcess::admission_lines` tells each line's use, its limit and the workers it counts. The engine writes no log line of them.
+- A placing call judges its request once, at its first ask. A stage may place a request, or ask a decision, from inside a decision of its thread. Such a request is judged at the first ask of its own call.
+- `InProcess::decide_at` and `PairLists::decide` judge at each decision: a host that asks one again for the same request states a later attempt, or the request is judged again.
+- A host that decides over rows of its own, by `Engine::decide` or `Engine::decide_pair`, has no request judged.
+- The engine's own task feeds the lines each load snapshot. In a host that does not spawn it, a line that reads a `load.` name takes no report behind its list's first ask. Every request of a held band soon counts as `would-hold` there.
+- A worker list's lines are those of the model the list was first asked for. A request of another model over the same list is not judged.
+- A request that names its profile is judged against lines of that profile's own document. No report feeds those lines, and neither reader shows them or their counts.
+
 A word joins the sum only where those calls keep it by themselves, and a case through `InProcess::place` shows it. From that landing every host that says the sum takes what the word opens. A host with a maker or rows of its own says each word it keeps, by that word's own call.
 
-One entry is handed no first decision: `Engine::decide_decode`. A host that decides a later decode by it does not say `following_first_decisions`. The standalone service takes that word off every catalog. It decides a later decode off a file of leases, which keeps no word of the first decision.
+One entry is handed no first decision: `Engine::decide_decode`. A host that decides a later decode by it does not say `following_first_decisions`. The standalone service takes that word off every catalog. It decides a later decode off a file of leases, which keeps no word of the first decision. It takes `issuing_session_ids` off every catalog too: no frame of its clients asks an id.
 
-The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions). It has those of [a pair's canary](policy-spec.md#a-canary-profile) too.
+The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions). It has those of [a pair's canary](policy-spec.md#a-canary-profile) and of [an issued id](policy-spec.md#a-session-id-the-engine-issues) too.
 
 A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a shadow. Any other profile keys by its own blocks, and its depths are held to them. A shadow is held by its name alone, at its live profile's own depth too.
 

@@ -32,13 +32,14 @@
 //! `heard_on` and the method `profile` of [`StagePlace`].
 
 // `Takers` is named only by doc links of this module.
-use std::sync::Arc;
-
 #[cfg(doc)]
 use super::Takers;
 use super::{Engine, StagePlace};
 #[cfg(feature = "in-process")]
 use crate::engine::view::Session;
+// `DispatchCredit` is named only by doc links of this module.
+#[cfg(doc)]
+use crate::tracking::dispatch_credit::DispatchCredit;
 #[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 // `Needs` and `SessionTable` are named only by doc links of this module,
@@ -52,9 +53,8 @@ use crate::{
         view::WorkerId,
     },
     stages::lifecycle::Lifecycle,
-    tracking::{
-        dispatch_credit::DispatchCredit,
-        lease::{EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
+    tracking::lease::{
+        EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
     },
 };
 
@@ -241,7 +241,12 @@ impl Engine {
 
     /// Out of line: a document of several counts is rare, and so is one
     /// whose count credits a send's remainder. One count that counts every
-    /// send whole is told in line ([`Self::dispatched_held`]).
+    /// send whole is told in line ([`Self::dispatched_held`]). Under a
+    /// document that turns an admission on, the send is counted to its
+    /// lines here too, behind the tallies ([`Admitted::sent`]): by its
+    /// worker as a tally names it, and by the size a tally counts.
+    ///
+    /// [`Admitted::sent`]: super::admission::Admitted::sent
     #[inline(never)]
     fn credit_dispatch(
         &self,
@@ -252,17 +257,29 @@ impl Engine {
         present: impl Fn() -> bool,
         holding: impl FnOnce() -> u32,
     ) {
-        let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
-        if !self.sent_credits.iter().any(credits) {
+        if self.credits_remainder {
+            // The holding is read once, for every count that credits by it.
+            let held = holding();
+            for credit in &self.sent_credits {
+                let since = since_decision_micros;
+                credit.dispatched_holding(lease, target, side, since, &present, held);
+            }
+        } else {
             for credit in &self.sent_credits {
                 credit.dispatched(lease, target, side, since_decision_micros, &present);
             }
-            return;
         }
-        // The holding is read once, for every count that credits by it.
-        let held = holding();
-        for credit in &self.sent_credits {
-            credit.dispatched_holding(lease, target, side, since_decision_micros, &present, held);
+        #[cfg(feature = "in-process")]
+        if let Some(admitted) = &self.admitted {
+            let (worker, rank) = match (side, target.pair) {
+                (Side::Decode, Some(pair)) => (pair.decode_id, pair.decode_dp_rank),
+                _ => (target.id, target.dp_rank),
+            };
+            let part = super::admission::Part {
+                requests: 1,
+                tokens: lease.prompt_size(),
+            };
+            admitted.sent(worker, rank, part);
         }
     }
 
@@ -292,7 +309,10 @@ impl Engine {
     /// counts is rare, and so is one whose count credits a send's
     /// remainder. Such a count takes the send less the share it states of
     /// what its worker holds ([`DispatchCredit::sent_holding`]), and every
-    /// other count takes it whole.
+    /// other count takes it whole. Under a document that turns an
+    /// admission on, the send is counted to its lines here too, behind the
+    /// tallies, as a dispatch is ([`Self::credit_dispatch`]): a placement
+    /// made under the document before may state its send under this one.
     #[cfg(feature = "in-process")]
     #[inline(never)]
     fn credit_sent(&self, sent: RankSend, present: impl Fn() -> bool) {
@@ -302,6 +322,14 @@ impl Engine {
             } else {
                 credit.sent(sent, &present);
             }
+        }
+        if let Some(admitted) = &self.admitted {
+            let ((worker, rank), tokens) = sent.counted();
+            let part = super::admission::Part {
+                requests: 1,
+                tokens,
+            };
+            admitted.sent(worker, rank, part);
         }
     }
 

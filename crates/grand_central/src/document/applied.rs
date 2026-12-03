@@ -738,6 +738,16 @@ impl AppliedSpec {
         self.names_key_source
     }
 
+    /// Whether a binding of this generation issues a session id: its
+    /// sessions rule says `issue_session_id`, over sources one of which
+    /// takes an id back ([`KeySources::issues`]). Asked once where the
+    /// generation is put in force: the engine keeps the word for its host.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn issues_session_ids(&self) -> bool {
+        let mut sources = self.key_sources.iter().flatten();
+        sources.any(|sources| sources.issues().is_some())
+    }
+
     /// Whether a binding of this generation takes a routing key from the
     /// request's own id ([`KeySources::reads_rid`]). A host that learns
     /// which binding a request meets from its body alone, where the model

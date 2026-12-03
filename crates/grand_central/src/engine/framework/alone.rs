@@ -113,6 +113,10 @@ pub enum InTheWay {
     /// are placed among the workers that carry them, and one pick is made
     /// over every worker its caller hands.
     Labels,
+    /// The binding's admission, where it is on: a request of a band it
+    /// holds is judged against its pressure lines ahead of its decision,
+    /// and one pick reads no band.
+    Admission,
 }
 
 impl fmt::Display for InTheWay {
@@ -127,6 +131,7 @@ impl fmt::Display for InTheWay {
             Self::RequestMatch => f.write_str("the binding's match on a fact of the request"),
             Self::Canary => f.write_str("the binding's canary"),
             Self::Labels => f.write_str("the binding's match on labels"),
+            Self::Admission => f.write_str("the binding's admission"),
         }
     }
 }
@@ -575,8 +580,9 @@ impl Engine {
     /// What stands between `place` and one pick of its profile's picker:
     /// the first stage of the profile that asks more
     /// ([`Self::stage_in_the_way`]), else the binding's sessions rule, else
-    /// its shadow, else its canary, else the labels or a fact of the
-    /// request in its `match`. `None` where nothing does. [`Self::place_for`] and
+    /// its shadow, else its canary, else its admission where it is on,
+    /// else the labels or a fact of the request in its `match`. `None`
+    /// where nothing does. [`Self::place_for`] and
     /// [`Self::not_alone`] answer by it. A place one pick decides for a
     /// request with no key alone ([`OnePick::NoKey`],
     /// [`OnePick::NoKeyByPicker`], [`OnePick::NoRingKey`]) is not picked
@@ -706,6 +712,9 @@ impl Engine {
         if self.canary_at(place.at).is_some() {
             return OnePick::No(InTheWay::Canary);
         }
+        if self.admitted_at(place.at) {
+            return OnePick::No(InTheWay::Admission);
+        }
         if self.labels_at(place.at) != 0 {
             // One word says whether the profile's picker is one of the
             // crate's own that pick among a part of a list, and which
@@ -749,10 +758,10 @@ impl Engine {
     /// request is placed as under `min_load`, a shadow runs beside a whole
     /// decision, a canary decides the requests a fact of each draws, and
     /// labels hold a request to the workers that carry them: one pick does
-    /// none of these. A rule that issued a session id to a request that
-    /// states none would place that request itself, and says so
-    /// (`SessionRule::places_a_request_with_no_key`): no rule of this
-    /// build does (`issue_session_id` is refused by name).
+    /// none of these. A rule that placed a request that states no key
+    /// would say so (`SessionRule::places_a_request_with_no_key`): no rule
+    /// of this build does. A rule that issues a session id places none:
+    /// the request it issues one to states the id as its key.
     fn assigned_at_random(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
         let random = binding.sessions.as_ref().is_some_and(|rule| {
@@ -784,10 +793,11 @@ impl Engine {
 
     /// Whether the binding of `place` asks more of a request that states
     /// no key than its profile's stages and its sessions rule do: it names
-    /// a shadow or a canary, or lists labels. A shadow runs beside a whole
-    /// decision, a canary decides the requests a fact of each draws, and
-    /// labels hold a request made to the workers that carry them: one pick
-    /// does none of these.
+    /// a shadow, a canary or an admission that is on, or lists labels. A
+    /// shadow runs beside a whole decision, a canary decides the requests
+    /// a fact of each draws, labels hold a request made to the workers
+    /// that carry them, and an admission judges a request of a band it
+    /// holds ahead of its decision: one pick does none of these.
     ///
     /// The one list of them. Each test of a place one pick may decide for
     /// such a request reads it: the arm of [`Self::one_pick`] for a
@@ -797,7 +807,29 @@ impl Engine {
     /// is written here once. [`Self::one_pick`] names which of them stands
     /// in the way, in its own order.
     fn asks_more_of_a_keyless_request(&self, place: Named<'_>) -> bool {
-        self.shadowed(place) || self.canary_at(place.at).is_some() || self.labels_at(place.at) != 0
+        self.shadowed(place)
+            || self.canary_at(place.at).is_some()
+            || self.labels_at(place.at) != 0
+            || self.admitted_at(place.at)
+    }
+
+    /// Whether the binding at `at`, in the document's order, names an
+    /// admission that is on ([`Self::admit`]).
+    #[cfg(feature = "in-process")]
+    fn admitted_at(&self, at: u32) -> bool {
+        let admitted = self.admitted.as_ref();
+        admitted.is_some_and(|admitted| admitted.of_binding(at).is_some())
+    }
+
+    /// No build without the engine over worker lists turns an admission
+    /// on.
+    #[cfg(not(feature = "in-process"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the form of the build that turns one on"
+    )]
+    const fn admitted_at(&self, _: u32) -> bool {
+        false
     }
 
     /// Whether a decision of `place` asks its binding's shadow: a single's

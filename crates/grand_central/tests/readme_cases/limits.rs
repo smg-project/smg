@@ -21,7 +21,7 @@ type Limit = (
 );
 
 /// The guarantees page's limits, in the order of its table.
-const LIMITS: [Limit; 20] = [
+const LIMITS: [Limit; 25] = [
     (
         "An incoming `Decide` frame, unknown fields included",
         "64 KiB",
@@ -65,6 +65,44 @@ const LIMITS: [Limit; 20] = [
         &[(
             "service/controller/session.rs",
             "pub(crate) const HELLO_DEADLINE: Duration = Duration::from_secs(5);",
+        )],
+    ),
+    (
+        "The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin",
+        "5 seconds",
+        &[(
+            "service/controller/session.rs",
+            "pub(crate) const HELLO_DEADLINE: Duration = Duration::from_secs(5);",
+        )],
+    ),
+    (
+        "The wait for all the pages of a `Hello`",
+        "30 seconds",
+        &[
+            (
+                "service/controller/session.rs",
+                "pub(crate) const HELLO_DEADLINE: Duration = Duration::from_secs(5);",
+            ),
+            (
+                "service/controller/session.rs",
+                "const PAGES_DEADLINES: u32 = 6;",
+            ),
+        ],
+    ),
+    (
+        "The leases a `Hello` counts for its pages",
+        "65,536, held until the last page in 6 MiB",
+        &[(
+            "service/controller/hello_pages.rs",
+            "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",
+        )],
+    ),
+    (
+        "The pins a `Hello` counts for its pages",
+        "65,536, none of them kept",
+        &[(
+            "service/controller/hello_pages.rs",
+            "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",
         )],
     ),
     (
@@ -151,6 +189,14 @@ const LIMITS: [Limit; 20] = [
     ),
     (
         "The sides a snapshot reads of one file of leases",
+        "4,096",
+        &[(
+            "store/memory/on_file.rs",
+            "pub(crate) const SIDES_A_TURN: usize = 4_096;",
+        )],
+    ),
+    (
+        "The leases one hold of a file reads for those a `Hello`'s pages omit",
         "4,096",
         &[(
             "store/memory/on_file.rs",

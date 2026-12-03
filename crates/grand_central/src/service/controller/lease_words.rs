@@ -173,15 +173,16 @@ pub(crate) fn issuing<'a>(world: &'a StoreSnapshot, lease: &Lease) -> Option<Sto
 /// issue of a decode side sent with no call is dated: the store's own, at
 /// the read of the dispatch's frame.
 ///
-/// It says one rule of the stages' books beside: a dispatch on a record's
-/// own side that stood released as abandoned is a lease filed again
-/// ([`Sides::filed_again_by`]), and each side's issue is told again ahead
-/// of it ([`issued_again`]). The stages heard those sides released at the
-/// deadline, so the dispatch and the end that follow would stand in their
-/// books with no issue under them. The dispatch itself goes by the rule
-/// above, over the lease as its file holds it again. The case is read
-/// first and told out of line ([`tell_again`]): each word reads its
-/// record's state for it, and nothing more where that state is another.
+/// It says one rule of the stages' books beside: a dispatch on a side that
+/// stood released as abandoned is a lease filed again
+/// ([`Sides::filed_again_by`]), and the issue of each side its deadline's
+/// end took is told again ahead of it ([`issued_again`]). The stages heard
+/// those sides released at the deadline, so the dispatch and the end that
+/// follow would stand in their books with no issue under them. The
+/// dispatch itself goes by the rule above, over the lease as its file
+/// holds it again. The case is read first and told out of line
+/// ([`tell_again`]): a dispatch reads the state of the side it names for
+/// it, and no other word reads one.
 fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(WorkerId, u16) -> bool) {
     if let Some(at) = found.filed_again_by(said) {
         return tell_again(world, found, said, at, listed);
@@ -202,10 +203,11 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
 }
 
 /// [`tell`] for the dispatch `said` that filed its lease again
-/// ([`Sides::filed_again_by`]), read at `at`. Each side's issue is told
-/// first ([`issued_again`]). The dispatch then goes by [`tell`]'s own rule,
-/// over the lease as its file holds it again: that lease stands issued, so
-/// the rule comes here once for a dispatch.
+/// ([`Sides::filed_again_by`]), read at `at`. The issue of each side its
+/// deadline's end took is told first ([`issued_again`]). The dispatch then
+/// goes by [`tell`]'s own rule, over the lease as its file holds it again:
+/// no side of that lease stands released as abandoned, so the rule comes
+/// here once for a dispatch.
 ///
 /// Cold and out of line: a dispatch that found its lease on file never
 /// comes here.

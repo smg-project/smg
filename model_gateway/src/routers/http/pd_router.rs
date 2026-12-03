@@ -411,6 +411,20 @@ struct PDRequestContext<'a> {
     return_logprob: bool,
     model_id: &'a str,
     headers: Option<HeaderMap>,
+    /// The request's caller, as its route resolved it. An attempt states
+    /// it to Grand Central alone, where the engine decides the pair.
+    caller: Option<&'a TenantRequestMeta>,
+}
+
+/// What the decode side of a KV connector attempt states, read off the body
+/// the attempt builds, so that the sequential dispatch does not parse the
+/// side again to learn it.
+#[derive(Clone, Copy)]
+struct DecodeSideFacts {
+    /// The side's `n` is at most 1, so the KV handoff can relay.
+    relay: bool,
+    /// The side already carries `kv_transfer_params`.
+    holds_kv_params: bool,
 }
 
 /// What the PD dispatch needs to know about a request beyond what every
@@ -825,11 +839,14 @@ impl PDRouter {
 
     /// Every PD route: the routing derivatives and the request context from
     /// the request, then the dual dispatch under the tenant's reservation
-    /// (`tenant_meta`: the routes that charge a tenant).
+    /// (`tenant_meta`: the routes that charge a tenant). `caller` is the
+    /// request's meta on every route, a route that charges nobody too: a
+    /// pair states its caller to Grand Central by it.
     async fn route_pd<R: PdRoute + TenantCharge + Serialize>(
         &self,
         headers: Option<&HeaderMap>,
         tenant_meta: Option<&TenantRequestMeta>,
+        caller: &TenantRequestMeta,
         body: R,
         model_id: &str,
     ) -> Response {
@@ -854,6 +871,7 @@ impl PDRouter {
             return_logprob: body.returns_logprob(),
             model_id,
             headers: headers.cloned(),
+            caller: Some(caller),
         };
         self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
             .await
@@ -1061,6 +1079,7 @@ impl PDRouter {
             if attempt == 0 { None } else { Some(&admits) };
         // The dispatch takes the context; the settle reads the model after it.
         let model_id = context.model_id;
+        let (policies, caller) = (&self.policy_registry, context.caller);
         // Copied out: the selection may wait for admission. The ask behind a
         // prefill's answer states the same list again.
         let tried_before = tried.lock().clone();
@@ -1083,14 +1102,17 @@ impl PDRouter {
                     tried: &tried_before,
                 },
                 sticky_key,
-                // The body's output limit, for Grand Central alone. The
-                // selection may wait for admission, so what rides with it
-                // is the lease's reference: the body is read where the
-                // engine decides and nowhere else.
+                // The body's output limit and the request's caller, for
+                // Grand Central alone. The selection may wait for admission,
+                // so what rides with it is references: the body is read
+                // where the engine decides and nowhere else, and the caller
+                // there under a spec that asks it. This is the pair route's
+                // one statement of its caller.
                 move || {
-                    lease.with_view(|view| {
+                    let stated = lease.with_view(|view| {
                         placement::Stated::of_limit(view.request.max_output_tokens())
-                    })
+                    });
+                    policies.callers().states(stated, headers, caller)
                 },
                 // The body's own id, read where an engine stands and
                 // nowhere else: one request has one id, on the link to a
@@ -1170,6 +1192,11 @@ impl PDRouter {
                 KvConnectorMode::MoriIo => Some(format!("tx-{}", uuid::Uuid::now_v7().simple())),
                 _ => None,
             };
+            // Set by the closure, which runs once before the sides exist.
+            let mut decode_facts = DecodeSideFacts {
+                relay: true,
+                holds_kv_params: true,
+            };
             let sides =
                 lease.serialize_sides_with(|view| -> Result<(Vec<u8>, Vec<u8>), Box<Response>> {
                     let serialization_error =
@@ -1233,6 +1260,11 @@ impl PDRouter {
                             .map_err(serialization_error)?,
                         );
                     }
+
+                    decode_facts = DecodeSideFacts {
+                        relay,
+                        holds_kv_params: body.contains("kv_transfer_params"),
+                    };
 
                     let prefill_bytes = prefill_body
                         .to_bytes(raw_body_len)
@@ -1385,6 +1417,7 @@ impl PDRouter {
                 .execute_sequential_dispatch_internal(
                     headers,
                     (prefill_body, decode_body),
+                    decode_facts,
                     mode,
                     transfer_id,
                     dp_rank,
@@ -2134,6 +2167,52 @@ impl PDRouter {
             .unwrap_or(1)
     }
 
+    /// The decode side with `kv_transfer_params` added as its last field,
+    /// without parsing the side again. The side is an object this router
+    /// serialized, compact and without that field, so the field goes in
+    /// ahead of the closing brace: the bytes [`RawBody::insert`] and
+    /// [`RawBody::to_bytes`] write for it.
+    fn append_kv_transfer_params(side: &[u8], params: &RawValue) -> Vec<u8> {
+        const FIELD: &[u8] = b"\"kv_transfer_params\":";
+        let params = params.get().as_bytes();
+        let close = side.len().saturating_sub(1);
+        debug_assert_eq!(side.get(close), Some(&b'}'));
+        let mut out = Vec::with_capacity(side.len() + 1 + FIELD.len() + params.len());
+        out.extend_from_slice(&side[..close]);
+        if close > 1 {
+            out.push(b',');
+        }
+        out.extend_from_slice(FIELD);
+        out.extend_from_slice(params);
+        out.push(b'}');
+        out
+    }
+
+    /// The decode side as it goes out behind a KV handoff: as serialized
+    /// without params; with them spliced in where the side does not state
+    /// them and ends with its closing brace, as both writers of an attempt
+    /// leave it; parsed, with them inserted in place of its own, otherwise.
+    fn decode_side_with_params(
+        decode_body: Bytes,
+        params: Option<Box<RawValue>>,
+        holds_kv_params: bool,
+    ) -> serde_json::Result<Bytes> {
+        let Some(params) = params else {
+            return Ok(decode_body);
+        };
+        if !holds_kv_params && decode_body.last() == Some(&b'}') {
+            return Ok(Bytes::from(Self::append_kv_transfer_params(
+                &decode_body,
+                &params,
+            )));
+        }
+        // The side's own length bounds the reserialization; the slack covers
+        // the injected params.
+        let mut decode_side = RawBody::parse(&decode_body)?;
+        decode_side.insert("kv_transfer_params", params);
+        Ok(Bytes::from(decode_side.to_bytes(Some(decode_body.len()))?))
+    }
+
     /// Sanitize the prefill side for a KV handoff: the prefill engine computes
     /// KV for the prompt and must produce (at most) one token, unstreamed.
     /// The output-cap key is per-endpoint.
@@ -2284,6 +2363,7 @@ impl PDRouter {
         &self,
         headers: Option<&HeaderMap>,
         side_bodies: (Bytes, Bytes),
+        decode_facts: DecodeSideFacts,
         mode: KvConnectorMode,
         transfer_id: Option<String>,
         dp_rank: Option<usize>,
@@ -2303,14 +2383,10 @@ impl PDRouter {
         } = PdSetup::new(headers, side_bodies, guards, prefill.as_ref());
         let headers = Some(&*headers_with_trace);
 
-        let decode_side = match RawBody::parse(&decode_body) {
-            Ok(body) => body,
-            Err(e) => return Self::handle_serialization_error(e),
-        };
         // The KV handoff is single-consumer, so an n>1 fan-out cannot use it —
         // and without the handoff a prefill side is pure wasted GPU work plus
         // serial latency. Skip prefill entirely and let decode own the prompt.
-        let relay = Self::sampling_n(&decode_side) <= 1;
+        let relay = decode_facts.relay;
         Metrics::record_pd_kv_connector_mode(mode.metrics_label());
 
         let dispatch_start = Instant::now();
@@ -2443,18 +2519,14 @@ impl PDRouter {
             _ => None,
         };
         // The decode side goes out as serialized unless the handoff params are
-        // added; then the side's own length bounds the reserialization and the
-        // slack covers the injected kv_transfer_params.
-        let decode_body = match decode_params {
-            Some(params) => {
-                let mut decode_side = decode_side;
-                decode_side.insert("kv_transfer_params", params);
-                match decode_side.to_bytes(Some(decode_body.len())) {
-                    Ok(body) => Bytes::from(body),
-                    Err(e) => return Self::handle_serialization_error(e),
-                }
-            }
-            None => decode_body,
+        // added.
+        let decode_body = match Self::decode_side_with_params(
+            decode_body,
+            decode_params,
+            decode_facts.holds_kv_params,
+        ) {
+            Ok(body) => body,
+            Err(e) => return Self::handle_serialization_error(e),
         };
 
         // The prefill has answered: the pair's decode is asked again, and the
@@ -3101,6 +3173,7 @@ impl PDRouter {
             None,
             inputs,
             stated,
+            None::<placement::NoEncode>,
         )
     }
 
@@ -3528,12 +3601,14 @@ impl PDRouter {
     /// One data frame of a streamed decode answer written again into `out`,
     /// the prefill side's logprobs ahead of its own. `prefill_entries` is the
     /// prefill side's array as it was serialized once, short of its closing
-    /// bracket. An error leaves `out` as it was.
+    /// bracket. A text long enough to be shared is left out of `out`: the
+    /// offset in `out` where it belongs is returned. An error leaves `out` as
+    /// it was.
     fn merge_streaming_logprobs(
         prefill_entries: Option<&[u8]>,
         decode_chunk: &[u8],
         out: &mut Vec<u8>,
-    ) -> Result<(), ()> {
+    ) -> Result<Option<usize>, ()> {
         // Skip non-data chunks
         let chunk_str = std::str::from_utf8(decode_chunk).map_err(|_| ())?;
         if !chunk_str.starts_with("data: ") {
@@ -3558,33 +3633,40 @@ impl PDRouter {
                 &["meta_info", "input_token_logprobs"],
                 prefill_entries,
             ),
-            None => serde_json::to_writer(&mut *out, &decode_json),
+            None => serde_json::to_writer(&mut *out, &decode_json).map(|()| None),
         };
-        if written.is_err() {
+        let Ok(shared_at) = written else {
             out.truncate(start);
             return Err(());
-        }
+        };
         out.extend_from_slice(b"\n\n");
-        Ok(())
+        Ok(shared_at)
     }
 }
 
 /// Writes `value` as `serde_json` writes it, the array under `path` excepted:
 /// that one opens with `prefill_entries` (an array as serialized, short of its
 /// closing bracket) and its own entries follow. A value under `path` that is
-/// no array is written `null`.
+/// no array is written `null`. A `prefill_entries` of `SHARED_ENTRIES_FROM`
+/// bytes or more is not copied: the offset in `out` where it belongs is
+/// returned.
 fn write_with_prefill_entries(
     out: &mut Vec<u8>,
     value: &Value,
     path: &[&str],
     prefill_entries: &[u8],
-) -> serde_json::Result<()> {
+) -> serde_json::Result<Option<usize>> {
     let Some((key, rest)) = path.split_first() else {
         let Value::Array(decode_entries) = value else {
             out.extend_from_slice(b"null");
-            return Ok(());
+            return Ok(None);
         };
-        out.extend_from_slice(prefill_entries);
+        let shared_at = if prefill_entries.len() < SHARED_ENTRIES_FROM {
+            out.extend_from_slice(prefill_entries);
+            None
+        } else {
+            Some(out.len())
+        };
         for (at, entry) in decode_entries.iter().enumerate() {
             if at > 0 || prefill_entries.len() > 1 {
                 out.push(b',');
@@ -3592,12 +3674,13 @@ fn write_with_prefill_entries(
             serde_json::to_writer(&mut *out, entry)?;
         }
         out.push(b']');
-        return Ok(());
+        return Ok(shared_at);
     };
     let Value::Object(object) = value else {
-        return serde_json::to_writer(out, value);
+        return serde_json::to_writer(out, value).map(|()| None);
     };
     out.push(b'{');
+    let mut shared_at = None;
     for (at, (name, member)) in object.iter().enumerate() {
         if at > 0 {
             out.push(b',');
@@ -3605,13 +3688,13 @@ fn write_with_prefill_entries(
         serde_json::to_writer(&mut *out, name)?;
         out.push(b':');
         if name == key {
-            write_with_prefill_entries(out, member, rest, prefill_entries)?;
+            shared_at = write_with_prefill_entries(out, member, rest, prefill_entries)?;
         } else {
             serde_json::to_writer(&mut *out, member)?;
         }
     }
     out.push(b'}');
-    Ok(())
+    Ok(shared_at)
 }
 
 impl PDRouter {
@@ -3638,12 +3721,36 @@ impl PDRouter {
                     }
                     ChunkStep {
                         bytes: chunk,
+                        rest: Vec::new(),
                         last: is_done,
                     }
                 })
             }
         }
     }
+}
+
+/// A prefill text of this many bytes or more is shared between the frames of
+/// a stream; a shorter one is copied into each frame.
+const SHARED_ENTRIES_FROM: usize = 2 * 1024;
+
+/// `out` cut at every offset of `at`, with `shared` between each two pieces:
+/// the first piece, then what follows it in order. No byte is copied.
+fn cut_around(out: Vec<u8>, at: &[usize], shared: &Bytes) -> (Bytes, Vec<Bytes>) {
+    let out = Bytes::from(out);
+    let Some((&first, later)) = at.split_first() else {
+        return (out, Vec::new());
+    };
+    let mut rest = Vec::with_capacity(2 * at.len());
+    let mut from = first;
+    for &cut in later {
+        rest.push(shared.clone());
+        rest.push(out.slice(from..cut));
+        from = cut;
+    }
+    rest.push(shared.clone());
+    rest.push(out.slice(from..));
+    (out.slice(..first), rest)
 }
 
 /// The decode side's reading of its stream when the request asked for
@@ -3654,9 +3761,11 @@ impl PDRouter {
 /// and so does a frame past the re-chunker's bound, with the rest of it.
 struct LogprobMerge {
     /// The prefill side's array, serialized once and short of its closing
-    /// bracket: every merged frame opens its own array with this text. `None`
-    /// when the prefill side's value is no array: nothing is merged then.
-    prefill_entries: Option<Vec<u8>>,
+    /// bracket: every merged frame opens its own array with this text, a
+    /// short one copied into the frame and a long one as this one buffer.
+    /// `None` when the prefill side's value is no array: nothing is merged
+    /// then.
+    prefill_entries: Option<Bytes>,
     /// The bytes after the last frame delimiter: a frame still arriving.
     partial: Vec<u8>,
     /// The rest of a frame past the bound is still arriving: it passes as it
@@ -3671,7 +3780,7 @@ impl LogprobMerge {
             tests::PREFILL_ENTRIES_SERIALIZED.with(|count| count.set(count.get() + entries.len()));
             let mut text = serde_json::to_vec(entries).ok()?;
             text.pop();
-            Some(text)
+            Some(Bytes::from(text))
         });
         Self {
             prefill_entries,
@@ -3684,6 +3793,8 @@ impl LogprobMerge {
 impl ChunkHook for LogprobMerge {
     fn step(&mut self, chunk: Bytes) -> ChunkStep {
         let mut out = Vec::with_capacity(chunk.len());
+        // The offsets in `out` where the shared prefill text belongs.
+        let mut shared_at = Vec::new();
         // A delimiter is up to four bytes long and may straddle the boundary.
         let mut from = self.partial.len().saturating_sub(3);
         self.partial.extend_from_slice(&chunk);
@@ -3712,8 +3823,10 @@ impl ChunkHook for LogprobMerge {
                 break;
             }
             let prefill_entries = self.prefill_entries.as_deref();
-            if PDRouter::merge_streaming_logprobs(prefill_entries, frame, &mut out).is_err() {
-                out.extend_from_slice(frame);
+            match PDRouter::merge_streaming_logprobs(prefill_entries, frame, &mut out) {
+                Ok(Some(at)) => shared_at.push(at),
+                Ok(None) => {}
+                Err(()) => out.extend_from_slice(frame),
             }
         }
         if last {
@@ -3728,10 +3841,11 @@ impl ChunkHook for LogprobMerge {
                 self.overflowed = true;
             }
         }
-        ChunkStep {
-            bytes: Bytes::from(out),
-            last,
-        }
+        let (bytes, rest) = match &self.prefill_entries {
+            Some(shared) => cut_around(out, &shared_at, shared),
+            None => (Bytes::from(out), Vec::new()),
+        };
+        ChunkStep { bytes, rest, last }
     }
 
     /// A last frame cut short of its delimiter goes out as it came.
@@ -3883,7 +3997,7 @@ impl RouterTrait for PDRouter {
         body: GenerateRequest,
         model_id: &str,
     ) -> Response {
-        self.route_pd(headers, Some(tenant_meta), body, model_id)
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
 
@@ -3897,6 +4011,7 @@ impl RouterTrait for PDRouter {
         self.route_pd(
             headers,
             Some(tenant_meta),
+            tenant_meta,
             super::chat_for_upstream(Arc::unwrap_or_clone(body)),
             model_id,
         )
@@ -3916,6 +4031,7 @@ impl RouterTrait for PDRouter {
         self.route_pd(
             headers,
             Some(tenant_meta),
+            tenant_meta,
             Arc::unwrap_or_clone(body),
             model_id,
         )
@@ -3925,12 +4041,14 @@ impl RouterTrait for PDRouter {
     async fn route_messages_count_tokens(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
         // Counting generates nothing, so it takes one prefill worker (which
-        // holds the tokenizer and prompt template) and no KV handoff.
+        // holds the tokenizer and prompt template) and no KV handoff. It
+        // charges no tenant, and states its caller to Grand Central all the
+        // same, as the single router's count does.
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let model_id = canonical_model.as_deref().unwrap_or(model_id);
         // The request is never borrowed here: a borrowed local keeps its slot
@@ -3959,7 +4077,12 @@ impl RouterTrait for PDRouter {
                     candidate_filter: None,
                     tried: &[],
                 },
-                placement::Stated::nothing,
+                placement::stating(
+                    &self.policy_registry,
+                    headers,
+                    Some(tenant_meta),
+                    placement::Stated::nothing,
+                ),
             ) {
                 Ok(placed) => placed,
                 Err(miss) => {
@@ -4111,7 +4234,7 @@ impl RouterTrait for PDRouter {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        self.route_pd(headers, Some(tenant_meta), body, model_id)
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
 
@@ -4122,20 +4245,22 @@ impl RouterTrait for PDRouter {
         body: CompletionRequest,
         model_id: &str,
     ) -> Response {
-        self.route_pd(headers, Some(tenant_meta), body, model_id)
+        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
 
     async fn route_rerank(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: RerankRequest,
         model_id: &str,
     ) -> Response {
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let response_spec = RerankResponseSpec::from(&body);
-        let response = self.route_pd(headers, None, body, model_id).await;
+        // A rerank charges no tenant, and states its caller as every pair does.
+        let pair = self.route_pd(headers, None, tenant_meta, body, model_id);
+        let response = pair.await;
         if response.status().is_success() {
             Router::build_rerank_response(
                 response_spec,
@@ -4189,6 +4314,7 @@ mod tests {
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
         routers::{
             common::{
+                place_request::callers::{asking, callers_engine_on, OWN_TENANT},
                 placement::tests::{
                     engine_on, hearing_engine_on, hearing_pair_sides_on, hearing_pairs_on, Heard,
                     Refusing,
@@ -5049,6 +5175,99 @@ mod tests {
             }
         }
         assert_eq!(merges, 9, "three sides hold a list: 9 pairs merge");
+    }
+
+    /// A step copies a short prefill text into the buffer it writes a frame
+    /// into, and none of a long one, however many entries it holds.
+    #[test]
+    fn a_frames_own_buffer_holds_no_long_prefill_text() {
+        let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"meta_info\":{\"input_token_logprobs\":[[-0.5,2,null]]}}\n\n";
+        // The prefill entries of a step, and the bytes of their text it copies.
+        let copied: Vec<(i32, usize)> = [50, 1_000, 100_000]
+            .into_iter()
+            .map(|entries| {
+                let prefill: Vec<Value> = (0..entries).map(|at| json!([-0.25, at, null])).collect();
+                let text = Value::Array(prefill.clone()).to_string();
+                let text = &text.as_bytes()[..text.len() - 1];
+                let mut merge = LogprobMerge::new(Value::Array(prefill));
+
+                let step = merge.step(Bytes::from(frame));
+
+                assert!(!step.last);
+                let holds_text = step.bytes.windows(text.len()).any(|piece| piece == text);
+                (entries, if holds_text { text.len() } else { 0 })
+            })
+            .collect();
+
+        // 50 entries are a text of 790 bytes, short of `SHARED_ENTRIES_FROM`.
+        assert_eq!(copied, [(50, 790), (1_000, 0), (100_000, 0)]);
+    }
+
+    /// The frames of a stream carry a long prefill text as one buffer between
+    /// the two parts of each frame, and read as they do with a copy of it.
+    #[test]
+    fn the_frames_of_a_stream_share_a_long_prefill_text() {
+        let prefill: Vec<Value> = (0..1_000).map(|at| json!([-0.25, at, null])).collect();
+        let text = Value::Array(prefill.clone()).to_string();
+        let entries = &text[..text.len() - 1];
+        assert!(entries.len() >= SHARED_ENTRIES_FROM);
+        let frame = |id: u32| {
+            format!(
+                "data: {{\"id\":{id},\"meta_info\":{{\"input_token_logprobs\":[[-0.5,{id},null]]}}}}\n\n"
+            )
+        };
+        let merged = |id: u32| {
+            format!(
+                "data: {{\"id\":{id},\"meta_info\":{{\"input_token_logprobs\":{entries},[-0.5,{id},null]]}}}}\n\n"
+            )
+        };
+        let pieces = |step: ChunkStep| -> Vec<Bytes> {
+            std::iter::once(step.bytes).chain(step.rest).collect()
+        };
+        let mut merge = LogprobMerge::new(Value::Array(prefill));
+
+        // Two frames in one chunk, then a third in its own.
+        let first = pieces(merge.step(Bytes::from(frame(1) + &frame(2))));
+        let second = pieces(merge.step(Bytes::from(frame(3))));
+
+        assert_eq!(first.concat(), (merged(1) + &merged(2)).into_bytes());
+        assert_eq!(second.concat(), merged(3).into_bytes());
+        let shared: Vec<&Bytes> = first
+            .iter()
+            .chain(&second)
+            .filter(|piece| piece.as_ref() == entries.as_bytes())
+            .collect();
+        assert_eq!(shared.len(), 3);
+        assert!(shared
+            .iter()
+            .all(|piece| piece.as_ptr() == shared[0].as_ptr()));
+    }
+
+    /// The length a prefill text is shared from: one byte short of it the
+    /// text is copied into its frame, and the frame reads the same both ways.
+    #[test]
+    fn a_prefill_text_is_shared_from_its_length_on() {
+        let frame = "data: {\"meta_info\":{\"input_token_logprobs\":[[-0.5,2,null]]}}\n\n";
+        for (len, shared) in [
+            (SHARED_ENTRIES_FROM - 1, false),
+            (SHARED_ENTRIES_FROM, true),
+        ] {
+            // `["x…x"` is the text of a one-entry array, short of its bracket.
+            let entry = "x".repeat(len - 3);
+            let mut merge = LogprobMerge::new(json!([entry.as_str()]));
+
+            let step = merge.step(Bytes::from(frame));
+
+            assert_eq!(!step.rest.is_empty(), shared, "{len} bytes");
+            let read = std::iter::once(step.bytes)
+                .chain(step.rest)
+                .collect::<Vec<_>>()
+                .concat();
+            let expected = format!(
+                "data: {{\"meta_info\":{{\"input_token_logprobs\":[\"{entry}\",[-0.5,2,null]]}}}}\n\n"
+            );
+            assert_eq!(read, expected.into_bytes(), "{len} bytes");
+        }
     }
 
     #[test]
@@ -6647,6 +6866,36 @@ mod tests {
         assert_eq!(answered(Refusing::Nobody, 1).await, unavailable);
         for refusing in [Refusing::Unbound, Refusing::Faulted, Refusing::Nobody] {
             assert_eq!(answered(refusing, 0).await, unavailable, "{refusing:?}");
+        }
+    }
+
+    /// A token count states its caller to Grand Central, as the single
+    /// router's count does. The tenant's own profile takes the counts of its
+    /// tenant, and the bands' profile another tenant's count in a band over
+    /// `default`. The count charges no tenant all the same.
+    #[tokio::test]
+    async fn a_token_count_is_decided_by_the_binding_its_caller_names() {
+        let (prefill_url, _seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+        let router = create_test_pd_router();
+        let prefill = create_test_worker(prefill_url, WorkerType::Prefill, true);
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(prefill));
+        let said = callers_engine_on(&router.policy_registry);
+        let interactive = asking("interactive");
+        for (tenant, headers, profile) in [
+            (OWN_TENANT, None, "own"),
+            ("auth:other", None, "rest"),
+            ("auth:other", Some(&interactive), "high"),
+        ] {
+            let meta = TenantRequestMeta::new(TenantKey::new(tenant));
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            let body: CountMessageTokensRequest =
+                serde_json::from_value(body).expect("valid count_tokens request");
+            let count = router.route_messages_count_tokens(headers, &meta, body, UNKNOWN_MODEL_ID);
+            assert_eq!(count.await.status(), StatusCode::OK, "{tenant}");
+            let said = std::mem::take(&mut *said.lock().expect("the profiles said"));
+            assert_eq!(said, [profile], "{tenant}");
         }
     }
 
@@ -9000,6 +9249,7 @@ mod tests {
             return_logprob: false,
             model_id: UNKNOWN_MODEL_ID,
             headers: None,
+            caller: None,
         };
         let request = DropProbeRequest {
             text: "hello".to_string(),
@@ -9094,6 +9344,7 @@ mod tests {
                     return_logprob,
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
+                    caller: None,
                 };
                 let mut outcome = PrefillOutcome::FromStatus;
                 let ledger = AttemptLedger::default();
@@ -9195,6 +9446,7 @@ mod tests {
                             return_logprob,
                             model_id: UNKNOWN_MODEL_ID,
                             headers: None,
+                            caller: None,
                         },
                         prefill,
                         guards,
@@ -9278,6 +9530,7 @@ mod tests {
                     return_logprob: false,
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
+                    caller: None,
                 };
                 {
                     let mut outcome = PrefillOutcome::FromStatus;
@@ -13125,3 +13378,8 @@ mod under_controller;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/stated_id.rs"]
 mod stated_id;
+
+// The handoff params a KV connector attempt splices into its decode side.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/kv_params_splice.rs"]
+mod kv_params_splice;

@@ -17,7 +17,7 @@
 //! the pair, and such a shed goes to no rule
 //! ([`pair::goes_to_the_rule`]).
 //!
-//! Under a binding either of whose pair's two pickers takes turns, the
+//! Where a picker that may decide a side of its pair takes turns, the
 //! rule is asked of the pair's two lists ahead of the first decision, as
 //! a pair's is ([`pair::Ahead`]), with an item or with none. Every
 //! decision of the call is then held to the workers the rule takes on a
