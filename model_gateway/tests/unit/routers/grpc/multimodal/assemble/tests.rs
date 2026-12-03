@@ -1523,6 +1523,87 @@ fn flat_items_read_their_size_list_once_a_batch() {
     );
 }
 
+/// A batch whose input and whose flat field name two sizes keys reads each
+/// list once: the two readers ask in turn at every item, and neither ask
+/// makes the list of the other key be read again.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn flat_items_read_the_size_list_of_each_key_once_a_batch() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let bytes_for = |items: usize| {
+        let model_specific = HashMap::from([
+            (
+                "input_sizes".to_string(),
+                ModelSpecificValue::int_1d(vec![2; items]),
+            ),
+            (
+                "field_sizes".to_string(),
+                ModelSpecificValue::int_1d(vec![4; items]),
+            ),
+            (
+                "flat".to_string(),
+                ModelSpecificValue::IntTensor {
+                    data: vec![7; items * 8],
+                    shape: vec![items * 4, 2],
+                },
+            ),
+        ]);
+        let preprocessed = PreprocessedEncoderInputs {
+            encoder_input: ArrayD::from_shape_vec(IxDyn(&[items * 2, 2]), vec![1.0; items * 4])
+                .unwrap()
+                .into(),
+            feature_token_counts: vec![2; items],
+            item_sizes: vec![(1, 1); items],
+            model_specific,
+        };
+        let input_layout = FieldLayout::Flat {
+            sizes_key: "input_sizes".to_string(),
+        };
+        let layouts = HashMap::from([
+            ("input_sizes".to_string(), FieldLayout::Batched),
+            ("field_sizes".to_string(), FieldLayout::Batched),
+            (
+                "flat".to_string(),
+                FieldLayout::Flat {
+                    sizes_key: "field_sizes".to_string(),
+                },
+            ),
+        ]);
+        bytes_allocated_during(|| {
+            let mut flat_spans = FlatItemSpans::default();
+            for item_index in 0..items {
+                let input = encoder_input_for_item(
+                    &preprocessed,
+                    &input_layout,
+                    item_index,
+                    &mut flat_spans,
+                )
+                .unwrap();
+                assert_eq!(input.shape()[0], 2);
+                let item = serialize_model_specific_for_item(
+                    &preprocessed.model_specific,
+                    &layouts,
+                    item_index,
+                    &mut flat_spans,
+                )
+                .unwrap();
+                assert_eq!(item["flat"].shape, vec![4, 2]);
+            }
+        })
+    };
+
+    let (small, medium, large) = (bytes_for(16), bytes_for(128), bytes_for(1024));
+    assert!(
+        medium <= small * 9 && large <= medium * 9,
+        "16, 128 and 1,024 items allocated {small}, {medium} and {large} bytes"
+    );
+}
+
 #[test]
 fn vllm_layout_adapter_restores_legacy_primary_field_name() {
     let flat = EncoderFieldLayouts::new(

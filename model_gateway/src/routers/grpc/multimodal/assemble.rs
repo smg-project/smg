@@ -1451,31 +1451,46 @@ fn tensor_sizes_from_model_specific(
 /// The item spans of the flat layouts of one batch.
 ///
 /// A flat layout packs the rows of every item along the first axis, and the
-/// value under its sizes key lists how many rows each item holds. That list is
+/// value under its sizes key lists how many rows each item holds. Each list is
 /// read when the first item asks for it and kept for the rest of the batch, so
 /// what one item pays to find its span does not grow with the item count. One
 /// of these serves one batch: every call names the same map.
 #[derive(Default)]
 struct FlatItemSpans<'k> {
-    /// The sizes key read last, with the row totals of its list. A batch whose
-    /// layouts name a second key reads a list again whenever the key changes.
-    read: Option<(&'k str, FlatRowTotals)>,
+    /// The first two sizes keys the batch asked for, each with the row totals
+    /// of its list. No registered layout names more than two, so a batch
+    /// allocates nothing beside its lists.
+    kept: [Option<(&'k str, FlatRowTotals)>; 2],
+    /// Every further sizes key the batch asked for, with the row totals of
+    /// its list.
+    more: Vec<(&'k str, FlatRowTotals)>,
 }
 
 impl<'k> FlatItemSpans<'k> {
     /// The first row and the row count of item `item_index` under `sizes_key`.
+    /// A list that cannot be read is not kept: the next ask reads it again.
     fn span(
         &mut self,
         model_specific: &HashMap<String, ModelSpecificValue>,
         sizes_key: &'k str,
         item_index: usize,
     ) -> Result<(usize, usize)> {
-        let totals = match self.read.take() {
-            Some((key, totals)) if key == sizes_key => totals,
-            _ => FlatRowTotals::new(tensor_sizes_from_model_specific(model_specific, sizes_key)?),
-        };
+        let kept = self
+            .kept
+            .iter()
+            .flatten()
+            .chain(&self.more)
+            .find(|(key, _)| *key == sizes_key);
+        if let Some((_, totals)) = kept {
+            return totals.span(item_index);
+        }
+        let totals =
+            FlatRowTotals::new(tensor_sizes_from_model_specific(model_specific, sizes_key)?);
         let span = totals.span(item_index);
-        self.read = Some((sizes_key, totals));
+        match self.kept.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some((sizes_key, totals)),
+            None => self.more.push((sizes_key, totals)),
+        }
         span
     }
 }
