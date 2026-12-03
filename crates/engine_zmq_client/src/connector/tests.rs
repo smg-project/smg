@@ -3137,13 +3137,14 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
             )
             .unwrap();
     }
-    // Each frame is read within a third of a window of the last: no write stalls
-    // a whole window.
+    // Each frame is read within half a window of the last: no write stalls a
+    // whole window, while the padding keeps the add behind waiting for several
+    // windows.
     #[expect(clippy::disallowed_methods, reason = "the reader is awaited below")]
     let reader = tokio::spawn(async move {
         for _ in 0..=PADDING {
             engine.recv().await.unwrap();
-            tokio::time::sleep(WINDOW / 3).await;
+            tokio::time::sleep(WINDOW / 2).await;
         }
         engine
     });
@@ -3193,8 +3194,41 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
         waited < WINDOW / 2,
         "refused at once, not after a window: {waited:?}"
     );
+    assert!(
+        client.inner.refused.load(Ordering::Acquire) >= 1,
+        "the refusal opened an episode"
+    );
+    // The padding writes that complete while the add behind still waits a
+    // window do not end the episode. Read in this order, an ended episode
+    // with that add still waiting is never seen unless a write ended it.
+    let deadline = std::time::Instant::now() + 20 * WINDOW;
+    loop {
+        let refused = client.inner.refused.load(Ordering::Acquire);
+        let oldest = client.inner.waiting_since.lock().front().copied();
+        let Some(since) = oldest else {
+            break;
+        };
+        assert!(
+            refused > 0 || since.elapsed() < WINDOW,
+            "a write ended the episode while the add behind still waited a window"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the add behind never left the queue"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(client.is_alive());
     drop(reader.await.unwrap());
+    // Drained, with no add waiting: the writer ends the episode.
+    let deadline = std::time::Instant::now() + 10 * WINDOW;
+    while client.inner.refused.load(Ordering::Acquire) != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the episode never ended after the input drained"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// Once the input writer died at the death window, the counted frames it
