@@ -762,6 +762,14 @@ mod tests {
                 "Hello world",
                 vec![],
             ),
+            // Behind a thought's close held between separators.
+            (
+                format!("</mm:think>{sep}</mm:think>{sep}{sep}"),
+                "</invoke>",
+                "world".to_string(),
+                "world",
+                vec![],
+            ),
             // The pair again after a dropped one, behind a run of separators.
             (
                 format!("</mm:think>Hello {sep}</invoke>{sep}{sep}"),

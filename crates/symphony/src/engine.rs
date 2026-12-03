@@ -1437,7 +1437,12 @@ impl Engine {
         };
         if self.format.leading_next(self.state, index).is_some() {
             // A boundary closer does not end the content stay: keep it among the held
-            // whitespace so later text or a call decides the whitespace's ownership.
+            // whitespace so later text or a call decides the whitespace's ownership. Behind
+            // a lone held separator of a table that drops closers behind one, the separator
+            // leaves first, so the run holds one slot at most.
+            if self.format.closer_guard().is_some() {
+                self.drop_held_terminals(out);
+            }
             self.stay
                 .held
                 .push(Held::Ignored(self.format.terminal_text(index).to_string()));
