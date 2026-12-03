@@ -1019,7 +1019,12 @@ A `single` binding can name a second profile, as in `shadow: next`. An apply in 
 - A shadow issues no lease and tells no stage.
 - A served controller asks the shadow of a single request's binding behind its live decision.
 - A pair's sides are shadowed where a host's own process decides the pair over its two lists. A pair a controller serves shadows no side.
-- A request placed with an encode side shadows no side at its first decision. One that names a worker and is answered as a pair is shadowed as a pair.
+- A request placed with an encode side shadows its pair's sides at its first decision, as a pair does. The placing call and `InProcess::decide_encode_at` ask them, each side behind the decision.
+- There a side's shadow reads the workers its live side read: the prefills an open encoder serves, and the decodes that take images where the request needs them.
+- A side's shadow is counted once for each decision its pair's profiles made. Where an item then finds no encoder, the request is turned away and each side is counted as `skipped`.
+- `EncodeLists::decide`, `Engine::decide_encode_pair` and a served controller ask no side's shadow.
+- One limit stands over a pair's list that holds no worker. There an encode request can be answered as its pair alone, ahead of its pair's decision, and count no side.
+- That holds for a request that states a subset hint, places or a mask of its own, or a hard demand that leaves a side nobody. A pair's own request there counts each side as `skipped`.
 - Name a profile that no binding uses live.
 - A shadow profile can hold a [plugin](#plugins) stage: a `single` binding's, and each side's of a pair.
 
@@ -1030,6 +1035,8 @@ A `single` binding can name a second profile, as in `shadow: next`. An apply in 
 - Under `closed`, a plugin that fails sheds the shadow's decision under the plugin's name. That decision is counted, as `other-outcome` beside a live pick, and the live answer stands.
 - The plugin hears the live leases, as every stage does, and none of a shadow's pick.
 - A standing veto its host states is written into the rows such a shadow reads, a pair's side by side. The binding's own profiles decide the same over them.
+- At an encode request's first decision no veto is written into a row. Beside a veto on a side's list, a shadow of that side that shows its rows is counted as `skipped`.
+- A profile shows its rows where it holds a plugin stage, or a host-registered stage that is shown the whole pool. A live side of that kind is declined there under `written-rows`, one of [the engine's own refusal names](extending.md#the-engines-own-refusal-names), and a shadow of the other kind is asked.
 - On a side of a pair the plugin is shown that side's workers: the prefills for the prefill's shadow, the decodes for the decode's. A plugin named on both sides is one plugin with one breaker.
 - A prefill's shadow can be counted as `skipped` after its plugin was asked. That happens where its own run sheds and the live decode profile holds a plugin's filter, or a host-registered filter that is shown the whole pool. A `single` binding's skipped shadow asks no plugin.
 

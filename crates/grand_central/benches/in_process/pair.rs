@@ -777,6 +777,21 @@ pub(super) fn returned() -> String {
     format!(" turns={carried} prefill_return_rate={prefill:.4} decode_return_rate={decode:.4}")
 }
 
+/// Names a copy of each side's profile of `document`'s one binding as that
+/// side's shadow: a pair's cell's, and an encode request's, whose pair is
+/// shadowed so at its first decision. The encode side takes none.
+pub(super) fn shadow_each_side(document: &mut PolicySpec) {
+    let sides = document.bindings[0].profiles.clone();
+    let mut shadows = BTreeMap::new();
+    for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
+        let twin = format!("{side}-twin");
+        let profile = document.profiles[&live].clone();
+        document.profiles.insert(twin.clone(), profile);
+        shadows.insert(side, twin);
+    }
+    document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+}
+
 /// Runs the cell of `run` where it is a pair's, one named `pair_...`, and
 /// says whether it did. The cell's request reads nothing the cell makes
 /// behind its engine, and none is made ahead of that.
@@ -844,17 +859,7 @@ pub(super) fn runs(run: &Run) -> bool {
         labelled::held(&mut document, 0);
     }
     if run.shadow == Shadowed::Twin {
-        // A copy of each side's profile shadows that side. The encode side
-        // takes none.
-        let sides = document.bindings[0].profiles.clone();
-        let mut shadows = BTreeMap::new();
-        for (side, live) in sides.into_iter().filter(|(side, _)| side != "encode") {
-            let twin = format!("{side}-twin");
-            let profile = document.profiles[&live].clone();
-            document.profiles.insert(twin.clone(), profile);
-            shadows.insert(side, twin);
-        }
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+        shadow_each_side(&mut document);
     }
     if run.canary != 0 {
         // A copy of each side's profile, as the binding's canary by side,

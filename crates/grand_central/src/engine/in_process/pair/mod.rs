@@ -125,12 +125,16 @@
 //! ([`InProcess::shadow_counts`]). A document that names no shadow pays
 //! the test of that word at the entry, the hand-on of what the request
 //! lends a side's shadow, and one test of the room in the decision, and
-//! no call. No other entry asks a side's shadow yet: not
-//! the decision alone ([`decide`]), nor an encode request's first
-//! decision. An encode request's decode decided again comes through this
-//! entry: its decode side is asked as a pair's is and counted under
-//! [`ShadowSide::DecodeAgain`](crate::engine::explain::shadow::ShadowSide::DecodeAgain),
-//! with no count of its first decision beside it.
+//! no call. An encode request's first decision made through the entry
+//! that issues its lease asks each such side too, right behind its pass
+//! and under the constraints its pair's decision read
+//! ([`sides_under`], [`super::encode::decided`]), and counts each under
+//! its side. Its decode decided again comes through this entry: its
+//! decode side is asked as a pair's is and counted under
+//! [`ShadowSide::DecodeAgain`](crate::engine::explain::shadow::ShadowSide::DecodeAgain).
+//! No other entry asks a side's shadow: not the decision alone
+//! ([`decide`]), nor the lists' own decision of an encode request, nor
+//! one made with no lease.
 
 use std::{
     cell::{Cell, RefCell},
@@ -141,7 +145,8 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
-use self::side_shadows::{count_sides, decide_decode_shadowed, decide_shadowed, Room, SidesSaid};
+pub(super) use self::side_shadows::{count_sides, sides_under, Room, SidesSaid};
+use self::side_shadows::{decide_decode_shadowed, decide_shadowed};
 use super::{
     document::{PairBeside, PAIRS_DRAW},
     hold::{self, Step},
