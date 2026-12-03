@@ -1576,15 +1576,17 @@ mod tests {
     }
 
     /// The tag of a parameter the tool declares beside a string the model left open ends that
-    /// string, when the template's separator stands right before it: the template never writes
-    /// the separator inside a value, so the tag is the next parameter's, and its closing tag
-    /// never came for the string. Decided at the tag: the string's bytes already streamed stand,
-    /// its closing quote carries the tag's bytes, and the tag opens the next parameter, whose
-    /// value is kept where it was lost. One `Malformed { OpenAtASiblingsTag }` event of no bytes
-    /// says so, and the call is whole. The same holds in an object nested in the arguments. A
-    /// tag that names nothing declared there, a tag with no separator before it, and a string
-    /// with no text yet keep the tag as the string's text, as before. Read whole, one character
-    /// at a time and at every two-way cut, each output says the same.
+    /// string, when the template's separator stands right before it: the template never writes the
+    /// separator inside a value, so the tag is the next parameter's, and its closing tag never came
+    /// for the string. Decided at the tag: the string's bytes already streamed stand, the string
+    /// closes with no bytes of its own, and the tag opens the next parameter, its bytes carried
+    /// with it, so the value is kept where it was lost. One `Malformed { OpenAtASiblingsTag }`
+    /// event of no bytes says so, and the call is whole. The same holds in an object nested in the
+    /// arguments, in an object that is a list's item, and for a nullable string. A tag that names
+    /// nothing declared there, a tag with no separator before it, a string with no text yet and a
+    /// string that is a list's item keep the tag as the string's text, as before. A sibling the
+    /// call's end finds begun and empty is refused, and the call gets no close. Read whole, one
+    /// character at a time and at every two-way cut, each output says the same.
     #[test]
     fn a_declared_parameters_tag_ends_a_string_left_open_before_it() {
         let sep = SEPARATOR;

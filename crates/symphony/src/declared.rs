@@ -122,7 +122,8 @@ impl Declared {
 
     /// Whether `function` declares a value at `path` below its parameters, whatever its kind,
     /// read as [`Self::kind_at`] reads a path: a parameter, or a property of an object inside
-    /// one. Its own fold, so `kind_at`, asked at every element, stays as it is.
+    /// one. It folds the walk itself, so `kind_at`, asked at every element, keeps no helper on
+    /// its path.
     pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
         self.schema(function).is_some_and(|root| {
             path.iter()
