@@ -98,7 +98,10 @@ use crate::{
         discovery::{start_mesh_discovery, MeshDiscoveryConfig},
         MeshAdapters,
     },
-    middleware::{self, inert::InertLayer, AdmissionQueue, AuthConfig},
+    middleware::{
+        self, inert::InertLayer, tenant_resolution::TakenRouteRequestMeta, AdmissionQueue,
+        AuthConfig,
+    },
     observability::{
         heap_profile, history_metrics, inflight_tracker::InFlightRequestTracker, logging,
         logging::LoggingConfig, metrics, metrics::PrometheusConfig, metrics_server, otel_trace,
@@ -747,36 +750,42 @@ async fn v1_realtime_ws(
     state.router.route_realtime_ws(req, &model).await
 }
 
+// A realtime set-up's handler takes the caller's meta off the request and
+// lends it to its route: the set-up charges no tenant, and Grand Central
+// alone reads its caller.
 async fn v1_realtime_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeSessionCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_session(Some(&headers), &body)
+        .route_realtime_session(Some(&headers), caller.as_ref(), &body)
         .await
 }
 
 async fn v1_realtime_client_secret(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeClientSecretCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_client_secret(Some(&headers), &body)
+        .route_realtime_client_secret(Some(&headers), caller.as_ref(), &body)
         .await
 }
 
 async fn v1_realtime_transcription_session(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    TakenRouteRequestMeta(caller): TakenRouteRequestMeta,
     ValidatedJson(body): ValidatedJson<RealtimeTranscriptionSessionCreateRequest>,
 ) -> Response {
     state
         .router
-        .route_realtime_transcription_session(Some(&headers), &body)
+        .route_realtime_transcription_session(Some(&headers), caller.as_ref(), &body)
         .await
 }
 

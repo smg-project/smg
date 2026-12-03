@@ -1,6 +1,6 @@
 # A rate limit in a policy spec: a design
 
-**Status: proposed. Nothing here is built.** [The admission step](admission.md) reserves the word `limits` in a named admission, and this page proposes what a limit there does. The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together. [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
+**Status: proposed. [Build order](#build-order) says which pieces are built, and no build counts a limit yet.** [The admission step](admission.md) reserves the word `limits` in a named admission, and this page proposes what a limit there does. The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together. [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
 
 The problem is one caller that takes more than its part. A pressure line guards a pool and cannot tell callers apart. So one tenant's flood fills the pool, or the hold that guards it, and every other tenant waits or is refused.
 
@@ -153,12 +153,12 @@ On main a route reads no shed's reason but `PolicyDeclined`, and no retry hint. 
 **Under a controller, the controller keeps one counter for every gateway.** It charges a request at the ask that it decides. A gateway's own engine counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet. So set `share` to one over the number of gateways there too. A tenant then gets two budgets at most: the controller's, and the gateways' together.
 
 - One value is new on the wire: the shed's name. The client's door keeps `admission-limit` among the names it reads, as it keeps `binding`. A door without it reads `controller`, and its gateway answers 503, as today.
-- The wire has a field for a request's tenant, size, attempt and phase, and for a lease's token counts. On main a gateway fills the size, the attempt and the phase. It fills a tenant only under a spec that reads one, and no token counts: pieces 1 and 4.
+- The wire has a field for a request's tenant, size, attempt and phase, and for a lease's token counts. On main a gateway fills the size, the attempt and the phase. It fills a tenant only under a spec that reads one, and no token counts: pieces 6 and 4.
 - A new leader starts every counter full. No counter is replicated. What a gateway decides alone reaches no controller's count. A request whose answer came late may be charged twice: at the controller, and at its gateway.
 
 ## What a gateway states
 
-**The tenant.** A limit by tenant needs each request's tenant. On main a gateway states one only under a spec that reads a tenant, and never for a pair's request or a realtime session's set-up. It states the fingerprint of its canonical tenant key, the key that its own limiter counts by. A limit by tenant asks it for every request, on every route.
+**The tenant.** A limit by tenant needs each request's tenant. On main a gateway states one only under a spec that reads a tenant. It states the fingerprint of its canonical tenant key, the key that its own limiter counts by. A limit by tenant asks it for every request, on every route.
 
 Why the fingerprint: the engine needs who a caller is, and never the caller's text. A fingerprint is eight bytes and no copy. It keeps an address or a key's hash out of the engine's records and a controller's memory, and it is the form that main's gateway states. The cost: no series and no log line can name a tenant.
 
@@ -224,19 +224,19 @@ Decisions 1 to 9 are the rows of [What is new](#what-is-new). The others:
 18. `share` for a budget. Recommended: the admission's one word, for lines and limits alike. Under a controller a limit reads it at each gateway, where the hold reads it nowhere.
 19. Under a controller. Recommended: one count for each asked request; a new leader starts full. A gateway counts what it decides alone, by `share`: refusing in a controller's silence is an outage. A request with no tenant stated passes a limit by tenant uncounted. The other road: one shared counter.
 20. What keys a counter across a pushed spec. Recommended: its admission's name and its limit's place, under the same `by`. The cost: an inserted or reordered limit takes a place's spending and its series label. The other choice is a name for each limit.
-21. A tenant's own amount. Recommended: by a binding that names another admission, and no list of tenants in a limit. The cost: a tenant with its own amount takes no part in the others' hold or their limit by admission, and a pair's binding cannot match a tenant yet.
+21. A tenant's own amount. Recommended: by a binding that names another admission, and no list of tenants in a limit. The cost: a tenant with its own amount takes no part in the others' hold or their limit by admission.
 22. Two admissions that only limit over one model. Recommended: allowed.
 
 ## Build order
 
-Each piece lands alone. The first four are what main lacks today, and they can start at once, beside each other. Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway states, and a refusal has its answer.
+Each piece lands alone, and an item that is built says so. The first four are what main lacked when this page landed, and they can start at once, beside each other. Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway states, and a refusal has its answer.
 
-1. **The gateway states the tenant under a limit.** Main states it where a spec reads one. A limit by tenant asks it too, for a pair's request and a realtime session's set-up as well.
+1. **The gateway states the tenant under a limit.** Built, but for the limit's own ask: main states it where a spec reads one, for a realtime session's set-up and a token count as well. A limit by tenant asks it too, from piece 6 on.
 2. **The gateway states each prompt's own size** under a limit of tokens: a batch's whole size, ids by their count, and the body's where a header states ids.
 3. **The gateway answers a limit's refusal.** Its routes read a shed's name and its retry hint, and send the 429. That read is one with the admission step's: a limit adds a name to it.
 4. **The routes report use.** A lease's end states its tokens in and out.
 5. **The list's shape.** The fields, their checks and the schema, with the admission page's rows turned. An admission that is on and states a limit is still refused.
-6. **The counter, log-only**, in a host's own process: both keys and the series. The piece states the built counter's bytes and its table's. `enforce` is still refused.
+6. **The counter, log-only**, in a host's own process: both keys and the series. From this piece on, a limit by tenant asks a host for each request's tenant. The piece states the built counter's bytes and its table's. `enforce` is still refused.
 7. **Enforce in a host's own process.** The shed and its hint, the one charge a request, and the reason's docs and the contract's comment widened to a budget.
 8. **Under a controller.** The door's name, the controller's count, and a gateway alone.
 9. **The true-up**, on piece 4.

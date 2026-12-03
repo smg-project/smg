@@ -483,13 +483,12 @@ The gateway refuses four spec values, at its start and in a spec its controller 
 
 Each id of a canary's `tenants` is held to the first two rules, under the path `canary.tenants`.
 
-Six limits stand.
+Five limits stand.
 
 - A tenant is compared by a 64-bit fingerprint of its key. The gateway hands the engine no text of it, and a plugin sees the fingerprint alone. Where the gateway asks its controller, the ask states that fingerprint and the band, and no text of the key.
 - The gateway reads a caller only where the spec reads it. A plugin sees a tenant's fingerprint under a spec with a `match.tenant` or a canary by `tenants`. It sees a band under one with a `match.priority`. Under any other spec it sees neither.
 - A request of a route that resolves no tenant states no caller, as a deep health probe does. It is of no tenant and in band 0.
-- A realtime session's set-up states no caller yet. It is of no tenant and in band 0, so a binding that matches by a tenant or a higher band does not take it. Give its model a binding that takes such a request, or the set-up is refused.
-- An encode request states no caller yet. Neither does a token count on the HTTP pair router, which takes one prefill worker. Each is of no tenant and in band 0. So a binding under `epd` takes neither field yet: [the refusals](#a-pair-beside-a-match-on-the-request).
+- An encode request states no caller yet. It is of no tenant and in band 0. So a binding under `epd` takes neither field yet: [the refusals](#a-pair-beside-a-match-on-the-request).
 - If the scheduler fails to start, the gateway admits by its plain limit. A request's band is still its header's class under its tenant's `max_class`.
 
 ### What a match on the request changes
