@@ -254,9 +254,13 @@ A host that loaded `team-scorer` runs the spec. See [Name a plugin in a spec](ex
 
 An *admission* is a hold, a list of rate limits, or both, and bindings name it. `admissions` lists up to 16 of them, each under a name written as a signal's name is. The validator checks each one's shape. No build counts a limit yet: an admission that is on and states one is refused.
 
-One that is on under `log-only` runs in a host that links the library. The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`. It places the request at once. An SMG gateway and the standalone service still refuse one that is on. No build holds a request yet, so `enforce` is refused.
+One that is on under `log-only` runs in a host that links the library. The engine judges each request of a held band against the lines and counts it as `passed` or `would-hold`. It places the request at once. An SMG gateway and the standalone service still refuse one that is on.
 
-A judged request books no part of a line yet: its part reaches the line at its send. So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst. [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
+Under `log-only` a judged request books no part of a line: its part reaches the line at its send. So requests that arrive together are judged against the same room, and `would-hold` reads low under a burst. [What a host says on its catalog](extending.md#what-a-host-says-on-its-catalog) lists what holds in a host that links the library.
+
+Under `enforce` the engine holds a request of a held band that finds no room. A line is crossed, its part does not fit, or a ticket of its model waits ahead. The engine does so where it runs in a host that says it holds requests, and any other host refuses `enforce`. A held request waits on a ticket for `queue_timeout_ms` at most, the higher band first and then the earlier arrival. At `queue_size` tickets the next request is shed under `admission`.
+
+A request that passes books its part on the lines until its send is counted. A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up. Such a request is in no line from that decision to its send. The counts are `passed`, `held`, `full` and `closed`.
 
 | Field | What it holds | Default |
 |---|---|---|
@@ -264,10 +268,10 @@ A judged request books no part of a line yet: its part reaches the line at its s
 | `mode` | `log-only` judges and counts. `enforce` also holds. | `log-only` |
 | `priority` | The priority bands the admission may hold, from `min` to `max`. Write one bound or both. | `{ max: -1 }` |
 | `lines` | The pressure lines of the hold, at most 4. With none, the admission holds no request. | None |
-| `queue_timeout_ms` | The longest a held request waits, from 1 to 3599999. | Required with a line |
+| `queue_timeout_ms` | The longest a ticket waits, from 1 to 3599999. | Required with a line |
 | `queue_size` | The most requests the admission holds in one host, from 1 to 65535. | Required with a line |
 | `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`, each 1 to 65535 seconds. | Required with a line |
-| `share` | The part of a line's room one host may use: above 0, at most 1. A value under 1 is refused on an admission that is on. | `1` |
+| `share` | The part of a line's room one host may use: above 0, at most 1. A value under 1 is refused under `log-only`, where nothing reads it. | `1` |
 | `limits` | The rate limits, at most 4. An empty list reads as left out. | None |
 
 A line reads one pool as the filter `has-room` reads one worker:
@@ -309,8 +313,8 @@ An admission that is on is refused as not in this build in these cases:
 - Under a host that states no priority band. The example below shows that refusal.
 - Under a host whose catalog says `keying_by_binding`. An SMG gateway and the standalone service both say it, and each keeps the refusal until a gateway shows an admission's counts.
 - In a build without the `in-process` feature, which holds no engine over worker lists.
-- `mode: enforce`.
-- A `share` under 1.
+- `mode: enforce`, under a host that does not hold requests.
+- A `share` under 1, under `mode: log-only`.
 - A line that reads a signal, in `used` or as its `capacity`.
 - A binding of the `epd` plan that names it.
 - A binding that names it and lists `match.labels`.
@@ -396,7 +400,7 @@ bindings:
     admission: shared
 ```
 
-[The admission step](admission.md) is the hold's design, and this section is its first two pieces: the section's shape, and the lines under `log-only`. [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list.
+[The admission step](admission.md) is the hold's design. This section is three of its pieces: the section's shape, the lines under `log-only`, and the hold under `enforce` in a host that holds requests. [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list.
 
 ## Bindings
 
@@ -1275,8 +1279,8 @@ The validator checks each reserved field for shape and refuses its active use.
 | `override` | `allowed` in a host that hands the engine no name. | See [A request that names its profile](#a-request-that-names-its-profile). |
 | A binding's `admission.enabled` | `true`. Name an admission of `admissions` instead. | The block v1 reserved: `{ enabled: false }` names no admission. |
 | `admissions.NAME.enabled` | `true`, under a host that states no band or says `keying_by_binding`. | See [Admissions](#admissions). |
-| `admissions.NAME.mode` | `enforce`. No build holds a request yet. | `log-only`. |
-| `admissions.NAME.share` | A value under 1, on an admission that is on. | Above 0, at most 1. |
+| `admissions.NAME.mode` | `enforce`, under a host that does not hold requests. | `log-only`. |
+| `admissions.NAME.share` | A value under 1, on an admission that is on under `log-only`. | Above 0, at most 1. |
 | `admissions.NAME.limits` | A limit of an admission that is on. No build counts a limit yet. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
 | `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |

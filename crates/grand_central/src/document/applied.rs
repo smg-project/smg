@@ -452,6 +452,11 @@ impl AppliedSpec {
     /// profile decides with one set of stages, whichever binding's request
     /// names it.
     ///
+    /// Each one's document takes this generation's admissions as well
+    /// ([`Engine::share_admitted`]): a request that names its profile is
+    /// judged over the lines every request of its binding reads, and is
+    /// held by them.
+    ///
     /// A document that kept another object for a profile is let go, and a
     /// request that names its profile is declined. A word of a lease
     /// reaches this generation's stages alone: a second set would hear a
@@ -468,6 +473,9 @@ impl AppliedSpec {
                 return true;
             };
             spec.keep_from(self);
+            // One set of admissions too: the hold is the admission's,
+            // whichever profile a request names.
+            spec.engine.share_admitted(&self.engine);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
             kept.len() == own.len()
                 && kept

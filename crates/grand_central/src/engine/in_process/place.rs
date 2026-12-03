@@ -109,6 +109,7 @@ use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
     fmt,
+    future::Future,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
     time::Instant,
@@ -701,7 +702,7 @@ pub struct PlaceRequest<'a> {
     /// The ticket the request waited on, where an admission held it
     /// ([`Unplaced::Held`]) and its turn came ([`InProcess::turn`]): the
     /// request is placed again by the same call, with its ticket. `None`
-    /// for a request no admission held. No build reads it yet.
+    /// for a request no admission held.
     pub ticket: Option<Ticket>,
 }
 
@@ -2113,6 +2114,12 @@ impl LendsLists for Made<'_, '_> {
 }
 
 impl Made<'_, '_> {
+    /// The ticket the request's host hands back with it, at the ticket's
+    /// turn ([`PlaceRequest::ticket`]).
+    pub(super) fn ticket(&self) -> Option<Ticket> {
+        self.request.ticket
+    }
+
     /// Whether the call sends to the worker at `place` of `list`, one
     /// worker of a target ([`RequestMaker::sends_to`]). The answer is kept
     /// in `kept`.
@@ -2319,7 +2326,9 @@ pub enum Unplaced {
     /// ([`StageRegistry::holding_requests`](crate::stages::StageRegistry::holding_requests))
     /// keeps the request and its connection, waits for the ticket's turn
     /// ([`InProcess::turn`]) and places the request again with the ticket
-    /// ([`PlaceRequest::ticket`]). No build answers this yet.
+    /// ([`PlaceRequest::ticket`]). The ticket is one this engine's own
+    /// admission issued: a queue that a controller answers reads
+    /// [`Self::Queued`].
     Held(Ticket),
     /// The caller's admission limit alone left a pair's request no prefill
     /// ([`PairAdmission::has_capacity`](crate::engine::PairAdmission::has_capacity)):
@@ -2441,7 +2450,10 @@ pub(super) fn decide(
 }
 
 /// The pick of a whole decision, or why the decision placed nothing: its
-/// shed, with the reason and the stage that left nobody, or its queue.
+/// shed, with the reason and the stage that left nobody, or its queue. A
+/// queue is answered as queued whatever number it names: a controller's
+/// answer is read here, and no call of this engine knows a ticket its own
+/// admission did not issue ([`picked_own`]).
 pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
@@ -2452,6 +2464,21 @@ pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
             side: shed.side,
         }),
         Decision::Queue(_) => Err(Unplaced::Queued),
+    }
+}
+
+/// [`picked`] of a decision this engine made itself, as its own walk of a
+/// decision's targets reads it. A queue there is the hold of an admission
+/// of the engine's own spec: it hands the ticket on ([`Unplaced::Held`]),
+/// and the engine's calls of a ticket know it.
+fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
+    match decision {
+        Decision::Pick(pick) => Ok(pick),
+        Decision::Queue(queue) => Err(Unplaced::Held(Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        })),
+        Decision::Shed(_) => picked(decision),
     }
 }
 
@@ -2527,7 +2554,9 @@ pub(super) fn walk_naming_side<'a>(
     owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    let pick = picked(&decided.decision)?;
+    // The decision is the engine's own: the asked road places a
+    // controller's pick by its own reads, and comes here for none.
+    let pick = picked_own(&decided.decision)?;
     let mut failed = [[None; 2]; MAX_TARGETS];
     let mut ask = || {
         for (index, target) in pick.targets.iter().enumerate() {
@@ -3987,44 +4016,43 @@ impl InProcess {
     /// Waits for `ticket`'s turn. It ends at the turn, at the ticket's
     /// longest wait or at the close of the step
     /// ([`Self::close_admission`]). Dropped before it ends, it gives the
-    /// ticket up.
+    /// ticket up, as a host does whose client left. The wait stands from
+    /// this call: one dropped before its first poll gives the ticket up
+    /// too. A ticket whose turn is never asked ends five seconds behind
+    /// its turn or, with no turn, behind its longest wait. It counts
+    /// among its admission's tickets until then: [`Self::give_up`] is the
+    /// host's word for it.
     ///
-    /// No build issues a ticket yet, so no host holds one: the answer is
-    /// the turn, at once.
-    #[expect(
-        clippy::unused_async,
-        reason = "the wait of a later build: a host awaits it from the first"
-    )]
-    pub async fn turn(&'static self, ticket: Ticket) -> Turn {
-        let _ = ticket;
-        Turn::Now
+    /// The wait arms one timer, for the ticket's longest wait: a host
+    /// polls it on a runtime that has one, and arms none of its own. A
+    /// ticket that is on file no more has its turn at once: the request
+    /// asked again with it is a new arrival.
+    pub fn turn(&'static self, ticket: Ticket) -> impl Future<Output = Turn> {
+        self.turn_of(ticket.id)
     }
 
     /// Gives `ticket` up, by `reason`: its client left
     /// ([`ReleaseReason::ClientGone`]), or its host's wait was dropped
-    /// ([`ReleaseReason::Abandoned`]). The ticket ends, and the tickets
-    /// behind it move up. A ticket holds no lease, so every other reason
-    /// ends it as abandoned.
-    ///
-    /// No build issues a ticket yet: nothing is given up.
-    #[expect(
-        clippy::unused_self,
-        reason = "the engine's step of a later build: a host calls it on its engine from the first"
-    )]
+    /// ([`ReleaseReason::Abandoned`]). The ticket ends, a turn it held
+    /// frees what it booked, and the tickets behind it move up. A ticket
+    /// holds no lease, so every other reason ends it as abandoned. A
+    /// ticket that is on file no more gives nothing up: a second call is
+    /// safe. No count reads `reason` yet.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
-        let _ = (ticket, reason);
+        let _ = reason;
+        self.given_up(ticket.id);
     }
 
     /// Ends every ticket and holds no new one: the first step of a host's
     /// shutdown. Behind it [`Self::place`] sheds a request that would take
     /// a ticket, under [`ADMISSION_CLOSED`](crate::engine::decision::ADMISSION_CLOSED).
-    ///
-    /// No build holds a ticket yet: nothing ends.
-    #[expect(
-        clippy::unused_self,
-        reason = "the engine's step of a later build: a host calls it on its engine from the first"
-    )]
-    pub fn close_admission(&self) {}
+    /// A ticket whose turn came stands: its host places its request, or
+    /// gives it up. A second close ends nothing, and any thread may call
+    /// it. The tickets are this engine's own: one a controller issued is
+    /// its controller's to end.
+    pub fn close_admission(&self) {
+        self.close_tickets();
+    }
 
     /// Places `request` by the controller's answer its host holds for it,
     /// and by this engine where it holds none: one placing call for a host

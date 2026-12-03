@@ -1070,8 +1070,15 @@ async fn a_controllers_shed_is_the_requests_answer() {
     };
     assert_eq!(asked.place(&host.request()).err(), Some(answer));
 
+    // The queue names a ticket, and is answered as queued all the same:
+    // the ticket is its controller's, and no call of this host's engine
+    // knows it.
+    let numbered = proto::Queue {
+        ticket: 7,
+        ..proto::Queue::default()
+    };
     let told = Answer::Decision(proto::Decision {
-        outcome: Some(Told::Queue(proto::Queue::default())),
+        outcome: Some(Told::Queue(numbered)),
         ..proto::Decision::default()
     });
     let (_, asked) = host.asked(&mut peer, &host.request(), told).await;

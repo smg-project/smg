@@ -93,6 +93,8 @@ fn counted(engine: &InProcess, band: Option<i32>) -> (u64, u64) {
             match row.result {
                 AdmissionResult::Passed => counts.0 = row.count,
                 AdmissionResult::WouldHold => counts.1 = row.count,
+                // The answers of an admission that holds requests.
+                AdmissionResult::Held | AdmissionResult::Full | AdmissionResult::Closed => {}
             }
         }
     });

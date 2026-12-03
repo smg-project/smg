@@ -56,8 +56,12 @@
 //! `--admission held` has the cell's binding name an admission that is on
 //! under `log-only` and holds the band of the cell's requests, with its
 //! gate open: each request is judged and counted, and placed at once.
-//! `--admission unheld` names one that holds no band of theirs (the
-//! bench's `admitted` file).
+//! `--admission unheld` names one that holds no band of theirs.
+//! `--admission enforced` names one under `enforce` that holds their band,
+//! under a host that holds requests: with its gate open each request
+//! books its part and is placed at once (the bench's `admitted` file).
+//! `--admission enforced-unheld` names one under `enforce` that holds no
+//! band of theirs.
 //! `--labels N` has the cell's binding list one label, which the first
 //! worker of each `N` of the list carries: each request is then held to
 //! those workers. Under the cells `round_robin`, `random` and
@@ -1540,6 +1544,9 @@ struct Run {
     /// whether that admission holds the band of the cell's requests: the
     /// bench's `admitted` file reads it.
     admission: Option<bool>,
+    /// Whether that admission holds requests (`mode: enforce`), under a
+    /// host that holds them.
+    enforced: bool,
     callers: usize,
     /// How many in a hundred of the cell's requests a copy of the cell's
     /// profile decides, as its binding's canary; `0` names none.
@@ -1600,6 +1607,7 @@ const COLD_KB_MOST: u64 = 1 << 20;
 fn run() -> Run {
     let mut run = Run {
         admission: None,
+        enforced: false,
         callers: 1,
         canary: 0,
         cell: Cell::named("round_robin"),
@@ -1633,9 +1641,10 @@ fn run() -> Run {
         let number = || value.parse::<u64>().expect("a number");
         match switch.as_str() {
             "--admission" => {
+                run.enforced = value.starts_with("enforced");
                 run.admission = match value.as_str() {
-                    "held" => Some(true),
-                    "unheld" => Some(false),
+                    "held" | "enforced" => Some(true),
+                    "unheld" | "enforced-unheld" => Some(false),
                     other => panic!("no admission {other}"),
                 };
             }

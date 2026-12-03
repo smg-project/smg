@@ -20,8 +20,9 @@
 //! A request of a band the admission holds is judged against the lines
 //! ([`Lines::judge`]): one read of the latch, then each line's use and
 //! limit, as one restate left the two. No request walks a pool, and a
-//! request outside those bands reads nothing. This build counts what it
-//! would hold and holds no request.
+//! request outside those bands reads nothing. Under `log-only` the engine
+//! counts what it would hold and holds no request. Under `enforce` it
+//! holds one, by the words of the admission's hold ([`Hold`]).
 //!
 //! **A send against a restate.** A send is told to the side's count of
 //! sends first and added here second, and a restate takes what was added
@@ -46,6 +47,13 @@
 //! holds to the rule:
 //!
 //! - *A send is counted.* The use rises, and nothing else moves.
+//! - *A part is booked* ([`Lines::book`]), under `enforce`. It is tried
+//!   first, and a part that is tried is in no line's use: it holds back
+//!   the other bookings, and marks no line. A part that holds is booked
+//!   ahead of the end of its try: the use rises there, and nothing else
+//!   moves. A line it finds at its limit is marked as a judgment marks
+//!   it. A booked part's send is counted first, and the part leaves
+//!   behind it.
 //! - *A worker's part is restated*, by a report or by the upkeep. A
 //!   worker joins the sums or leaves them there too, as it turns ready
 //!   or its report grows stale. What the workers hold and their limit
@@ -125,9 +133,26 @@ use crate::{
     tracking::dispatch_credit::DispatchCredit,
 };
 
+pub(crate) mod booked;
+
+pub(crate) use booked::{Hold, DECODES, FIRST};
+
 /// The bit of a model's latch that says a line is crossed
-/// ([`Lines::judge`]). The other bits are free.
+/// ([`Lines::judge`]).
 const CROSSED: u32 = 1;
+/// The bit of a model's latch that says a ticket of the admission waits
+/// for the model ([`Lines::waits`]): a request of a held band that reads
+/// it goes to the file of tickets, and passes no ticket there.
+const WAITS: u32 = 2;
+
+/// The bit of a pool's count of members that says no list of the pool
+/// stands ([`Lines::unlisted`]): its host dropped the list that was
+/// asked, and no request was judged over the next one yet.
+const UNLISTED: u32 = 1 << 31;
+
+/// How many lines the engines of this process made so far: the next
+/// one's number ([`Lines::number`]).
+static MADE: AtomicU64 = AtomicU64::new(0);
 
 /// The bands a count is kept by, in the contract's order. A request of any
 /// other band is counted with the others of its kind.
@@ -181,6 +206,13 @@ impl Sums {
     fn less(&self, (requests, tokens): (i64, i64)) {
         self.requests.fetch_sub(requests, Release);
         self.tokens.fetch_sub(tokens, Release);
+    }
+
+    /// Takes `part` back out of the sums: a booking's end. It releases as
+    /// [`Self::less`] does: a read that finds a booked part gone finds
+    /// the send that was counted ahead of that end ([`Lines::added`]).
+    fn end(&self, part: Part) {
+        self.less((i64::from(part.requests), i64::from(part.tokens)));
     }
 }
 
@@ -360,18 +392,34 @@ pub(crate) enum Judged {
     /// A line is crossed, or the request does not fit one. Under
     /// `log-only` it is counted and placed.
     WouldHold,
+    /// Under `enforce`: it took a ticket.
+    Held,
+    /// Under `enforce`: the admission held its `queue_size` tickets, and
+    /// the request was shed.
+    Full,
+    /// Under `enforce`: the step was closed, and the request was shed.
+    Closed,
 }
+
+/// The answers a count is kept by, in [`Judged`]'s order.
+const RESULTS: [AdmissionResult; 5] = [
+    AdmissionResult::Passed,
+    AdmissionResult::WouldHold,
+    AdmissionResult::Held,
+    AdmissionResult::Full,
+    AdmissionResult::Closed,
+];
 
 /// The requests of an admission's held bands by band and by how they were
 /// judged. They are the admission's, by its name: a later document that
 /// keeps the name goes on from them ([`Admitted::succeed`]).
 #[derive(Debug, Default)]
-struct Counts([[AtomicU64; 2]; BANDS.len() + 1]);
+struct Counts([[AtomicU64; RESULTS.len()]; BANDS.len() + 1]);
 
 impl Counts {
     fn count(&self, priority: i32, judged: Judged) {
         let band = BANDS.iter().position(|&band| band == priority);
-        let cell = &self.0[band.unwrap_or(BANDS.len())][usize::from(judged == Judged::WouldHold)];
+        let cell = &self.0[band.unwrap_or(BANDS.len())][judged as usize];
         cell.fetch_add(1, Relaxed);
     }
 }
@@ -391,13 +439,42 @@ pub(crate) struct Lines {
     /// The sends counted to each pool's workers since each one's last
     /// restate.
     since: [Sums; 2],
+    /// The parts booked on each pool's lines and not yet ended: a request
+    /// an admission under `enforce` passed, from its decision until its
+    /// send is counted or it is given up ([`Lines::book`]).
+    booked: [Sums; 2],
+    /// The parts that requests are trying to book on each pool's lines:
+    /// each from its try until it stands booked or is taken back
+    /// ([`Lines::book`]). No line's use counts one.
+    tried: [Sums; 2],
+    /// For each pool, one more than the workers of its lists that stand,
+    /// counted or not: 0 until a list of the pool is asked
+    /// ([`Lines::unstaffed`]). Where no list of the pool stands, the count
+    /// is as the last list left it, under the bit [`UNLISTED`]
+    /// ([`Lines::unlisted`]). Lines none of whose pools was asked bear
+    /// the bit over their zero.
+    members: [AtomicU32; 2],
+    /// What the admission's document says of the requests it holds.
+    hold: Hold,
+    /// The admission's name in its document: a ticket stays with it.
+    name: Box<str>,
+    /// The number of these lines, which no other lines of the process
+    /// have: a ticket's turn names the lines it booked on by it
+    /// ([`Lines::number`]).
+    number: u64,
     counts: Arc<Counts>,
 }
 
 impl Lines {
     /// The lines of `rules` over pools that hold nobody yet: every line
     /// is crossed until a worker is counted.
-    fn new(bands: (i32, i32), rules: &Arc<[LineRule]>, counts: &Arc<Counts>) -> Self {
+    fn new(
+        name: &str,
+        bands: (i32, i32),
+        rules: &Arc<[LineRule]>,
+        hold: Hold,
+        counts: &Arc<Counts>,
+    ) -> Self {
         // Each word starts at zero: the bits of `0.0`.
         let sums = rules.iter().map(|_| LineSums {
             pairs: Default::default(),
@@ -411,25 +488,42 @@ impl Lines {
             rules: Arc::clone(rules),
             sums: sums.collect(),
             since: Default::default(),
+            booked: Default::default(),
+            tried: Default::default(),
+            members: Default::default(),
+            hold,
+            name: name.into(),
+            number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
         }
     }
 
-    /// A line's use, and its limit beside it. The use is the sends counted
-    /// since its workers' restates, and what the workers held at them. The
-    /// sends are read first. A restate takes a member's sends out of the
-    /// pool's sum behind the part that states them ([`Sums::less`]), so a
-    /// read that finds them gone finds that part too: a request reads a
-    /// send once or twice, and never in neither. What the workers held and
-    /// the limit are read as one restate left the two
-    /// ([`LineSums::whole`]).
+    /// A line's use, and its limit beside it. The use is what this host
+    /// added to the line ([`Self::added`]), and what its workers held at
+    /// their restates. The host's part is read first. A restate takes a
+    /// member's sends out of the pool's sum behind the part that states
+    /// them ([`Sums::less`]), so a read that finds them gone finds that
+    /// part too: a request reads a send once or twice, and never in
+    /// neither. What the workers held and the limit are read as one
+    /// restate left the two ([`LineSums::whole`]).
     fn used(&self, rule: &LineRule, sums: &LineSums) -> (f64, f64) {
-        let since = &self.since[rule.pool];
-        let requests = since.requests.load(Acquire) as f64;
-        let tokens = since.tokens.load(Acquire) as f64;
+        let added = self.added(rule);
         let (held, limit) = sums.whole();
-        let used = held + requests * rule.terms.sent_requests + tokens * rule.terms.sent_tokens;
-        (used, limit)
+        (held + added, limit)
+    }
+
+    /// What this host added to a line since its workers' restates: the
+    /// parts booked and not yet sent, and the sends counted since. The
+    /// booked parts are read first. A dispatch counts its send and then
+    /// ends its booking ([`Sums::end`]), so a read that finds the booking
+    /// gone finds the send: a request reads a part once or twice, and
+    /// never in neither.
+    fn added(&self, rule: &LineRule) -> f64 {
+        let (since, booked) = (&self.since[rule.pool], &self.booked[rule.pool]);
+        let ahead = (booked.requests.load(Acquire), booked.tokens.load(Acquire));
+        let requests = ahead.0 + since.requests.load(Acquire);
+        let tokens = ahead.1 + since.tokens.load(Acquire);
+        requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
     }
 
     /// Whether the admission holds the band `priority`.
@@ -486,6 +580,17 @@ impl Lines {
         };
         self.counts.count(facts.priority, judged);
         Some(judged)
+    }
+
+    /// Counts `judged` for a request of the band `priority`: the answer an
+    /// admission that holds requests gave it.
+    pub(crate) fn count(&self, priority: i32, judged: Judged) {
+        self.counts.count(priority, judged);
+    }
+
+    /// The admission's name in its document.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     /// Sets the latch by the lines as they stand: a line is crossed while
@@ -678,6 +783,7 @@ struct Admission {
     name: Box<str>,
     bands: (i32, i32),
     rules: Arc<[LineRule]>,
+    hold: Hold,
     counts: ArcSwap<Counts>,
 }
 
@@ -693,6 +799,9 @@ pub(crate) struct Admitted {
     max_age_micros: u64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
+    /// The parts that stand booked, by the key of each one's request
+    /// ([`Admitted::record`]).
+    bookings: booked::Bookings,
 }
 
 impl Admitted {
@@ -705,16 +814,19 @@ impl Admitted {
             max_age_micros,
             senders: ArcSwap::default(),
             kept: Mutex::default(),
+            bookings: booked::Bookings::default(),
         }
     }
 
     /// Turns on the admission `name`, which holds the bands `bands` under
-    /// the lines `rules`, for the bindings at `bindings`.
+    /// the lines `rules` and by the words `hold`, for the bindings at
+    /// `bindings`.
     pub(crate) fn admit(
         &mut self,
         name: &str,
         bands: (i32, i32),
         rules: Vec<LineRule>,
+        hold: Hold,
         bindings: impl IntoIterator<Item = usize>,
     ) {
         for binding in bindings {
@@ -726,6 +838,7 @@ impl Admitted {
             name: name.into(),
             bands,
             rules: rules.into(),
+            hold,
             counts: ArcSwap::default(),
         });
     }
@@ -759,7 +872,9 @@ impl Admitted {
         if let Some(known) = kept.known.iter().find(named) {
             return Some(Arc::clone(&known.lines));
         }
-        let lines = Arc::new(Lines::new(of.bands, &of.rules, &of.counts.load_full()));
+        let counts = of.counts.load_full();
+        let lines = Lines::new(&of.name, of.bands, &of.rules, of.hold, &counts);
+        let lines = Arc::new(lines);
         kept.known.push(Known {
             admission,
             model: model.into(),
@@ -863,10 +978,37 @@ impl Admitted {
             // Each pool's workers: those of its lists that still stand.
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
+                // Lines no request asked yet: no list of theirs stands,
+                // and none ever did. A ticket that waits across a pushed
+                // document stands on such lines.
+                let mut every = known.lists.iter().flatten();
+                let listed = every.any(|(list, _)| list.strong_count() != 0);
+                let mut counts = known.lines.members.iter();
+                let never = counts.all(|count| count.load(Relaxed) & !UNLISTED == 0);
+                let unasked = !listed && never;
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
                     lists.retain(|(list, _)| list.strong_count() != 0);
                     let keys = lists.iter().flat_map(|(_, keys)| keys.iter());
+                    let before = standing.len();
                     standing.extend(keys.map(|key| (at, pool, *key)));
+                    // A pool none of whose lists stands keeps its count:
+                    // one never asked its zero, and one between two lists
+                    // of its host the last list's, under the word that has
+                    // the next list asked ([`Lines::unlisted`]). Lines no
+                    // request asked say that word too: a ticket of theirs
+                    // has a list asked. A pool never asked beside one that
+                    // was says none: no request of its model asks it.
+                    let members = &known.lines.members[pool];
+                    if lists.is_empty() {
+                        if members.load(Relaxed) & !UNLISTED != 0 || unasked {
+                            members.fetch_or(UNLISTED, Relaxed);
+                        } else {
+                            members.fetch_and(!UNLISTED, Relaxed);
+                        }
+                    } else {
+                        let stand = u32::try_from(standing.len() - before).unwrap_or(u32::MAX);
+                        members.store(stand.min(UNLISTED - 2) + 1, Relaxed);
+                    }
                 }
             }
             let at_of = |lines: &Arc<Lines>| {
@@ -997,8 +1139,14 @@ impl Admitted {
             let bands = BANDS.iter().map(|band| Some(*band)).chain([None]);
             for (band, counts) in bands.zip(&admission.counts.load().0) {
                 let held = band.map_or(others, |band| (least..=most).contains(&band));
-                let results = [AdmissionResult::Passed, AdmissionResult::WouldHold];
-                for (result, count) in results.into_iter().zip(counts).filter(|_| held) {
+                // An admission under `log-only` gives two answers, and one
+                // that holds requests the others.
+                let told = |result: &AdmissionResult| {
+                    let logged = matches!(result, AdmissionResult::WouldHold);
+                    *result == AdmissionResult::Passed || logged != admission.hold.enforce
+                };
+                let results = RESULTS.into_iter().zip(counts);
+                for (result, count) in results.filter(|(result, _)| held && told(result)) {
                     each(AdmissionCount {
                         admission: &admission.name,
                         band,
@@ -1054,6 +1202,20 @@ impl Engine {
         self.admitted.as_ref()
     }
 
+    /// Takes the admissions `whole` keeps for its own. `whole` is the
+    /// engine of the document this one is held beside, for a profile a
+    /// request names: the two documents write the same admissions over
+    /// the same bindings. A request that names its profile is then judged
+    /// over the lines every request of its binding reads. Its send is
+    /// counted there, a load report restates them, and the words of its
+    /// lease, which the engine in force hears, end the booking it keeps
+    /// there. An engine that turns no admission on takes none.
+    pub(crate) fn share_admitted(&mut self, whole: &Self) {
+        if self.admitted.is_some() {
+            self.admitted.clone_from(&whole.admitted);
+        }
+    }
+
     /// The admission that the bindings of `model` at `phase` name, where
     /// it is on, and whether every binding a request of the model can
     /// take there names it. A document's check holds those bindings to
@@ -1086,11 +1248,23 @@ impl Engine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AdmissionResult {
-    /// It fit every line, and no line was crossed.
+    /// It fit every line, and no line was crossed. Under `enforce` it is
+    /// a request's first answer: one that passed at once, its part
+    /// booked, and one at a pool with no worker, which passes with
+    /// nothing booked and is shed with no endpoint. A request that passes
+    /// at its ticket's turn was counted once, as [`Self::Held`].
     Passed,
     /// A line was crossed, or the request did not fit one. Under
     /// `log-only` the request was placed all the same.
     WouldHold,
+    /// Under `enforce`: the request took a ticket.
+    Held,
+    /// Under `enforce`: the admission held its `queue_size` tickets, and
+    /// the request was shed under `admission`.
+    Full,
+    /// Under `enforce`: the step was closed, and the request was shed
+    /// under `admission-closed`.
+    Closed,
 }
 
 /// One count of an admission's requests of a held band

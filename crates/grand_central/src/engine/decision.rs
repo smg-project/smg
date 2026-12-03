@@ -240,6 +240,30 @@ impl Targets {
         self.placing
     }
 
+    /// Says that the request's part stands booked on its admission's
+    /// pressure lines: the lines end the booking by the words of the
+    /// pick's lease. The word is on no lease, so the pick alone carries
+    /// it, in the byte of its placing, beside the word of who placed it.
+    /// A pick kept from the profile takes no such word, since no count of
+    /// sends hears its dispatch: the answer is whether the word was
+    /// written.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn book(&mut self) -> bool {
+        let booked = match self.placing {
+            Placing::Stages => Placing::StagesBooked,
+            Placing::Rule => Placing::RuleBooked,
+            Placing::RuleUntold | Placing::StagesBooked | Placing::RuleBooked => return false,
+        };
+        self.placing = booked;
+        true
+    }
+
+    /// Whether the request's part stands booked ([`Self::book`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn booked(&self) -> bool {
+        matches!(self.placing, Placing::StagesBooked | Placing::RuleBooked)
+    }
+
     /// Takes the word of `held`, a pair's list, for the prefill side: a
     /// decode asked again decides no prefill, and its pick keeps the word
     /// the pair's first decision stated of that side. The word is on no
@@ -851,6 +875,15 @@ pub(crate) enum Placing {
     Stages,
     Rule,
     RuleUntold,
+    /// [`Self::Stages`] of a pick whose request's part stands booked on
+    /// its admission's pressure lines ([`Targets::book`]): the word reads
+    /// as the stages' to every reader but the lines. The engine over
+    /// worker lists alone books.
+    #[cfg(feature = "in-process")]
+    StagesBooked,
+    /// [`Self::Rule`] of such a pick.
+    #[cfg(feature = "in-process")]
+    RuleBooked,
 }
 
 /// What a pair keeps of its decode side's placing, in the last byte the
@@ -968,6 +1001,10 @@ impl Pick {
         match self.targets.placing {
             Placing::Stages => PlacedBy::Stages,
             Placing::Rule | Placing::RuleUntold => PlacedBy::Rule,
+            #[cfg(feature = "in-process")]
+            Placing::StagesBooked => PlacedBy::Stages,
+            #[cfg(feature = "in-process")]
+            Placing::RuleBooked => PlacedBy::Rule,
         }
     }
 
@@ -1246,13 +1283,12 @@ pub const BINDING: &str = "binding";
 
 /// The name a request is shed under ([`ShedReason::FlowLimit`]) where the
 /// admission that would hold it holds its cap of tickets. A caller that
-/// reads the name answers that the hold is full, with the retry hint. No
-/// build sheds under it yet.
+/// reads the name answers that the hold is full, with the retry hint.
 pub const ADMISSION: &str = "admission";
 
 /// The name a request is declined under ([`ShedReason::PolicyDeclined`])
 /// where it would take a ticket behind the close of the step: its host is
-/// shutting down. No build declines under it yet.
+/// shutting down.
 pub const ADMISSION_CLOSED: &str = "admission-closed";
 
 /// The name kept for a request that a limit of its admission refuses: an

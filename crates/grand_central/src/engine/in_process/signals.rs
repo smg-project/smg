@@ -76,7 +76,7 @@ use std::{sync::Arc, time::Instant};
 
 use smg_worker::load::state::LoadSnapshot;
 
-use super::{admitted, binding_labels, place::Made, Loaded, PoolMembers};
+use super::{admitted, binding_labels, hold, place::Made, Loaded, PoolMembers};
 use crate::{
     document::spec::AppliedSpec,
     engine::{
@@ -163,8 +163,10 @@ impl<M: RequestMaker> Maker for M {}
 /// Under a document that turns an admission on, the request is judged
 /// here first ([`admitted::judge`]), and then decided by the labels' road,
 /// which decides a request whose binding lists no label as it stands, with
-/// its cells where its profile reads a signal. So the decision every other
-/// request takes holds no instruction of an admission. A document of
+/// its cells where its profile reads a signal. A request that an
+/// admission holds under `enforce` is answered or decided by the hold
+/// ([`hold::single`]), behind the judge's answer. So the decision every
+/// other request takes holds no instruction of an admission. A document of
 /// signals alone pays the one test it paid, of the word that says either
 /// ([`InForce::labels_road`](super::document::InForce)), and a document
 /// of labels one more behind it.
@@ -199,7 +201,13 @@ pub(super) fn decide(
         // A call that decides again decides the same request: it is
         // judged at the call's first ask, as a pair is.
         if own.document.admits && super::place::first_ask(late) {
-            let _judged = admitted::judge(own, &request.facts, &[members], loads, now);
+            // An admission that holds requests answers a request of a
+            // band it holds, and decides one that passes
+            // ([`hold::single`]).
+            let judged = admitted::judge(own, &request.facts, &[members], loads, now);
+            if let Some(lines) = judged {
+                return hold::single(own, lines, request, members, maker, late, loads, now, said);
+            }
         }
         return binding_labels::decide(own, request, members, maker, late, loads, now, said);
     }

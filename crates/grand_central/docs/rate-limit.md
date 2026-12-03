@@ -121,7 +121,7 @@ Here each tenant may send 600 requests and two million tokens a minute. All tena
 
 **The engine sheds the request**: with the reason `FlowLimit`, under the name `admission-limit`, and with a retry hint.
 
-- The reason exists on main, where nothing makes it and its doc says a queue at its limit: a budget joins it. Main declares the name, beside the hold's `admission`. A host answers by the name: the hold's cap sheds under the same reason.
+- The reason exists on main, where the hold's cap makes it and its doc says a queue at its limit: a budget joins it. Main declares the name, beside the hold's `admission`. A host answers by the name: the hold's cap sheds under the same reason.
 - The hint is the seconds until every limit that refused has room for the request, from 1 up, and it stops at 65535. Under this name alone, zero says that no retry helps: the request asks more than a whole budget.
 
 **The SMG gateway answers 429** with `Retry-After`, under a code of its own: `policy_rate_limit_exceeded`. A zero hint sends no `Retry-After`. The gateway's own limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell the two apart.

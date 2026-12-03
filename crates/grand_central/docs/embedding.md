@@ -260,6 +260,25 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 
 A guard answers the same four from its own note of the pair. Over a link the guard's own call asks its controller nothing and is refused. A placement made by a controller's answer asks that decode again over the link in two halves: `Placement::decode_asked`, then `decode_placed`.
 
+## A request an admission holds
+
+An admission under `mode: enforce` can make a request of a held band wait. A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`. That word promises the four steps below. A line that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a line spawns it.
+
+1. `InProcess::place` answers `Unplaced::Held(ticket)`. The host keeps the request and its connection, and sends its client nothing.
+2. The host awaits `InProcess::turn(ticket)`, on a runtime that has a timer. The wait arms one timer and ends by itself. A wait dropped before it ends gives the ticket up.
+3. At `Turn::Now` the host places the request again within five seconds, with the ticket in `PlaceRequest::ticket`. The request passes on the room its turn booked, or is shed as any request is. At `Turn::Waited` and at `Turn::Closed` the host refuses the request, with the retry hint.
+4. The host gives up a ticket whose client left, with `InProcess::give_up`. It calls `InProcess::close_admission` as the first step of its shutdown.
+
+`Unplaced::Held` names a ticket that this engine's own admission issued. A queue that a controller answers still reads `Unplaced::Queued`. A ticket that is on file no more has its turn at once, and giving it up twice is safe. A ticket handed back with a request of another model is given up, and that request is judged as a new one.
+
+A turn has the bound a lease has for its dispatch, five seconds. A request placed later than that finds its ticket ended: it is judged as a new one and may wait again, for the wait its first ticket was told. A request whose admission a later spec renamed or replaced passes at its turn with nothing booked.
+
+A ticket whose turn is never asked ends five seconds behind its turn or, with no turn, behind its longest wait. Until then a waiting ticket counts toward `queue_size`, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
+
+A request that passes books its part on the admission's lines until its send is counted. The words of its lease end the booking: `Placement::sent`, a release and the placement's drop. A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up. Such a request is in no line from that decision to its send.
+
+The placing calls alone take a ticket back. A request that a host decides by its own lists passes the same hold, and that call hands no ticket back. Such a host gives up each ticket it is answered, with `InProcess::give_up`.
+
 ## Signals a decision can read
 
 The engine reports a profile's input requirements through `Needs`. The host supplies the request and worker views. Native stages can read the full view. Plugins see the projection their host configures. See [the Rust view types](../src/engine/view.rs) and [the wire records](../contracts/policy_plugin.proto).

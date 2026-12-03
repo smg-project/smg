@@ -192,8 +192,9 @@ pub struct BindingSpec {
     pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
-    // an admission switched on runs log-only in a host that links the library and is refused
-    // elsewhere; a canary this build does not decide is refused: section 14
+    // an admission switched on runs in a host that links the library, under `enforce` where
+    // the host holds requests, and is refused elsewhere; a canary this build does not decide
+    // is refused: section 14
 }
 
 pub struct Match {
@@ -1873,7 +1874,9 @@ pub struct Trace {
 }
 ```
 
-`Queue` (the request waits) is defined; no built-in stage issues one **[planned]**.
+`Queue` (the request waits) is answered by the engine over worker lists under an admission in
+`enforce`, where its host holds requests ([the admission step](admission.md)). No built-in stage
+issues one **[partly]**.
 
 A pair's refusal names the side it is for (`Shed::side`): the role the gateway's own pair
 selection names in the same refusal, for which a host answers. It is the prefill side where the
@@ -3137,6 +3140,7 @@ pub struct Placement<'a> {               // built, see part 3
 pub enum Unplaced {
     Shed { reason: ShedReason, emptied_by: &'static str, retry_after_secs: u16, side: Option<PairSide> },
     Queued,
+    Held(Ticket), // an admission of this engine holds the request: the host awaits the ticket's turn
     PrefillsFull, // the host's admission holds back every prefill of a pair that has an open partner: the host waits for room
     NoWorkers,
     Refused(DecisionRefused),
@@ -5501,7 +5505,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | built for a binding of every plan, in a host that decides through the engine over worker lists and whose catalog says so (`StageRegistry::holding_labels`): the stock controller says it; the labels choose no request, a worker carries every one, and a request none of whose workers does is shed with no endpoint under `binding-labels`; under `pd-pair` and `epd` each list of the request is held on its own, and the shed names the side of the first list the labels leave nobody; an SMG gateway says it too, and its own engine holds a request it decides as its controller holds one it is asked for; a request that names its worker by a number counts the workers the labels leave out |
 | A session id issued by the engine (`issue_session_id`) | **[partly]** | built for a host that links the library: it says that it issues ids (`StageRegistry::issuing_session_ids`), lends each request an `engine::IssuedSession` and hands the id on; an SMG gateway and the stock controller issue none yet, and each refuses the document as before |
 | `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the key of a request a sessions rule keys there, or by the seed of a request that carries none; under `pd-pair` and `epd`, in the process of a host whose catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`, which an SMG gateway says in the sum of its placing calls), the canary names its profiles by side of the pair (`canary.profiles`) and takes a pair whole, an encode request's pair among them: it is asked once, at the pair's first decision, and a decode decided again follows what its pair says, whatever the later call states, on every road that holds the pair (a placement's later decode, `PairLists::decide` with the pair's first target); under `epd` each item's encoder runs the binding's own encode profile, whichever profile decides the pair; such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it; a side's canary profile may hold a plugin stage, asked for the pairs the canary takes, over that side's workers; refused by the field's own path: `tenants` over a catalog that does not say so, `tenants` on an `epd` binding, since an encode request states no caller yet, a canary profile for the encode side of `epd`, one `profile` under a pair's plan, a pair's canary in a document that matches by a fact of the request, a pair's canary over a catalog that does not say the word of a later decode, as the stock controller's is (it takes that word off any catalog it is bound over), and a canary profile that would be named affinity rows or a ring place of its own |
-| An `admission` switched on | **[partly]** | `mode: log-only` runs in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md)); an SMG gateway and the standalone service refuse one that is on, and every build refuses `enforce` |
+| An `admission` switched on | **[partly]** | `mode: log-only` runs in a host that links the library: the engine judges and counts, and holds nothing ([the admission step](admission.md)); `enforce` runs there too, where the host says it holds requests; an SMG gateway and the standalone service refuse one that is on |
 | A request that names its profile (`override: allowed`) | **[partly]** | built under every plan, and under the `single` plan in a document that matches on a fact of the request, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`); one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept; an SMG gateway and the stock controller hand none yet, and each refuses the document as before |
 | `shadow`, `explain.sample` | **[partly]** | the engine runs a single request's shadow, but not one that reads affinity rows of its own; it runs a pair's shadows by side at the pair's first decision, and the decode side's at a decode decided again, in a host's own process; a gateway takes a document that names them, and no served controller asks them, and `explain.sample` is kept by the served controller and, for a single request and a pair's first decision, by the engine in a gateway's process, where the gateway answers a record at `GET /policy/explain/{request_id}` (decision 7) |
 | The ten presets and the conversion from routing settings | **[built]** | |
@@ -5726,9 +5730,9 @@ the place of a share: the tenants whose requests it decides, under a catalog tha
 states each request's tenant, or a header a request carries, read as a binding's `match.header`
 reads it. Nothing is drawn then. A session whose requests differ in the header falls on both
 sides, and a pinned key keeps its worker whichever profile decides. A document that writes any
-other `canary` is refused: no engine runs it. An `admission` switched on runs under
-`mode: log-only` in a host that links the library. An SMG gateway and the standalone service
-refuse it, and every build refuses `enforce`.
+other `canary` is refused: no engine runs it. An `admission` switched on runs in a host that
+links the library: under `mode: log-only`, and under `enforce` where the host says it holds
+requests. An SMG gateway and the standalone service refuse it.
 
 A `pd-pair` binding names its canary's profiles by side (`canary.profiles`), as it names its own,
 and a side left out keeps the binding's profile. An `epd` binding names its canary the same way,
