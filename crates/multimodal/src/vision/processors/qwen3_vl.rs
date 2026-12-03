@@ -785,12 +785,12 @@ mod tests {
         );
     }
 
-    /// The cap read from the JSON of a config: a ceiling written as an
-    /// integral float bounds the frames as the integer does, and a ceiling
-    /// that is no token count leaves them as a config without the cap gets
-    /// them.
+    /// The cap read from the JSON of a config, on frames the default cap
+    /// binds: a ceiling written as an integral float bounds the frames as
+    /// the integer does, and a ceiling that is null or no token count takes
+    /// the default of 768 tokens, as an unset one does.
     #[test]
-    fn a_frame_cap_read_from_json_takes_an_integral_float_and_skips_a_bad_value() {
+    fn a_frame_cap_read_from_json_takes_an_integral_float_and_defaults_a_bad_value() {
         let resize_of = |tokens: &str| {
             let config = PreProcessorConfig::from_json(&format!(
                 r#"{{"size": {{"shortest_edge": 4096, "longest_edge": 25165824}},
@@ -799,13 +799,15 @@ mod tests {
             .unwrap();
             Qwen3VLProcessor::from_config_for(&config, Modality::Video)
                 .inner
-                .smart_resize_video(4, 480, 640)
+                .smart_resize_video(4, 1080, 1920)
                 .unwrap()
         };
-        assert_eq!(resize_of("64.0"), (192, 288));
-        assert_eq!(resize_of("64"), (192, 288));
-        assert_eq!(resize_of("\"many\""), (480, 640));
-        assert_eq!(resize_of("-1"), (480, 640));
+        assert_eq!(resize_of("64.0"), (192, 320));
+        assert_eq!(resize_of("64"), (192, 320));
+        assert_eq!(resize_of("768"), (640, 1152));
+        assert_eq!(resize_of("-1"), (640, 1152));
+        assert_eq!(resize_of("\"many\""), (640, 1152));
+        assert_eq!(resize_of("null"), (640, 1152));
     }
 
     #[test]

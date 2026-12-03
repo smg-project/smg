@@ -410,7 +410,8 @@ pub struct QwenVLProcessorBase {
     /// in place of the size `smart_resize_video` gives.
     video_frame_target: Option<(usize, usize)>,
     /// The per-frame token ceiling of a video config that sets
-    /// `cap_pixels_per_frame` (its `max_video_tokens`).
+    /// `cap_pixels_per_frame`: its `max_video_tokens`, or 768 where that is
+    /// unset, null or no token count.
     video_frame_cap: Option<usize>,
     transforms: QwenTransforms,
 }
@@ -581,11 +582,11 @@ impl QwenVLProcessorBase {
         self.config.video_max_pixels
     }
 
-    /// The ceiling of `max_video_tokens` (768 where unset) of a config that
-    /// sets `cap_pixels_per_frame`, the two keys the reference video
-    /// processor reads; `None` where the cap is unset or false. An integral
-    /// float counts as its integer; a value that is no token count leaves
-    /// the frames uncapped, as without the keys, and is named in a warning.
+    /// The ceiling of `max_video_tokens` of a config that sets
+    /// `cap_pixels_per_frame`, the two keys the reference video processor
+    /// reads; `None` where the cap is unset or false. An integral float
+    /// counts as its integer; a value that is unset, null or no token count
+    /// takes the reference's default of 768.
     fn video_frame_cap(config: &PreProcessorConfig) -> Option<usize> {
         if !config
             .get_extra::<bool>("cap_pixels_per_frame")
@@ -593,16 +594,16 @@ impl QwenVLProcessorBase {
         {
             return None;
         }
-        match config.extra_usize("max_video_tokens") {
-            Ok(tokens) => Some(tokens.unwrap_or(768)),
-            Err(value) => {
-                tracing::warn!(
+        let tokens = config
+            .extra_usize("max_video_tokens")
+            .unwrap_or_else(|value| {
+                tracing::debug!(
                     %value,
-                    "max_video_tokens is not a token count; the video frames are not capped"
+                    "max_video_tokens is not a token count; the default cap applies"
                 );
                 None
-            }
-        }
+            });
+        Some(tokens.unwrap_or(768))
     }
 
     /// The bound of a clip of `num_frames` frames: `video_max_pixels`, or,
