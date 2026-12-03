@@ -214,8 +214,11 @@ for the public templates of `tests/fixtures/compiled/`, and
 `tests/to_symphony.tsv` for every template of `tests/fixtures/hf/` that loads.
 
 Where a compiled table's message differs from transformers', by design, each
-difference has a code; `tests/to_symphony_differs.tsv` lists every recorded
-session that shows one, and the test checks each listed code by undoing it:
+difference has a code, save two in a call that is one JSON object (a string
+member is not typed by the schema, and a name or arguments written twice are
+read at the first, where transformers keeps the last);
+`tests/to_symphony_differs.tsv` lists every recorded session that shows a
+coded difference, and the test checks each listed code by undoing it:
 
 - X1: a field that does not repeat, written more than once, keeps every stay
   in order, each trimmed, where transformers keeps the last. A stream cannot

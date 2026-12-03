@@ -302,9 +302,10 @@ impl Path {
     }
 }
 
-/// The keys the envelope reader takes a call's name from, the first of them in the object.
+/// The keys an envelope may name a call's name at; the envelope reader takes the name at the
+/// one the shape names alone.
 const NAME_KEYS: [&str; 2] = ["name", "tool_name"];
-/// The keys it takes the arguments from.
+/// The keys it may hold the arguments at, read the same way.
 const ARGUMENTS_KEYS: [&str; 3] = ["arguments", "parameters", "args"];
 
 /// The part of a call shape a pattern stands in.

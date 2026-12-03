@@ -1056,6 +1056,8 @@ fn joined_content_and_calls_that_name_themselves_compile_and_read_a_turn() {
     const ROME: &str = r#"<c>{"name": "get_weather", "arguments": {"city": "Rome"}}</c>"#;
     const BARE: &str = r#"<c>{"name": "get_time"}</c>"#;
     const COMPACT: &str = r#"<c>{"name":"get_weather","arguments":{"city":"Paris"}}</c>"#;
+    // Other keys a call object can name itself by come first: the template reads its own.
+    const OTHER_KEYS: &str = r#"<c>{"tool_name": "get_time", "parameters": {"city": "Rome"}, "name": "get_weather", "arguments": {"city": "Paris"}}</c>"#;
     let template = load_response_template(&json!({
         "start_anchor": "<turn>",
         "fields": {
@@ -1090,6 +1092,7 @@ fn joined_content_and_calls_that_name_themselves_compile_and_read_a_turn() {
         ),
         (OPEN, format!("t</t>{PARIS}"), "t", "", vec![paris]),
         (OPEN, format!("t</t>{COMPACT}"), "t", "", vec![compact]),
+        (OPEN, format!("t</t>{OTHER_KEYS}"), "t", "", vec![paris]),
         (
             OPEN,
             format!("t</t>{PARIS}{ROME}"),
