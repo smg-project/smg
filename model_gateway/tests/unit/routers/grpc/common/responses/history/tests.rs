@@ -1198,6 +1198,132 @@ async fn a_copy_of_an_indexed_row_costs_the_index_no_key() {
     );
 }
 
+/// A stored response whose output holds the messages `{response}_msg_0` to
+/// `{response}_msg_{items - 1}`, message `n` with the text `{response} {n}`.
+fn stored_response_with_messages(response: &str, items: usize) -> StoredResponse {
+    let output: Vec<Value> = (0..items)
+        .map(|n| {
+            json!({
+                "type": "message", "id": format!("{response}_msg_{n}"), "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": format!("{response} {n}"), "annotations": []}]
+            })
+        })
+        .collect();
+    let mut stored = StoredResponse::new(None);
+    stored.raw_response = json!({"id": response, "output": output});
+    stored
+}
+
+/// References to the items of one stored response look it up once, however
+/// many they are, and their walks of its output grow with the output, not
+/// with the output times the references.
+#[tokio::test]
+async fn references_into_one_stored_response_look_it_up_once() {
+    let mut walked = Vec::new();
+    for items in [16_usize, 128, 1_024] {
+        let storage = MemoryResponseStorage::new();
+        storage
+            .store_response(stored_response_with_messages("resp_a", items))
+            .await
+            .unwrap();
+        let references = (0..items)
+            .rev()
+            .map(|n| reference(&format!("resp_a_msg_{n}")))
+            .collect();
+        OUTPUT_ITEM_LOOKUPS.set(0);
+        HELD_OUTPUT_WALKED.set(0);
+        let resolved = resolve_item_references(&storage, references, None)
+            .await
+            .expect("every reference names a stored item");
+        assert_eq!(
+            OUTPUT_ITEM_LOOKUPS.get(),
+            1,
+            "look-ups of {items} references into one response"
+        );
+        walked.push(HELD_OUTPUT_WALKED.get());
+        let expected: Vec<String> = (0..items).rev().map(|n| format!("resp_a {n}")).collect();
+        assert_eq!(texts(&resolved), expected);
+    }
+    // Five walks from the last item down, then the index serves.
+    assert_eq!(walked, [70, 630, 5_110]);
+}
+
+/// A reference to an item the held response does not have looks up the
+/// response that has it, which is held from then on: references that go
+/// back and forth between two responses ask the store at each change.
+#[tokio::test]
+async fn a_reference_into_another_response_looks_that_one_up() {
+    let storage = MemoryResponseStorage::new();
+    for response in ["resp_a", "resp_b"] {
+        storage
+            .store_response(stored_response_with_messages(response, 4))
+            .await
+            .unwrap();
+    }
+    let references = [
+        "resp_a_msg_0",
+        "resp_a_msg_3",
+        "resp_b_msg_1",
+        "resp_b_msg_2",
+        "resp_a_msg_1",
+    ]
+    .map(reference)
+    .to_vec();
+    OUTPUT_ITEM_LOOKUPS.set(0);
+    let resolved = resolve_item_references(&storage, references, None)
+        .await
+        .expect("every reference names a stored item");
+    assert_eq!(
+        texts(&resolved),
+        ["resp_a 0", "resp_a 3", "resp_b 1", "resp_b 2", "resp_a 1"]
+    );
+    assert_eq!(
+        OUTPUT_ITEM_LOOKUPS.get(),
+        3,
+        "resp_a, resp_b, then resp_a again"
+    );
+}
+
+/// A reference reads the first output item of its id from the held response
+/// on both sides of the index of its ids, as a look-up in the store does.
+#[tokio::test]
+async fn a_reference_reads_the_first_output_item_of_its_id_from_the_held_response() {
+    let mut stored = stored_response_with_messages("resp_a", 16);
+    let output = stored.raw_response["output"].as_array_mut().unwrap();
+    let mut second = output[1].clone();
+    second["content"][0]["text"] = json!("the second of its id");
+    output.push(second);
+    let storage = MemoryResponseStorage::new();
+    storage.store_response(stored).await.unwrap();
+
+    HELD_OUTPUT_WALKED.set(0);
+    let by_the_walk = resolve_item_references(&storage, vec![reference("resp_a_msg_1")], None)
+        .await
+        .expect("the item is stored");
+    assert_eq!(
+        HELD_OUTPUT_WALKED.get(),
+        2,
+        "the walk reads the first two items"
+    );
+
+    // Walks of 16, 15, 14, 13 and 12 items read more than four times the
+    // 17 items, so the sixth reference reads the index.
+    let mut references: Vec<ResponseInputOutputItem> = (11..16)
+        .rev()
+        .map(|n| reference(&format!("resp_a_msg_{n}")))
+        .collect();
+    references.push(reference("resp_a_msg_1"));
+    HELD_OUTPUT_WALKED.set(0);
+    let by_the_index = resolve_item_references(&storage, references, None)
+        .await
+        .expect("every item is stored");
+    assert_eq!(HELD_OUTPUT_WALKED.get(), 70, "five walks, then the index");
+
+    assert_eq!(texts(&by_the_walk), ["resp_a 1"]);
+    assert_eq!(texts(&by_the_index[5..]), ["resp_a 1"]);
+}
+
 /// Reasoning step `k` of a turn, as the conversations API stores one.
 fn reasoning_row(k: usize) -> NewConversationItem {
     NewConversationItem {
