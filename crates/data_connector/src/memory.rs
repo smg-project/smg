@@ -349,16 +349,24 @@ impl ConversationStorage for MemoryConversationStorage {
 /// SQL backends order by; they keep `added_at` at microsecond resolution).
 type LinkKey = (DateTime<Utc>, String);
 
+/// The links of one conversation. Both orders hold the same items and are kept under one
+/// key of the store, so a write that needs both looks its conversation up once.
+#[derive(Default)]
+struct ConversationLinks {
+    /// Sorted links: (added_at, item_id_str) -> ConversationItemId
+    by_key: BTreeMap<LinkKey, ConversationItemId>,
+    /// Reverse index: item_id_str -> (added_at, item_id_str)
+    by_item: HashMap<String, LinkKey>,
+}
+
 /// Internal store for conversation items, protected by a single lock to prevent
 /// lock ordering inversions between the maps.
 #[derive(Default)]
 struct ConversationItemInner {
     /// All items indexed by ID; shared, so a read copies an item behind the lock
     items: HashMap<ConversationItemId, Arc<ConversationItem>>,
-    /// Per-conversation sorted links: (added_at, item_id_str) -> ConversationItemId
-    links: HashMap<ConversationId, BTreeMap<LinkKey, ConversationItemId>>,
-    /// Per-conversation reverse index: item_id_str -> (added_at, item_id_str)
-    rev_index: HashMap<ConversationId, HashMap<String, LinkKey>>,
+    /// Per-conversation links; a conversation without a link has no entry.
+    links: HashMap<ConversationId, ConversationLinks>,
     /// The conversations each item is linked into: an evicted item leaves all of them.
     item_conversations: HashMap<ConversationItemId, HashSet<ConversationId>>,
     /// The items in insertion order, for the bound.
@@ -381,12 +389,16 @@ impl ConversationItemInner {
             return;
         }
         let key: LinkKey = (added_at, item_id.0.clone());
-        let links = self.links.entry(conversation_id.clone()).or_default();
-        let rev = self.rev_index.entry(conversation_id.clone()).or_default();
-        if let Some(previous) = rev.insert(item_id.0.clone(), key.clone()) {
-            links.remove(&previous);
+        // Looked up first: an entry takes an owned key, a copy of the conversation id that is
+        // dropped again wherever the map holds the conversation (every link behind its first).
+        let links = match self.links.get_mut(conversation_id) {
+            Some(links) => links,
+            None => self.links.entry(conversation_id.clone()).or_default(),
+        };
+        if let Some(previous) = links.by_item.insert(item_id.0.clone(), key.clone()) {
+            links.by_key.remove(&previous);
         }
-        links.insert(key, item_id.clone());
+        links.by_key.insert(key, item_id.clone());
         self.item_conversations
             .entry(item_id.clone())
             .or_default()
@@ -396,16 +408,11 @@ impl ConversationItemInner {
     /// Removes the link of `item_id` in `conversation_id`; a conversation left
     /// without links drops its maps, an item linked nowhere its entry.
     fn unlink(&mut self, conversation_id: &ConversationId, item_id: &ConversationItemId) {
-        let key = self
-            .rev_index
-            .get_mut(conversation_id)
-            .and_then(|idx| idx.remove(&item_id.0));
-        if let Some(key) = key {
-            if let Some(links) = self.links.get_mut(conversation_id) {
-                links.remove(&key);
-                if links.is_empty() {
+        if let Some(links) = self.links.get_mut(conversation_id) {
+            if let Some(key) = links.by_item.remove(&item_id.0) {
+                links.by_key.remove(&key);
+                if links.by_key.is_empty() {
                     self.links.remove(conversation_id);
-                    self.rev_index.remove(conversation_id);
                 }
             }
         }
@@ -422,16 +429,11 @@ impl ConversationItemInner {
         let existed = self.items.remove(item_id).is_some();
         if let Some(conversations) = self.item_conversations.remove(item_id) {
             for conversation_id in conversations {
-                let key = self
-                    .rev_index
-                    .get_mut(&conversation_id)
-                    .and_then(|idx| idx.remove(&item_id.0));
-                if let Some(key) = key {
-                    if let Some(links) = self.links.get_mut(&conversation_id) {
-                        links.remove(&key);
-                        if links.is_empty() {
+                if let Some(links) = self.links.get_mut(&conversation_id) {
+                    if let Some(key) = links.by_item.remove(&item_id.0) {
+                        links.by_key.remove(&key);
+                        if links.by_key.is_empty() {
                             self.links.remove(&conversation_id);
-                            self.rev_index.remove(&conversation_id);
                         }
                     }
                 }
@@ -574,15 +576,13 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         }
 
         let store = self.inner.read();
-        let Some(map) = store.links.get(conversation_id) else {
+        let Some(links) = store.links.get(conversation_id) else {
             return Ok(Vec::new());
         };
+        let map = &links.by_key;
 
         let after_key: Option<LinkKey> = if let Some(after_id) = &params.after {
-            store
-                .rev_index
-                .get(conversation_id)
-                .and_then(|idx| idx.get(after_id).cloned())
+            links.by_item.get(after_id).cloned()
         } else {
             None
         };
@@ -658,9 +658,9 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
     ) -> ConversationItemResult<bool> {
         let store = self.inner.read();
         Ok(store
-            .rev_index
+            .links
             .get(conversation_id)
-            .is_some_and(|idx| idx.contains_key(&item_id.0)))
+            .is_some_and(|links| links.by_item.contains_key(&item_id.0)))
     }
 
     async fn delete_item(
