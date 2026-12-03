@@ -233,6 +233,40 @@ consul provider has a TLS Secret.
 {{- end }}
 
 {{/*
+The root of the controller's certificate -- the name of the existing Secret
+router.grandCentralCaCert names, and empty when it names none: the router
+then dials its controller in clear. The router pod mounts the Secret's one
+key as /etc/smg/grand-central-ca/ca.crt, and smg.routerArgs passes that
+path. Refused at render: a root with no router.grandCentralAddress, which
+the gateway refuses at its start, and a Secret named with an empty key. The
+value is absent when an upgrade reuses the values of a release from before
+it, and so is its key when such an upgrade names the Secret alone: a key
+that is absent is not empty (smg.grandCentralCaKey).
+*/}}
+{{- define "smg.grandCentralCaSecret" -}}
+{{- $root := .Values.router.grandCentralCaCert | default dict -}}
+{{- with $root.existingSecret -}}
+{{- if not $.Values.router.grandCentralAddress -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralAddress: the root proves a controller's certificate, and the gateway refuses it with no controller's address" -}}
+{{- end -}}
+{{- if and (kindIs "string" $root.secretKey) (not $root.secretKey) -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralCaCert.secretKey: the key of that Secret which holds the root as a PEM file. Leave the value out for ca.crt" -}}
+{{- end -}}
+{{- . -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The key of that Secret which holds the root: router.grandCentralCaCert.secretKey,
+and ca.crt where the value is absent or null, as an upgrade that reuses the
+values of an older release leaves it.
+*/}}
+{{- define "smg.grandCentralCaKey" -}}
+{{- $root := .Values.router.grandCentralCaCert | default dict -}}
+{{- $root.secretKey | default "ca.crt" -}}
+{{- end }}
+
+{{/*
 Router CLI arguments -- builds the full args list from values.
 Called from the router Deployment template.
 */}}
@@ -270,6 +304,25 @@ Called from the router Deployment template.
 {{- end }}
 - "--policy"
 - {{ .Values.router.policy | quote }}
+{{- /* A router under a controller: the address of the controller's gateway
+     listener. The gateway takes the address with Grand Central on alone, and
+     the chart has no other value for that switch, so the switch goes with
+     it. What the gateway refuses beside the address (worker URLs, a
+     discovery provider, the mesh) it refuses at its start. Absent when an
+     upgrade reuses the values of a release from before this value. */}}
+{{- with .Values.router.grandCentralAddress }}
+- "--grand-central"
+- "on"
+- "--grand-central-address"
+- {{ . | quote }}
+{{- end }}
+{{- /* The root of that controller's certificate, where an existing Secret
+     holds one: the file the pod mounts its key as. With none the dial to
+     the controller is plain. */}}
+{{- if include "smg.grandCentralCaSecret" . }}
+- "--grand-central-ca-cert-path"
+- "/etc/smg/grand-central-ca/ca.crt"
+{{- end }}
 {{- with .Values.router.disaggregation }}
 {{- $mode := .mode | default "" }}
 {{- /* The role flags of disaggregated serving, typed: a role given without

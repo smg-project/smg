@@ -729,9 +729,9 @@ fn measure_the_frame_built_and_encoded() {
         }
         let encode = started.elapsed().as_nanos() / u128::from(rounds);
         println!(
-                "a frame of {n} candidates and {hashes} block hashes: built in {build} ns, encoded in {encode} ns, {} bytes",
-                wire.len()
-            );
+            "a frame of {n} candidates and {hashes} block hashes: built in {build} ns, encoded in {encode} ns, {} bytes",
+            wire.len()
+        );
     }
 }
 

@@ -20,26 +20,101 @@ from .rust import DRAIN_SECS_ENV
 
 PROCESSOR_CONTRACT = "smg-image-grid-v1"
 MAX_CONTEXT_BYTES = 48 * 1024**3
-DEFAULT_MAX_ACTIVE = 64
-MAX_IMAGE_TOKENS_PER_REQUEST = 32768
-_DTYPE_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4}
+DEFAULT_MAX_ACTIVE = 256
+DEFAULT_MAX_EXECUTION_CAPACITY = 8
+_MEMORY_BUDGET_NUMERATOR = 1
+_MEMORY_BUDGET_DENOMINATOR = 2
+_CGROUP_V2_MEMORY_MAX = Path("/sys/fs/cgroup/memory.max")
+_CGROUP_V1_MEMORY_LIMIT = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+_PROC_MEMINFO = Path("/proc/meminfo")
+_CGROUP_UNLIMITED_SENTINEL = 1 << 60
 _DTYPE_ALIASES = {"half": "float16", "float": "float32"}
 
 
-def resolve_max_active(args=None):
-    """Derive encoder admission cap from native --max-running-requests, defaulting to 64."""
-    raw = getattr(args, "max_running_requests", None)
-    if raw is None:
-        return DEFAULT_MAX_ACTIVE
+def _parse_positive_int_arg(raw, flag_name):
+    """Parse and validate a positive integer CLI argument value."""
     if isinstance(raw, bool) or isinstance(raw, float):
-        raise ValueError("--max-running-requests must be a positive integer")
+        raise ValueError(f"{flag_name} must be a positive integer")
     try:
         value = int(raw)
     except (TypeError, ValueError) as exc:
-        raise ValueError("--max-running-requests must be a positive integer") from exc
+        raise ValueError(f"{flag_name} must be a positive integer") from exc
     if value <= 0:
-        raise ValueError("--max-running-requests must be a positive integer")
+        raise ValueError(f"{flag_name} must be a positive integer")
     return value
+
+
+def resolve_max_active(args=None):
+    """Derive encoder admission cap from native --max-running-requests, defaulting to 256."""
+    raw = getattr(args, "max_running_requests", None)
+    if raw is None:
+        return DEFAULT_MAX_ACTIVE
+    return _parse_positive_int_arg(raw, "--max-running-requests")
+
+
+def _host_memory_bytes():
+    """Detect total host RAM via POSIX sysconf, falling back to /proc/meminfo."""
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        phys_pages = os.sysconf("SC_PHYS_PAGES")
+        if page_size > 0 and phys_pages > 0:
+            return int(page_size) * int(phys_pages)
+    except (AttributeError, OSError, ValueError):
+        pass
+    try:
+        for line in _PROC_MEMINFO.read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    kb = int(parts[1])
+                    if kb > 0:
+                        return kb * 1024
+                break
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def available_memory_bytes():
+    """Respect container cgroup v2/v1 memory limits, falling back to host RAM."""
+    host_ram = _host_memory_bytes()
+    try:
+        raw = _CGROUP_V2_MEMORY_MAX.read_text().strip()
+    except OSError:
+        raw = None
+    if raw is not None:
+        if raw != "max":
+            try:
+                value = int(raw)
+                if value > 0:
+                    return min(value, host_ram) if host_ram is not None else value
+            except ValueError:
+                pass
+        return host_ram
+    try:
+        value = int(_CGROUP_V1_MEMORY_LIMIT.read_text().strip())
+        if 0 < value < _CGROUP_UNLIMITED_SENTINEL:
+            return min(value, host_ram) if host_ram is not None else value
+    except (OSError, ValueError):
+        pass
+    return host_ram
+
+
+def resolve_max_context_bytes():
+    """Derive encoder context memory budget as 50% of container/host RAM, defaulting to 48 GiB."""
+    mem_bytes = available_memory_bytes()
+    if mem_bytes is None or mem_bytes <= 0:
+        return MAX_CONTEXT_BYTES
+    return max(1, (mem_bytes * _MEMORY_BUDGET_NUMERATOR) // _MEMORY_BUDGET_DENOMINATOR)
+
+
+def max_execution_capacity(max_batch_size=None):
+    """Bound concurrent Python/GPU execution slots so bursts queue cleanly in Rust."""
+    if max_batch_size is not None and not isinstance(max_batch_size, bool):
+        value = int(max_batch_size)
+        if value > 0:
+            return value
+    return DEFAULT_MAX_EXECUTION_CAPACITY
 
 
 def resolve_max_cpu(execution_capacity, max_batch_size=None):
@@ -53,14 +128,8 @@ def resolve_max_cpu(execution_capacity, max_batch_size=None):
         if value <= 0:
             raise ValueError("SMG_SGLANG_MM_MAX_INFLIGHT must be positive integer")
         return value
-    caps = [available_cpus(), execution_capacity]
-    if (
-        max_batch_size is not None
-        and not isinstance(max_batch_size, bool)
-        and int(max_batch_size) > 0
-    ):
-        caps.append(2 * int(max_batch_size))
-    return max(1, min(caps))
+    batch_cap = 2 * max_execution_capacity(max_batch_size)
+    return max(1, min(available_cpus(), execution_capacity, batch_cap))
 
 
 def _normalize_dtype(value):
@@ -135,15 +204,14 @@ def complete(args, role):
         }
         config.update(
             max_active=max_active,
+            max_context_bytes=resolve_max_context_bytes(),
             control_listen=host_port(args.host or "0.0.0.0", args.port + 10),
             receive_endpoint=f"http://{host_port(advertise_host, args.port)}",
-            max_artifact_bytes=388 * 1024**2,
-            max_staging_bytes_per_request=256 * 1024**2,
             max_receivers=max_receivers,
             max_control_bytes=256 * 1024**2,
             max_images=1024,
             mm_item_limits=mm_item_limits,
-            max_http_connections=max_active * max_receivers + 16,
+            max_http_connections=max_active * (max_receivers + 1) + 16,
             processor_options={
                 "model_id": args.model_path,
                 "engine_item_limits": engine_item_limits,
@@ -155,115 +223,30 @@ def complete(args, role):
     return config
 
 
-def _cfg_first(obj, *keys, default=None):
-    """Return the first non-None attribute or mapping entry matching ``keys``."""
-    if obj is None:
-        return default
-    for key in keys:
-        val = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
-        if val is not None:
-            return val
-    return default
-
-
-def encoder_artifact_bytes(hf_config, dtype, max_tokens=MAX_IMAGE_TOKENS_PER_REQUEST):
-    """Compute per-request preprocessed pixel-artifact budget from vision geometry and dtype."""
-    element_bytes = _DTYPE_BYTES.get(dtype)
-    if element_bytes is None:
-        raise ValueError("unsupported managed visual dtype")
-    if type(max_tokens) is not int or max_tokens <= 0:
-        raise ValueError("unsupported managed media token limit")
-    vision = getattr(hf_config, "vision_config", None)
-    raw_patch = _cfg_first(vision, "patch_size", default=16)
-    if isinstance(raw_patch, (dict, list, tuple)):
-        vals = list(raw_patch.values() if isinstance(raw_patch, dict) else raw_patch)
-        if not vals or any(type(v) is not int or v <= 0 for v in vals):
-            raise ValueError("unsupported managed vision geometry")
-        patch = max(vals)
-    else:
-        patch = raw_patch
-    temporal = _cfg_first(vision, "temporal_patch_size", default=2)
-    merge = _cfg_first(vision, "spatial_merge_size", "merge_size", default=2)
-    channels = _cfg_first(vision, "in_chans", "in_channels", "num_channels", default=3)
-    if any(type(v) is not int or v <= 0 for v in (patch, temporal, merge, channels)):
-        raise ValueError("unsupported managed vision geometry")
-    return max_tokens * channels * temporal * (patch * merge) ** 2 * element_bytes + 4 * 1024**2
-
-
-def _encoder_embedding_width(encoder, hf_config):
-    """Derive actual visual embedding width (accounting for DeepStack multi-layer outputs)."""
-    base_hidden = encoder.model_config.hidden_size
-    width = base_hidden
-    vision = getattr(hf_config, "vision_config", None)
-    deepstack = _cfg_first(vision, "deepstack_visual_indexes", default=None)
-    if isinstance(deepstack, (list, tuple)) and deepstack:
-        width = max(width, base_hidden * (1 + len(deepstack)))
-    for attr in ("embedding_dim", "output_dim", "_embedding_dim"):
-        val = getattr(encoder, attr, None)
-        if type(val) is int and val > 0:
-            width = max(width, val)
-    return width
-
-
-def _encoder_staging_bytes(
-    encoder, hf_config, fallback_dtype, max_tokens=MAX_IMAGE_TOKENS_PER_REQUEST
-):
-    """Derive staging byte cap from loaded encoder dims/element size, falling back to config."""
-    dims = getattr(encoder, "_embedding_dims", None)
-    elem_size = getattr(encoder, "_element_size", None)
-    if (
-        isinstance(dims, dict)
-        and type(elem_size) is int
-        and elem_size > 0
-        and type(max_tokens) is int
-        and max_tokens > 0
-    ):
-        valid_dims = [d for d in dims.values() if type(d) is int and d > 0]
-        if valid_dims:
-            return max_tokens * max(valid_dims) * elem_size
-    staging_dtype = _normalize_dtype(getattr(encoder, "_embedding_dtype", None) or fallback_dtype)
-    return encoder_staging_bytes(
-        _encoder_embedding_width(encoder, hf_config),
-        staging_dtype,
-        max_tokens=max_tokens,
-    )
-
-
-def encoder_staging_bytes(hidden_size, dtype, max_tokens=MAX_IMAGE_TOKENS_PER_REQUEST):
-    """Compute per-request staging byte budget from embedding dimension and dtype."""
-    element_bytes = _DTYPE_BYTES.get(dtype)
-    if (
-        type(hidden_size) is not int
-        or hidden_size <= 0
-        or type(max_tokens) is not int
-        or max_tokens <= 0
-        or element_bytes is None
-    ):
-        raise ValueError("unsupported managed embedding dimensions or dtype")
-    return max_tokens * hidden_size * element_bytes
-
-
-def _control_reserve_bytes(config):
-    """Return the shared queued-control byte reserve bounded by container memory."""
-    budget_bytes = config.get("max_context_bytes", MAX_CONTEXT_BYTES)
+def _control_reserve_bytes(config, budget_bytes=None):
+    """Reserve shared queued-control memory inside the encoder context byte budget."""
+    if budget_bytes is None:
+        budget_bytes = config.get("max_context_bytes")
+        if budget_bytes is None:
+            budget_bytes = resolve_max_context_bytes()
     return min(
         config["max_active"] * config["max_control_bytes"],
         max(config["max_control_bytes"], budget_bytes // 8),
     )
 
 
-def encoder_window(config):
-    """Reserve queued controls, then bound materialized artifacts and native sends."""
-    send_copies = 1 if config.get("embedding_backend") == "mooncake" else config["max_receivers"]
-    execution_bytes = 2 * config["max_artifact_bytes"] + config["max_staging_bytes_per_request"] * (
-        1 + send_copies
+def encoder_window(config, max_batch_size=None):
+    """Keep the native slot count and leave a shared CPU budget after controls and cache."""
+    work_bytes = (
+        config["max_context_bytes"]
+        - config["max_queued_control_bytes"]
+        - config["item_cache_bytes"]
+        - config.get("native_host_cache_bytes", 0)
     )
-    budget_bytes = config.get("max_context_bytes", MAX_CONTEXT_BYTES)
-    control_reserve = _control_reserve_bytes(config)
-    capacity = min(config["max_active"], (budget_bytes - control_reserve) // execution_bytes)
-    if capacity <= 0:
+    if work_bytes <= 0:
         raise ValueError("managed E context limit cannot admit queued controls and native work")
-    return capacity, execution_bytes
+    capacity = min(config["max_active"], max_execution_capacity(max_batch_size))
+    return capacity, work_bytes
 
 
 class ManagedBootstrap:
@@ -361,7 +344,7 @@ async def serve(config, args):
 
     from smg_grpc_servicer.sglang.model_artifacts import encoder_artifact_dirs
 
-    from .epd_encoder import launch_runtime, serve_native
+    from .epd_encoder import launch_runtime, native_host_cache_bytes, serve_native
 
     model_dir, tokenizer_dir = encoder_artifact_dirs(args)
     backend = launch_runtime(args, config["max_active"])
@@ -380,18 +363,15 @@ async def serve(config, args):
             lambda: _normalize_dtype(getattr(visual, "dtype", config["embedding_dtype"])),
         )
         hf_config = backend.encoder.model_config.hf_config
-        config["max_staging_bytes_per_request"] = _encoder_staging_bytes(
-            backend.encoder,
-            hf_config,
-            config["embedding_dtype"],
-            max_tokens=MAX_IMAGE_TOKENS_PER_REQUEST,
-        )
-        config["max_artifact_bytes"] = encoder_artifact_bytes(
-            hf_config, vision_dtype, max_tokens=MAX_IMAGE_TOKENS_PER_REQUEST
-        )
-        config["max_queued_control_bytes"] = _control_reserve_bytes(config)
-        config["execution_capacity"], _ = encoder_window(config)
+        config.setdefault("max_context_bytes", resolve_max_context_bytes())
+        config["item_cache_bytes"] = backend.encoder._smg_item_cache_budget_bytes
+        config["native_host_cache_bytes"] = native_host_cache_bytes(backend.encoder)
         max_batch_size = getattr(backend.scheduler, "max_batch_size", None)
+        config["max_queued_control_bytes"] = _control_reserve_bytes(config)
+        config["execution_capacity"], config["max_cpu_work_bytes"] = encoder_window(
+            config, max_batch_size=max_batch_size
+        )
+        config["max_artifact_bytes"] = config["max_cpu_work_bytes"]
         config["max_cpu"] = resolve_max_cpu(
             config["execution_capacity"], max_batch_size=max_batch_size
         )
@@ -405,10 +385,6 @@ async def serve(config, args):
             model_type=hf_config.model_type,
             http_listen=host_port(args.host or "0.0.0.0", args.port),
         )
-        for token_key in ("image_token_id", "video_token_id"):
-            token_val = getattr(hf_config, token_key, None)
-            if isinstance(token_val, int) and not isinstance(token_val, bool):
-                config[token_key] = token_val
         socket_dir = prepare_socket_dir(default_socket_dir())
         with tempfile.TemporaryDirectory(prefix="smg-encoder-", dir=socket_dir) as directory:
             config["native_commands"] = f"ipc://{directory}/commands.sock"
@@ -422,7 +398,9 @@ async def serve(config, args):
             stop_task = None
             try:
                 backend.start()
-                native_task = asyncio.create_task(serve_native(config, backend))
+                native_task = asyncio.create_task(
+                    serve_native(config, backend, server.reserve_cpu_bytes)
+                )
                 previous = {
                     sig: signal.signal(
                         sig,

@@ -5,9 +5,9 @@ use crate::document::spec::PolicySpec;
 /// block, under a view that lists `x-smg-routing-key` alone.
 fn sources(block: &str) -> KeySources {
     let document: PolicySpec = serde_json::from_str(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p","routing_key":{block}}}]}}"#
-        ))
-        .expect("a well-formed document");
+        r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p","routing_key":{block}}}]}}"#
+    ))
+    .expect("a well-formed document");
     document.validate().expect("the document validates");
     let binding = document.bindings.first().expect("the binding");
     KeySources::of_binding(binding, &document.view).expect("the binding's sources")
@@ -319,4 +319,294 @@ fn a_key_from_an_unlisted_header_leaves_as_its_fingerprint_alone() {
             .map(|d| d.key.plain),
         Some(Some("rid-9"))
     );
+}
+
+/// The keys behind a routing key that is handed are the keys one read of
+/// the sources derives, and the routing key's sources are read no second
+/// time: behind a key no header is read, and behind none the client's
+/// source alone.
+#[test]
+fn the_keys_behind_a_handed_routing_key_read_its_sources_no_second_time() {
+    let sources = sources(
+        r#"{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"x-forwarded-for","client":true}]}"#,
+    );
+    let stands = |text: &str, _: Option<KeySource<'_>>| Some(fingerprint(text.as_bytes()));
+    let carried: [(&str, &[u8]); 2] = [
+        ("x-forwarded-for", b"10.0.0.1"),
+        ("x-smg-routing-key", b"conv-1"),
+    ];
+    let requests = [
+        (&carried[..], Some("rid-9"), 0),
+        (&carried[..1], Some("rid-9"), 0),
+        (&carried[..1], None, 1),
+        (&[][..], None, 1),
+    ];
+    for (headers, rid, read) in requests {
+        let whole = sources.derive_keys_by(request(headers), rid, stands);
+        let header = request(headers);
+        let session = sources.session(&header, rid);
+        assert_eq!(session.map(|(key, _)| key), whole.session);
+        let reads = std::cell::Cell::new(0_u32);
+        let counted = |name: &str| {
+            reads.set(reads.get() + 1);
+            header(name)
+        };
+        let behind = sources.derive_keys_from(session, counted, stands);
+        assert_eq!((behind, reads.get()), (whole, read), "{rid:?}");
+    }
+}
+
+/// The keys behind a client's value that is handed are the keys one read
+/// of the sources derives for a request with no routing key. The value
+/// handed is the one the client's key is taken of: the first client source
+/// the request carries, and none where that value is empty or no visible
+/// text, with no source read behind it.
+#[test]
+fn the_keys_of_a_handed_clients_value_are_the_keys_one_read_derives() {
+    let sources = sources(
+        r#"{"sources":[{"header":"x-smg-routing-key"},{"header":"x-forwarded-for","client":true},{"header":"cookie","client":true}]}"#,
+    );
+    let stands = |text: &str, _: Option<KeySource<'_>>| Some(fingerprint(text.as_bytes()));
+    let both: [(&str, &[u8]); 2] = [("cookie", b"session=abc"), ("x-forwarded-for", b"10.0.0.1")];
+    let empty: [(&str, &[u8]); 2] = [("cookie", b"session=abc"), ("x-forwarded-for", b"")];
+    let hidden: [(&str, &[u8]); 1] = [("x-forwarded-for", &[0xFF, 0xFE])];
+    let requests = [
+        (&both[..], Some("10.0.0.1")),
+        (&both[..1], Some("session=abc")),
+        (&empty[..], None),
+        (&hidden[..], None),
+        (&[][..], None),
+    ];
+    for (headers, value) in requests {
+        let header = request(headers);
+        let client = sources.client(&header);
+        assert_eq!(client, value);
+        let whole = sources.derive_keys_by(request(headers), None, stands);
+        assert_eq!(DerivedKeys::of_client(client, stands), whole);
+        assert_eq!(whole.client_key, sources.derive_client(request(headers)));
+        assert_eq!(whole.client_key != 0, value.is_some());
+    }
+}
+
+/// A header's name is kept in the form an HTTP server's map of headers
+/// finds it by where that form's text is the name as the document writes
+/// it. A name the map would write another way, and one it cannot hold,
+/// keep no such form. A reader is asked by the name's own text under each.
+#[test]
+fn a_names_kept_form_reads_as_the_document_writes_it() {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let noting = |name: &str| -> Option<&'static [u8]> {
+        asked.borrow_mut().push(name.to_owned());
+        None
+    };
+    let long = "x".repeat(usize::from(u16::MAX) + 1);
+    let names = [
+        "x-smg-routing-key",
+        "X-Smg-Routing-Key",
+        "x routing key",
+        long.as_str(),
+    ];
+    for name in names {
+        assert_eq!(KeptName::of(name).read(name, &noting), None);
+    }
+    assert_eq!(*asked.borrow(), names);
+    #[cfg(feature = "in-process")]
+    {
+        let kept = |name: &str| KeptName::of(name).parsed.is_some();
+        assert!(kept("x-smg-routing-key"));
+        assert!(!kept("X-Smg-Routing-Key"), "the map writes it lowercase");
+        assert!(!kept("x routing key"), "no header's name");
+        assert!(!kept(&long), "past the map's bound");
+    }
+}
+
+/// A reader that finds a header by its kept form alone: by a name's text
+/// it holds nothing.
+#[cfg(feature = "in-process")]
+struct ByForm<'a>(&'a http::HeaderMap);
+
+#[cfg(feature = "in-process")]
+impl<'a> SourceRead<'a> for ByForm<'a> {
+    fn by_name(&self, _: &str) -> Option<&'a [u8]> {
+        None
+    }
+
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.0.get(name).map(http::HeaderValue::as_bytes)
+    }
+}
+
+/// The sources read a request by the kept form of each of their names. A
+/// reader that answers by that form alone hands the routing value, the
+/// client's value and the number a request names its worker by, as a
+/// reader by text hands them.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_sources_read_a_request_by_their_kept_names() {
+    let block = sources(
+        r#"{"sources":[{"header":"x-smg-routing-key"},{"header":"x-forwarded-for","client":true},{"header":"x-smg-target-worker","target":true}]}"#,
+    );
+    let carried = [
+        ("x-smg-routing-key", "conv-1"),
+        ("x-forwarded-for", "10.0.0.1"),
+        ("x-smg-target-worker", "3"),
+    ];
+    let mut map = http::HeaderMap::new();
+    for (name, value) in carried {
+        let name = http::HeaderName::from_static(name);
+        map.insert(name, http::HeaderValue::from_static(value));
+    }
+    let by_text = |name: &str| map.get(name).map(http::HeaderValue::as_bytes);
+    let kept = ByForm(&map);
+    let session = block.session(&kept, None);
+    assert_eq!(session.map(|(_, text)| text), Some("conv-1"));
+    assert_eq!(session, block.session(&by_text, None));
+    assert_eq!(block.client(&kept), Some("10.0.0.1"));
+    assert_eq!(block.client(&kept), block.client(&by_text));
+    assert_eq!(block.target_by(&kept), Some(Some(3)));
+}
+
+/// A rule that issues a session id. Its documents validate in the build of
+/// a host that issues ids, which is one with the engine over worker lists.
+#[cfg(feature = "in-process")]
+mod issued {
+    use std::cell::RefCell;
+
+    use super::*;
+    use crate::stages::StageRegistry;
+
+    /// The sources of the one binding of a document with `rules` beside its
+    /// profile, under a view that lists `x-smg-routing-key` alone. The
+    /// document validates in the build of a host that issues session ids.
+    fn issuing(rules: &str) -> KeySources {
+        let document: PolicySpec = serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-smg-routing-key"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[{{"profile":"p",{rules}}}]}}"#
+        ))
+        .expect("a well-formed document");
+        let catalog = StageRegistry::builtin().issuing_session_ids();
+        let validated = document.validate_in(&catalog, &[]);
+        validated.expect("the document validates");
+        let binding = document.bindings.first().expect("the binding");
+        KeySources::of_binding(binding, &document.view).expect("the binding's sources")
+    }
+
+    /// An id as a host issues one.
+    const ISSUED: &str = "0123456789abcdef0123456789abcdef";
+
+    /// The whole names the rules below ask an issued id under: the reserved
+    /// part, a colon and the header the id comes back under.
+    const UNDER_ROUTING_KEY: &str = ":session:x-smg-routing-key";
+    const UNDER_CONVERSATION: &str = ":session:x-conversation";
+
+    /// A rule that issues an id reads it behind its own headers, under a
+    /// name of the reserved form: a key as the rule's header hands one, in
+    /// the clear. A request that brings a key is not asked the name. The id
+    /// comes back under the rule's sticky header, which the name says, and
+    /// no name of that form is among the headers a host keeps of a request.
+    /// The reserved part alone is asked of nobody.
+    #[test]
+    fn a_rule_that_issues_an_id_reads_it_behind_its_own_headers() {
+        let sources =
+            issuing(r#""sessions":{"sticky_header":"x-smg-routing-key","issue_session_id":true}"#);
+        assert_eq!(sources.issues(), Some("x-smg-routing-key"));
+        assert_eq!(sources.headers().collect::<Vec<_>>(), ["x-smg-routing-key"]);
+        let whole = format!("{ISSUED_SESSION}:x-smg-routing-key");
+        assert_eq!(UNDER_ROUTING_KEY, whole, "the name's form");
+        let asked = RefCell::new(Vec::new());
+        let reads = |brought: Option<&'static [u8]>| {
+            let asked = &asked;
+            move |name: &str| {
+                asked.borrow_mut().push(name.to_owned());
+                match name {
+                    UNDER_ROUTING_KEY => Some(ISSUED.as_bytes()),
+                    _ => brought,
+                }
+            }
+        };
+        let derived = sources.derive(reads(Some(b"conv-1")), None);
+        let derived = derived.expect("a key");
+        assert_eq!(
+            (derived.key, derived.source),
+            (
+                Identity::plain("conv-1"),
+                KeySource::Header("x-smg-routing-key")
+            )
+        );
+        assert_eq!(*asked.borrow(), ["x-smg-routing-key"], "a key was brought");
+        asked.borrow_mut().clear();
+        let derived = sources.derive(reads(None), None).expect("a key");
+        assert_eq!(
+            (derived.key, derived.source),
+            (
+                Identity::plain(ISSUED),
+                KeySource::Header(UNDER_ROUTING_KEY)
+            )
+        );
+        assert_eq!(*asked.borrow(), ["x-smg-routing-key", UNDER_ROUTING_KEY]);
+        // A host that answers nothing under the name: no key, as under a rule
+        // that issues none. One that answers the reserved part alone is not
+        // asked it.
+        assert_eq!(sources.derive(request(&[]), None), None);
+        let part = |name: &str| (name == ISSUED_SESSION).then_some(ISSUED.as_bytes());
+        assert_eq!(sources.derive(part, None), None);
+    }
+
+    /// Under a block of sources the id stands behind every one of them, the
+    /// request's own id too. It is a key as the header it comes back under
+    /// hands one: the first header of a session's key that takes an id's
+    /// bytes. Here that header is outside the view, so the issued key leaves
+    /// as its fingerprint alone, and the request that brings the id back
+    /// under that header keys the same. An issued id stands ahead of a
+    /// client's value, as a key the request brought does.
+    #[test]
+    fn an_issued_id_keys_as_the_header_it_comes_back_under() {
+        let sources = issuing(
+            r#""routing_key":{"sources":[{"header":"x-forwarded-for","client":true},{"header":"x-short","max_bytes":16},{"header":"x-conversation"},{"rid":true}]},"sessions":{"issue_session_id":true}"#,
+        );
+        assert_eq!(sources.issues(), Some("x-conversation"));
+        let named: Vec<_> = sources.headers().collect();
+        assert_eq!(named, ["x-forwarded-for", "x-short", "x-conversation"]);
+        let issued = |name: &str| (name == UNDER_CONVERSATION).then_some(ISSUED.as_bytes());
+        let derived = sources.derive(issued, Some("rid-9")).expect("a key");
+        assert_eq!(derived.source, KeySource::Rid, "the request's own id");
+        let derived = sources.derive(issued, None).expect("a key");
+        assert_eq!(derived.source, KeySource::Header(UNDER_CONVERSATION));
+        assert_eq!(
+            derived.key,
+            Identity::hashed(fingerprint(ISSUED.as_bytes()))
+        );
+        let back: [(&str, &[u8]); 1] = [("x-conversation", ISSUED.as_bytes())];
+        let brought = sources.derive(request(&back), None).expect("a key");
+        assert_eq!(brought.key, derived.key, "the id brought back");
+        let both = |name: &str| match name {
+            UNDER_CONVERSATION => Some(ISSUED.as_bytes()),
+            "x-forwarded-for" => Some(&b"10.0.0.1"[..]),
+            _ => None,
+        };
+        let keys = sources.derive_keys(both, None, None);
+        let source = keys.session.map(|key| key.source);
+        assert_eq!(source, Some(KeySource::Header(UNDER_CONVERSATION)));
+        assert_eq!(keys.client_key, 0, "no client's key under a session's");
+    }
+
+    /// A rule that issues none leaves the binding's sources as they are, and
+    /// they name no header an id comes back under.
+    #[test]
+    fn a_rule_that_issues_none_leaves_the_sources_as_they_are() {
+        let rule = |issues: &str| {
+            issuing(&format!(
+                r#""sessions":{{"sticky_header":"x-smg-routing-key"{issues}}}"#
+            ))
+        };
+        let (silent, unset) = (rule(""), rule(r#","issue_session_id":false"#));
+        assert_eq!(silent, unset);
+        assert_eq!(silent.issues(), None);
+        assert_eq!(sources(ORDERED).issues(), None);
+        let issues = rule(r#","issue_session_id":true"#);
+        assert_ne!(silent, issues);
+        assert_eq!(
+            silent.headers().collect::<Vec<_>>(),
+            issues.headers().collect::<Vec<_>>()
+        );
+    }
 }

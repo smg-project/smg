@@ -410,6 +410,8 @@ class RouterArgs:
     control_plane_api_keys_file: str | None = None
     control_plane_audit_enabled: bool = False
     cors_allowed_origins: list[str] = dataclasses.field(default_factory=list)
+    # Send the debug response headers (x-smg-routed-worker-id, x-smg-parser)
+    debug_headers: bool = False
     decode_expected_workers: int | None = None
     decode_min_ready_percent: int | None = None
     decode_min_ready_workers: int | None = None
@@ -463,6 +465,12 @@ class RouterArgs:
     epd_disaggregation: bool = False  # Enable Encode-Prefill-Decode disaggregated mode
     eviction_interval_secs: int = 120
     grand_central: str = "off"
+    # The gateway listener (HOST:PORT) of the Grand Central controller this
+    # gateway is under; it then follows the controller's worker list
+    grand_central_address: str | None = None
+    # The PEM file of the root that proves that controller's certificate;
+    # with it the gateway dials its controller under TLS
+    grand_central_ca_cert_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -525,8 +533,8 @@ class RouterArgs:
     max_background_responses: int = 1024
     # Most bytes the router may buffer for a request it holds only to keep
     # it retryable; larger eligible requests stream and forfeit router retries.
-    # Also bounds transcription audio held for one pre-response resend; 0
-    # disables both kinds of buffering
+    # Also bounds transcription audio held for one pre-response resend and for
+    # the retries on another worker; 0 disables both kinds of buffering
     max_buffered_request_bytes: int = 1048576
     # Standing-concurrency cap (-1 to disable); permits span the full response
     max_concurrent_requests: int = -1
@@ -595,8 +603,9 @@ class RouterArgs:
     # Kubernetes Pod label containing the worker's prefill/decode pairing protocol
     pairing_protocol_label: str = "smg.ai/pairing-protocol"
     # Which parser reads a chat completion's reasoning and tool calls: Symphony ("symphony",
-    # the default) for the models its registry knows, or the per-model parsers ("legacy"); a
-    # request's X-SMG-Parser header overrides it
+    # the default) for the models its registry knows, or the per-model parsers ("legacy"; a
+    # model whose cards mark a table is read by that table under either choice); a request's
+    # X-SMG-Parser header overrides it
     parser: str = "symphony"
     # Seconds a PD dispatch waits for a slot in the decode engine's running
     # window before shedding; 0 sheds immediately
@@ -733,6 +742,8 @@ class RouterArgs:
     # Per-tenant token/request rate limiting
     tenant_rate_limit_config: str | None = None
     tenant_rate_limit_enabled: bool = False
+    # Opt-in per-tenant token usage Prometheus metrics for HTTP workers
+    tenant_token_metrics_enabled: bool = False
     # Tokenizer cache configuration
     tokenizer_cache_enable_l0: bool = False
     tokenizer_cache_enable_l1: bool = False
@@ -742,6 +753,7 @@ class RouterArgs:
     tokenizer_cache_l1_max_memory: int = 50 * 1024 * 1024  # 50MB
     tokenizer_path: str | None = None
     tool_call_parser: str | None = None
+    trust_remote_code: bool = False
     # Tenant resolution: trust an upstream tenant header (tenant_header_name names it)
     trust_tenant_header: bool = False
     upstream_http2: bool = False
@@ -950,10 +962,11 @@ class RouterArgs:
                 "Idle timeout in seconds for pooled upstream connections. Must"
                 " stay below the backend HTTP server's keep-alive timeout (vLLM"
                 " and SGLang default to 5). 0 keeps idle connections forever."
-                " While a nonzero value is below the load monitor interval, an"
-                " idle HTTP worker is connected anew for every load poll; where"
-                " the server's keep-alive can be raised above that interval, a"
-                " value between the two keeps the connection."
+                " While a nonzero value is below the interval the load monitor"
+                " polls a worker at (the router's, unless a worker of its group"
+                " sets its own), an idle HTTP worker is connected anew for every"
+                " load poll; where the server's keep-alive can be raised above"
+                " that interval, a value between the two keeps the connection."
                 " Defaults to 3."
             ),
         )
@@ -1026,11 +1039,46 @@ class RouterArgs:
         )
         routing_group.add_argument(
             f"--{prefix}grand-central",
+            # The option's name before #8451, kept as a second spelling.
+            f"--{prefix}policy-controller",
             choices=["on", "off"],
             default=RouterArgs.grand_central,
             help=(
                 "Choose off for the classic routing policies or on for Grand Central."
                 " With on, the routing options keep their meaning through a policy document."
+                f" Under a provider backend alone (such as --{prefix}backend openai, without"
+                f" --{prefix}enable-igw) the gateway places by no routing policy: on without a"
+                " policy document moves nothing there, and the start says so once."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-address",
+            metavar="HOST:PORT",
+            default=RouterArgs.grand_central_address,
+            help=(
+                "Put this gateway under a Grand Central controller: the address of the"
+                " controller's gateway listener. The controller supplies the workers. The"
+                " gateway follows its worker list, and registers, discovers and health-checks"
+                " no worker of its own and polls no load. The controller decides a request's"
+                " worker on the routes that ask it (crates/grand_central/docs/service.md lists"
+                " them). The gateway's own engine places every other request over that list."
+                " On those routes it also decides a request when it has no session with the"
+                " controller, no answer in time or no target it can send to."
+                f" Needs --{prefix}grand-central on and Linux or macOS, and is"
+                " refused beside worker URLs, a discovery provider or a mesh."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-ca-cert-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_ca_cert_path,
+            help=(
+                "Dial that controller under TLS: the PEM file of the root that proves the"
+                " controller's certificate. The gateway trusts that root alone for the dial,"
+                " holds the certificate to the address's host, and presents no certificate of"
+                " its own. With no file the dial is plain. A file that cannot be read, that"
+                " holds a block that does not decode, or that holds no certificate, refuses"
+                f" the start. Needs --{prefix}grand-central-address."
             ),
         )
         routing_group.add_argument(
@@ -1039,10 +1087,13 @@ class RouterArgs:
             default=RouterArgs.policy_spec,
             help=(
                 "Run a policy document with Grand Central."
-                " The document replaces the routing options: one that is not at its"
-                " default is refused beside it by name. The two overload thresholds"
-                " stand beside it: the gateway builds its workers with them, unless"
-                " the document switches its overload block off."
+                " The document replaces the routing options. A policy name, a policy's"
+                " own setting, the overload switch and shed flag, the warm-up and"
+                f" pairing settings, --{prefix}routing-key-override,"
+                f" --{prefix}grouped-dp-sticky and --{prefix}dp-minimum-tokens-scheduler"
+                " are each refused beside it by name where not at the default. The two"
+                " overload thresholds stand beside it: the gateway builds its workers"
+                " with them, unless the document switches its overload block off."
             ),
         )
         routing_group.add_argument(
@@ -1159,9 +1210,10 @@ class RouterArgs:
                 " transfer protocol. lenient refuses only a known difference in runtime,"
                 " transport or KV layout (unknown components and engine versions pair"
                 " with anything); strict also refuses unknown components and version"
-                " differences; off compares nothing of it. On the gRPC wire two known"
-                " runtimes never pair, in any mode: its requests are in the runtime's"
-                " own message type"
+                " differences; off compares nothing of it, except prepared-input"
+                " (sglang_prepared_key) compatibility so managed and unmanaged workers"
+                " never mix. On the gRPC wire two known runtimes never pair, in any"
+                " mode: its requests are in the runtime's own message type"
             ),
         )
         routing_group.add_argument(
@@ -1473,12 +1525,13 @@ class RouterArgs:
             type=int,
             default=RouterArgs.max_tree_size,
             help="Maximum total size of each model's approximation tree for "
-            "cache-aware routing, shared across all workers: for requests "
-            "routed by text the chars of its texts plus 1024 for each node a "
-            "worker stands on, for requests routed by token ids (gRPC, and "
-            "HTTP requests that carry them) tokens; each eviction cycle trims "
-            "every tree back toward this bound, and writes take a tree past "
-            "it until the next cycle",
+            "cache-aware routing, summed over all workers: for requests "
+            "routed by text the chars of the nodes each worker stands on plus "
+            "1024 for each such node, for requests routed by token ids (gRPC, "
+            "and HTTP requests that carry them) the tokens each worker holds, "
+            "so a prefix that several workers hold counts once for each of "
+            "them; each eviction cycle trims every tree back toward this "
+            "bound, and writes take a tree past it until the next cycle",
         )
         routing_group.add_argument(
             f"--{prefix}block-size",
@@ -1559,8 +1612,9 @@ class RouterArgs:
                 " the worker as the client sent it: JSON validation defers to"
                 " the worker, and the provider profile's request normalization"
                 " is skipped. This also bounds the transcription audio held"
-                " for one resend after a pre-response connection failure; 0"
-                " disables both kinds of buffering"
+                " for one resend after a pre-response connection failure and"
+                " for the retries that take a failed transcription to another"
+                " worker; 0 disables both kinds of buffering"
             ),
         )
         routing_group.add_argument(
@@ -1802,7 +1856,8 @@ class RouterArgs:
             type=str,
             choices=["inline", "shm", "auto", "rdma"],
             default=RouterArgs.multimodal_tensor_transport,
-            help="Multimodal tensor transport: inline (default), shm, auto, or rdma (NIXL lane; needs mm-rdma build)",
+            help="Multimodal tensor transport: inline (default), shm, auto, or rdma "
+            f"(NIXL lane; needs mm-rdma build and --{prefix}rdma-listen-ip)",
         )
         parser.add_argument(
             f"--{prefix}multimodal-shm-min-bytes",
@@ -1844,7 +1899,11 @@ class RouterArgs:
                 " router), router (always the gateway), worker (the engine, except"
                 " that a request whose items carry per-item hints"
                 " (max_long_side_pixel, fps) is preprocessed by the gateway, which"
-                " applies them; models without worker expansion are rejected unless"
+                " applies them, unless every media-processing worker of the model"
+                " applies them itself (mm_item_hints) and the request sets no image"
+                " detail, carries no audio and is not pinned to SGLang (a LoRA"
+                " adapter, scoring); models without worker"
+                " expansion are rejected unless"
                 " every media-processing worker runs the gateway's own pipeline,"
                 " mm_processor=smg)."
                 " Falls back to SMG_MM_PROCESSING, then auto"
@@ -1865,7 +1924,7 @@ class RouterArgs:
             default=RouterArgs.mm_pixel_rdma,
             help=(
                 "Serve cached pixels over RDMA instead of inline bytes (the legacy"
-                " switch; --multimodal-tensor-transport rdma is the first-class one)."
+                f" switch; --{prefix}multimodal-tensor-transport rdma is the first-class one)."
                 " Falls back to SMG_MM_PIXEL_RDMA"
             ),
         )
@@ -1984,6 +2043,18 @@ class RouterArgs:
                 " space- or comma-separated (e.g. client_addr worker response_bytes, or"
                 " client_addr,worker as the Rust CLI takes it). Without this flag the record"
                 " keeps the fields it has always had."
+            ),
+        )
+        logging_group.add_argument(
+            f"--{prefix}debug-headers",
+            action="store_true",
+            default=RouterArgs.debug_headers,
+            help=(
+                "Send the response headers that describe how a request was served: the worker"
+                " it went to (x-smg-routed-worker-id) and the parser that read the answer"
+                " (x-smg-parser). Off by default: the worker's header is its address, which a"
+                " client outside the deployment should not see. The access log records the"
+                " worker either way under --access-log-fields worker."
             ),
         )
 
@@ -2211,7 +2282,12 @@ class RouterArgs:
                 " Format: <alias>=<canonical>. Repeat for multiple aliases."
                 " Matching is case-sensitive. A vendor-named alias (kimi-*,"
                 " minimax-*, ...) also gives the served model that vendor's"
-                " contract profile under both names."
+                " contract profile under both names. An alias that is the name"
+                " of a checkpoint Symphony lists gives the served model that"
+                " checkpoint's table, where the served name is not listed, the"
+                " legacy parsers detect no parser by it and no parser name is"
+                " set for the model; of several such aliases the first in"
+                " sorted order gives its table."
             ),
         )
         # Prometheus configuration
@@ -2237,6 +2313,17 @@ class RouterArgs:
             nargs="+",
             action="extend",
             help="Buckets for Prometheus duration metrics",
+        )
+        prometheus_group.add_argument(
+            f"--{prefix}tenant-token-metrics-enabled",
+            action="store_true",
+            default=False,
+            help=(
+                "Report worker-reported token usage by authenticated tenant on regular"
+                " HTTP workers (smg_tenant_tokens_total and"
+                " smg_tenant_token_usage_outcomes_total). Only configured"
+                " tenant_api_keys tenants are labelled."
+            ),
         )
         profiling_group.add_argument(
             f"--{prefix}jemalloc-prof-dir",
@@ -2743,6 +2830,12 @@ class RouterArgs:
             help="Chat template path (optional): an existing, non-empty template file",
         )
         tokenizer_group.add_argument(
+            f"--{prefix}trust-remote-code",
+            action="store_true",
+            default=RouterArgs.trust_remote_code,
+            help="Allow Python chat rendering from --tokenizer-path or, if unset, --model-path",
+        )
+        tokenizer_group.add_argument(
             f"--{prefix}disable-tokenizer-autoload",
             action="store_true",
             default=RouterArgs.disable_tokenizer_autoload,
@@ -2755,7 +2848,8 @@ class RouterArgs:
             default=RouterArgs.parser,
             choices=["legacy", "symphony"],
             help="Which parser reads a chat completion's reasoning and tool calls: Symphony "
-            "(symphony, the default) or the per-model parsers (legacy). With Symphony, a model's "
+            "(symphony, the default) or the per-model parsers (legacy); a model whose cards mark "
+            "a table is read by it under either choice. With Symphony, a model's "
             "worker labels decide, "
             "else --tool-call-parser and --reasoning-parser, else Symphony's registry for a model it knows "
             "(a reasoning name alone that a table answers to comes after the registry): "

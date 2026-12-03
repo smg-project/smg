@@ -165,10 +165,13 @@ impl GeneratePreparationStage {
         tokenizer: &Arc<dyn Tokenizer>,
         text: &str,
     ) -> Result<(String, Vec<u32>), String> {
+        // The original this returns is the one copy made of the text: an
+        // encode that goes to the blocking pool is lent it.
+        let mut original = text.to_string();
         // Don't add special tokens - raw text generation uses text as-is
-        let encoding = utils::encode_blocking(tokenizer.clone(), text, false)
+        let encoding = utils::encode_blocking(tokenizer.clone(), &mut original, false)
             .await
             .map_err(|e| format!("Tokenization failed: {e}"))?;
-        Ok((text.to_string(), encoding.into_token_ids()))
+        Ok((original, encoding.into_token_ids()))
     }
 }

@@ -1,7 +1,16 @@
 //! The cases of a request with an encode request's three lists.
 
+mod budget;
+mod by_request;
+mod canary;
+mod limit;
+mod named;
+mod overriding;
 mod rows;
 mod ruled;
+mod sessions;
+mod trace_rows;
+mod turns;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -11,6 +20,7 @@ use super::{
 };
 use crate::{
     engine::{decision_engine::DecodeRefused, EncoderFacts},
+    store::EncodeHandoff,
     tracking::lease::TransportClass,
 };
 
@@ -88,10 +98,10 @@ fn keeping() -> PolicySpec {
 }
 
 /// An engine under `document`, and what its stages heard of each lease.
-/// One more profile, which no binding names, picks by [`InOrder`]: every
-/// profile's stages hear every lease, so that picker hears each word once
-/// and picks for no request. The encode side's [`ByItem`] is at hand under
-/// its name.
+/// One more profile, which no binding names, picks by [`InOrder`]: a
+/// lease's word goes to the stages of every profile that name it, so that
+/// picker hears each word once and picks for no request. The encode
+/// side's [`ByItem`] is at hand under its name.
 fn hearing(mut document: PolicySpec) -> (&'static InProcess, Heard) {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
@@ -124,7 +134,7 @@ type Said<'a> = (&'a [EncoderFacts], &'a [u32]);
 /// What an encoder of the one encode class states: no push, no references.
 const PLAIN: EncoderFacts = EncoderFacts {
     class: 1,
-    pushes: false,
+    handoff: EncodeHandoff::Rendezvous,
     references: false,
 };
 
@@ -262,7 +272,7 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
     }
     // The one encoder pushes, takes references and hands to the prefill.
     let pushes = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         references: true,
         ..PLAIN
     }];
@@ -484,7 +494,7 @@ fn items_handed_as_one_are_placed_on_one_encoder_and_the_placement_says_so() {
         ..EncodeItems::default()
     };
     let pushing = [EncoderFacts {
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         ..PLAIN
     }; 2];
     let request = asking(three.lists((&pushing, &[1])), items);
@@ -554,7 +564,7 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     };
     let lists = three.lists((&[PLAIN; 2], &[1]));
     let mut call = Call::default();
-    let asked = ask(
+    let asked = ask::<true, false>(
         engine.loaded(),
         &asking(lists, both),
         &lists,
@@ -569,7 +579,7 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     // be sent to.
     trip(&three.workers[0][0]);
     let mut call = Call::default();
-    let asked = ask(
+    let asked = ask::<true, false>(
         engine.loaded(),
         &asking(lists, both),
         &lists,
@@ -714,7 +724,7 @@ fn a_prompt_behind_an_encoder_that_cannot_be_sent_to_is_written_for_no_pair() {
         };
         trip(encoder);
         heard.lock().clear();
-        let asked = ask(
+        let asked = ask::<true, false>(
             engine.loaded(),
             &request,
             &lists,
@@ -781,7 +791,7 @@ fn a_call_takes_its_decisions_answer_on_each_of_five_encoders() {
     };
     let mut call = Call::default();
     let lent = &request.lists;
-    let asked = ask(engine.loaded(), &request, &lists, items, lent, &mut call);
+    let asked = ask::<true, false>(engine.loaded(), &request, &lists, items, lent, &mut call);
     let placement = asked.expect("a decision").expect("a placement");
     assert_eq!(three.places(&placement).2, vec![0, 1, 2, 3, 4]);
     assert!(call.missed.is_empty(), "{:?}", call.missed);
@@ -961,12 +971,13 @@ fn three_lists_with_no_item_are_placed_as_their_pair() {
     assert_eq!(*heard.lock(), [issued(prefill)]);
 }
 
-/// Prefills that are all at their caller's admission limit answer the word
-/// on which the caller waits for room, as a pair's do, and nothing is
-/// issued. A decision that panics is refused and costs its request alone:
-/// the next request over the same lists is placed. So is one placed while
-/// this thread's list of encoders is lent, as a stage places a request from
-/// inside a decision: it takes a list of its own.
+/// Prefills that all stand but for their caller's admission limit, each
+/// beside an open partner, answer the word on which the caller waits for
+/// room, as a pair's do, and nothing is issued. A decision that panics is
+/// refused and costs its request alone: the next request over the same
+/// lists is placed. So is one placed while this thread's list of encoders
+/// is lent, as a stage places a request from inside a decision: it takes a
+/// list of its own.
 ///
 /// The classic router answers the same way where a prefill at its limit
 /// has a partner that can be sent to
@@ -1190,4 +1201,36 @@ fn a_prompt_sent_past_a_refused_decode_goes_to_its_encode_requests_pair_again() 
         [(prefill, decode); 16],
         "the pair the prompt was sent to"
     );
+}
+
+/// An encode request is hashed at its making under a document whose prefix
+/// rings alone read a request's hashes, on a lent ring that places its
+/// pair's heads. The making leaves the blocks out for a request over one
+/// list and for a pair's two (`pair::no_block`): it asks nothing of an
+/// encode request's third side.
+#[test]
+fn an_encode_request_a_lent_ring_places_is_hashed_at_its_making() {
+    let document = PolicySpec::epd_presets("round_robin", "prefix_hash", "prefix_hash");
+    let engine = hosted(engine_of(&document.expect("the epd presets")));
+    assert!(engine.standing_spec().hashes_keyed_on_rings_alone());
+    let three = Three::of([2, 2, 1], |_, _| false);
+    let sides = three.workers[0].iter().chain(three.workers[1].iter());
+    let ring = Lent(sides.map(|worker| worker.url().to_owned()).collect());
+    let ids: Vec<u32> = (500..800).collect();
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&ids),
+            ..Prompt::NONE
+        },
+        ring: Some(&ring),
+        ..asking(three.lists((&[PLAIN], &[1, 1])), items)
+    };
+    let (hashed, _, places) = lent_ring::stated_of(engine, &request);
+    assert!(places > 0, "the ring places the pair's heads");
+    assert!(hashed > 0, "an encode request is hashed at its making");
 }

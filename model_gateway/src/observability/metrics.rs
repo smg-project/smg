@@ -46,6 +46,7 @@ mod handles {
         cell::{OnceCell, RefCell},
         collections::HashMap,
         hash::Hash,
+        sync::Arc,
         thread::LocalKey,
     };
 
@@ -54,8 +55,11 @@ mod handles {
     #[cfg(test)]
     pub(super) use smg_external_router::metrics::handles::force_on_this_thread;
     pub(super) use smg_external_router::metrics::handles::{
-        keep_handles, nested, recorder_installed, with_handle, with_model_handle, ByLabels,
+        is_sentinel, keep_handles, nested, recorder_installed, with_handle, with_model_handle,
+        ByLabels, MAX_KEPT_PER_MAP,
     };
+
+    use super::{intern_model_label, intern_string};
 
     /// Handles by the matched path (the only label a request computes: the
     /// route template, the gateway's own, so these maps hash with FxHash).
@@ -94,6 +98,8 @@ mod handles {
         pub(super) ttft: OnceCell<Histogram>,
         /// `smg_router_dispatch_wait_seconds`.
         pub(super) dispatch_wait: OnceCell<Histogram>,
+        /// `smg_router_dispatch_wait_after_body_seconds`.
+        pub(super) dispatch_wait_after_body: OnceCell<Histogram>,
         /// `smg_router_tpot_seconds`.
         pub(super) tpot: OnceCell<Histogram>,
         /// `smg_router_time_to_first_token_seconds`.
@@ -108,6 +114,94 @@ mod handles {
         pub(super) output_tokens: OnceCell<Counter>,
         /// `smg_router_tokens_total{token_type="cached"}`.
         pub(super) cached_tokens: OnceCell<Counter>,
+    }
+
+    /// The handles of one `(endpoint, tenant, model)` tuple for HTTP tenant
+    /// token accounting, each built lazily on first sight so optional or unused
+    /// series never materialize.
+    #[derive(Default)]
+    pub(super) struct TenantTokenHandles {
+        pub(super) input_tokens: OnceCell<Counter>,
+        pub(super) output_tokens: OnceCell<Counter>,
+        pub(super) cached_tokens: OnceCell<Counter>,
+        pub(super) cache_write_tokens: OnceCell<Counter>,
+        pub(super) outcome_reported: OnceCell<Counter>,
+        pub(super) outcome_unreported: OnceCell<Counter>,
+        pub(super) outcome_interrupted: OnceCell<Counter>,
+    }
+
+    fn find_interned<'a, V>(map: &'a HashMap<Arc<str>, V>, key: &str) -> Option<&'a V> {
+        if map.len() == 1 {
+            map.iter()
+                .next()
+                .filter(|&(label, _)| &**label == key)
+                .map(|(_, value)| value)
+        } else {
+            map.get(key)
+        }
+    }
+
+    type TenantModelHandles = HashMap<Arc<str>, TenantTokenHandles>;
+    type EndpointTenantHandles = HashMap<Arc<str>, TenantModelHandles>;
+
+    /// Bounded per-thread cache of tenant token handles keyed by
+    /// `endpoint -> tenant -> model`.
+    #[derive(Default)]
+    pub(super) struct TenantTokenCache {
+        by_endpoint: FxHashMap<&'static str, EndpointTenantHandles>,
+        entries: usize,
+    }
+
+    impl TenantTokenCache {
+        pub(super) fn with_handles(
+            &mut self,
+            endpoint: &'static str,
+            tenant_id: &str,
+            model_id: &str,
+            use_kept: impl FnOnce(&TenantTokenHandles),
+            fallback: impl FnOnce(),
+        ) {
+            if let Some(by_tenant) = self.by_endpoint.get(endpoint) {
+                if let Some(by_model) = find_interned(by_tenant, tenant_id) {
+                    if let Some(handles) = find_interned(by_model, model_id) {
+                        use_kept(handles);
+                        return;
+                    }
+                }
+            }
+            if self.entries >= MAX_KEPT_PER_MAP {
+                fallback();
+                return;
+            }
+            let model = intern_model_label(model_id);
+            if is_sentinel(&model) {
+                fallback();
+                return;
+            }
+            let tenant = intern_string(tenant_id);
+            let by_model = self
+                .by_endpoint
+                .entry(endpoint)
+                .or_default()
+                .entry(tenant)
+                .or_default();
+            let handles = by_model.entry(model).or_insert_with(|| {
+                self.entries += 1;
+                TenantTokenHandles::default()
+            });
+            use_kept(handles);
+        }
+
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.entries
+        }
+
+        #[cfg(test)]
+        pub(super) fn clear(&mut self) {
+            self.by_endpoint.clear();
+            self.entries = 0;
+        }
     }
 
     /// Uses the one handle of a series with no dynamic label: this thread's
@@ -158,6 +252,8 @@ mod handles {
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
         /// `smg_worker_selection_total` by its static labels, then the model.
         pub(super) static WORKER_SELECTIONS: RefCell<ByLabels<SelectionLabels, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_mm_request_images` by source class, then the model.
+        pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_cache_aware_policy_branch_total` by branch.
         pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_manual_policy_branch_total` by branch.
@@ -180,6 +276,8 @@ mod handles {
         pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_router_request_buffers_released_early_bytes_total`: one series.
         pub(super) static REQUEST_BUFFERS_RELEASED_EARLY: RefCell<Option<Counter>> = const { RefCell::new(None) };
+        /// `smg_tenant_tokens_total` and `smg_tenant_token_usage_outcomes_total`.
+        pub(super) static TENANT_TOKENS: RefCell<TenantTokenCache> = RefCell::new(TenantTokenCache::default());
     }
 
     /// For tests: this thread's kept handles of the gateway's families,
@@ -195,6 +293,7 @@ mod handles {
         HTTP_CONNECTIONS_ACTIVE.set(None);
         STREAMS.with_borrow_mut(HashMap::clear);
         WORKER_SELECTIONS.with_borrow_mut(HashMap::clear);
+        MM_REQUEST_IMAGES.with_borrow_mut(HashMap::clear);
         CACHE_AWARE_BRANCHES.with_borrow_mut(HashMap::clear);
         MANUAL_BRANCHES.with_borrow_mut(HashMap::clear);
         CONSISTENT_HASHING_BRANCHES.with_borrow_mut(HashMap::clear);
@@ -206,6 +305,7 @@ mod handles {
         ADMISSION_INFLIGHT.set(None);
         REQUEST_BODY_PATHS.with_borrow_mut(HashMap::clear);
         REQUEST_BUFFERS_RELEASED_EARLY.set(None);
+        TENANT_TOKENS.with_borrow_mut(TenantTokenCache::clear);
     }
 }
 
@@ -346,6 +446,20 @@ pub(crate) const REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS: &str =
 /// is not the count of `smg_router_ttft_seconds`. A Responses tool loop
 /// observes one per turn, a later turn's from that turn's start.
 pub(crate) const DISPATCH_WAIT_SECONDS: &str = "smg_router_dispatch_wait_seconds";
+
+/// The dispatch wait without the upload of the request body: the
+/// observation of [`DISPATCH_WAIT_SECONDS`] (once per answer, the same
+/// labels, buckets and end) less the time the read of the body waited for
+/// the client, from the first read that found the body not yet there to
+/// where its reader let go of the body. What the gateway does for the
+/// request is in both, on either side of that read: authentication, the
+/// wait for an admission permit, the run of the WASM modules. A body that
+/// came whole, and a generation that read no body (a later turn of a tool
+/// loop), takes nothing off: its dispatch wait is observed here unchanged.
+/// A multipart upload is measured as any other body: its route stands
+/// outside the request-body deadline layer and takes the measure alone.
+pub(crate) const DISPATCH_WAIT_AFTER_BODY_SECONDS: &str =
+    "smg_router_dispatch_wait_after_body_seconds";
 
 /// Histogram buckets for `smg_router_time_to_first_token_seconds`: six per
 /// decade (1, 1.5, 2, 3, 5, 7.5) from 10 ms to 10 s, where a first-token
@@ -557,7 +671,7 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         symphony_telemetry::MALFORMED,
-        "Malformed runs in the outputs a Symphony table read, by table and reason: the crate's own name of the reason (unterminated_region, invalid_arguments, unknown_tool, tag_out_of_place, text_where_the_name_should_be, key_without_a_value, ..., marker_out_of_place, open_at_the_stop, open_at_the_marker), other for a reason this build does not name"
+        "Malformed runs in the outputs a Symphony table read, by table and reason: the crate's own name of the reason (unterminated_region, invalid_arguments, unknown_tool, tag_out_of_place, text_where_the_name_should_be, key_without_a_value, ..., marker_out_of_place, open_at_the_stop, open_at_the_marker, open_at_a_siblings_tag), other for a reason this build does not name"
     );
     describe_histogram!(
         symphony_telemetry::MALFORMED_BYTES,
@@ -682,34 +796,44 @@ pub(crate) fn init_metrics() {
 
     // Layer 2: Router inference metrics (gRPC only). The first-token and
     // per-token families hold streamed answers alone: a collected answer is
-    // built from the drained stream and sees no first token, and a streamed
-    // Responses answer on the Harmony pipeline records only the prefill-decode
-    // first-token pair, none of these four. The dispatch wait needs no first
-    // token (it ends at the dispatch, where the first-token clock starts), so
-    // it holds collected answers as well.
+    // built from the drained stream and sees no first token. The dispatch
+    // wait needs no first token (it ends at the dispatch, where the
+    // first-token clock starts), so it holds collected answers as well.
     describe_histogram!(
         "smg_router_ttft_seconds",
-        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, nor does a streamed Responses answer on the Harmony pipeline); the clock starts at the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
+        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token); the clock starts at the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
     );
     describe_histogram!(
         DISPATCH_WAIT_SECONDS,
-        "Dispatch wait of streamed and collected answers by router_type, backend_type, model, endpoint (gRPC only; a Responses answer on the Harmony pipeline records none, streamed or collected, nor does a background Responses request that is not streamed): from the request's entry at the edge to the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), where the clock of smg_router_ttft_seconds starts, so the body read, admission, tokenizing, templating, worker selection, a refused attempt's wait and its backoff are here; observed once per answer, under the labels of smg_router_ttft_seconds; for a streamed answer the two add up to the time to first token from the request's receipt; a collected answer records no first token, so this family's count also holds the collected answers and is not the count of smg_router_ttft_seconds; a Responses tool loop observes one per turn, streamed or collected: the first turn's from the request's entry, a later turn's from that turn's start, after the generations and tool calls before it, so a later streamed turn's two add up to the time to first token from the turn's start"
+        "Dispatch wait of streamed and collected answers by router_type, backend_type, model, endpoint (gRPC only; none is recorded for a background Responses request that is not streamed): from the request's entry at the edge to the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), where the clock of smg_router_ttft_seconds starts, so the body read, admission, tokenizing, templating, worker selection, a refused attempt's wait and its backoff are here; observed once per answer, under the labels of smg_router_ttft_seconds; for a streamed answer the two add up to the time to first token from the request's receipt; a collected answer records no first token, so this family's count also holds the collected answers and is not the count of smg_router_ttft_seconds; a Responses tool loop observes one per turn, streamed or collected: the first turn's from the request's entry, a later turn's from that turn's start, after the generations and tool calls before it, so a later streamed turn's two add up to the time to first token from the turn's start"
+    );
+    describe_histogram!(
+        DISPATCH_WAIT_AFTER_BODY_SECONDS,
+        "Dispatch wait without the upload of the request body, by router_type, backend_type, model, endpoint (gRPC only; observed wherever smg_router_dispatch_wait_seconds is, under the same labels and buckets): smg_router_dispatch_wait_seconds less the time the read of the request body waited for the client; authentication, the wait for an admission permit, the run of WASM modules, parsing, tokenizing, templating, worker selection, a refused attempt's wait and its backoff are in both; the body's upload is in smg_router_dispatch_wait_seconds alone; a body that came whole and a later turn of a Responses tool loop take nothing off and observe the same value in both; a multipart upload is measured as any other body"
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
-        "Time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, nor does a streamed Responses answer on the Harmony pipeline, so no time per token)"
+        "Time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, so no time per token)"
     );
     describe_histogram!(
         TIME_TO_FIRST_TOKEN_SECONDS,
-        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, nor does a streamed Responses answer on the Harmony pipeline): the observations of smg_router_ttft_seconds on buckets that resolve them (six per decade from 10 ms to 10 s; the request-duration bucket flag does not apply), on the same clock from the answering attempt's RPC dispatch"
+        "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token): the observations of smg_router_ttft_seconds on buckets that resolve them (six per decade from 10 ms to 10 s; the request-duration bucket flag does not apply), on the same clock from the answering attempt's RPC dispatch"
     );
     describe_histogram!(
         REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS,
-        "Per-request mean time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, nor does a streamed Responses answer on the Harmony pipeline, so no time per token): the observations of smg_router_tpot_seconds on buckets that resolve them (six per decade from 1 ms to 1 s; the request-duration bucket flag does not apply); a per-request mean, as the servicer's request_time_per_output_token family, not the per-interval gap"
+        "Per-request mean time per output token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token, so no time per token): the observations of smg_router_tpot_seconds on buckets that resolve them (six per decade from 1 ms to 1 s; the request-duration bucket flag does not apply); a per-request mean, as the servicer's request_time_per_output_token family, not the per-interval gap"
     );
     describe_counter!(
         "smg_router_tokens_total",
         "Total tokens processed by router_type, backend_type, model, endpoint, token_type (gRPC only); token_type is input, output, or cached (the prompt tokens the engine reports it served from its cache, a share of input counted again, so cached / input is the cache hit share the router's overlap prediction is judged by)"
+    );
+    describe_counter!(
+        "smg_tenant_tokens_total",
+        "Worker-reported tokens by authenticated tenant, model, endpoint, and token_type on HTTP workers (opt-in via --tenant-token-metrics-enabled); token_type is input, output, cached, or cache_write, where cached and cache_write are subsets of input"
+    );
+    describe_counter!(
+        "smg_tenant_token_usage_outcomes_total",
+        "Selected HTTP responses eligible for per-tenant token metrics by authenticated tenant, model, endpoint, and outcome (reported, unreported, or interrupted)"
     );
     describe_histogram!(
         "smg_router_generation_duration_seconds",
@@ -833,7 +957,8 @@ pub(crate) fn init_metrics() {
     );
     describe_gauge!(
         "smg_manual_policy_cache_entries",
-        "Number of routing entries in manual policy cache"
+        "Number of routing entries in manual policy cache. Under Grand Central: the keys its \
+         session table holds, each recorded for a request under a sessions rule, placed or not"
     );
     describe_counter!(
         "smg_manual_policy_branch_total",
@@ -1193,6 +1318,24 @@ pub(super) fn record_policy_fault_activity(engine: &InProcess) {
     }
 }
 
+/// Show the size of `engine`'s session table under the gauge of the
+/// classic manual policy's cache, read at the scrape and on no request's
+/// path. It is the table's own count of the keys it holds. The table
+/// records a key where a sessions rule reads it to decide a request,
+/// placed or not, while it has room. A table that recorded none counts
+/// zero, and keys an earlier policy document's rule recorded stay to
+/// their end.
+///
+/// A gateway that started an engine makes no classic manual policy
+/// (`PolicyRegistry::for_engine`), so this is the gauge's one writer
+/// there. The gauge is set to the count as read, with no record of the
+/// scrapes before. Of two scrapes at once the later write stands, so
+/// one of them can show the count the other read.
+pub(super) fn record_policy_session_keys(engine: &InProcess) {
+    let keys = engine.spec().engine().sessions().len();
+    gauge!("smg_manual_policy_cache_entries").set(keys as f64);
+}
+
 fn record_tokenizer_cache_activity_snapshot(stats: CacheActivityStats) {
     counter!("smg_tokenizer_cache_lookups_total", "layer" => stats.layer, "result" => "hit")
         .absolute(stats.hits);
@@ -1221,8 +1364,11 @@ pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
     let handle = recorder.handle();
 
     // Series labelled `worker` live in a store of their own so they can be
-    // dropped with their worker (see `smg_worker::metrics::series`); it renders histograms
-    // with the exporter's buckets and quantiles.
+    // dropped with their worker (see `smg_worker::metrics::series`); it renders
+    // histograms with the exporter's buckets and quantiles. Where a host asks
+    // it to (`keep_histograms`, as the gateway's start does), it also keeps the
+    // bucketed histograms with no `worker` label: they record in fixed cells
+    // and render after the exporter's text.
     let workers = Arc::new(WorkerSeries::new(DistributionBuilder::new(
         parse_quantiles(DEFAULT_SUMMARY_QUANTILES),
         None,
@@ -1287,6 +1433,10 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
     // keeps the request-latency buckets (an operator's list with them), as
     // the TTFT it adds up with does.
     let dispatch_wait_matcher = Matcher::Full(String::from(DISPATCH_WAIT_SECONDS));
+    // The dispatch wait without the upload lies beside it, on
+    // the same edges.
+    let dispatch_wait_after_body_matcher =
+        Matcher::Full(String::from(DISPATCH_WAIT_AFTER_BODY_SECONDS));
 
     // The first-token and per-output-token families: their own log-spaced
     // edges, which `--prometheus-duration-buckets` does not replace.
@@ -1327,7 +1477,8 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
         (duration_matcher, duration_bucket.clone()),
         (ttft_matcher, duration_bucket.clone()),
         (tpot_matcher, duration_bucket.clone()),
-        (dispatch_wait_matcher, duration_bucket),
+        (dispatch_wait_matcher, duration_bucket.clone()),
+        (dispatch_wait_after_body_matcher, duration_bucket),
         (first_token_matcher, TIME_TO_FIRST_TOKEN_BUCKETS.to_vec()),
         (
             per_output_token_matcher,
@@ -1367,88 +1518,7 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
     not(target_env = "msvc"),
     not(target_env = "musl")
 ))]
-pub(crate) mod allocator_stats {
-    use metrics::{describe_gauge, gauge};
-
-    use super::jemalloc_is_global;
-
-    pub(crate) fn describe() {
-        if !jemalloc_is_global() {
-            return;
-        }
-        describe_gauge!(
-            "smg_allocator_allocated_bytes",
-            "Bytes in live Rust allocations managed by SMG's jemalloc instance"
-        );
-        describe_gauge!(
-            "smg_allocator_active_bytes",
-            "Bytes in active pages for SMG's Rust jemalloc heap"
-        );
-        describe_gauge!(
-            "smg_allocator_resident_bytes",
-            "Upper bound on resident bytes for SMG's Rust jemalloc heap"
-        );
-        describe_gauge!(
-            "smg_allocator_metadata_bytes",
-            "Metadata bytes for SMG's Rust jemalloc instance"
-        );
-    }
-
-    fn record() {
-        use tikv_jemalloc_ctl::{epoch, stats};
-        if epoch::advance().is_err() {
-            return;
-        }
-        if let Ok(v) = stats::allocated::read() {
-            gauge!("smg_allocator_allocated_bytes").set(v as f64);
-        }
-        if let Ok(v) = stats::active::read() {
-            gauge!("smg_allocator_active_bytes").set(v as f64);
-        }
-        if let Ok(v) = stats::resident::read() {
-            gauge!("smg_allocator_resident_bytes").set(v as f64);
-        }
-        if let Ok(v) = stats::metadata::read() {
-            gauge!("smg_allocator_metadata_bytes").set(v as f64);
-        }
-    }
-
-    /// The gauges are published where this jemalloc serves the process's Rust
-    /// allocations, and nowhere else.
-    pub(crate) fn start_reporting() {
-        if !jemalloc_is_global() {
-            return;
-        }
-        record();
-        // Plain thread: metrics must not depend on a runtime being alive.
-        let _ = std::thread::Builder::new()
-            .name("smg-allocator-stats".into())
-            .spawn(|| loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-                record();
-            });
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn the_allocator_of_the_lib_tests_is_found() {
-            // The lib's tests declare jemalloc as their allocator (lib.rs),
-            // so the one allocation moves its count.
-            assert!(super::jemalloc_is_global());
-        }
-
-        #[test]
-        fn jemalloc_stats_interface_readable() {
-            use tikv_jemalloc_ctl::{epoch, stats};
-            epoch::advance().expect("epoch advance");
-            stats::allocated::read().expect("stats.allocated readable");
-            stats::active::read().expect("stats.active readable");
-            stats::resident::read().expect("stats.resident readable");
-            stats::metadata::read().expect("stats.metadata readable");
-        }
-    }
-}
+pub(crate) mod allocator_stats;
 
 /// SMG Metrics helper struct for the new layered metrics architecture.
 ///
@@ -1489,6 +1559,10 @@ pub struct StreamingMetricsParams<'a> {
     /// no first token. None for a generation dispatched under no entry
     /// stamp.
     pub dispatch_wait: Option<Duration>,
+    /// The same wait less what the read of the request's body waited for
+    /// the client: given whenever `dispatch_wait` is, and equal to it for a
+    /// generation whose body came whole or that read none.
+    pub dispatch_wait_after_body: Option<Duration>,
     /// Total generation time
     pub generation_duration: Duration,
     /// Input token count (None for endpoints that don't track this)
@@ -1919,13 +1993,25 @@ impl Metrics {
     /// family's count is the requests and its 0 bucket the ones without an
     /// image.
     pub fn record_mm_request_images(model_id: &str, source_class: &'static str, images: usize) {
-        let model = intern_model_label(model_id);
-        histogram!(
-            "smg_mm_request_images",
-            "model" => model,
-            "source_class" => source_class
-        )
-        .record(images as f64);
+        let build = |model: Arc<str>| {
+            histogram!(
+                "smg_mm_request_images",
+                "model" => model,
+                "source_class" => source_class
+            )
+        };
+        if !handles::keep_handles() {
+            build(intern_model_label(model_id)).record(images as f64);
+            return;
+        }
+        handles::MM_REQUEST_IMAGES.with_borrow_mut(|by_class| {
+            handles::with_model_handle(
+                by_class.entry(source_class).or_default(),
+                model_id,
+                build,
+                |seen| seen.record(images as f64),
+            );
+        });
     }
 
     /// One media fetch, as the tracker reports it: its time by outcome, and
@@ -2061,6 +2147,7 @@ impl Metrics {
             endpoint,
             ttft,
             dispatch_wait,
+            dispatch_wait_after_body,
             generation_duration,
             input_tokens,
             cached_tokens,
@@ -2087,6 +2174,8 @@ impl Metrics {
         };
         let ttft_histogram = || duration_histogram("smg_router_ttft_seconds");
         let dispatch_wait_histogram = || duration_histogram(DISPATCH_WAIT_SECONDS);
+        let dispatch_wait_after_body_histogram =
+            || duration_histogram(DISPATCH_WAIT_AFTER_BODY_SECONDS);
         let tpot_histogram = || duration_histogram("smg_router_tpot_seconds");
         let first_token_histogram = || duration_histogram(TIME_TO_FIRST_TOKEN_SECONDS);
         let per_output_token_histogram =
@@ -2114,6 +2203,9 @@ impl Metrics {
             }
             if let Some(wait) = dispatch_wait {
                 dispatch_wait_histogram().record(wait.as_secs_f64());
+            }
+            if let Some(wait) = dispatch_wait_after_body {
+                dispatch_wait_after_body_histogram().record(wait.as_secs_f64());
             }
             if let Some(tpot) = tpot {
                 let seconds = tpot.as_secs_f64();
@@ -2152,6 +2244,11 @@ impl Metrics {
                     if let Some(wait) = dispatch_wait {
                         kept.dispatch_wait
                             .get_or_init(dispatch_wait_histogram)
+                            .record(wait.as_secs_f64());
+                    }
+                    if let Some(wait) = dispatch_wait_after_body {
+                        kept.dispatch_wait_after_body
+                            .get_or_init(dispatch_wait_after_body_histogram)
                             .record(wait.as_secs_f64());
                     }
                     if let Some(tpot) = tpot {
@@ -2576,91 +2673,137 @@ impl Metrics {
     pub fn set_mcp_servers_active(count: usize) {
         gauge!("smg_mcp_servers_active").set(count as f64);
     }
+
+    /// Record the token-usage reporting outcome for a selected HTTP response
+    /// served to a configured `tenant_api_keys` tenant.
+    pub fn record_tenant_usage_outcome(
+        tenant_id: &str,
+        model_id: &str,
+        endpoint: &'static str,
+        outcome: &'static str,
+    ) {
+        let outcome_counter = || {
+            let tenant = intern_string(tenant_id);
+            let model = intern_model_label(model_id);
+            counter!(
+                "smg_tenant_token_usage_outcomes_total",
+                "tenant" => tenant,
+                "model" => model,
+                "endpoint" => endpoint,
+                "outcome" => outcome
+            )
+        };
+        if !handles::keep_handles() {
+            outcome_counter().increment(1);
+            return;
+        }
+        handles::TENANT_TOKENS.with_borrow_mut(|cache| {
+            cache.with_handles(
+                endpoint,
+                tenant_id,
+                model_id,
+                |kept| match outcome {
+                    metrics_labels::USAGE_OUTCOME_REPORTED => {
+                        kept.outcome_reported
+                            .get_or_init(outcome_counter)
+                            .increment(1);
+                    }
+                    metrics_labels::USAGE_OUTCOME_UNREPORTED => {
+                        kept.outcome_unreported
+                            .get_or_init(outcome_counter)
+                            .increment(1);
+                    }
+                    metrics_labels::USAGE_OUTCOME_INTERRUPTED => {
+                        kept.outcome_interrupted
+                            .get_or_init(outcome_counter)
+                            .increment(1);
+                    }
+                    _ => outcome_counter().increment(1),
+                },
+                || outcome_counter().increment(1),
+            );
+        });
+    }
+
+    /// Record worker-reported token counts for a selected HTTP response served
+    /// to a configured `tenant_api_keys` tenant. `cached_tokens` and
+    /// `cache_write_tokens` are subsets of `input_tokens`; omitted when the
+    /// protocol/response did not report them so absent stays distinct from zero.
+    pub fn record_tenant_tokens(
+        tenant_id: &str,
+        model_id: &str,
+        endpoint: &'static str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+    ) {
+        let model_label = std::cell::OnceCell::new();
+        let build_counter = |token_type: &'static str| {
+            let tenant = intern_string(tenant_id);
+            let model = model_label
+                .get_or_init(|| intern_model_label(model_id))
+                .clone();
+            counter!(
+                "smg_tenant_tokens_total",
+                "tenant" => tenant,
+                "model" => model,
+                "endpoint" => endpoint,
+                "token_type" => token_type
+            )
+        };
+        let input_counter = || build_counter(metrics_labels::TOKEN_INPUT);
+        let output_counter = || build_counter(metrics_labels::TOKEN_OUTPUT);
+        let cached_counter = || build_counter(metrics_labels::TOKEN_CACHED);
+        let cache_write_counter = || build_counter(metrics_labels::TOKEN_CACHE_WRITE);
+        let uncached = || {
+            input_counter().increment(input_tokens);
+            output_counter().increment(output_tokens);
+            if let Some(cached) = cached_tokens {
+                cached_counter().increment(cached);
+            }
+            if let Some(cache_write) = cache_write_tokens {
+                cache_write_counter().increment(cache_write);
+            }
+        };
+        if !handles::keep_handles() {
+            uncached();
+            return;
+        }
+        handles::TENANT_TOKENS.with_borrow_mut(|cache| {
+            cache.with_handles(
+                endpoint,
+                tenant_id,
+                model_id,
+                |kept| {
+                    kept.input_tokens
+                        .get_or_init(input_counter)
+                        .increment(input_tokens);
+                    kept.output_tokens
+                        .get_or_init(output_counter)
+                        .increment(output_tokens);
+                    if let Some(cached) = cached_tokens {
+                        kept.cached_tokens
+                            .get_or_init(cached_counter)
+                            .increment(cached);
+                    }
+                    if let Some(cache_write) = cache_write_tokens {
+                        kept.cache_write_tokens
+                            .get_or_init(cache_write_counter)
+                            .increment(cache_write);
+                    }
+                },
+                uncached,
+            );
+        });
+    }
 }
 
 /// Metrics helpers for tests elsewhere in the crate.
 #[cfg(test)]
-pub(crate) mod test_support {
-    use std::sync::OnceLock;
-
-    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
-    use smg_grand_central::document::{AppliedSpec, PolicySpec, ShadowSpec};
-
-    /// The lib test binary's one process-wide recorder, for records made on
-    /// threads no local recorder covers (the blocking pool). Installed once;
-    /// every other test keeps its own local recorder, which takes precedence
-    /// on its thread.
-    pub(crate) fn global_recorder() -> &'static PrometheusHandle {
-        static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
-        HANDLE.get_or_init(|| {
-            PrometheusBuilder::new()
-                .install_recorder()
-                .expect("the lib test binary's one global recorder")
-        })
-    }
-
-    /// The scrape a test renders under its own recorder, with the two
-    /// readers of it: the worker's test support owns them.
-    pub(crate) use smg_worker::test_support::assert_metric;
-    pub(crate) use smg_worker::test_support::{render_with_recorder, sorted_series};
-
-    /// A policy document of two bindings. The first is of another model
-    /// and names no shadow. The second is the `round_robin` preset's, of
-    /// every model, with the `random` preset's profile as its shadow.
-    pub(crate) fn shadowing_document() -> PolicySpec {
-        let preset = |name| PolicySpec::preset(name).expect("a stock preset");
-        let mut document = preset("round_robin");
-        document.profiles.extend(preset("random").profiles);
-        let mut ahead = document.bindings[0].clone();
-        ahead.matcher.model = "another-model".to_owned();
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("random".to_owned()));
-        document.bindings.insert(0, ahead);
-        document
-    }
-
-    /// [`shadowing_document`], as an engine is built from it.
-    pub(crate) fn shadowing_spec() -> AppliedSpec {
-        AppliedSpec::validate(&shadowing_document()).expect("a valid policy document")
-    }
-
-    /// The shadow series of the second binding's single requests in a
-    /// scrape ([`side_kinds`]).
-    pub(crate) fn shadow_kinds(rendered: &str) -> [Option<u64>; 4] {
-        side_kinds(rendered, 1, "single")
-    }
-
-    /// The shadow series of the binding at `binding`, asked beside `side`,
-    /// in a scrape, by kind: agreed, other target, other outcome, skipped.
-    /// `None` where the scrape holds no such series.
-    pub(crate) fn side_kinds(rendered: &str, binding: u32, side: &str) -> [Option<u64>; 4] {
-        ["agreed", "other-target", "other-outcome", "skipped"].map(|kind| {
-            let labels = [
-                format!(r#"binding="{binding}""#),
-                format!(r#"side="{side}""#),
-                format!(r#"kind="{kind}""#),
-            ];
-            let of_kind = |line: &&str| {
-                line.starts_with("smg_policy_shadow_decisions_total{")
-                    && labels.iter().all(|label| line.contains(label.as_str()))
-            };
-            let line = rendered.lines().find(of_kind)?;
-            line.rsplit(' ').next()?.parse().ok()
-        })
-    }
-
-    /// The series of the panics Grand Central held and counted in a
-    /// scrape, by kind: decision, event, upkeep. `None` where the scrape
-    /// holds no such series.
-    pub(crate) fn fault_kinds(rendered: &str) -> [Option<u64>; 3] {
-        ["decision", "event", "upkeep"].map(|kind| {
-            let label = format!(r#"kind="{kind}""#);
-            let of_kind =
-                |line: &&str| line.starts_with("smg_policy_faults_total{") && line.contains(&label);
-            let line = rendered.lines().find(of_kind)?;
-            line.rsplit(' ').next()?.parse().ok()
-        })
-    }
-}
+#[path = "../../tests/unit/observability/metrics/test_support.rs"]
+pub(crate) mod test_support;
 
 #[cfg(test)]
+#[path = "../../tests/unit/observability/metrics/tests.rs"]
 mod tests;

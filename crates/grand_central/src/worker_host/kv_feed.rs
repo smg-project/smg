@@ -12,9 +12,21 @@
 //! A row written over the controller's wire states its own signal, so such
 //! a worker keeps streaming when the active generation reads no index. A
 //! row found at a host's door is stated by the generation in force at that
-//! write ([`asks_events`]). The follow is told of a worker once for each
+//! write ([`asks_events_under`]). The follow is told of a worker once for each
 //! object laid for it, so a later generation moves a standing worker's
 //! stream when its row is laid again at the door, and not before.
+//!
+//! One host settles that: a controller's leader, for the rows its
+//! discovery made. Behind each generation that enters, the discovery lays
+//! each such row whose signal moved over itself at the leader's door, and
+//! every replica's follow moves the stream behind that write. It lays a
+//! data-parallel engine's rank 0 row last where the signal turns on and
+//! first where it turns off, so the engine's stream starts over every
+//! rank's lane. A row a control call registered keeps the signal its call
+//! stated. The crate holds no other door: a host that writes rows at a
+//! door of its own keeps the limit unless that door lays its rows again.
+//!
+//! [`asks_events_under`]: super::membership_writer::asks_events_under
 
 use std::{
     collections::HashSet,
@@ -34,13 +46,6 @@ use tokio::{
 };
 
 use super::{kv_tables::indexed_under, KvHost, Objects};
-use crate::{
-    engine::{
-        view::{Phase, Role, WireModes},
-        Engine,
-    },
-    store::WorkerFacts,
-};
 
 /// A host's cache-event collector and the worker objects it follows.
 pub struct KvFeed<G: Generation> {
@@ -101,8 +106,13 @@ impl<G: Generation> KvFeed<G> {
     /// add behind it, and not the stop's word. The removals under way end
     /// before the streams are stopped. An add is told in the loop: one
     /// whose address has a removal under way waits there for the old
-    /// task's end, and holds the events behind it. A removal that panics
-    /// takes the follow down, as a panic in the loop does.
+    /// task's end, and holds the events behind it. A subscription's
+    /// opening for a row that a removal under another address still
+    /// clears waits on its own task for the rest of that removal. The
+    /// collector tells the sink of a removal on the blocking pool, so the
+    /// removal's mark can stand while a runtime's one thread opens: there
+    /// that wait holds this loop and the stop's word too. A removal that
+    /// panics takes the follow down, as a panic in the loop does.
     pub async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut told = HashSet::new();
         let mut removals = JoinSet::new();
@@ -228,28 +238,6 @@ impl<G: Generation> KvFeed<G> {
 fn reaped(ended: Result<(), JoinError>) {
     if let Some(panic) = ended.err().and_then(|error| error.try_into_panic().ok()) {
         std::panic::resume_unwind(panic);
-    }
-}
-
-/// Whether a found row asks for its engine's cache events under `engine`:
-/// whether a decision reads the index for the row's first model, the one
-/// the row is indexed under, in the phase of the row's role. Only a gRPC
-/// worker streams.
-pub(super) fn asks_events(facts: &WorkerFacts, engine: &Engine) -> bool {
-    facts.wire_modes.contains(WireModes::GRPC)
-        && facts
-            .models
-            .first()
-            .is_some_and(|model| engine.needs_for(model, phase_of(facts.role)).events)
-}
-
-/// The phase a role's pool decides: what a binding is matched on.
-const fn phase_of(role: Role) -> Phase {
-    match role {
-        Role::Single => Phase::Single,
-        Role::Prefill => Phase::Prefill,
-        Role::Decode => Phase::Decode,
-        Role::Encode => Phase::Encode,
     }
 }
 

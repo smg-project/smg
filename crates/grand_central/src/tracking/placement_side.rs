@@ -33,8 +33,16 @@
 //! allocation a side, and a lock of the side's own at its send, at each
 //! report and at its drop. The document asked is the one the placement
 //! was decided under, whichever is in force when its host splits it.
+//! A placement that still tells its controller a side's end
+//! (`Asked::place`) shares itself with its handles the same way, under
+//! any document and under no lease: the outcome a handle reports is the
+//! one told.
 //!
-//! **A pair's two sides** share the pair's one placement behind a lock.
+//! **A pair's two sides** share the pair's one placement behind a lock,
+//! where the pair holds a lease. A pair with no lease shares nothing: each
+//! side keeps a placement of its own worker alone, of which nothing is
+//! owed, and neither takes a lock. A pair with no lease that tells its
+//! controller shares its placement as a leased pair does.
 //! The lock is one request's own: its two sides alone take it, each for
 //! the time of one call or of its end, and no other request ever waits
 //! on it. The decode side holds it through its second decision
@@ -69,17 +77,26 @@
 //! may let the prefill side go before that call or behind it.
 
 use std::{fmt, sync::Arc, time::Instant};
+#[cfg(feature = "follower")]
+use std::{future::Future, time::Duration};
 
 use parking_lot::Mutex;
 use smg_worker::identity::basic::Worker;
+#[cfg(feature = "follower")]
+use smg_worker::registry::Generation;
 
 use super::{
-    lease::{Outcome, ReleaseReason, Side},
+    lease::{Outcome, ReleaseReason, Side, TransportClass},
     placement::Placement,
 };
 use crate::engine::{
     decision_engine::{DecisionRefused, DecodeRefused},
-    PlaceRequest, Unplaced,
+    fingerprint, PlaceRequest, Unplaced,
+};
+#[cfg(feature = "follower")]
+use crate::{
+    engine::{DecodeAsked, GivenUp},
+    worker_host::Objects,
 };
 
 /// One side of a placed request, kept by its host from that side's send to
@@ -105,10 +122,6 @@ pub struct PlacementSide {
 }
 
 /// How a side keeps the placement it speaks of.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a single request's side is its placement: its host boxes the side once, and a box here would be a second one"
-)]
 enum Kept {
     /// By itself: no stage takes an end, so no handle reports one.
     Own(Of),
@@ -117,14 +130,11 @@ enum Kept {
 }
 
 /// The placement a side speaks of.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a single request's side is its placement: its host boxes the side once, and a box here would be a second one"
-)]
 enum Of {
-    /// A single request's, which its one side owns.
+    /// A single request's, which its one side owns. Each side of a pair
+    /// that holds no lease owns one too, of its own worker alone.
     Whole(Placement<'static>),
-    /// A pair's, which its two sides share.
+    /// A pair's that holds a lease, which its two sides share.
     Shared(Arc<Mutex<Pair>>),
 }
 
@@ -134,6 +144,19 @@ struct Pair {
     /// The prefill side's last word, where it is held back for the decode
     /// side's: its end, or the release of a prefill that never went out.
     held_end: Option<End>,
+    /// The routing key the decode call's decision read, where the pair's
+    /// first decision read another key or none
+    /// ([`Placement::decode_again_keyed`]): kept from that call until the
+    /// holder of the decode's load guard takes it
+    /// ([`PlacementSide::decode_key`]). The call's request is gone by
+    /// then, so the key is copied here, for such a call alone.
+    decode_key: Option<Box<str>>,
+    /// The fingerprint of the routing key the decode's load guard counts
+    /// the request under, as the holder of that guard says it ahead of the
+    /// decode call ([`PlacementSide::counted_under`]): `0` for a guard
+    /// that counts under no key. `None` where nobody says it: a host that
+    /// drives the placement itself.
+    counted: Option<u64>,
 }
 
 /// A side's end, as it is said: the outcome a handle reported and the
@@ -152,6 +175,10 @@ struct Told {
     of: Of,
     /// What a handle last reported.
     reported: Option<End>,
+    /// The tokens the side's readers stated ([`SideEnd::add_tokens`]): the
+    /// request's and its answer's, each summed.
+    tokens_in: u32,
+    tokens_out: u32,
     /// The instant the side was dropped at, where its placement still owed
     /// an event then.
     dropped: Option<Instant>,
@@ -166,7 +193,11 @@ fn say(placement: &mut Placement<'static>, side: Side, end: End) {
         placement.reported(side, outcome, end.at);
         return;
     }
-    let Some(held) = &mut placement.held else {
+    // A controller the placement tells hears nothing of an end with no
+    // outcome, and the placement owes it that end no more.
+    #[cfg(feature = "follower")]
+    placement.tell(side, None);
+    let Some(held) = placement.held.guard_mut() else {
         return;
     };
     match side {
@@ -197,11 +228,11 @@ impl Pair {
     /// instant.
     fn ended(&mut self, side: Side, end: End) {
         if side != Side::Decode {
-            if let (Some(_), Some(held)) = (end.outcome, &mut self.placement.held) {
+            if let (Some(_), Some(held)) = (end.outcome, self.placement.held.guard_mut()) {
                 held.dispatched(end.at);
             }
         }
-        let lease = self.placement.held.as_ref();
+        let lease = self.placement.held.guard();
         if side != Side::Decode && lease.is_some_and(|held| held.end_takes_decode()) {
             self.held_end = Some(end);
             return;
@@ -241,11 +272,32 @@ impl Of {
             return Err(Unplaced::Refused(refused));
         };
         let mut pair = pair.lock();
-        let decode = Arc::clone(pair.placement.decode_taken(request)?);
+        let counted = pair.counted;
+        let (decode, key) = pair.placement.decode_taken(request, counted)?;
+        let decode = Arc::clone(decode);
+        // The key the call read where the first decision read another: the
+        // decode's load guard counts the request under it from here.
+        pair.decode_key = key.map(Box::from);
         // The decode no longer stands chosen: a prefill's end that waited
         // for this side's word is said behind the decode the call took.
         pair.end_held_prefill();
         Ok(decode)
+    }
+
+    /// [`PlacementSide::decode_key`].
+    fn decode_key(&self) -> Option<Box<str>> {
+        match self {
+            Self::Whole(_) => None,
+            Self::Shared(pair) => pair.lock().decode_key.take(),
+        }
+    }
+
+    /// [`PlacementSide::counted_under`].
+    fn counted_under(&self, key: Option<&str>) {
+        if let Self::Shared(pair) = self {
+            let key = key.map_or(0, |key| fingerprint(key.as_bytes()));
+            pair.lock().counted = Some(key);
+        }
     }
 
     /// Whether the placement still owes an event.
@@ -276,13 +328,18 @@ impl Of {
 impl Drop for Told {
     /// The side's end, once the side and every handle on it are gone: with
     /// the outcome last reported, or with none at the instant the side was
-    /// dropped at. Nothing is said where the placement owed no event at
-    /// that drop.
+    /// dropped at. An outcome carries the tokens the side's readers stated,
+    /// added to what its reporter wrote there. Nothing is said where the
+    /// placement owed no event at that drop.
     fn drop(&mut self) {
         let Some(at) = self.dropped else {
             return;
         };
-        let end = self.reported.unwrap_or(End { at, outcome: None });
+        let mut end = self.reported.unwrap_or(End { at, outcome: None });
+        if let Some(outcome) = &mut end.outcome {
+            outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
+            outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
+        }
         self.of.ended(self.side, end);
     }
 }
@@ -291,13 +348,14 @@ impl Placement<'static> {
     /// The placement as the sides its host sends, each an owned value to
     /// keep with that side's send: the side of [`Placement::worker`], which
     /// is a single request's one side or a pair's prefill, and a pair's
-    /// decode side. A placement is a pair's where its lease is a pair's: a
-    /// pair always holds one.
+    /// decode side. A placement is a pair's where it names a decode worker,
+    /// under a lease or under none. A pair with no lease answers two sides
+    /// that owe the engine nothing.
     ///
     /// Its host reads the placement's workers before this call and leaves
-    /// them as placed: a side names none. A debug build stops on a pair's
-    /// placement whose decode worker was taken out, and on any other that
-    /// a decode worker was written into.
+    /// them as placed: a side names none. A debug build stops on a leased
+    /// pair's placement whose decode worker was taken out, and on any other
+    /// leased placement that a decode worker was written into.
     ///
     /// Where a stage of the document the placement was decided under
     /// takes an end, each side shares the placement with the handles on
@@ -305,17 +363,32 @@ impl Placement<'static> {
     /// any other document a side keeps it by itself. A document put in
     /// force since the decision changes neither: a word of the placement's
     /// lease goes to the stages that stood at its issue.
+    ///
+    /// A placement that still tells its controller a side's end
+    /// (`Asked::place`) answers sides that share it with their handles too,
+    /// under any document and under no lease: the outcome a handle reports
+    /// is what the controller is told. A pair of it with no lease shares
+    /// its one placement, as a leased pair does.
     #[must_use]
-    pub fn sides(self) -> (PlacementSide, Option<PlacementSide>) {
+    pub fn sides(mut self) -> (PlacementSide, Option<PlacementSide>) {
         let profile = self.profile;
-        let lease = self.held.as_ref();
-        let pair = lease.is_some_and(|held| held.target().pair.is_some());
-        debug_assert_eq!(
-            pair,
-            self.decode.is_some(),
-            "a placement names a decode worker where it is a pair's, and nowhere else"
+        let lease = self.held.guard();
+        let pair = self.decode.is_some();
+        debug_assert!(
+            lease.is_none_or(|held| held.target().pair.is_some() == pair),
+            "a leased placement names a decode worker where it is a pair's, and nowhere else"
         );
+        let leased = lease.is_some();
         let told = lease.is_some_and(|held| held.takes_end());
+        // A tell takes an end as a stage does, and a pair's two sides share
+        // the placement that tells, lease or none. Read where no stage
+        // takes an end: the sides of one that does are those already.
+        #[cfg(feature = "follower")]
+        let (leased, told) = if !told && self.encoders.owes_tell() {
+            (true, true)
+        } else {
+            (leased, told)
+        };
         if !pair {
             if !told {
                 // One expression, so that a build can write the side where
@@ -332,9 +405,28 @@ impl Placement<'static> {
             return (whole, None);
         }
         let decode_profile = self.decode_profile.unwrap_or(profile);
+        if !leased {
+            // A pair of which nothing is owed shares nothing: no value is
+            // allocated and no lock is taken. Each side keeps a placement
+            // of its own worker alone, as a single request's side does:
+            // the decode worker goes from the pair's placement to its own.
+            let decode = self.decode.take().map(|worker| PlacementSide {
+                side: Side::Decode,
+                profile: decode_profile,
+                kept: Kept::Own(Of::Whole(Self::alone(worker, decode_profile))),
+            });
+            let prefill = PlacementSide {
+                side: Side::Prefill,
+                profile,
+                kept: Kept::Own(Of::Whole(self)),
+            };
+            return (prefill, decode);
+        }
         let pair = Arc::new(Mutex::new(Pair {
             placement: self,
             held_end: None,
+            decode_key: None,
+            counted: None,
         }));
         let shared = Arc::clone(&pair);
         if !told {
@@ -371,6 +463,8 @@ impl PlacementSide {
             side,
             of,
             reported: None,
+            tokens_in: 0,
+            tokens_out: 0,
             dropped: None,
         }));
         Self {
@@ -382,7 +476,9 @@ impl PlacementSide {
 
     /// The label of the profile that picked this side, as its placement
     /// names it: [`Placement::profile`], and for a pair's decode side
-    /// [`Placement::decode_profile`]. What a host counts the side under.
+    /// [`Placement::decode_profile`]. For a pair the binding's canary
+    /// decided, each is the canary's profile of the side. What a host
+    /// counts the side under.
     #[must_use]
     pub fn profile(&self) -> &'static str {
         self.profile
@@ -420,8 +516,12 @@ impl PlacementSide {
     /// request's one side. The host of a pair's decode side asks it ahead
     /// of [`Self::decode_again`]: where it answers `false` that call is
     /// refused by name with no decision made, so the host states no request
-    /// again and sends the decode it holds. It is read under the pair's
-    /// lock, as that call is.
+    /// again and sends the decode it holds. A leased pair's is read under
+    /// the pair's lock, as that call is. A pair with no lease holds no
+    /// lock, and answers `false`. On a side of a placement a controller's
+    /// answer made, the call is the side's two halves (`decode_asked`, then
+    /// `decode_placed`): [`Self::decode_again`] refuses it by name where
+    /// this answers `true`.
     #[must_use]
     pub fn decode_chosen(&self) -> bool {
         match &self.kept {
@@ -463,6 +563,151 @@ impl PlacementSide {
         match &mut self.kept {
             Kept::Own(of) => of.decode_again(self.side, request),
             Kept::Told(told) => told.lock().of.decode_again(self.side, request),
+        }
+    }
+
+    /// The routing key the side's decode call read
+    /// ([`Self::decode_again`]), where the pair's first decision read
+    /// another key or none ([`Placement::decode_again_keyed`]): taken once,
+    /// by the answer that holds the decode's load guard
+    /// ([`Placed::decode_again`](super::Placed::decode_again)), which
+    /// counts the request under it from that call on. `None` behind any
+    /// other call, and for a side that shares no pair's placement.
+    pub(crate) fn decode_key(&self) -> Option<Box<str>> {
+        match &self.kept {
+            Kept::Own(of) => of.decode_key(),
+            Kept::Told(told) => told.lock().of.decode_key(),
+        }
+    }
+
+    /// Says the routing key the decode's load guard counts the request
+    /// under, ahead of the side's decode call: the answer that holds that
+    /// guard says it ([`Placed::decode_again`](super::Placed::decode_again)).
+    /// The call's decision then reads its first decode without the request
+    /// under that key, and under no other. `None` says a guard that counts
+    /// under no key. A side that shares no pair's placement keeps nothing.
+    ///
+    /// A host that drives the placement itself says nothing here: its call
+    /// goes by the key the pair's first decision read
+    /// ([`PlaceRequest::counted_on_decode`]).
+    pub(crate) fn counted_under(&self, key: Option<&str>) {
+        match &self.kept {
+            Kept::Own(of) => of.counted_under(key),
+            Kept::Told(told) => told.lock().of.counted_under(key),
+        }
+    }
+}
+
+#[cfg(feature = "follower")]
+impl PlacementSide {
+    /// [`Placement::decode_asked`], the call of the pair's decode side:
+    /// the first half of [`Self::decode_again`] for a host that runs under
+    /// a controller. The call's turn is read and its frame made under the
+    /// pair's lock, as [`Self::decode_again`] makes its request, and the
+    /// future holds no lock. A side that is not a pair's decode side asks
+    /// nothing, and its second half refuses it by name.
+    pub fn decode_asked<'k, G: Generation>(
+        &self,
+        objects: &'k Objects<G>,
+        request: &PlaceRequest<'_>,
+        wait: Duration,
+    ) -> impl Future<Output = DecodeAsked<'k, G>> + Send + use<'k, G> {
+        let call = |of: &Of| match (self.side, of) {
+            (Side::Decode, Of::Shared(pair)) => {
+                let mut pair = pair.lock();
+                DecodeAsked::of(pair.placement.held.guard_mut(), objects, request, wait)
+            }
+            _ => DecodeAsked::refused(objects, Some(DecodeRefused::NotChosen)),
+        };
+        let call = match &self.kept {
+            Kept::Own(of) => call(of),
+            Kept::Told(told) => call(&told.lock().of),
+        };
+        call.answered()
+    }
+
+    /// [`Placement::decode_placed`], the call of the pair's decode side:
+    /// the second half. It answers the decode the request now goes to, as
+    /// [`Self::decode_again`] does, and the order's words of that call
+    /// hold across the two halves: a prefill's end that waited for this
+    /// side's word is said behind the decode the call took. Behind a call
+    /// that took no decode that end still waits for this side's word, for
+    /// a side given up too: its send, which then says nothing of it. A
+    /// prefill's end that comes behind that send is said when it comes.
+    ///
+    /// # Errors
+    ///
+    /// As [`Placement::decode_placed`], and as [`Self::decode_again`] for
+    /// a side that is not a pair's decode side.
+    pub fn decode_placed<G: Generation>(
+        &mut self,
+        asked: DecodeAsked<'_, G>,
+        request: &PlaceRequest<'_>,
+    ) -> Result<Arc<dyn Worker>, Unplaced> {
+        self.decode_placed_with(asked, request, &mut None)
+    }
+
+    /// [`Self::decode_placed`], and beside its answer why the call gave a
+    /// pick up ([`Placement::decode_placed_saying`]): for a host that
+    /// keeps a placement's sides and counts or logs it where it places.
+    ///
+    /// The word is [`GivenUp::PastDeadline`] where the answer was past
+    /// its side's dispatch deadline at this half, and
+    /// [`GivenUp::NoTargetHeld`] where none of its decodes held. In
+    /// both the side the call issued is given up, and the first
+    /// decision's decode is sent. `None` for every other answer:
+    ///
+    /// - a decode taken;
+    /// - a frame that did not leave;
+    /// - the controller's own refusal of the call;
+    /// - a decision that placed nobody, which is its shed or its queue;
+    /// - an answer that was lost, as where its session ended under the
+    ///   call;
+    /// - a call refused by name: one out of turn at either half, an
+    ///   answer of another placement's call, or a side that is not a
+    ///   pair's decode side. What such an answer issued is given back
+    ///   all the same, and the refusal names why;
+    /// - a placement the host's own engine made, whose second half is
+    ///   the engine's own call.
+    pub fn decode_placed_saying<G: Generation>(
+        &mut self,
+        asked: DecodeAsked<'_, G>,
+        request: &PlaceRequest<'_>,
+    ) -> (Result<Arc<dyn Worker>, Unplaced>, Option<GivenUp>) {
+        let mut gave_up = None;
+        let placed = self.decode_placed_with(asked, request, &mut gave_up);
+        (placed, gave_up)
+    }
+
+    /// The second half's one body ([`Self::decode_placed`]): the pair's
+    /// lock, the placement's call under it, and the prefill's held end.
+    /// `gave_up` is handed on to that call: nothing is written to it
+    /// here.
+    fn decode_placed_with<G: Generation>(
+        &self,
+        asked: DecodeAsked<'_, G>,
+        request: &PlaceRequest<'_>,
+        gave_up: &mut Option<GivenUp>,
+    ) -> Result<Arc<dyn Worker>, Unplaced> {
+        let side = self.side;
+        let placed = |of: &Of| {
+            let (Side::Decode, Of::Shared(pair)) = (side, of) else {
+                let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
+                return Err(Unplaced::Refused(refused));
+            };
+            let mut pair = pair.lock();
+            let counted = pair.counted;
+            let (decode, key) = asked.placed(&mut pair.placement, request, gave_up, counted)?;
+            // The key the host's own engine read where the first decision
+            // read another, kept for the decode's load guard as the
+            // engine's own call keeps it.
+            pair.decode_key = key.map(Box::from);
+            pair.end_held_prefill();
+            Ok(decode)
+        };
+        match &self.kept {
+            Kept::Own(of) => placed(of),
+            Kept::Told(told) => placed(&told.lock().of),
         }
     }
 }
@@ -552,6 +797,45 @@ impl SideEnd {
             at,
             outcome: Some(outcome),
         });
+    }
+
+    /// [`Self::reported`] for a side whose answer several readers tell. A
+    /// failure reported before stands against `outcome` where its class is
+    /// [`TransportClass::Ok`]: the side failed once one of its readers met
+    /// a failure, whichever of them reports last. A failure is a report of
+    /// any other class, and a later failure writes an earlier one over.
+    pub fn reported_unless_failed(&self, outcome: Outcome) {
+        let Some(told) = &self.0 else {
+            return;
+        };
+        let at = Instant::now();
+        let mut told = told.lock();
+        let failed = told
+            .reported
+            .and_then(|end| end.outcome)
+            .is_some_and(|kept| kept.class != TransportClass::Ok);
+        if failed && outcome.class == TransportClass::Ok {
+            return;
+        }
+        told.reported = Some(End {
+            at,
+            outcome: Some(outcome),
+        });
+    }
+
+    /// The answer this handle's holder read took `tokens_in` tokens of its
+    /// request and gave `tokens_out`: what a host says through its own
+    /// handle ([`RequestEnd::add_tokens`](super::RequestEnd::add_tokens)).
+    /// Each call adds, saturating, so each reader of a side states its
+    /// part. The outcome the side ends with carries the two sums. A side
+    /// that ends with no outcome states none.
+    pub(crate) fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
+        let Some(told) = &self.0 else {
+            return;
+        };
+        let mut told = told.lock();
+        told.tokens_in = told.tokens_in.saturating_add(tokens_in);
+        told.tokens_out = told.tokens_out.saturating_add(tokens_out);
     }
 }
 

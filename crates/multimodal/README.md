@@ -137,7 +137,11 @@ The test run has two settings of its own (`SMG_REQUIRE_TURBOJPEG` and
 
 - `hf-hub` (default) – the `hub` module: `config.json` and the processor configs of a
   model id, downloaded into the local Hub cache. A host that resolves model files itself
-  builds with `default-features = false`.
+  builds with `default-features = false`, and names `aac` in its features to keep that
+  one.
+- `aac` (default) – AAC in the in-process audio decoder. AAC is patent-licensed, so a
+  distributor may build without it; an AAC clip then goes to `ffmpeg`, as every clip the
+  in-process decoder fails on does while `SMG_AUDIO_DECODE_BACKEND` is `auto`.
 - `opencv-video` – the OpenCV video backend; it needs OpenCV's headers and libraries at
   build time.
 

@@ -1,4 +1,8 @@
 use super::*;
+use crate::tracking::{
+    lease::EventKind::{self, Completed, Dispatched, Issued, Released},
+    TransportClass,
+};
 
 /// One profile whose two ring scorers cut a request by two rules has no
 /// one list of heads' places: the engine states no rule for it, and a
@@ -532,6 +536,326 @@ fn bindings_match_globs_and_phases_in_order() {
     assert!(!suffix.matches("x-code", Phase::Single));
 }
 
+// A request's binding, found by the engine's table of its bindings and by
+// a walk of them (`ByModel::find`, `Engine::walked`): the two roads answer
+// alike, whatever the document and whatever its count of bindings.
+
+/// A binding of the pattern `model` that covers `phases`, each of them
+/// where the list is empty.
+fn bound(model: &str, phases: &[Phase]) -> Binding {
+    Binding {
+        model: model.into(),
+        phases: phases.to_vec(),
+        ..single_binding()
+    }
+}
+
+/// An engine of one profile under `bindings`.
+fn under(bindings: Vec<Binding>) -> Engine {
+    Engine::new(
+        vec![least_requests_profile()],
+        bindings,
+        1,
+        Needs::default(),
+    )
+}
+
+/// The place of the binding a request of `model` at `phase` resolves to,
+/// asked of both roads: the walk and `by_model`, the table of the engine's
+/// bindings. The two answer one place.
+fn place(engine: &Engine, by_model: &ByModel, model: &str, phase: Phase) -> Option<usize> {
+    let walked = engine.walked(model, phase);
+    let looked = by_model.find(&engine.bindings, model, phase);
+    assert_eq!(walked, looked, "{model} at {phase:?}");
+    walked
+}
+
+/// Whether `pattern` covers `model`, as a document's reader says it: one
+/// star at an end stands for any text, and a pattern with none names one
+/// id. Written here again, apart from the engine's own compare.
+fn covers(pattern: &str, model: &str) -> bool {
+    match (pattern.strip_prefix('*'), pattern.strip_suffix('*')) {
+        _ if pattern == "*" => true,
+        (Some(suffix), _) => model.ends_with(suffix),
+        (_, Some(prefix)) => model.starts_with(prefix),
+        _ => pattern == model,
+    }
+}
+
+/// Each order of `0..count`, by turns of two places (Heap's rule).
+fn orders(count: usize) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..count).collect();
+    let mut turns = vec![0; count];
+    let mut all = vec![order.clone()];
+    let mut at = 0;
+    while at < count {
+        if turns[at] < at {
+            order.swap(if at % 2 == 0 { 0 } else { turns[at] }, at);
+            all.push(order.clone());
+            turns[at] += 1;
+            at = 0;
+        } else {
+            turns[at] = 0;
+            at += 1;
+        }
+    }
+    all
+}
+
+/// The index answers as the walk does, and both as the document reads,
+/// for every order of a document's bindings. Six bindings stand in each
+/// of their 720 orders: an id bound twice under two phase lists, a second
+/// id, a prefix and a suffix that each cover one of the ids, and a
+/// catch-all of one phase. Each order is asked six ids in every phase:
+/// the two ids bindings name, an id no binding names that the prefix
+/// covers, one that the suffix covers, and one that the catch-all alone
+/// covers in its phase and nothing covers in another. The sixth is a
+/// bound id with a blank behind it: another id, which no binding names.
+#[test]
+fn the_index_answers_as_the_walk_for_every_order_of_a_documents_bindings() {
+    use Phase::{Decode, Prefill, Single};
+    let bindings: [(&str, &[Phase]); 6] = [
+        ("alpha", &[]),
+        ("alpha", &[Prefill]),
+        ("beta", &[Single, Decode]),
+        ("al*", &[]),
+        ("*ta", &[Single]),
+        ("*", &[Decode]),
+    ];
+    let asked = ["alpha", "beta", "alto", "delta", "gamma", "alpha "];
+    let all = orders(bindings.len());
+    let mut apart = all.clone();
+    apart.sort_unstable();
+    apart.dedup();
+    assert_eq!((all.len(), apart.len()), (720, 720), "each order once");
+    let (mut found, mut refused) = (0, 0);
+    for order in &all {
+        let document: Vec<_> = order.iter().map(|&at| bindings[at]).collect();
+        let made = document.iter().map(|&(model, phases)| bound(model, phases));
+        let engine = under(made.collect());
+        let by_model = ByModel::over(&engine.bindings);
+        for model in asked {
+            for phase in PHASES {
+                let first = document.iter().position(|&(pattern, phases)| {
+                    covers(pattern, model) && (phases.is_empty() || phases.contains(&phase))
+                });
+                let place = place(&engine, &by_model, model, phase);
+                assert_eq!(place, first, "{document:?}");
+                if first.is_some() {
+                    found += 1;
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+    }
+    // The fixture's own check, which no product line moves: both answers
+    // stand among the asks, a binding and none.
+    assert!(found > 0 && refused > 0, "{found} found, {refused} not");
+}
+
+/// Three rules of the lookup, each by a document written out with the
+/// place it answers. A pattern ahead of an id's binding wins where it
+/// covers the id. A pattern behind an id's binding does not, though it
+/// covers the id too. A binding whose phase list leaves a phase out
+/// passes that phase to the next binding that matches: the id's next
+/// one, or a pattern that stands between the two.
+#[test]
+fn a_pattern_wins_ahead_of_an_id_and_a_phase_left_out_passes_on() {
+    use Phase::{Decode, Prefill, Single};
+    type Document = &'static [(&'static str, &'static [Phase])];
+    let table: [(Document, &str, Phase, Option<usize>); 9] = [
+        (&[("al*", &[]), ("alpha", &[])], "alpha", Single, Some(0)),
+        (&[("alpha", &[]), ("al*", &[])], "alpha", Single, Some(0)),
+        (&[("alpha", &[]), ("al*", &[])], "alto", Single, Some(1)),
+        (
+            &[("alpha", &[Prefill]), ("alpha", &[])],
+            "alpha",
+            Prefill,
+            Some(0),
+        ),
+        (
+            &[("alpha", &[Prefill]), ("alpha", &[])],
+            "alpha",
+            Single,
+            Some(1),
+        ),
+        (
+            &[("alpha", &[Prefill]), ("*", &[]), ("alpha", &[])],
+            "alpha",
+            Single,
+            Some(1),
+        ),
+        (
+            &[("alpha", &[Prefill]), ("*", &[Decode]), ("alpha", &[])],
+            "alpha",
+            Single,
+            Some(2),
+        ),
+        (
+            &[("alpha", &[Prefill]), ("beta", &[])],
+            "alpha",
+            Single,
+            None,
+        ),
+        (&[("alpha", &[]), ("beta", &[])], "gamma", Single, None),
+    ];
+    for (document, model, phase, answer) in table {
+        let made = document.iter().map(|&(model, phases)| bound(model, phases));
+        let engine = under(made.collect());
+        let by_model = ByModel::over(&engine.bindings);
+        let place = place(&engine, &by_model, model, phase);
+        assert_eq!(place, answer, "{document:?}");
+    }
+}
+
+/// The engine's own lookup answers alike at the two sides of the count
+/// under which a document is walked ([`WALKED_ID_BINDINGS`]): a document
+/// with that many bindings that name an id holds no table, and the same
+/// document with one such binding more holds one. An id is bound twice,
+/// under two phase lists, ahead of the bindings of other ids, and a
+/// catch-all stands last. Each id of the smaller document, and one that
+/// the catch-all alone covers, resolves to a binding of the same text
+/// under both. The id bound twice resolves by the request's phase under
+/// both: to its first binding, to its second, and to the catch-all where
+/// neither covers the phase.
+#[test]
+fn the_engines_lookup_answers_alike_at_the_two_sides_of_the_count() {
+    use Phase::{Prefill, Single};
+    // A document of `named` bindings that name an id, ahead of its
+    // catch-all: the id bound twice, then ids of their own.
+    let ids = |named: usize| {
+        let twice = [bound("twice", &[Prefill]), bound("twice", &[Single])];
+        let ids = (0..named - 2).map(|at| bound(&format!("id-{at}"), &[]));
+        let all = twice.into_iter().chain(ids).chain([bound("*", &[])]);
+        all.collect::<Vec<_>>()
+    };
+    let at_count = under(ids(WALKED_ID_BINDINGS));
+    let past_count = under(ids(WALKED_ID_BINDINGS + 1));
+    assert_eq!(at_count.bindings.len(), WALKED_ID_BINDINGS + 1);
+    assert!(at_count.by_model.is_none() && past_count.by_model.is_some());
+    // The id bound twice, by the request's phase: its place under each.
+    let both = [
+        (&at_count, WALKED_ID_BINDINGS),
+        (&past_count, WALKED_ID_BINDINGS + 1),
+    ];
+    for (engine, last) in both {
+        for phase in PHASES {
+            let want = match phase {
+                Prefill => 0,
+                Single => 1,
+                _ => last,
+            };
+            let at = engine.binding_position("twice", phase);
+            assert_eq!(at, u32::try_from(want).ok(), "twice at {phase:?}");
+        }
+    }
+    let asked = (0..WALKED_ID_BINDINGS - 2).map(|at| format!("id-{at}"));
+    for model in asked.chain(["another".to_owned()]) {
+        for phase in PHASES {
+            let text = |engine: &Engine| {
+                let entry = engine.entry(&model, phase);
+                entry.map(|entry| entry.binding.model.clone())
+            };
+            let answer = text(&at_count);
+            assert!(answer.is_some(), "{model} at {phase:?}");
+            assert_eq!(answer, text(&past_count), "{model} at {phase:?}");
+            let named = model.starts_with("id-");
+            let catch_all = answer.as_deref() == Some("*");
+            assert_ne!(named, catch_all, "{model}: an id's binding names it");
+            // The place too, of the larger document's own entry.
+            let at = past_count.binding_position(&model, phase);
+            let at = usize::try_from(at.expect("a binding")).expect("a place");
+            let there = &past_count.bindings[at].binding.model;
+            assert_eq!(Some(there), answer.as_ref());
+        }
+    }
+}
+
+/// Which documents hold a table is told by their bindings that name an id
+/// alone: more of them than the count ([`WALKED_ID_BINDINGS`]), wherever
+/// they stand and whatever patterns stand beside them. Each number of
+/// such bindings, from none to three times the count, stands beside
+/// each number of patterns in that range: a prefix, a suffix and a
+/// catch-all by turns. So do more than a thousand of them. Each pair
+/// stands in four orders: the ids ahead, the ids ahead from the last,
+/// the patterns ahead, and a pattern then an id by turns. Under each
+/// document the engine's own lookup answers every id a binding names,
+/// and one that none names, as the document reads.
+#[test]
+fn a_document_holds_a_table_by_its_bindings_that_name_an_id() {
+    let id = |at: usize| bound(&format!("id-{at}"), &[]);
+    let pattern = |at: usize| match at % 3 {
+        0 => bound(&format!("p{at}-*"), &[]),
+        1 => bound(&format!("*-s{at}"), &[]),
+        _ => bound("*", &[]),
+    };
+    let most = 3 * WALKED_ID_BINDINGS;
+    // Past that range: more ids than a large document names.
+    let further = [1_025];
+    let (mut holding, mut walked) = (0, 0);
+    for named in (0..=most).chain(further) {
+        for beside in 0..=most {
+            let patterns = || (0..beside).map(pattern);
+            let ahead = (0..named).map(id).chain(patterns());
+            let from_last = (0..named).rev().map(id).chain(patterns());
+            let behind = patterns().chain((0..named).map(id));
+            let by_turns = (0..named.max(beside)).flat_map(|at| {
+                let first = (at < beside).then(|| pattern(at));
+                first.into_iter().chain((at < named).then(|| id(at)))
+            });
+            let orders: [(&str, Vec<Binding>); 4] = [
+                ("the ids ahead", ahead.collect()),
+                ("the ids ahead, from the last", from_last.collect()),
+                ("the patterns ahead", behind.collect()),
+                ("by turns", by_turns.collect()),
+            ];
+            for (order, document) in orders {
+                let said = format!("{named} ids, {beside} patterns, {order}");
+                assert_eq!(document.len(), named + beside, "{said}");
+                let texts = document.iter().map(|binding| binding.model.clone());
+                let texts: Vec<String> = texts.collect();
+                let engine = under(document);
+                let holds = engine.by_model.is_some();
+                assert_eq!(holds, named > WALKED_ID_BINDINGS, "{said}");
+                // Each id a binding names, and one that none names: the
+                // first binding whose text covers it, read here apart.
+                for at in 0..=named {
+                    let model = format!("id-{at}");
+                    let first = texts.iter().position(|text| covers(text, &model));
+                    let first = first.map(|at| u32::try_from(at).expect("a place"));
+                    let found = engine.binding_position(&model, Phase::Single);
+                    assert_eq!(found, first, "{model} under {said}");
+                }
+                if holds {
+                    holding += 1;
+                } else {
+                    walked += 1;
+                }
+            }
+        }
+    }
+    // The fixture's own check, which no product line moves: both answers
+    // stand among the documents.
+    assert!(holding > 0 && walked > 0, "{holding} hold, {walked} do not");
+}
+
+/// A binding's model pattern is read once, when the engine is built: a
+/// request is matched by what the engine read then, and neither the lookup
+/// of a binding nor the one of its position reads the stars of a pattern's
+/// text again.
+#[test]
+fn a_request_is_matched_by_the_pattern_the_engine_read_at_its_build() {
+    let binding = Binding::of("left-*".into(), 0);
+    let mut engine = Engine::new(vec![manual_profile()], vec![binding], 1, Needs::default());
+    assert!(engine.binding("left-1", Phase::Single).is_some());
+    // The star leaves the text behind the build: a walk that read a
+    // pattern's stars for every request would read one id, `left-0`.
+    engine.bindings[0].binding.model = "left-0".into();
+    assert!(engine.binding("left-1", Phase::Single).is_some());
+    assert_eq!(engine.binding_position("left-1", Phase::Single), Some(0));
+}
+
 #[test]
 fn a_profile_band_is_the_weighted_sum_of_its_scorers_bands() {
     /// A scorer that writes equal scores and publishes a wide band.
@@ -651,26 +975,387 @@ fn a_profile_of_one_stage_scores_as_the_sum_scores_it() {
     assert_ne!(41.0f32 * (1.0 / 41.0f32), 1.0);
 }
 
-/// A profile may hold as many scorers as a place can name: the walk
-/// that lists the stages that keep reports ends with the list.
+/// The list of the stages that keep reports holds a scorer wherever it
+/// stands in its profile. The profile holds 65,536 scorers that keep
+/// none, as many as sixteen bits count, and then one that keeps reports.
+/// The engine says it keeps reports, and a report told to its keepers
+/// reaches that last scorer.
 #[test]
-fn an_engine_of_as_many_scorers_as_a_place_names_is_built() {
-    let scorers = (0..u16::MAX)
-        .map(|_| WeightedScorer {
-            scorer: Box::new(LeastRequests),
+fn an_engine_lists_a_keeper_past_sixteen_bits_of_its_profiles_scorers() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A scorer that says it keeps reports, and counts the signals it is
+    /// told.
+    #[derive(Debug)]
+    struct Keeps(Arc<AtomicU32>);
+    impl Lifecycle for Keeps {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+        fn on_signal(&self, _: &Signal<'_>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    impl Scorer for Keeps {
+        fn name(&self) -> &'static str {
+            "keeps"
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+    let wide = |last: Option<Box<dyn Scorer>>| {
+        let ahead = (0..=u16::MAX).map(|_| -> Box<dyn Scorer> { Box::new(LeastRequests) });
+        let scorers = ahead.chain(last);
+        let scorers = scorers.map(|scorer| WeightedScorer {
+            scorer,
             weight: 1.0,
-        })
-        .collect();
-    let engine = Engine::new(
-        vec![Profile {
+        });
+        let profile = Profile {
             name: "wide".into(),
             filters: Vec::new(),
-            scorers,
+            scorers: scorers.collect(),
             picker: Box::new(Best),
-        }],
-        vec![single_binding()],
-        1,
-        Needs::default(),
-    );
-    assert!(!engine.keeps_loads(), "no stage of it keeps a report");
+        };
+        Engine::new(vec![profile], vec![single_binding()], 1, Needs::default())
+    };
+    assert!(!wide(None).keeps_loads(), "no stage of it keeps a report");
+    let told = Arc::new(AtomicU32::new(0));
+    let engine = wide(Some(Box::new(Keeps(Arc::clone(&told)))));
+    assert!(engine.keeps_loads(), "the last one");
+    // The engine over worker lists tells its keepers a report.
+    #[cfg(feature = "in-process")]
+    {
+        let report = Signal::load(WorkerId(1), 0, view::LoadRow::default(), 0);
+        engine.tell_loads(|tell| tell(&report));
+        assert_eq!(told.load(Ordering::Relaxed), 1, "the report reaches it");
+    }
+}
+
+// Who is told a word of a lease at the engine's own entries: the stages
+// that name the word (`Lifecycle::hears`), in the engine's order, and no
+// other stage.
+
+/// The words told, each beside the name of the stage that was told it.
+type Told = Arc<Mutex<Vec<(&'static str, EventKind)>>>;
+
+/// A stage that writes each word of a lease it is told, and names the
+/// words it is made with. It implements every call: an engine that told
+/// it a word it does not name would show here.
+#[derive(Debug)]
+struct Writes {
+    name: &'static str,
+    takes: EventSet,
+    told: Told,
+}
+
+impl Writes {
+    fn boxed(name: &'static str, takes: &[EventKind], told: &Told) -> Box<Self> {
+        Box::new(Self {
+            name,
+            takes: EventSet::of(takes.iter().copied()),
+            told: Arc::clone(told),
+        })
+    }
+
+    fn write(&self, kind: EventKind) {
+        let mut told = self.told.lock().expect("the words told");
+        told.push((self.name, kind));
+    }
+}
+
+impl Lifecycle for Writes {
+    fn on_decision_issued(&self, _: &Lease, _: &Decision) {
+        self.write(Issued);
+    }
+
+    fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
+        self.write(Dispatched);
+    }
+
+    fn on_completed(&self, _: &Lease, _: &Outcome) {
+        self.write(Completed);
+    }
+
+    fn on_released(&self, _: &Lease, _: ReleaseReason) {
+        self.write(Released);
+    }
+
+    fn hears(&self) -> EventSet {
+        self.takes
+    }
+}
+
+impl Scorer for Writes {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn score(
+        &self,
+        _: &RequestFacts<'_>,
+        _: &[Candidate],
+        kept: &[u32],
+        out: &mut [f32],
+    ) -> TieBand {
+        for (score, _) in out.iter_mut().zip(kept) {
+            *score = 1.0;
+        }
+        TieBand::NORMALIZED
+    }
+}
+
+impl Picker for Writes {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn pick(
+        &self,
+        _: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        _: &[f32],
+        _: TieBand,
+        out: &mut Targets,
+    ) {
+        if let Some(&row) = kept.first() {
+            out.push(target_of(&candidates[row as usize]));
+        }
+    }
+}
+
+/// An engine of two profiles whose stages name different words. The
+/// first holds a scorer that takes the dispatch, one that takes the end
+/// and the release, and a picker that takes every word. The second holds
+/// a scorer that takes the issue and the release, and a picker that names
+/// none. The second decides the case's request.
+fn written(told: &Told) -> Engine {
+    let scorer = |name, takes: &[EventKind]| WeightedScorer {
+        scorer: Writes::boxed(name, takes, told),
+        weight: 1.0,
+    };
+    let first = Profile {
+        name: "first".into(),
+        filters: vec![],
+        scorers: vec![
+            scorer("first-sends", &[Dispatched]),
+            scorer("first-ends", &[Completed, Released]),
+        ],
+        picker: Writes::boxed(
+            "first-picker",
+            &[Issued, Dispatched, Completed, Released],
+            told,
+        ),
+    };
+    let second = Profile {
+        name: "second".into(),
+        filters: vec![],
+        scorers: vec![scorer("second-issues", &[Issued, Released])],
+        picker: Writes::boxed("second-picker", &[], told),
+    };
+    let binding = |model: &str, profile| Binding {
+        model: model.into(),
+        profile,
+        ..single_binding()
+    };
+    let bindings = vec![binding("elsewhere", 0), binding("*", 1)];
+    Engine::new(vec![first, second], bindings, 1, Needs::default())
+}
+
+/// At the engine's own entries each word of a lease is told to the stages
+/// that name it and to no other, in the engine's order: the profiles',
+/// and a profile's scorers ahead of its picker. The request is the second
+/// profile's, and the stages of the first that take a word hear it: a
+/// word's list holds the stages of every profile that take it. Every
+/// stage here implements every call, and a picker that names no word is
+/// told none. The four lists differ, so a word that walked another word's
+/// list would show.
+///
+/// A host with a file of leases tells a lease of the engine's own
+/// generation through what stands of the engine ([`Engine::stands`]): the
+/// same stages hear, in the same order.
+#[test]
+fn a_word_of_a_lease_is_told_to_the_stages_that_name_it_in_the_engines_order() {
+    let told = Told::default();
+    let engine = written(&told);
+    let rows = [candidate(0, 3), candidate(1, 13)];
+    let (facts, cx) = (RequestFacts::default(), Constraints::default());
+    // The pool's facts state the engine's generation, as its host states
+    // it: the decision bears it, and the lease its host issues of that
+    // decision bears the decision's.
+    let pool = PoolFacts {
+        generation: engine.generation(),
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    let decision = engine.decide(&facts, &pool, &rows, &cx, &mut scratch);
+    let target = decision.pick().and_then(|pick| pick.targets.first());
+    let target = *target.expect("the second profile's pick");
+    assert!(told.lock().expect("the words told").is_empty());
+
+    let lease = Lease {
+        booked: target.id,
+        generation: decision.trace().generation,
+        ..Lease::default()
+    };
+    assert_eq!(lease.generation, engine.generation());
+    let outcome = Outcome::reported(200, TransportClass::Ok);
+    // The names of the stages told since the last read, under one word.
+    let heard = |kind: EventKind| {
+        let mut told = told.lock().expect("the words told");
+        let told = std::mem::take(&mut *told);
+        assert!(told.iter().all(|(_, word)| *word == kind), "{told:?}");
+        told.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+    };
+    let issued = ["first-picker", "second-issues"];
+    let dispatched = ["first-sends", "first-picker"];
+    let completed = ["first-ends", "first-picker"];
+    let released = ["first-ends", "first-picker", "second-issues"];
+
+    engine.on_decision_issued(&lease, &decision);
+    assert_eq!(heard(Issued), issued);
+    engine.on_dispatched(&lease, &target, Side::Single, 0);
+    assert_eq!(heard(Dispatched), dispatched);
+    engine.on_completed(&lease, &outcome);
+    assert_eq!(heard(Completed), completed);
+    engine.on_released(&lease, ReleaseReason::ClientGone);
+    assert_eq!(heard(Released), released);
+
+    #[cfg(feature = "controller")]
+    {
+        let stands = engine.stands();
+        stands.decision_issued(&lease, &decision);
+        assert_eq!(heard(Issued), issued);
+        stands.dispatched_stages(&lease, &target, Side::Single, 0);
+        assert_eq!(heard(Dispatched), dispatched);
+        stands.completed(&lease, &outcome);
+        assert_eq!(heard(Completed), completed);
+        stands.released(&lease, ReleaseReason::ClientGone);
+        assert_eq!(heard(Released), released);
+    }
+}
+
+/// A word's list holds a scorer wherever it stands in its profile. The
+/// profile holds 65,537 scorers, one more than sixteen bits count, and
+/// the last alone names a word. The document's answer holds that word,
+/// and the engine tells it to that scorer.
+#[test]
+fn a_word_reaches_a_scorer_past_sixteen_bits_of_its_profiles_scorers() {
+    let told = Told::default();
+    let scorer = |name, takes: &[EventKind]| WeightedScorer {
+        scorer: Writes::boxed(name, takes, &told),
+        weight: 1.0,
+    };
+    let mut scorers: Vec<_> = (0..=u16::MAX).map(|_| scorer("ahead", &[])).collect();
+    scorers.push(scorer("last", &[Released]));
+    assert_eq!(scorers.len(), 65_537);
+    let wide = Profile {
+        name: "wide".into(),
+        filters: vec![],
+        scorers,
+        picker: Writes::boxed("picker", &[], &told),
+    };
+    let engine = Engine::new(vec![wide], vec![single_binding()], 1, Needs::default());
+    assert!(engine.hears().contains(Released), "the document's answer");
+
+    let lease = Lease {
+        generation: engine.generation(),
+        ..Lease::default()
+    };
+    engine.on_released(&lease, ReleaseReason::ClientGone);
+    let told = told.lock().expect("the words told");
+    assert_eq!(*told, [("last", Released)]);
+}
+
+/// The build asks each scorer and each picker once what it takes: a
+/// profile's picker ahead of its scorers, the scorers in their order, and
+/// the profiles in theirs.
+#[test]
+fn the_build_asks_a_profiles_picker_ahead_of_its_scorers_and_each_once() {
+    /// A stage that writes its name where it is asked what it takes.
+    #[derive(Debug)]
+    struct Asked(&'static str, Arc<Mutex<Vec<&'static str>>>);
+    impl Lifecycle for Asked {
+        fn hears(&self) -> EventSet {
+            self.1.lock().expect("the askings").push(self.0);
+            EventSet::NONE
+        }
+    }
+    impl Scorer for Asked {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+    impl Picker for Asked {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn pick(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            _: &[f32],
+            _: TieBand,
+            _: &mut Targets,
+        ) {
+        }
+    }
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let profile = |name: &str, scorers: &[&'static str], picker| Profile {
+        name: name.into(),
+        filters: vec![],
+        scorers: scorers
+            .iter()
+            .map(|&scorer| WeightedScorer {
+                scorer: Box::new(Asked(scorer, Arc::clone(&asked))),
+                weight: 1.0,
+            })
+            .collect(),
+        picker: Box::new(Asked(picker, Arc::clone(&asked))),
+    };
+    let profiles = vec![
+        profile("first", &["first-a", "first-b"], "first-picker"),
+        profile("second", &["second-a"], "second-picker"),
+    ];
+    let _engine = Engine::new(profiles, vec![single_binding()], 1, Needs::default());
+    let asked = asked.lock().expect("the askings");
+    let in_order = [
+        "first-picker",
+        "first-a",
+        "first-b",
+        "second-picker",
+        "second-a",
+    ];
+    assert_eq!(*asked, in_order);
+}
+
+/// A change of membership and a signal are no words of a lease: the engine
+/// lists no stage under either, whatever its stages name of a lease's
+/// words.
+#[test]
+fn no_stage_is_listed_under_a_word_that_is_none_of_a_lease() {
+    let engine = written(&Told::default());
+    assert_eq!(engine.taking(Issued).len(), 2, "the issue's list");
+    for kind in [EventKind::Membership, EventKind::Signal] {
+        assert!(engine.taking(kind).is_empty(), "{kind:?}");
+    }
 }

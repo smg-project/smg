@@ -15,8 +15,8 @@ use tokio::{task::JoinSet, time};
 use super::*;
 use crate::{
     engine::view::WireModes,
-    service::controller::{frame_loads::FrameLoads, Config},
-    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkersStore},
+    service::controller::{frame_loads::FrameLoads, worker_objects::FoundDial, Config},
+    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts},
 };
 
 const A: &str = "grpc://a:9000";
@@ -216,6 +216,7 @@ impl Replica {
             Arc::clone(&store),
             dials,
             overload,
+            FoundDial::default(),
         ));
         let monitor = LoadMonitor::new(&workers, EVERY);
         let loads = monitor.loads();
@@ -244,7 +245,7 @@ impl Replica {
         let holder = self.workers.holder();
         let written = holder.upsert(&self.store, facts, Registrant::Control);
         let row = written.expect("the store takes the write").id();
-        let standing = self.store.get(row).expect("the row");
+        let standing = holder.read_row(row).expect("the row");
         holder.connect_row(&self.store, row, standing.revision);
     }
 

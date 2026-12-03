@@ -1,27 +1,23 @@
 use std::{
+    collections::BTreeSet,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 
-use super::{
-    over_kinds, DropPause, Gateways, Refused, SessionPlace, Vetoed, KINDS_MAX, VETOES_MAX,
-};
+use super::{over_kinds, Gateways, Refused, SessionPlace, Vetoed, KINDS_MAX, VETOES_MAX};
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, Recovery, RulePlaced},
     engine::{
         sticky_sessions::{SessionRule, SessionVerdict},
-        view::{Role, Session, WorkerId},
+        view::{Session, WorkerId},
     },
     service::{
         controller::lifecycle::tests::worker,
         elector::{ElectionSettings, Elector, TickOutcome},
     },
-    store::{
-        GatewayId, HealthSink, LeaseRecord, LeaseState, LeasesStore, MemoryStore, PickRecord,
-        WorkersStore,
-    },
+    store::{GatewayId, LeaseRecord, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{Lease, LeaseId},
 };
 
@@ -48,9 +44,9 @@ impl Gateways {
             .map_or(0, |row| row.replaced.len())
     }
 
-    /// How many rows the sweep has visited.
-    fn take_sweep_visits(&self) -> usize {
-        std::mem::take(&mut self.table.lock().sweep_visits)
+    /// How many rows have an entry among the deadlines the sweep takes.
+    fn deadlines(&self) -> usize {
+        self.table.lock().deadlines.len()
     }
 
     /// How many ends the table keeps for the gateway: the row's count,
@@ -178,8 +174,33 @@ fn a_hello_inside_the_grace_period_changes_nothing() {
     drop(seat);
 }
 
+/// The sweep is handed the deadlines that are due, the earliest first,
+/// each taken out of the set. One due at the sweep's own instant is due.
+/// A later one stays, and the set is left as it stood.
 #[test]
-fn the_sweep_visits_only_rows_with_a_due_deadline() {
+fn a_due_deadline_is_handed_earliest_first_and_a_later_one_stays() {
+    let t0 = Instant::now();
+    let at = |seconds| t0 + Duration::from_secs(seconds);
+    let mut deadlines = BTreeSet::from([(at(2), B), (at(1), C), (at(3), A)]);
+
+    assert_eq!(Gateways::pop_due(&mut deadlines, t0), None, "none is due");
+    assert_eq!(deadlines.len(), 3, "the set as it stood");
+    assert_eq!(Gateways::pop_due(&mut deadlines, at(2)), Some((at(1), C)));
+    assert_eq!(Gateways::pop_due(&mut deadlines, at(2)), Some((at(2), B)));
+    assert_eq!(
+        Gateways::pop_due(&mut deadlines, at(2)),
+        None,
+        "a later one"
+    );
+    assert_eq!(Vec::from_iter(deadlines), [(at(3), A)]);
+    assert_eq!(Gateways::pop_due(&mut BTreeSet::new(), at(3)), None);
+}
+
+/// The deadlines are the sweep's work, and a row that stands and never
+/// held a veto has none: among thousands of rows the set holds the ended
+/// row and the row with a note, and a pass takes the entry that is due.
+#[test]
+fn the_sweep_takes_the_due_deadlines_and_a_standing_row_has_none() {
     const ROWS: u64 = 4_096;
 
     let (_elector, store, gateways, t0) = ceiled(GRACE, ROWS as usize);
@@ -188,8 +209,8 @@ fn the_sweep_visits_only_rows_with_a_due_deadline() {
         .map(|id| welcomed(&gateways, GatewayId(id), &format!("gateway-{id}"), TERM, t0))
         .collect();
 
+    assert_eq!(gateways.deadlines(), 0, "no row has work due");
     assert_eq!(gateways.sweep(t0 + Duration::from_secs(1)), 0);
-    assert_eq!(gateways.take_sweep_visits(), 0, "no row has work due");
 
     let noted = worker(&store, "http://noted:8000");
     assert_eq!(
@@ -197,16 +218,13 @@ fn the_sweep_visits_only_rows_with_a_due_deadline() {
         Vetoed::Shown
     );
     gone.end(t0);
+    assert_eq!(gateways.deadlines(), 2, "the ended row and the note");
     assert_eq!(gateways.sweep(t0 + GRACE), 1);
-    assert_eq!(
-        gateways.take_sweep_visits(),
-        1,
-        "only the expired row is visited"
-    );
+    assert_eq!(gateways.deadlines(), 1, "the note's is later and stays");
 
     assert_eq!(gateways.sweep(t0 + 2 * GRACE), 0);
-    assert_eq!(gateways.take_sweep_visits(), 1, "the due note is visited");
-    assert_eq!(gateways.kept(GatewayId(2)), 0);
+    assert_eq!(gateways.kept(GatewayId(2)), 0, "the due note is pruned");
+    assert_eq!(gateways.deadlines(), 0);
 }
 
 #[tokio::test]
@@ -275,24 +293,22 @@ fn a_gateway_is_not_let_go_while_a_session_it_replaced_still_runs() {
     assert_eq!(gateways.sweep(t0 + GRACE), 1);
 }
 
+/// A replaced session's end takes its note out of the row in the end's
+/// own locked step, and waits for no release of the seat: with the seat
+/// still held behind its end, the next due sweep lets the gateway go.
 #[test]
 fn a_replaced_sessions_end_and_due_sweep_cleanup_atomically() {
     let (_elector, store, gateways, t0) = leading(GRACE);
     store.issue(lease(A, 1, t0)).expect("a lease");
-    let mut replaced = welcomed(&gateways, A, "gateway-a", TERM, t0);
+    let replaced = welcomed(&gateways, A, "gateway-a", TERM, t0);
     welcomed(&gateways, A, "gateway-a", TERM, t0).end(t0);
     assert!(replaced.replaced());
 
-    let pause = Arc::new(DropPause {
-        gone: std::sync::Barrier::new(2),
-        swept: std::sync::Barrier::new(2),
-    });
-    replaced.drop_pause = Some(Arc::clone(&pause));
-    let ending = std::thread::spawn(move || drop(replaced));
-    pause.gone.wait();
+    // The seat's end as its drop makes it, with the seat held still: what
+    // a sweep finds between the drop's call and the seat's release.
+    gateways.gone(replaced.gateway, replaced.session, &replaced.superseded, t0);
     let let_go = gateways.sweep(t0 + GRACE);
-    pause.swept.wait();
-    ending.join().expect("the session ends");
+    drop(replaced);
 
     assert_eq!(let_go, 1, "the next due sweep lets the gateway go");
     assert_eq!(store.live(A), 0, "the gateway's lease is released");
@@ -480,6 +496,17 @@ fn a_seats_drop_is_its_sessions_end() {
     let dropped = Instant::now();
     assert!(gateways.presence(A, dropped).is_some());
     assert!(gateways.presence(A, dropped + GRACE).is_none());
+}
+
+/// A seat tells the grace period of the table it stands in, under the
+/// stock period and over it.
+#[test]
+fn a_seat_tells_the_grace_period_of_its_own_table() {
+    for grace in [Duration::from_millis(60), Duration::from_secs(3_600)] {
+        let (_elector, _store, gateways, t0) = leading(grace);
+        let seat = welcomed(&gateways, A, "gateway-a", TERM, t0);
+        assert_eq!(seat.grace(), grace);
+    }
 }
 
 /// A session's number is its alone for the table's life: the late end
@@ -712,8 +739,8 @@ async fn the_sweeps_task_ends_a_lease_past_its_dispatch_deadline() {
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(LeasesStore::get(&*store, A, LeaseId(1)).is_none());
-    assert!(LeasesStore::get(&*store, A, LeaseId(2)).is_some());
+    assert!(MemoryStore::get(&store, A, LeaseId(1)).is_none());
+    assert!(MemoryStore::get(&store, A, LeaseId(2)).is_some());
 
     stop.send_replace(true);
     timeout(Duration::from_secs(20), task.join_next())
@@ -750,7 +777,7 @@ async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
         table.pins(key).map(|pins| pins[0])
     };
     let left = Instant::now();
-    let revision = WorkersStore::get(&*store, w).expect("the row").revision;
+    let revision = store.row(w).expect("the row").revision;
     store.remove(w, revision).expect("removed");
     let never = SessionRule {
         assignment: Assignment::default(),
@@ -759,6 +786,7 @@ async fn the_sweeps_task_ends_the_absence_of_a_key_that_stays_away() {
         sweep_micros: 0,
         recovery: Recovery::default(),
         rule_placed: RulePlaced::default(),
+        sides: Default::default(),
     };
     let world = store.snapshot();
     let table = world.spec().engine().sessions();
@@ -854,13 +882,9 @@ fn a_kind_this_build_has_no_name_for_stands_and_clears_like_the_others() {
 /// What the published world's veto reader hands `gateway` of the worker
 /// at `now`: whether a hold stands on it, and whether a veto does.
 fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant) -> (bool, bool) {
-    // A registration is in force at its window's publication: the case
-    // asks for one.
-    store.publish_now();
     let world = store.snapshot();
-    assert!(world.booked_of(worker).is_some(), "the worker is published");
-    let vetoes = world.gateway_vetoes("m", Role::Single, gateway);
-    let veto = vetoes.standing_at(now).find(|veto| veto.id == worker);
+    let vetoes = world.gateway_vetoes(gateway);
+    let veto = vetoes.standing_among(&[(worker, 0)], now).next();
     veto.map_or((false, false), |veto| (veto.held, true))
 }
 
@@ -934,6 +958,11 @@ fn a_veto_on_a_worker_with_no_row_is_dropped_and_nothing_of_it_is_kept() {
     assert_eq!(gateways.kept(A), 0);
     // Its clear finds nothing to lift.
     assert_eq!(seat.veto(unheld, BREAKER, None, t0), Vetoed::Shown);
+    // A `Hello` that lists the worker keeps nothing of it either.
+    let list = [(unheld, BREAKER, t0 + 5 * S)];
+    assert_eq!(seat.restore(&list, t0), 0);
+    assert!(!store.vetoed(A, unheld, t0));
+    assert_eq!(gateways.kept(A), 0);
 }
 
 /// A veto is about a worker's row and leaves with it: a worker removed
@@ -944,7 +973,7 @@ fn a_worker_registered_again_starts_clean_and_an_end_past_its_instant_is_not_kep
     let w = worker(&store, "http://a:8000");
     let seat = welcomed(&gateways, A, "gateway-a", TERM, t0);
     assert_eq!(seat.veto(w, BREAKER, Some(t0 + 60 * S), t0), Vetoed::Shown);
-    let revision = WorkersStore::get(&*store, w).expect("the row").revision;
+    let revision = store.row(w).expect("the row").revision;
     store.remove(w, revision).expect("removed");
     assert_eq!(worker(&store, "http://a:8000"), w, "the same id");
     assert!(!store.vetoed(A, w, t0), "the veto left with the row");
@@ -1132,7 +1161,7 @@ fn a_workers_ceiling_of_kinds_leaves_with_its_row() {
         assert_eq!(seat.veto(w, kind, Some(t0 + 60 * S), t0), Vetoed::Shown);
     }
     assert_eq!(seat.veto(w, kinds + 1, Some(t0 + 60 * S), t0), Vetoed::Full);
-    let revision = WorkersStore::get(&*store, w).expect("the row").revision;
+    let revision = store.row(w).expect("the row").revision;
     store.remove(w, revision).expect("removed");
     assert_eq!(worker(&store, "http://a:8000"), w, "the same id");
     assert_eq!(seat.veto(w, kinds + 1, Some(t0 + 5 * S), t0), Vetoed::Shown);
@@ -1227,7 +1256,7 @@ fn a_gateways_ceiling_counts_no_end_of_a_row_that_left() {
     // Every row but the first leaves, and its vetoes with it: the note
     // still holds their ends.
     for &w in &workers[1..] {
-        let revision = WorkersStore::get(&*store, w).expect("the row").revision;
+        let revision = store.row(w).expect("the row").revision;
         store.remove(w, revision).expect("removed");
     }
     assert_eq!(gateways.kept(A), VETOES_MAX);
@@ -1263,7 +1292,7 @@ fn a_refusal_at_a_true_ceiling_asks_the_store_once_a_membership_epoch() {
     // The store loses one worker's veto behind the note, by no
     // membership write: under the same epoch the store is not asked
     // again, and the frame is refused as before.
-    HealthSink::gateway_veto(&*store, A, workers[1], None);
+    MemoryStore::gateway_veto(&store, A, workers[1], None);
     assert!(!store.vetoed(A, workers[1], t0 + S));
     assert_eq!(
         seat.veto(one_more, BREAKER, Some(t0 + 60 * S), t0 + S),
@@ -1295,9 +1324,7 @@ fn a_noted_worker_removed_under_a_kept_epoch_has_the_store_asked_again() {
     let frame = || seat.veto(one_more, BREAKER, Some(t0 + 60 * S), t0 + S);
     // Refused twice, the second time under the epoch the first kept.
     assert_eq!((frame(), frame()), (Vetoed::Over, Vetoed::Over));
-    let revision = WorkersStore::get(&*store, workers[1])
-        .expect("the row")
-        .revision;
+    let revision = store.row(workers[1]).expect("the row").revision;
     store.remove(workers[1], revision).expect("removed");
     assert_eq!(frame(), Vetoed::Shown);
     assert!(store.vetoed(A, one_more, t0 + S));
@@ -1323,7 +1350,7 @@ fn a_list_that_replaces_the_note_drops_the_epoch_its_walk_kept() {
     // The store loses one worker's veto behind the new note, by no
     // membership write: the frame asks the store all the same, that
     // worker's ends go and the veto is shown.
-    HealthSink::gateway_veto(&*store, A, workers[1], None);
+    MemoryStore::gateway_veto(&store, A, workers[1], None);
     assert_eq!(frame(), Vetoed::Shown);
     assert_eq!(gateways.kept(A), VETOES_MAX - KINDS_MAX + 1);
     drop(seat);
@@ -1433,4 +1460,146 @@ fn a_list_holds_a_workers_ceiling_of_kinds_and_no_more() {
     assert!(!over_kinds(list(kinds).chain(list(kinds))));
     let other = (1..=kinds).map(|kind| (WorkerId(2), kind));
     assert!(!over_kinds(list(kinds).chain(other)));
+}
+
+/// The take's rule holds at an operator's snapshot too. A snapshot that is
+/// the first read after a take tells a gone gateway whose old period is
+/// over, its silence counted from that read. A second snapshot under the
+/// same term moves nothing, and the sweep keeps the period the first one
+/// started.
+#[test]
+fn a_snapshot_right_after_a_take_tells_a_gone_gateway_from_the_take() {
+    let (mut elector, _store, gateways, t0) = leading(GRACE);
+    welcomed(&gateways, A, "gateway-a", TERM, t0).end(t0);
+    assert!(elector.release().expect("the release"));
+    assert_eq!(gateways.sweep(t0 + GRACE), 0);
+
+    let retaken = t0 + 3 * GRACE;
+    assert_eq!(
+        elector.tick(retaken).expect("the take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    let told = |now: Instant| {
+        let seen = gateways.seen(now);
+        seen.iter()
+            .map(|row| (row.gateway, row.gone))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        told(retaken),
+        [(A, Some(retaken))],
+        "the period starts at the read"
+    );
+    assert_eq!(
+        told(retaken + S),
+        [(A, Some(retaken))],
+        "a second read moves nothing"
+    );
+    assert_eq!(gateways.sweep(retaken + GRACE - MS), 0);
+    assert_eq!(gateways.sweep(retaken + GRACE), 1);
+    assert!(gateways.seen(retaken + GRACE).is_empty());
+}
+
+/// The hold of the table's lock by an operator's snapshot, counted: one
+/// read of every row ([`Gateways::seen`]). The table holds 64, 1,024 and
+/// 4,096 gateways, with names and zones of a usual length and at their
+/// longest. Each shape runs back to back, and then with a walk over
+/// 256 MiB ahead of each read. The walk puts the table out of the caches,
+/// as a session's last touch a while ago leaves it.
+///
+/// Then the first read behind a take is counted, at the ceiling with every
+/// gateway gone: the take's rule starts each period again in that hold.
+#[test]
+#[ignore = "a measurement for the Numbers table, run by name"]
+fn the_hold_of_the_tables_lock_by_a_snapshot_measured() {
+    use std::io::Write as _;
+
+    const PASSES: usize = 25;
+    let mut out = std::io::stdout();
+    let ballast = vec![1_u8; 256 << 20];
+    for (label, name, zone) in [("usual", 32, 16), ("longest", 253, 256)] {
+        for held in [64_u64, 1_024, 4_096] {
+            let (_elector, _store, gateways, t0) = ceiled(GRACE, 4_096);
+            let zone = "z".repeat(zone);
+            let seats: Vec<_> = (0..held)
+                .map(|n| {
+                    let seat =
+                        gateways.welcome(GatewayId(n + 1), &format!("{n:0>name$}"), TERM, t0);
+                    let seat = seat.expect("under the table's ceiling");
+                    seat.said(3, &zone);
+                    seat
+                })
+                .collect();
+            for walked in [false, true] {
+                let mut holds: Vec<Duration> = (0..PASSES)
+                    .map(|_| {
+                        if walked {
+                            let lines = ballast.iter().step_by(64);
+                            let sum: u64 = lines.map(|byte| u64::from(*byte)).sum();
+                            std::hint::black_box(sum);
+                        }
+                        let since = Instant::now();
+                        let seen = gateways.seen(t0);
+                        let hold = since.elapsed();
+                        assert_eq!(seen.len(), seats.len());
+                        hold
+                    })
+                    .collect();
+                holds.sort_unstable();
+                let (median, longest) = (holds[PASSES / 2], holds[PASSES - 1]);
+                let caches = if walked { "out of" } else { "in" };
+                writeln!(
+                    out,
+                    "{held} gateways, {label} names, {caches} the caches: median {} us, longest {} us",
+                    median.as_micros(),
+                    longest.as_micros()
+                )
+                .expect("stdout");
+            }
+        }
+    }
+    // The first read behind a take, the table at its ceiling and every
+    // gateway gone: the take's rule starts each period again in the hold.
+    for (label, name, zone) in [("usual", 32, 16), ("longest", 253, 256)] {
+        let (mut elector, _store, gateways, t0) = ceiled(GRACE, 4_096);
+        let zone = "z".repeat(zone);
+        for n in 0..4_096_u64 {
+            let seat = gateways.welcome(GatewayId(n + 1), &format!("{n:0>name$}"), TERM, t0);
+            let seat = seat.expect("under the table's ceiling");
+            seat.said(3, &zone);
+            seat.end(t0);
+        }
+        let mut takes = 0_u32;
+        for walked in [false, true] {
+            let mut holds: Vec<Duration> = (0..PASSES)
+                .map(|_| {
+                    takes += 1;
+                    let now = t0 + takes * 3 * GRACE;
+                    assert!(elector.release().expect("the release"));
+                    let taken = elector.tick(now).expect("the take");
+                    assert!(matches!(taken, TickOutcome::Acquired { .. }), "{taken:?}");
+                    if walked {
+                        let lines = ballast.iter().step_by(64);
+                        let sum: u64 = lines.map(|byte| u64::from(*byte)).sum();
+                        std::hint::black_box(sum);
+                    }
+                    let since = Instant::now();
+                    let seen = gateways.seen(now);
+                    let hold = since.elapsed();
+                    assert_eq!(seen.len(), 4_096);
+                    hold
+                })
+                .collect();
+            holds.sort_unstable();
+            let (median, longest) = (holds[PASSES / 2], holds[PASSES - 1]);
+            let caches = if walked { "out of" } else { "in" };
+            writeln!(
+                out,
+                "4096 gateways gone, {label} names, the first read behind a take, {caches} the caches: median {} us, longest {} us",
+                median.as_micros(),
+                longest.as_micros()
+            )
+            .expect("stdout");
+        }
+    }
 }

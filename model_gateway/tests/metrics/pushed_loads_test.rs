@@ -1,5 +1,5 @@
 //! A fleet of eight realistic mock gRPC workers reporting loads the way the
-//! vLLM servicer does (no queued token-work): with load polling held off,
+//! vLLM servicer does: with load polling held off,
 //! their loads still reach the gateway through the KV-event streams, as the
 //! `EngineLoad` record on every batch and as `load_only` heartbeats while
 //! the engines are idle, and land in the same `smg_engine_*` gauges a poll

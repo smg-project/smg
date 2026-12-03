@@ -12,6 +12,12 @@
 //! retry stays on its wire by its demand alone, and its list is handed
 //! whole, whatever wires its workers dial.
 //!
+//! A request may state a rule of its host for a worker beside its demands
+//! ([`Bed::answer_by_rule`]): what the engine keeps no fact for. It goes
+//! through the engine's one call for a host in process
+//! ([`InProcess::place`]), which asks the rule of the workers it would
+//! send to, on a bed whose engine stands ([`Bed::standing`]).
+//!
 //! A refusal replays by its status and its code. The crate sheds under a
 //! reason and a stage's name, and the gateway keeps its own words for each:
 //! a sheet's module holds that table ([`pool_refusal`] where no demand of
@@ -24,9 +30,9 @@ use serde::{de::DeserializeOwned, Deserialize};
 use smg_grand_central::{
     document::{AppliedSpec, BindingSpec, OverloadSpec, PolicySpec},
     engine::{
-        Constraints, Decision, DecisionEngine, DemandFacts, FixedFacts, InProcess, LentList,
-        ListCell, Request, RequestFacts, RequestMaker, ShedReason, WireModes, WorkerId,
-        WorkerLists,
+        Constraints, Decides, Decision, DemandFacts, Demands, FixedFacts, InProcess, LendsLists,
+        LentList, ListCell, PlaceRequest, Request, RequestFacts, RequestMaker, ShedReason,
+        Unplaced, WireModes, WorkerId, WorkerLists,
     },
     store::GatewayId,
 };
@@ -138,11 +144,29 @@ pub struct Pooled {
     pub facts: DemandFacts,
 }
 
+/// A bed's engine. A bed that only decides owns it. The engine's one call
+/// for a host borrows it for the life of the process, as a host's stands:
+/// the bed of a row placed through that call keeps one that is never
+/// dropped.
+enum Kept {
+    Own(Box<InProcess>),
+    Standing(&'static InProcess),
+}
+
+impl Kept {
+    fn get(&self) -> &InProcess {
+        match self {
+            Self::Own(engine) => engine,
+            Self::Standing(engine) => engine,
+        }
+    }
+}
+
 /// A row's pool: the engine, the row's one list, what its workers state
 /// beside their objects and the cell kept beside the list, as a host of
 /// this engine keeps the three.
 pub struct Bed {
-    engine: InProcess,
+    engine: Kept,
     list: Arc<[Arc<dyn Worker>]>,
     facts: Vec<FixedFacts>,
     cell: ListCell,
@@ -164,7 +188,9 @@ impl RequestMaker for Asked<'_> {
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         self.request
     }
+}
 
+impl LendsLists for Asked<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         WorkerLists::Single(self.lent)
     }
@@ -222,19 +248,29 @@ impl Bed {
     /// worker where `shed`; or the validator's words when this crate does
     /// not build the row's form.
     pub fn new(shed: bool, workers: &[Pooled]) -> Result<Self, String> {
+        Self::made(shed, workers, false)
+    }
+
+    /// [`Self::new`], with an engine that stands: the bed of a row that
+    /// places a request by its host's rule ([`Self::answer_by_rule`]).
+    pub fn standing(shed: bool, workers: &[Pooled]) -> Result<Self, String> {
+        Self::made(shed, workers, true)
+    }
+
+    fn made(shed: bool, workers: &[Pooled], standing: bool) -> Result<Self, String> {
         let mut document = PolicySpec::preset("round_robin").map_err(|err| err.to_string())?;
         document.generation = 1;
         let profile = document.profiles.keys().next().cloned();
-        document.bindings = vec![BindingSpec {
-            profile: Some(profile.ok_or("the preset's profile")?),
-            overload: Some(OverloadSpec {
-                shed_when_all_vetoed: shed,
-                ..OverloadSpec::default()
-            }),
-            ..BindingSpec::default()
-        }];
+        let mut binding = BindingSpec::default();
+        binding.profile = Some(profile.ok_or("the preset's profile")?);
+        binding.overload = Some({
+            let mut overload = OverloadSpec::default();
+            overload.shed_when_all_vetoed = shed;
+            overload
+        });
+        document.bindings = vec![binding];
         let applied = AppliedSpec::validate(&document).map_err(|err| err.to_string())?;
-        let engine = InProcess::new(applied);
+        let engine = Box::new(InProcess::new(applied));
         let objects: Result<Vec<_>, String> = (0..)
             .zip(workers)
             .map(|(place, worker)| object(place, worker))
@@ -251,7 +287,13 @@ impl Bed {
         };
         let facts = workers.iter().zip(list.iter()).map(stated).collect();
         Ok(Self {
-            engine,
+            // The bed is whole here: one that failed to build dropped its
+            // engine.
+            engine: if standing {
+                Kept::Standing(Box::leak(engine))
+            } else {
+                Kept::Own(engine)
+            },
             list,
             facts,
             cell: ListCell::default(),
@@ -260,18 +302,11 @@ impl Bed {
         })
     }
 
-    /// The answer to one request under `constraints`: the workers its
-    /// decisions named, or the refusal of a request no decision placed, in
-    /// the words `refusal` keeps for a shed's reason and stage.
-    pub fn answer(
-        &mut self,
-        mut constraints: Constraints<'_>,
-        refusal: impl Fn(ShedReason, &str) -> Refusal,
-    ) -> Result<Answer, String> {
-        // A host of this engine holds a retry to its wire by its demand
-        // alone, the number of its runtime on that wire, and states no wire
-        // modes for a list it dials whole. A retry states the two together:
-        // one without the other has no number here.
+    /// `constraints` as a host of this engine states them. It holds a retry
+    /// to its wire by its demand alone, the number of its runtime on that
+    /// wire, and states no wire modes for a list it dials whole. A retry
+    /// states the two together: one without the other has no number here.
+    fn stated(mut constraints: Constraints<'_>) -> Result<Constraints<'_>, String> {
         match (
             constraints.demands.runtime,
             constraints.wire_modes.is_empty(),
@@ -285,29 +320,42 @@ impl Bed {
                 constraints.wire_modes = WireModes::NONE;
             }
         }
+        Ok(constraints)
+    }
+
+    /// The answer to one request under `constraints`: the workers its
+    /// decisions named, or the refusal of a request no decision placed, in
+    /// the words `refusal` keeps for a shed's reason and stage.
+    pub fn answer(
+        &mut self,
+        constraints: Constraints<'_>,
+        refusal: impl Fn(ShedReason, &str) -> Refusal,
+    ) -> Result<Answer, String> {
+        let constraints = Self::stated(constraints)?;
         let mut placed = BTreeSet::new();
         for _ in 0..ROUNDS * self.list.len().max(1) {
             self.seed += 1;
             let id = self.seed.to_le_bytes();
             let asked = Asked {
-                request: Request {
-                    id: &id,
-                    facts: {
+                request: {
+                    let mut request = Request::of(&id, {
                         let mut facts = RequestFacts::default();
                         facts.model = MODEL;
                         facts.seed = self.seed;
                         facts
-                    },
-                    constraints,
+                    });
+                    request.constraints = constraints;
+                    request
                 },
-                lent: LentList {
-                    workers: &self.list,
-                    cell: &self.cell,
-                    facts: Some(&self.facts),
+                lent: {
+                    let mut lent = LentList::of(&self.list, &self.cell);
+                    lent.facts = Some(&self.facts);
+                    lent
                 },
             };
             // A maker that says no request plain is answered whole.
-            let decided = self.engine.decide_under(GatewayId::LOCAL, &asked, self.now);
+            let engine = self.engine.get();
+            let decided = engine.decide_under(GatewayId::LOCAL, &asked, self.now);
             let decided = decided.map_err(|refused| format!("no decision: {refused:?}"))?;
             let (decided, _) = decided.whole().ok_or("a place alone")?;
             match decided.decision {
@@ -332,6 +380,86 @@ impl Bed {
                     ));
                 }
                 Decision::Queue(_) => return Err("a queue ticket".to_string()),
+            }
+        }
+        Ok(Answer::Placed(placed))
+    }
+
+    /// The answer to one request whose host keeps a rule of its own for a
+    /// worker beside `demands`, a retry on the wire `wires` names: `takes`
+    /// says of each worker, by its place in the row's list, whether that
+    /// rule takes it. The engine keeps no fact for such a rule. A host
+    /// states it with the request, through the engine's one call for a host
+    /// in process ([`InProcess::place`]). The bed's picker takes turns, so
+    /// the call asks the rule of every worker of the list ahead of its
+    /// first decision. It sheds the request under the rule's name where
+    /// the rule takes nobody, and decides among the workers the rule takes
+    /// otherwise.
+    ///
+    /// A host's rule is its whole test of a worker for the request, so the
+    /// rule stated here takes a worker that `takes` names and that meets
+    /// `demands`. `takes` holds one answer for each worker of the list, in
+    /// the list's order, and a rule of another length is refused. The
+    /// engine is stated the demands too: a request they leave nobody is
+    /// refused by its decision, under the demand's own name, whatever the
+    /// rule said of the list.
+    ///
+    /// The answer has the shape of [`Self::answer`]'s, over as many
+    /// placements: the set of the workers they named, and not how often
+    /// each was. A refusal is the engine's own shed. A decision that sheds
+    /// for its workers' state names that state, where the gateway judges
+    /// the hints ahead of a worker's state and words the miss itself. So a
+    /// request by rule replays over workers that are ready and under their
+    /// thresholds: the pools of the rows that record one.
+    pub fn answer_by_rule(
+        &self,
+        demands: Demands,
+        wires: WireModes,
+        takes: &[bool],
+        refusal: impl Fn(ShedReason, &str) -> Refusal,
+    ) -> Result<Answer, String> {
+        let Kept::Standing(engine) = self.engine else {
+            return Err("a request by rule on a bed whose engine does not stand".to_string());
+        };
+        if takes.len() != self.list.len() {
+            return Err(format!(
+                "a rule of length {} on a list of length {}",
+                takes.len(),
+                self.list.len()
+            ));
+        }
+        let mut constraints = Constraints::default();
+        constraints.wire_modes = wires;
+        constraints.demands = demands;
+        let demands = Self::stated(constraints)?.demands;
+        let rule = |worker: &dyn Worker| {
+            let place = self.list.iter().position(|own| own.url() == worker.url());
+            place.is_some_and(|place| {
+                let facts = &self.facts[place];
+                takes[place] && demands.met_by(facts.vision, facts.demands)
+            })
+        };
+        let mut placed = BTreeSet::new();
+        for _ in 0..ROUNDS * self.list.len().max(1) {
+            let mut lent = LentList::of(&self.list, &self.cell);
+            lent.facts = Some(&self.facts);
+            let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            request.demands = demands;
+            request.admits = Some(&rule);
+            // A placement is let go unsent: the next one meets the list as
+            // the row states it.
+            match engine.place(&request) {
+                Ok(placement) => {
+                    let named = |own: &Arc<dyn Worker>| Arc::ptr_eq(own, &placement.worker);
+                    let place = self.list.iter().position(named);
+                    placed.insert(place.ok_or("a worker of no place")?);
+                }
+                Err(Unplaced::Shed {
+                    reason, emptied_by, ..
+                }) if placed.is_empty() => {
+                    return Ok(Answer::Refused(refusal(reason, emptied_by)));
+                }
+                Err(unplaced) => return Err(format!("no worker: {unplaced:?}")),
             }
         }
         Ok(Answer::Placed(placed))

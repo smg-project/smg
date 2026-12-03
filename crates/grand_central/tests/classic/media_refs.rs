@@ -4,14 +4,20 @@
 //! plan, or both, a retry on its wire among them. A row holds the gateway's
 //! answer to each request: the workers it may be placed on, or its refusal.
 //!
-//! The rows replay on the hard demands' bed ([`Bed`]). A worker states the
-//! three facts its row records: whether it takes images, which is its own
-//! vision bit, whether it processes media by reference, and whether by the
-//! gateway's own pipeline.
+//! The rows replay on the hard demands' bed ([`Bed`]). A worker states
+//! three of the facts its row records: whether it takes images, which is
+//! its own vision bit, whether it processes media by reference, and whether
+//! by the gateway's own pipeline.
 //! The labels a row also records are the gateway's source of those facts,
 //! and the replay reads none. A request states its media as hard demands
 //! ([`Demands`]): `any` worker that processes references, `only` one that
 //! runs the gateway's pipeline, or `never` one.
+//!
+//! The engine keeps no demand for the per-item hints a request's
+//! references may carry. The gateway holds such a request to the workers
+//! that apply hints by its route's own rule for a worker. The replay states
+//! that rule ([`Bed::answer_by_rule`]) over the fourth fact a row records:
+//! whether a worker applies hints.
 //!
 //! A refusal replays in the gateway's words ([`refusal`]): each media
 //! demand that leaves a pool nobody has words of its own.
@@ -34,6 +40,8 @@ struct Worker {
     state: State,
     processes_references: bool,
     gateway_pipeline: bool,
+    /// Whether it applies the per-item hints a request's references carry.
+    applies_hints: bool,
     vision: bool,
 }
 
@@ -52,6 +60,9 @@ struct Asked {
     wire: Option<Wire>,
     /// Absent where the request carries no media by reference.
     references: Option<Pin>,
+    /// Whether its references carry per-item hints.
+    #[serde(default)]
+    hints: bool,
     /// Whether the request carries pixel media: it needs vision.
     #[serde(default)]
     pixels: bool,
@@ -73,7 +84,9 @@ impl Asked {
 /// references: none is capable. Workers that do, all on the other side of
 /// the pin: a plan that takes only the gateway's pipeline finds the model
 /// unsupported there, and one that never takes it finds the input
-/// unsupported. Any other shed is the pool's ([`pool_refusal`]).
+/// unsupported. A shed under the host's rule (`admits`) is a hinted
+/// request's: workers meet its demands and none of them applies hints. Any
+/// other shed is the pool's ([`pool_refusal`]).
 fn refusal(demands: Demands, reason: ShedReason, emptied_by: &str) -> Refusal {
     match (emptied_by, demands.references) {
         ("vision", _) | ("pipeline", References::Worker) => {
@@ -81,6 +94,7 @@ fn refusal(demands: Demands, reason: ShedReason, emptied_by: &str) -> Refusal {
         }
         ("references", _) => Refusal::of(503, "no_media_ref_capable_worker"),
         ("pipeline", _) => Refusal::of(400, "multimodal_worker_processing_unsupported_model"),
+        ("admits", _) => Refusal::of(400, "multimodal_hint_unsupported_in_worker_mode"),
         _ => pool_refusal(reason, emptied_by),
     }
 }
@@ -121,21 +135,30 @@ impl Replayed for Row {
                 },
             });
         }
-        let mut bed = Bed::new(self.shed, &pooled)?;
+        // A hinted request is placed by rule, through the call that borrows
+        // its engine for the life of the process.
+        let mut bed = if self.requests.iter().any(|asked| asked.hints) {
+            Bed::standing(self.shed, &pooled)?
+        } else {
+            Bed::new(self.shed, &pooled)?
+        };
+        let applies: Vec<bool> = self.workers.iter().map(|w| w.applies_hints).collect();
         let mut answers = Vec::with_capacity(self.requests.len());
         for asked in &self.requests {
             let (wire_modes, runtime) = runtimes.stays_on(asked.wire.as_ref())?;
-            let demands = Demands {
-                runtime,
-                vision: asked.pixels,
-                references: asked.references(),
-                ..Demands::default()
-            };
+            let mut demands = Demands::default();
+            demands.runtime = runtime;
+            demands.vision = asked.pixels;
+            demands.references = asked.references();
             let mut constraints = Constraints::default();
             constraints.wire_modes = wire_modes;
             constraints.demands = demands;
             let words = |reason, emptied_by: &str| refusal(demands, reason, emptied_by);
-            answers.push(bed.answer(constraints, words)?);
+            answers.push(if asked.hints {
+                bed.answer_by_rule(demands, wire_modes, &applies, words)?
+            } else {
+                bed.answer(constraints, words)?
+            });
         }
         Ok(answers)
     }
@@ -150,21 +173,21 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
 /// replaced by a token: the replay compares the spellings for equality and
 /// reads none, and the tokens keep the spellings' order.
 pub const INLINE: &str = r#"{
-  "recorded_from": "a4935a5acd15151641b1988e234016a95fd172da",
+  "recorded_from": "4b858cc724bf9ded3b911a4b39c83db0229b78ec",
   "policy": "media-refs",
   "rows": [
     {
       "name": "references-go-to-the-workers-that-process-them",
       "shed": false,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "vision": true},
-        {"runtime": "sigma", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "vision": true},
-        {"runtime": "sigma", "transport": "grpc", "state": "free", "mm_processor": "engine", "processes_references": false, "gateway_pipeline": false, "vision": true},
-        {"runtime": "sigma", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true},
-        {"runtime": "tau", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": false, "gateway_pipeline": false, "vision": true},
-        {"runtime": "zeta", "transport": "zmq", "state": "free", "mm_processor": "smg", "processes_references": false, "gateway_pipeline": false, "vision": true}
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "sigma", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "sigma", "transport": "grpc", "state": "free", "mm_processor": "engine", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "sigma", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "tau", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "zmq", "state": "free", "mm_processor": "smg", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true}
       ],
       "requests": [
         {},
@@ -189,10 +212,10 @@ pub const INLINE: &str = r#"{
       "name": "pixel-media-goes-to-a-worker-with-a-vision-encoder",
       "shed": false,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "supports_vision": "false", "processes_references": false, "gateway_pipeline": false, "vision": false},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "supports_vision": "false", "processes_references": true, "gateway_pipeline": true, "vision": false}
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "supports_vision": "false", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": false},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "supports_vision": "false", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": false}
       ],
       "requests": [
         {"pixels": true},
@@ -211,8 +234,8 @@ pub const INLINE: &str = r#"{
       "name": "no-worker-has-a-vision-encoder",
       "shed": false,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "supports_vision": "false", "processes_references": false, "gateway_pipeline": false, "vision": false},
-        {"runtime": "sigma", "transport": "grpc", "state": "free", "supports_vision": "false", "processes_references": false, "gateway_pipeline": false, "vision": false}
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "supports_vision": "false", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": false},
+        {"runtime": "sigma", "transport": "grpc", "state": "free", "supports_vision": "false", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": false}
       ],
       "requests": [
         {"pixels": true},
@@ -227,9 +250,9 @@ pub const INLINE: &str = r#"{
       "name": "no-worker-processes-references",
       "shed": false,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true},
-        {"runtime": "sigma", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true},
-        {"runtime": "tau", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": false, "gateway_pipeline": false, "vision": true}
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "sigma", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "tau", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true}
       ],
       "requests": [
         {"references": "any"},
@@ -246,8 +269,8 @@ pub const INLINE: &str = r#"{
       "name": "the-workers-that-process-references-stand-on-the-other-side-of-the-pin",
       "shed": false,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true}
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true}
       ],
       "requests": [
         {"references": "only"},
@@ -264,8 +287,8 @@ pub const INLINE: &str = r#"{
       "name": "the-workers-that-process-references-run-the-pipeline-a-plan-pins-away",
       "shed": false,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "vision": true},
-        {"runtime": "sigma", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "vision": true}
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "sigma", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true}
       ],
       "requests": [
         {"references": "never"},
@@ -280,8 +303,8 @@ pub const INLINE: &str = r#"{
       "name": "the-one-worker-that-processes-references-is-down",
       "shed": false,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "down", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true}
+        {"runtime": "zeta", "transport": "grpc", "state": "down", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true}
       ],
       "requests": [
         {"references": "any"},
@@ -296,9 +319,9 @@ pub const INLINE: &str = r#"{
       "name": "the-workers-that-process-references-are-over-their-thresholds",
       "shed": false,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "over", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "over", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true}
+        {"runtime": "zeta", "transport": "grpc", "state": "over", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "over", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true}
       ],
       "requests": [
         {"references": "any"},
@@ -313,9 +336,9 @@ pub const INLINE: &str = r#"{
       "name": "the-workers-that-process-references-are-over-and-shedding-is-on",
       "shed": true,
       "workers": [
-        {"runtime": "zeta", "transport": "grpc", "state": "over", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "over", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "vision": true},
-        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "vision": true}
+        {"runtime": "zeta", "transport": "grpc", "state": "over", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "over", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "processes_references": false, "gateway_pipeline": false, "applies_hints": false, "vision": true}
       ],
       "requests": [
         {"references": "any"},
@@ -337,6 +360,58 @@ pub const INLINE: &str = r#"{
       "answers": [
         {"refused": {"status": 404, "code": "model_not_found", "retry_after": false, "message": "No worker available for model 'm'"}},
         {"refused": {"status": 404, "code": "model_not_found", "retry_after": false, "message": "No worker available for model 'm'"}}
+      ]
+    },
+    {
+      "name": "hinted-references-go-to-the-workers-that-apply-hints",
+      "shed": false,
+      "workers": [
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "mm_item_hints": "true", "processes_references": true, "gateway_pipeline": true, "applies_hints": true, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "engine", "mm_item_hints": "true", "processes_references": true, "gateway_pipeline": false, "applies_hints": true, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "sigma", "transport": "grpc", "state": "free", "mm_processor": "smg", "mm_item_hints": "true", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true}
+      ],
+      "requests": [
+        {"references": "any", "pixels": true},
+        {"references": "any", "hints": true, "pixels": true},
+        {"references": "only", "hints": true, "pixels": true},
+        {"references": "never", "hints": true, "pixels": true},
+        {"wire": {"runtime": "zeta", "transport": "grpc"}, "references": "any", "hints": true, "pixels": true},
+        {"wire": {"runtime": "sigma", "transport": "grpc"}, "references": "any", "hints": true, "pixels": true},
+        {"wire": {"runtime": "sigma", "transport": "grpc"}, "references": "never", "hints": true, "pixels": true}
+      ],
+      "answers": [
+        {"placed": [0, 1, 2, 3, 4]},
+        {"placed": [0, 2]},
+        {"placed": [0]},
+        {"placed": [2]},
+        {"placed": [0, 2]},
+        {"refused": {"status": 400, "code": "multimodal_hint_unsupported_in_worker_mode", "retry_after": false, "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"}},
+        {"refused": {"status": 400, "code": "multimodal_not_supported", "retry_after": false, "message": "the workers processing media references for model m all run the gateway's own pipeline (mm_processor=smg), which takes image and video references, not audio; a worker with --mm-processor inprocess or redis processes audio with the engine's own processor"}}
+      ]
+    },
+    {
+      "name": "no-worker-that-processes-references-applies-hints",
+      "shed": false,
+      "workers": [
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "smg", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true},
+        {"runtime": "zeta", "transport": "grpc", "state": "free", "mm_processor": "engine", "processes_references": true, "gateway_pipeline": false, "applies_hints": false, "vision": true},
+        {"runtime": "sigma", "transport": "grpc", "state": "free", "mm_processor": "smg", "mm_item_hints": "true", "processes_references": true, "gateway_pipeline": true, "applies_hints": false, "vision": true}
+      ],
+      "requests": [
+        {"references": "any", "pixels": true},
+        {"references": "any", "hints": true, "pixels": true},
+        {"references": "only", "hints": true, "pixels": true},
+        {"references": "never", "hints": true, "pixels": true},
+        {"wire": {"runtime": "zeta", "transport": "grpc"}, "references": "any", "hints": true, "pixels": true}
+      ],
+      "answers": [
+        {"placed": [0, 1, 2]},
+        {"refused": {"status": 400, "code": "multimodal_hint_unsupported_in_worker_mode", "retry_after": false, "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"}},
+        {"refused": {"status": 400, "code": "multimodal_hint_unsupported_in_worker_mode", "retry_after": false, "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"}},
+        {"refused": {"status": 400, "code": "multimodal_hint_unsupported_in_worker_mode", "retry_after": false, "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"}},
+        {"refused": {"status": 400, "code": "multimodal_hint_unsupported_in_worker_mode", "retry_after": false, "message": "a worker selection had for this request does not apply per-item media hints (max_long_side_pixel, fps); only a vLLM worker that advertises mm_item_hints (--mm-processor smg on the Rust servicer) takes them"}}
       ]
     }
   ]

@@ -4,22 +4,27 @@
 //! pipeline (`InputMessage`) funnel into the shared processing core; only the
 //! detection and extraction differ, because the input message types differ.
 
-use std::sync::Arc;
+use std::{num::NonZeroU16, sync::Arc};
 
 use llm_multimodal::{ImageDetail, MediaContentPart};
+use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
     chat::{ChatMessage, MessageContent},
     common::ContentPart,
     messages::{ImageBlock, ImageSource, InputContent, InputContentBlock, InputMessage, Role},
 };
+use serde_json::{Map, Value};
 
 use super::plan::MediaPlan;
 use crate::routers::grpc::utils::message_utils::tool_result_image_blocks;
 
-/// Extract media parts from OpenAI chat messages, converting protocol
-/// `ContentPart` to multimodal crate `MediaContentPart`; a part's text (a URL,
-/// a data URL, base64 audio) is shared with the request, not copied.
-fn extract_media_parts(messages: &[ChatMessage]) -> Vec<MediaContentPart> {
+/// Extract media parts from OpenAI chat messages, in the order `messages`
+/// yields them, converting protocol `ContentPart` to multimodal crate
+/// `MediaContentPart`; a part's text (a URL, a data URL, base64 audio) is
+/// shared with the request, not copied.
+fn extract_media_parts<'a>(
+    messages: impl IntoIterator<Item = &'a ChatMessage>,
+) -> Vec<MediaContentPart> {
     let mut parts = Vec::new();
 
     for msg in messages {
@@ -87,9 +92,172 @@ fn extract_media_parts(messages: &[ChatMessage]) -> Vec<MediaContentPart> {
     parts
 }
 
-/// Build the canonical ordered media plan for Chat Completions input.
-pub(crate) fn media_plan_chat(messages: &[ChatMessage]) -> MediaPlan {
-    MediaPlan::new(extract_media_parts(messages))
+/// What a chat request states for sampling its video clips, the rate and then
+/// the count of frames: `fps` (frames per second) and `num_frames` of
+/// `media_io_kwargs.video`, an engine extension carried in the request's
+/// passthrough fields. A rate that is no finite number above zero is no rate
+/// (the plan says which placement reads one outside the range a part's own
+/// rate is held to), and a count that is no whole number from 1 to 65,535 is
+/// no count: the clips are sampled as if that word were absent, and the
+/// request is not refused for it.
+fn request_video_words(other: &Map<String, Value>) -> (Option<f64>, Option<NonZeroU16>) {
+    let Some(video) = other
+        .get("media_io_kwargs")
+        .and_then(|words| words.get("video"))
+    else {
+        return (None, None);
+    };
+    (
+        video
+            .get("fps")
+            .and_then(Value::as_f64)
+            .filter(|fps| fps.is_finite() && *fps > 0.0),
+        video
+            .get("num_frames")
+            .and_then(Value::as_u64)
+            .and_then(|count| NonZeroU16::new(u16::try_from(count).ok()?)),
+    )
+}
+
+/// The long-side caps a chat request states for its image and video parts
+/// that name none (the image cap, then the clip cap): the `detail` and
+/// `max_long_side_pixel` words of `mm_processor_kwargs`, an engine extension
+/// carried in the request's passthrough fields, read by the rule of the
+/// family those words belong to
+/// ([`llm_multimodal::minimax_resize::request_long_sides`]). A word of
+/// another type than the engine's processor takes is no cap for either
+/// modality, and a modality whose own scope the request also states
+/// (`images_kwargs`, `videos_kwargs`) keeps its sizes: the parts are sized as
+/// if the key were absent, and the request is not refused for it.
+fn request_long_sides(other: &Map<String, Value>) -> (Option<u32>, Option<u32>) {
+    let Some(words) = other.get("mm_processor_kwargs").and_then(Value::as_object) else {
+        return (None, None);
+    };
+    let detail = match words.get("detail") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(detail)) => Some(detail.as_str()),
+        Some(_) => return (None, None),
+    };
+    let cap = match words.get("max_long_side_pixel") {
+        None | Some(Value::Null) => None,
+        Some(cap) => match cap.as_u64().and_then(|cap| u32::try_from(cap).ok()) {
+            Some(cap) => Some(cap),
+            None => return (None, None),
+        },
+    };
+    let (image, video) = llm_multimodal::minimax_resize::request_long_sides(detail, cap);
+    (
+        image.filter(|_| !words.contains_key("images_kwargs")),
+        video.filter(|_| !words.contains_key("videos_kwargs")),
+    )
+}
+
+/// Build the canonical ordered media plan for Chat Completions input, from
+/// the request's messages and its passthrough fields: a plan that holds a
+/// video part carries the rate and the count of frames the request states
+/// for its clips ([`request_video_words`]), a plan that holds an image or a
+/// video part the long-side caps it states for them
+/// ([`request_long_sides`]), and no other plan reads either key. The media
+/// stand in request order; [`media_plan_chat_as_rendered`] lists them as the
+/// prompt holds them.
+pub(crate) fn media_plan_chat(messages: &[ChatMessage], other: &Map<String, Value>) -> MediaPlan {
+    plan_of_parts(extract_media_parts(messages), other)
+}
+
+/// The plan of a chat request over its media `parts`, as both doors build it:
+/// each carries the rate, the count of frames and the long-side caps the
+/// request states.
+fn plan_of_parts(parts: Vec<MediaContentPart>, other: &Map<String, Value>) -> MediaPlan {
+    MediaPlan::new(parts)
+        .with_request_words(|| request_video_words(other), || request_long_sides(other))
+}
+
+/// A message's role as its JSON form names it, which is the name a chat
+/// template's renderer reads.
+fn role(message: &ChatMessage) -> &'static str {
+    match message {
+        ChatMessage::System { .. } => "system",
+        ChatMessage::User { .. } => "user",
+        ChatMessage::Assistant { .. } => "assistant",
+        ChatMessage::Tool { .. } => "tool",
+        ChatMessage::Function { .. } => "function",
+        ChatMessage::Developer { .. } => "developer",
+        ChatMessage::Root { .. } => "root",
+    }
+}
+
+/// [`media_plan_chat`] with the media in the order the prompt `tokenizer`
+/// renders holds them, the order a plan must list them in: the k-th
+/// placeholder of the prompt takes the k-th item of the plan. The order is
+/// read from the role rewrites of the renderer and their merge
+/// ([`media_parts_as_rendered`]), which are what is played: where they move
+/// nothing, and under a renderer that moves messages another way (it is not
+/// played), the media stand in request order. A request without media asks
+/// nothing of the tokenizer, and the plan is built once, over the list that
+/// stands.
+///
+/// `Err` is the refusal of a request with a media part in a message the
+/// rendered prompt leaves out: no prompt holds those media, so no plan lists
+/// them, and the stage answers the sentence before anything of the request
+/// is counted, fetched or sent.
+pub(crate) fn media_plan_chat_as_rendered(
+    messages: &[ChatMessage],
+    other: &Map<String, Value>,
+    tokenizer: &dyn Tokenizer,
+    tools: Option<usize>,
+) -> Result<MediaPlan, String> {
+    let parts = extract_media_parts(messages);
+    let parts = if parts.is_empty() {
+        parts
+    } else {
+        match media_parts_as_rendered(messages, tokenizer, tools) {
+            Some(rendered) => rendered?,
+            None => parts,
+        }
+    };
+    Ok(plan_of_parts(parts, other))
+}
+
+/// The media parts of `messages` in the order the prompt holds them, where
+/// the role rewrites of the renderer and their merge move messages; `None`
+/// where they leave the request order. The tokenizer says which messages'
+/// media the prompt holds and in what order
+/// ([`Tokenizer::rendered_message_order`], by `tools`, how many tools the
+/// request declares), so no rule of a template is kept here; that answer
+/// plays the rewrites and their merge alone, and a renderer that moves messages
+/// another way is not played. A message that answer leaves out reaches the
+/// prompt as text alone (the merge under a parts-list template keeps the
+/// text parts of the messages it merges), so a media part in one is answered
+/// as an `Err` with the sentence of the refusal: no check behind this one
+/// sees it on every road (a road whose workers process the media holds the
+/// prompt to no anchor count).
+fn media_parts_as_rendered(
+    messages: &[ChatMessage],
+    tokenizer: &dyn Tokenizer,
+    tools: Option<usize>,
+) -> Option<Result<Vec<MediaContentPart>, String>> {
+    let roles: Vec<&str> = messages.iter().map(role).collect();
+    let order = tokenizer.rendered_message_order(&roles, tools)?;
+    let mut rendered = vec![false; messages.len()];
+    for &place in &order {
+        if let Some(seen) = rendered.get_mut(place) {
+            *seen = true;
+        }
+    }
+    let left_out_with_media = messages
+        .iter()
+        .zip(&rendered)
+        .find(|&(message, &seen)| !seen && !extract_media_parts([message]).is_empty());
+    if let Some((message, _)) = left_out_with_media {
+        return Some(Err(format!(
+            "Unsupported media part in a {} message for gRPC backends: the model's chat \
+             template renders that message as text alone and carries none of its media",
+            role(message)
+        )));
+    }
+    Some(Ok(extract_media_parts(
+        order.iter().filter_map(|&place| messages.get(place)),
+    )))
 }
 
 /// Parse OpenAI detail string to multimodal ImageDetail enum.
@@ -186,424 +354,5 @@ pub(crate) fn media_plan_messages(messages: &[InputMessage]) -> MediaPlan {
 }
 
 #[cfg(test)]
-mod tests {
-    use llm_multimodal::Modality;
-    use openai_protocol::common::{AudioUrl, ImageUrl, InputAudio, VideoUrl};
-
-    use super::*;
-
-    #[test]
-    fn media_plan_detects_image() {
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![
-                ContentPart::Text {
-                    text: "What is this?".to_string(),
-                },
-                ContentPart::ImageUrl {
-                    image_url: ImageUrl {
-                        url: "https://example.com/cat.jpg".to_string().into(),
-                        detail: None,
-                        max_long_side_pixel: None,
-                    },
-                },
-            ]),
-            name: None,
-        }];
-
-        assert_eq!(media_plan_chat(&messages).modalities(), &[Modality::Image]);
-    }
-
-    #[test]
-    fn media_plan_detects_video() {
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![ContentPart::VideoUrl {
-                video_url: VideoUrl {
-                    url: "https://example.com/clip.mp4".to_string().into(),
-                    fps: None,
-                    max_long_side_pixel: None,
-                },
-            }]),
-            name: None,
-        }];
-
-        assert_eq!(media_plan_chat(&messages).modalities(), &[Modality::Video]);
-    }
-
-    #[test]
-    fn media_plan_detects_audio() {
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![ContentPart::AudioUrl {
-                audio_url: AudioUrl {
-                    url: "https://example.com/clip.wav".to_string().into(),
-                },
-            }]),
-            name: None,
-        }];
-
-        assert_eq!(media_plan_chat(&messages).modalities(), &[Modality::Audio]);
-    }
-
-    #[test]
-    fn media_plan_is_empty_for_string_text() {
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Text("Hello".to_string()),
-            name: None,
-        }];
-
-        assert!(media_plan_chat(&messages).is_empty());
-    }
-
-    #[test]
-    fn media_plan_is_empty_for_text_parts() {
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![ContentPart::Text {
-                text: "Just text".to_string(),
-            }]),
-            name: None,
-        }];
-
-        assert!(media_plan_chat(&messages).is_empty());
-    }
-
-    #[test]
-    fn extracts_image_media_part() {
-        let messages = vec![
-            ChatMessage::System {
-                ext: Default::default(),
-                content: MessageContent::Text("You are helpful".to_string()),
-                name: None,
-            },
-            ChatMessage::User {
-                ext: Default::default(),
-                content: MessageContent::Parts(vec![
-                    ContentPart::Text {
-                        text: "Describe this:".to_string(),
-                    },
-                    ContentPart::ImageUrl {
-                        image_url: ImageUrl {
-                            url: "https://example.com/image.jpg".to_string().into(),
-                            detail: Some("high".to_string()),
-                            max_long_side_pixel: None,
-                        },
-                    },
-                ]),
-                name: None,
-            },
-        ];
-
-        let parts = extract_media_parts(&messages);
-        assert_eq!(parts.len(), 1);
-
-        match &parts[0] {
-            MediaContentPart::ImageUrl { url, detail, .. } => {
-                assert_eq!(url.as_str(), "https://example.com/image.jpg");
-                assert_eq!(*detail, Some(ImageDetail::High));
-            }
-            _ => panic!("Expected ImageUrl part"),
-        }
-    }
-
-    #[test]
-    fn extracts_video_media_part() {
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![ContentPart::VideoUrl {
-                video_url: VideoUrl {
-                    url: "https://example.com/video.mp4".to_string().into(),
-                    fps: None,
-                    max_long_side_pixel: None,
-                },
-            }]),
-            name: None,
-        }];
-
-        let parts = extract_media_parts(&messages);
-        assert_eq!(parts.len(), 1);
-        match &parts[0] {
-            MediaContentPart::VideoUrl { url, .. } => {
-                assert_eq!(url.as_str(), "https://example.com/video.mp4");
-            }
-            _ => panic!("Expected VideoUrl part"),
-        }
-    }
-
-    #[test]
-    fn extracts_audio_url_media_part() {
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![ContentPart::AudioUrl {
-                audio_url: AudioUrl {
-                    url: "https://example.com/audio.wav".to_string().into(),
-                },
-            }]),
-            name: None,
-        }];
-
-        let parts = extract_media_parts(&messages);
-        assert_eq!(parts.len(), 1);
-        match &parts[0] {
-            MediaContentPart::AudioUrl { url, .. } => {
-                assert_eq!(url.as_str(), "https://example.com/audio.wav");
-            }
-            _ => panic!("Expected AudioUrl part"),
-        }
-    }
-
-    #[test]
-    fn extracts_inline_audio_as_a_shared_base64_source() {
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![ContentPart::InputAudio {
-                input_audio: InputAudio {
-                    data: "UklGRg==".to_string().into(),
-                    format: "wav".to_string(),
-                },
-            }]),
-            name: None,
-        }];
-        let request_data = request_text(&messages);
-
-        assert_eq!(media_plan_chat(&messages).modalities(), &[Modality::Audio]);
-
-        let parts = extract_media_parts(&messages);
-        assert_eq!(parts.len(), 1);
-        match &parts[0] {
-            MediaContentPart::AudioBase64 {
-                media_type, data, ..
-            } => {
-                assert_eq!(media_type, "audio/wav");
-                assert_eq!(data.as_str(), "UklGRg==");
-                assert!(
-                    std::ptr::eq(data.as_ptr(), request_data),
-                    "the plan copied the audio text"
-                );
-            }
-            _ => panic!("Expected AudioBase64 part"),
-        }
-    }
-
-    /// The start of the text the first part of the first message carries:
-    /// its url, or its base64 data.
-    fn request_text(messages: &[ChatMessage]) -> *const u8 {
-        let ChatMessage::User {
-            content: MessageContent::Parts(parts),
-            ..
-        } = &messages[0]
-        else {
-            panic!("a user message with parts")
-        };
-        match &parts[0] {
-            ContentPart::ImageUrl { image_url } => image_url.url.as_ptr(),
-            ContentPart::InputAudio { input_audio } => input_audio.data.as_ptr(),
-            _ => panic!("an image or audio part"),
-        }
-    }
-
-    #[test]
-    fn the_plan_shares_the_request_image_text() {
-        let data_url = format!("data:image/png;base64,{}", "A".repeat(4096));
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![ContentPart::ImageUrl {
-                image_url: ImageUrl {
-                    url: data_url.into(),
-                    detail: None,
-                    max_long_side_pixel: None,
-                },
-            }]),
-            name: None,
-        }];
-        let request_url = request_text(&messages);
-
-        let plan = media_plan_chat(&messages);
-        match &plan.parts()[0] {
-            MediaContentPart::ImageUrl { url, .. } => assert!(
-                std::ptr::eq(url.as_ptr(), request_url),
-                "the plan copied the payload"
-            ),
-            _ => panic!("Expected ImageUrl part"),
-        }
-    }
-
-    #[test]
-    fn the_plan_shares_a_messages_base64_image_text() {
-        let payload = "A".repeat(4096);
-        let messages = vec![InputMessage {
-            role: Role::User,
-            content: InputContent::Blocks(vec![InputContentBlock::Image(ImageBlock {
-                source: ImageSource::Base64 {
-                    media_type: "image/png".to_string(),
-                    data: payload.into(),
-                },
-                cache_control: None,
-            })]),
-        }];
-        let InputContent::Blocks(blocks) = &messages[0].content else {
-            panic!("blocks")
-        };
-        let InputContentBlock::Image(ImageBlock {
-            source: ImageSource::Base64 { data, .. },
-            ..
-        }) = &blocks[0]
-        else {
-            panic!("a base64 image block")
-        };
-        let request_data = data.as_ptr();
-
-        let plan = media_plan_messages(&messages);
-        match &plan.parts()[0] {
-            MediaContentPart::ImageBase64 {
-                media_type, data, ..
-            } => {
-                assert_eq!(media_type, "image/png");
-                assert!(
-                    std::ptr::eq(data.as_ptr(), request_data),
-                    "the plan re-encoded the payload"
-                );
-            }
-            _ => panic!("Expected ImageBase64 part"),
-        }
-    }
-
-    #[test]
-    fn test_parse_detail() {
-        assert_eq!(parse_detail("auto"), Some(ImageDetail::Auto));
-        assert_eq!(parse_detail("Auto"), Some(ImageDetail::Auto));
-        assert_eq!(parse_detail("LOW"), Some(ImageDetail::Low));
-        assert_eq!(parse_detail("high"), Some(ImageDetail::High));
-        assert_eq!(parse_detail("unknown"), None);
-    }
-
-    /// A file image makes no media part, as this gateway cannot fetch the
-    /// file: the plan holds the other images only, and the message
-    /// conversion refuses the file image by name.
-    #[test]
-    fn media_plan_messages_leaves_a_file_image_out() {
-        let messages = vec![InputMessage {
-            role: Role::User,
-            content: InputContent::Blocks(vec![
-                InputContentBlock::Image(ImageBlock {
-                    source: ImageSource::File {
-                        file_id: "file_1".to_string(),
-                    },
-                    cache_control: None,
-                }),
-                InputContentBlock::Image(ImageBlock {
-                    source: ImageSource::Url {
-                        url: "https://example.com/chart.png".to_string().into(),
-                    },
-                    cache_control: None,
-                }),
-            ]),
-        }];
-
-        let plan = media_plan_messages(&messages);
-        assert_eq!(plan.count(Modality::Image), 1);
-    }
-
-    #[test]
-    fn media_plan_messages_counts_images_inside_tool_results() {
-        use openai_protocol::messages::{
-            TextBlock, ToolResultBlock, ToolResultContent, ToolResultContentBlock,
-        };
-
-        let image = |data: &str| ImageBlock {
-            source: ImageSource::Base64 {
-                media_type: "image/png".to_string(),
-                data: data.to_string().into(),
-            },
-            cache_control: None,
-        };
-        let messages = vec![InputMessage {
-            role: Role::User,
-            content: InputContent::Blocks(vec![
-                InputContentBlock::ToolResult(ToolResultBlock {
-                    tool_use_id: "tu_1".to_string(),
-                    content: Some(ToolResultContent::Blocks(vec![
-                        ToolResultContentBlock::Text(TextBlock {
-                            text: "screenshot taken".to_string(),
-                            cache_control: None,
-                            citations: None,
-                        }),
-                        ToolResultContentBlock::Image(image("AAAA")),
-                    ])),
-                    is_error: None,
-                    cache_control: None,
-                }),
-                InputContentBlock::Image(image("BBBB")),
-            ]),
-        }];
-
-        let plan = media_plan_messages(&messages);
-        assert_eq!(plan.modalities(), &[Modality::Image]);
-        assert_eq!(plan.count(Modality::Image), 2);
-        // Block order: the tool result's image comes before the top-level one.
-        let payloads: Vec<&str> = plan
-            .parts()
-            .iter()
-            .map(|part| match part {
-                MediaContentPart::ImageBase64 { data, .. } => data.as_str(),
-                _ => panic!("tool result images are base64 image parts"),
-            })
-            .collect();
-        assert_eq!(payloads, ["AAAA", "BBBB"]);
-    }
-
-    #[test]
-    fn media_plan_messages_ignores_text_only_tool_results() {
-        use openai_protocol::messages::{ToolResultBlock, ToolResultContent};
-
-        let messages = vec![InputMessage {
-            role: Role::User,
-            content: InputContent::Blocks(vec![InputContentBlock::ToolResult(ToolResultBlock {
-                tool_use_id: "tu_1".to_string(),
-                content: Some(ToolResultContent::String("4".to_string())),
-                is_error: None,
-                cache_control: None,
-            })]),
-        }];
-
-        assert!(media_plan_messages(&messages).is_empty());
-    }
-
-    #[test]
-    fn a_media_type_with_a_comma_keeps_the_data_url_form() {
-        let messages = vec![InputMessage {
-            role: Role::User,
-            content: InputContent::Blocks(vec![InputContentBlock::Image(ImageBlock {
-                source: ImageSource::Base64 {
-                    media_type: "image/png,x".to_string(),
-                    data: "AAAA".to_string().into(),
-                },
-                cache_control: None,
-            })]),
-        }];
-        match &media_plan_messages(&messages).parts()[0] {
-            MediaContentPart::ImageUrl { url, .. } => {
-                assert_eq!(url.as_str(), "data:image/png,x;base64,AAAA");
-            }
-            _ => panic!("expected the data URL form"),
-        }
-        let messages = vec![ChatMessage::User {
-            ext: Default::default(),
-            content: MessageContent::Parts(vec![ContentPart::InputAudio {
-                input_audio: InputAudio {
-                    data: "UklGRg==".to_string().into(),
-                    format: "wav,x".to_string(),
-                },
-            }]),
-            name: None,
-        }];
-        match &extract_media_parts(&messages)[0] {
-            MediaContentPart::AudioUrl { url, .. } => {
-                assert_eq!(url.as_str(), "data:audio/wav,x;base64,UklGRg==");
-            }
-            _ => panic!("expected the data URL form"),
-        }
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/multimodal/detect/tests.rs"]
+mod tests;

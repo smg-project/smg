@@ -187,10 +187,12 @@ fn an_encode_request_is_placed_on_the_rules_prefill_though_an_earlier_attempt_tr
 
 /// An encode request whose rule takes no worker of one of its pair's lists
 /// is shed with no endpoint under the rule's name, behind one decision
-/// that picked. The rule is asked of that decision's picks, then of every
-/// prefill, then of every decode, ready or not, and no second decision is
-/// made. Behind a first decision that sheds the request as saturated, that
-/// shed stands in two cases ([`rows`](super::rows)).
+/// that picked, as its pair's request is. The rule is asked of that
+/// decision's picks, then of every prefill, then of every decode, ready
+/// or not. One decision more is held to the rule's prefills, with no
+/// decode lent: it picks nobody, and its shed leaves that answer. Behind
+/// a first decision that sheds the request as saturated, that shed stands
+/// in two cases ([`rows`](super::rows)).
 ///
 /// The classic router answers such a request that it has no worker: its
 /// pass finds nobody open on a side none of whose workers the filter takes
@@ -304,10 +306,10 @@ fn a_rules_prefill_that_hands_to_no_encoder_sheds_an_encode_request_by_its_decis
 }
 
 /// An encode request held to the rule's workers answers the word its
-/// caller waits on where each prefill the rule takes is at the caller's
-/// admission limit beside an open partner, as one over whole lists does.
-/// The decision that names a prefill with room is given up first, and
-/// nothing is issued for the one that sheds.
+/// caller waits on where each prefill the rule takes stands but for the
+/// caller's admission limit beside an open partner, as one over whole
+/// lists does. The decision that names a prefill with room is given up
+/// first, and nothing is issued for the one that sheds.
 ///
 /// The classic router asks a prefill's limit of the open prefills the
 /// filter takes, and answers that they are at capacity
@@ -335,6 +337,65 @@ fn a_held_encode_request_whose_prefills_are_at_their_limit_answers_the_word_its_
         given_up(refused, decode),
         "one decision issued"
     );
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// An encode request asks its route's rule before it waits for a prefill's
+/// room, as its pair does. Its one prefill stands at the caller's
+/// admission limit beside an open decode, and the rule refuses that
+/// prefill. The rule is asked of the prefill, and the request is shed with
+/// no endpoint under the rule's name, at once. So it is with no item,
+/// where the request is its pair's alone, and with an item, where the
+/// encode pass is laid.
+///
+/// The classic router asks the filter where it counts a prefill, ahead of
+/// the prefills' limit, for either request
+/// (`model_gateway/src/routers/common/placement.rs:3469-3472`,
+/// `:3522-3540` and `:3597-3607` on main `9db3fdac9`).
+#[test]
+fn an_encode_request_asks_its_rule_ahead_of_the_wait() {
+    let (engine, heard) = hearing(fewest(DecodePick::default()));
+    let three = Three::of([1, 1, 1], |_, _| false);
+    // The one prefill is at its limit.
+    let gates = Capacity(|_| false);
+    let whole = three.lists((&[PLAIN], &[1]));
+    let lists = EncodeLists {
+        pair: PairLists {
+            admission: &gates,
+            ..whole.pair
+        },
+        ..whole
+    };
+    let refused = three.id(0, 0);
+    let asks = Cell::new(0_u32);
+    let admits = |worker: &dyn Worker| {
+        asks.set(asks.get() + 1);
+        worker_id(worker) != refused
+    };
+    let answered = |items: EncodeItems<'_>| {
+        asks.set(0);
+        let request = PlaceRequest {
+            admits: Some(&admits),
+            ..asking(lists, items)
+        };
+        (engine.place(&request).err(), asks.get())
+    };
+    let ruled_out = || {
+        Some(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            emptied_by: "admits",
+            retry_after_secs: 1,
+            side: None,
+        })
+    };
+    let no_item = EncodeItems::default();
+    assert_eq!(answered(no_item), (ruled_out(), 1), "its pair's alone");
+    let one_item = EncodeItems {
+        keys: &KEYS,
+        ..EncodeItems::default()
+    };
+    assert_eq!(answered(one_item), (ruled_out(), 1), "the pass is laid");
+    assert!(heard.lock().is_empty(), "nothing issued");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
@@ -506,20 +567,20 @@ fn an_encoder_that_cannot_be_sent_to_holds_the_pair_to_the_rules_workers_too() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode request whose first decision sheds it as saturated has its
-/// rule asked of the pair's two lists too. The decode the rule takes is
-/// over its thresholds, and an idle decode stands that the rule refuses
-/// and that no prefill pairs with: no decision names it, and it keeps the
-/// decode list from being wholly over its thresholds, so the first
-/// decision sheds the request. Held to the rule's workers, the second
-/// decision judges the overload over that decode alone, and the binding
-/// falls back to it.
+/// An encode request whose first decision sheds it has its rule asked of
+/// the pair's two lists too, as its pair's request has. The decode the
+/// rule takes is over its thresholds, and an idle decode stands that the
+/// rule refuses and that no prefill pairs with: no decision names it, and
+/// it keeps the decode list from being wholly over its thresholds, so the
+/// first decision sheds the request with no endpoint. Held to the rule's
+/// workers, the second decision judges the overload over that decode
+/// alone, and the binding falls back to it.
 ///
 /// The classic router lifts the thresholds of a pool where no worker the
 /// filter takes is under them (`placement.rs:2837-2839`, `:2859`,
 /// `:3093-3096` on main `bd55beae5`).
 #[test]
-fn an_encode_request_shed_as_saturated_is_decided_again_among_the_rules_workers() {
+fn an_encode_request_shed_by_its_first_decision_is_decided_again_among_the_rules_workers() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
     let mut three = Three::of([1, 2, 1], |_, _| false);
     // The prefill pairs with the first decode alone.
@@ -536,13 +597,14 @@ fn an_encode_request_shed_as_saturated_is_decided_again_among_the_rules_workers(
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode request that states no rule keeps the saturated shed of its
-/// first decision: no rule narrows the lists that decision judged, and its
-/// shed is the call's answer. A call that decided on would end with no
-/// worker behind its third decision: a shed issues nothing, so the answer
-/// alone tells the two apart.
+/// An encode request that states no rule keeps the shed of its first
+/// decision, as its pair's request does: no rule narrows the lists that
+/// decision judged, and the call decides no more. The idle decode no
+/// prefill pairs with keeps the decode list from being wholly over its
+/// thresholds: the request has no endpoint, and the shed names
+/// `partnered`.
 #[test]
-fn an_encode_request_shed_as_saturated_under_no_rule_keeps_its_shed() {
+fn an_encode_request_shed_under_no_rule_keeps_its_shed() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
     let mut three = Three::of([1, 2, 1], |_, _| false);
     // The prefill pairs with the first decode alone.
@@ -560,22 +622,22 @@ fn an_encode_request_shed_as_saturated_under_no_rule_keeps_its_shed() {
     else {
         panic!("a shed: {answer:?}");
     };
-    assert_eq!(
-        (reason, emptied_by),
-        (ShedReason::Saturated, "not-overloaded")
-    );
+    assert_eq!((reason, emptied_by), (ShedReason::NoEndpoints, "partnered"));
     assert!(heard.lock().is_empty(), "no decision issued");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// An encode request shed as saturated by its first decision, whose rule
-/// takes no worker of one list, is shed with no endpoint under the rule's
-/// name. The rule is asked of the prefill and then of the two decodes, it
-/// takes neither decode, and no second decision is made. The saturated
-/// shed does not stand here. The binding steers, and an idle decode that
-/// pairs with no prefill keeps the decode list from being wholly over its
-/// thresholds: the decision says no list of its shed. Where it says one,
-/// the shed stands where the rule's prefills let it
+/// An encode request shed with no endpoint by its first decision, whose
+/// rule takes no worker of one list, keeps that decision's shed, as its
+/// pair's request does. The rule is asked of the prefill and then of the
+/// two decodes, and it takes neither decode. One decision more is held to
+/// the rule's prefill, with no decode lent: it picks nobody, and its shed
+/// leaves that answer. An idle decode that pairs with no prefill keeps
+/// the decode list from being wholly over its thresholds: the first
+/// decision sheds the request with no endpoint under `partnered`, and
+/// that shed is the call's answer, with no side: the rule narrowed the
+/// lists that decision judged. Where a first decision sheds as saturated,
+/// its shed stands where the rule's prefills let it
 /// ([`rows`](super::rows)).
 ///
 /// The classic router answers such a request that it has no worker: its
@@ -584,8 +646,7 @@ fn an_encode_request_shed_as_saturated_under_no_rule_keeps_its_shed() {
 /// with the filter left out (`admitted_pool`, `:1878-1900`; `failure_from`,
 /// `:1757-1771`): a decode of it is under its thresholds.
 #[test]
-fn an_encode_request_shed_as_saturated_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name()
-{
+fn an_encode_request_shed_with_no_endpoint_whose_rule_takes_no_worker_of_a_list_keeps_its_shed() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
     let mut three = Three::of([1, 2, 1], |_, _| false);
     // The prefill pairs with the first decode alone.
@@ -601,7 +662,7 @@ fn an_encode_request_shed_as_saturated_whose_rule_takes_no_worker_of_a_list_is_s
     let request = ruled(three.lists((&[PLAIN], &[1])), &admits);
     let shed = Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
-        emptied_by: "admits",
+        emptied_by: "partnered",
         retry_after_secs: 1,
         side: None,
     };
@@ -796,5 +857,47 @@ fn an_encoders_shed_is_told_from_a_pairs_under_one_profile_for_both_sides() {
     assert_eq!(three.places(&placement), (0, 0, vec![0]));
     assert!(calls.get() >= 3, "the two lists are asked: {}", calls.get());
     drop(placement);
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+}
+
+/// The decision more behind a rule that takes a prefill and no decode
+/// answers the call by a shed as saturated over the rule's prefills alone
+/// ([`pair::again`](super::super::super::pair::again)). An encode
+/// request's decision judges its encoders first. Here the rule takes the
+/// one prefill and, asked of the one decode, puts the one encoder over
+/// its thresholds and refuses the decode, under a binding that sheds. The
+/// decision more then sheds the request as saturated over the encoders,
+/// which is no word of the rule's prefills: the prefill stands under its
+/// thresholds. The call keeps its shed with no endpoint under `admits`.
+#[test]
+fn a_shed_over_the_encoders_behind_the_rule_is_no_word_of_the_rules_prefills() {
+    let mut document = fewest(DecodePick::default());
+    for binding in &mut document.bindings {
+        binding.overload = Some(OverloadSpec {
+            shed_when_all_vetoed: true,
+            ..OverloadSpec::default()
+        });
+    }
+    let (engine, _) = hearing(document);
+    let three = Three::of([1, 1, 1], |_, _| false);
+    let (prefill, decode) = (three.id(0, 0), three.id(1, 0));
+    let marked = Cell::new(false);
+    let admits = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        if id == decode {
+            three.workers[2][0].set_overloaded(true);
+            marked.set(true);
+        }
+        id == prefill
+    };
+    let request = ruled(three.lists((&[PLAIN], &[1])), &admits);
+    let shed = Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "admits",
+        retry_after_secs: 1,
+        side: None,
+    };
+    assert_eq!(engine.place(&request).err(), Some(shed));
+    assert!(marked.get(), "the rule was asked of the decode");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }

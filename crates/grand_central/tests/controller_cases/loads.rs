@@ -1,5 +1,8 @@
 //! The load monitor under a serve: its counts on the admin page, the overload
-//! thresholds a start states, and a document that switches the default off.
+//! thresholds a start states, a document that switches the default off, the
+//! overload word a regime stream tells of a worker the monitor judges, and
+//! that worker's report and health in the operators' snapshot. Beside them,
+//! the prober's count on that page, with a binding's shadow series.
 
 use std::{
     net::SocketAddr,
@@ -9,19 +12,27 @@ use std::{
 use axum::{routing::get, Router};
 use openai_protocol::worker::RuntimeType;
 use smg_grand_central::{
+    document::{AppliedSpec, PolicySpec, ShadowSpec},
     engine::{Role, WireModes, WorkerId},
-    service::controller::{Config, Controller},
-    store::{MemoryStore, Overload, WorkerFacts},
+    service::{
+        controller::{Config, Controller, Scope, State},
+        proto::{
+            grand_central_client::GrandCentralClient, snapshot_request::Slice, HealthFlag,
+            OverloadRegime, RegimeRequest, SnapshotRequest,
+        },
+    },
+    store::{MemoryStore, Overload, Registrant, WorkerFacts},
     worker_host::{Members, Objects},
 };
 use smg_worker::health::overload::OverloadThresholds;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet, time::timeout};
+use tonic::Code;
 
 use crate::{
     config,
     engines::polled_engine,
     net::{http_get, loopback},
-    ready,
+    ready, stating,
 };
 
 /// A metrics body of the first gauge family: three requests running, five
@@ -101,12 +112,11 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
         .await
         .expect("a metrics server");
     let polled = format!("http://{addr}");
-    let controller = Controller::bind(Config {
-        load_poll_interval: Duration::from_secs(1),
-        ..config()
-    })
-    .await
-    .expect("the controller binds");
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
     let admin = controller.addresses().admin;
     let (store, loads) = (controller.store(), controller.loads());
     let holder = controller.workers();
@@ -162,6 +172,78 @@ async fn the_serve_runs_the_load_monitor_and_renders_its_counts() {
     served.expect("a clean stop");
 }
 
+/// The serve joins its prober's count into the admin page. A row with no
+/// verdict yet is probed at once while the replica leads, and the page
+/// then shows the worker crate's series of health checks, under that
+/// crate's own name. A spec whose binding names a shadow has the
+/// binding's shadow series on the same page, at zero before any decision.
+#[tokio::test]
+async fn the_serve_renders_its_probers_count_beside_a_bindings_shadow_series() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+    /// The series of a regular worker's probes, up to its result.
+    const PROBED: &str = "smg_worker_health_checks_total{worker_type=\"regular\",result=";
+    const SHADOW: &str =
+        "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"agreed\"} 0\n";
+
+    let (addr, _engine) = polled_engine(1).await.expect("a mock engine");
+    let controller = Controller::bind(config())
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, holder) = (controller.store(), controller.workers());
+    let mut document = PolicySpec::preset("random").expect("a preset of this build");
+    let twin = document.profiles.values().next().cloned();
+    document
+        .profiles
+        .insert("twin".to_owned(), twin.expect("the preset's profile"));
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".to_owned()));
+    document.generation = 1;
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    store.apply(spec).expect("above the unbound start");
+    // A row with no connect signal behind its write: no verdict stands.
+    let key = format!("http://{addr}");
+    let pending = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::GRPC,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        ..WorkerFacts::default()
+    };
+    let written = holder.upsert(&store, pending, Registrant::Control);
+    written.expect("the store takes the write");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        let started = Instant::now();
+        let page = loop {
+            let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
+            assert_eq!(status, 200);
+            // Either result of the probe counts: the page shows the count.
+            let probes = page.lines().filter_map(|line| {
+                let (_, count) = line.strip_prefix(PROBED)?.split_once("} ")?;
+                count.trim().parse::<u64>().ok()
+            });
+            if probes.sum::<u64>() >= 1 {
+                break page;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the serve's prober probes a pending row, and the page counts it: {page}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(page.contains(SHADOW), "{page}");
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
 /// A metrics body of the first gauge family that reads over both of a
 /// start's default thresholds: nine requests waiting, nine tenths of the KV
 /// cache in use.
@@ -208,13 +290,12 @@ async fn a_start_states_the_overload_thresholds_a_worker_with_none_is_judged_by(
         (&busy, (9, 0.9), stating(None, None), false),
     ];
     for (worker, (queued, used), worker_overload, vetoed) in starts {
-        let controller = Controller::bind(Config {
-            load_poll_interval: Duration::from_secs(1),
-            worker_overload,
-            ..config()
-        })
-        .await
-        .expect("the controller binds");
+        let mut configuration = config();
+        configuration.load_poll_interval = Duration::from_secs(1);
+        configuration.worker_overload = worker_overload;
+        let controller = Controller::bind(configuration)
+            .await
+            .expect("the controller binds");
         let admin = controller.addresses().admin;
         let (store, loads) = (controller.store(), controller.loads());
         let holder = controller.workers();
@@ -324,16 +405,15 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
     };
     let file = tempfile::NamedTempFile::new().expect("a policy file");
     std::fs::write(file.path(), switched(true)).expect("the document is written");
-    let mut controller = Controller::bind(Config {
-        load_poll_interval: Duration::from_secs(1),
-        worker_overload: OverloadThresholds {
-            waiting_requests: Some(4),
-            token_usage: None,
-        },
-        ..config()
-    })
-    .await
-    .expect("the controller binds");
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    configuration.worker_overload = OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: None,
+    };
+    let mut controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
     controller
         .spec_file(file.path())
         .await
@@ -363,6 +443,217 @@ async fn a_document_that_switches_the_default_off_lifts_a_served_controllers_ver
         std::fs::write(file.path(), switched(true)).expect("the file is written again");
         let (_, back) = counts(admin, "the switch on brings the verdict back", stands).await;
         assert!(back > still, "the verdict moved: {still} then {back}");
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+/// A served controller tells the overload word of a worker its load monitor
+/// judges, over the wire. One worker's page reads 5 queued requests, and
+/// the start vetoes a worker at 4. A regime stream on the control listener
+/// names the worker's model and a model no worker serves: each tick is a
+/// frame of each, by model. The worker is counted from the first frame,
+/// and once the monitor has judged its report the frame reads saturated
+/// with the report's queue. The stop ends the stream in its own words.
+#[tokio::test]
+async fn a_served_controller_tells_the_overload_word_of_a_worker_its_monitor_judges() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (worker, _worker) = metrics_server(METRICS_TEXT)
+        .await
+        .expect("a metrics server");
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    configuration.worker_overload = OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: Config::DEFAULT_WORKER_OVERLOAD.token_usage,
+    };
+    let mut controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("control")
+        .expect("a listener of the configuration");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the ready row");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses
+            .of(Scope::Control)
+            .expect("every scope is mounted");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("the listener accepts");
+        let asked = RegimeRequest {
+            models: vec!["m".to_owned(), "absent".to_owned()],
+            interval_ms: 0,
+        };
+        let mut frames = client
+            .watch_regime(stating(Some("autoscaler"), asked))
+            .await
+            .expect("the stream opens")
+            .into_inner();
+        let started = Instant::now();
+        loop {
+            let absent = timeout(PATIENCE, frames.message())
+                .await
+                .expect("a frame inside the patience")
+                .expect("the stream stands")
+                .expect("a frame");
+            assert_eq!(
+                (
+                    absent.model_group.as_str(),
+                    absent.regime(),
+                    absent.healthy_workers
+                ),
+                ("absent", OverloadRegime::Saturated, 0),
+                "{absent:?}"
+            );
+            let told = timeout(PATIENCE, frames.message())
+                .await
+                .expect("a frame inside the patience")
+                .expect("the stream stands")
+                .expect("a frame");
+            assert_eq!(
+                (
+                    told.model_group.as_str(),
+                    told.zone.as_str(),
+                    told.healthy_workers
+                ),
+                ("m", "", 1),
+                "{told:?}"
+            );
+            if told.regime() == OverloadRegime::Saturated {
+                assert_eq!(told.queued, 5, "{told:?}");
+                break;
+            }
+            assert_eq!(told.regime(), OverloadRegime::None, "{told:?}");
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the monitor judges the worker's report inside the patience: {told:?}"
+            );
+        }
+        stop.send(()).expect("the serve is listening for the stop");
+        // The stop's word ends the stream: a frame of a tick that fell due
+        // ahead of it can come first.
+        let ended = loop {
+            let next = timeout(PATIENCE, frames.message())
+                .await
+                .expect("the stream ends inside the patience");
+            match next {
+                Ok(Some(_)) => {}
+                Ok(None) => break None,
+                Err(status) => break Some(status),
+            }
+        };
+        let ended = ended.expect("the stream's last word");
+        assert_eq!(
+            (ended.code(), ended.message()),
+            (
+                Code::Aborted,
+                "this replica no longer leads under the WatchRegime stream's term"
+            )
+        );
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+/// A served controller tells a worker's load report and its health in the
+/// operators' snapshot, over the wire. One worker's page reads 5 queued
+/// requests, and the start vetoes a worker at 4. The health slice reads
+/// the worker ready from the first answer, under its worker row's id.
+///
+/// Once the monitor has judged the report and published it, the health
+/// reads overloaded too and the loads slice holds the worker's sample with
+/// the report's queue. The monitor sets its verdict ahead of the
+/// publication. An answer between the two reads overloaded with no sample,
+/// and the case asks again inside the same patience.
+#[tokio::test]
+async fn a_served_controller_tells_a_workers_report_and_health_in_a_snapshot() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (worker, _worker) = metrics_server(METRICS_TEXT)
+        .await
+        .expect("a metrics server");
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    configuration.worker_overload = OverloadThresholds {
+        waiting_requests: Some(4),
+        token_usage: Config::DEFAULT_WORKER_OVERLOAD.token_usage,
+    };
+    let mut controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("control")
+        .expect("a listener of the configuration");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    ready_row(&holder, &store, &worker, WireModes::HTTP, None).expect("the ready row");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let addr = addresses
+            .of(Scope::Control)
+            .expect("every scope is mounted");
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
+            .await
+            .expect("the listener accepts");
+        let asked = SnapshotRequest {
+            slices: vec![
+                Slice::Workers.into(),
+                Slice::Health.into(),
+                Slice::Loads.into(),
+            ],
+            ..SnapshotRequest::default()
+        };
+        let (healthy, overloaded) = (HealthFlag::Healthy as u32, HealthFlag::Overloaded as u32);
+        let started = Instant::now();
+        loop {
+            let answer = client
+                .get_snapshot(stating(Some("operator"), asked.clone()))
+                .await
+                .expect("the snapshot is served")
+                .into_inner();
+            let [row] = answer.workers.as_slice() else {
+                panic!("one worker row: {answer:?}");
+            };
+            let [health] = answer.health.as_slice() else {
+                panic!("one health row: {answer:?}");
+            };
+            assert_eq!(health.worker_id, row.id, "{answer:?}");
+            if health.health == healthy | overloaded {
+                // The monitor sets the verdict ahead of publishing the
+                // report, and a take reads the reports ahead of the
+                // health: an answer across that instant holds no sample
+                // yet, and the next one is asked.
+                if let [sample] = answer.loads.as_slice() {
+                    let load = sample.load.as_ref().expect("the report's row");
+                    assert_eq!((sample.worker_id, load.queued), (row.id, 5), "{answer:?}");
+                    break;
+                }
+                assert!(answer.loads.is_empty(), "{answer:?}");
+            } else {
+                assert_eq!(health.health, healthy, "{answer:?}");
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the monitor judges the worker's report and tells it inside the patience: {answer:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);

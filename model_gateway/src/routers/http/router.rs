@@ -1,9 +1,9 @@
 use std::{
-    borrow::Cow,
+    borrow::{Borrow, Cow},
     convert::Infallible,
     error::Error as _,
     future::Future,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -40,6 +40,7 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use reqwest::multipart::{Form, Part};
+use smg_external_router::worker::ExternalWorker;
 use smg_worker::{
     identity::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard, WorkerType},
@@ -61,7 +62,8 @@ use crate::{
             request_body_stalled_response, REQUEST_BODY_STALLED, REQUEST_BODY_TOO_LARGE,
         },
         scheduler::PreemptionGuard,
-        TenantRequestMeta,
+        sse_keepalive::names_event_stream,
+        AuthenticatedTenantId, TenantRequestMeta,
     },
     observability::{
         events::{self, Event},
@@ -75,16 +77,18 @@ use crate::{
             attach_sized_body,
             attempt_ledger::{
                 closes_retry_window, is_upstream_answer, mark_upstream_answer, AttemptLedger,
-                WORKER_BODY_TOO_LARGE,
+                Charges, WORKER_BODY_TOO_LARGE,
             },
             body_policy::{
                 decide_body_path, BodyPath, BodyPathInputs, BODY_PATH_BUFFERED, BODY_PATH_STREAMED,
-                REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION, REASON_NO_AVAILABLE_WORKER,
-                REASON_WORKER_MUTATES_BODY,
+                REASON_CONTENT_ENCODING, REASON_MODEL_AMBIGUOUS, REASON_MODEL_SELECTION,
+                REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
-            header_utils, overload, placement,
-            placement::{CandidateFilter, PlacementFailure, PlacementInputs, RefusalSite},
+            header_utils, overload,
+            place_request::Callers,
+            placement,
+            placement::{PlacementFailure, PlacementInputs, RefusalSite},
             realtime::{
                 rest::forward_realtime_rest, webrtc, webrtc::handle_realtime_webrtc,
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
@@ -92,7 +96,8 @@ use crate::{
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
             responses_compat::lower_responses_request_for_local_backend,
             retry::{
-                is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
+                is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
+                request_timeout_response, RetryExecutor,
             },
             snapshot::{BodyFacts, RoutingPool, WorkerRegistry, WorkerRegistryExt},
             sse_rechunk::{NoopObserver, RechunkPolicy, SseRechunker},
@@ -117,6 +122,7 @@ use crate::{
             stream_failure::{cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantCharge, TenantReservation},
+            usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
         },
         BodyPolicy, RouterTrait,
     },
@@ -135,11 +141,13 @@ const STREAMED_BODY_ABORTED: &str = "request_body_aborted";
 
 /// How a worker response body is relayed to the client. Re-chunking exists
 /// on this regular HTTP relay only; the PD and gRPC relays do not apply it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StreamRelayMode {
     is_stream: bool,
     /// The numbers the stream is re-sliced by, when its wire asks for it.
     rechunk: Option<RechunkPolicy>,
+    /// Optional per-tenant usage observer target for selected SSE responses.
+    usage: Option<TenantUsageTarget>,
 }
 
 /// One dispatch attempt of a typed request: the inputs every stage of
@@ -148,6 +156,10 @@ struct StreamRelayMode {
 /// tried list are the state the attempts share.
 struct TypedAttempt<'a, T> {
     headers: Option<&'a HeaderMap>,
+    /// The request's caller, where its route holds one: stated to Grand
+    /// Central under a spec that matches by a caller
+    /// ([`placement::stating`]), and read by no classic selection.
+    caller: Option<&'a TenantRequestMeta>,
     /// The parsed request and its routing derivatives, held until the
     /// lease's release point.
     lease: &'a RequestLease<T>,
@@ -164,6 +176,51 @@ struct TypedAttempt<'a, T> {
     /// The engines a failed attempt of this request dispatched to; a retry
     /// re-selects away from them while another available worker is left.
     tried: &'a parking_lot::Mutex<Vec<String>>,
+    /// Per-tenant usage metric target when `--tenant-token-metrics-enabled`
+    /// is set for an authenticated tenant on a covered route.
+    usage_target: Option<&'a TenantUsageTarget>,
+    /// The cell of the body's own size in tokens, where the route hands the
+    /// tenant rate limiter a tenant to charge. Under a limit of tokens the
+    /// request's first placement fills it, and each later one reads it, a
+    /// retry's and the placing of a controller's answer too
+    /// ([`Self::stated_of`]). None on a route that charges no tenant: such
+    /// a request states no size.
+    body_tokens: Option<OnceLock<u32>>,
+}
+
+impl<T: TenantCharge> TypedAttempt<'_, T> {
+    /// What the route states of `request`'s body for Grand Central alone
+    /// ([`stated_of_body`]), off this attempt's headers and caller. Under
+    /// a limit of tokens the body is sized at most once a request,
+    /// whichever placement asks first.
+    fn stated_of(&self, callers: &Callers, request: &T) -> placement::Stated {
+        let sized = self.body_tokens.as_ref();
+        stated_of_body(callers, request, sized, self.headers, self.caller)
+    }
+}
+
+/// One transcription across its attempts: the inputs every attempt of
+/// `Router::route_multipart_transcription` reads, and the ledger and the
+/// tried list the attempts share.
+struct TranscriptionAttempt<'a> {
+    headers: Option<&'a HeaderMap>,
+    /// The request's caller, as in [`TypedAttempt`].
+    caller: Option<&'a TenantRequestMeta>,
+    body: &'a TranscriptionRequest,
+    route: &'static str,
+    /// The canonical model id, as in [`TypedAttempt`].
+    model_id: &'a str,
+    canonical_model: Option<&'a str>,
+    routing: &'a RoutingDerivatives,
+    is_stream: bool,
+    /// The finalizers of the request's router metrics.
+    outcome: &'a RouteOutcome<'a>,
+    start: Instant,
+    /// The request's bookkeeping across attempts, as in [`TypedAttempt`].
+    ledger: &'a AttemptLedger,
+    /// The engines a failed attempt was sent to; the next attempt selects
+    /// away from them while another available worker is left.
+    tried: &'a parking_lot::Mutex<Vec<String>>,
 }
 
 /// Regular router that uses injected load balancing policies
@@ -179,7 +236,8 @@ pub struct Router {
     /// Cap on buffering a request only to keep it retryable; larger eligible
     /// requests stream and forfeit router retries. It also bounds the
     /// transcription audio held for one resend after a pre-response connection
-    /// failure. `0` disables both kinds of buffering.
+    /// failure and for the retries that take a failed transcription to another
+    /// worker. `0` disables both kinds of buffering.
     max_buffered_request_bytes: u64,
     realtime_registry: Arc<RealtimeRegistry>,
     webrtc_bind_addr: Option<std::net::IpAddr>,
@@ -188,6 +246,9 @@ pub struct Router {
     /// take a tenant reservation reserve through it in
     /// [`Router::route_typed_request`].
     rate_limit_manager: Option<Arc<RateLimitManager>>,
+    /// Report worker-reported token usage by authenticated tenant on HTTP
+    /// workers (`smg_tenant_tokens_total` / `smg_tenant_token_usage_outcomes_total`).
+    tenant_token_metrics_enabled: bool,
 }
 
 trait RealtimeRestRequest: serde::Serialize + Clone {
@@ -256,6 +317,7 @@ impl Router {
             webrtc_bind_addr: ctx.webrtc_bind_addr,
             webrtc_stun_server: ctx.webrtc_stun_server.clone(),
             rate_limit_manager: ctx.rate_limit_manager.clone(),
+            tenant_token_metrics_enabled: ctx.router_config.tenant_token_metrics_enabled,
         })
     }
 
@@ -332,63 +394,95 @@ impl Router {
 
     /// Select worker considering circuit breaker state.
     /// Filters to workers serving the specified model. When model is "unknown"
-    /// (generate endpoint without model), considers all HTTP workers. `tried`
-    /// are the engines the request's failed attempts dispatched to (see
-    /// `PlacementInputs::tried`). `stated` states what Grand Central
-    /// alone reads of the request ([`placement::Stated`]): the placement
-    /// calls it where the engine decides and nowhere else, so a body is read
-    /// for it under the engine alone. Always inlined, as the placement's
-    /// front is: a classic placement's way builds nothing for the call.
+    /// (generate endpoint without model), considers all HTTP workers.
+    /// `inputs` are the request's routing inputs, with the engines its
+    /// failed attempts dispatched to (see `PlacementInputs::tried`).
+    /// `stated` states what Grand Central alone reads of the request
+    /// ([`placement::Stated`]): the placement calls it where the engine
+    /// decides and nowhere else, so a body is read for it under the engine
+    /// alone. Always inlined, as the placement's front is: a classic
+    /// placement's way builds nothing for the call.
+    ///
+    /// `own` is the gateway's own placer, as the route was handed it where
+    /// it learned that no controller decides the request: with no engine,
+    /// or by the placer's own read ([`placement::OwnPlacer::decider`]). A
+    /// gateway under a controller asks it instead ([`Self::ask_worker`]).
     #[inline(always)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "selection threads every routing input the policy consumes"
-    )]
     fn select_worker_for_model(
         &self,
+        own: placement::OwnPlacer,
         model_id: &str,
-        text: Option<&str>,
-        tokens: Option<&[u32]>,
-        headers: Option<&HeaderMap>,
-        rid_key: Option<&str>,
-        rid: Option<&str>,
-        cache_namespace: Option<CacheNamespace>,
-        candidate_filter: Option<CandidateFilter<'_>>,
-        tried: &[String],
+        inputs: PlacementInputs<'_>,
         stated: impl FnOnce() -> placement::Stated,
-    ) -> Option<placement::Placed> {
+    ) -> Result<placement::Placed, placement::SingleMiss> {
         // This router proxies plain HTTP to the worker's URL, so only HTTP
         // workers are candidates; nothing pins a wire on this path.
-        placement::select_single(
-            &self.worker_registry,
-            &self.policy_registry,
-            model_id,
-            RoutingPool::HttpRegular,
-            None,
-            PlacementInputs {
-                text,
-                tokens,
-                headers,
-                rid_key,
-                rid,
-                cache_namespace,
-                candidate_filter,
-                tried,
-            },
-            stated,
+        let pool = RoutingPool::HttpRegular;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        own.select_single(workers, policies, model_id, pool, None, inputs, stated)
+    }
+
+    /// Asks the controller this gateway is under for the worker of one
+    /// request, over the pool [`Self::select_worker_for_model`] places
+    /// over, and answers the wait. The route waits on it in its own frame
+    /// and hands the answer to its selection
+    /// ([`Self::select_asked_worker_for_model`]).
+    fn ask_worker<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        model_id: &str,
+        inputs: &PlacementInputs<'_>,
+        stated: placement::Stated,
+    ) -> placement::Ask<'k> {
+        let pool = RoutingPool::HttpRegular;
+        asking.ask(&self.worker_registry, model_id, pool, None, inputs, stated)
+    }
+
+    /// [`Self::select_worker_for_model`] by `asked`, the answer of the
+    /// gateway's controller, behind the route's wait for it
+    /// ([`Self::ask_worker`]). The same pool is read anew: the answer names
+    /// the registry's objects of now. The placer's selection states the
+    /// request again and places it by the answer
+    /// ([`placement::OwnPlacer::select_single_of`]).
+    fn select_asked_worker_for_model(
+        &self,
+        own: placement::OwnPlacer,
+        asked: placement::AskedSingle<'_>,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> placement::Stated,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        let pool = RoutingPool::HttpRegular;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        let snapshot = workers.get_routing_snapshot(model_id);
+        let answer = Some(asked);
+        own.select_single_of(
+            workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
         )
     }
 
-    /// Select a local, realtime-capable worker for the given model.
+    /// Select a local, realtime-capable worker for the given model, as the
+    /// handle a realtime session keeps to its end.
     ///
-    /// Uses the shared [`WorkerSelector`] (least-loaded) filtered to regular
-    /// HTTP workers advertising the `realtime` label, so realtime traffic
-    /// never lands on a worker that can't serve it.
-    async fn select_realtime_worker(
+    /// Where the gateway started Grand Central the engine places the
+    /// session's set-up ([`Self::place_realtime_session`]). With no engine
+    /// it uses the shared [`WorkerSelector`] (least-loaded) filtered to
+    /// regular HTTP workers advertising the `realtime` label, so realtime
+    /// traffic never lands on a worker that can't serve it. Such a set-up
+    /// reads the registry's engine once and nothing more of the engine's.
+    ///
+    /// `caller` looks up the record of the set-up's caller, which the
+    /// tenant's layer left on the request. The engine's arm alone makes that
+    /// call, and only under a spec that reads a caller.
+    async fn select_realtime_worker<'m>(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
-    ) -> Result<Arc<dyn Worker>, Response> {
+        caller: impl FnOnce() -> Option<&'m TenantRequestMeta>,
+    ) -> Result<Arc<dyn ExternalWorker>, Response> {
+        if let Some(placed) = self.place_realtime_session(model_id, headers, caller) {
+            return placed;
+        }
         WorkerSelector::new(&self.worker_registry)
             .select_worker(&SelectWorkerRequest {
                 model_id,
@@ -399,11 +493,67 @@ impl Router {
                 ..Default::default()
             })
             .await
+            .map(GatewayWorker::handle)
+    }
+
+    /// [`Self::select_realtime_worker`] where the gateway started Grand
+    /// Central, and nothing with no engine. A realtime session's set-up is
+    /// a single request of its model: the engine places it by the model's
+    /// single binding over the regular HTTP pool, among the workers
+    /// advertising the `realtime` label, which is the route's rule
+    /// ([`PlacementInputs::candidate_filter`]). It states its headers and
+    /// its caller, and no text. The caller's record is looked up where the
+    /// spec in force reads a caller, and nowhere else.
+    ///
+    /// The gateway's own placer decides it, under a controller too: the
+    /// controller is not asked, holds no lease of the set-up and counts no
+    /// send of it. The placement writes no row of the selection metric, as
+    /// the set-up writes none with no engine
+    /// ([`placement::OwnPlacer::select_single_uncounted`]).
+    ///
+    /// A set-up the engine places nowhere is answered as a typed request's
+    /// is ([`Self::selected_or_refusal`]). The handle of a placed one keeps
+    /// the session's load guard to the session's end
+    /// ([`GatewayWorker::placed`]).
+    ///
+    /// The set-up is placed under the model's own name, as a typed request
+    /// is. A REST route resolved an alias already. A WebSocket upgrade and
+    /// a WebRTC call name the model as the client wrote it, and with no
+    /// engine a worker's card takes such a name.
+    fn place_realtime_session<'m>(
+        &self,
+        model_id: &str,
+        headers: Option<&HeaderMap>,
+        caller: impl FnOnce() -> Option<&'m TenantRequestMeta>,
+    ) -> Option<Result<Arc<dyn ExternalWorker>, Response>> {
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        // With no engine nothing more is read.
+        own.0?;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        let canonical = workers.resolve_model_alias(model_id);
+        let model_id = canonical.as_deref().unwrap_or(model_id);
+        let realtime = |worker: &dyn Worker| worker.is_realtime_capable();
+        let inputs = PlacementInputs {
+            headers,
+            candidate_filter: Some(&realtime),
+            ..PlacementInputs::default()
+        };
+        let pool = RoutingPool::HttpRegular;
+        // The set-up's caller, for the engine alone: the placement makes
+        // this call, and the meta is looked up inside it.
+        let callers = policies.callers();
+        let stated = || callers.states_by(placement::Stated::nothing(), headers, caller);
+        let selected =
+            own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated)?;
+        let site = "Router::select_realtime_worker";
+        let placed = self.selected_or_refusal(site, model_id, model_id, selected);
+        Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
     }
 
     async fn route_realtime_rest<T: RealtimeRestRequest + Sync>(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &T,
         endpoint: &'static str,
         endpoint_label: &'static str,
@@ -411,14 +561,14 @@ impl Router {
         let requested_model = body.model().unwrap_or_default();
         let canonical_model = self.worker_registry.resolve_model_alias(requested_model);
         let model = canonical_model.as_deref().unwrap_or(requested_model);
-        let worker = self.select_realtime_worker(model, headers).await;
+        let worker = self.select_realtime_worker(model, headers, || caller).await;
 
         if let Some(canonical_model) = canonical_model.as_deref() {
             let mut body = body.clone();
             body.set_model(canonical_model.to_string());
             forward_realtime_rest(
                 RealtimeLabels::HTTP,
-                worker.map(GatewayWorker::handle),
+                worker,
                 headers,
                 &body,
                 model,
@@ -429,7 +579,7 @@ impl Router {
         } else {
             forward_realtime_rest(
                 RealtimeLabels::HTTP,
-                worker.map(GatewayWorker::handle),
+                worker,
                 headers,
                 body,
                 model,
@@ -441,7 +591,8 @@ impl Router {
     }
 
     /// The line and marker of a refusal this router answers on its own (a
-    /// `no_available_workers` 503, a `model_not_found` 404): one WARN per
+    /// `no_available_workers` 503, a `model_not_found` 404, the
+    /// `no_policy_plan_for_model` 501 of a request no plan binds): one WARN per
     /// refusal, rate-limited, with the regular pool's state, through
     /// [`placement::report_refusal`]; the access log then keeps quiet about
     /// it. Every other response passes through unchanged.
@@ -466,6 +617,29 @@ impl Router {
         )
     }
 
+    /// [`Self::route_typed_request_of`] for a route whose caller is the
+    /// tenant it charges, or that holds neither.
+    pub(crate) fn route_typed_request<'a, T>(
+        &'a self,
+        headers: Option<&'a HeaderMap>,
+        tenant_meta: Option<&'a TenantRequestMeta>,
+        typed_req: T,
+        route: &'static str,
+        model_id: &'a str,
+    ) -> impl Future<Output = Response> + Send + 'a
+    where
+        T: TenantCharge + serde::Serialize + Send + 'a,
+    {
+        self.route_typed_request_of(
+            headers,
+            tenant_meta,
+            tenant_meta,
+            typed_req,
+            route,
+            model_id,
+        )
+    }
+
     /// Route a typed request to a worker serving `model_id`, retried as the
     /// model's retry config allows. With `tenant_meta` (the routes that take a
     /// tenant reservation) and the tenant rate limiter on, the request
@@ -480,10 +654,16 @@ impl Router {
     /// An async fn re-binds its by-value argument and keeps that local once
     /// it has been borrowed, two copies of the request in the task beside
     /// the lease's; the block holds the lease alone.
-    pub(crate) fn route_typed_request<'a, T>(
+    ///
+    /// `caller` is the request's caller, named apart from the tenant the
+    /// route charges: a route that takes no reservation still holds one.
+    /// It is stated to Grand Central under a spec that matches by a
+    /// caller ([`Self::select_worker_for_attempt`]).
+    pub(crate) fn route_typed_request_of<'a, T>(
         &'a self,
         headers: Option<&'a HeaderMap>,
         tenant_meta: Option<&'a TenantRequestMeta>,
+        caller: Option<&'a TenantRequestMeta>,
         typed_req: T,
         route: &'static str,
         model_id: &'a str,
@@ -526,12 +706,19 @@ impl Router {
                 .as_ref()
                 .unwrap_or(&self.retry_config);
             let outcome = self.begin_route(route, model_id, is_stream);
+            let usage_target = self.usage_target(
+                tenant_meta,
+                outcome.model_label.as_ref(),
+                route,
+                outcome.endpoint,
+            );
             let (reservation, denial) = tenant_rate_limit::reserve(estimate, model_id).await;
             // The state the attempts share; `TypedAttempt` names each piece.
             let tried = parking_lot::Mutex::new(Vec::new());
             let ledger = AttemptLedger::default();
             let attempt = TypedAttempt {
                 headers,
+                caller,
                 lease: &lease,
                 route,
                 model_id,
@@ -539,9 +726,11 @@ impl Router {
                 is_stream,
                 ledger: &ledger,
                 tried: &tried,
+                usage_target: usage_target.as_ref(),
+                body_tokens: tenant_meta.map(|_| OnceLock::new()),
             };
 
-            let response = if let Some(denied) = denial {
+            let mut response = if let Some(denied) = denial {
                 denied
             } else if lease.release_point() == ReleasePoint::AfterDispatch {
                 self.dispatch_once(&attempt, outcome.endpoint).await
@@ -549,6 +738,7 @@ impl Router {
                 self.dispatch_with_retries(&attempt, retry_config, outcome.endpoint)
                     .await
             };
+            InterruptedUsage::record_final(&mut response);
             let response = self
                 .resolve_tenant_reservation(reservation.as_ref(), route, is_stream, response)
                 .await;
@@ -633,7 +823,7 @@ impl Router {
     /// the parsed request the moment the upstream bytes are serialized, and a
     /// retryable answer that gets no retry is counted as an exhaustion, as
     /// the retry executor would count it.
-    async fn dispatch_once<T: GenerationRequest + serde::Serialize>(
+    async fn dispatch_once<T: TenantCharge + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
         endpoint: &'static str,
@@ -656,7 +846,7 @@ impl Router {
     /// the request alive for replay until the retry window closes (the first
     /// non-retryable answer); every attempt's upstream response, every
     /// back-off and the exhaustion are counted.
-    async fn dispatch_with_retries<T: GenerationRequest + serde::Serialize>(
+    async fn dispatch_with_retries<T: TenantCharge + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
         retry_config: &RetryConfig,
@@ -715,16 +905,70 @@ impl Router {
         .await
     }
 
+    fn usage_target(
+        &self,
+        tenant_meta: Option<&TenantRequestMeta>,
+        model_label: &str,
+        route: &'static str,
+        endpoint: &'static str,
+    ) -> Option<TenantUsageTarget> {
+        (self.tenant_token_metrics_enabled && usage::is_usage_route(route))
+            .then(|| {
+                tenant_meta
+                    .and_then(|meta| meta.extension::<AuthenticatedTenantId>())
+                    .map(|tenant_id| {
+                        TenantUsageTarget::new(
+                            Arc::clone(tenant_id.arc()),
+                            model_label,
+                            route,
+                            endpoint,
+                        )
+                    })
+            })
+            .flatten()
+    }
+
     /// One attempt of a typed request as a sequence of named stages: the
     /// worker, the dispatch-time overload re-check, the adapter, the
     /// dispatch, the adapter's verdict, the accounting. Every stage reads the
     /// same `TypedAttempt`; its lease, ledger and tried list carry what the
     /// next attempt must know.
-    async fn route_typed_request_once<T: GenerationRequest + serde::Serialize>(
+    async fn route_typed_request_once<T: TenantCharge + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
     ) -> Response {
-        let placed = match self.select_worker_for_attempt(attempt) {
+        // Who decides is read under an engine alone: a classic gateway has
+        // no controller, and its request reads nothing for one.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        // The model the placement is asked under: the route's own id.
+        let route_id = attempt.model_id;
+        let mut served = route_id;
+        let named_by;
+        let selected = if own.0.is_none() {
+            self.select_worker_for_attempt(attempt, own, served)
+        } else {
+            // The engine finds a request's binding by its model. A request
+            // that names none is asked under the one model this fleet
+            // serves, as a body streamed through unread is.
+            if route_id == UNKNOWN_MODEL_ID {
+                named_by = self.worker_of_the_served_model();
+                let named = named_by.as_deref();
+                served = named.map_or(route_id, |worker| worker.model_id());
+            }
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => {
+                    self.select_worker_for_attempt(attempt, own, served)
+                }
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    self.ask_worker_for_attempt(attempt, own, &asking, served)
+                        .await
+                }
+            }
+        };
+        let site = "Router::route_typed_request";
+        let placed = match self.selected_or_refusal(site, route_id, served, selected) {
             Ok(placed) => placed,
             Err(refusal) => return refusal,
         };
@@ -772,16 +1016,137 @@ impl Router {
         self.account_attempt_outcome(attempt, &placed, response, head_success_recorded)
     }
 
-    /// The worker of one attempt, as the placement answered it: selected
-    /// away from the engines the request already tried and from those whose
-    /// answer was definitive, or the refusal this router answers when the
-    /// pool has none to give.
-    fn select_worker_for_attempt<T: GenerationRequest>(
+    /// The worker of one attempt, as the gateway's own placer answers it
+    /// ([`Self::select_worker_for_model`]): selected away from the engines
+    /// the request already tried and from those whose answer was
+    /// definitive. `asked_under` is the model the placement is asked
+    /// under: the attempt's own id, or under an engine the one model the
+    /// fleet serves where the request names none
+    /// ([`Self::worker_of_the_served_model`]).
+    ///
+    /// The call the placement is handed states the body's limit with the
+    /// caller's facts, and under a limit of tokens the body's own size,
+    /// estimated once a request ([`TypedAttempt::stated_of`]). The engine's
+    /// arm alone makes it. A classic placement pays the three references
+    /// that ride with it: the attempt, the registry and the request.
+    fn select_worker_for_attempt<T: TenantCharge>(
         &self,
         attempt: &TypedAttempt<'_, T>,
+        own: placement::OwnPlacer,
+        asked_under: &str,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        Self::with_attempt_inputs(attempt, |inputs, request| {
+            let policies = &self.policy_registry;
+            let stated = move || attempt.stated_of(policies.callers(), request);
+            self.select_worker_for_model(own, asked_under, inputs, stated)
+        })
+    }
+
+    /// The worker of one attempt of a gateway under a controller: the
+    /// controller is asked, its answer waited for, and the request placed
+    /// by it, by the route's own selection
+    /// ([`Self::select_asked_worker_for_model`]). `own` is the gateway's own
+    /// placer, as the route read it where it learned who decides.
+    ///
+    /// The placement stands in two halves around the wait, each over the
+    /// attempt's inputs as the lease lends them
+    /// ([`Self::with_attempt_inputs`]): the route waits with the lease's
+    /// lock let go and nothing of the request held, and the inputs are lent
+    /// again where the answer is placed. The ask and the placing of its
+    /// answer go under `model_id`, the model the placement is asked under
+    /// ([`Self::select_worker_for_attempt`]).
+    async fn ask_worker_for_attempt<T: TenantCharge>(
+        &self,
+        attempt: &TypedAttempt<'_, T>,
+        own: placement::OwnPlacer,
+        asking: &placement::Asking,
+        model_id: &str,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        let ask = Self::with_attempt_inputs(attempt, |inputs, request| {
+            // The ask states what the gateway's own placer is stated: the
+            // controller and the engine behind it match by one request.
+            let stated = attempt.stated_of(self.policy_registry.callers(), request);
+            self.ask_worker(asking, model_id, &inputs, stated)
+        });
+        let asked = ask.await;
+        Self::with_attempt_inputs(attempt, |inputs, request| {
+            // Stated again as the gateway's own placer states it, the
+            // caller with it and under a limit of tokens the body's own
+            // size, which the ask estimated: the engine places the answer
+            // by one request.
+            let policies = &self.policy_registry;
+            let stated = move || attempt.stated_of(policies.callers(), request);
+            self.select_asked_worker_for_model(own, asked, model_id, inputs, stated)
+        })
+    }
+
+    /// The worker a typed request's placement answered, or the refusal this
+    /// router answers when the pool has none to give. `function` names the
+    /// route in the refusal's line. `model_id` is the route's id: the
+    /// refusal's line keeps it, and so do its words but for one refusal.
+    /// `drew_from` is the model the placement was asked under: the same
+    /// id, but for a request that names no model under an engine
+    /// ([`Self::select_worker_for_attempt`]). Its pool judges the
+    /// refusal's kind, and the 501 of a model no plan binds names it: the
+    /// spec was searched under that model.
+    fn selected_or_refusal(
+        &self,
+        function: &'static str,
+        model_id: &str,
+        drew_from: &str,
+        selected: Result<placement::Placed, placement::SingleMiss>,
     ) -> Result<placement::Placed, Response> {
-        let model_id = attempt.model_id;
-        match attempt.lease.with_view(|view| {
+        match selected {
+            Ok(placed) => Ok(placed),
+            Err(miss) => {
+                // The verdict is judged from what the placement said of the
+                // miss, and from exactly the pool selection drew from,
+                // wildcard model included: that is what makes the shed
+                // fire for a model-less `/generate` and for a model that is
+                // also served over gRPC.
+                const UNAVAILABLE: &str =
+                    "All workers are unavailable (circuit breaker open or unhealthy)";
+                let registry = &self.worker_registry;
+                let pool = RoutingPool::HttpRegular;
+                let drawn = placement::candidates(registry, drew_from, pool, None);
+                let shedding = registry.overload_shed_enabled();
+                // A model no plan binds is a verdict on the spec, which was
+                // searched under the model the placement drew from.
+                let unbound = placement::SingleMiss::Unnamed(placement::Unnamed::Unbound);
+                let named = if miss == unbound { drew_from } else { model_id };
+                let failure = placement::miss_failure(miss, drawn.as_slice(), named, shedding);
+                let refusal = match failure {
+                    PlacementFailure::NoCandidates => error::model_not_found(model_id),
+                    PlacementFailure::AllOverloaded(refusal)
+                    | PlacementFailure::NoPlanBound(refusal)
+                    | PlacementFailure::DecisionFailed(refusal) => refusal,
+                    // The client's words stay, and the line names the
+                    // engine's word.
+                    PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
+                        UNAVAILABLE,
+                        placement::shed_under(name, None),
+                    ),
+                    PlacementFailure::Unavailable
+                    | PlacementFailure::PolicyDeclined(_)
+                    | PlacementFailure::NoCompatiblePair { .. }
+                    | PlacementFailure::PrefillAtCapacity => {
+                        placement::no_available_workers(UNAVAILABLE)
+                    }
+                };
+                Err(self.report_refusal(function, model_id, refusal))
+            }
+        }
+    }
+
+    /// One attempt's inputs for the placement, lent to `place` with the
+    /// request: the lease's view, the engines the request tried, and the
+    /// ledger's filter. They are borrows under the lease's lock, so they
+    /// stand for the call and no longer.
+    fn with_attempt_inputs<T: GenerationRequest, R>(
+        attempt: &TypedAttempt<'_, T>,
+        place: impl FnOnce(PlacementInputs<'_>, &T) -> R,
+    ) -> R {
+        attempt.lease.with_view(|view| {
             // A retry re-selects away from the engines this request already
             // tried, while another available worker is left to take it.
             let tried = attempt.tried.lock();
@@ -789,45 +1154,19 @@ impl Router {
             // definitive. Until a worker gave one the ledger hands no
             // filter, and a first attempt asks nothing of each candidate.
             attempt.ledger.with_candidate_filter(|candidate_filter| {
-                self.select_worker_for_model(
-                    model_id,
-                    view.text,
-                    view.tokens,
-                    attempt.headers,
-                    view.rid_key,
-                    view.request.rid(),
-                    view.cache_namespace,
+                let inputs = PlacementInputs {
+                    text: view.text,
+                    tokens: view.tokens,
+                    headers: attempt.headers,
+                    rid_key: view.rid_key,
+                    rid: view.request.rid(),
+                    cache_namespace: view.cache_namespace,
                     candidate_filter,
-                    &tried,
-                    move || placement::Stated::of_limit(view.request.max_output_tokens()),
-                )
-            })
-        }) {
-            Some(placed) => Ok(placed),
-            None => {
-                // The verdict is judged from exactly the pool selection drew
-                // from, wildcard model included: that is what makes the shed
-                // fire for a model-less `/generate` and for a model that is
-                // also served over gRPC.
-                let refusal = match placement::single_failure(
-                    &self.worker_registry,
-                    model_id,
-                    RoutingPool::HttpRegular,
-                    None,
-                ) {
-                    PlacementFailure::NoCandidates => error::model_not_found(model_id),
-                    PlacementFailure::AllOverloaded(refusal)
-                    | PlacementFailure::NoPlanBound(refusal) => refusal,
-                    PlacementFailure::Unavailable
-                    | PlacementFailure::PolicyDeclined(_)
-                    | PlacementFailure::NoCompatiblePair { .. }
-                    | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(
-                        "All workers are unavailable (circuit breaker open or unhealthy)",
-                    ),
+                    tried: &tried,
                 };
-                Err(self.report_refusal("Router::route_typed_request", model_id, refusal))
-            }
-        }
+                place(inputs, view.request)
+            })
+        })
     }
 
     /// The adapter of a `/v1/decisions` request bound for a worker that does
@@ -940,7 +1279,11 @@ impl Router {
                 })
             })
             .flatten();
-        StreamRelayMode { is_stream, rechunk }
+        StreamRelayMode {
+            is_stream,
+            rechunk,
+            usage: attempt.usage_target.cloned(),
+        }
     }
 
     /// The upstream body of one attempt: the adapter's request when the
@@ -1022,10 +1365,7 @@ impl Router {
         // A replayable failure: the retry re-selects away from this engine
         // while another available worker is left to take the request.
         if is_retryable_response(&response) {
-            let mut tried = attempt.tried.lock();
-            if !tried.iter().any(|engine| engine == worker.base_url()) {
-                tried.push(worker.base_url().to_string());
-            }
+            placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
         }
 
         // Record worker errors for server errors (5xx)
@@ -1183,6 +1523,7 @@ impl Router {
     async fn route_multipart_transcription(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &TranscriptionRequest,
         audio: AudioFile,
         route: &'static str,
@@ -1200,9 +1541,98 @@ impl Router {
         // The finalizers of the request's router metrics: one runs at every
         // exit below.
         let outcome = self.begin_route(route, model_id, is_stream);
+        let endpoint = outcome.endpoint;
+        let tried = parking_lot::Mutex::new(Vec::new());
+        let ledger = AttemptLedger::default();
+        let attempt = TranscriptionAttempt {
+            headers,
+            caller,
+            body,
+            route,
+            model_id,
+            canonical_model: canonical_model.as_deref(),
+            routing: &routing,
+            is_stream,
+            outcome: &outcome,
+            start,
+            ledger: &ledger,
+            tried: &tried,
+        };
 
-        let placed = match self.select_transcription_worker(headers, model_id, &routing, body.rid())
-        {
+        // Endpoint input has nonempty audio: the multipart extractor rejects
+        // an empty file, so a zero limit cannot make a resend eligible.
+        if audio.bytes.len() as u64 > self.max_buffered_request_bytes {
+            // Audio outside the bound is given to its one form, which cannot
+            // be built again: one attempt, and its answer stands.
+            return self
+                .transcription_attempt(&attempt, audio, false, false)
+                .await;
+        }
+        // Held audio builds the form again, so a failed attempt goes to
+        // another worker under the retry config the typed route reads: the
+        // model's where a worker set one, else the router's.
+        let per_model_retry_config = self.worker_registry.get_retry_config(model_id);
+        let retry_config = per_model_retry_config
+            .as_ref()
+            .unwrap_or(&self.retry_config);
+        let last = retry_config.max_retries.max(1) - 1;
+        RetryExecutor::execute_response_with_retry(
+            retry_config,
+            |index: u32| self.transcription_attempt(&attempt, &audio, true, index < last),
+            |res, _| is_retryable_response(res),
+            |delay, index| {
+                Metrics::record_worker_retry(metrics_labels::WORKER_REGULAR, endpoint);
+                Metrics::record_worker_retry_backoff(index, delay);
+            },
+            || {
+                Metrics::record_worker_retries_exhausted(metrics_labels::WORKER_REGULAR, endpoint);
+            },
+        )
+        .await
+    }
+
+    /// One attempt of a transcription: the worker and its dispatch-time
+    /// overload re-check, the form's send and the relay of the worker's
+    /// answer. Where `moves` holds (held audio and an attempt left), a send
+    /// that fails before any answer and a worker's head under a retryable
+    /// status end the attempt with the worker's breaker sample alone, as a
+    /// retryable answer the retry layer takes to another worker; every other
+    /// end is the request's answer, finalized as a lone attempt's. The
+    /// request's ledger keeps the typed route's two rules: a worker is
+    /// charged one breaker failure a request, and a worker's own 500 is
+    /// definitive, so it moves to another available worker alone and is
+    /// relayed with its body where none is left.
+    ///
+    /// Each attempt tells Grand Central its end where the breaker takes
+    /// its sample, with the same status: a failed send and a head left to
+    /// another worker through the placement's answer
+    /// ([`placement::Placed::ended`]), a collected answer through it too,
+    /// and a streamed one through its relay's handle on the request's end.
+    async fn transcription_attempt<A: Borrow<AudioFile>>(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        audio: A,
+        resend: bool,
+        moves: bool,
+    ) -> Response {
+        let outcome = attempt.outcome;
+        // Who decides is read under an engine alone, as a typed request's.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_transcription_worker_for_attempt(attempt, own)
+        } else {
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => {
+                    self.select_transcription_worker_for_attempt(attempt, own)
+                }
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else.
+                placement::Decider::Controller(asking) => {
+                    self.ask_transcription_worker(attempt, own, &asking).await
+                }
+            }
+        };
+        let placed = match selected {
             Ok(placed) => placed,
             Err(refusal) => {
                 outcome.pre_send_error(&refusal);
@@ -1217,7 +1647,7 @@ impl Router {
         // dispatching anyway is measurably worse.
         if let Some(resp) = overload::shed_if_worker_overloaded(
             worker.as_ref(),
-            model_id,
+            attempt.model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
             outcome.pre_send_error(&resp);
@@ -1225,25 +1655,32 @@ impl Router {
         }
 
         // Streamed requests have no rid; the header is the whole sticky key.
-        let load_guard = placed.guard(self.policy_registry.sticky_header_key(headers));
+        // The attempt tells its outcome through the answer, which keeps a
+        // handle on the request's end from here.
+        let load_guard =
+            placed.guard_keeping_end(self.policy_registry.sticky_header_key(attempt.headers));
 
-        // Endpoint input has nonempty audio: the multipart extractor rejects
-        // an empty file, so a zero limit cannot make a resend eligible.
-        let resend = audio.bytes.len() as u64 <= self.max_buffered_request_bytes;
         let res = match Self::send_transcription(
-            headers,
-            body,
+            attempt.headers,
+            attempt.body,
             audio,
             resend,
-            worker.as_ref(),
-            route,
-            canonical_model.as_deref(),
-            &outcome,
+            &placed,
+            attempt.route,
+            attempt.canonical_model,
+            outcome,
+            attempt.ledger,
+            moves,
         )
         .await
         {
             Ok(res) => res,
-            Err(response) => return response,
+            Err(response) => {
+                if moves && is_retryable_response(&response) {
+                    placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
+                }
+                return response;
+            }
         };
 
         let status = res.status();
@@ -1252,25 +1689,90 @@ impl Router {
 
         events::RequestReceivedEvent {}.emit();
 
-        if is_stream {
-            relay_transcription_stream(res, status, worker, load_guard, outcome, start)
+        // A definitive answer no other worker is left to take: it stands.
+        let mut stands = false;
+        if resend && is_retryable_status(status) {
+            // The worker's own word, before a byte of its answer is relayed.
+            // Its 500 is its answer for this payload and settles on the
+            // request's ledger as a typed answer does: the worker takes no
+            // later attempt, and the window closes where no other is left.
+            let mut moved = Response::new(Body::empty());
+            *moved.status_mut() = status;
+            mark_upstream_answer(&mut moved);
+            if closes_retry_window(&moved) {
+                attempt.ledger.settle(
+                    &mut moved,
+                    [worker],
+                    self.worker_registry
+                        .get_routing_pool(attempt.model_id, RoutingPool::HttpRegular)
+                        .iter(),
+                );
+            }
+            if moves && is_retryable_response(&moved) {
+                // Another worker may serve the request: the breaker takes
+                // its sample, the engine hears the same status of this
+                // attempt, and the answer is left unread for the next one's.
+                worker_outcome(attempt.ledger, worker.as_ref(), status);
+                placed.ended(status.as_u16(), || worker_answered(&moved));
+                placement::note_tried(&mut attempt.tried.lock(), worker.base_url());
+                return moved;
+            }
+            stands = !is_retryable_response(&moved);
+        }
+
+        let mut response = if attempt.is_stream {
+            relay_transcription_stream(
+                res,
+                status,
+                worker,
+                placement::RequestEnd::of(&load_guard),
+                load_guard,
+                outcome.clone(),
+                attempt.ledger.charges().clone(),
+                attempt.start,
+            )
         } else {
             buffer_transcription_response(
                 res,
                 status,
-                worker.as_ref(),
+                &placed,
                 self.max_payload_size,
-                &outcome,
-                start,
+                outcome,
+                attempt.ledger,
+                attempt.start,
             )
             .await
+        };
+        // A definitive answer that stands is the request's answer, and an
+        // answer whose read began does not move: the gateway's own failure
+        // of that read is the request's answer too.
+        if stands
+            || (resend && !is_retryable_status(status) && is_retryable_status(response.status()))
+        {
+            mark_non_retryable(&mut response);
         }
+        response
     }
 
-    /// The worker of a transcription, or the refusal this router answers.
+    /// The worker of one attempt of a transcription, as the gateway's own
+    /// placer answers it ([`Self::select_transcription_worker`]): selected
+    /// away from the workers the request already tried and from those whose
+    /// answer was definitive.
+    fn select_transcription_worker_for_attempt(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        own: placement::OwnPlacer,
+    ) -> Result<placement::Placed, Response> {
+        Self::with_transcription_inputs(attempt, |inputs| {
+            self.select_transcription_worker(own, attempt.caller, attempt.model_id, inputs)
+        })
+    }
+
+    /// The worker of a transcription as the gateway's own placer answers
+    /// it, or the refusal this router answers.
     /// The route reads the model's snapshot once and places the request
     /// over its HTTP pool whole, by the selection every other single
-    /// request takes ([`placement::select_single_of`]): a worker that
+    /// request takes ([`placement::OwnPlacer::select_single_of`]): a worker that
     /// registered a data-parallel rank takes a transcription like a plain
     /// one. Multipart transcription can't route through
     /// `worker.prepare_request`, the hook that injects `data_parallel_rank`
@@ -1280,71 +1782,161 @@ impl Router {
     /// same pool: the one read serves the refusals and the placement.
     fn select_transcription_worker(
         &self,
-        headers: Option<&HeaderMap>,
+        own: placement::OwnPlacer,
+        caller: Option<&TenantRequestMeta>,
         model_id: &str,
-        routing: &RoutingDerivatives,
-        rid: Option<&str>,
+        inputs: PlacementInputs<'_>,
     ) -> Result<placement::Placed, Response> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let all_workers = snapshot.pool(RoutingPool::HttpRegular);
         if all_workers.is_empty() {
-            return Err(self.report_refusal(
-                "Router::route_multipart_transcription",
-                model_id,
-                error::model_not_found(model_id),
-            ));
+            return Err(self.no_transcription_pool(model_id));
         }
-        let Some(placed) = placement::select_single_of(
-            &self.worker_registry,
-            &self.policy_registry,
-            model_id,
-            &snapshot,
-            RoutingPool::HttpRegular,
-            None,
-            PlacementInputs {
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        let (pool, stated) = (RoutingPool::HttpRegular, placement::Stated::nothing);
+        let stated = placement::stating(policies, inputs.headers, caller, stated);
+        let placed = own.select_single_of(
+            workers, policies, model_id, &snapshot, pool, None, inputs, stated, None,
+        );
+        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, miss))
+    }
+
+    /// The worker of a transcription's attempt of a gateway under a
+    /// controller, or the refusal this router answers. The controller is
+    /// asked over the model's HTTP pool as a read of its snapshot gives it,
+    /// and an empty pool is refused there, unasked. Behind the wait the
+    /// route reads the snapshot anew, as a typed request's placement does
+    /// ([`Self::select_asked_worker_for_model`]): the route's selection
+    /// places the answer over that read
+    /// ([`placement::OwnPlacer::select_single_of`]), which judges the
+    /// refusal too ([`Self::select_transcription_worker`]). `own` is the
+    /// gateway's own placer, as the route read it where it learned who
+    /// decides.
+    ///
+    /// The placement stands in two halves around the wait, each over the
+    /// attempt's inputs as [`Self::with_transcription_inputs`] lends them:
+    /// the route waits with the attempt's locks let go and no list held.
+    async fn ask_transcription_worker(
+        &self,
+        attempt: &TranscriptionAttempt<'_>,
+        own: placement::OwnPlacer,
+        asking: &placement::Asking,
+    ) -> Result<placement::Placed, Response> {
+        let model_id = attempt.model_id;
+        let pool = RoutingPool::HttpRegular;
+        let ask = {
+            let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+            if snapshot.pool(pool).is_empty() {
+                return Err(self.no_transcription_pool(model_id));
+            }
+            Self::with_transcription_inputs(attempt, |inputs| {
+                let stated = placement::Stated::nothing();
+                // The ask states the caller, as the gateway's own placer does.
+                let callers = self.policy_registry.callers();
+                let stated = callers.states(stated, attempt.headers, attempt.caller);
+                asking.ask_of(model_id, &snapshot, pool, None, &inputs, stated)
+            })
+        };
+        let asked = ask.await;
+        // The list as it stands now: the answer names the registry's objects
+        // of now, and a list read ahead of the wait may still hold the
+        // object of a worker the registry has since laid again, under the
+        // address it left.
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        let placed = Self::with_transcription_inputs(attempt, |inputs| {
+            // Stated again with its caller, as the gateway's own placer
+            // states a transcription.
+            let (stated, answer) = (placement::Stated::nothing, Some(asked));
+            let stated = placement::stating(policies, inputs.headers, attempt.caller, stated);
+            own.select_single_of(
+                workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
+            )
+        });
+        placed.map_err(|miss| self.transcription_refusal(model_id, snapshot.pool(pool), miss))
+    }
+
+    /// One attempt's inputs for the placement of a transcription, lent to
+    /// `place`: what the request's routing derives, the workers the request
+    /// tried and the ledger's filter. They are borrows under the attempt's
+    /// locks, so they stand for the call and no longer, as a typed
+    /// request's do ([`Self::with_attempt_inputs`]).
+    fn with_transcription_inputs<R>(
+        attempt: &TranscriptionAttempt<'_>,
+        place: impl FnOnce(PlacementInputs<'_>) -> R,
+    ) -> R {
+        let routing = attempt.routing;
+        let tried = attempt.tried.lock();
+        // No attempt goes back to a worker whose answer was definitive.
+        attempt.ledger.with_candidate_filter(|candidate_filter| {
+            place(PlacementInputs {
                 text: routing.text.as_deref(),
                 tokens: routing.tokens.as_deref(),
-                headers,
+                headers: attempt.headers,
                 rid_key: routing.rid_key.as_deref(),
-                rid,
+                rid: attempt.body.rid(),
                 cache_namespace: routing.cache_namespace,
-                candidate_filter: None,
-                tried: &[],
-            },
-            placement::Stated::nothing,
-        ) else {
-            // Judged from the same candidates whether the pre-filter emptied
-            // or a self-filtering policy missed on an all-overloaded pool, so
-            // a shed keeps its Retry-After, retryability and metric.
-            let resp = match placement::failure_from(
-                all_workers,
-                model_id,
-                self.worker_registry.overload_shed_enabled(),
-            ) {
-                PlacementFailure::AllOverloaded(refusal)
-                | PlacementFailure::NoPlanBound(refusal) => refusal,
-                PlacementFailure::NoCandidates
-                | PlacementFailure::Unavailable
-                | PlacementFailure::PolicyDeclined(_)
-                | PlacementFailure::NoCompatiblePair { .. }
-                | PlacementFailure::PrefillAtCapacity => {
-                    // The verdict cannot tell a policy miss from a drained
-                    // pool; the pool can.
-                    let message = if all_workers.iter().any(|w| w.is_available()) {
-                        "Policy returned no eligible worker"
-                    } else {
-                        "All workers are unavailable (circuit breaker open or unhealthy)"
-                    };
-                    placement::no_available_workers(message)
-                }
-            };
-            return Err(self.report_refusal(
-                "Router::route_multipart_transcription",
-                model_id,
-                resp,
-            ));
+                candidate_filter,
+                tried: &tried,
+            })
+        })
+    }
+
+    /// The refusal of a transcription whose model has no worker in its HTTP
+    /// pool.
+    fn no_transcription_pool(&self, model_id: &str) -> Response {
+        self.report_refusal(
+            "Router::route_multipart_transcription",
+            model_id,
+            error::model_not_found(model_id),
+        )
+    }
+
+    /// The refusal of a transcription whose placement over `all_workers`,
+    /// its model's HTTP pool, answered no worker.
+    fn transcription_refusal(
+        &self,
+        model_id: &str,
+        all_workers: &[Arc<dyn Worker>],
+        miss: placement::SingleMiss,
+    ) -> Response {
+        // The verdict cannot tell a policy miss from a drained pool; the
+        // pool can.
+        let unavailable = || {
+            if all_workers.iter().any(|w| w.is_available()) {
+                "Policy returned no eligible worker"
+            } else {
+                "All workers are unavailable (circuit breaker open or unhealthy)"
+            }
         };
-        Ok(placed)
+        // Judged from what the placement said of the miss, and from the same
+        // candidates whether the pre-filter emptied or a self-filtering
+        // policy missed on an all-overloaded pool, so a shed keeps its
+        // Retry-After, retryability and metric.
+        let resp = match placement::miss_failure(
+            miss,
+            all_workers,
+            model_id,
+            self.worker_registry.overload_shed_enabled(),
+        ) {
+            PlacementFailure::AllOverloaded(refusal)
+            | PlacementFailure::NoPlanBound(refusal)
+            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            // The client's words stay, and the line names the engine's word.
+            PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
+                unavailable(),
+                placement::shed_under(name, None),
+            ),
+            // A pool nobody is in keeps the answer of the empty pool read
+            // ahead of a placement: under a controller it may empty inside
+            // the wait.
+            PlacementFailure::NoCandidates => error::model_not_found(model_id),
+            PlacementFailure::Unavailable
+            | PlacementFailure::PolicyDeclined(_)
+            | PlacementFailure::NoCompatiblePair { .. }
+            | PlacementFailure::PrefillAtCapacity => placement::no_available_workers(unavailable()),
+        };
+        self.report_refusal("Router::route_multipart_transcription", model_id, resp)
     }
 
     /// The send of a transcription to its worker: the trace headers, the
@@ -1353,21 +1945,28 @@ impl Router {
     /// pre-response transport failure builds the request again from held
     /// audio. Audio outside the configured bound is given to its one form and
     /// sent once. A form the request cannot build or a send that fails is the
-    /// finalized error answer.
+    /// finalized error answer; where `moves` holds, a send failure the retry
+    /// layer replays is left for it with the worker's breaker sample alone.
+    /// A send that fails is told through `placed`, the attempt's answer,
+    /// with the status the breaker takes. A form that cannot be built
+    /// reached no worker, and tells nothing.
     #[expect(
         clippy::too_many_arguments,
         reason = "the form inputs and the dispatch accounting are passed separately"
     )]
-    async fn send_transcription(
+    async fn send_transcription<A: Borrow<AudioFile>>(
         headers: Option<&HeaderMap>,
         body: &TranscriptionRequest,
-        audio: AudioFile,
+        audio: A,
         resend: bool,
-        worker: &dyn Worker,
+        placed: &placement::Placed,
         route: &'static str,
         canonical_model: Option<&str>,
         outcome: &RouteOutcome<'_>,
+        ledger: &AttemptLedger,
+        moves: bool,
     ) -> Result<reqwest::Response, Response> {
+        let worker = placed.worker().as_ref();
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
         let headers = Some(&headers_with_trace);
@@ -1388,7 +1987,7 @@ impl Router {
                 worker.api_key(),
             ))
         };
-        let first = match request(&audio) {
+        let first = match request(audio.borrow()) {
             Ok(first) => first,
             Err(e) => {
                 let resp = error::bad_request("multipart_build_failed", e);
@@ -1406,7 +2005,7 @@ impl Router {
             // resend never fires for it: build the request again (the inputs
             // that built the first form build the second).
             Err(e) if is_pre_response_transport_error(&e) => {
-                match held.as_ref().and_then(|audio| request(audio).ok()) {
+                match held.as_ref().and_then(|audio| request(audio.borrow()).ok()) {
                     Some(again) => {
                         Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
                         untraced(again.send()).await
@@ -1426,7 +2025,21 @@ impl Router {
                     cause(&e)
                 );
                 let err_resp = convert_reqwest_error(e);
-                outcome.send_failure(worker, &err_resp);
+                placed.ended(err_resp.status().as_u16(), || worker_answered(&err_resp));
+                if moves && is_retryable_response(&err_resp) {
+                    // The retry layer takes it to another worker: the
+                    // breaker's sample and the upstream-response counter of
+                    // a send failure; the router's terminal metric waits for
+                    // the answer the request ends on.
+                    worker_outcome(ledger, worker, err_resp.status());
+                    Metrics::record_router_upstream_response(
+                        metrics_labels::ROUTER_HTTP,
+                        err_resp.status().as_u16(),
+                        extract_error_code_from_response(&err_resp),
+                    );
+                } else {
+                    outcome.send_failure(ledger, worker, &err_resp);
+                }
                 Err(err_resp)
             }
         }
@@ -1524,7 +2137,11 @@ impl Router {
         source: RelaySource,
         load_guard: WorkerLoadGuard,
     ) -> Response {
-        let StreamRelayMode { is_stream, rechunk } = mode;
+        let StreamRelayMode {
+            is_stream,
+            rechunk,
+            usage,
+        } = mode;
         let status = res.status();
 
         if is_stream {
@@ -1546,7 +2163,7 @@ impl Router {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
             {
-                Some(ct) => ct.starts_with("text/event-stream"),
+                Some(ct) => names_event_stream(ct),
                 None => status.is_success(),
             };
             let rechunker = rechunk
@@ -1567,6 +2184,10 @@ impl Router {
                     mode: rechunker.map_or(ChunkMode::Plain, |rechunker| {
                         ChunkMode::Rechunk(Box::new(rechunker))
                     }),
+                    usage: status
+                        .is_success()
+                        .then(|| usage.map(StreamUsageObserver::new))
+                        .flatten(),
                 },
             );
             mark_upstream_answer(&mut response);
@@ -1585,13 +2206,28 @@ impl Router {
             .await
             {
                 Ok(body) => {
+                    if status.is_success() {
+                        if let Some(target) = usage {
+                            target.record_buffered(&body);
+                        }
+                    }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;
                     *response.headers_mut() = response_headers;
                     mark_upstream_answer(&mut response);
                     response
                 }
-                Err(error_response) => error_response,
+                Err(mut error_response) => {
+                    // The worker's head promised a body the read did not
+                    // finish: the outcome stays with the answer until it
+                    // stands as the request's final one.
+                    if status.is_success() {
+                        if let Some(target) = usage {
+                            InterruptedUsage::mark(&mut error_response, target);
+                        }
+                    }
+                    error_response
+                }
             };
             header_utils::insert_routed_worker_id(
                 response.headers_mut(),
@@ -1617,6 +2253,7 @@ impl Router {
         headers: &HeaderMap,
         body: Body,
         route: &'static str,
+        usage: Option<TenantUsageTarget>,
         source: RelaySource,
         load_guard: WorkerLoadGuard,
     ) -> Response {
@@ -1692,12 +2329,13 @@ impl Router {
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|ct| ct.to_str().ok())
-            .is_some_and(|ct| ct.starts_with("text/event-stream"));
+            .is_some_and(names_event_stream);
         self.forward_worker_response(
             res,
             StreamRelayMode {
                 is_stream,
                 rechunk: None,
+                usage,
             },
             source,
             load_guard,
@@ -1800,6 +2438,44 @@ impl Router {
         }
         keep_worker(Json(rerank_response).into_response())
     }
+}
+
+/// What a route that holds `request`'s body states of it for Grand Central
+/// alone, where the placement makes the route's call: the body's output
+/// limit, the facts of its caller the spec in force matches by, read off
+/// `headers` and `caller`, and under a limit of tokens the body's own size
+/// ([`Callers::states_sized`]). Both HTTP routers make this one call.
+///
+/// The size is the tenant rate limiter's own estimate of the body
+/// ([`TenantCharge::estimated_input_tokens`]): every token id it states,
+/// else 1.3 tokens a word of its text. The gateway walks a body one way,
+/// so a spec's limit and the limiter count one number. No routing text is
+/// handed on: the estimate reads the body, which a caller's tokens header
+/// does not stand for. Under a spec with no such limit the body is not
+/// walked. A request under the limiter and under such a limit is walked
+/// once for each.
+///
+/// `sized` is the request's own cell, which its attempts share: the first
+/// call under the limit fills it, and each later call of that request
+/// reads it, so a request is estimated once however often it is placed.
+/// A route that hands the limiter no tenant holds no cell and states no
+/// size: the limiter charges such a route nothing, and its requests take
+/// the estimate's defaults, which nothing asks for.
+#[inline]
+pub(super) fn stated_of_body<T: TenantCharge>(
+    callers: &Callers,
+    request: &T,
+    sized: Option<&OnceLock<u32>>,
+    headers: Option<&HeaderMap>,
+    caller: Option<&TenantRequestMeta>,
+) -> placement::Stated {
+    let limit = placement::Stated::of_limit(request.max_output_tokens());
+    let Some(sized) = sized else {
+        return callers.states(limit, headers, caller);
+    };
+    callers.states_sized(limit, headers, caller, || {
+        *sized.get_or_init(|| request.estimated_input_tokens(None))
+    })
 }
 
 /// Why a capped read of a worker body ended before the body was whole.
@@ -1944,6 +2620,7 @@ fn build_transcription_form(
 /// request ends. `Router::begin_route` builds it for the typed route,
 /// which ends through `answered_typed`, and for the multipart
 /// transcription route, which ends through `answered` and `answered_as`.
+#[derive(Clone)]
 struct RouteOutcome<'a> {
     model_label: Cow<'a, str>,
     endpoint: &'static str,
@@ -1977,14 +2654,14 @@ impl RouteOutcome<'_> {
     }
 
     /// A request the worker never answered. Its synthetic status feeds the
-    /// worker circuit breaker and worker-error metric (transport failures,
-    /// timeouts and connect errors must be visible to health tracking so the
-    /// same bad worker isn't picked repeatedly), then the upstream-response
-    /// counter and, as on `route_typed_request`, the terminal router_error
-    /// counter.
-    fn send_failure(&self, worker: &dyn Worker, err_resp: &Response) {
+    /// worker circuit breaker, by the request's `ledger`, and the
+    /// worker-error metric (transport failures, timeouts and connect errors
+    /// must be visible to health tracking so the same bad worker isn't picked
+    /// repeatedly), then the upstream-response counter and, as on
+    /// `route_typed_request`, the terminal router_error counter.
+    fn send_failure(&self, ledger: &AttemptLedger, worker: &dyn Worker, err_resp: &Response) {
         let err_status = err_resp.status();
-        worker_outcome(worker, err_status);
+        worker_outcome(ledger, worker, err_status);
         Metrics::record_router_upstream_response(
             metrics_labels::ROUTER_HTTP,
             err_status.as_u16(),
@@ -2073,9 +2750,16 @@ impl RouteOutcome<'_> {
 }
 
 /// The worker's side of a request's outcome: the status feeds its circuit
-/// breaker, and a server error the worker-error metric.
-fn worker_outcome(worker: &dyn Worker, status: StatusCode) {
-    worker.record_outcome(status.as_u16());
+/// breaker by the request's `ledger`, one failure a request however many
+/// of its attempts met the worker, and a server error the worker-error
+/// metric.
+fn worker_outcome(ledger: &AttemptLedger, worker: &dyn Worker, status: StatusCode) {
+    ledger.record_outcome(worker, status.as_u16());
+    worker_error(status);
+}
+
+/// The worker-error metric of a server error.
+fn worker_error(status: StatusCode) {
     if status.is_server_error() {
         Metrics::record_worker_error(
             metrics_labels::WORKER_REGULAR,
@@ -2086,13 +2770,24 @@ fn worker_outcome(worker: &dyn Worker, status: StatusCode) {
 }
 
 /// Relays a streamed transcription body to the client; the worker's and the
-/// router's outcome is attributed when the stream ends, by the relay task.
+/// router's outcome is attributed when the stream ends, by the relay task,
+/// which holds the request's `charges` for the breaker's sample.
+///
+/// The task tells Grand Central the same status through `end`, its
+/// handle on the request's end. A client that left a good answer is told
+/// by nobody, as on the typed route's relay.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the answer, its accounting and the request's end are passed separately"
+)]
 fn relay_transcription_stream(
     res: reqwest::Response,
     status: StatusCode,
     worker: &Arc<dyn Worker>,
+    end: placement::RequestEnd,
     load_guard: WorkerLoadGuard,
     outcome: RouteOutcome<'_>,
+    charges: Charges,
     start: Instant,
 ) -> Response {
     // Preserve the upstream content-type verbatim. A `stream=true`
@@ -2174,7 +2869,13 @@ fn relay_transcription_stream(
         } else {
             stream_header_status
         };
-        worker_outcome(worker_for_stream.as_ref(), effective_status);
+        charges.record_outcome(worker_for_stream.as_ref(), effective_status.as_u16());
+        worker_error(effective_status);
+        // The engine hears the status the breaker took. A relay that failed
+        // is the gateway's word, not the worker's answer.
+        if !(client_disconnected && stream_header_status.is_success()) {
+            end.report(effective_status.as_u16(), || !stream_failed);
+        }
         // A client disconnect gets no terminal router metric: it is
         // neither a completed request (duration) nor a router or
         // worker failure (error). Worker-level attribution above
@@ -2195,21 +2896,25 @@ fn relay_transcription_stream(
 
 /// Buffers a transcription body, read under the ingress payload cap; the
 /// worker's and the router's outcome is attributed from the response the
-/// client sees.
+/// client sees. Grand Central hears that response's status through
+/// `placed`, the attempt's answer: the worker answered where its body was
+/// read whole, or was refused for its size.
 async fn buffer_transcription_response(
     res: reqwest::Response,
     status: StatusCode,
-    worker: &dyn Worker,
+    placed: &placement::Placed,
     max_payload_size: usize,
     outcome: &RouteOutcome<'_>,
+    ledger: &AttemptLedger,
     start: Instant,
 ) -> Response {
+    let worker = placed.worker().as_ref();
     let response_headers = header_utils::preserve_response_headers(res.headers());
     // The same capped read as every typed route's buffered answer: a
     // body above the ingress payload limit is a misbehaving worker
     // and ends as a 502 before memory grows, and the request's own
     // timeout ends the request as it does before the head.
-    let (mut response, reason) =
+    let (mut response, reason, read) =
         match Router::read_worker_body_capped(res.bytes_stream(), max_payload_size, worker.url())
             .await
         {
@@ -2218,14 +2923,14 @@ async fn buffer_transcription_response(
                 *response.status_mut() = status;
                 *response.headers_mut() = response_headers;
                 // The worker's own answer: its status names the reason.
-                (response, error_reason_from_status(status))
+                (response, error_reason_from_status(status), true)
             }
             // The gateway's own answer for a read that failed (a body cut
             // short, one over the limit, the request's timeout): its code
             // names the reason, not the worker-style reason of its status.
             Err(error_response) => {
                 let reason = error_reason_for_response(&error_response);
-                (error_response, reason)
+                (error_response, reason, false)
             }
         };
     // The routed worker's id on the error answers too, as the typed
@@ -2237,7 +2942,8 @@ async fn buffer_transcription_response(
     // into a local 5xx, and we want the circuit breaker + metrics to see
     // that. Streaming outcomes are owned by `relay_transcription_stream`.
     let final_status = response.status();
-    worker_outcome(worker, final_status);
+    worker_outcome(ledger, worker, final_status);
+    placed.ended(final_status.as_u16(), || read || worker_answered(&response));
     outcome.answered_as(final_status, reason, start);
 
     response
@@ -2438,6 +3144,43 @@ impl Router {
         })
     }
 
+    /// The worker whose model a request that states none is placed under
+    /// where an engine decides: the first HTTP worker of a fleet that
+    /// serves one model alone. Every worker of such a fleet names that
+    /// model. Stated to the engine, the model finds the binding that names
+    /// it, as for a request that names it. Two roads ask: a body streamed
+    /// through unread, whatever it names ([`Self::route_streaming_request`]),
+    /// and a typed request that names no model
+    /// ([`Self::route_typed_request_once`]). So one body is decided alike
+    /// whether it streams or buffers. The classic road asks the model-less
+    /// id's policy and reads no worker for a name.
+    ///
+    /// `None` where the fleet serves several models, counted as the body's
+    /// path counts them ([`Self::request_body_path`]): untagged workers
+    /// beside a model make two. A fleet of untagged workers names the
+    /// model-less id itself, and one with no HTTP worker names nobody: the
+    /// request is placed under that id, as before.
+    fn worker_of_the_served_model(&self) -> Option<Arc<dyn Worker>> {
+        if self.worker_registry.model_count() > 1 {
+            return None;
+        }
+        let fleet = self.worker_registry.global_generation();
+        fleet.pool(RoutingPool::HttpRegular).first().cloned()
+    }
+
+    /// What a streamed request states where the engine decides or a
+    /// controller is asked: its caller alone, off the meta its tenant
+    /// resolution left on it. The meta is looked up under a spec that
+    /// matches by a caller, and nowhere else. `None` under a spec with a
+    /// limit of tokens, whose requests are not streamed: such a limit
+    /// charges the size of a body this road does not read.
+    #[inline]
+    fn streamed_caller(&self, req: &Request<Body>) -> Option<placement::Stated> {
+        let caller = || req.extensions().get::<TenantRequestMeta>();
+        let callers = self.policy_registry.callers();
+        callers.states_unread(placement::Stated::nothing(), Some(req.headers()), caller)
+    }
+
     /// Streamed pass-through: select a worker from headers alone and
     /// forward the raw body verbatim (JSON validation and normalization
     /// defer to the worker). `Err` hands the request back untouched —
@@ -2455,6 +3198,16 @@ impl Router {
             }
             BodyPath::Stream(reason) => reason,
         };
+        // A streamed request reaches no extractor, and the extractor alone
+        // decodes a body under `gzip`. A request whose body it decodes is
+        // handed back for the buffered path; a body under any other coding
+        // streams as a plain body does, its bytes as they came. Asked here,
+        // where the body would stream, a request that buffers anyway is not
+        // asked.
+        if openai_protocol::validated::under_gzip_alone(&req) {
+            Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_CONTENT_ENCODING);
+            return Err(req);
+        }
         // A streamed request reaches no handler and none of its extractors:
         // the Messages route's version check is made here, with the route's
         // own answer, before a worker is selected. A refused request takes
@@ -2464,6 +3217,10 @@ impl Router {
                 return Ok(refused);
             }
         }
+        // The body is not read, so the route knows no model of the request:
+        // it counts and relays under the model-less id. Where an engine
+        // decides, the placement alone is asked under the model the fleet
+        // serves (below).
         let model_id = UNKNOWN_MODEL_ID;
         // Buffered-path parity: a valid tokens hint is exactly what selection
         // would have received there (text is never extracted alongside it).
@@ -2472,19 +3229,57 @@ impl Router {
         // that needs partitioned affinity must take the buffered path.
         // Routing-key override is excluded by the body-path gate above.
         let hinted_tokens = header_utils::parse_routing_tokens_hint(Some(req.headers()));
-        let Some(placed) = self.select_worker_for_model(
-            model_id,
-            None,
-            hinted_tokens.as_deref(),
-            Some(req.headers()),
-            None,
-            None,
-            None,
-            None,
-            &[],
-            // No body is parsed on this path: nothing is stated.
-            placement::Stated::nothing,
-        ) else {
+        let inputs = PlacementInputs {
+            tokens: hinted_tokens.as_deref(),
+            headers: Some(req.headers()),
+            ..Default::default()
+        };
+        // No body is parsed on this path: nothing is stated.
+        let stated = placement::Stated::nothing;
+        // Who decides is read under an engine alone, as the typed route
+        // reads it.
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        let selected = if own.0.is_none() {
+            self.select_worker_for_model(own, model_id, inputs, stated)
+        } else {
+            // Under an engine the request states its caller alone, read
+            // here as a value. Under a limit of tokens it cannot stream:
+            // the limit charges the body's own size, whatever a tokens hint
+            // says, so the request goes back to be read. The spec needs
+            // the body, and the path's reason says so.
+            let Some(stated) = self.streamed_caller(&req) else {
+                Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_POLICY_NEEDS_TEXT);
+                return Err(req);
+            };
+            // The engine finds a request's binding by its model. The route
+            // states the one this fleet serves, as a typed request names it.
+            let named_by = self.worker_of_the_served_model();
+            let served = named_by
+                .as_deref()
+                .map_or(model_id, |worker| worker.model_id());
+            match own.decider(&self.policy_registry) {
+                placement::Decider::Here(own) => {
+                    self.select_worker_for_model(own, served, inputs, move || stated)
+                }
+                // A gateway under a controller asks it, and waits for its
+                // answer here and nowhere else. The ask states the caller
+                // as a value: no borrow of the request's body stands across
+                // the wait.
+                placement::Decider::Controller(asking) => {
+                    let ask = self.ask_worker(&asking, served, &inputs, stated);
+                    let asked = ask.await;
+                    // The selection states the caller again where it places
+                    // the answer, under the spec in force behind the wait. A
+                    // limit of tokens that came in force during the wait is
+                    // not read here: the request states what its ask stated.
+                    let stated = || self.streamed_caller(&req).unwrap_or(stated);
+                    self.select_asked_worker_for_model(own, asked, served, inputs, stated)
+                }
+            }
+        };
+        // A miss is answered on the buffered path, which asks the placement
+        // again and judges what it says of it.
+        let Ok(placed) = selected else {
             Metrics::record_request_body_path(BODY_PATH_BUFFERED, REASON_NO_AVAILABLE_WORKER);
             return Err(req);
         };
@@ -2526,18 +3321,27 @@ impl Router {
         .emit();
 
         let (parts, body) = req.into_parts();
+        let usage_model_label = self.worker_registry.metric_model_label(worker.model_id());
+        let usage_target = self.usage_target(
+            parts.extensions.get::<TenantRequestMeta>(),
+            usage_model_label,
+            route,
+            endpoint,
+        );
         let mut headers_with_trace = parts.headers;
         inject_trace_context_http(&mut headers_with_trace);
 
-        let response = self
+        let mut response = self
             .send_streamed_request(
                 &headers_with_trace,
                 body,
                 route,
+                usage_target,
                 RelaySource::new(model_id, route, Arc::clone(worker)),
                 load_guard,
             )
             .await;
+        InterruptedUsage::record_final(&mut response);
 
         events::RequestReceivedEvent {}.emit();
         let status = response.status();
@@ -2835,11 +3639,12 @@ impl RouterTrait for Router {
     async fn route_messages_count_tokens(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        self.route_typed_request(headers, None, body, "/v1/messages/count_tokens", model_id)
+        let route = "/v1/messages/count_tokens";
+        self.route_typed_request_of(headers, None, Some(tenant_meta), body, route, model_id)
             .await
     }
 
@@ -2923,18 +3728,19 @@ impl RouterTrait for Router {
     async fn route_decisions(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: DecisionsRequest,
         model_id: &str,
     ) -> Response {
-        self.route_typed_request(headers, None, body, "/v1/decisions", model_id)
+        let route = "/v1/decisions";
+        self.route_typed_request_of(headers, None, Some(tenant_meta), body, route, model_id)
             .await
     }
 
     async fn route_systemone(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: SystemOneRequest,
         model_id: &str,
     ) -> Response {
@@ -2949,20 +3755,22 @@ impl RouterTrait for Router {
         {
             return error::model_not_found(model_id);
         }
-        self.route_typed_request(headers, None, body, "/v1/systemone", model_id)
+        let route = "/v1/systemone";
+        self.route_typed_request_of(headers, None, Some(tenant_meta), body, route, model_id)
             .await
     }
 
     async fn route_audio_transcriptions(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: &TranscriptionRequest,
         audio: AudioFile,
         model_id: &str,
     ) -> Response {
         self.route_multipart_transcription(
             headers,
+            Some(tenant_meta),
             body,
             audio,
             "/v1/audio/transcriptions",
@@ -2974,14 +3782,15 @@ impl RouterTrait for Router {
     async fn route_rerank(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: RerankRequest,
         model_id: &str,
     ) -> Response {
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let response_spec = RerankResponseSpec::from(&body);
+        let caller = Some(tenant_meta);
         let response = self
-            .route_typed_request(headers, None, body, "/v1/rerank", model_id)
+            .route_typed_request_of(headers, None, caller, body, "/v1/rerank", model_id)
             .await;
         if response.status().is_success() {
             Self::build_rerank_response(
@@ -2999,10 +3808,12 @@ impl RouterTrait for Router {
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/sessions",
             metrics_labels::ENDPOINT_REALTIME_SESSIONS,
@@ -3013,10 +3824,12 @@ impl RouterTrait for Router {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/client_secrets",
             metrics_labels::ENDPOINT_REALTIME_CLIENT_SECRETS,
@@ -3027,10 +3840,12 @@ impl RouterTrait for Router {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/transcription_sessions",
             metrics_labels::ENDPOINT_REALTIME_TRANSCRIPTION,
@@ -3051,15 +3866,18 @@ impl RouterTrait for Router {
         );
 
         let auth_header = header_utils::extract_auth_header(Some(&parts.headers), None);
+        // The caller's record stays on the request's parts: the selection
+        // looks it up where the engine decides.
+        let caller = || parts.extensions.get::<TenantRequestMeta>();
         let worker = self
-            .select_realtime_worker(model, Some(&parts.headers))
+            .select_realtime_worker(model, Some(&parts.headers), caller)
             .await;
 
         handle_realtime_ws(
             RealtimeLabels::HTTP,
             parts,
             model.to_owned(),
-            worker.map(GatewayWorker::handle),
+            worker,
             auth_header,
             Arc::clone(&self.realtime_registry),
         )
@@ -3096,8 +3914,9 @@ impl RouterTrait for Router {
         );
 
         let auth_header = header_utils::extract_auth_header(Some(&parts.headers), None);
+        let caller = || parts.extensions.get::<TenantRequestMeta>();
         let worker = self
-            .select_realtime_worker(&parsed.model, Some(&parts.headers))
+            .select_realtime_worker(&parsed.model, Some(&parts.headers), caller)
             .await;
 
         let bind_addr = self
@@ -3108,7 +3927,7 @@ impl RouterTrait for Router {
             RealtimeLabels::HTTP,
             parts.headers,
             parsed,
-            worker.map(GatewayWorker::handle),
+            worker,
             auth_header,
             bind_addr,
             self.webrtc_stun_server.clone(),
@@ -3121,6 +3940,18 @@ impl RouterTrait for Router {
         "regular"
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/body_sizes.rs"]
+pub(super) mod body_sizes;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/callers.rs"]
+mod callers;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/router/realtime_sessions.rs"]
+mod realtime_sessions;
 
 #[cfg(test)]
 mod tests {
@@ -3156,7 +3987,7 @@ mod tests {
                     REASON_RETRYABLE, REASON_RETRY_FORFEITED, REASON_ROUTING_KEY_OVERRIDE,
                     REASON_WASM_REQUEST_HOOK,
                 },
-                placement::tests::{engine_on, hearing_engine_on},
+                placement::tests::{engine_on, hearing_engine_on, Refusing},
                 request_lease::test_probe::{spawn_release_gated_stub, DropProbeRequest},
                 test_support::fast_retry_config,
             },
@@ -3167,6 +3998,7 @@ mod tests {
         tenant::TenantKey,
     };
 
+    mod tenant_token_metrics;
     mod transcription;
 
     /// Accepts `kill_first` connections and closes them before any response
@@ -3264,6 +4096,7 @@ mod tests {
         let response = router
             .route_multipart_transcription(
                 None,
+                None,
                 &body,
                 audio,
                 "/v1/audio/transcriptions",
@@ -3278,6 +4111,332 @@ mod tests {
             "one send and one resend reach the worker"
         );
         assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+    }
+
+    /// A held clip sent to the transcription route of `router`.
+    async fn transcribe_clip(router: &Router) -> Response {
+        transcribe_clip_as(router, false).await
+    }
+
+    /// [`transcribe_clip`], asked as a stream where `stream` holds.
+    async fn transcribe_clip_as(router: &Router, stream: bool) -> Response {
+        let body = TranscriptionRequest {
+            model: "m".to_string(),
+            stream: stream.then_some(true),
+            ..Default::default()
+        };
+        let audio = AudioFile {
+            bytes: Bytes::from_static(b"RIFF-clip"),
+            file_name: "clip.wav".to_string(),
+            content_type: Some("audio/wav".to_string()),
+        };
+        router
+            .route_multipart_transcription(
+                None,
+                None,
+                &body,
+                audio,
+                "/v1/audio/transcriptions",
+                UNKNOWN_MODEL_ID,
+            )
+            .await
+    }
+
+    /// A transcription whose worker answers a retryable status at its head
+    /// goes to another worker of the model, as a typed request does: the
+    /// caller reads the answer of the worker that serves it.
+    #[tokio::test]
+    async fn a_transcription_moves_to_another_worker_behind_a_retryable_answer() {
+        let route = ["/v1/audio/transcriptions"];
+        let (failing, failed) =
+            fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let (serving, served) = fixed_status_upstream(&route, StatusCode::OK).await;
+        let mut router = breaker_router(&[&failing, &serving], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+
+        // Two requests: the rotation names each worker first once.
+        for _ in 0..2 {
+            assert_eq!(transcribe_clip(&router).await.status(), StatusCode::OK);
+        }
+
+        assert_eq!(served.load(AtomicOrdering::SeqCst), 2);
+        assert!(
+            failed.load(AtomicOrdering::SeqCst) >= 1,
+            "the failing worker was asked first at least once"
+        );
+    }
+
+    /// A transcription whose worker closes every connection unanswered goes
+    /// to another worker of the model once its one resend failed too.
+    #[tokio::test]
+    async fn a_transcription_moves_to_another_worker_behind_a_failed_send() {
+        let (dead, refused) = flaky_upstream(usize::MAX).await;
+        let (live, _) = flaky_upstream(0).await;
+        let mut router = breaker_router(
+            &[&format!("http://{dead}"), &format!("http://{live}")],
+            fast_retry_config(3),
+            5,
+        );
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+
+        for _ in 0..2 {
+            assert_eq!(transcribe_clip(&router).await.status(), StatusCode::OK);
+        }
+
+        assert!(
+            refused.load(AtomicOrdering::SeqCst) >= 2,
+            "the dead worker took a send and its resend at least once"
+        );
+    }
+
+    /// When every worker answers a retryable status the caller reads the
+    /// last worker's answer whole, behind as many attempts as the retry
+    /// config allows, each to a worker not yet tried.
+    #[tokio::test]
+    async fn a_transcription_out_of_attempts_is_answered_by_its_last_worker() {
+        let route = ["/v1/audio/transcriptions"];
+        let (first, first_hits) =
+            fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let (second, second_hits) =
+            fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let mut router = breaker_router(&[&first, &second], fast_retry_config(2), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream failed"));
+        assert_eq!(first_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(second_hits.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// Audio over the retry buffer cannot be built again: the answer of its
+    /// one attempt stands although another worker serves the model.
+    #[tokio::test]
+    async fn a_transcription_larger_than_the_retry_buffer_stays_with_its_worker() {
+        let route = ["/v1/audio/transcriptions"];
+        let (failing, failed) =
+            fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let (serving, served) = fixed_status_upstream(&route, StatusCode::OK).await;
+        let mut router = breaker_router(&[&failing, &serving], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64 - 1;
+
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            statuses.push(transcribe_clip(&router).await.status());
+        }
+        statuses.sort();
+
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE],
+            "the rotation names each worker once and each answer stands"
+        );
+        assert_eq!(failed.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(served.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    /// Three attempts of one transcription on a worker that cannot serve it
+    /// now are one failure for its breaker, the moved attempts and the relay
+    /// of the last answer together: the threshold counts failed requests.
+    #[tokio::test]
+    async fn a_transcription_charges_its_worker_one_failure_a_request() {
+        let route = ["/v1/audio/transcriptions"];
+        let (url, hits) = fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let mut router = breaker_router(&[&url], fast_retry_config(3), 2);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let worker = router.worker_registry.get_all().remove(0);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("upstream failed"),
+            "the third attempt reaches the worker and its answer is relayed"
+        );
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(
+            worker.circuit_breaker_state(),
+            CircuitState::Closed,
+            "one failed request is one failure, under the threshold of two"
+        );
+
+        transcribe_clip(&router).await;
+        assert_eq!(
+            worker.circuit_breaker_state(),
+            CircuitState::Open,
+            "the second failed request reaches the threshold"
+        );
+    }
+
+    /// The last answer of a streamed transcription is relayed by a task that
+    /// outlives its attempt: its breaker sample is the request's too.
+    #[tokio::test]
+    async fn a_streamed_transcription_charges_its_worker_one_failure_a_request() {
+        let route = ["/v1/audio/transcriptions"];
+        let (url, hits) = fixed_status_upstream(&route, StatusCode::SERVICE_UNAVAILABLE).await;
+        let mut router = breaker_router(&[&url], fast_retry_config(3), 2);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let worker = router.worker_registry.get_all().remove(0);
+
+        let response = transcribe_clip_as(&router, true).await;
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // The relay's task samples the breaker before it ends the body.
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream failed"));
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+    }
+
+    /// A transcription whose every send fails is one failure for its worker
+    /// as well: the sends of the moved attempts and of the last one.
+    #[tokio::test]
+    async fn a_transcription_whose_sends_fail_charges_its_worker_one_failure() {
+        let (dead, accepted) = flaky_upstream(usize::MAX).await;
+        let mut router = breaker_router(&[&format!("http://{dead}")], fast_retry_config(3), 2);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let worker = router.worker_registry.get_all().remove(0);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            accepted.load(AtomicOrdering::SeqCst),
+            6,
+            "three attempts reach the worker, each a send and its resend"
+        );
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+    }
+
+    /// The tried list behind two attempts of one transcription that each
+    /// move on from `url`, the lone worker of its router. The attempts share
+    /// the list as `route_multipart_transcription` hands it to them.
+    async fn tried_behind_two_attempts(url: &str) -> Vec<String> {
+        let mut router = breaker_router(&[url], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let body = TranscriptionRequest {
+            model: "m".to_string(),
+            ..Default::default()
+        };
+        let audio = AudioFile {
+            bytes: Bytes::from_static(b"RIFF-clip"),
+            file_name: "clip.wav".to_string(),
+            content_type: Some("audio/wav".to_string()),
+        };
+        let route = "/v1/audio/transcriptions";
+        let routing = router.routing_derivatives(None, &body);
+        let outcome = router.begin_route(route, UNKNOWN_MODEL_ID, false);
+        let tried = parking_lot::Mutex::new(Vec::new());
+        let ledger = AttemptLedger::default();
+        let attempt = TranscriptionAttempt {
+            headers: None,
+            caller: None,
+            body: &body,
+            route,
+            model_id: UNKNOWN_MODEL_ID,
+            canonical_model: None,
+            routing: &routing,
+            is_stream: false,
+            outcome: &outcome,
+            start: Instant::now(),
+            ledger: &ledger,
+            tried: &tried,
+        };
+        for _ in 0..2 {
+            let moved = router
+                .transcription_attempt(&attempt, &audio, true, true)
+                .await;
+            assert!(is_retryable_response(&moved), "the attempt moves on");
+        }
+        let engines = tried.lock().clone();
+        engines
+    }
+
+    /// A worker that answers a retryable status to two attempts of one
+    /// transcription is one engine on the tried list, as on the typed route:
+    /// the list's length is the retry number a placement reads.
+    #[tokio::test]
+    async fn a_transcription_answered_twice_by_a_worker_tried_it_once() {
+        let (url, hits) = fixed_status_upstream(
+            &["/v1/audio/transcriptions"],
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+
+        let tried = tried_behind_two_attempts(&url).await;
+
+        assert_eq!(
+            hits.load(AtomicOrdering::SeqCst),
+            2,
+            "both attempts reach it"
+        );
+        assert_eq!(tried, [url]);
+    }
+
+    /// A worker whose sends fail in two attempts of one transcription is one
+    /// engine on the tried list as well.
+    #[tokio::test]
+    async fn a_transcription_whose_sends_failed_twice_tried_its_worker_once() {
+        let (dead, accepted) = flaky_upstream(usize::MAX).await;
+        let url = format!("http://{dead}");
+
+        let tried = tried_behind_two_attempts(&url).await;
+
+        assert_eq!(
+            accepted.load(AtomicOrdering::SeqCst),
+            4,
+            "both attempts reach it, each a send and its resend"
+        );
+        assert_eq!(tried, [url]);
+    }
+
+    /// A 500 the worker itself answered is its verdict on the audio: a lone
+    /// worker is sent the transcription once and its answer is returned with
+    /// its body, as a typed request's is.
+    #[tokio::test]
+    async fn a_workers_own_500_is_not_replayed_on_a_transcription() {
+        let route = ["/v1/audio/transcriptions"];
+        let (url, hits) = fixed_status_upstream(&route, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let mut router = breaker_router(&[&url], fast_retry_config(5), 2);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let worker = router.worker_registry.get_all().remove(0);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            hits.load(AtomicOrdering::SeqCst),
+            1,
+            "the worker's answer is definitive for this audio"
+        );
+        assert!(!is_retryable_response(&response));
+        assert_eq!(worker.circuit_breaker_state(), CircuitState::Closed);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream failed"));
+    }
+
+    /// With two workers the transcription moves to the other one once; the
+    /// second definitive answer stands, and neither worker is asked again.
+    #[tokio::test]
+    async fn a_workers_own_500_moves_a_transcription_to_another_worker_once() {
+        let route = ["/v1/audio/transcriptions"];
+        let (url_a, hits_a) =
+            fixed_status_upstream(&route, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let (url_b, hits_b) =
+            fixed_status_upstream(&route, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let mut router = breaker_router(&[&url_a, &url_b], fast_retry_config(5), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("upstream failed"));
+        assert_eq!(hits_a.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hits_b.load(AtomicOrdering::SeqCst), 1);
     }
 
     /// Audio over the retry buffer is sent once, and its failure stands.
@@ -3298,6 +4457,7 @@ mod tests {
 
         let response = router
             .route_multipart_transcription(
+                None,
                 None,
                 &body,
                 audio,
@@ -3338,6 +4498,7 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
@@ -3710,43 +4871,125 @@ mod tests {
         assert!(worker.is_healthy());
     }
 
+    /// The own placer of `router`, as its routes are handed it: no
+    /// controller stands behind a router of these cases.
+    fn own_placer(router: &Router) -> placement::OwnPlacer {
+        let own = placement::OwnPlacer(router.policy_registry.engine());
+        match own.decider(&router.policy_registry) {
+            placement::Decider::Here(own) => own,
+            placement::Decider::Controller(_) => panic!("no controller is asked"),
+        }
+    }
+
+    /// The selection of `router` for a request of `model_id` that states
+    /// nothing but `rid`.
+    fn select_for(
+        router: &Router,
+        model_id: &str,
+        rid: Option<&str>,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        let inputs = PlacementInputs {
+            rid,
+            ..Default::default()
+        };
+        let stated = placement::Stated::nothing;
+        router.select_worker_for_model(own_placer(router), model_id, inputs, stated)
+    }
+
     #[test]
     fn model_less_selection_uses_live_availability_from_shared_pool() {
         let router = create_test_unhealthy_router();
 
-        let selected = router
-            .select_worker_for_model(
-                UNKNOWN_MODEL_ID,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                placement::Stated::nothing,
-            )
-            .unwrap();
+        let selected = select_for(&router, UNKNOWN_MODEL_ID, None).unwrap();
         assert!(selected.is_available());
 
         for worker in router.worker_registry.get_all() {
             worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
         }
-        assert!(router
-            .select_worker_for_model(
-                UNKNOWN_MODEL_ID,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                placement::Stated::nothing,
-            )
-            .is_none());
+        assert!(select_for(&router, UNKNOWN_MODEL_ID, None).is_err());
+    }
+
+    /// A spec whose first binding holds the requests of `model-a` to the
+    /// workers labelled `tier=gold`, taken over the gateway's own table of
+    /// stages, which says that the gateway holds labels.
+    fn holding_model_a_to_gold(policies: &PolicyRegistry) {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        use crate::config::types::RouterConfig;
+
+        const HOLDS_MODEL_A: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "view":{"labels":["tier=gold"]},
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"model-a","labels":["tier=gold"]},"profile":"p"},
+                        {"match":{"model":"*"},"profile":"p"}]}"#;
+        let document: PolicySpec = serde_json::from_str(HOLDS_MODEL_A).expect("a policy document");
+        let stages = RouterConfig::default().stage_table(None);
+        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+        engine_on(policies, spec.expect("the gateway's table holds labels"));
+    }
+
+    /// A worker of `model` at `url` that carries each of `labels`.
+    fn labelled_worker(url: &str, model: &str, labels: &[(&str, &str)]) -> BasicWorker {
+        let mut worker = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .models(vec![ModelCard::new(model)]);
+        for (label, value) in labels {
+            worker = worker.label(*label, *value);
+        }
+        worker.build()
+    }
+
+    /// The gateway takes a spec that lists labels, and holds a labelled
+    /// binding's request to the workers that carry them: every typed
+    /// request of the model reaches the labelled worker, and the other
+    /// worker of the model takes none. A body streamed through unread is
+    /// asked under the one model its fleet serves, and so is a typed
+    /// request that names no model: the same binding holds each.
+    #[tokio::test]
+    async fn a_labelled_bindings_request_reaches_its_labelled_worker() {
+        let mut workers = Vec::new();
+        let mut counts = Vec::new();
+        for (model, labels) in [("model-a", &[][..]), ("model-a", &[("tier", "gold")][..])] {
+            let (url, count) = fixed_status_upstream(&["/generate"], StatusCode::OK).await;
+            workers.push(labelled_worker(&url, model, labels));
+            counts.push(count);
+        }
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
+        holding_model_a_to_gold(&router.policy_registry);
+
+        for _ in 0..4 {
+            let typed: GenerateRequest =
+                serde_json::from_value(json!({ "text": "hello" })).unwrap();
+            let response = router
+                .route_typed_request(None, None, typed, "/generate", "model-a")
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(answered_by(&counts), [0, 4], "the labelled worker alone");
+        for _ in 0..4 {
+            let streamed = router
+                .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+                .await;
+            let Ok(response) = streamed else {
+                panic!("the labelled binding did not take the streamed body");
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(answered_by(&counts), [0, 8], "the streamed bodies too");
+        for _ in 0..4 {
+            assert_eq!(typed_of_no_model(&router).await.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            answered_by(&counts),
+            [0, 12],
+            "and the requests of no model"
+        );
+        assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
     }
 
     #[tokio::test]
@@ -3784,6 +5027,92 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("1")
         );
+    }
+
+    /// What the typed route answers a single request by the engine's
+    /// word, on a pool whose two workers are open. A model that the policy
+    /// spec in force binds no single-request plan for is refused with a
+    /// 501 under the cause's own code. A decision the engine refuses is a
+    /// 500 under its own code. Neither carries a retry hint, and the route
+    /// replays neither. Judged from the pool, each read as every worker
+    /// unavailable, with a retry hint. A filter of the spec that keeps
+    /// nobody still reads so, and the refusal's line names the filter. A
+    /// model nobody serves keeps its 404 under each spec. For the 501 and
+    /// the 500 the gateway's own selection has no like case: it reads no
+    /// spec, and it has no engine to refuse. Its own miss on a pool that
+    /// is down reads as before, and its line keeps the route's own
+    /// sentence, with no word of an engine (`single_failure`, in
+    /// `model_gateway/src/routers/common/placement.rs`).
+    #[tokio::test]
+    async fn the_typed_route_answers_a_single_request_by_the_engines_word() {
+        let answered = |refusing: Option<Refusing>, model: &'static str| async move {
+            let router = create_test_regular_router();
+            match refusing {
+                Some(refusing) => refusing.single_on(&router.policy_registry),
+                // The gateway's own selection, on a pool that is down.
+                None => router.worker_registry.get_all().iter().for_each(|worker| {
+                    worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+                }),
+            }
+            let request = DropProbeRequest {
+                text: "refused".to_string(),
+                _probe: Arc::new(()),
+            };
+            router
+                .route_typed_request(None, None, request, "/generate", model)
+                .await
+        };
+        let hint = |response: &Response| {
+            let hint = response.headers().get(RETRY_AFTER);
+            hint.and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+
+        let unbound = answered(Some(Refusing::Unbound), UNKNOWN_MODEL_ID).await;
+        assert_eq!(unbound.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            extract_error_code_from_response(&unbound),
+            placement::NO_PLAN_BOUND_CODE
+        );
+        assert_eq!(
+            placement::refusal_reason(&unbound),
+            Some("the policy spec in force binds no single-request plan for model 'unknown'")
+        );
+
+        let faulted = answered(Some(Refusing::Faulted), UNKNOWN_MODEL_ID).await;
+        assert_eq!(faulted.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            extract_error_code_from_response(&faulted),
+            placement::DECISION_FAILED_CODE
+        );
+        for refused in [&unbound, &faulted] {
+            assert_eq!(hint(refused), None);
+            assert!(!is_retryable_response(refused));
+        }
+
+        let nobody = answered(Some(Refusing::Nobody), UNKNOWN_MODEL_ID).await;
+        let down = answered(None, UNKNOWN_MODEL_ID).await;
+        for response in [&nobody, &down] {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                extract_error_code_from_response(response),
+                placement::NO_AVAILABLE_WORKERS_CODE
+            );
+            assert_eq!(hint(response).as_deref(), Some("1"));
+        }
+        assert_eq!(
+            placement::refusal_reason(&nobody),
+            Some("Grand Central shed the request under nobody")
+        );
+        assert_eq!(
+            placement::refusal_reason(&down),
+            Some("All workers are unavailable (circuit breaker open or unhealthy)")
+        );
+
+        for refusing in [Refusing::Unbound, Refusing::Faulted, Refusing::Nobody] {
+            let unserved = answered(Some(refusing), "nobody-serves-this").await;
+            assert_eq!(unserved.status(), StatusCode::NOT_FOUND, "{refusing:?}");
+        }
     }
 
     /// Loopback POST stub answering `status` with a JSON body on the given
@@ -3862,6 +5191,7 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
@@ -3982,6 +5312,7 @@ mod tests {
         let ledger = AttemptLedger::default();
         let attempt = TypedAttempt {
             headers: None,
+            caller: None,
             lease: &lease,
             route: "/generate",
             model_id: UNKNOWN_MODEL_ID,
@@ -3989,10 +5320,15 @@ mod tests {
             is_stream: false,
             ledger: &ledger,
             tried: &tried,
+            usage_target: None,
+            body_tokens: None,
         };
+        let site = "Router::route_typed_request";
         let select = || {
+            let own = own_placer(&router);
+            let selected = router.select_worker_for_attempt(&attempt, own, UNKNOWN_MODEL_ID);
             let worker = router
-                .select_worker_for_attempt(&attempt)
+                .selected_or_refusal(site, UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, selected)
                 .expect("the pool has a worker to give");
             worker.url().to_string()
         };
@@ -4412,7 +5748,9 @@ mod tests {
         let handle = recorder.handle();
         let _guard = metrics::set_default_local_recorder(&recorder);
         let client = http_client();
-        let worker = BasicWorkerBuilder::new("http://worker:8080").build();
+        let placed = placement::Placed::from(Arc::new(
+            BasicWorkerBuilder::new("http://worker:8080").build(),
+        ));
         let outcome = RouteOutcome {
             model_label: Cow::Borrowed("m"),
             endpoint: "transcriptions",
@@ -4421,9 +5759,16 @@ mod tests {
         let cut = spawn_cut_stub("/body", "application/json", &["abc"], true).await;
         let res = client.post(format!("{cut}/body")).send().await.unwrap();
         let status = res.status();
-        let answer =
-            buffer_transcription_response(res, status, &worker, 1 << 20, &outcome, Instant::now())
-                .await;
+        let answer = buffer_transcription_response(
+            res,
+            status,
+            &placed,
+            1 << 20,
+            &outcome,
+            &AttemptLedger::default(),
+            Instant::now(),
+        )
+        .await;
         assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(
             extract_error_code_from_response(&answer),
@@ -4447,9 +5792,16 @@ mod tests {
         let whole = spawn_cut_stub("/body", "application/json", &["abc"], false).await;
         let res = client.post(format!("{whole}/body")).send().await.unwrap();
         let status = res.status();
-        let answer =
-            buffer_transcription_response(res, status, &worker, 1 << 20, &outcome, Instant::now())
-                .await;
+        let answer = buffer_transcription_response(
+            res,
+            status,
+            &placed,
+            1 << 20,
+            &outcome,
+            &AttemptLedger::default(),
+            Instant::now(),
+        )
+        .await;
         assert_eq!(answer.status(), StatusCode::OK);
         let rendered = handle.render();
         assert!(
@@ -4594,7 +5946,7 @@ mod tests {
         PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)
     }
 
-    fn streaming_router(
+    pub(super) fn streaming_router(
         policy: PolicyConfig,
         max_payload_size: usize,
         workers: Vec<BasicWorker>,
@@ -4646,10 +5998,11 @@ mod tests {
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             rate_limit_manager: None,
+            tenant_token_metrics_enabled: false,
         }
     }
 
-    fn plain_worker(url: &str) -> BasicWorker {
+    pub(super) fn plain_worker(url: &str) -> BasicWorker {
         BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .health_config(no_health_check())
@@ -5511,9 +6864,10 @@ mod tests {
     /// masked (the URL's userinfo whole), and the request-sent event line
     /// the same; a worker registered without them keeps its header byte for
     /// byte (the tests beside this one read it so).
-    #[tracing_test::traced_test]
     #[tokio::test]
     async fn the_routed_worker_header_and_the_event_mask_a_workers_credentials() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let (url, _cap) = spawn_capture_stub("application/json", "{}").await;
         let with_secret = url.replacen("http://", "http://user:secret@", 1);
         let router = streaming_router(
@@ -5526,8 +6880,8 @@ mod tests {
 
         assert_eq!(header, url.replacen("http://", "http://***@", 1));
         assert!(!header.contains("secret"), "{header}");
-        assert!(!logs_contain("secret"));
-        assert!(logs_contain(&url.replacen("http://", "http://***@", 1)));
+        assert!(!logs.contain("secret"));
+        assert!(logs.contain(&url.replacen("http://", "http://***@", 1)));
     }
 
     #[tokio::test]
@@ -6681,6 +8035,7 @@ mod tests {
                 StreamRelayMode {
                     is_stream: true,
                     rechunk: None,
+                    usage: None,
                 },
                 RelaySource::new("m", "/v1/chat/completions", Arc::clone(&worker)),
                 WorkerLoadGuard::with_key(Arc::clone(&worker), None),
@@ -7821,6 +9176,71 @@ mod tests {
                             \"finish_reason\":null}]}\n\n\
                             data: [DONE]\n\n";
 
+    /// A media type's name is case-insensitive (RFC 9110, section 8.3.1):
+    /// a typed route relays a worker's event stream as one however the
+    /// worker spells the type. Matched by its lowercase spelling alone, a
+    /// `Text/Event-Stream` answer kept the upstream's `Content-Length`, as
+    /// a body that is no event stream does.
+    #[tokio::test]
+    async fn a_typed_routes_event_stream_is_one_however_the_worker_spells_its_type() {
+        use openai_protocol::validated::Normalizable;
+
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let mut answers = Vec::new();
+        for content_type in ["text/event-stream", "Text/Event-Stream"] {
+            let url = spawn_sized_worker(SIZED_DELTA_BODY, content_type).await;
+            let router =
+                streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
+            let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "served-plain-relay-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 16,
+                "stream": true,
+            }))
+            .unwrap();
+            request.normalize();
+            let response = router
+                .route_chat(None, &tenant, Arc::new(request), UNKNOWN_MODEL_ID)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+            let sized = response.headers().contains_key(CONTENT_LENGTH);
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            answers.push((sized, bytes));
+        }
+        assert!(!answers[0].0, "an event stream carries no upstream length");
+        assert_eq!(
+            answers[1], answers[0],
+            "the answer under `Text/Event-Stream` is the one under `text/event-stream`"
+        );
+    }
+
+    /// The pass-through reads the type the same way: a worker's event
+    /// stream under another spelling is relayed, where it was buffered
+    /// whole and refused above the payload limit.
+    #[tokio::test]
+    async fn a_passed_through_event_stream_is_relayed_however_the_worker_spells_its_type() {
+        for content_type in ["text/event-stream", "Text/Event-Stream"] {
+            let (url, _captured) = spawn_capture_stub(content_type, SIZED_DELTA_BODY).await;
+            // A payload limit under the answer's length: a relayed stream
+            // passes it, a buffered answer does not.
+            let router = streaming_router(PolicyConfig::RoundRobin, 64, vec![plain_worker(&url)]);
+
+            let response = router
+                .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(bytes, SIZED_DELTA_BODY.as_bytes(), "{content_type}");
+        }
+    }
+
     /// A streamed SSE relay may change the body's length, by re-slicing it
     /// or by ending a cut stream with its error event, so a sized upstream
     /// answer reaches the client without the upstream's `Content-Length` on
@@ -8062,10 +9482,10 @@ mod tests {
     /// made: the engine hears a failed connection, not the server's error.
     #[tokio::test]
     async fn the_engine_hears_a_failed_connection_as_the_routers_status() {
-        // A port nobody listens on.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
+        // A port nobody listens on, held refused for the whole case: a port
+        // bound and let go is drawn by a neighbouring case's listener.
+        let refused = RefusedAddress::reserve();
+        let url = refused.http_url();
         let router = breaker_router(&[&url], fast_retry_config(1), 5);
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -8197,36 +9617,9 @@ mod tests {
     /// end of its own answer.
     #[tokio::test]
     async fn the_engine_hears_each_attempts_own_end() {
-        // Whichever worker takes the first attempt refuses it: the two
-        // share one count of the requests they saw.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test stub server lives for the duration of the test process"
-        )]
-        async fn refusing_first(seen: Arc<AtomicUsize>) -> String {
-            let app = axum::Router::new().route(
-                "/generate",
-                axum::routing::post(move || {
-                    let seen = Arc::clone(&seen);
-                    async move {
-                        if seen.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
-                            (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response()
-                        } else {
-                            (StatusCode::OK, "{}").into_response()
-                        }
-                    }
-                }),
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                axum::serve(listener, app).await.unwrap();
-            });
-            format!("http://{addr}")
-        }
         let seen = Arc::new(AtomicUsize::new(0));
-        let first = refusing_first(Arc::clone(&seen)).await;
-        let second = refusing_first(Arc::clone(&seen)).await;
+        let first = refusing_first("/generate", Arc::clone(&seen)).await;
+        let second = refusing_first("/generate", Arc::clone(&seen)).await;
         let router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
         let heard = hearing_engine_on(&router.policy_registry);
 
@@ -8244,6 +9637,186 @@ mod tests {
                 "dispatched Single",
                 "completed Ok 200"
             ]
+        );
+    }
+
+    /// A worker that answers `path` busy to the first request `seen` counts
+    /// and serves every later one. Workers that share one count refuse the
+    /// first attempt of a request, whichever of them takes it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    async fn refusing_first(path: &'static str, seen: Arc<AtomicUsize>) -> String {
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post(move || {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if seen.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                        (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response()
+                    } else {
+                        (StatusCode::OK, "{}").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    /// The route a transcription's form is sent to.
+    const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+
+    /// A transcription Grand Central placed tells the engine its end, as
+    /// a typed request does: one dispatch, and one end with the status its
+    /// worker answered, classed by the gateway's one mapping.
+    #[tokio::test]
+    async fn the_engine_hears_the_status_a_transcriptions_worker_answered() {
+        for (status, word) in [
+            (StatusCode::OK, "completed Ok 200"),
+            (StatusCode::BAD_REQUEST, "completed ClientError 400"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "completed ServerError 500",
+            ),
+        ] {
+            let (url, hits) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
+            let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let heard = hearing_engine_on(&router.policy_registry);
+
+            let response = transcribe_clip(&router).await;
+            assert_eq!(response.status(), status);
+            drop(response);
+
+            assert_eq!(hits.load(AtomicOrdering::SeqCst), 1, "{status}");
+            assert_eq!(
+                heard_of(&heard),
+                ["issued", "dispatched Single", word],
+                "{status}"
+            );
+        }
+    }
+
+    /// Each attempt of a transcription is a request of the engine's own: a
+    /// head its worker refused and the answer of the worker it moved to are
+    /// two leases, each with the end of its own answer.
+    #[tokio::test]
+    async fn the_engine_hears_each_attempt_of_a_transcription() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let first = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
+        let second = refusing_first(TRANSCRIPTIONS, Arc::clone(&seen)).await;
+        let mut router = breaker_router(&[&first, &second], fast_retry_config(3), 5);
+        router.max_buffered_request_bytes = b"RIFF-clip".len() as u64;
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(seen.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(
+            heard_of(&heard),
+            [
+                "issued",
+                "dispatched Single",
+                "completed ServerError 503",
+                "issued",
+                "dispatched Single",
+                "completed Ok 200"
+            ]
+        );
+    }
+
+    /// A transcription that reached no worker ends with a status the router
+    /// made: the engine hears a failed connection, not the server's error.
+    #[tokio::test]
+    async fn the_engine_hears_a_transcriptions_failed_send_as_the_routers_status() {
+        // A port nobody listens on, held refused for the whole case: a port
+        // bound and let go is drawn by a neighbouring case's listener.
+        let refused = RefusedAddress::reserve();
+        let url = refused.http_url();
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip(&router).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ConnectFailed 502"]
+        );
+    }
+
+    /// A streamed transcription's end is its relay's to tell, with the
+    /// status the breaker takes there: the head's, whether the worker
+    /// served the stream or answered it with its own failure.
+    #[tokio::test]
+    async fn the_engine_hears_a_streamed_transcriptions_end_from_its_relay() {
+        for (status, word) in [
+            (StatusCode::OK, "completed Ok 200"),
+            (StatusCode::SERVICE_UNAVAILABLE, "completed ServerError 503"),
+        ] {
+            let (url, _) = fixed_status_upstream(&[TRANSCRIPTIONS], status).await;
+            let router = breaker_router(&[&url], fast_retry_config(1), 5);
+            let heard = hearing_engine_on(&router.policy_registry);
+
+            let response = transcribe_clip_as(&router, true).await;
+            assert_eq!(response.status(), status);
+            drop(to_bytes(response.into_body(), usize::MAX).await);
+
+            assert_eq!(
+                heard_after(&heard, 3).await,
+                ["issued", "dispatched Single", word],
+                "{status}"
+            );
+        }
+    }
+
+    /// A client that leaves a streamed transcription under a good head is
+    /// reported by nobody, as on the typed route: the engine hears that end
+    /// as it did before, class cancelled and no status.
+    #[tokio::test]
+    async fn the_engine_hears_a_transcriptions_client_that_left_as_cancelled() {
+        /// A worker whose transcript streams one line and then parks.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        async fn parked() -> String {
+            let app = axum::Router::new().route(
+                TRANSCRIPTIONS,
+                axum::routing::post(|| async {
+                    let line = Ok::<_, std::io::Error>(Bytes::from_static(b"data: a\n\n"));
+                    let frames = stream::once(async { line }).chain(stream::pending());
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(frames),
+                    )
+                        .into_response()
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://{addr}")
+        }
+        let url = parked().await;
+        let router = breaker_router(&[&url], fast_retry_config(1), 5);
+        let heard = hearing_engine_on(&router.policy_registry);
+
+        let response = transcribe_clip_as(&router, true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+
+        assert_eq!(
+            heard_after(&heard, 3).await,
+            ["issued", "dispatched Single", "completed Cancelled"]
         );
     }
 
@@ -8396,23 +9969,11 @@ mod tests {
             vec![plain_worker("http://127.0.0.1:1")],
         );
         let heard = hearing_engine_on(&router.policy_registry);
-        let placed = router
-            .select_worker_for_model(
-                UNKNOWN_MODEL_ID,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                placement::Stated::nothing,
-            )
-            .expect("the one worker");
+        let placed = select_for(&router, UNKNOWN_MODEL_ID, None).expect("the one worker");
         let guard = placed.guard(None);
         let hook = Box::new(|bytes: Bytes| ChunkStep {
             last: bytes.as_ref() == b"data: [DONE]\n\n",
+            rest: Vec::new(),
             bytes,
         });
         // The upstream stays open behind the chunk the hook ends at.
@@ -8429,6 +9990,7 @@ mod tests {
                 guard,
                 headers: HeaderMap::new(),
                 mode: ChunkMode::Hook(hook),
+                usage: None,
             },
         );
         drop(placed);
@@ -8594,13 +10156,9 @@ mod tests {
         );
         let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
         let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
-            sources: vec![KeySourceSpec {
-                rid: true,
-                ..KeySourceSpec::default()
-            }],
-            strip_lineage: false,
-        });
+        let mut source = KeySourceSpec::default();
+        source.rid = true;
+        document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
         let spec = AppliedSpec::validate(&document).expect("a valid document");
         engine_on(&router.policy_registry, spec);
 
@@ -8617,19 +10175,7 @@ mod tests {
         for turn in 0..12 {
             let id = format!("conversation-{}", turn % 6);
             // The worker the engine names for the id, asked for it alone.
-            let owner = router
-                .select_worker_for_model(
-                    UNKNOWN_MODEL_ID,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(&id),
-                    None,
-                    None,
-                    &[],
-                    placement::Stated::nothing,
-                )
+            let owner = select_for(&router, UNKNOWN_MODEL_ID, Some(&id))
                 .expect("a worker for the id")
                 .worker()
                 .url()
@@ -8675,6 +10221,356 @@ mod tests {
             assert_eq!(received(), expected, "{id}: the worker of the id");
         }
         assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+    }
+
+    /// Two workers that count the generate requests they answer, with their
+    /// counts: workers of `model`, or untagged ones.
+    async fn two_counting_workers(
+        model: Option<&str>,
+    ) -> (Vec<BasicWorker>, Vec<Arc<AtomicUsize>>) {
+        let mut workers = Vec::new();
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            let (url, count) = fixed_status_upstream(&["/generate"], StatusCode::OK).await;
+            let worker = BasicWorkerBuilder::new(&url)
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check());
+            let worker = match model {
+                Some(model) => worker.models(vec![ModelCard::new(model)]),
+                None => worker,
+            };
+            workers.push(worker.build());
+            counts.push(count);
+        }
+        (workers, counts)
+    }
+
+    /// The requests each of `counts`' workers answered.
+    fn answered_by(counts: &[Arc<AtomicUsize>]) -> Vec<usize> {
+        let answered = |count: &Arc<AtomicUsize>| count.load(AtomicOrdering::SeqCst);
+        counts.iter().map(answered).collect()
+    }
+
+    /// Where an engine decides, a streamed body is asked under the one model
+    /// its fleet serves. The route reads no body, so it states the model its
+    /// workers name, and the binding that names the model takes the request
+    /// as it takes a typed one: the two take the turns of one rotation. The
+    /// spec here binds that model alone. A request stated under the
+    /// model-less id finds no binding there and is handed back for the
+    /// buffered route, as the request of an untagged fleet still is.
+    #[tokio::test]
+    async fn a_streamed_body_is_asked_under_the_one_model_its_fleet_serves() {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        const BINDS_THE_MODEL: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"model-a"},"profile":"p"}]}"#;
+        let under_the_spec = |workers: Vec<BasicWorker>| {
+            let policies = PolicyRegistry::for_engine(
+                PolicyConfig::RoundRobin,
+                RoutingKeyOverrideConfig::default(),
+            );
+            let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
+            let document: PolicySpec =
+                serde_json::from_str(BINDS_THE_MODEL).expect("a policy document");
+            let spec = AppliedSpec::validate(&document).expect("a valid document");
+            engine_on(&router.policy_registry, spec);
+            router
+        };
+
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = under_the_spec(workers);
+        let typed: GenerateRequest = serde_json::from_value(json!({ "text": "hello" })).unwrap();
+        let response = router
+            .route_typed_request(None, None, typed, "/generate", "model-a")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let streamed = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+            .await;
+        let Ok(response) = streamed else {
+            panic!("the binding of the fleet's one model did not take the streamed body");
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            answered_by(&counts),
+            [1, 1],
+            "the streamed body took the turn behind the typed request's"
+        );
+        assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+
+        let (workers, counts) = two_counting_workers(None).await;
+        let router = under_the_spec(workers);
+        let streamed = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+            .await;
+        assert!(
+            streamed.is_err(),
+            "an untagged fleet names the model-less id, which no binding takes"
+        );
+        assert_eq!(answered_by(&counts), [0, 0]);
+    }
+
+    /// With no engine a streamed body is placed as it was: the policy of the
+    /// model-less id decides it, also where the fleet's one model has a
+    /// policy of its own. That policy would send every request to the idle
+    /// worker. The default rotation takes its turns over the two.
+    #[tokio::test]
+    async fn a_classic_streamed_body_is_placed_by_the_model_less_policy() {
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let policies = &router.policy_registry;
+        let of_the_model = policies.on_worker_added("model-a", Some("power_of_two"));
+        assert_eq!(of_the_model.name(), "power_of_two");
+        assert_eq!(
+            policies.get_policy_or_default(UNKNOWN_MODEL_ID).name(),
+            "round_robin"
+        );
+        let busy = router.worker_registry.get_all().swap_remove(0);
+        for _ in 0..8 {
+            busy.increment_load();
+        }
+
+        for _ in 0..4 {
+            let streamed = router
+                .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+                .await;
+            let Ok(response) = streamed else {
+                panic!("a classic fleet of one model streams its body");
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(answered_by(&counts), [2, 2]);
+    }
+
+    /// A typed request that names no model, as the generate route hands it.
+    async fn typed_of_no_model(router: &Router) -> Response {
+        let typed: GenerateRequest = serde_json::from_value(json!({ "text": "hello" })).unwrap();
+        router
+            .route_typed_request(None, None, typed, "/generate", UNKNOWN_MODEL_ID)
+            .await
+    }
+
+    /// A router over `workers` whose engine runs the spec that `text` states.
+    fn router_of_spec(text: &str, workers: Vec<BasicWorker>) -> Router {
+        use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
+        let document: PolicySpec = serde_json::from_str(text).expect("a policy document");
+        let spec = AppliedSpec::validate(&document).expect("a valid document");
+        engine_on(&router.policy_registry, spec);
+        router
+    }
+
+    /// A router over `workers` whose engine runs a spec of one binding, of
+    /// `model`, by one rotation.
+    fn binding_alone(model: &str, workers: Vec<BasicWorker>) -> Router {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "bindings":[{{"match":{{"model":"{model}"}},"profile":"p"}}]}}"#
+        );
+        router_of_spec(&text, workers)
+    }
+
+    /// Where an engine decides, a typed request that names no model is asked
+    /// under the one model its fleet serves, as a body streamed through
+    /// unread is: one body is decided alike whether it streams or buffers.
+    /// The spec here binds that model alone. The request takes a turn of the
+    /// rotation its model's named requests and streamed bodies take. Stated
+    /// under the model-less id it found no binding, and was refused.
+    ///
+    /// Where no binding takes the model, the 501's words name the model the
+    /// spec was searched under: the fleet's, not the id the request came
+    /// under. A fleet of untagged workers names the model-less id itself,
+    /// and a model beside untagged workers counts two: each asks under that
+    /// id, as before.
+    #[tokio::test]
+    async fn a_typed_request_of_no_model_is_asked_under_the_one_model_its_fleet_serves() {
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = binding_alone("model-a", workers);
+        let named: GenerateRequest = serde_json::from_value(json!({ "text": "hello" })).unwrap();
+        let response = router
+            .route_typed_request(None, None, named, "/generate", "model-a")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(typed_of_no_model(&router).await.status(), StatusCode::OK);
+        assert_eq!(
+            answered_by(&counts),
+            [1, 1],
+            "the turn behind the named one"
+        );
+        let streamed = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+            .await;
+        assert_eq!(
+            streamed.map(|response| response.status()).ok(),
+            Some(StatusCode::OK)
+        );
+        assert_eq!(typed_of_no_model(&router).await.status(), StatusCode::OK);
+        assert_eq!(answered_by(&counts), [2, 2], "one rotation for the four");
+        assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+
+        // No binding takes the fleet's model: the refusal names that model.
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = binding_alone("model-b", workers);
+        let refused = typed_of_no_model(&router).await;
+        assert_eq!(refused.status(), StatusCode::NOT_IMPLEMENTED);
+        let words = String::from_utf8(
+            to_bytes(refused.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        );
+        let words = words.expect("the refusal's body is text");
+        assert!(words.contains(placement::NO_PLAN_BOUND_CODE), "{words}");
+        assert!(
+            words.contains("for model 'model-a'") && !words.contains(UNKNOWN_MODEL_ID),
+            "{words}"
+        );
+        assert_eq!(answered_by(&counts), [0, 0]);
+
+        // An untagged fleet, and a model beside an untagged worker: under
+        // the model-less id, which the spec's one binding does not take.
+        let (untagged, _) = two_counting_workers(None).await;
+        let router = binding_alone("model-a", untagged);
+        let refused = typed_of_no_model(&router).await;
+        assert_eq!(refused.status(), StatusCode::NOT_IMPLEMENTED);
+        let (mut mixed, _) = two_counting_workers(Some("model-a")).await;
+        mixed.truncate(1);
+        mixed.extend(two_counting_workers(None).await.0.into_iter().take(1));
+        let router = binding_alone("model-a", mixed);
+        let refused = typed_of_no_model(&router).await;
+        assert_eq!(refused.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    /// A marked break. A binding that names the model-less id took a typed
+    /// request that names no model. In a fleet of one model the request is
+    /// now asked under that model, and such a binding takes it no more.
+    /// Where the spec binds neither the model nor every model, the request
+    /// is refused by the 501 of a model that no plan binds. Its words name
+    /// the fleet's model: the spec binds a plan for the model-less id. A
+    /// spec that binds every model places it.
+    #[tokio::test]
+    async fn a_binding_of_the_model_less_id_takes_no_request_in_a_fleet_of_one_model() {
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = binding_alone(UNKNOWN_MODEL_ID, workers);
+        let refused = typed_of_no_model(&router).await;
+        assert_eq!(refused.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            extract_error_code_from_response(&refused),
+            placement::NO_PLAN_BOUND_CODE
+        );
+        let words = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        let words = String::from_utf8_lossy(&words);
+        assert!(words.contains("for model 'model-a'"), "{words}");
+        assert_eq!(answered_by(&counts), [0, 0]);
+
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = binding_alone("*", workers);
+        assert_eq!(typed_of_no_model(&router).await.status(), StatusCode::OK);
+        assert_eq!(answered_by(&counts).iter().sum::<usize>(), 1);
+    }
+
+    /// A marked break. A spec binds the fleet's one model to one profile and
+    /// every model to another. A typed request that names no model is now
+    /// asked under that model: the model's binding decides it, as it decides
+    /// a request that names the model and a body streamed through unread.
+    /// Stated under the model-less id, the binding of every model decided
+    /// it. Here the model's profile sends every request to one worker, and
+    /// the other profile takes turns over the two.
+    #[tokio::test]
+    async fn a_request_of_no_model_is_decided_by_its_models_binding() {
+        const BINDS_BOTH: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"first":{"filter":["healthy"],"pick":"passthrough"},
+                        "turns":{"filter":["healthy"],"pick":"round-robin"}},
+            "bindings":[{"match":{"model":"model-a"},"profile":"first"},
+                        {"match":{"model":"*"},"profile":"turns"}]}"#;
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = router_of_spec(BINDS_BOTH, workers);
+
+        let named: GenerateRequest = serde_json::from_value(json!({ "text": "hello" })).unwrap();
+        let named = router
+            .route_typed_request(None, None, named, "/generate", "model-a")
+            .await;
+        assert_eq!(named.status(), StatusCode::OK);
+        let streamed = router
+            .route_streaming_request(streamed_request(&[b"{}"]), "/generate", false)
+            .await;
+        assert_eq!(
+            streamed.map(|response| response.status()).ok(),
+            Some(StatusCode::OK)
+        );
+        for _ in 0..2 {
+            assert_eq!(typed_of_no_model(&router).await.status(), StatusCode::OK);
+        }
+        let mut shares = answered_by(&counts);
+        shares.sort_unstable();
+        assert_eq!(shares, [0, 4], "the model's profile sends the four to one");
+        assert_eq!(router.policy_registry.classic_made_or_asked(), 0);
+    }
+
+    /// A labelled binding names the fleet's one model, and no worker
+    /// carries its label. A typed request that names no model is asked
+    /// under that model: the labelled binding takes it and sheds it, as it
+    /// sheds a request that names the model. A body streamed through unread
+    /// is shed under the label too, and its miss is the buffered path's,
+    /// which asks as that typed request does. So no road reaches a worker
+    /// past the label, also where a binding of every model stands behind.
+    #[tokio::test]
+    async fn a_request_of_no_model_is_shed_where_no_worker_carries_its_models_label() {
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        let router = streaming_router_with_registry(Arc::new(policies), 1024 * 1024, workers);
+        holding_model_a_to_gold(&router.policy_registry);
+
+        let named: GenerateRequest = serde_json::from_value(json!({ "text": "hello" })).unwrap();
+        let named = router
+            .route_typed_request(None, None, named, "/generate", "model-a")
+            .await;
+        assert_eq!(named.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let shed = typed_of_no_model(&router).await;
+        assert_eq!(shed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            extract_error_code_from_response(&shed),
+            placement::NO_AVAILABLE_WORKERS_CODE
+        );
+        let body = streamed_request(&[b"{\"text\":\"hello\"}"]);
+        let streamed = router
+            .route_streaming_request(body, "/generate", false)
+            .await;
+        assert!(streamed.is_err(), "a streamed miss is the buffered path's");
+        assert_eq!(answered_by(&counts), [0, 0]);
+    }
+
+    /// With no engine a typed request that names no model is placed as it
+    /// was: the policy of the model-less id decides it, also where the
+    /// fleet's one model has a policy of its own. That policy would send
+    /// every request to the idle worker. The default rotation takes its
+    /// turns over the two.
+    #[tokio::test]
+    async fn a_classic_typed_request_of_no_model_is_placed_by_the_model_less_policy() {
+        let (workers, counts) = two_counting_workers(Some("model-a")).await;
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        let policies = &router.policy_registry;
+        let of_the_model = policies.on_worker_added("model-a", Some("power_of_two"));
+        assert_eq!(of_the_model.name(), "power_of_two");
+        let busy = router.worker_registry.get_all().swap_remove(0);
+        for _ in 0..8 {
+            busy.increment_load();
+        }
+
+        for _ in 0..4 {
+            assert_eq!(typed_of_no_model(&router).await.status(), StatusCode::OK);
+        }
+        assert_eq!(answered_by(&counts), [2, 2]);
     }
 
     /// The plain path ends a cut stream with its error event too, so a sized

@@ -7,7 +7,6 @@ use std::collections::HashMap;
 
 use rand::{distr::Alphanumeric, RngExt};
 use smg_auth::{ApiKeyEntry, ControlPlaneAuthConfig, JwtConfig, Role};
-use smg_grand_central::stages::StageRegistry;
 use smg_mesh::{MTLSConfig, MeshServerConfig};
 use smg_service_discovery::RuntimeDiscoveryConfig;
 use smg_worker::identity::{
@@ -237,10 +236,12 @@ impl CliArgs {
         }
     }
 
-    /// Selecting a discovery provider, by either spelling, turns IGW mode on.
+    /// Discovery turns IGW on unless the operator selected the native SGLang EPD pipeline.
     /// Returns whether this call turned it on.
     pub(crate) fn enable_igw_for_discovery(&mut self) -> bool {
-        let enable = self.selected_discovery_provider().is_some() && !self.routing.enable_igw;
+        let enable = self.selected_discovery_provider().is_some()
+            && !self.routing.enable_igw
+            && !self.is_sglang_epd();
         self.routing.enable_igw |= enable;
         enable
     }
@@ -1117,18 +1118,51 @@ impl CliArgs {
         Ok(model_aliases)
     }
 
+    /// Whether the flags select native SGLang prepared-input EPD routing.
+    fn is_sglang_epd(&self) -> bool {
+        self.workers.epd_disaggregation && matches!(self.model.backend, Some(Backend::Sglang))
+    }
+
+    /// Effective transport connection mode: native SGLang EPD always runs over gRPC,
+    /// while other modes infer transport from their startup worker URLs.
+    fn effective_connection_mode(&self, mode: &RoutingMode) -> ConnectionMode {
+        if self.is_sglang_epd() {
+            ConnectionMode::Grpc
+        } else {
+            Self::determine_connection_mode(&Self::startup_worker_urls(mode))
+        }
+    }
+
+    /// Effective startup worker runtime type: native SGLang EPD pins `RuntimeType::Sglang`,
+    /// while other modes delegate to `startup_worker_runtime_type`.
+    fn effective_startup_worker_runtime_type(
+        &self,
+        connection_mode: ConnectionMode,
+    ) -> Option<RuntimeType> {
+        if self.is_sglang_epd() {
+            Some(RuntimeType::Sglang)
+        } else {
+            self.startup_worker_runtime_type(connection_mode)
+        }
+    }
+
     /// The routing part of the configuration: what a policy document reads,
     /// the multi-router mode with it, and what the validator's routing rules
     /// read beside it (the workers' discovery and the data-parallel
-    /// setting). The connection mode belongs to it: the worker urls decide
-    /// it, and a pair's document follows it. A start's assembly builds on
-    /// the routing part and `--print-policy-spec` converts it alone, so the
-    /// two read one routing part. No file is read here.
+    /// setting). The connection mode and startup worker runtime belong to it:
+    /// worker URLs normally decide the transport, while native SGLang EPD pins
+    /// gRPC and `RuntimeType::Sglang`, and a pair's document follows it. A
+    /// start's assembly builds on the routing part and `--print-policy-spec`
+    /// converts it alone, so the two read one routing part. No file is read
+    /// here.
     fn routing_part(&self, mode: RoutingMode) -> ConfigResult<RouterConfigBuilder> {
-        let connection_mode = Self::determine_connection_mode(&Self::startup_worker_urls(&mode));
+        let connection_mode = self.effective_connection_mode(&mode);
+        let startup_worker_runtime_type =
+            self.effective_startup_worker_runtime_type(connection_mode);
         Ok(RouterConfig::builder()
             .mode(mode)
             .connection_mode(connection_mode)
+            .startup_worker_runtime_type(startup_worker_runtime_type)
             .policy(self.routing_policy())
             .cache_boundaries(self.routing.cache_boundaries.clone())
             .maybe_discovery(self.discovery_config()?)
@@ -1180,7 +1214,6 @@ impl CliArgs {
         self.warn_ignored_companions(&prefill_urls, &encode_urls);
 
         let mode = self.routing_mode(prefill_urls, encode_urls);
-        let connection_mode = Self::determine_connection_mode(&Self::startup_worker_urls(&mode));
         let routing = self.routing_part(mode)?;
         let metrics = Some(MetricsConfig {
             port: self.serving.prometheus_port,
@@ -1190,7 +1223,6 @@ impl CliArgs {
             enable_trace: self.integrations.enable_trace,
             otlp_traces_endpoint: self.integrations.otlp_traces_endpoint.clone(),
         });
-        let startup_worker_runtime_type = self.startup_worker_runtime_type(connection_mode);
         let history_backend = match self.model.history_backend.as_str() {
             "none" => HistoryBackend::None,
             "oracle" => HistoryBackend::Oracle,
@@ -1214,7 +1246,6 @@ impl CliArgs {
         let model_aliases = Self::model_aliases(&self.discovery.model_alias)?;
 
         let builder = routing
-            .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.routing.zmq_engine_count)
             .zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
             .host(&self.routing.host)
@@ -1281,6 +1312,7 @@ impl CliArgs {
             )
             .tenant_rate_limit_enabled(self.serving.tenant_rate_limit_enabled)
             .tenant_rate_limit_config(self.serving.tenant_rate_limit_config.clone())
+            .tenant_token_metrics_enabled(self.serving.tenant_token_metrics_enabled)
             .cors_allowed_origins(self.serving.cors_allowed_origins.clone())
             .retry_config(RetryConfig {
                 max_retries: self.serving.retry_max_retries,
@@ -1325,6 +1357,7 @@ impl CliArgs {
             })
             .log_level(&self.serving.log_level)
             .access_log_fields(self.serving.access_log_fields.clone())
+            .debug_headers(self.serving.debug_headers)
             .maybe_api_key(self.integrations.api_key.as_ref())
             .tenant_api_keys(tenant_api_keys)
             .maybe_metrics(metrics)
@@ -1345,6 +1378,7 @@ impl CliArgs {
             .maybe_model_path(self.model.model_path.as_ref())
             .maybe_tokenizer_path(self.model.tokenizer_path.as_ref())
             .maybe_chat_template(self.model.chat_template.as_ref())
+            .trust_remote_code(self.model.trust_remote_code)
             .model_aliases(model_aliases)
             .maybe_oracle(oracle)
             .maybe_postgres(postgres)
@@ -1353,6 +1387,8 @@ impl CliArgs {
             .maybe_tool_call_parser(self.model.tool_call_parser.as_ref())
             .maybe_mcp_config_path(self.model.mcp_config_path.as_ref())
             .grand_central(self.routing.grand_central == "on")
+            .maybe_grand_central_address(self.routing.grand_central_address.as_ref())
+            .maybe_grand_central_ca_cert_path(self.routing.grand_central_ca_cert_path.as_ref())
             .maybe_policy_spec_path(self.routing.policy_spec.as_ref())
             .retries(!self.serving.disable_retries)
             .upstream_http2(self.routing.upstream_http2)
@@ -1571,6 +1607,17 @@ impl CliArgs {
     /// answers this document as the stock table does. The routing part of
     /// the line is read alone ([`Self::routing_config`]). Nothing is bound
     /// or spawned.
+    ///
+    /// The stock stages are this gateway's own table of them
+    /// (`RouterConfig::stage_table`), which says that a gateway lends its
+    /// ring: the print is the document a gateway's own process runs. A
+    /// standalone controller keeps its own ring and counts it in blocks.
+    /// Its check refuses a prefix ring whose depth holds no whole block of
+    /// the document's size, as under `--block-size 512`. It keys short a
+    /// ring whose depth ends on none, as under `--block-size 100`. A depth
+    /// of whole blocks suits both. Its check refuses the uncached credit
+    /// too (`--balance-uncached-credit`): its store keeps no pick's word of
+    /// what a worker holds.
     pub(crate) fn policy_spec_print(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
@@ -1590,7 +1637,7 @@ impl CliArgs {
         };
         // A document this gateway's check refuses is still the one the flags
         // mean: it prints, with the check's word for what it refuses.
-        match config.hosted_policy(&document, &StageRegistry::builtin()) {
+        match config.hosted_policy(&document, &config.stage_table(None)) {
             Ok(_) => PolicySpecPrint::Document(yaml),
             Err(refusal) => PolicySpecPrint::DocumentRefused {
                 document: yaml,
@@ -1633,4 +1680,5 @@ impl PolicySpecPrint {
 }
 
 #[cfg(test)]
+#[path = "../../tests/unit/cli/configure/tests.rs"]
 mod tests;

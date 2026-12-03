@@ -6,7 +6,7 @@ use std::{ptr, sync::Arc, time::Instant};
 use smg_worker::registry::Generation;
 
 use super::{
-    pairs::{pair_side, state, stray_prefill},
+    pairs::{no_runtime_in_title_case, pair_side, state, stray_prefill},
     Replica, DECODE, ENCODE, MODEL, PREFILL,
 };
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
         Constraints, EncodeItems, EncodeLists, EncodePlaced, EncoderFacts, Identity, InProcess,
         PairLists, Phase, Request, RequestFacts, Role, WorkerId,
     },
-    store::{EncodeHandoff, EncodeOffer, Registrant, WorkerFacts, WorkersStore},
+    store::{EncodeHandoff, EncodeOffer, Registrant, WorkerFacts},
     worker_host::OpenAdmission,
 };
 
@@ -46,6 +46,7 @@ fn push(role: Role, connector: &str) -> EncodeOffer {
         consumer: role == Role::Prefill,
         connector: Some(connector.to_string()),
         references: false,
+        contract: None,
     }
 }
 
@@ -67,16 +68,18 @@ fn rendezvous() -> EncodeOffer {
 fn pushes(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
-        pushes: true,
+        handoff: EncodeHandoff::Push,
         references: false,
     }
 }
 
-/// What the encode side reads of an encoder of `class` that states none.
+/// What the encode side reads of an encoder of `class` that states a
+/// rendezvous.
 fn meets(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
-        ..EncoderFacts::default()
+        handoff: EncodeHandoff::Rendezvous,
+        references: false,
     }
 }
 
@@ -122,7 +125,8 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
         references: true,
         ..pushes(1)
     };
-    assert_eq!(columns.facts(), [pushes(1), meets(2), references, meets(0)]);
+    let unstated = EncoderFacts::default();
+    assert_eq!(columns.facts(), [pushes(1), meets(2), references, unstated]);
     // Each prefill names the class of its own end: the rendezvous of its
     // runtime, then the push on its connector. A rendezvous under a runtime
     // no encoder states names none, and neither does a prefill that states
@@ -134,6 +138,51 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
     let again = replica.objects.encode_columns(&generation);
     assert!(ptr::eq(again, columns), "derived once");
     assert_eq!(replica.objects.unstated(), 1, "the lists were cut once");
+}
+
+/// The encode rule is handed the worker crate's reading of a row's runtime
+/// name, as the pair rule is. Each encoder here and its prefill offer a
+/// rendezvous. Two spellings of one runtime then state one end on either
+/// side, and so do two names that crate reads as one runtime. That crate's
+/// word for no runtime states no end, in any letter case. A name that
+/// crate does not know and that is not empty is the row's own word: one
+/// end where both rows write it alike, and two ends in two spellings.
+#[test]
+fn an_end_reads_its_rows_runtime_name_as_the_worker_crate_reads_it() {
+    use smg_worker::worker::RuntimeType;
+
+    let name = RuntimeType::Generic.as_str();
+    let none = RuntimeType::default().as_str();
+    let mixed = no_runtime_in_title_case();
+    // An encoder's name and a prefill's on a rendezvous, the encoder's
+    // class, and whether the prefill names that class.
+    let rows = [
+        (name.to_uppercase(), name.to_string(), 1, true),
+        (name.to_string(), name.to_uppercase(), 1, true),
+        ("TensorRT-LLM".to_string(), "trtllm".to_string(), 1, true),
+        (none.to_string(), none.to_string(), 0, false),
+        (mixed.clone(), mixed, 0, false),
+        (none.to_uppercase(), name.to_string(), 0, false),
+        ("one".to_string(), "one".to_string(), 1, true),
+        ("ONE".to_string(), "one".to_string(), 1, false),
+    ];
+    for (encoder, prefill, class, hands) in rows {
+        let replica = Replica::new();
+        state(&replica, end(ENCODE, Role::Encode, &encoder, rendezvous()));
+        state(
+            &replica,
+            end(PREFILL, Role::Prefill, &prefill, rendezvous()),
+        );
+        let generation = replica.generation();
+        let columns = replica.objects.encode_columns(&generation);
+        assert_eq!(columns.facts(), [meets(class)], "{encoder} and {prefill}");
+        let named = if hands { class } else { 0 };
+        assert_eq!(
+            columns.prefill_classes(),
+            [named],
+            "{encoder} and {prefill}"
+        );
+    }
 }
 
 /// Each column holds one entry a worker of its list where the rule holds
@@ -180,7 +229,7 @@ fn an_encoder_keeps_the_class_of_its_end_where_no_prefill_is_lent() {
 
 /// A generation asked for its encode columns once the objects of workers
 /// it lends were replaced reads no row for those workers: each states no
-/// end at its place, an encoder of class `0` that states no push and a
+/// end at its place, an encoder of class `0` that states no form and a
 /// prefill no encoder hands to. The workers that stand are classed as
 /// their rows say.
 #[test]
@@ -206,7 +255,7 @@ fn a_lent_worker_whose_object_was_replaced_states_no_end() {
     }
 
     let stale = replica.objects.encode_columns(&before);
-    assert_eq!(stale.facts(), [meets(0), pushes(1)]);
+    assert_eq!(stale.facts(), [EncoderFacts::default(), pushes(1)]);
     assert_eq!(stale.prefill_classes(), [0, 1]);
     let after = replica.generation();
     let fresh = replica.objects.encode_columns(&after);
@@ -289,8 +338,7 @@ fn the_lent_lists_and_the_holders_columns_place_an_item_of_one_fleet() {
             .objects
             .upsert(&replica.store, facts, Registrant::Control);
         let id = written.expect("the store takes the write").id();
-        replica.store.publish_now();
-        let row = replica.store.by_key(url).expect("a row");
+        let row = replica.objects.read_row_under(url).expect("a row");
         replica
             .objects
             .connect_row(&replica.store, id, row.revision);

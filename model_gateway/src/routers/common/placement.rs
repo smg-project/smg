@@ -12,22 +12,26 @@
 //! refresh-on-miss that the provider and realtime paths use; this is the
 //! policy-registry path over the self-hosted routing pools.
 
-use std::{fmt, ops::Deref, sync::Arc, time::Duration};
+use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{
     http::{header::RETRY_AFTER, HeaderMap, HeaderValue},
     response::Response,
 };
-use parking_lot::Mutex;
 use rand::RngExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use smg_grand_central::engine::DecodeAsked;
+pub(crate) use smg_grand_central::tracking::{
+    Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent,
+};
 use smg_grand_central::{
-    document::DecodePick,
     engine::{
-        DecisionEngine, InProcess, LentList, PairAdmission, PairLists, PairSide, Phase,
-        PlaceRequest, ShedReason, Unplaced, WorkerLists,
+        Asked, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource,
+        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced,
+        WorkerLists, BINDING, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
-    tracking::{Outcome, Placement, PlacementSide, SideEnd, TransportClass},
+    tracking::{Placement, PlacementSide},
 };
 use smg_worker::{
     health::overload::{
@@ -39,6 +43,9 @@ use smg_worker::{
 };
 use tracing::{debug, warn};
 
+pub(crate) use super::place_request::stating;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::policies::UnderController;
 use crate::{
     middleware::ReportedRefusal,
     observability::{
@@ -60,7 +67,9 @@ use crate::{
             place_request::{place_request, tried_ids, TriedIds},
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
-            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{
+                EncodeColumns, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
+            },
         },
         error,
     },
@@ -81,6 +90,10 @@ pub(crate) struct WireConstraint {
     /// plan may use; the gRPC selection helpers derive their candidate
     /// predicate from it as from the flag above.
     pub pipeline: PipelinePin,
+    /// With `requires_media_refs`: the references carry per-item hints, so
+    /// only a worker that applies them may take the plan; the gRPC selection
+    /// helpers derive their candidate predicate from it as from the pin.
+    pub hints: bool,
 }
 
 /// Which of the workers that process media references a forwarded plan may
@@ -139,45 +152,6 @@ pub(crate) type CandidateFilter<'a> = &'a (dyn Fn(&dyn Worker) -> bool + Sync);
 /// prefill.
 pub(crate) type PairsAgain<'a> = &'a dyn Fn() -> Arc<PdPairIndex>;
 
-/// What a route states of its request for Grand Central alone: the
-/// facts no classic policy reads, which [`PlacementInputs`] does not hold.
-/// A route hands a placement function a call that states them. The function
-/// hands the call on unmade to the engine's arm, which stands out of line
-/// and makes it, as it reads a pair index again ([`PairsAgain`]): a classic
-/// placement reads none of it, and the call's own reads of the body are
-/// not made for one. A route's call takes what it reads by value (`move`),
-/// or borrows what its route holds until the placement answers in any
-/// case, as a stage holds its request: nothing of the request is kept in
-/// memory for the call on the way to a classic placement.
-///
-/// A pair's decode keeps what its request stated ([`Placed::stated`]): a
-/// route that holds the body no more states it again from that answer,
-/// where it asks the decode again and where it retries the request.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Stated {
-    /// The most tokens the request's answer may hold, as its body states
-    /// the limit: one answer's, whatever the request's count of samples or
-    /// prompts. Zero states none.
-    pub max_output_tokens: u32,
-}
-
-impl Stated {
-    /// Nothing stated: for a caller that parsed no body, and for a case.
-    #[inline]
-    pub(crate) fn nothing() -> Self {
-        Self::default()
-    }
-
-    /// The body's output limit as its reader answers it
-    /// (`GenerationRequest::max_output_tokens`), and nothing else.
-    #[inline]
-    pub(crate) fn of_limit(limit: Option<u32>) -> Self {
-        Self {
-            max_output_tokens: limit.unwrap_or(0),
-        }
-    }
-}
-
 /// Everything a single-worker placement reads from the request.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PlacementInputs<'a> {
@@ -193,8 +167,7 @@ pub(crate) struct PlacementInputs<'a> {
     /// suffixes with it: the request's own id. No classic policy reads it.
     /// Grand Central is handed it and derives the routing value by its
     /// document's own rule, so it is stated whether or not the sticky
-    /// override derives a key. The HTTP pair route alone states the derived
-    /// key here, and so states an id only where the override derives one.
+    /// override derives a key.
     pub rid: Option<&'a str>,
     /// The request's cache partition, when set.
     pub cache_namespace: Option<CacheNamespace>,
@@ -380,6 +353,16 @@ pub(crate) enum PlacementFailure {
     /// model: Grand Central's verdict on the spec, judged from no pool.
     /// Carries the refusal ([`no_plan_bound`]).
     NoPlanBound(Response),
+    /// Grand Central refused the decision: the gateway's own fault and not
+    /// the fleet's state, judged from no pool. Carries the refusal
+    /// ([`decision_failed`]).
+    DecisionFailed(Response),
+    /// Candidates exist and are not shed whole for overload, and Grand
+    /// Central shed the request under this name, the one its answer
+    /// carries. A route answers its client as for [`Self::Unavailable`],
+    /// and the name is for the refusal line of that answer
+    /// ([`shed_under`]).
+    ShedUnder(&'static str),
 }
 
 impl PrefillCandidateError for PlacementFailure {
@@ -397,71 +380,12 @@ pub(crate) struct Pair {
     pub runtime: RuntimeType,
 }
 
-/// A selected prefill/decode pair as the pair placement answers it
-/// ([`select_pair`]): each worker as a [`Placed`]. A route holds each
-/// side's load in the place it held one before. The prefill's is a plain
-/// guard of its worker under the route's key, made where the prefill's
-/// load is acquired, ahead of its send: what the prefill's answer owes
-/// that send goes with the load ([`Placed::unsent`]) and is said where the
-/// prefill goes out ([`Unsent::sent`]). The decode's, which a route makes
-/// ahead of the decode's send, is made by [`Placed::ahead`] with
-/// [`Placed::sent`] at that send.
-///
-/// Under the classic policies the two guards are the ones a route made
-/// before. Where Grand Central placed the pair (`grand_central:
-/// on`), each guard keeps its own side of the engine's one placement: the
-/// engine hears a side's dispatch where that side is sent and its end where
-/// that side's guard is dropped, in whichever order the two fall.
-pub(crate) struct PlacedPair {
-    pub prefill: Placed,
-    pub decode: Placed,
-    /// The selected prefill worker's runtime ([`Pair::runtime`]).
-    pub runtime: RuntimeType,
-}
-
 impl From<Pair> for PlacedPair {
     /// A pair the classic policies picked: the two handles, each with its
     /// one empty word.
     #[inline(always)]
     fn from(pair: Pair) -> Self {
-        Self {
-            prefill: pair.prefill.into(),
-            decode: pair.decode.into(),
-            runtime: pair.runtime,
-        }
-    }
-}
-
-impl PlacedPair {
-    /// The pair Grand Central placed: each worker with its own side of
-    /// the placement, both counted under the routing value the engine
-    /// names. The decode's answer keeps what the request stated for the
-    /// engine alone: it is the one asked again. `None` for a placement
-    /// that names no decode, which the engine answers no pair's lists with.
-    fn by_engine(placement: Placement<'_>, stated: Stated) -> Option<Self> {
-        let routing_key = placement.routing_key;
-        let prefill = Arc::clone(&placement.worker);
-        let decode = placement.decode.clone()?;
-        let runtime = prefill.metadata().spec.runtime_type;
-        // Each side goes into its box out of the pair as the engine hands
-        // it. Bound by itself first, or asked through `?`, a side is
-        // copied whole once more on the way.
-        let sides = placement.kept().sides();
-        let prefill_side = Box::new(sides.0);
-        #[expect(
-            clippy::question_mark,
-            reason = "asked through `?`, a side is copied whole once more on the way"
-        )]
-        let decode_side = match sides.1 {
-            Some(side) => Box::new(side),
-            None => return None,
-        };
-        Some(Self {
-            // A prefill's answer is asked nothing again.
-            prefill: Placed::by_side(prefill, prefill_side, routing_key, Stated::nothing()),
-            decode: Placed::by_side(decode, decode_side, routing_key, stated),
-            runtime,
-        })
+        Self::of(pair.prefill.into(), pair.decode.into(), pair.runtime)
     }
 }
 
@@ -510,660 +434,6 @@ pub(crate) fn accepted_by(
     Some(passed.iter().chain(rest).cloned().collect())
 }
 
-/// A handle on one request's end, for whoever reads the request's answer:
-/// the reader reports the answer's status through it ([`Self::report`]),
-/// and may hold it past the request's load guard.
-///
-/// A route asks it of the guard ([`Self::of`]) and tests nothing of who
-/// placed the request. The handle is empty for a guard that keeps no side
-/// of Grand Central's: a classic guard, a guard made ahead of its send
-/// until that send hands it the side ([`Placed::ahead`] until
-/// [`Placed::sent`], the load of a pair's prefill until [`Unsent::sent`]),
-/// and a guard made of another ([`WorkerLoadGuard::replicate`]). It is
-/// empty too where no stage of the engine's document takes an outcome. An
-/// empty handle holds nothing, and a report through it says nothing.
-///
-/// Where the handle is not empty, the engine hears the request's end once
-/// the guard and every handle are gone: with the status last reported, or
-/// as it heard it before where nobody reported (a client that left).
-#[derive(Clone, Debug, Default)]
-pub(crate) struct RequestEnd(SideEnd);
-
-impl RequestEnd {
-    /// The handle on the end of the request `guard` counts. A classic
-    /// guard pays one test of the word it keeps nothing in: the word is
-    /// compared where it lies, and read only for a guard that keeps
-    /// something.
-    #[inline]
-    pub(crate) fn of(guard: &WorkerLoadGuard) -> Self {
-        if guard.kept().is_none() {
-            return Self::default();
-        }
-        Self(kept_side_end(guard))
-    }
-
-    /// The request ended with `status`, as the reader of its answer took
-    /// it. `answered` says whether the worker itself answered the request:
-    /// at a route's account, whether the answer carries the worker's mark
-    /// ([`super::attempt_ledger::UpstreamAnswer`]) or is the route's
-    /// refusal of a body the worker gave over the limit.
-    ///
-    /// The outcome is made behind the handle's test: an empty handle pays
-    /// that test, and nothing is asked or classed for it.
-    #[inline]
-    pub(crate) fn report(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if !self.0.is_empty() {
-            reported(&self.0, status, answered());
-        }
-    }
-
-    /// [`Self::report`] for a reader that works its status out of what it
-    /// read: `read` is asked only behind the handle's test, and answers the
-    /// status and whether the worker itself answered the request. `None`
-    /// reports nothing: an end that says nothing about its worker.
-    #[inline]
-    pub(crate) fn report_with(&self, read: impl FnOnce() -> Option<(u16, bool)>) {
-        if !self.0.is_empty() {
-            if let Some((status, answered)) = read() {
-                reported(&self.0, status, answered);
-            }
-        }
-    }
-
-    /// Whether the handle is empty. A reader that would hold something for
-    /// its report alone asks first, and holds nothing for an empty handle.
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// One request's end as several readers of its answers tell it: the streams
-/// of a batch, which is one placement. The first failure one of them meets
-/// takes the handle, told or not, so it stands against whatever a sibling
-/// meets behind it. A good end takes the handle for the last reader alone:
-/// the request ended well once every reader's stream did, and a stream
-/// dropped unread leaves the request untold, as a client that left does.
-pub(crate) struct SharedEnd(Mutex<(RequestEnd, usize)>);
-
-impl SharedEnd {
-    /// `end` for the readers of one request's answers. Each reader takes
-    /// its share by [`Self::reader`].
-    pub(crate) fn among(end: RequestEnd) -> Arc<Self> {
-        Arc::new(Self(Mutex::new((end, 0))))
-    }
-
-    /// One more reader's share of the end. The readers counted are the
-    /// ones that tell: a good end waits on each of them and on no other.
-    pub(crate) fn reader(self: &Arc<Self>) -> Arc<Self> {
-        self.0.lock().1 += 1;
-        Arc::clone(self)
-    }
-
-    /// The handle for a reader that met its end, `failed` or good: the
-    /// request's own for the first failure, told or not, and for the last
-    /// good end, the empty one for any other. A first failure the circuit
-    /// breaker takes no sample of tells nothing, and a sibling's failure
-    /// behind it is not told either: the request failed, whichever failure
-    /// its client is handed.
-    pub(crate) fn take(&self, failed: bool) -> RequestEnd {
-        let (end, open) = &mut *self.0.lock();
-        *open = open.saturating_sub(1);
-        if failed || *open == 0 {
-            std::mem::take(end)
-        } else {
-            RequestEnd::default()
-        }
-    }
-}
-
-/// [`RequestEnd::of`] for a guard that keeps something, out of line: a
-/// classic guard never comes here. It takes the guard and reads the kept
-/// value itself, so the caller's test loads nothing.
-#[inline(never)]
-fn kept_side_end(guard: &WorkerLoadGuard) -> SideEnd {
-    guard
-        .kept()
-        .and_then(|kept| kept.downcast_ref::<PlacementSide>())
-        .map_or_else(SideEnd::default, PlacementSide::side_end)
-}
-
-/// [`RequestEnd::report`] through a handle a stage hears, out of line.
-#[inline(never)]
-fn reported(end: &SideEnd, status: u16, answered: bool) {
-    end.reported(Outcome::reported(status, transport_class(status, answered)));
-}
-
-/// The class of an end of `status`, the one mapping of the gateway: a
-/// status under 400 is a success, 408 and 504 a timeout, any other 4xx the
-/// client's error. A 5xx follows whether the worker answered the request.
-/// Where it did, the 5xx is the server's error, whoever wrote the status:
-/// the worker's own, the 502 the Decisions adapter makes of an answer it
-/// cannot map, or the 502 a route makes of a worker's body over its limit,
-/// which carries no mark and is known by its code. Where no answer of the
-/// worker stands, the 5xx is the router's own, on the Decisions route
-/// too, so it reads as a failed connection.
-///
-/// A gRPC route reads the word off the status itself
-/// (`TonicStatusExt::end_status`): a status the transport made, or one of
-/// the worker's side ending the call, is no answer of the worker's.
-fn transport_class(status: u16, answered: bool) -> TransportClass {
-    match status {
-        ..400 => TransportClass::Ok,
-        408 | 504 => TransportClass::Timeout,
-        400..500 => TransportClass::ClientError,
-        _ if answered => TransportClass::ServerError,
-        _ => TransportClass::ConnectFailed,
-    }
-}
-
-/// The worker a single-request placement picked, as the placement functions
-/// answer it: the request's worker, and what the request's load guard takes
-/// from the answer ([`Placed::guard`]).
-///
-/// It reads as the worker: a route calls the worker's methods on it, and
-/// takes the worker's shared handle by [`Placed::worker`]. A route makes the
-/// request's load guard from it, in the place it made one from the worker.
-///
-/// Under the classic policies that guard is the one a route made before,
-/// counted under the route's own key. Where Grand Central placed the
-/// request (`grand_central: on`), the guard is counted under the routing
-/// value the engine names, and under the route's own key where it names
-/// none. It keeps the engine's placement to the request's end: the engine
-/// hears the dispatch where the guard is made, and the end where the guard
-/// and every handle on that end are gone. It is told the outcome where its
-/// route reports it ([`Placed::ended`], [`RequestEnd`]), and otherwise only
-/// that the request ended.
-///
-/// A pair's prefill is the one answer whose guard is made of its worker
-/// alone, ahead of its send and under the route's key: what the answer
-/// owes that send goes on apart from the worker ([`Placed::unsent`]).
-///
-/// A classic answer is the worker's handle and one empty word: that word is
-/// all a classic placement pays for the engine's side of this type.
-#[derive(Debug)]
-pub(crate) struct Placed {
-    worker: Arc<dyn Worker>,
-    /// What the request's load guard takes where Grand Central placed
-    /// the request. `None` for a worker a classic policy picked, or no
-    /// policy at all. `None` too for an answer of the engine whose guard is
-    /// the classic one: the engine names no routing value for the request
-    /// and is owed none of its events.
-    engine: Option<Box<ByEngine>>,
-}
-
-/// What a load guard takes from an answer of Grand Central.
-#[derive(Debug)]
-struct ByEngine {
-    /// The engine's side of the request, where the engine is owed the
-    /// request's events, until the request's load guard takes it. One that
-    /// no guard took tells the engine a release where the answer is
-    /// dropped.
-    side: Mutex<Option<Box<PlacementSide>>>,
-    /// A handle on that side's end, kept from the send where the route
-    /// made its guard by [`Placed::guard_keeping_end`]: the answer reports
-    /// the request's outcome through it ([`Placed::ended`]) and lets it go
-    /// there. Empty before that send, behind the report, and for a route
-    /// that reports nothing through its answer.
-    end: Mutex<SideEnd>,
-    /// The routing value the engine names for the request, which the guard
-    /// counts it under. `None` where the engine names none: a value it
-    /// keeps as a fingerprint alone, a document that reads no value. The
-    /// guard then counts under its route's key.
-    routing_key: Option<Box<str>>,
-    /// What the request stated for the engine alone at the decision that
-    /// made this answer, kept by the answer of a pair's decode. Asked again
-    /// behind its prefill, that decode states it again from here: its
-    /// route may hold the body no more by then. A retry of such a route
-    /// reads it too ([`Placed::stated`]), so the decode a request moved to
-    /// keeps what the first one kept.
-    stated: Stated,
-}
-
-impl From<Arc<dyn Worker>> for Placed {
-    /// A worker picked by a classic policy, or with no policy at all.
-    #[inline]
-    fn from(worker: Arc<dyn Worker>) -> Self {
-        Self {
-            worker,
-            engine: None,
-        }
-    }
-}
-
-/// A worker a case holds by its own type, as [`Placed`] answers a worker
-/// picked with no policy at all.
-#[cfg(test)]
-impl<W: Worker + 'static> From<Arc<W>> for Placed {
-    fn from(worker: Arc<W>) -> Self {
-        let worker: Arc<dyn Worker> = worker;
-        Self::from(worker)
-    }
-}
-
-impl Deref for Placed {
-    type Target = dyn Worker;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.worker.as_ref()
-    }
-}
-
-impl Placed {
-    /// The answer for a request Grand Central placed: its worker, the
-    /// engine's side of the request where the engine is owed the request's
-    /// events, and the routing value, copied out of the request's own
-    /// text. An answer that keeps neither is the answer of a classic pick.
-    fn by_engine(
-        worker: Arc<dyn Worker>,
-        side: Option<Box<PlacementSide>>,
-        routing_key: Option<&str>,
-    ) -> Self {
-        let routing_key = routing_key.map(Box::from);
-        if side.is_none() && routing_key.is_none() {
-            return Self::from(worker);
-        }
-        Self {
-            worker,
-            engine: Some(Box::new(ByEngine {
-                side: Mutex::new(side),
-                end: Mutex::default(),
-                routing_key,
-                // A single worker's answer is asked nothing again.
-                stated: Stated::nothing(),
-            })),
-        }
-    }
-
-    /// The answer for one worker of a pair Grand Central placed: the
-    /// worker with its own side of the pair's placement, counted under the
-    /// routing value the engine names for the pair. `stated` is what the
-    /// request stated for the engine alone at that decision. The side comes
-    /// in the box the answer keeps it in: a decode that moved hands on the
-    /// box its first answer held.
-    fn by_side(
-        worker: Arc<dyn Worker>,
-        side: Box<PlacementSide>,
-        routing_key: Option<&str>,
-        stated: Stated,
-    ) -> Self {
-        Self {
-            worker,
-            engine: Some(Box::new(ByEngine {
-                side: Mutex::new(Some(side)),
-                end: Mutex::default(),
-                routing_key: routing_key.map(Box::from),
-                stated,
-            })),
-        }
-    }
-
-    /// The placed worker's shared handle: the one call that hands it. A
-    /// load guard made from the handle keeps no placement: the request's
-    /// guard is made by [`Self::guard`].
-    #[inline]
-    pub(crate) fn worker(&self) -> &Arc<dyn Worker> {
-        &self.worker
-    }
-
-    /// What the request stated for Grand Central alone ([`Stated`]) at
-    /// the decision that made this answer, where the answer is a pair's
-    /// decode the engine placed, or the decode such a request moved to.
-    /// Nothing for any other answer. A route whose retry holds the body no
-    /// more makes this call where the engine decides, off the answer of
-    /// the attempt before: a classic retry never makes it.
-    #[inline]
-    pub(crate) fn stated(&self) -> Stated {
-        self.engine
-            .as_ref()
-            .map_or_else(Stated::nothing, |engine| engine.stated)
-    }
-
-    /// The request's load guard on the placed worker: it raises the worker's
-    /// load now and lowers it where it is dropped.
-    ///
-    /// `key` is the route's own key for the request, which a classic
-    /// policy's answer is counted under. An answer of Grand Central is
-    /// counted under the routing value the engine names, and under `key`
-    /// where the engine names none: the count a classic policy that names
-    /// no key leaves on the worker. The first guard made from an engine's
-    /// answer takes the engine's side of the request and tells the engine
-    /// the dispatch. A later one is a plain guard under the same value.
-    #[inline]
-    pub(crate) fn guard(&self, key: Option<&str>) -> WorkerLoadGuard {
-        let worker = Arc::clone(&self.worker);
-        match &self.engine {
-            None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => engine.guard(worker, key),
-        }
-    }
-
-    /// [`Self::guard`] for a route that tells the request's outcome through
-    /// this answer ([`Self::ended`]): the answer keeps a handle on the
-    /// request's end from this send to its report. A classic answer keeps
-    /// nothing, and its guard is [`Self::guard`]'s.
-    ///
-    /// The end of a request waits for every handle on it. So an answer that
-    /// keeps one and outlives its guard holds that end back until it
-    /// reports or is dropped: a route that reports nothing through its
-    /// answer makes its guard by [`Self::guard`].
-    #[inline]
-    pub(crate) fn guard_keeping_end(&self, key: Option<&str>) -> WorkerLoadGuard {
-        let worker = Arc::clone(&self.worker);
-        match &self.engine {
-            None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => engine.guard_keeping_end(worker, key),
-        }
-    }
-
-    /// [`Self::guard`] for a caller that keeps nothing else of the answer:
-    /// the worker's handle moves into the guard. The decision bench's routes
-    /// and tests call it. A route keeps its answer and calls [`Self::guard`]
-    /// or [`Self::guard_keeping_end`].
-    #[cfg(any(test, feature = "test-util"))]
-    #[inline]
-    pub(crate) fn into_guard(self, key: Option<&str>) -> WorkerLoadGuard {
-        match self.engine {
-            None => WorkerLoadGuard::with_key(self.worker, key),
-            Some(engine) => engine.guard(self.worker, key),
-        }
-    }
-
-    /// This answer's load guard, made ahead of its send: the worker is
-    /// counted from now, under the key [`Self::guard`] counts under, and
-    /// the engine hears nothing yet. For a pair's decode, whose guard a
-    /// route makes at the selection and whose request goes out behind its
-    /// prefill. [`Self::sent`] says the send. A guard dropped unsent says
-    /// nothing: the answer's own drop lets its side go, which the engine
-    /// hears as a release.
-    #[inline]
-    pub(crate) fn ahead(&self, key: Option<&str>) -> WorkerLoadGuard {
-        let worker = Arc::clone(&self.worker);
-        match &self.engine {
-            None => WorkerLoadGuard::with_key(worker, key),
-            Some(engine) => WorkerLoadGuard::with_key(worker, engine.key(key)),
-        }
-    }
-
-    /// The request went out under `ahead`, a guard [`Self::ahead`] made:
-    /// the engine hears the dispatch now, and the guard keeps the
-    /// placement's side, so the guard's drop is the side's end.
-    /// [`Self::guard`] is `sent(ahead(key))`. A debug build stops where
-    /// `ahead` counts another worker than this answer's.
-    #[inline]
-    pub(crate) fn sent(&self, ahead: WorkerLoadGuard) -> WorkerLoadGuard {
-        debug_assert!(
-            ahead.counts(&self.worker),
-            "a guard is sent on the answer it was made ahead of"
-        );
-        match &self.engine {
-            None => ahead,
-            Some(engine) => engine.sent(ahead),
-        }
-    }
-
-    /// Whether a dispatch that sends this answer, a pair's decode, behind
-    /// its prefill owes it anything there: the ask ([`decode_again`]), and
-    /// its send said apart from its guard ([`Self::ahead`], [`Self::sent`]).
-    /// True where Grand Central placed the request. A classic answer is
-    /// owed neither: asked again it stands, and [`Self::guard`] makes its
-    /// guard whole. A route asks this where it decides its dispatch's
-    /// shape: it builds no ask for a decode that is owed nothing, and
-    /// sends it as it does with no engine.
-    #[inline]
-    pub(crate) fn owed_behind_prefill(&self) -> bool {
-        self.engine.is_some()
-    }
-
-    /// The handle on the end of the request this answer placed, for a
-    /// route whose guard lies under what rides with it. `ask` finds the
-    /// guard made from this answer and asks it ([`RequestEnd::of`]), and is
-    /// called only where Grand Central placed the request. A classic
-    /// answer tests its one word and hands the empty handle: nothing is
-    /// walked for it.
-    #[inline]
-    pub(crate) fn end_of(&self, ask: impl FnOnce() -> RequestEnd) -> RequestEnd {
-        match &self.engine {
-            None => RequestEnd::default(),
-            Some(_) => ask(),
-        }
-    }
-
-    /// Whether the request this answer placed tells Grand Central its
-    /// end: the one word [`Self::end_of`] tests. A route asks it where the
-    /// guard is not at hand, or where it would make something for the
-    /// report alone. A classic answer says no, and nothing is made for it.
-    #[inline]
-    pub(crate) fn tells_end(&self) -> bool {
-        self.engine.is_some()
-    }
-
-    /// The request this answer placed ended with `status`, as the route
-    /// that keeps the answer takes it at its attempt's account. `answered`
-    /// says whether the worker itself answered ([`RequestEnd::report`]):
-    /// it is asked only where Grand Central hears the outcome. A
-    /// classic answer pays the test of its one empty word.
-    ///
-    /// It needs the guard made by [`Self::guard_keeping_end`]: behind any
-    /// other guard the answer keeps no handle, and this says nothing.
-    #[inline]
-    pub(crate) fn ended(&self, status: u16, answered: impl FnOnce() -> bool) {
-        if let Some(engine) = &self.engine {
-            engine.ended(status, answered);
-        }
-    }
-
-    /// This answer's worker, and what the answer still owes its send
-    /// ([`Unsent`]): for a pair's prefill, whose load is made ahead of its
-    /// send as a plain guard under the route's key, and whose handle goes
-    /// on behind that load. A move, with no test of the answer: a classic
-    /// answer owes nothing.
-    #[inline]
-    pub(crate) fn unsent(self) -> (Arc<dyn Worker>, Option<Unsent>) {
-        (self.worker, self.engine.map(Unsent))
-    }
-
-    /// The worker alone, for a caller that sends it no request: a bench's
-    /// placement, a test. An engine's side of the request is let go here,
-    /// which the engine hears as a release. A route never calls this: it
-    /// makes its guard by [`Self::guard`].
-    #[cfg(any(test, feature = "test-util"))]
-    #[inline]
-    pub(crate) fn into_worker(self) -> Arc<dyn Worker> {
-        self.worker
-    }
-
-    /// The worker of an answer whose load guard was made: the engine's
-    /// side of the request is the guard's by now, so the answer has nothing
-    /// left to give up, and the worker's handle moves on with no count. For
-    /// a route that hands a pair's decode on behind its guard. A debug
-    /// build stops where the answer still holds its side: the request
-    /// would go out under no guard of its own, and the engine would hear a
-    /// release.
-    #[inline]
-    pub(crate) fn into_guarded_worker(self) -> Arc<dyn Worker> {
-        debug_assert!(
-            self.engine
-                .as_ref()
-                .is_none_or(|engine| engine.side.lock().is_none()),
-            "a worker is handed on behind its guard"
-        );
-        self.worker
-    }
-}
-
-/// What is left of an answer's engine side when its worker's handle goes on
-/// ahead of the send ([`Placed::unsent`]): the engine's side of the request
-/// and the routing value the engine names. [`Self::sent`] says the send.
-/// Dropped unsent, it lets the side go, which the engine hears as a
-/// release.
-#[derive(Debug)]
-pub(crate) struct Unsent(Box<ByEngine>);
-
-impl Unsent {
-    /// The request went out under `guard`, a plain guard of the answer's
-    /// worker, made ahead of the send under its route's own key. The engine
-    /// hears the dispatch now, and the guard keeps the side, so the guard's
-    /// drop is the side's end. From here on the guard counts under the
-    /// routing value the engine names, where the engine names one: up to
-    /// the send the worker counted the request under the route's key. Out
-    /// of line: a classic answer leaves nothing unsent.
-    #[inline(never)]
-    pub(crate) fn sent(self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        let guard = match self.0.routing_key.as_deref() {
-            Some(key) => guard.under_key(key),
-            None => guard,
-        };
-        self.0.sent(guard)
-    }
-}
-
-impl ByEngine {
-    /// The key a guard of this answer counts under: the routing value the
-    /// engine names, and the route's own `key` where it names none.
-    fn key<'a>(&'a self, key: Option<&'a str>) -> Option<&'a str> {
-        self.routing_key.as_deref().or(key)
-    }
-
-    /// The load guard of a request Grand Central placed, out of line:
-    /// a classic placement never comes here.
-    #[inline(never)]
-    fn guard(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        self.sent(WorkerLoadGuard::with_key(worker, self.key(key)))
-    }
-
-    /// [`Self::guard`] with a handle on the request's end kept by the
-    /// answer ([`Placed::guard_keeping_end`]), out of line as it is.
-    #[inline(never)]
-    fn guard_keeping_end(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
-        self.send(WorkerLoadGuard::with_key(worker, self.key(key)), true)
-    }
-
-    /// The send of a request Grand Central placed, out of line as
-    /// [`Self::guard`] is.
-    #[inline(never)]
-    fn sent(&self, guard: WorkerLoadGuard) -> WorkerLoadGuard {
-        self.send(guard, false)
-    }
-
-    /// The first guard sent takes the engine's side of the request and
-    /// tells the engine the dispatch. With `keeping_end` the answer keeps a
-    /// handle on that side's end, for its own report.
-    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        match self.side.lock().take() {
-            Some(mut side) => {
-                side.sent();
-                if keeping_end {
-                    *self.end.lock() = side.side_end();
-                }
-                guard.keeping(side)
-            }
-            None => guard,
-        }
-    }
-
-    /// [`Placed::ended`] for a request Grand Central placed, out of
-    /// line: a classic placement never comes here. The handle leaves the
-    /// answer with the report, so an answer that outlives its request
-    /// holds no end back. A side that never went out has no handle: it
-    /// ends as a release. The status is classed behind the handle's test.
-    #[inline(never)]
-    fn ended(&self, status: u16, answered: impl FnOnce() -> bool) {
-        let end = std::mem::take(&mut *self.end.lock());
-        if !end.is_empty() {
-            reported(&end, status, answered());
-        }
-    }
-
-    /// [`decode_again`] for a decode Grand Central placed, out of line.
-    /// The engine decides the decode again on this answer's side of the
-    /// pair, which is held for the time of that decision: the route's rule
-    /// is asked under it, and touches neither of the pair's answers. What
-    /// the request stated for the engine alone at the first decision is
-    /// stated again as this answer kept it ([`Stated`]). A side
-    /// that a guard took already was sent: it is asked nothing, and the
-    /// pair index is not read. Nor is a side whose decode does not stand
-    /// chosen ([`PlacementSide::decode_chosen`]): the engine booked that
-    /// decode with its prefill, under a document that asks no decode again
-    /// or behind a hold of the request, and would refuse the call by name.
-    #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the pair placement's own arguments, the decode's guard and its claim"
-    )]
-    fn decode_again(
-        &self,
-        registry: &WorkerRegistry,
-        policies: &PolicyRegistry,
-        model_id: &str,
-        pairs: PairsAgain<'_>,
-        wire: Option<WireConstraint>,
-        inputs: PlacementInputs<'_>,
-        ahead: WorkerLoadGuard,
-        claimed: bool,
-    ) -> (Option<Placed>, WorkerLoadGuard) {
-        let Some(engine) = policies.engine() else {
-            return (None, ahead);
-        };
-        let mut held = self.side.lock();
-        let Some(side) = held.as_mut() else {
-            return (None, ahead);
-        };
-        // A decode the engine booked with its prefill does not stand
-        // chosen: the document asks no decode again, or a hold of the
-        // request booked the pair whole. The engine would refuse the call
-        // by name, so none is made: the first decode stands.
-        if !side.decode_chosen() {
-            return (None, ahead);
-        }
-        let pairs = pairs();
-        let asked = with_pair_request(
-            engine,
-            registry,
-            policies,
-            model_id,
-            &pairs,
-            wire,
-            None,
-            claimed.then_some(&ahead),
-            inputs,
-            self.stated,
-            |request| {
-                // `ahead` counts the request on its first decode across
-                // this decision: the engine reads that decode without it.
-                request.counted_on_decode = true;
-                side.decode_again(request)
-            },
-        );
-        let worker = match asked {
-            Ok(worker) if !ahead.counts(&worker) => worker,
-            Ok(_) => return (None, ahead),
-            Err(unplaced) => {
-                debug!(
-                    model_id,
-                    ?unplaced,
-                    "A pair's decode stands as first decided"
-                );
-                return (None, ahead);
-            }
-        };
-        let Some(side) = held.take() else {
-            return (None, ahead);
-        };
-        drop(held);
-        debug!(decode = %worker.redacted_url(), "A pair's decode moved behind its prefill");
-        let guard = ahead.onto(Arc::clone(&worker));
-        // The decode the request moved to is asked nothing again: the
-        // engine decides a pair's decode again once. Its answer keeps what
-        // the request stated all the same, for a retry that states it
-        // again off the answer of the attempt before ([`Placed::stated`]).
-        let routing_key = self.routing_key.as_deref();
-        let moved = Placed::by_side(worker, side, routing_key, self.stated);
-        (Some(moved), guard)
-    }
-}
-
 /// The model's hash ring as one request lends it to Grand Central
 /// ([`LentRing`]), read where the engine's document places a request of
 /// its phases by a ring and nowhere else.
@@ -1193,28 +463,10 @@ enum ModelRing<'a> {
 }
 
 impl<'a> ModelRing<'a> {
-    /// Whether some decision of one of `phases` places by a ring under the
-    /// document in force
-    /// ([`needs_for_phase`](smg_grand_central::engine::Engine::needs_for_phase)).
-    /// A request names the phases it is decided in: a ring that another
-    /// phase's profile alone walks is not read for it, as the encode side's
-    /// is not for a pair. The whole document's word is read first: where no
-    /// profile places by a ring it is the one read, and no phase is asked.
-    /// Each is one word, read with no counted reference of the document.
-    fn walked_in(engine: &InProcess, phases: &[Phase]) -> bool {
-        engine.with_spec(|spec| {
-            if !spec.needs().ring {
-                return false;
-            }
-            let engine = spec.engine();
-            phases
-                .iter()
-                .any(|&phase| engine.needs_for_phase(phase).ring)
-        })
-    }
-
     /// The ring for a request of `model_id` decided in `phases`, whose list
-    /// is read from `generation`.
+    /// is read from `generation`. No ring is read where no decision of one
+    /// of `phases` places by one under the document in force
+    /// ([`InProcess::needs_ring`]).
     fn of(
         engine: &InProcess,
         policies: &PolicyRegistry,
@@ -1222,7 +474,7 @@ impl<'a> ModelRing<'a> {
         generation: &'a ModelWorkerSnapshot,
         phases: &[Phase],
     ) -> Self {
-        if !Self::walked_in(engine, phases) {
+        if !engine.needs_ring(phases) {
             return Self::Unread;
         }
         match generation.hash_ring() {
@@ -1241,7 +493,7 @@ impl<'a> ModelRing<'a> {
         model_id: &str,
         phases: &[Phase],
     ) -> Self {
-        if !Self::walked_in(engine, phases) {
+        if !engine.needs_ring(phases) {
             return Self::Unread;
         }
         Self::standing(policies.hash_ring(registry, model_id))
@@ -1276,9 +528,8 @@ static ENGINE_REFUSED_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
 /// Writes why Grand Central placed nothing for a request. A decision
 /// the engine refused ([`Unplaced::Refused`]) is the engine's own fault and
 /// not the fleet's state, a stage that panicked among them: its line is
-/// written at `warn`. Every other answer says what the fleet could not
-/// take, which the route's own refusal line reports, and is written at
-/// `debug` under `placed_none`.
+/// written at `warn`. Every other answer is written at `debug` under
+/// `placed_none`.
 fn report_unplaced(model_id: &str, unplaced: &Unplaced, placed_none: &'static str) {
     if let Unplaced::Refused(refused) = unplaced {
         if let Some(admitted) = ENGINE_REFUSED_LOG.admit(model_id) {
@@ -1307,18 +558,21 @@ enum Declined {
 
 /// Whether Grand Central declined by name the request it did not place
 /// ([`ShedReason::PolicyDeclined`]), and under which name. The gateway reads
-/// the engine's names here and nowhere else. The engine declines an unbound
-/// request under `binding` ahead of either side, so that decline names no
-/// side: a picker of a host's own that took the name declines for a side,
-/// and is read as any other. A shed under the worker the
-/// request names (`target-worker`) is a decline whatever its reason: a
-/// classic pass answers a target that its hash policy finds nowhere as that
-/// policy's decline ([`PlacementFailure::PolicyDeclined`]).
+/// the engine's names here and nowhere else, by the crate's two constants
+/// ([`BINDING`], [`TARGET_WORKER`]). The engine declines an unbound request
+/// under `binding` ahead of either side, so that decline names no side. No
+/// policy spec that names a stage of that name validates. A stage that
+/// answers the name all the same, which only a host's own code can put in
+/// a plan, reads here as the engine's own where it declines for no side. A
+/// shed under the worker the request names (`target-worker`) is a decline
+/// whatever its reason: a classic pass answers a target that its hash
+/// policy finds nowhere as that policy's decline
+/// ([`PlacementFailure::PolicyDeclined`]).
 fn declined(unplaced: &Unplaced) -> Option<Declined> {
     match *unplaced {
         Unplaced::Shed {
             reason: ShedReason::PolicyDeclined,
-            emptied_by: "binding",
+            emptied_by: BINDING,
             side: None,
             ..
         } => Some(Declined::Unbound),
@@ -1328,10 +582,58 @@ fn declined(unplaced: &Unplaced) -> Option<Declined> {
             ..
         }
         | Unplaced::Shed {
-            emptied_by: emptied_by @ "target-worker",
+            emptied_by: emptied_by @ TARGET_WORKER,
             ..
         } => Some(Declined::By(emptied_by)),
         _ => None,
+    }
+}
+
+/// Why a single placement placed nobody, in the two words a route answers
+/// by. A classic pass says nothing ([`Self::UNSAID`]). Under Grand Central
+/// it is the engine's answer ([`Unplaced`]), read once where the engine is
+/// asked ([`Self::of`]). It holds no more of that answer than a route
+/// answers by, so the fronts' answer keeps the size it had with no miss in
+/// it. The engine's own line keeps the whole answer ([`report_unplaced`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SingleMiss {
+    /// Grand Central shed the request under this name. The one judge reads
+    /// the pool's state, and where that reads unavailable the name is for
+    /// the refusal line of that answer ([`PlacementFailure::ShedUnder`]).
+    Shed(&'static str),
+    /// A miss that names no such word.
+    Unnamed(Unnamed),
+}
+
+/// A single placement's miss that names no word of the engine's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unnamed {
+    /// Nothing is said, and the pool's state answers as it always did: a
+    /// classic pass, and an engine that queued the request or had no worker
+    /// to send it to.
+    Unsaid,
+    /// The policy spec in force binds no single-request plan for the model
+    /// ([`Declined::Unbound`]).
+    Unbound,
+    /// Grand Central refused the decision ([`Unplaced::Refused`]).
+    Refused,
+}
+
+impl SingleMiss {
+    /// The miss of a classic pass, which says nothing.
+    pub(crate) const UNSAID: Self = Self::Unnamed(Unnamed::Unsaid);
+
+    /// What a route answers by, of the engine's answer for a request it
+    /// placed nowhere.
+    fn of(unplaced: &Unplaced) -> Self {
+        match *unplaced {
+            Unplaced::Refused(_) => Self::Unnamed(Unnamed::Refused),
+            Unplaced::Shed { emptied_by, .. } => match declined(unplaced) {
+                Some(Declined::Unbound) => Self::Unnamed(Unnamed::Unbound),
+                Some(Declined::By(_)) | None => Self::Shed(emptied_by),
+            },
+            _ => Self::UNSAID,
+        }
     }
 }
 
@@ -1381,8 +683,13 @@ const DECODE_ROW: RowSide = (crate::policies::Side::Decode, Phase::Decode);
 /// Under a supplied document ([`PolicyRegistry::runs_supplied_document`])
 /// the settings name nothing that runs: the label stands as the engine
 /// gives it, and a row whose profile the engine does not name states no
-/// policy. The selection metric is not renamed here: it counts a pick
-/// under its profile's label.
+/// policy.
+///
+/// The selection metric counts a placement under this name too, a single
+/// request's and each side's of a pair, whether or not a row is written.
+/// Where the name is empty the count falls to the name the settings give
+/// the main policy, or the side's, which under a supplied document names
+/// nothing that runs. A refused placement counts no selection.
 fn row_name(policies: &PolicyRegistry, side: Option<RowSide>, label: &'static str) -> &'static str {
     let for_its_side = side.is_some_and(|(_, own)| label == own.name());
     if policies.runs_supplied_document() || !(label.is_empty() || for_its_side) {
@@ -1411,16 +718,16 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// is handed as the engine reads it ([`place_request`]), with `ring`, the
 /// model's hash ring ([`ModelRing`]), and the engine places the request
 /// with one call. A request pinned to `wire` states it as its demand, and
-/// the engine decides among the list's workers on that wire. `None` where
-/// the engine names no worker.
+/// the engine decides among the list's workers on that wire. Where the
+/// engine names no worker the answer is what it says of that
+/// ([`SingleMiss::of`]).
 ///
 /// Records the selection metric under the chosen worker's own transport
-/// label, as a classic selection does, and under the label of the profile
-/// that picked. A decision made ahead of every profile names none: it is
-/// counted under the name the settings give the main policy
-/// ([`PolicyRegistry::policy_name`]), which is what a classic selection
-/// counts a request under. The name is read off the settings: no policy
-/// object is asked.
+/// label, as a classic selection does, and under the name of the request's
+/// row, written or not ([`row_name`]): the label of the profile that picked.
+/// A placement that names no profile is counted under the name the settings
+/// give the main policy ([`PolicyRegistry::policy_name`]). The name is read
+/// off the settings: no policy object is asked.
 ///
 /// Observes the match ratio of the worker the request goes to
 /// ([`observe_match_ratio`]). One observation a placement that states one,
@@ -1428,6 +735,9 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// that states nothing observes nothing: a profile that reads no such row,
 /// a request the sessions rule placed and keeps from the profile, and a
 /// request that goes to a later target of its pick, which is another worker.
+/// A head that a lent placement map names observes nothing either
+/// ([`OverlapSource::Map`]): the engine states it for its count of sends,
+/// and a classic selection observes no match ratio under a hash index.
 ///
 /// A traced request's decision record takes one row, as a classic
 /// selection's does ([`PolicyRegistry::select_worker_for_model`]): the
@@ -1441,11 +751,35 @@ fn observe_match_ratio(blocks: u16, of: u16) {
 /// put in force, and every request for a model no worker serves would walk
 /// them. The engine decides and refuses over such a list as over any, and
 /// the value it makes falls with the call.
+///
+/// `COUNTED` says whether the placement writes its row of the selection
+/// metric ([`placed_of`]).
+///
+/// `answer` is what the gateway's controller answered for the request,
+/// where the route asked it ([`Asking::ask`]) and holds the answer. The
+/// request is then placed by that answer, over the request as it is
+/// stated here: the crate's one placing call takes the answer, or none
+/// ([`InProcess::place_by`]). Its word on an answer that was given up is
+/// dropped: no line and no series tell it. No other place knows who
+/// answers. The answer is one pointer wide ([`AskedSingle`]): a selection
+/// that may hold one is handed one word, and pays one test of it where its
+/// two roads part ([`OwnPlacer::select_single_of`]).
+///
+/// A caller that asked nobody hands [`Unasked`], a type of no size, and
+/// the engine places the request. This body is built once for each of the
+/// two. A copy holds its own arm alone: no test of an answer, no drop of
+/// one, and no move of the placement on its way on. So the engine's own
+/// road is built as it stands with no controller in the code.
+///
+/// Laid by force into the engine's arm over a snapshot, its one caller
+/// ([`single_of_by_engine`]): the arm is one function, with no call
+/// between the route's statement and the engine.
+#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
-fn placed_by_engine(
+fn placed_by_engine<'k, const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -1454,49 +788,111 @@ fn placed_by_engine(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
     stated: Stated,
-) -> Option<Placed> {
+    answer: impl Into<Option<AskedSingle<'k>>>,
+) -> Result<Placed, SingleMiss> {
+    with_single_request(model_id, lent, ring, wire, &inputs, stated, |request| {
+        let seen = cache_trace::observe(lent.workers);
+        let held: Option<AskedSingle<'k>> = answer.into();
+        // The carrier's one pointer is the crate's answer. On a target that
+        // builds no client of the controller the carrier has no value, and
+        // no request runs that closure.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let held = held.map(|asked| *asked.0);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let held: Option<smg_grand_central::engine::Asked<'k, ModelWorkerSnapshot>> =
+            held.map(|asked| match asked.0 {});
+        // The placement goes straight on: a copy of this body built with no
+        // answer holds the engine's own call alone.
+        placed_of::<COUNTED>(policies, model_id, seen, engine.place_by(request, held).0)
+    })
+}
+
+/// Makes the engine's request for a single placement over `lent` and hands
+/// it to `with`: what [`placed_by_engine`] states of a request, for each
+/// call that states one. A gateway under a controller states its request
+/// twice, once on each side of its wait for the controller's answer.
+///
+/// A list of no workers is lent on with a cell of this call's own, as
+/// [`placed_by_engine`] says.
+#[inline(always)]
+fn with_single_request<R>(
+    model_id: &str,
+    lent: LentList<'_>,
+    ring: Option<&dyn LentRing>,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    with: impl FnOnce(&PlaceRequest<'_>) -> R,
+) -> R {
     // Made where the list holds no worker alone: a list with workers pays
     // the test of its length.
     let own;
-    let lent = if lent.workers.is_empty() {
+    let mut lent = lent;
+    if lent.workers.is_empty() {
         own = smg_grand_central::engine::ListCell::default();
-        LentList { cell: &own, ..lent }
-    } else {
-        lent
-    };
+        lent.cell = &own;
+    }
     let mut tried = TriedIds::new();
-    tried_ids(lent.workers, inputs.tried, &mut tried);
+    // Asked on a retry alone: a first attempt tried no engine and pays no call.
+    if !inputs.tried.is_empty() {
+        tried_ids(lent.workers, inputs.tried, &mut tried);
+    }
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
-        &inputs,
+        inputs,
         &tried,
         wire,
         stated,
     );
     request.ring = ring;
-    let seen = cache_trace::observe(lent.workers);
-    let answer = engine.place(&request);
+    with(&request)
+}
+
+/// What a route keeps of an answer for a single request, the engine's own
+/// or a controller's as placed here: the selection metric, the match ratio
+/// and the traced row of [`placed_by_engine`], over `seen`, the list as it
+/// stood ahead of the call that answered.
+///
+/// `COUNTED` says whether the answer writes its row of the selection
+/// metric. One road writes none: a realtime session's set-up, which counts
+/// no selection with no engine either
+/// ([`OwnPlacer::select_single_uncounted`]). Everything else of an answer is
+/// kept for both.
+#[inline(always)]
+fn placed_of<const COUNTED: bool>(
+    policies: &PolicyRegistry,
+    model_id: &str,
+    seen: Option<cache_trace::Observed>,
+    answer: Result<Placement<'_>, Unplaced>,
+) -> Result<Placed, SingleMiss> {
     let placement = match &answer {
         Ok(placement) => placement,
         Err(unplaced) => {
             report_unplaced(model_id, unplaced, "Grand Central placed no worker");
             engine_row(seen, || row_name(policies, None, ""), None);
-            return None;
+            return Err(SingleMiss::of(unplaced));
         }
     };
-    let counted_under = if placement.profile.is_empty() {
-        policies.policy_name()
-    } else {
-        placement.profile
-    };
-    Metrics::record_worker_selection(
-        metrics_labels::WORKER_REGULAR,
-        placement.worker.connection_mode().as_metric_label(),
-        model_id,
-        counted_under,
-    );
-    observe_match_ratio(placement.overlap.blocks, placement.overlap.of);
+    if COUNTED {
+        let counted_under = if placement.profile.is_empty() {
+            policies.policy_name()
+        } else {
+            placement.profile
+        };
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_REGULAR,
+            placement.worker.connection_mode().as_metric_label(),
+            model_id,
+            counted_under,
+        );
+    }
+    // The statement's own test first: a placement that states nothing
+    // reads no source.
+    let stated = placement.overlap;
+    if stated.of != 0 && stated.source != OverlapSource::Map {
+        observe_match_ratio(stated.blocks, stated.of);
+    }
     let named = || row_name(policies, None, placement.profile);
     engine_row(seen, named, Some(&placement.worker));
     // A placement is moved whole only where the engine is owed the request's
@@ -1506,28 +902,28 @@ fn placed_by_engine(
         Ok(placement) if owed => {
             let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
             let side = Box::new(placement.kept().sides().0);
-            Some(Placed::by_engine(worker, Some(side), key))
+            Ok(Placed::by_engine(worker, Some(side), key))
         }
         Ok(Placement {
             worker,
             routing_key,
             ..
-        }) => Some(Placed::by_engine(worker, None, routing_key)),
+        }) => Ok(Placed::by_engine(worker, None, routing_key)),
         // Answered above, with its report: this arm only completes the match.
-        Err(_) => None,
+        Err(unplaced) => Err(SingleMiss::of(&unplaced)),
     }
 }
 
 /// [`select_single`] where the gateway started Grand Central, out of
 /// line: the engine places the request over the pool's list of the model's
 /// snapshot as it stands now. `stated` is the route's call, handed on
-/// unmade.
+/// unmade. `COUNTED` is the answer's ([`placed_of`]).
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
-fn single_by_engine(
+fn single_by_engine<const COUNTED: bool>(
     engine: &'static InProcess,
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -1536,15 +932,16 @@ fn single_by_engine(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
-) -> Option<Placed> {
+) -> Result<Placed, SingleMiss> {
     let snapshot = registry.get_routing_snapshot(model_id);
-    single_of_by_engine(
-        engine, policies, model_id, &snapshot, pool, wire, inputs, stated,
+    single_of_by_engine::<COUNTED>(
+        engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
     )
 }
 
-/// [`select_single_of`] where the gateway started Grand Central, out of
-/// line: the engine places the request over the pool's list as the snapshot
+/// The placer's selection over a snapshot where the gateway started Grand
+/// Central ([`OwnPlacer::select_single_of`]), out of line: the engine
+/// places the request over the pool's list as the snapshot
 /// lends it ([`ModelWorkerSnapshot::lent`]), on the hash ring of that
 /// snapshot ([`ModelRing::of`]). A request pinned to a wire, as a retry is
 /// to its retained plan's, is placed over the same list and stays on the
@@ -1552,13 +949,15 @@ fn single_by_engine(
 /// wire, and the engine decides among the workers on the request's. The
 /// engine keeps a list's turn and its records with the list, so they are
 /// the pool's. The route's call that states the request ([`Stated`]) is
-/// made here.
+/// made here. `COUNTED` is the answer's ([`placed_of`]). `answer` is the
+/// controller's answer the route holds for the request, or [`Unasked`]
+/// ([`placed_by_engine`]): the function is built once for each.
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
-fn single_of_by_engine(
+fn single_of_by_engine<'k, const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -1567,21 +966,26 @@ fn single_of_by_engine(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
-) -> Option<Placed> {
+    answer: impl Into<Option<AskedSingle<'k>>>,
+) -> Result<Placed, SingleMiss> {
     let stated = stated();
     let ring = ModelRing::of(engine, policies, model_id, snapshot, &[Phase::Single]);
     let ring = ring.lent();
     let lent = snapshot.lent(pool);
-    placed_by_engine(engine, policies, model_id, lent, ring, wire, inputs, stated)
+    placed_by_engine::<COUNTED>(
+        engine, policies, model_id, lent, ring, wire, inputs, stated, answer,
+    )
 }
 
-/// Pick one worker for `model_id` from `pool`, or `None` when nothing is
-/// selectable. Records the selection metric under the chosen worker's own
-/// transport label.
+/// Pick one worker for `model_id` from `pool`, or say what the placement
+/// says of placing nobody ([`SingleMiss`]): a classic pass says nothing, and
+/// the engine says what a route answers by ([`miss_failure`]). Records the
+/// selection metric under the chosen worker's own transport label.
 ///
-/// This function and its sibling ([`select_single_of`]) are thin fronts,
-/// always inlined where a route calls them. Each reads the registry's
-/// engine once. Where the gateway started none it calls the classic
+/// This function and the placer's selection over a snapshot
+/// ([`OwnPlacer::select_single_of`]) are thin fronts, always inlined where
+/// a route calls them. The registry's engine is read once a request.
+/// Where the gateway started none each calls the classic
 /// selection, which stands as its own function as it did before the engine
 /// and answers the worker's handle alone. Where it started one the engine
 /// places the request, out of line.
@@ -1600,13 +1004,150 @@ pub(crate) fn select_single(
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
-) -> Option<Placed> {
-    if let Some(engine) = policies.engine() {
-        return single_by_engine(
-            engine, registry, policies, model_id, pool, wire, inputs, stated,
-        );
+) -> Result<Placed, SingleMiss> {
+    let own = OwnPlacer(policies.engine());
+    own.select_single(registry, policies, model_id, pool, wire, inputs, stated)
+}
+
+/// The gateway's own placer of a single request: its engine where it
+/// started one, else the classic policies. It holds the registry's engine
+/// as its maker read it ([`PolicyRegistry::engine`]), so a route that read
+/// the engine to learn who decides its request ([`Self::decider`]) reads it
+/// once, as every other request does.
+#[derive(Clone, Copy)]
+pub(crate) struct OwnPlacer(pub(crate) Option<&'static InProcess>);
+
+impl OwnPlacer {
+    /// Who decides a request this placer would place, a single request or
+    /// a pair: the gateway's controller where the gateway runs an engine
+    /// and is under a controller it has not left, else this placer. The
+    /// HTTP pair route asks this of the pair, and again of a decode it asks
+    /// behind the prefill's answer. The gRPC pair stage asks it of a pair
+    /// pinned to no wire.
+    ///
+    /// A route makes the placer of the registry's engine, read once as
+    /// [`select_single`] reads it, and asks this under an engine alone. With
+    /// no engine it places by the placer at once: a classic request reads
+    /// nothing more than it did. Under an engine the controller's cell is
+    /// read, one word more.
+    ///
+    /// A route calls this in its own frame and awaits in the asked arm
+    /// alone. No function here awaits over both arms: every request would
+    /// build and poll its future, also where no controller is asked.
+    #[inline(always)]
+    pub(crate) fn decider(self, policies: &PolicyRegistry) -> Decider {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(engine) = self.0 {
+            if let Some(under) = policies.controller() {
+                return Decider::Controller(Asking { engine, under });
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = policies;
+        Decider::Here(self)
     }
-    classic_single(registry, policies, model_id, pool, wire, inputs).map(Placed::from)
+
+    /// [`select_single`], by the engine this placer holds.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
+    pub(crate) fn select_single(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+    ) -> Result<Placed, SingleMiss> {
+        if let Some(engine) = self.0 {
+            return single_by_engine::<true>(
+                engine, registry, policies, model_id, pool, wire, inputs, stated,
+            );
+        }
+        classic_single(registry, policies, model_id, pool, wire, inputs)
+            .map(Placed::from)
+            .ok_or(SingleMiss::UNSAID)
+    }
+
+    /// [`Self::select_single`] for a realtime session's set-up, under an
+    /// engine alone: the engine places it as any single request of the
+    /// model, and the answer writes no row of the selection metric
+    /// ([`placed_of`]). It runs the engine's arm of that front, the same
+    /// function under the other word of its count, and states what the
+    /// route's call states of the set-up: its caller. With no engine it
+    /// answers nothing and makes no call: the route then runs the selection
+    /// it ran before the engine, which is not a placement of this file.
+    #[inline(always)]
+    pub(crate) fn select_single_uncounted(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+    ) -> Option<Result<Placed, SingleMiss>> {
+        let engine = self.0?;
+        Some(single_by_engine::<false>(
+            engine, registry, policies, model_id, pool, None, inputs, stated,
+        ))
+    }
+
+    /// [`Self::select_single`] over `pool` of a snapshot the caller read
+    /// something else from too, so that both come from one membership
+    /// generation: the pool's window floor, or the list a route judges its
+    /// own refusals from, as the multipart transcription does. The pool is
+    /// borrowed from the snapshot: the selection takes no count of the
+    /// list. It keeps its name on the way to the policy.
+    ///
+    /// `answer` is the controller's answer the route holds for the request,
+    /// where it asked ([`Asking::ask`]): the request is placed by it over
+    /// the same list, under the same inputs ([`placed_by_engine`]). A route
+    /// that holds none hands a literal none. The answer is tested here,
+    /// once: with none the engine's arm is the copy built with no answer in
+    /// it ([`Unasked`]), and a literal none reaches that copy untested. An
+    /// answer goes to the copy built for one.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
+    pub(crate) fn select_single_of(
+        self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
+        answer: Option<AskedSingle<'_>>,
+    ) -> Result<Placed, SingleMiss> {
+        if let Some(engine) = self.0 {
+            return match answer {
+                None => single_of_by_engine::<true>(
+                    engine, policies, model_id, snapshot, pool, wire, inputs, stated, Unasked,
+                ),
+                Some(asked) => single_of_by_engine::<true>(
+                    engine, policies, model_id, snapshot, pool, wire, inputs, stated, asked,
+                ),
+            };
+        }
+        // No answer stands under no engine but by a fault: only a gateway
+        // that runs an engine asks. Its drop here gives the lease up.
+        debug_assert!(
+            answer.is_none(),
+            "a placer with no engine is handed a controller's answer"
+        );
+        classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs)
+            .map(Placed::from)
+            .ok_or(SingleMiss::UNSAID)
+    }
 }
 
 /// [`select_single`] by the classic policies. Never inlined into its front:
@@ -1622,21 +1163,207 @@ fn classic_single(
     inputs: PlacementInputs<'_>,
 ) -> Option<Arc<dyn Worker>> {
     let snapshot = registry.get_routing_snapshot(model_id);
-    classic_single_of(registry, policies, model_id, &snapshot, pool, wire, inputs)
+    classic_over(registry, policies, model_id, &snapshot, pool, wire, inputs)
 }
 
-/// [`select_single`] over `pool` of a snapshot the caller read something
-/// else from too, so that both come from one membership generation: the
-/// pool's window floor, or the list a route judges its own refusals from,
-/// as the multipart transcription does. The pool is borrowed from the
-/// snapshot: the selection takes no count of the list. It keeps its name
-/// on the way to the policy.
-#[inline(always)]
+/// How long a request waits for its controller's decision before the
+/// gateway's own engine decides it: a single request, a pair, and a pair's
+/// decode asked again behind its prefill. The round trip of one ask reads
+/// in tenths of a millisecond, so a controller that answers is heard, and
+/// one that hangs costs a request this much. One constant, and no option.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) const CONTROLLER_WAIT: Duration = Duration::from_millis(5);
+
+/// Who decides a request a route is about to place, a single request or a
+/// pair ([`OwnPlacer::decider`]).
+pub(crate) enum Decider {
+    /// The gateway itself: the route places a single request by its own
+    /// placer ([`OwnPlacer::select_single`]), a pair by the pair placement
+    /// ([`select_pair`]), and a pair's decode again by [`decode_again`].
+    Here(OwnPlacer),
+    /// The gateway's controller: the route asks it, waits for its answer
+    /// and places the request by it. A single request goes by
+    /// [`Asking::ask`] and the route's own selection, which is handed the
+    /// answer ([`OwnPlacer::select_single_of`]), a pair by
+    /// [`Asking::ask_pair`] and the pair placement, which is handed the
+    /// answer, and a pair's decode again by [`Asking::ask_decode`] and
+    /// [`Asking::decode_placed`].
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        expect(
+            dead_code,
+            reason = "only Linux and macOS build the controller's client"
+        )
+    )]
+    Controller(Asking),
+}
+
+/// A placement that is asked of this gateway's controller: a single
+/// request's, a pair's, or a pair's decode again. It holds
+/// the gateway's own engine, which makes the request and decides it where
+/// no answer comes, and the gateway's side of the controller. The route
+/// keeps it until the answer is placed: the ask borrows it. The registry's
+/// cell is emptied at the gateway's leave
+/// ([`PolicyRegistry::controller`]), and a request that asks then
+/// still asks and reports over the link it holds here.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct Asking {
+    engine: &'static InProcess,
+    under: Arc<UnderController>,
+}
+
+/// No value of this type exists on a target that builds no client of the
+/// controller.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct Asking(std::convert::Infallible);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Asking {
+    /// The first half of the asked placement: asks the controller for the
+    /// worker of a single request, over the pool's list of the model's
+    /// snapshot as it stands now, and answers the wait ([`single_ask`]).
+    /// The route waits with nothing of its request borrowed, and states the
+    /// request again where the answer is placed: its own selection, over
+    /// the snapshot it reads behind the wait
+    /// ([`OwnPlacer::select_single_of`]).
+    pub(crate) fn ask(
+        &self,
+        registry: &WorkerRegistry,
+        model_id: &str,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
+        let snapshot = registry.get_routing_snapshot(model_id);
+        self.ask_of(model_id, &snapshot, pool, wire, inputs, stated)
+    }
+
+    /// [`Self::ask`] over `pool` of a snapshot the caller read something
+    /// else from too ([`OwnPlacer::select_single_of`]). The route's
+    /// selection places the answer over the snapshot the route reads behind
+    /// the wait.
+    pub(crate) fn ask_of(
+        &self,
+        model_id: &str,
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
+        wire: Option<WireConstraint>,
+        inputs: &PlacementInputs<'_>,
+        stated: Stated,
+    ) -> Ask<'_> {
+        let (engine, under) = (self.engine, &*self.under);
+        single_ask(
+            engine, under, model_id, snapshot, pool, wire, inputs, stated,
+        )
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Asking {
+    /// Never called: no controller is asked.
+    pub(crate) fn ask(
+        &self,
+        _: &WorkerRegistry,
+        _: &str,
+        _: RoutingPool,
+        _: Option<WireConstraint>,
+        _: &PlacementInputs<'_>,
+        _: Stated,
+    ) -> Ask<'_> {
+        match self.0 {}
+    }
+
+    /// Never called: no controller is asked.
+    pub(crate) fn ask_of(
+        &self,
+        _: &str,
+        _: &ModelWorkerSnapshot,
+        _: RoutingPool,
+        _: Option<WireConstraint>,
+        _: &PlacementInputs<'_>,
+        _: Stated,
+    ) -> Ask<'_> {
+        match self.0 {}
+    }
+}
+
+/// The wait for a controller's answer to one single request. It holds the
+/// ask's frame and nothing of the request, so a route waits on it with the
+/// request's borrows let go. It borrows the gateway's side of its
+/// controller from the route ([`Asking`]).
+pub(crate) type Ask<'k> = Pin<Box<dyn Future<Output = AskedSingle<'k>> + Send + 'k>>;
+
+/// No answer, as a type of no size: what a caller that asked nobody hands
+/// the engine's arm ([`placed_by_engine`]). The arm's copy for it is built
+/// with no answer in it.
+struct Unasked;
+
+impl From<Unasked> for Option<AskedSingle<'_>> {
+    fn from(_: Unasked) -> Self {
+        None
+    }
+}
+
+/// A controller's answer for one single request, waited for and not placed
+/// yet: the crate's answer and no more. The route hands it to its own
+/// selection behind the wait ([`OwnPlacer::select_single_of`]), which
+/// states the request again, and the one body of a single placement places
+/// the request by it ([`placed_by_engine`]).
+///
+/// The first of the controller's targets that holds is taken: the
+/// gateway's own object of that worker stands in the list, is ready and
+/// passes the route's own rule. The request's reports then ride the
+/// placement to the controller over the link. Where the controller gave no
+/// answer in time, or none of its targets holds, the gateway's own engine
+/// decides over the same list, on the model's ring. The answer is counted
+/// and traced as the engine's own is ([`placed_of`]): a controller's
+/// placement under the profile `controller`.
+///
+/// The value is one pointer wide: the ask makes one box where it ends. An
+/// answer goes on by value down a route's selection, and most requests
+/// hold none: an option of it is one word, and a request that holds none
+/// pays one test of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct AskedSingle<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
+
+/// No value of this type exists on a target that builds no client of the
+/// controller.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct AskedSingle<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
+
+/// Asks the controller this gateway is under for a single request's worker:
+/// the request is made over the pool's list of `snapshot` and its frame
+/// written, and the wait that is answered holds nothing of the request
+/// ([`InProcess::place_asked`]). The ring crosses in no frame: it is read
+/// where the answer is placed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the placement's own arguments, and what the request states for the engine"
+    reason = "the placement's own arguments, the engine and the controller's side it asks through"
 )]
-pub(crate) fn select_single_of(
+fn single_ask<'k>(
+    engine: &'static InProcess,
+    under: &'k UnderController,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+) -> Ask<'k> {
+    let lent = snapshot.lent(pool);
+    let ask = with_single_request(model_id, lent, None, wire, inputs, stated, |request| {
+        engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT)
+    });
+    Box::pin(async move { AskedSingle(Box::new(ask.await)) })
+}
+
+/// [`OwnPlacer::select_single_of`] by the classic policies, out of line: a
+/// route that read a snapshot of its own calls it, and the call stays small
+/// where the route's own code is built around it.
+#[inline(never)]
+fn classic_single_of(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -1644,18 +1371,17 @@ pub(crate) fn select_single_of(
     pool: RoutingPool,
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
-    stated: impl FnOnce() -> Stated,
-) -> Option<Placed> {
-    if let Some(engine) = policies.engine() {
-        return single_of_by_engine(
-            engine, policies, model_id, snapshot, pool, wire, inputs, stated,
-        );
-    }
-    classic_single_of(registry, policies, model_id, snapshot, pool, wire, inputs).map(Placed::from)
+) -> Option<Arc<dyn Worker>> {
+    classic_over(registry, policies, model_id, snapshot, pool, wire, inputs)
 }
 
-/// [`select_single_of`] by the classic policies.
-fn classic_single_of(
+/// The classic selection over `pool` of a snapshot: one source body, laid
+/// into its two callers by force. Left to the compiler it stood inside
+/// [`classic_single`] in one build and out of line in the next, 21
+/// instructions a request apart. So each caller is one function in every
+/// build, as [`classic_single`] was before.
+#[inline(always)]
+fn classic_over(
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -1897,19 +1623,61 @@ fn overload_fallback(
     Some(selected)
 }
 
-/// Classify a failed single-worker placement from the same pool it drew from.
+/// Classify a failed single-worker placement from what it said of placing
+/// nobody (`miss`) and the same pool it drew from ([`miss_failure`]).
 pub(crate) fn single_failure(
     registry: &WorkerRegistry,
     model_id: &str,
     pool: RoutingPool,
     wire: Option<WireConstraint>,
+    miss: SingleMiss,
 ) -> PlacementFailure {
     let candidates = candidates(registry, model_id, pool, wire);
-    failure_from(
+    miss_failure(
+        miss,
         candidates.as_slice(),
         model_id,
         registry.overload_shed_enabled(),
     )
+}
+
+/// Judge a single placement that placed nobody: what it said of that
+/// ([`SingleMiss`]), then the candidates it drew from. Every single route
+/// answers a miss by this one function, in this order. The pair router's
+/// token count asks it only of a miss that says something. A pool nobody
+/// is in keeps its answer, whatever the engine says: a classic pass answers
+/// a model nobody serves the same. Then Grand Central's own verdict, judged
+/// from no pool: no plan bound ([`no_plan_bound`]), or a decision it
+/// refused ([`decision_failed`]). Then the pool's state ([`failure_from`]),
+/// and where that is neither empty nor a shed, the word the engine shed
+/// the request under ([`PlacementFailure::ShedUnder`]). A miss that says
+/// nothing answers what [`failure_from`] answers. `shedding` is
+/// `--worker-overload-shed`.
+pub(crate) fn miss_failure(
+    miss: SingleMiss,
+    candidates: &[Arc<dyn Worker>],
+    model_id: &str,
+    shedding: bool,
+) -> PlacementFailure {
+    if candidates.is_empty() {
+        return PlacementFailure::NoCandidates;
+    }
+    match miss {
+        SingleMiss::Unnamed(Unnamed::Unbound) => {
+            let refusal = no_plan_bound(model_id, "single-request");
+            return PlacementFailure::NoPlanBound(refusal);
+        }
+        SingleMiss::Unnamed(Unnamed::Refused) => {
+            return PlacementFailure::DecisionFailed(decision_failed(model_id));
+        }
+        SingleMiss::Unnamed(Unnamed::Unsaid) | SingleMiss::Shed(_) => {}
+    }
+    match (failure_from(candidates, model_id, shedding), miss) {
+        (PlacementFailure::Unavailable, SingleMiss::Shed(name)) => {
+            PlacementFailure::ShedUnder(name)
+        }
+        (verdict, _) => verdict,
+    }
 }
 
 /// Classify a failed placement from the candidates it drew from. `shed` is
@@ -1941,7 +1709,7 @@ pub(crate) const NO_AVAILABLE_WORKERS_CODE: &str = "no_available_workers";
 /// The client-visible code of the refusal for a model whose registered
 /// workers include none that processes media references, under a placement
 /// that forwards a request's media to the worker: preparation's verdict over
-/// the pool (`multimodal::resolve_mm_processing`) and worker selection's
+/// the pool (`multimodal::resolve_mm_processing_for`) and worker selection's
 /// backstop of it answer under this code.
 pub(crate) const NO_MEDIA_REF_CAPABLE_WORKER_CODE: &str = "no_media_ref_capable_worker";
 
@@ -2012,6 +1780,42 @@ pub(crate) fn no_plan_bound(model_id: &str, plan: &'static str) -> Response {
     let mut response = error::not_implemented(NO_PLAN_BOUND_CODE, message.clone());
     response.extensions_mut().insert(RefusalReason(message));
     response
+}
+
+/// The client-visible code of [`decision_failed`].
+pub(crate) const DECISION_FAILED_CODE: &str = "grand_central_decision_failed";
+
+/// The 500 for a request whose decision Grand Central refused
+/// ([`Unplaced::Refused`]): the gateway's own fault, not a pool state. It is
+/// marked terminal for the retry layer, because a decision that fails by
+/// the request fails again, and it carries no `Retry-After`: no worker is
+/// down for a client to wait for. Its words say nothing of a worker: an
+/// attempt of the same request ahead of this decision may have asked one.
+/// The engine's own line says why ([`report_unplaced`]).
+pub(crate) fn decision_failed(model_id: &str) -> Response {
+    let mut response = error::internal_error(
+        DECISION_FAILED_CODE,
+        format!(
+            "Grand Central made no decision for model '{model_id}'. The fault is the gateway's \
+             own."
+        ),
+    );
+    mark_non_retryable(&mut response);
+    response
+}
+
+/// The reason a refusal's line names for a request Grand Central shed under
+/// `name` ([`PlacementFailure::ShedUnder`]): one sentence for every route.
+/// `side` is the side of a pair the route answers for. The fleet's own state
+/// chooses that side ahead of the engine's word ([`pair_unplaced`]), so the
+/// sentence says whom the answer is for and not whom the engine named.
+pub(crate) fn shed_under(name: &str, side: Option<&str>) -> String {
+    match side {
+        Some(side) => {
+            format!("Grand Central shed the pair under {name}, answered for its {side} side")
+        }
+        None => format!("Grand Central shed the request under {name}"),
+    }
 }
 
 /// The reason a refusal's line names, when the router gave one (a
@@ -2465,11 +2269,64 @@ fn relaxed_pair(
     }))
 }
 
+/// Whether a pair stands for the request over the vetoes alone: a prefill
+/// and a partner of it, each ready, with its circuit not open, not over
+/// its thresholds under `--worker-overload-shed`, and one that `admitted`
+/// takes. A liveness doubt stands against neither, nor do the thresholds
+/// where the gateway does not shed. A worker is read as the steering
+/// default reads one ([`relaxed_pair`]): ready, then its own circuit.
+/// `admitted` is asked of a worker whose state stands and of no other: a
+/// route's rule can take a lock.
+///
+/// These are the pairs that default's last search takes. Of a fleet whose
+/// state holds while it is read, a classic pass that finds nobody
+/// available on a side has a pair to place wherever one stands here:
+/// under its lift of a pool over its thresholds, or by that default. Its
+/// policies and a prefill admission gate have the last word. That pass
+/// can place a pair that does not stand here: a worker the registry has
+/// replaced can read as available by what its address publishes while
+/// its own circuit is open.
+fn pairs_over_vetoes(
+    registry: &WorkerRegistry,
+    pairs: &PdPairIndex,
+    admitted: impl Fn(&Arc<dyn Worker>) -> bool,
+) -> bool {
+    let shedding = registry.overload_shed_enabled();
+    let stands = |w: &Arc<dyn Worker>| {
+        overload::routable_but_for_veto(w.as_ref())
+            && !(shedding && w.is_overloaded())
+            && admitted(w)
+    };
+    // A partner is a decode of the pool, so where no decode stands no pair
+    // does. The pool is read once here: prefills of equal descriptors share
+    // one partner list, and a pool shed whole for overload would else be
+    // read again for each prefill that stands.
+    if !pairs.decode_pool.iter().any(&stands) {
+        return false;
+    }
+    pairs
+        .prefill
+        .iter()
+        .zip(&pairs.partners)
+        .any(|(prefill, partners)| stands(prefill) && partners.iter().any(&stands))
+}
+
 /// Whether `worker`'s engine (its base URL, which the ranks of a DP-aware
 /// worker share) is one a failed attempt of the request already dispatched
 /// to ([`PlacementInputs::tried`]).
 pub(super) fn was_tried(worker: &dyn Worker, tried: &[String]) -> bool {
     tried.iter().any(|engine| engine == worker.base_url())
+}
+
+/// Notes `engine` among the engines a request tried
+/// ([`PlacementInputs::tried`]), once however many of its attempts failed
+/// there: the list counts the engines the request tried, which a placement
+/// reads as its retry number (a pair's, half of it rounded up). Every
+/// route's retry notes through it.
+pub(crate) fn note_tried(tried: &mut Vec<String>, engine: &str) {
+    if !tried.iter().any(|noted| noted == engine) {
+        tried.push(engine.to_string());
+    }
 }
 
 /// Pick a prefill/decode pair for `model_id` over `pairs`, one worker per
@@ -2488,6 +2345,12 @@ pub(super) fn was_tried(worker: &dyn Worker, tried: &[String]) -> bool {
 /// ([`Stated`]): the call is handed on unmade to the engine's arm, which
 /// makes it. The answer of the pair's decode keeps what it stated, and the
 /// decode asked again states it again ([`decode_again`]).
+///
+/// `answer` is the controller's answer where the route holds one for the
+/// pair ([`AskedPair`]): the engine's arm places the pair by it. A caller
+/// that asked no controller hands `None`. No answer stands under no engine
+/// but by a fault: the classic arm reads none, and its drop gives the
+/// lease up.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -2502,20 +2365,45 @@ pub(crate) fn select_pair(
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
+    answer: Option<AskedPair<'_>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
     if let Some(engine) = policies.engine() {
-        return pair_by_engine(
-            engine,
-            registry,
-            policies,
-            model_id,
-            pairs,
-            wire,
-            prefill_capacity,
-            inputs,
-            stated,
-        );
+        // Two callers of the pair's one body, each out of line. A pair no
+        // answer is held for runs the engine's own, the code it was: an
+        // argument handed there costs every such pair.
+        return match answer {
+            None => pair_by_engine(
+                engine,
+                registry,
+                policies,
+                model_id,
+                pairs,
+                wire,
+                prefill_capacity,
+                inputs,
+                stated,
+                || None,
+            ),
+            Some(asked) => pair_by_engine(
+                engine,
+                registry,
+                policies,
+                model_id,
+                pairs,
+                wire,
+                prefill_capacity,
+                inputs,
+                stated,
+                || Some(asked),
+            ),
+        };
     }
+    // No answer stands under no engine but by a fault: only a gateway that
+    // runs an engine asks. Its drop here gives the lease up.
+    debug_assert!(
+        answer.is_none(),
+        "a pair placed with no engine is handed a controller's answer"
+    );
     classic_pair(
         registry,
         policies,
@@ -2526,6 +2414,153 @@ pub(crate) fn select_pair(
         inputs,
     )
     .map(PlacedPair::from)
+}
+
+/// The wait for a controller's answer to one pair ([`Asking::ask_pair`]).
+/// It holds the ask's frame and nothing of the request, as a single
+/// request's does ([`Ask`]), and borrows the gateway's side of its
+/// controller from the route as that one does.
+pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send + 'k>>;
+
+/// A controller's answer for one pair, waited for and not placed yet. It
+/// holds nothing of the request: the route hands it to its own selection
+/// ([`select_pair`]), which states the request again whole and places the
+/// pair by it in the pair's one body ([`pair_and_encoders_by_engine`]).
+/// The answer stands in a box: the route's slot and each selection hand
+/// one word, empty for a pair no controller answered.
+///
+/// The first of the controller's targets both of whose workers hold is
+/// taken: the gateway's own objects of the two stand in the pair's lists,
+/// are ready, pass the route's own rule, pair by the index's classes, and
+/// have the prefill's capacity and the decode's room. Each side's dispatch
+/// and end then ride the placement to the controller over the link. Where
+/// the controller gave no answer in time, or no target holds, the
+/// gateway's own engine decides over the same lists, inside the crate's
+/// one placing call ([`InProcess::place_by`]): no second fallback stands
+/// here. A controller's pair is counted under the profile `controller`
+/// on both sides.
+///
+/// Under a document that picks the decode with its prefill, the decode
+/// of a controller's pair does not stand chosen, and a route's ask behind
+/// the prefill asks nothing. Under one that picks it after the prefill,
+/// the ask stated the later decode: the answer came under the prefill's
+/// lease alone, and the decode stands chosen. A route that makes the
+/// call's two halves asks the controller for that decode again
+/// ([`Asking::ask_decode`], [`Asking::decode_placed`]). A route that makes
+/// the engine's own call ([`decode_again`]) is refused by name for a
+/// placement a controller's answer made: the decode the answer named
+/// stands, and its send books it.
+///
+/// A controller's shed or its queue is the pair's answer, whatever the
+/// admission reads. A pick holds only where the admission says its prefill
+/// has capacity. An admission hides its capacity from a pair that arrives
+/// while another waits: no target holds then, the answer's lease is given
+/// up as a commit that failed, and the pair is the gateway's own from
+/// there.
+///
+/// The crate declares its answer on every build, with no value where no
+/// client of a controller is built: so this type stands on every target
+/// and has no value there.
+pub(crate) struct AskedPair<'k>(Box<Asked<'k, ModelWorkerSnapshot>>);
+
+impl AskedPair<'_> {
+    /// Whether the controller's answer is its own refusal of the request,
+    /// its shed or its queue ([`smg_grand_central::engine::Asked::refused`]).
+    /// A route that asks its own engine once more behind a miss reads this
+    /// ahead of the placing ([`pair_and_encoders_by_engine`]): a
+    /// controller's refusal is the request's answer, and no second ask goes
+    /// out behind it.
+    pub(crate) fn refused(&self) -> bool {
+        self.0.refused()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Asking {
+    /// The first half of a pair's placement for a route under a controller:
+    /// the controller is asked for both workers at once, over `pairs` as
+    /// the index stands now, and the wait that is answered holds nothing of
+    /// the request ([`InProcess::place_asked`]). The route waits,
+    /// [`CONTROLLER_WAIT`] at most, and hands the answer to its own
+    /// selection ([`select_pair`]).
+    ///
+    /// It answers `None`, and nothing of the request is stated, for a pair
+    /// the index cannot pair at all: the route's own placement refuses it
+    /// by name ([`select_pair`]). A route reads who decides its pair first
+    /// ([`OwnPlacer::decider`]) and calls this in the asked arm alone. So a
+    /// pair that no controller is asked for reads the registry's engine
+    /// once there, and the controller's cell under an engine alone.
+    ///
+    /// Unlike a single request's ask ([`Self::ask`]), this one's answer is
+    /// not placed where it is awaited. A pair route selects under its
+    /// admission's lock, which no wait may stand in: so the ask goes out
+    /// ahead of the admission, with no admission read and no claim, and
+    /// the admission's first selection places the answer, as the pair
+    /// arrives there. The host's lists, its vetoes, its pair classes and
+    /// its admission cross in no frame of the ask: each is read where the
+    /// answer is placed.
+    ///
+    /// `encode` is what an encode request with items adds ([`EncodeAsk`]):
+    /// the controller is then asked for the pair and each item's encoder
+    /// in the one frame. A pair's own request states `None` of the type
+    /// with no value ([`NoEncode`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair placement's own arguments, behind the gateway's side of its controller"
+    )]
+    pub(crate) fn ask_pair<'e>(
+        &self,
+        registry: &WorkerRegistry,
+        policies: &PolicyRegistry,
+        model_id: &str,
+        pairs: &PdPairIndex,
+        wire: Option<WireConstraint>,
+        inputs: PlacementInputs<'_>,
+        stated: Stated,
+        encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
+    ) -> Option<AskPair<'_>> {
+        if !pairs.can_pair() {
+            return None;
+        }
+        let (engine, under) = (self.engine, &*self.under);
+        let ask = with_pair_request(
+            engine,
+            registry,
+            policies,
+            model_id,
+            pairs,
+            wire,
+            None,
+            None,
+            inputs,
+            stated,
+            encode,
+            |request| engine.place_asked(&under.link, &under.objects, request, CONTROLLER_WAIT),
+        );
+        Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Asking {
+    /// Never called: no controller is asked.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the twin of the ask a target with a client builds"
+    )]
+    pub(crate) fn ask_pair<'e>(
+        &self,
+        _: &WorkerRegistry,
+        _: &PolicyRegistry,
+        _: &str,
+        _: &PdPairIndex,
+        _: Option<WireConstraint>,
+        _: PlacementInputs<'_>,
+        _: Stated,
+        _: Option<impl Into<EncodeAsk<'e>> + Copy>,
+    ) -> Option<AskPair<'_>> {
+        match self.0 {}
+    }
 }
 
 /// Pick a prefill/decode pair for `model_id`, one worker per role, each under
@@ -2629,11 +2664,12 @@ fn classic_pair(
     }
 }
 
-/// What membership alone refuses a pair by, as the classic pass names it
-/// ahead of its pairing ([`pair_pass`]): a role with no worker at all names
-/// itself, and two pools no prefill of which shares a KV transfer protocol
-/// with a decode name both. Stated here again for the engine's arm, so the
-/// classic pass stands as it did.
+/// What membership alone refuses a pair by: a role with no worker at all
+/// names itself, and two pools no prefill of which shares a KV transfer
+/// protocol with a decode name both. The classic pass asks here ahead of
+/// its pairing ([`pair_pass`]), and so does the engine's arm: the rule is
+/// written once. Laid into each caller, so the classic pass pays no call.
+#[inline(always)]
 fn unpairable(
     policies: &PolicyRegistry,
     model_id: &str,
@@ -2737,6 +2773,44 @@ impl PairAdmission for ClaimedGates<'_> {
     }
 }
 
+/// What an encode request with items adds to its pair's request for
+/// Grand Central ([`with_pair_request`]): the encoders' list of the
+/// generation its pair index is read from, what the encode side reads of
+/// the encoders and the prefills beside their lists, and the request's own
+/// facts of its media. The request then hands the engine three lists, and
+/// one call places its pair and each item's encoder.
+#[derive(Clone, Copy)]
+pub(crate) struct EncodeAsk<'a> {
+    /// The generation the request's lists are read from. Its encode pool
+    /// is lent, and its hash ring: the ring a classic encode policy walks.
+    pub generation: &'a ModelWorkerSnapshot,
+    /// Each encoder's facts and each prefill's encode class, of that
+    /// generation.
+    pub columns: &'a EncodeColumns,
+    /// Each item's key, the one key for a fleet that pushes, and what the
+    /// request asks for its items.
+    pub items: EncodeItems<'a>,
+    /// The media the request carries, by count.
+    pub media: MediaCounts,
+    /// The pipeline the request's references are pinned to, as a demand:
+    /// none for a request that pins none, whose items say the rest.
+    pub references: References,
+}
+
+/// What a pair's own request adds for the encode side: nothing. The type
+/// has no value, so `None` of it is known where a function is compiled for
+/// it, and that function holds no line of the encode side's. A pair's own
+/// request then pays nothing for the functions it shares with an encode
+/// request ([`with_pair_request`], [`pair_and_encoders_by_engine`]).
+#[derive(Clone, Copy)]
+pub(crate) enum NoEncode {}
+
+impl From<NoEncode> for EncodeAsk<'_> {
+    fn from(none: NoEncode) -> Self {
+        match none {}
+    }
+}
+
 /// Grand Central's request for a pair over the two pools of `pairs`,
 /// handed to `ask`: each pool's list with its cell and the index's pair
 /// classes ([`PdPairIndex::lent`]), and this gateway's two admission reads
@@ -2765,11 +2839,19 @@ impl PairAdmission for ClaimedGates<'_> {
 /// - The request states that its decode may be asked again behind its
 ///   prefill's answer. A route that sends both sides at once sends the
 ///   decode the first decision named, which the engine books at that send.
+///
+/// `encode` is what an encode request with items adds ([`EncodeAsk`]), and
+/// `None` of the type with no value ([`NoEncode`]) for a pair's own
+/// request, whose maker is so compiled with the pair's lines alone. An
+/// encode request hands the pair's lists with the encoders' as one
+/// request's three, states its items, its media and its references' pin,
+/// and reads its ring off the generation it holds. It states no place and
+/// no standing veto of an encoder.
 #[expect(
     clippy::too_many_arguments,
     reason = "the pair placement's own arguments, and the engine it asks"
 )]
-fn with_pair_request<R>(
+fn with_pair_request<'e, R>(
     engine: &'static InProcess,
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -2780,6 +2862,7 @@ fn with_pair_request<R>(
     claimed: Option<&WorkerLoadGuard>,
     inputs: PlacementInputs<'_>,
     stated: Stated,
+    encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
 ) -> R {
     let ([prefill, decode], classes) = pairs.lent();
@@ -2796,38 +2879,55 @@ fn with_pair_request<R>(
         Some(claimed) => claimed,
         None => &gates,
     };
-    let lists = PairLists {
-        prefill,
-        decode,
-        classes,
-        admission,
-        // No place of a list is stated. A pinned request is held to its
-        // wire by its demand, a side at a time, and the engine asks the
-        // route's rule of a list itself.
-        prefill_places: None,
-        decode_places: None,
-        // The gateway's standing vetoes are on its worker objects, which
-        // the engine reads: none is stated beside a list.
-        prefill_stalled: &[],
-        prefill_held: &[],
-        decode_stalled: &[],
-        decode_held: &[],
-    };
+    // No place of a list is stated. A pinned request is held to its
+    // wire by its demand, a side at a time, and the engine asks the
+    // route's rule of a list itself.
+    // The gateway's standing vetoes are on its worker objects, which
+    // the engine reads: none is stated beside a list.
+    let lists = PairLists::of(prefill, decode, classes, admission);
     // A failed attempt lists both its engines, whichever side failed.
     let (mut tried, mut decodes_tried) = (TriedIds::new(), TriedIds::new());
     tried_ids(prefill.workers, inputs.tried, &mut tried);
     tried_ids(decode.workers, inputs.tried, &mut decodes_tried);
     tried.append(&mut decodes_tried);
-    let sides = [Phase::Prefill, Phase::Decode];
-    let ring = ModelRing::read(engine, policies, registry, model_id, &sides);
-    let mut request = place_request(
-        model_id,
-        WorkerLists::Pair(lists),
-        &inputs,
-        &tried,
-        wire,
-        stated,
-    );
+    let ring;
+    let mut request = match encode {
+        None => {
+            // A pair alone is decided in its prefill and decode phases.
+            let sides = [Phase::Prefill, Phase::Decode];
+            ring = ModelRing::read(engine, policies, registry, model_id, &sides);
+            place_request(
+                model_id,
+                WorkerLists::Pair(lists),
+                &inputs,
+                &tried,
+                wire,
+                stated,
+            )
+        }
+        Some(encode) => {
+            let encode: EncodeAsk<'_> = encode.into();
+            // An encode request is decided in the encode phase too. Its
+            // items are lent this ring, which the encode side's profile may
+            // walk where neither side of the pair does.
+            let sides = [Phase::Encode, Phase::Prefill, Phase::Decode];
+            ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
+            // Every place of the encoder list is open and none is masked:
+            // the engine's own maker says so.
+            let lists = EncodeLists::of(
+                lists,
+                encode.generation.lent(RoutingPool::GrpcEncode),
+                &encode.columns.facts,
+                &encode.columns.prefill_classes,
+            );
+            let lists = WorkerLists::Encode(lists);
+            let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
+            request.encode = Some(encode.items);
+            request.media = encode.media;
+            request.demands.references = encode.references;
+            request
+        }
+    };
     request.ring = ring.lent();
     request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
     request.decode_again = true;
@@ -2845,23 +2945,32 @@ fn with_pair_request<R>(
 ///
 /// Prefills all at the request's admission limit answer
 /// [`PlacementFailure::PrefillAtCapacity`], on which the route waits for a
-/// slot and asks again. A request the engine declined by name ([`declined`])
-/// answers by that name. Where the policy spec in force binds no pair plan
+/// slot and asks again. A decision the engine refused is
+/// [`PlacementFailure::DecisionFailed`], judged from no pool and for no
+/// side: a classic pass has no engine to refuse. A request the engine
+/// declined by name ([`declined`]) answers by that name. Where the policy
+/// spec in force binds no pair plan
 /// for the model it is [`PlacementFailure::NoPlanBound`], an answer a
 /// classic pass has none for: it reads no spec. Under any other name it is
 /// [`PlacementFailure::PolicyDeclined`] with the engine's name, where a
 /// classic pass names its policy, for the side the engine's refusal names.
 /// Any other miss is judged from the pools, as a classic pass judges its own
-/// ([`failure_from`]). A side with nobody the request may use and that is
+/// ([`failure_from`]). Where a pair stands over the vetoes alone
+/// ([`pairs_over_vetoes`]) no side is read as closed, and the role is the
+/// side the engine's refusal names, the decode's where it names none.
+/// Else a side with nobody the request may use that is
 /// available is the fleet's own state, and it is the role, the prefills
-/// first: a classic pass answers such a fleet the same. Where both sides
-/// have such a worker the fleet explains nothing, and the role is the side
-/// the engine's refusal names, the decode's where it names none.
+/// first: a classic pass answers a side that is down or shed the same.
+/// Where both sides have such a worker the fleet explains nothing, and the
+/// role is the side the engine's refusal names, the decode's where it names
+/// none. Where the role's side is neither empty nor shed whole for
+/// overload, a shed's verdict carries the name the engine shed the pair
+/// under ([`PlacementFailure::ShedUnder`]).
 ///
 /// Records the selection metric of each side under that worker's transport
-/// label and the label of the profile that picked the side, and under the
-/// name the settings give the side's policy where the engine names none
-/// ([`PolicyRegistry::side_policy_name`]): no policy object is asked.
+/// label and the name of the side's row, written or not ([`row_name`]), and
+/// under the name the settings give the side's policy where that name is
+/// empty ([`PolicyRegistry::side_policy_name`]): no policy object is asked.
 ///
 /// Observes the match ratio once a pair ([`observe_match_ratio`]): the
 /// share of the request's blocks the placement states its prefill holds,
@@ -2876,10 +2985,13 @@ fn with_pair_request<R>(
 /// A traced request's decision record takes the rows a classic pair's two
 /// selections write, the prefill's and then the decode's: each pool as it
 /// stands ahead of the engine's first call, and the side's worker under the
-/// row's name ([`row_name`]). Under a document that picks the decode behind
-/// its prefill the decode's row is not written: that decode may be decided
-/// again behind the prefill's answer ([`decode_again`]), after the route
-/// wrote the record, so the record holds the prefill's row alone. A pair
+/// row's name ([`row_name`]). A decode that stands chosen has no row
+/// ([`Placement::decode_chosen`]): it may be decided again behind the
+/// prefill's answer ([`decode_again`]), after the route wrote the record,
+/// so the record holds the prefill's row alone. A decode the engine booked
+/// with its prefill has its row under any document: a pair that names its
+/// workers, an encode request whose decode is held to the workers that take
+/// images. A pair
 /// the engine did not place leaves one row, with no worker: the side
 /// judged to have nobody, or the side that declined. A decline that names
 /// no side leaves none. Prefills all at the admission limit leave none,
@@ -2891,7 +3003,7 @@ fn with_pair_request<R>(
     clippy::too_many_arguments,
     reason = "the pair placement's own arguments, and the engine it asks"
 )]
-fn pair_by_engine(
+fn pair_by_engine<'k>(
     engine: &'static InProcess,
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
@@ -2901,13 +3013,87 @@ fn pair_by_engine(
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
+    answer: impl FnOnce() -> Option<AskedPair<'k>>,
 ) -> Result<PlacedPair, Box<PairFailure>> {
+    pair_and_encoders_by_engine(
+        engine,
+        registry,
+        policies,
+        model_id,
+        pairs,
+        wire,
+        prefill_capacity,
+        inputs,
+        stated,
+        None::<NoEncode>,
+        |_| {},
+        answer(),
+    )
+}
+
+/// The one body of the engine's two arms, inlined by force into each: a
+/// pair's own placement ([`pair_by_engine`]), and the encode stage's arm
+/// for a request with items, where `encode` holds what such a request adds
+/// ([`EncodeAsk`]). For a pair's own, `encode` is `None` of the type with
+/// no value ([`NoEncode`]): its placement is compiled with no line of the
+/// encode side's and answers the pair alone.
+///
+/// `answer` is the controller's answer where the route holds one
+/// ([`AskedPair`]): the request is then placed by it, and by the gateway's
+/// own engine where the route holds none. An arm that asks no controller
+/// hands `None`.
+///
+/// An encode request is placed by one call over its three lists: its pair
+/// as the engine places a pair's own, and each item's encoder. `read` reads
+/// such a request's placement ahead of its split, and is called for no
+/// other request: the encoders stand in the items' order, one alone where
+/// the items were placed as one. The route's rule is the pair's: the engine
+/// asks it of no encoder.
+///
+/// Three misses of an encode request are answered here, and none writes a
+/// row of a traced request's record. Prefills all at the admission limit
+/// answer as a pair's do, and the route waits. A decision the engine
+/// refused is [`PlacementFailure::DecisionFailed`], as a pair's is: judged
+/// from no pool and for no side. A request the engine declined because
+/// the policy spec in force binds its model no plan with an encode side
+/// ([`declined`]) answers [`PlacementFailure::NoPlanBound`], as a pair
+/// with no pair plan does, in the words of its own plan. Any other miss is
+/// judged by nobody here, and its failure names no side to read: the
+/// encode stage answers the request by its classic lines, which name a gap
+/// of the fleet or ask this placement for the pair alone.
+///
+/// No row of a traced request's record is an encoder's, as none is under
+/// the classic policies. The encode stage's arm counts each encoder.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pair placement's own arguments, and the encode side's"
+)]
+pub(crate) fn pair_and_encoders_by_engine<'e>(
+    engine: &'static InProcess,
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    pairs: &PdPairIndex,
+    wire: Option<WireConstraint>,
+    prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
+    read: impl FnOnce(&Placement<'_>),
+    answer: Option<AskedPair<'_>>,
+) -> Result<PlacedPair, Box<PairFailure>> {
+    let fail =
+        |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
+    // No refusal of an encode request is named here: its stage's classic
+    // lines name it, behind the gaps of its encoders.
+    if encode.is_some() && !pairs.can_pair() {
+        return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
+    }
     if let Some(failure) = unpairable(policies, model_id, pairs) {
         return Err(failure);
     }
     let stated = stated();
-    let fail =
-        |role: WorkerRole, verdict: PlacementFailure| Box::new(PairFailure { role, verdict });
     let side_row = |side: RowSide, label| row_name(policies, Some(side), label);
     let prefill_seen = cache_trace::observe(&pairs.prefill_pool);
     let decode_seen = prefill_seen
@@ -2924,24 +3110,62 @@ fn pair_by_engine(
         None,
         inputs,
         stated,
+        encode,
         |request| {
-            engine.place(request).map(|placement| {
+            // Who answers: the crate's one placing call. It places by the
+            // controller's answer where the route holds one, on the
+            // gateway's own objects of its workers, and by the gateway's own
+            // engine where it holds none. Why an answer was given up is let
+            // go: no series and no log line reads it.
+            let (answered, _) = engine.place_by(request, answer.map(|asked| *asked.0));
+            answered.map(|placement| {
                 let labels = (
                     placement.profile,
                     placement.decode_profile.unwrap_or(placement.profile),
                 );
                 let share = (placement.overlap.blocks, placement.overlap.of);
-                (labels, share, PlacedPair::by_engine(placement, stated))
+                // An encode request's encoders are read ahead of the split:
+                // a side names none of them.
+                if encode.is_some() {
+                    read(&placement);
+                }
+                // Whether the decode may be decided again behind its
+                // prefill: the placement's own word, read ahead of the
+                // split.
+                let again = placement.decode_chosen();
+                (
+                    labels,
+                    share,
+                    again,
+                    PlacedPair::by_engine(placement, stated),
+                )
             })
         },
     );
-    let (labels, (blocks, of), pair) = match placed {
+    let (labels, (blocks, of), again, pair) = match placed {
         Ok(placed) => placed,
         Err(Unplaced::PrefillsFull) => {
             return Err(fail(
                 WorkerRole::Prefill,
                 PlacementFailure::PrefillAtCapacity,
             ));
+        }
+        Err(refused) if encode.is_some() => {
+            report_unplaced(model_id, &refused, "Grand Central placed no encode request");
+            // A decision the engine refused is its own fault, as a pair's
+            // is: no side's, and no pool or classic line is asked of it.
+            if let Unplaced::Refused(_) = refused {
+                let verdict = PlacementFailure::DecisionFailed(decision_failed(model_id));
+                return Err(fail(WorkerRole::Single, verdict));
+            }
+            // The spec's own verdict, judged from no pool: the pair's
+            // whole, as an unbound pair's is.
+            if declined(&refused) == Some(Declined::Unbound) {
+                let refusal = no_plan_bound(model_id, "encode");
+                let verdict = PlacementFailure::NoPlanBound(refusal);
+                return Err(fail(WorkerRole::Single, verdict));
+            }
+            return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
         }
         Err(unplaced) => {
             return Err(pair_unplaced(
@@ -2960,8 +3184,6 @@ fn pair_by_engine(
     let Some(pair) = pair else {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
     };
-    let configured =
-        |label: &'static str, policy: &'static str| if label.is_empty() { policy } else { label };
     for (role, worker, side, label, seen) in [
         (
             metrics_labels::WORKER_PREFILL,
@@ -2979,14 +3201,20 @@ fn pair_by_engine(
         ),
     ] {
         let transport = worker.connection_mode().as_metric_label();
-        let counted_under = configured(label, policies.side_policy_name(side.0));
+        // The name of the side's row, read once for its count and its row:
+        // a side's policy named between two reads cannot part them.
+        let named = side_row(side, label);
+        let counted_under = if named.is_empty() {
+            policies.side_policy_name(side.0)
+        } else {
+            named
+        };
         Metrics::record_worker_selection(role, transport, model_id, counted_under);
-        // A decode the document picks behind its prefill may be decided
-        // again after the record is written: no row names the one decided
-        // first.
-        let later = || engine.with_spec(|spec| spec.decode_pick()) == DecodePick::AfterPrefill;
-        let seen = seen.filter(|_| side != DECODE_ROW || !later());
-        engine_row(seen, || side_row(side, label), Some(worker.worker()));
+        // A decode that stands chosen may be decided again after the
+        // record is written: no row names the one decided first. A decode
+        // the engine booked with its prefill has its row.
+        let seen = seen.filter(|_| side != DECODE_ROW || !again);
+        engine_row(seen, || named, Some(worker.worker()));
     }
     // What the placement states of its prefill: one observation a pair.
     observe_match_ratio(blocks, of);
@@ -3061,19 +3289,33 @@ fn pair_unplaced(
                 .candidate_filter
                 .is_none_or(|accepts| accepts(worker.as_ref()))
     };
-    let open = |pool: &[Arc<dyn Worker>]| pool.iter().any(|w| admitted(w) && w.is_available());
+    // A side stands open where a worker of it that the request may use is
+    // available. Where the sides' own reads close one, both stand open
+    // over a pair that stands over the vetoes alone. The pairs are walked
+    // at most once, behind those reads, and only where they close a side.
+    let available = |pool: &[Arc<dyn Worker>]| pool.iter().any(|w| admitted(w) && w.is_available());
+    let prefill_available = available(&pairs.prefill);
+    let both_open = (prefill_available && available(&pairs.decode_pool))
+        || pairs_over_vetoes(registry, pairs, admitted);
     // A side with nobody open is the fleet's own state, answered as a
     // classic pass answers it: the prefills first, then the decodes. With
     // both sides open the fleet explains nothing: the engine's side where
     // it names one, and the decode's where it names none.
-    let role = if !open(&pairs.prefill) {
+    let role = if !both_open && !prefill_available {
         WorkerRole::Prefill
-    } else if !open(&pairs.decode_pool) {
+    } else if !both_open {
         WorkerRole::Decode
     } else {
         named.unwrap_or(WorkerRole::Decode)
     };
     row(role);
+    // A decision the engine refused is its own fault: no side's, and no
+    // pool is judged for it. The record keeps the row above, as for a
+    // refusal the pools judge.
+    if let Unplaced::Refused(_) = unplaced {
+        let verdict = PlacementFailure::DecisionFailed(decision_failed(model_id));
+        return fail(WorkerRole::Single, verdict);
+    }
     let pool = if role == WorkerRole::Decode {
         &pairs.decode_pool
     } else {
@@ -3081,7 +3323,15 @@ fn pair_unplaced(
     };
     let judged = admitted_pool(pool, wire, inputs);
     let shedding = registry.overload_shed_enabled();
-    fail(role, failure_from(&judged, model_id, shedding))
+    let verdict = match (failure_from(&judged, model_id, shedding), unplaced) {
+        // The engine's word, for the line of a role whose side is neither
+        // empty nor shed whole for overload.
+        (PlacementFailure::Unavailable, &Unplaced::Shed { emptied_by, .. }) => {
+            PlacementFailure::ShedUnder(emptied_by)
+        }
+        (verdict, _) => verdict,
+    };
+    fail(role, verdict)
 }
 
 /// A pair's decode asked again behind its prefill's answer: the placement
@@ -3143,11 +3393,218 @@ pub(crate) fn decode_again(
     ahead: WorkerLoadGuard,
     claimed: bool,
 ) -> (Option<Placed>, WorkerLoadGuard) {
-    match &decode.engine {
-        None => (None, ahead),
-        Some(first) => first.decode_again(
-            registry, policies, model_id, pairs, wire, inputs, ahead, claimed,
-        ),
+    let answer = decode.decode_again(ahead, |side: &mut PlacementSide, stated, ahead| {
+        let engine = policies.engine()?;
+        let call = DecodeCall {
+            registry,
+            policies,
+            model_id,
+            pairs,
+            wire,
+            inputs,
+        };
+        let again = |request: &PlaceRequest<'_>| side.decode_again(request);
+        decode_taken(engine, call, stated, ahead, claimed, again)
+    });
+    decode_moved(answer)
+}
+
+/// A pair's decode call as its route states it: the pair placement's own
+/// arguments, stated again behind the prefill's answer as [`select_pair`]
+/// read them. One value for the engine's own call ([`decode_again`]) and
+/// for both halves of a controller's ([`Asking::ask_decode`],
+/// [`Asking::decode_placed`]).
+#[derive(Clone, Copy)]
+pub(crate) struct DecodeCall<'a> {
+    pub(crate) registry: &'a WorkerRegistry,
+    pub(crate) policies: &'a PolicyRegistry,
+    pub(crate) model_id: &'a str,
+    pub(crate) pairs: PairsAgain<'a>,
+    pub(crate) wire: Option<WireConstraint>,
+    pub(crate) inputs: PlacementInputs<'a>,
+}
+
+impl DecodeCall<'_> {
+    /// The call's request stated again ([`with_pair_request`]) over the
+    /// pair index as it stands now, and `ask` made on it: the one place
+    /// that spreads this value's fields into the pair's request. `claimed`
+    /// is the decode's guard where the route claimed that decode's room,
+    /// and `stated` what the decode's answer kept of the request. A decode
+    /// call reads no prefill capacity and states no encode side.
+    #[inline(always)]
+    fn stated_again<R>(
+        self,
+        engine: &'static InProcess,
+        claimed: Option<&WorkerLoadGuard>,
+        stated: Stated,
+        ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
+    ) -> R {
+        let pairs = (self.pairs)();
+        with_pair_request(
+            engine,
+            self.registry,
+            self.policies,
+            self.model_id,
+            &pairs,
+            self.wire,
+            None,
+            claimed,
+            self.inputs,
+            stated,
+            None::<NoEncode>,
+            ask,
+        )
+    }
+}
+
+/// The decode a pair's decode call takes: the request stated again
+/// ([`DecodeCall::stated_again`]) and the side's own call `taking` made on
+/// it. One body for the engine's own call ([`decode_again`]) and for the
+/// second half of a controller's ([`Asking::decode_placed`]). Nothing where
+/// the call takes no decode: the first decision's decode stands, and why
+/// is logged.
+#[inline(always)]
+fn decode_taken(
+    engine: &'static InProcess,
+    call: DecodeCall<'_>,
+    stated: Stated,
+    ahead: &WorkerLoadGuard,
+    claimed: bool,
+    taking: impl FnOnce(&PlaceRequest<'_>) -> Result<Arc<dyn Worker>, Unplaced>,
+) -> Option<Arc<dyn Worker>> {
+    let taken = call.stated_again(engine, claimed.then_some(ahead), stated, |request| {
+        // `ahead` counts the request on its first decode across this
+        // decision: the engine reads that decode without it.
+        request.counted_on_decode = true;
+        taking(request)
+    });
+    match taken {
+        Ok(worker) => Some(worker),
+        Err(unplaced) => {
+            debug!(
+                model_id = call.model_id,
+                ?unplaced,
+                "A pair's decode stands as first decided"
+            );
+            None
+        }
+    }
+}
+
+/// A decode call's answer handed on, with the move logged where the
+/// request moved.
+#[inline(always)]
+fn decode_moved(answer: (Option<Placed>, WorkerLoadGuard)) -> (Option<Placed>, WorkerLoadGuard) {
+    if let Some(moved) = &answer.0 {
+        debug!(decode = %moved.redacted_url(), "A pair's decode moved behind its prefill");
+    }
+    answer
+}
+
+/// The wait for a controller's answer to a pair's decode call
+/// ([`Asking::ask_decode`]). It holds the call's frame and nothing of the
+/// request, as a pair's does ([`AskPair`]), and borrows the gateway's side
+/// of its controller from the route as that one does.
+pub(crate) type AskDecode<'k> = Pin<Box<dyn Future<Output = AskedDecode<'k>> + Send + 'k>>;
+
+/// A controller's answer to a pair's decode call, waited for and not placed
+/// yet: the second half places it ([`Asking::decode_placed`]). One that is
+/// dropped unplaced gives the decode's side up. The controller then hears
+/// what the answer issued released, and the first decision's decode is
+/// sent with no word said of it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct AskedDecode<'k>(DecodeAsked<'k, ModelWorkerSnapshot>);
+
+/// No value of this type exists on a target that builds no client of the
+/// controller.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) struct AskedDecode<'k>(std::convert::Infallible, std::marker::PhantomData<&'k ()>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Asking {
+    /// The first half of a pair's decode asked again of the gateway's
+    /// controller, behind its prefill's answer: what a route under a
+    /// controller calls where a gateway under none calls [`decode_again`].
+    /// `decode` is the pair's decode as [`select_pair`] answered it, and
+    /// `call` states the request again for the call's frame
+    /// ([`PlacementSide::decode_asked`]). The route waits for the answer,
+    /// [`CONTROLLER_WAIT`] at most, and hands it to the second half
+    /// ([`Self::decode_placed`]).
+    ///
+    /// It answers `None`, and states nothing, for a decode that is owed no
+    /// call ([`Placed::decode_asked`]): a classic answer, a decode that
+    /// was sent, and one that does not stand chosen, as under a document
+    /// that picked it with its prefill. The route sends the decode it
+    /// has. The answer's side is lent for the frame's making alone: no
+    /// lock of the pair crosses the wait, and the wait holds nothing of
+    /// the request. No gate is read and no claim is handed: the gateway's
+    /// admission crosses in no frame, and the second half reads it.
+    ///
+    /// A pair the gateway's own engine placed, as behind a first answer
+    /// that came late, goes the same road. This half then asks nothing and
+    /// its wait is over at once, and the second half is the engine's own
+    /// call.
+    pub(crate) fn ask_decode(
+        &self,
+        call: DecodeCall<'_>,
+        decode: &Placed,
+    ) -> Option<AskDecode<'_>> {
+        let (engine, under) = (self.engine, &*self.under);
+        let ask = decode.decode_asked(|side, stated| {
+            call.stated_again(engine, None, stated, |request| {
+                side.decode_asked(&under.objects, request, CONTROLLER_WAIT)
+            })
+        })?;
+        Some(Box::pin(async move { AskedDecode(ask.await) }))
+    }
+
+    /// The second half: places the pair's decode by the controller's
+    /// answer ([`PlacementSide::decode_placed`]), over the request stated
+    /// again as the pair index stands behind the wait. `ahead` and
+    /// `claimed` are [`decode_again`]'s, and so is the answer: the guard
+    /// to keep, and the decode the request goes to now where the answer
+    /// names another worker that holds. Wherever no decode is taken the
+    /// first decision's decode stands, and the route sends it. An answer
+    /// none of whose decodes holds is given up: the controller hears what
+    /// it issued released.
+    ///
+    /// The route calls this once, behind the first half's wait and with
+    /// nothing awaited between: from the first half on the decode stands
+    /// chosen for nobody.
+    pub(crate) fn decode_placed(
+        &self,
+        call: DecodeCall<'_>,
+        decode: &Placed,
+        ahead: WorkerLoadGuard,
+        claimed: bool,
+        asked: AskedDecode<'_>,
+    ) -> (Option<Placed>, WorkerLoadGuard) {
+        let engine = self.engine;
+        let answer = decode.decode_placed(ahead, |side, stated, ahead| {
+            let placed = |request: &PlaceRequest<'_>| side.decode_placed(asked.0, request);
+            decode_taken(engine, call, stated, ahead, claimed, placed)
+        });
+        decode_moved(answer)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl Asking {
+    /// Never called: no controller is asked.
+    pub(crate) fn ask_decode(&self, _: DecodeCall<'_>, _: &Placed) -> Option<AskDecode<'_>> {
+        match self.0 {}
+    }
+
+    /// Never called: there is no answer to place.
+    pub(crate) fn decode_placed(
+        &self,
+        _: DecodeCall<'_>,
+        _: &Placed,
+        _: WorkerLoadGuard,
+        _: bool,
+        _: AskedDecode<'_>,
+    ) -> (Option<Placed>, WorkerLoadGuard) {
+        match self.0 {}
     }
 }
 
@@ -3228,32 +3685,10 @@ fn pair_pass(
         PairMiss::NobodyOpen(Box::new(PairFailure { role, verdict }))
     };
 
-    // A role with no worker at all names itself before pairing is judged.
-    if pairs.prefill_pool.is_empty() {
-        debug!("No prefill workers");
-        return Err(fail(WorkerRole::Prefill, PlacementFailure::NoCandidates));
-    }
-    if pairs.decode_pool.is_empty() {
-        debug!("No decode workers");
-        return Err(fail(WorkerRole::Decode, PlacementFailure::NoCandidates));
-    }
-    if let Some(refusal) = &pairs.refusal {
-        warn!(
-            model_id,
-            mode = policies.pd_pairing_mode().as_str(),
-            mismatches = ?refusal.mismatches,
-            prefill = ?refusal.prefill,
-            decode = ?refusal.decode,
-            "No prefill/decode pair shares a KV transfer protocol"
-        );
-        return Err(fail(
-            WorkerRole::Decode,
-            PlacementFailure::NoCompatiblePair {
-                prefill: refusal.prefill.clone(),
-                decode: refusal.decode.clone(),
-                mismatches: refusal.mismatches.clone(),
-            },
-        ));
+    // A role with no worker at all names itself before pairing is judged,
+    // and so do two pools that share no transfer protocol.
+    if let Some(failure) = unpairable(policies, model_id, pairs) {
+        return Err(PairMiss::Final(failure));
     }
 
     // Live state: a prefill is open when it is available and so is one of
@@ -3530,6 +3965,10 @@ pub(crate) fn retain_decodes_with_a_room(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/vetoed_sides.rs"]
+mod vetoed_sides;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
@@ -3546,7 +3985,10 @@ pub(crate) mod tests {
         document::{
             AppliedSpec, DecodePick, KeySourceSpec, OverloadSpec, PolicySpec, RoutingKeySpec,
         },
-        engine::{Candidate, Constraints, Decision, Filter, RequestFacts, Scorer, Target, TieBand},
+        engine::{
+            Candidate, Constraints, Decision, DecisionRefused, Filter, RequestFacts, Scorer,
+            Target, TieBand,
+        },
         stages::{Lifecycle, StageRegistry},
         tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
     };
@@ -3568,6 +4010,7 @@ pub(crate) mod tests {
         config::types::{
             ManualAssignmentMode, PdPairingMode, PolicyConfig, RoutingKeyOverrideConfig,
         },
+        middleware::test_support::json_of,
         observability::logging::test_support::test_subscriber,
         policies::{
             hash_ring::HashRing, CacheAwareConfig, CacheAwarePolicy, ConsistentHashingPolicy,
@@ -3604,7 +4047,7 @@ pub(crate) mod tests {
     }
 
     /// A vLLM gRPC PD fleet of such workers.
-    fn pd_registry(workers: &[(&str, WorkerType, Option<&str>)]) -> WorkerRegistry {
+    pub(super) fn pd_registry(workers: &[(&str, WorkerType, Option<&str>)]) -> WorkerRegistry {
         let registry = WorkerRegistry::new();
         for (url, worker_type, connector) in workers {
             registry
@@ -3636,6 +4079,7 @@ pub(crate) mod tests {
             None,
             PlacementInputs::default(),
             Stated::nothing,
+            None,
         )
     }
 
@@ -3666,6 +4110,7 @@ pub(crate) mod tests {
                 None,
                 PlacementInputs::default(),
                 Stated::nothing,
+                None,
             )
             .expect("a pair is open");
             *hits.entry(pair.prefill.url().to_string()).or_insert(0) += 1;
@@ -3883,6 +4328,7 @@ pub(crate) mod tests {
                 None,
                 PlacementInputs::default(),
                 Stated::nothing,
+                None,
             )
             .map(|_| ())
         };
@@ -4043,6 +4489,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .expect("the targeted pair is open");
             assert_eq!(pair.decode.url(), expected, "target {index}");
@@ -4069,6 +4516,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             Stated::nothing,
+            None,
         )
         .expect("a pair is open");
         (
@@ -4081,6 +4529,17 @@ pub(crate) mod tests {
     fn engine_of(registry: &WorkerRegistry, url: &str) -> String {
         let worker = registry.get_by_url(url).expect("registered");
         worker.base_url().to_string()
+    }
+
+    /// An engine stands among the tried once however often a route notes it,
+    /// in the order the engines failed: the list counts the engines tried.
+    #[test]
+    fn an_engine_noted_twice_stands_once_among_the_tried() {
+        let mut tried = Vec::new();
+        note_tried(&mut tried, "http://a:8000");
+        note_tried(&mut tried, "http://b:8000");
+        note_tried(&mut tried, "http://a:8000");
+        assert_eq!(tried, ["http://a:8000", "http://b:8000"]);
     }
 
     /// A pair's retry steps aside from the engines the request already
@@ -4202,6 +4661,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .expect("a pair is open");
             pair.decode.url().to_string()
@@ -4261,6 +4721,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .expect("the targeted pair is open");
             (pair.prefill.into_worker(), pair.decode.into_worker())
@@ -4320,6 +4781,7 @@ pub(crate) mod tests {
                 None,
                 PlacementInputs::default(),
                 Stated::nothing,
+                None,
             )
             .expect("a pair is open");
             registry.get_routing_snapshot(MODEL).hash_ring_is_filled()
@@ -4384,6 +4846,7 @@ pub(crate) mod tests {
                         ..Default::default()
                     },
                     Stated::nothing,
+                    None,
                 )
                 .expect("a pair is open");
                 assert_eq!(
@@ -4579,6 +5042,7 @@ pub(crate) mod tests {
                     None,
                     PlacementInputs::default(),
                     Stated::nothing,
+                    None,
                 )
                 .expect("a pair is open");
                 assert_eq!(
@@ -4808,6 +5272,7 @@ pub(crate) mod tests {
                     None,
                     PlacementInputs::default(),
                     Stated::nothing,
+                    None,
                 )
                 .map(|pair| pair.prefill.url().to_string())
                 .unwrap_or_default()
@@ -5046,6 +5511,7 @@ pub(crate) mod tests {
             connection: ConnectionMode::Grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         });
 
         assert_eq!(
@@ -5150,6 +5616,7 @@ pub(crate) mod tests {
             None,
             PlacementInputs::default(),
             Stated::nothing,
+            None,
         )
         .is_ok());
 
@@ -5164,10 +5631,12 @@ pub(crate) mod tests {
                 connection: ConnectionMode::Grpc,
                 requires_media_refs: false,
                 pipeline: PipelinePin::Any,
+                hints: false,
             }),
             None,
             PlacementInputs::default(),
             Stated::nothing,
+            None,
         )
         .err()
         .expect("the retained transport has no decode worker");
@@ -5204,6 +5673,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             )
         };
 
@@ -5257,6 +5727,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             )
         };
 
@@ -5300,6 +5771,7 @@ pub(crate) mod tests {
             connection: ConnectionMode::Grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         });
         let only_p1 = |w: &dyn Worker| w.url() == "grpc://p:1";
         let failure = select_pair(
@@ -5314,6 +5786,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             Stated::nothing,
+            None,
         )
         .err()
         .expect("no worker on the wire: the pair fails");
@@ -5604,6 +6077,7 @@ pub(crate) mod tests {
                 None,
                 PlacementInputs::default(),
                 Stated::nothing,
+                None,
             );
             if placed.is_err() {
                 refused.push(vetoed);
@@ -5654,6 +6128,7 @@ pub(crate) mod tests {
                     None,
                     PlacementInputs::default(),
                     Stated::nothing,
+                    None,
                 ) {
                     Err(failure)
                         if matches!(failure.verdict, PlacementFailure::AllOverloaded(_)) => {}
@@ -5714,9 +6189,15 @@ pub(crate) mod tests {
             PlacementInputs::default(),
             Stated::nothing,
         )
-        .is_none());
+        .is_err());
         assert!(matches!(
-            single_failure(&registry, MODEL, RoutingPool::GrpcPipelineRegular, None),
+            single_failure(
+                &registry,
+                MODEL,
+                RoutingPool::GrpcPipelineRegular,
+                None,
+                SingleMiss::UNSAID
+            ),
             PlacementFailure::NoCandidates
         ));
     }
@@ -5940,7 +6421,7 @@ pub(crate) mod tests {
             },
             Stated::nothing,
         )
-        .is_some());
+        .is_ok());
     }
 
     /// The holder of a prompt's prefix keeps it over repeated placements, and
@@ -6077,11 +6558,11 @@ pub(crate) mod tests {
         let shifted = |veto: &str| {
             assert_eq!(
                 target(1).map(|worker| worker.url().to_string()),
-                Some(by_index[2].url().to_string()),
+                Ok(by_index[2].url().to_string()),
                 "{veto}: index 1 names the next available worker"
             );
             assert!(
-                target(2).is_none(),
+                target(2).is_err(),
                 "{veto}: index 2 is past the available workers"
             );
             // That miss is the policy's decline among available workers, and
@@ -6142,7 +6623,7 @@ pub(crate) mod tests {
             assert!(registry.set_worker_overloaded(worker, true));
         }
         assert!(
-            target(5).is_some(),
+            target(5).is_ok(),
             "an all-vetoed pool serves an index past the pool through the fallback"
         );
         for worker in &by_index {
@@ -6221,7 +6702,8 @@ pub(crate) mod tests {
             None,
             inputs,
             Stated::nothing,
-        )?;
+        )
+        .ok()?;
         among
             .iter()
             .position(|member| Arc::ptr_eq(member, worker.worker()))
@@ -6702,6 +7184,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             Stated::nothing,
+            None,
         )
         .expect("a pair")
     }
@@ -7533,13 +8016,21 @@ pub(crate) mod tests {
 
         fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
             // An end nobody reported states no status, and is noted by its
-            // class alone.
+            // class alone. One that states tokens is noted with the two
+            // counts behind it (`completed Ok 200 in 7 out 9`).
             let status = match outcome.status {
                 0 => String::new(),
                 status => format!(" {status}"),
             };
+            let tokens = match (outcome.tokens_in, outcome.tokens_out) {
+                (0, 0) => String::new(),
+                (tokens_in, tokens_out) => format!(" in {tokens_in} out {tokens_out}"),
+            };
             let side = self.side(lease);
-            self.note(format!("completed{side} {:?}{status}", outcome.class));
+            self.note(format!(
+                "completed{side} {:?}{status}{tokens}",
+                outcome.class
+            ));
         }
 
         fn on_released(&self, lease: &Lease, reason: ReleaseReason) {
@@ -7573,6 +8064,31 @@ pub(crate) mod tests {
         policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
     }
 
+    /// [`engine_on`] with the caches the gateway's start hands its engine
+    /// (`AppContext::engine_caches`): the trees of the prompts this process
+    /// sent, which `policies` keeps where `document` reads the prefixes sent
+    /// to each worker, over the workers of `registry`. Under a tree index
+    /// the engine reads no such record of its own for a request it is
+    /// named the holders of.
+    fn lending_engine_on(
+        policies: &PolicyRegistry,
+        document: &PolicySpec,
+        registry: &WorkerRegistry,
+    ) {
+        use crate::policies::EngineCaches;
+
+        let spec = AppliedSpec::validate(document).expect("a valid document");
+        if spec.needs().sent_prefixes {
+            policies.lend_trees(document, spec.block_size(), registry);
+        }
+        let engine = InProcess::new(spec);
+        // No later spec: this registry holds no maker of one.
+        if let Some(caches) = EngineCaches::of(None, policies.lent_cell(), false) {
+            engine.affinity().set_indexes(Arc::new(caches));
+        }
+        policies.set_engine(Box::leak(Box::new(engine)));
+    }
+
     /// Hands `policies` an engine over a stock preset.
     fn preset_on(policies: &PolicyRegistry, preset: &str) {
         let document = PolicySpec::preset(preset).expect("a stock preset");
@@ -7602,6 +8118,101 @@ pub(crate) mod tests {
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         engine_on(policies, spec.expect("the stages hold the scorer"));
         heard
+    }
+
+    /// A filter that keeps no worker: the engine sheds a request under its
+    /// name.
+    #[derive(Debug)]
+    struct Nobody;
+
+    impl Filter for Nobody {
+        fn name(&self) -> &'static str {
+            "nobody"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+            false
+        }
+    }
+
+    /// The engine's three answers that a route answers by, each as a policy
+    /// spec that brings it about on a fleet whose every worker is open. For
+    /// the cases of this module and of the routes.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Refusing {
+        /// The spec binds no plan of the request's kind for the model.
+        Unbound,
+        /// The engine refuses the decision: a scorer of the spec panics.
+        Faulted,
+        /// The filter named `nobody` keeps no worker.
+        Nobody,
+    }
+
+    impl Refusing {
+        /// Hands `policies` an engine that answers a single request so.
+        pub(crate) fn single_on(self, policies: &PolicyRegistry) {
+            let document = match self {
+                // The pair presets bind pairs alone.
+                Self::Unbound => Self::pair_presets(),
+                Self::Faulted => serde_json::from_str(
+                    r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["faults"],"pick":"best"}}}"#,
+                )
+                .expect("a policy document"),
+                Self::Nobody => {
+                    let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+                    for profile in document.profiles.values_mut() {
+                        profile.filter.push("nobody".into());
+                    }
+                    document
+                }
+            };
+            Self::apply(policies, &document);
+        }
+
+        /// Hands `policies` an engine that answers a pair so. Under
+        /// `Faulted` the scorer that panics ranks the decode side, and
+        /// under `Nobody` no prefill passes its profile's filter.
+        pub(crate) fn pair_on(self, policies: &PolicyRegistry) {
+            let document = match self {
+                // A stock preset binds single requests alone.
+                Self::Unbound => PolicySpec::preset("round_robin").expect("a stock preset"),
+                Self::Faulted => {
+                    let mut document = Self::pair_presets();
+                    document.generation = 1;
+                    let decode = document.profiles.get_mut("decode");
+                    let decode = decode.expect("the decode side's profile");
+                    decode.score = vec!["faults".into()];
+                    decode.pick = "best".into();
+                    document
+                }
+                Self::Nobody => {
+                    let mut document = Self::pair_presets();
+                    let prefill = document.profiles.get_mut("prefill");
+                    let prefill = prefill.expect("the prefill's profile");
+                    prefill.filter.push("nobody".into());
+                    document
+                }
+            };
+            Self::apply(policies, &document);
+        }
+
+        fn pair_presets() -> PolicySpec {
+            PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets")
+        }
+
+        /// Turns the engine on under `document`, over the stock stages and
+        /// the two that refuse.
+        fn apply(policies: &PolicyRegistry, document: &PolicySpec) {
+            let mut stages = StageRegistry::builtin();
+            stages
+                .scorer("faults", || Box::new(Faults))
+                .expect("a free name");
+            stages
+                .filter("nobody", || Box::new(Nobody))
+                .expect("a free name");
+            let spec = AppliedSpec::validate_in(document, &stages, &[]);
+            engine_on(policies, spec.expect("the stages hold the two that refuse"));
+        }
     }
 
     /// One request a hearing engine placed, for a case of another module:
@@ -7664,7 +8275,7 @@ pub(crate) mod tests {
         let placed = answered(&registry, &classic, PlacementInputs::default());
         let guard = placed.guard(None);
         let end = RequestEnd::of(&guard);
-        assert!(end.0.is_empty(), "a classic guard keeps nothing");
+        assert!(end.is_empty(), "a classic guard keeps nothing");
         end.report(200, || panic!("nothing is asked for a classic guard"));
         placed.ended(200, || panic!("nothing is asked for a classic answer"));
         drop((guard, placed));
@@ -7674,12 +8285,12 @@ pub(crate) mod tests {
         let placed = answered(&registry, &policies, PlacementInputs::default());
         let ahead = placed.ahead(None);
         assert!(
-            RequestEnd::of(&ahead).0.is_empty(),
+            RequestEnd::of(&ahead).is_empty(),
             "a guard made ahead keeps no side yet"
         );
         let sent = placed.sent(ahead);
         let end = RequestEnd::of(&sent);
-        assert!(!end.0.is_empty(), "the sent guard keeps the side");
+        assert!(!end.is_empty(), "the sent guard keeps the side");
         drop(placed);
         drop(sent);
         assert_eq!(
@@ -7776,35 +8387,6 @@ pub(crate) mod tests {
         placed.ended(200, || panic!("no stage takes this end"));
     }
 
-    /// The gateway's one mapping of a status to a class: under 400 a
-    /// success, 408 and 504 a timeout, any other 4xx the client's error, and
-    /// a 5xx the server's error where the worker answered the request, a
-    /// failed connection where it did not.
-    #[test]
-    fn a_status_is_classed_by_one_mapping() {
-        for (status, answered, class) in [
-            (200, true, TransportClass::Ok),
-            (204, false, TransportClass::Ok),
-            (399, true, TransportClass::Ok),
-            (400, true, TransportClass::ClientError),
-            (408, true, TransportClass::Timeout),
-            (429, true, TransportClass::ClientError),
-            (499, false, TransportClass::ClientError),
-            (500, true, TransportClass::ServerError),
-            (500, false, TransportClass::ConnectFailed),
-            (502, false, TransportClass::ConnectFailed),
-            (503, true, TransportClass::ServerError),
-            (504, true, TransportClass::Timeout),
-            (504, false, TransportClass::Timeout),
-        ] {
-            assert_eq!(
-                transport_class(status, answered),
-                class,
-                "{status}, answered by the worker: {answered}"
-            );
-        }
-    }
-
     /// An answer of the engine that no guard was made from gives its lease
     /// up where it is dropped.
     #[test]
@@ -7835,26 +8417,26 @@ pub(crate) mod tests {
             let stated = &stated;
             move || {
                 stated.set(stated.get() + 1);
-                Stated {
-                    max_output_tokens: tokens,
-                }
+                Stated::of_limit(Some(tokens))
             }
         };
 
         let snapshot = registry.get_routing_snapshot(MODEL);
         drop(select_single(&registry, &policies, MODEL, pool, None, inputs, limit(64)).unwrap());
         drop(
-            select_single_of(
-                &registry,
-                &policies,
-                MODEL,
-                &snapshot,
-                pool,
-                None,
-                inputs,
-                limit(65),
-            )
-            .unwrap(),
+            OwnPlacer(policies.engine())
+                .select_single_of(
+                    &registry,
+                    &policies,
+                    MODEL,
+                    &snapshot,
+                    pool,
+                    None,
+                    inputs,
+                    limit(65),
+                    None,
+                )
+                .unwrap(),
         );
         // A request that states none adds no word.
         drop(
@@ -7878,15 +8460,18 @@ pub(crate) mod tests {
 
         let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let unread = || -> Stated { panic!("a classic placement is handed nothing of it") };
-        assert!(select_single(&registry, &classic, MODEL, pool, None, inputs, unread).is_some());
-        assert!(select_single_of(
-            &registry, &classic, MODEL, &snapshot, pool, None, inputs, unread
-        )
-        .is_some());
+        assert!(select_single(&registry, &classic, MODEL, pool, None, inputs, unread).is_ok());
+        assert!(OwnPlacer(classic.engine())
+            .select_single_of(
+                &registry, &classic, MODEL, &snapshot, pool, None, inputs, unread, None,
+            )
+            .is_ok());
         let pairs = one_pair();
         let index = pairs_of(&pairs, &classic);
         let unread = || -> Stated { panic!("a classic pair is handed nothing of it") };
-        assert!(select_pair(&pairs, &classic, MODEL, &index, None, None, inputs, unread).is_ok());
+        assert!(
+            select_pair(&pairs, &classic, MODEL, &index, None, None, inputs, unread, None).is_ok()
+        );
     }
 
     /// Under a document whose `has-room` names the request's output limit,
@@ -7911,9 +8496,7 @@ pub(crate) mod tests {
             AppliedSpec::validate(&document).expect("a valid document"),
         );
         let place = |tokens: u32| {
-            let stated = move || Stated {
-                max_output_tokens: tokens,
-            };
+            let stated = move || Stated::of_limit(Some(tokens));
             let inputs = PlacementInputs::default();
             select_single(&registry, &policies, MODEL, pool, None, inputs, stated)
                 .expect("a worker is selectable")
@@ -7966,25 +8549,20 @@ pub(crate) mod tests {
     }
 
     /// A decision the engine refuses is the engine's own fault, not the
-    /// fleet's state. The placement answers no worker, as for every request
-    /// the engine does not place, and writes the refusal at `warn` with the
-    /// model and the engine's reason.
+    /// fleet's state. The placement answers no worker and says so in its
+    /// miss, and writes the refusal at `warn` with the model and the
+    /// engine's reason. A single route answers it a 500 under its own code,
+    /// marked terminal for the retry layer and with no retry hint, on a
+    /// pool whose every worker is open. Judged from the pool, it read as
+    /// every worker unavailable, with a retry hint. The gateway's own
+    /// selection has no like case: it has no engine to refuse.
     #[test]
     fn a_decision_the_engine_refuses_is_written_at_warn() {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
         let registry = http_registry(&["http://h:1", "http://h:2"]);
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        let mut stages = StageRegistry::builtin();
-        stages
-            .scorer("faults", || Box::new(Faults))
-            .expect("a free name");
-        let document: PolicySpec = serde_json::from_str(
-            r#"{"apiVersion":"smg.policy/v1","generation":1,"profiles":{"p":{"score":["faults"],"pick":"best"}}}"#,
-        )
-        .expect("a policy document");
-        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-        engine_on(&policies, spec.expect("the stages hold the scorer"));
+        Refusing::Faulted.single_on(&policies);
 
         let placed = select_single(
             &registry,
@@ -7995,7 +8573,20 @@ pub(crate) mod tests {
             PlacementInputs::default(),
             Stated::nothing,
         );
-        assert!(placed.is_none(), "a refused decision places no worker");
+        let miss = placed.expect_err("a refused decision places no worker");
+        assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Refused));
+        let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
+        let refusal = match failure {
+            PlacementFailure::DecisionFailed(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refusal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            DECISION_FAILED_CODE
+        );
+        assert!(refusal.headers().get(RETRY_AFTER).is_none());
+        assert!(!is_retryable_response(&refusal));
         let lines = lines.lock().unwrap();
         let refused: Vec<_> = lines
             .iter()
@@ -8011,6 +8602,255 @@ pub(crate) mod tests {
         }
     }
 
+    /// The fronts' answer is as large with a miss in it as it was with
+    /// none: a placement, the gateway's own or the engine's, writes no word
+    /// more for it. The miss is two words.
+    #[test]
+    fn the_fronts_answer_keeps_its_size_with_a_miss_in_it() {
+        assert_eq!(size_of::<SingleMiss>(), 2 * size_of::<usize>());
+        assert_eq!(
+            size_of::<Result<Placed, SingleMiss>>(),
+            size_of::<Option<Placed>>()
+        );
+    }
+
+    /// A miss holds what a route answers by, of the engine's answer. A
+    /// decline under `binding` is a spec that binds no plan. A decision the
+    /// engine refused is that. Every other shed keeps its name for the
+    /// refusal's line, a decline under another name among them. Any other
+    /// answer says nothing, as the gateway's own selection says nothing of
+    /// a miss (`select_among`, in this file).
+    #[test]
+    fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
+        let shed = |reason, emptied_by| {
+            SingleMiss::of(&Unplaced::Shed {
+                reason,
+                emptied_by,
+                retry_after_secs: 1,
+                side: None,
+            })
+        };
+        let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
+        assert_eq!(shed(ShedReason::PolicyDeclined, BINDING), unbound);
+        let named = SingleMiss::Shed("a-picker");
+        assert_eq!(shed(ShedReason::PolicyDeclined, "a-picker"), named);
+        let target = SingleMiss::Shed(TARGET_WORKER);
+        assert_eq!(shed(ShedReason::NoEndpoints, TARGET_WORKER), target);
+        assert_eq!(
+            shed(ShedReason::NoEndpoints, "health"),
+            SingleMiss::Shed("health")
+        );
+        // A shed under `binding` for another reason is no unbound plan.
+        assert_eq!(
+            shed(ShedReason::NoEndpoints, BINDING),
+            SingleMiss::Shed(BINDING)
+        );
+        assert_eq!(SingleMiss::of(&Unplaced::NoWorkers), SingleMiss::UNSAID);
+        assert_eq!(SingleMiss::of(&Unplaced::Queued), SingleMiss::UNSAID);
+        let refused = Unplaced::Refused(DecisionRefused::PairSide);
+        assert_eq!(
+            SingleMiss::of(&refused),
+            SingleMiss::Unnamed(Unnamed::Refused)
+        );
+    }
+
+    /// The one function's order for a single route. A pool nobody is in
+    /// keeps its answer under every miss, as the gateway's own selection
+    /// answers a model nobody serves (`failure_from`, in this file). Then
+    /// the engine's own verdict, judged from no pool: no plan bound, or a
+    /// decision it refused. The gateway's own selection has no like case
+    /// for either: it reads no spec, and it has no engine to refuse. Then
+    /// the pool's state, where a miss that says nothing answers what
+    /// `failure_from` answers, and a shed's name stands on the verdict of a
+    /// pool that is neither empty nor shed whole for overload. A pool shed
+    /// whole for overload keeps its shed, whatever the engine named. The
+    /// engine's own verdict stands ahead of each state: over an open pool,
+    /// over one that is down and over one shed whole for overload.
+    #[test]
+    fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
+        let registry = http_registry(&["http://h:1", "http://h:2"]);
+        let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
+        let pool = pool.as_slice();
+        let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
+        let refused = SingleMiss::Unnamed(Unnamed::Refused);
+        let shed = SingleMiss::Shed("a-filter");
+        for miss in [SingleMiss::UNSAID, unbound, refused, shed] {
+            let verdict = miss_failure(miss, &[], MODEL, false);
+            assert!(
+                matches!(verdict, PlacementFailure::NoCandidates),
+                "{miss:?}: {verdict:?}"
+            );
+        }
+        let verdict = miss_failure(SingleMiss::UNSAID, pool, MODEL, false);
+        assert!(
+            matches!(verdict, PlacementFailure::Unavailable),
+            "{verdict:?}"
+        );
+        let verdict = miss_failure(shed, pool, MODEL, false);
+        assert!(
+            matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
+            "{verdict:?}"
+        );
+        let refusal = match miss_failure(unbound, pool, MODEL, false) {
+            PlacementFailure::NoPlanBound(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            refusal_reason(&refusal),
+            Some("the policy spec in force binds no single-request plan for model 'm'")
+        );
+        let verdict = miss_failure(refused, pool, MODEL, false);
+        assert!(
+            matches!(verdict, PlacementFailure::DecisionFailed(_)),
+            "{verdict:?}"
+        );
+        // The engine's own verdict, whatever the pool's state and the shed's
+        // switch.
+        let engines_own = |state: &str, shedding: bool| {
+            let verdict = miss_failure(unbound, pool, MODEL, shedding);
+            assert!(
+                matches!(verdict, PlacementFailure::NoPlanBound(_)),
+                "{state}: {verdict:?}"
+            );
+            let verdict = miss_failure(refused, pool, MODEL, shedding);
+            assert!(
+                matches!(verdict, PlacementFailure::DecisionFailed(_)),
+                "{state}: {verdict:?}"
+            );
+        };
+        for worker in registry.get_all() {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+        engines_own("a pool that is down", false);
+        let verdict = miss_failure(SingleMiss::UNSAID, pool, MODEL, false);
+        assert!(
+            matches!(verdict, PlacementFailure::Unavailable),
+            "{verdict:?}"
+        );
+        let verdict = miss_failure(shed, pool, MODEL, false);
+        assert!(
+            matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
+            "{verdict:?}"
+        );
+        for worker in registry.get_all() {
+            worker.set_status(WorkerStatus::Ready);
+            registry.set_worker_overloaded(&worker, true);
+        }
+        engines_own("a pool overloaded whole", true);
+        for miss in [SingleMiss::UNSAID, shed] {
+            let verdict = miss_failure(miss, pool, MODEL, true);
+            assert!(
+                matches!(verdict, PlacementFailure::AllOverloaded(_)),
+                "{miss:?}: {verdict:?}"
+            );
+        }
+        assert_eq!(
+            shed_under("a-filter", None),
+            "Grand Central shed the request under a-filter"
+        );
+        assert_eq!(
+            shed_under("a-filter", Some("prefill")),
+            "Grand Central shed the pair under a-filter, answered for its prefill side"
+        );
+    }
+
+    /// The client's words for a decision the engine refused name the model
+    /// and whose fault it is. They say nothing of a worker: a retry's
+    /// decision can fail behind an attempt that asked one.
+    #[tokio::test]
+    async fn a_refused_decisions_answer_says_whose_fault_it_is() {
+        let body = json_of(decision_failed("m")).await;
+        assert_eq!(
+            body["error"]["message"],
+            "Grand Central made no decision for model 'm'. The fault is the gateway's own."
+        );
+    }
+
+    /// A single request that the policy spec in force binds no plan for is
+    /// refused as that, on a pool whose every worker is open: the engine
+    /// declines it under `binding`, the placement says so in its miss, and
+    /// a route answers the 501 of an unbound plan with no retry hint.
+    /// Judged from the pool, it read as every worker unavailable, with a
+    /// retry hint, on a fleet with nobody down. A model nobody serves keeps
+    /// its answer under the same spec. The gateway's own selection has no
+    /// like case: it reads no spec.
+    #[test]
+    fn a_single_request_the_spec_binds_no_plan_for_is_refused_as_that_on_an_open_pool() {
+        let registry = http_registry(&["http://h:1", "http://h:2"]);
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        Refusing::Unbound.single_on(&policies);
+        let placed = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        );
+        let miss = placed.expect_err("no single-request plan binds the model");
+        assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Unbound));
+        let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
+        let refusal = match failure {
+            PlacementFailure::NoPlanBound(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            NO_PLAN_BOUND_CODE
+        );
+        assert!(refusal.headers().get(RETRY_AFTER).is_none());
+        let nobody = select_single(
+            &registry,
+            &policies,
+            "a-model-nobody-serves",
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        );
+        let miss = nobody.expect_err("nobody serves the model");
+        let pool = RoutingPool::HttpRegular;
+        let failure = single_failure(&registry, "a-model-nobody-serves", pool, None, miss);
+        assert!(
+            matches!(failure, PlacementFailure::NoCandidates),
+            "{failure:?}"
+        );
+    }
+
+    /// A stage of the spec that keeps nobody, on a pool whose every worker
+    /// is open: the engine sheds the request under the stage's name, the
+    /// placement keeps the name in its miss, and the route's verdict
+    /// carries it for the refusal's line. The client reads the pool's
+    /// answer of today. The gateway's own selection names a policy that
+    /// picked nobody on a pair's route alone (`pair_failure`, in
+    /// `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`):
+    /// on a single route it has no like case.
+    #[test]
+    fn a_stage_that_keeps_nobody_is_named_on_a_single_routes_verdict() {
+        let registry = http_registry(&["http://h:1", "http://h:2"]);
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        Refusing::Nobody.single_on(&policies);
+        let placed = select_single(
+            &registry,
+            &policies,
+            MODEL,
+            RoutingPool::HttpRegular,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+        );
+        let miss = placed.expect_err("no worker passes the filter");
+        assert_eq!(miss, SingleMiss::Shed("nobody"));
+        let failure = single_failure(&registry, MODEL, RoutingPool::HttpRegular, None, miss);
+        assert!(
+            matches!(failure, PlacementFailure::ShedUnder("nobody")),
+            "{failure:?}"
+        );
+    }
+
     /// The guard of an engine's answer counts the request under the routing
     /// value the engine names, whatever key its route reads. The document
     /// here reads the value from the body's own id, which the engine keeps
@@ -8020,13 +8860,9 @@ pub(crate) mod tests {
         let registry = http_registry(&["http://h:1", "http://h:2", "http://h:3"]);
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let mut document = PolicySpec::preset("consistent_hashing").expect("a stock preset");
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
-            sources: vec![KeySourceSpec {
-                rid: true,
-                ..KeySourceSpec::default()
-            }],
-            strip_lineage: false,
-        });
+        let mut source = KeySourceSpec::default();
+        source.rid = true;
+        document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
         let spec = AppliedSpec::validate(&document);
         engine_on(&policies, spec.expect("a valid document"));
         let keyed = PlacementInputs {
@@ -8087,6 +8923,7 @@ pub(crate) mod tests {
             connection: ConnectionMode::Http,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         };
         let mut on_wire = BTreeMap::new();
         let inputs = PlacementInputs::default();
@@ -8130,7 +8967,7 @@ pub(crate) mod tests {
         let snapshot = registry.get_routing_snapshot(MODEL);
         let mut turns = BTreeMap::new();
         for _ in 0..9 {
-            let placed = select_single_of(
+            let placed = OwnPlacer(policies.engine()).select_single_of(
                 &registry,
                 &policies,
                 MODEL,
@@ -8139,6 +8976,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             );
             let placed = placed.expect("a ready candidate");
             *turns.entry(placed.url().to_owned()).or_insert(0) += 1;
@@ -8157,7 +8995,7 @@ pub(crate) mod tests {
             inputs,
             Stated::nothing
         )
-        .is_none());
+        .is_err());
     }
 
     /// The wire a request is pinned to, of `runtime` over `connection`.
@@ -8167,6 +9005,7 @@ pub(crate) mod tests {
             connection,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         }
     }
 
@@ -8301,7 +9140,7 @@ pub(crate) mod tests {
                         inputs,
                         Stated::nothing,
                     );
-                    seen.insert(placed.map(|placed| placed.url().to_owned()));
+                    seen.insert(placed.ok().map(|placed| placed.url().to_owned()));
                 }
                 seen.into_iter().collect::<Vec<_>>()
             };
@@ -8355,7 +9194,7 @@ pub(crate) mod tests {
                 inputs,
                 Stated::nothing,
             );
-            placed.map(|placed| placed.url().to_owned())
+            placed.ok().map(|placed| placed.url().to_owned())
         };
         let by_classic: Vec<_> = (0..3).map(|number| named(&classic, number)).collect();
         let mut on_wire = by_classic[..2].to_vec();
@@ -8404,7 +9243,7 @@ pub(crate) mod tests {
                     inputs,
                     Stated::nothing,
                 );
-                placed.map(|placed| placed.url().to_owned())
+                placed.ok().map(|placed| placed.url().to_owned())
             };
             for _ in 0..4 {
                 assert_eq!(
@@ -8427,6 +9266,8 @@ pub(crate) mod tests {
     /// prefill's where neither side has one, with the pool's own verdict
     /// and no shed over another wire's overloaded worker
     /// (`a_pool_with_no_worker_on_the_pinned_wire_keeps_its_verdict_under_a_filter`).
+    /// The engine's verdict carries the name it shed the pair under, for
+    /// the refusal's line, and the client reads the same under both.
     #[test]
     fn the_engine_answers_a_pair_with_nobody_on_its_wire_as_classic_does() {
         let pair_engine_on = |policies: &PolicyRegistry| {
@@ -8459,7 +9300,14 @@ pub(crate) mod tests {
         let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let engine = PolicyRegistry::new(PolicyConfig::RoundRobin);
         pair_engine_on(&engine);
-        for policies in [&classic, &engine] {
+        // The pool's verdict, with the name the engine shed the pair under
+        // where it shed one.
+        let word_of = |failure: &PairFailure| match failure.verdict {
+            PlacementFailure::Unavailable => None,
+            PlacementFailure::ShedUnder(name) => Some(name),
+            ref other => panic!("{other:?}"),
+        };
+        for (policies, name) in [(&classic, None), (&engine, Some("wires"))] {
             // Built from raw pools, as a caller with its own candidate
             // lists would.
             let pairs = PdPairIndex::build(
@@ -8479,6 +9327,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 )
             };
             assert!(place(None).is_ok(), "unpinned, the pair stands");
@@ -8486,11 +9335,7 @@ pub(crate) mod tests {
                 .err()
                 .expect("the retained transport has no decode worker");
             assert_eq!(failure.role, WorkerRole::Decode);
-            assert!(
-                matches!(failure.verdict, PlacementFailure::Unavailable),
-                "{:?}",
-                failure.verdict
-            );
+            assert_eq!(word_of(&failure), name);
         }
 
         // The retry's plan was built for a runtime none of the workers
@@ -8507,7 +9352,7 @@ pub(crate) mod tests {
         let only_p1 = |w: &dyn Worker| w.url() == "grpc://p:1";
         let engine = PolicyRegistry::new(PolicyConfig::RoundRobin);
         pair_engine_on(&engine);
-        for policies in [&classic, &engine] {
+        for (policies, name) in [(&classic, None), (&engine, Some("wires"))] {
             let failure = select_pair(
                 &registry,
                 policies,
@@ -8520,15 +9365,12 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .err()
             .expect("no worker on the wire: the pair fails");
             assert_eq!(failure.role, WorkerRole::Prefill);
-            assert!(
-                matches!(failure.verdict, PlacementFailure::Unavailable),
-                "{:?}",
-                failure.verdict
-            );
+            assert_eq!(word_of(&failure), name);
         }
     }
 
@@ -8573,11 +9415,12 @@ pub(crate) mod tests {
     /// The engine's names are read in one function. A decline under
     /// `binding` that names no side is a spec that binds no plan: the engine
     /// declines so ahead of either side. Any other decline names what
-    /// picked nobody, a decline under `binding` for a side among them: a
-    /// host's own picker may bear that name. So does a shed under the worker
-    /// a request names, whatever its reason. A shed for another reason
-    /// under any other name is no decline, and neither is an answer that is
-    /// no shed.
+    /// picked nobody, and so does a shed under the worker a request names,
+    /// whatever its reason. A decline under `binding` for a side is read as
+    /// any other decline: the engine's own names no side, and no policy
+    /// spec that names a stage of that name validates. A shed for another
+    /// reason under any other name is no decline, and neither is an answer
+    /// that is no shed.
     #[test]
     fn the_engines_decline_is_read_by_its_name_in_one_place() {
         let read_for = |reason, emptied_by, side| {
@@ -8611,6 +9454,8 @@ pub(crate) mod tests {
     /// decode's), and the engine the name it sheds such a request under.
     /// Where every prefill is down the request reaches no policy under
     /// either: the prefill's role is unavailable, and nothing declined.
+    /// The engine's verdict carries the name it shed the pair under, its
+    /// health stage's, for the refusal's line.
     #[test]
     fn a_pair_whose_named_worker_is_nowhere_is_declined_for_the_side_it_missed_on() {
         let registry = pd_registry(&[
@@ -8638,15 +9483,18 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 Stated::nothing,
+                None,
             )
             .err()
             .expect("the number reaches nobody on a side");
-            let declined = match failure.verdict {
-                PlacementFailure::PolicyDeclined(name) => Some(name),
-                PlacementFailure::Unavailable => None,
+            // What declined, or the name the engine shed the pair under.
+            let (declined, word) = match failure.verdict {
+                PlacementFailure::PolicyDeclined(name) => (Some(name), None),
+                PlacementFailure::Unavailable => (None, None),
+                PlacementFailure::ShedUnder(name) => (None, Some(name)),
                 other => panic!("{other:?}"),
             };
-            (failure.role, declined)
+            (failure.role, declined, word)
         };
         // The second prefill has the one decode, which no second number
         // reaches. No third prefill stands.
@@ -8654,12 +9502,12 @@ pub(crate) mod tests {
         for (number, role) in sides {
             assert_eq!(
                 named(&classic, number),
-                (role, Some("consistent_hashing")),
+                (role, Some("consistent_hashing"), None),
                 "classic, number {number}"
             );
             assert_eq!(
                 named(&engine, number),
-                (role, Some("target-worker")),
+                (role, Some("target-worker"), None),
                 "the engine, number {number}"
             );
         }
@@ -8668,9 +9516,9 @@ pub(crate) mod tests {
                 worker.set_status(WorkerStatus::NotReady);
             }
         }
-        for policies in [&classic, &engine] {
-            assert_eq!(named(policies, 0), (WorkerRole::Prefill, None));
-        }
+        assert_eq!(named(&classic, 0), (WorkerRole::Prefill, None, None));
+        let by_engine = (WorkerRole::Prefill, None, Some("healthy"));
+        assert_eq!(named(&engine, 0), by_engine);
     }
 
     /// A side that a stage of the spec empties is the role the gateway
@@ -8679,36 +9527,16 @@ pub(crate) mod tests {
     /// refusal names the side, and the pools give the verdict alone. Here
     /// no prefill passes its profile's filter, and the prefill's role is
     /// unavailable. Judged from the pools alone, the open prefill made this
-    /// the decode's role. With the one decode down the fleet's own state is
-    /// the answer again, as a classic placement gives it: the decode's
-    /// role, whatever side the engine names.
+    /// the decode's role. The verdict carries the name the engine shed the
+    /// pair under, the filter's, for the refusal's line. The gateway's own
+    /// pair selection names a policy that picked nobody (`pair_pass`, in
+    /// this file), and no stage: it has none. With the one decode down the
+    /// fleet's own state is the answer again, as a classic placement gives
+    /// it: the decode's role, whatever side the engine names.
     #[test]
     fn a_side_its_stages_empty_is_the_role_answered_though_its_pool_stands_open() {
-        #[derive(Debug)]
-        struct Nobody;
-        impl Filter for Nobody {
-            fn name(&self) -> &'static str {
-                "nobody"
-            }
-
-            fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
-                false
-            }
-        }
-        let mut stages = StageRegistry::builtin();
-        stages
-            .filter("nobody", || Box::new(Nobody))
-            .expect("a free name");
-        let mut document =
-            PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
-        let prefill = document.profiles.get_mut("prefill");
-        prefill
-            .expect("the prefill's profile")
-            .filter
-            .push("nobody".into());
-        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        engine_on(&policies, spec.expect("the stages hold the filter"));
+        Refusing::Nobody.pair_on(&policies);
         let registry = pd_registry(&[
             ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
             ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
@@ -8718,7 +9546,7 @@ pub(crate) mod tests {
             .expect("no prefill passes its filter");
         assert_eq!(failure.role, WorkerRole::Prefill);
         assert!(
-            matches!(failure.verdict, PlacementFailure::Unavailable),
+            matches!(failure.verdict, PlacementFailure::ShedUnder("nobody")),
             "{:?}",
             failure.verdict
         );
@@ -8740,12 +9568,16 @@ pub(crate) mod tests {
         inputs: PlacementInputs<'_>,
     ) -> (WorkerRole, &'static str) {
         let stated = Stated::nothing;
-        let placed = select_pair(registry, policies, MODEL, pairs, wire, None, inputs, stated);
+        let placed = select_pair(
+            registry, policies, MODEL, pairs, wire, None, inputs, stated, None,
+        );
         let failure = placed.err().expect("the fleet takes no pair");
         let kind = match failure.verdict {
             PlacementFailure::NoCandidates => "no candidates",
             PlacementFailure::AllOverloaded(_) => "all overloaded",
-            PlacementFailure::Unavailable => "unavailable",
+            // The engine's word is for the refusal's line alone: the
+            // client reads unavailable, as a classic pass's client does.
+            PlacementFailure::Unavailable | PlacementFailure::ShedUnder(_) => "unavailable",
             PlacementFailure::PolicyDeclined(_) => "declined",
             other => panic!("{other:?}"),
         };
@@ -8756,10 +9588,9 @@ pub(crate) mod tests {
     /// stock pair of two rotations under that word, on `policies`.
     fn shedding_pair_engine_on(policies: &PolicyRegistry) {
         let mut sheds = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-        sheds.bindings[0].overload = Some(OverloadSpec {
-            shed_when_all_vetoed: true,
-            ..OverloadSpec::default()
-        });
+        let mut overload = OverloadSpec::default();
+        overload.shed_when_all_vetoed = true;
+        sheds.bindings[0].overload = Some(overload);
         engine_on(
             policies,
             AppliedSpec::validate(&sheds).expect("a valid document"),
@@ -9115,6 +9946,7 @@ pub(crate) mod tests {
             connection: ConnectionMode::Http,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         };
 
         let (mut by_rule, mut on_wire) = (BTreeMap::new(), BTreeMap::new());
@@ -9199,25 +10031,48 @@ pub(crate) mod tests {
     /// decides under the document the same settings mean, with the cache
     /// boundaries given.
     fn prefix_policies(cache_boundaries: &[usize]) -> (PolicyRegistry, PolicyRegistry) {
+        prefix_policies_of(256, cache_boundaries)
+    }
+
+    /// The same two registries under a ring of `prefix_token_count` tokens.
+    fn prefix_policies_of(
+        prefix_token_count: usize,
+        cache_boundaries: &[usize],
+    ) -> (PolicyRegistry, PolicyRegistry) {
         use crate::config::RouterConfig;
 
         let settings = RouterConfig {
             policy: PolicyConfig::PrefixHash {
-                prefix_token_count: 256,
+                prefix_token_count,
                 load_factor: 1.25,
                 balance_abs_threshold: 10,
                 cache_boundaries: cache_boundaries.to_vec(),
             },
             ..Default::default()
         };
+        hosted_ring_policies(&settings)
+    }
+
+    /// The classic registry of the settings' main policy beside one whose
+    /// engine decides under the document the same settings mean, checked
+    /// as the gateway's start checks it: over the gateway's own table of
+    /// stages, which says that the gateway lends its ring
+    /// (`RouterConfig::stage_table`).
+    fn hosted_ring_policies(
+        settings: &crate::config::RouterConfig,
+    ) -> (PolicyRegistry, PolicyRegistry) {
         let engine = PolicyRegistry::for_engine(
             settings.policy.clone(),
             settings.routing_key_override.clone(),
         );
         let document = settings.policy_document().expect("the settings' document");
-        let spec = AppliedSpec::validate(&document).expect("a valid document");
-        engine_on(&engine, spec);
-        (PolicyRegistry::new(settings.policy), engine)
+        let stages = settings.stage_table(None);
+        let spec = settings.hosted_policy(&document, &stages);
+        engine_on(
+            &engine,
+            spec.expect("the gateway's check takes the document"),
+        );
+        (PolicyRegistry::new(settings.policy.clone()), engine)
     }
 
     /// A request the `prefix_hash` policy places by a ring: its name, its
@@ -9329,6 +10184,162 @@ pub(crate) mod tests {
             // The model's ring was read from the registry's kept rings: no
             // classic policy object was made for it, and none was asked.
             assert_eq!(engine.classic_made_or_asked(), 0);
+        }
+    }
+
+    /// Under the engine a prefix ring of fewer tokens than one cache block
+    /// places a prompt where the classic policy's ring does. The settings'
+    /// document names the block size such a ring counts in, so the check
+    /// takes it and the gateway starts. The gateway's ring answers the
+    /// engine by the policy's own recipe: a head of that many tokens, or
+    /// of four characters a token of a text. At 8, 12 and 4 tokens, and
+    /// for each request's retry.
+    #[test]
+    fn the_engine_places_a_prompt_by_a_ring_under_one_block_as_the_classic_ring_does() {
+        let urls: Vec<String> = (0..16).map(|at| format!("http://w{at:02}:8000")).collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        for depth in [8, 12, 4] {
+            let registry = http_registry(&urls);
+            let (classic, engine) = prefix_policies_of(depth, &[]);
+            let mut owners = BTreeMap::new();
+            for (name, tokens, text, headers) in prefix_placed() {
+                let inputs = PlacementInputs {
+                    tokens: tokens.as_deref(),
+                    text: text.as_deref(),
+                    headers: Some(&headers),
+                    ..Default::default()
+                };
+                let owner = pick(&registry, &classic, inputs);
+                let placed = pick(&registry, &engine, inputs);
+                assert_eq!(placed.url(), owner.url(), "{name}, a depth of {depth}");
+                *owners.entry(owner.url().to_owned()).or_insert(0) += 1;
+
+                let tried = vec![owner.base_url().to_string()];
+                let retry = PlacementInputs {
+                    tried: &tried,
+                    ..inputs
+                };
+                let next = pick(&registry, &classic, retry);
+                let placed = pick(&registry, &engine, retry);
+                assert_eq!(
+                    placed.url(),
+                    next.url(),
+                    "{name}, a depth of {depth}, its retry"
+                );
+            }
+            assert!(owners.len() > 3, "the requests spread: {owners:?}");
+        }
+    }
+
+    /// Prompts of token ids that reach past the blocks a request carries:
+    /// of 4,112 to 9,000 tokens, and a twin of each that keeps its first
+    /// 4,104 tokens and differs behind them.
+    fn deep_prompts() -> Vec<Prefixed> {
+        let mut requests = Vec::new();
+        for (len, p) in [4_112u32, 4_200, 8_191, 8_192, 9_000]
+            .into_iter()
+            .zip(0u32..)
+        {
+            let tokens: Vec<u32> = (0..len).map(|i| p * 100_000 + i).collect();
+            let mut twin = tokens.clone();
+            for id in twin.iter_mut().skip(4_104) {
+                *id += 1;
+            }
+            let plain = HeaderMap::new;
+            requests.push((format!("{len} tokens"), Some(tokens), None, plain()));
+            requests.push((format!("a twin of {len} tokens"), Some(twin), None, plain()));
+        }
+        requests
+    }
+
+    /// Under the engine a prefix ring of any depth places a request where
+    /// the classic ring does, beside any block size. The gateway lends the
+    /// engine its ring, which reads a prompt's head in tokens and no
+    /// block, and its table of stages says so
+    /// (`RouterConfig::stage_table`): the settings and the gateway's
+    /// check hold the ring to no block size. A ring of 4,112 tokens, more
+    /// blocks of 16 than a request carries. A ring of 256 tokens over a
+    /// boundary of 8 tokens, under one block, and over one of 8,192, past
+    /// those blocks. A main ring in a pair gateway whose sides run
+    /// `cache_aware`: of 256 tokens beside blocks of 512, which it holds
+    /// none of, and of 100, which it ends on no whole one of, and of 8
+    /// tokens beside blocks of 16. Each request's retry too. The stock
+    /// check, a controller's, refuses every document but the one beside
+    /// blocks of 100, whose key it ends at 200 tokens.
+    #[test]
+    fn the_engine_places_by_a_ring_of_any_depth_as_the_classic_ring_does() {
+        use crate::config::{RouterConfig, RoutingMode};
+
+        let urls: Vec<String> = (0..16).map(|at| format!("http://w{at:02}:8000")).collect();
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let ring =
+            |prefix_token_count: usize, cache_boundaries: &[usize]| PolicyConfig::PrefixHash {
+                prefix_token_count,
+                load_factor: 1.25,
+                balance_abs_threshold: 10,
+                cache_boundaries: cache_boundaries.to_vec(),
+            };
+        let alone = |policy: PolicyConfig| RouterConfig {
+            policy,
+            ..Default::default()
+        };
+        let beside = |depth: usize, blocks: usize| {
+            let mut sides = cache_aware_policy();
+            if let PolicyConfig::CacheAware { block_size, .. } = &mut sides {
+                *block_size = blocks;
+            }
+            RouterConfig {
+                mode: RoutingMode::PrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: Some(sides.clone()),
+                    decode_policy: Some(sides),
+                },
+                ..alone(ring(depth, &[]))
+            }
+        };
+        let rows = [
+            ("a ring of 4,112 tokens", alone(ring(4112, &[])), true),
+            ("a boundary of 8 tokens", alone(ring(256, &[8])), true),
+            (
+                "a boundary of 8,192 tokens",
+                alone(ring(256, &[8192])),
+                true,
+            ),
+            ("256 tokens beside blocks of 512", beside(256, 512), true),
+            ("256 tokens beside blocks of 100", beside(256, 100), false),
+            ("8 tokens beside blocks of 16", beside(8, 16), true),
+        ];
+        for (row, settings, stock_refuses) in rows {
+            let document = settings.policy_document().expect("the settings' document");
+            let stock = AppliedSpec::validate(&document);
+            assert_eq!(stock.is_err(), stock_refuses, "{row}: the stock check");
+            let registry = http_registry(&urls);
+            let (classic, engine) = hosted_ring_policies(&settings);
+            let mut owners = BTreeMap::new();
+            for (name, tokens, text, headers) in prefix_placed().into_iter().chain(deep_prompts()) {
+                let inputs = PlacementInputs {
+                    tokens: tokens.as_deref(),
+                    text: text.as_deref(),
+                    headers: Some(&headers),
+                    ..Default::default()
+                };
+                let owner = pick(&registry, &classic, inputs);
+                let placed = pick(&registry, &engine, inputs);
+                assert_eq!(placed.url(), owner.url(), "{row}: {name}");
+                *owners.entry(owner.url().to_owned()).or_insert(0) += 1;
+
+                let tried = vec![owner.base_url().to_string()];
+                let retry = PlacementInputs {
+                    tried: &tried,
+                    ..inputs
+                };
+                let next = pick(&registry, &classic, retry);
+                let placed = pick(&registry, &engine, retry);
+                assert_eq!(placed.url(), next.url(), "{row}: {name}, its retry");
+            }
+            assert!(owners.len() > 3, "{row}: the requests spread: {owners:?}");
+            assert_eq!(engine.classic_made_or_asked(), 0, "{row}");
         }
     }
 
@@ -9490,17 +10501,49 @@ pub(crate) mod tests {
     /// starts at.
     #[test]
     fn the_engine_places_a_pair_where_the_classic_prefix_ring_does() {
-        use crate::{
-            config::{RouterConfig, RoutingMode},
-            policies::PolicyFactory,
-        };
-
         let prefix = PolicyConfig::PrefixHash {
             prefix_token_count: 256,
             load_factor: 1.25,
             balance_abs_threshold: 10,
             cache_boundaries: vec![64, 256],
         };
+        pairs_go_where_the_classic_rings_send_them(prefix.clone(), &prefix);
+    }
+
+    /// The same pairs beside a main policy of `cache_aware` over another
+    /// block size: blocks of 512 tokens, which the sides' depth of 256
+    /// holds none of, and blocks of 100, which it ends on no whole one of.
+    /// The gateway lends a pair's decision its ring, which reads no block,
+    /// so the settings bind the pair beside either size and each pair goes
+    /// where the classic policies send it.
+    #[test]
+    fn the_engine_places_a_pair_by_its_rings_beside_any_block_size() {
+        let prefix = PolicyConfig::PrefixHash {
+            prefix_token_count: 256,
+            load_factor: 1.25,
+            balance_abs_threshold: 10,
+            cache_boundaries: vec![],
+        };
+        for blocks in [512, 100] {
+            let mut main = cache_aware_policy();
+            if let PolicyConfig::CacheAware { block_size, .. } = &mut main {
+                *block_size = blocks;
+            }
+            pairs_go_where_the_classic_rings_send_them(main, &prefix);
+        }
+    }
+
+    /// A pair gateway of one router whose two sides run `prefix`, a
+    /// `prefix_hash` policy, under the main policy `main`: the engine
+    /// places each pair where the two classic policies place its sides,
+    /// under the document the settings mean, checked as the gateway's
+    /// start checks it.
+    fn pairs_go_where_the_classic_rings_send_them(main: PolicyConfig, prefix: &PolicyConfig) {
+        use crate::{
+            config::{RouterConfig, RoutingMode},
+            policies::PolicyFactory,
+        };
+
         let settings = RouterConfig {
             mode: RoutingMode::PrefillDecode {
                 prefill_urls: vec![],
@@ -9508,7 +10551,7 @@ pub(crate) mod tests {
                 prefill_policy: Some(prefix.clone()),
                 decode_policy: Some(prefix.clone()),
             },
-            policy: prefix.clone(),
+            policy: main,
             ..Default::default()
         };
         let fleet: Vec<(String, WorkerType)> = (0..8)
@@ -9524,16 +10567,9 @@ pub(crate) mod tests {
             .map(|(url, role)| (url.as_str(), *role, Some("NixlConnector")))
             .collect();
         let registry = pd_registry(&listed);
-        let classic = PolicyRegistry::new(prefix.clone());
-        classic.set_prefill_policy(PolicyFactory::create_from_config(&prefix));
-        classic.set_decode_policy(PolicyFactory::create_from_config(&prefix));
-        let engine = PolicyRegistry::for_engine(
-            settings.policy.clone(),
-            settings.routing_key_override.clone(),
-        );
-        let document = settings.policy_document().expect("the settings' document");
-        let spec = AppliedSpec::validate(&document).expect("a valid document");
-        engine_on(&engine, spec);
+        let (classic, engine) = hosted_ring_policies(&settings);
+        classic.set_prefill_policy(PolicyFactory::create_from_config(prefix));
+        classic.set_decode_policy(PolicyFactory::create_from_config(prefix));
         let placed = |policies: &PolicyRegistry, inputs: PlacementInputs<'_>| {
             let pairs = pairs_of(&registry, policies);
             let pair = select_pair(
@@ -9545,6 +10581,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             );
             let pair = pair.expect("a pair is open");
             (pair.prefill.url().to_owned(), pair.decode.url().to_owned())
@@ -9564,6 +10601,66 @@ pub(crate) mod tests {
         assert!(sides.len() > 8, "the pairs spread: {sides:?}");
         assert!(registry.get_routing_snapshot(MODEL).hash_ring_is_filled());
         assert_eq!(engine.classic_made_or_asked(), 0);
+    }
+
+    /// An encode request's ring is its generation's own. The request holds
+    /// the generation its lists are read from, and its maker lends the
+    /// engine that generation's ring, the same object, though the registry
+    /// holds another generation by now: the maker reads the registry no
+    /// second time.
+    #[test]
+    fn an_encode_requests_ring_is_the_one_of_the_generation_it_holds() {
+        let registry = one_pair();
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        // The encode side places by the ring, so the document reads one.
+        let document = PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin");
+        let mut document = document.expect("the three sides' presets");
+        document.generation = 1;
+        let spec = AppliedSpec::validate(&document);
+        engine_on(&policies, spec.expect("a valid document"));
+        let engine = policies.engine().expect("the engine is on");
+
+        let held = registry.get_routing_snapshot(MODEL);
+        let pairs = pairs_of(&registry, &policies);
+        // The registry moves on: a second prefill registers.
+        let second = pd_worker("grpc://p:2", WorkerType::Prefill, Some("NixlConnector"));
+        let registered = registry.register(Arc::new(second));
+        registered.expect("worker registers");
+        let now = registry.get_routing_snapshot(MODEL);
+
+        let encode = EncodeAsk {
+            generation: &held,
+            columns: held.encode_columns(false, |_| Default::default()),
+            items: EncodeItems::default(),
+            media: MediaCounts::default(),
+            references: References::None,
+        };
+        let lent = with_pair_request(
+            engine,
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing(),
+            Some(encode),
+            |request| {
+                let ring = request.ring.expect("a ring is lent");
+                std::ptr::from_ref(ring).cast::<()>()
+            },
+        );
+        let own = |generation: &ModelWorkerSnapshot| {
+            let ring = policies.hash_ring_of(MODEL, generation);
+            Arc::as_ptr(&ring.expect("the generation's ring")).cast::<()>()
+        };
+        assert_eq!(lent, own(&held), "the ring of the generation held");
+        assert_ne!(own(&held), own(&now), "two generations, two rings");
     }
 
     /// A pair whose two sides read the model's ring by two words is placed
@@ -9665,6 +10762,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 let placed = placed.expect("a pair is open");
                 (
@@ -9921,6 +11019,7 @@ pub(crate) mod tests {
                 None,
                 with_headers(&headers),
                 Stated::nothing,
+                None,
             );
             assert!(pair.is_ok(), "a pair is open");
             assert_eq!(policies.classic_made_or_asked(), 0);
@@ -9995,8 +11094,7 @@ pub(crate) mod tests {
                 settings.routing_key_override.clone(),
             );
             let document = settings.policy_document().expect("the settings' document");
-            let spec = AppliedSpec::validate(&document);
-            engine_on(&policies, spec.expect("a valid document"));
+            lending_engine_on(&policies, &document, &registry);
             assert_eq!(
                 policies.any_policy_needs_request_text(None),
                 reads_text,
@@ -10059,8 +11157,7 @@ pub(crate) mod tests {
                 settings.routing_key_override.clone(),
             );
             let document = settings.policy_document().expect("the settings' document");
-            let spec = AppliedSpec::validate(&document);
-            engine_on(&policies, spec.expect("a valid document"));
+            lending_engine_on(&policies, &document, &registry);
             let went_back = metrics::with_local_recorder(&recorder, || {
                 let first = pick(&registry, &policies, inputs);
                 pick(&registry, &policies, inputs).url() == first.url()
@@ -10155,6 +11252,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 let pair = pair.expect("the engine places the pair");
                 pair.prefill.url().to_owned()
@@ -10247,6 +11345,97 @@ pub(crate) mod tests {
         policies
     }
 
+    /// A gateway takes a spec that states a sessions rule beside a match on
+    /// a fact of the request: its table of stages says the word of the
+    /// placing calls, whose sum opens the rule (`RouterConfig::hosted_stages`).
+    /// The spec goes the start's own way: the builder reads the file, the
+    /// document in force is the supplied one, and the gateway's check takes
+    /// it over its stock table. The placement then pins a keyed request
+    /// under the binding that takes it. A session's long prompts go under
+    /// the first binding and its short ones under the second, to one
+    /// worker: the bindings of a model share a key's pin. A request that
+    /// carries no key takes the list's turns under either binding, and the
+    /// session's pin stands behind them.
+    #[test]
+    fn a_gateway_takes_a_sessions_rule_beside_a_match_and_pins_a_keyed_request() {
+        use crate::config::RouterConfig;
+
+        fn sent(
+            registry: &WorkerRegistry,
+            policies: &PolicyRegistry,
+            tokens: &[u32],
+            headers: &HeaderMap,
+        ) -> String {
+            let inputs = PlacementInputs {
+                tokens: Some(tokens),
+                headers: Some(headers),
+                ..Default::default()
+            };
+            let placed = answered(registry, policies, inputs);
+            let url = placed.worker().url().to_owned();
+            // Sent and ended, as a route does: the guard is the send, and
+            // its drop the end.
+            drop(placed.into_guard(None));
+            url
+        }
+
+        let text = "apiVersion: smg.policy/v1\n\
+                    view:\n  headers: [x-talk]\n\
+                    profiles:\n  turns:\n    filter: [healthy]\n    pick: round-robin\n\
+                    bindings:\n\
+                    - match: {model: \"*\", prompt_tokens: {min: 8}}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n\
+                    - match: {model: \"*\"}\n  profile: turns\n  sessions: {sticky_header: x-talk}\n";
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("routing.yaml");
+        let path = path.to_str().expect("a UTF-8 path");
+        std::fs::write(path, text).expect("the document is written");
+        let config = RouterConfig::builder()
+            .regular_mode(vec!["http://h:1".to_string()])
+            .grand_central(true)
+            .maybe_policy_spec_path(Some(path))
+            .build()
+            .expect("the builder takes the supplied spec");
+        let in_force = config
+            .policy_document_in_force()
+            .expect("a document in force");
+        assert_eq!(in_force.bindings.len(), 2, "the supplied document");
+        assert!(in_force
+            .bindings
+            .iter()
+            .all(|binding| binding.sessions.is_some()));
+        let spec = config
+            .hosted_policy(&in_force, &config.stage_table(None))
+            .expect("the gateway's check takes a rule beside a match");
+        let policies = PolicyRegistry::of_config(&config);
+        assert!(policies.runs_supplied_document());
+        engine_on(&policies, spec);
+
+        let registry = http_registry(&["http://h:1", "http://h:2", "http://h:3", "http://h:4"]);
+        let mut session = HeaderMap::new();
+        session.insert("x-talk", "s-1".parse().expect("a header value"));
+        let plain = HeaderMap::new();
+        let (long, short): (Vec<u32>, Vec<u32>) = ((0..300).collect(), (0..4).collect());
+
+        let owner = sent(&registry, &policies, &long, &session);
+        for turn in 0..8 {
+            let again = sent(&registry, &policies, &long, &session);
+            assert_eq!(again, owner, "turn {turn} of the session's long prompts");
+        }
+        for turn in 0..4 {
+            let again = sent(&registry, &policies, &short, &session);
+            assert_eq!(again, owner, "turn {turn} of the session's short prompts");
+        }
+        let turns = |tokens: &[u32]| -> std::collections::BTreeSet<String> {
+            (0..8)
+                .map(|_| sent(&registry, &policies, tokens, &plain))
+                .collect()
+        };
+        let (of_long, of_short) = (turns(&long), turns(&short));
+        assert!(of_long.len() > 1, "{of_long:?}");
+        assert!(of_short.len() > 1, "{of_short:?}");
+        assert_eq!(sent(&registry, &policies, &long, &session), owner);
+    }
+
     /// A traced single request Grand Central placed records one row, as
     /// a classic selection does (`PolicyRegistry::select_worker_for_model`,
     /// `model_gateway/src/policies/registry.rs:711-716`): the pool's list as
@@ -10286,7 +11475,7 @@ pub(crate) mod tests {
                 let pool = RoutingPool::HttpRegular;
                 let stated = Stated::nothing;
                 let none = select_single(&registry, &policies, MODEL, pool, None, refused, stated);
-                assert!(none.is_none(), "the request's rule takes no worker");
+                assert!(none.is_err(), "the request's rule takes no worker");
                 (picked, traced_rows(), cache_trace::captured_selections())
             })
             .await;
@@ -10306,6 +11495,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// `stock` with the two profiles it names `prefill` and `decode` under
+    /// the names `first` and `second`, and each binding's word for a side
+    /// turned to the new name. Its other profiles stand as they are.
+    fn with_sides_renamed(stock: &PolicySpec) -> PolicySpec {
+        let mut renamed = stock.clone();
+        for (side, name) in [("prefill", "first"), ("decode", "second")] {
+            let profile = renamed.profiles.remove(side).expect("the side's profile");
+            renamed.profiles.insert(name.to_owned(), profile);
+            for binding in &mut renamed.bindings {
+                if let Some(of_side) = binding.profiles.get_mut(side) {
+                    name.clone_into(of_side);
+                }
+            }
+        }
+        renamed
+    }
+
     /// A traced pair Grand Central placed records the two rows a
     /// classic pair's selections write, the prefill's and then the decode's
     /// (`PolicyRegistry::select_worker_for_model`,
@@ -10318,12 +11524,14 @@ pub(crate) mod tests {
     /// mean, whose two profiles are named for their sides: each row is
     /// under the name the settings give its side's policy, as classic's.
     /// Under profiles with names of their own, each row is under its
-    /// profile's name. In a gateway that was supplied its document, the
+    /// profile's label, which is its name unless the profile is a labelled
+    /// model's. In a gateway that was supplied its document, the
     /// same profiles named for their sides stand under their own labels:
     /// the settings name nothing that runs. Under a supplied document that
-    /// picks the decode behind its prefill the record holds the prefill's
-    /// row alone, because that decode may be decided again after the record
-    /// is written.
+    /// picks the decode behind its prefill the record of such a pair, which
+    /// names no worker, holds the prefill's row alone, because that decode
+    /// may be decided again after the record is written. A decode the
+    /// engine booked with its prefill has its row under that document too.
     #[tokio::test]
     async fn a_traced_pair_of_the_engine_records_both_picks_each_under_its_sides_policy() {
         use crate::{
@@ -10351,16 +11559,7 @@ pub(crate) mod tests {
             policies
         };
         let stock = settings.policy_document().expect("the settings' document");
-        let mut renamed = stock.clone();
-        for (side, name) in [("prefill", "first"), ("decode", "second")] {
-            let profile = renamed.profiles.remove(side).expect("the side's profile");
-            renamed.profiles.insert(name.to_owned(), profile);
-            for binding in &mut renamed.bindings {
-                if let Some(of_side) = binding.profiles.get_mut(side) {
-                    name.clone_into(of_side);
-                }
-            }
-        }
+        let renamed = with_sides_renamed(&stock);
         let mut later = stock.clone();
         later.plans.pd_pair.decode = DecodePick::AfterPrefill;
         let (prefill, decode) = ("grpc://p:1", "grpc://d:1");
@@ -10404,6 +11603,158 @@ pub(crate) mod tests {
         }
     }
 
+    /// The selection metric's lines as a recorder renders them: the count
+    /// under each worker type with its policy label. A line's labels are
+    /// read between its commas, each by its whole name, and a value between
+    /// its quotes: no value of these cases holds a comma or a quote.
+    fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
+        let mut counted = BTreeMap::new();
+        for line in rendered.lines() {
+            let Some(sample) = line.strip_prefix("smg_worker_selection_total{") else {
+                continue;
+            };
+            let (labels, count) = sample.rsplit_once("} ").expect("a sample's value");
+            let labelled = |name: &str| {
+                let value = labels.split(',').find_map(|label| {
+                    let (key, value) = label.split_once('=')?;
+                    (key == name).then(|| value.trim_matches('"').to_owned())
+                });
+                value.expect("the label")
+            };
+            let under = (labelled("worker_type"), labelled("policy"));
+            let count: u64 = count.parse().expect("a count");
+            *counted.entry(under).or_insert(0) += count;
+        }
+        counted
+    }
+
+    /// A placed pair's two selections are counted under the names of its two
+    /// rows, each side's under its own, on both roads and traced or not. The
+    /// settings name the prefill side's policy `random` and the decode
+    /// side's `round_robin`. Each registry is the one a gateway's start
+    /// makes of them (`PolicyRegistry::of_config`), with the option off for
+    /// the classic pair and on for the engine's.
+    ///
+    /// Each cell places the pair twice, untraced and then traced. It reads
+    /// what each placement added to the counter, one under each line, and
+    /// the traced request's rows.
+    ///
+    /// A classic pair is counted under its two policies' names, and its
+    /// rows are under them. Grand Central under the document those settings
+    /// mean, whose two profiles are named for their sides, counts each side
+    /// under the name the settings give that side's policy, as its row
+    /// reads: the lines a classic pair counts. In a gateway that was
+    /// supplied that document, the profiles named for their sides stand
+    /// under their own labels in the rows and in the counter.
+    ///
+    /// Two cells hand a gateway that was supplied no document a copy of the
+    /// settings' document turned by hand: the settings write neither. Under
+    /// the copy whose profiles have names of their own, each side is counted
+    /// under its profile's name. Under the copy that picks the decode behind
+    /// its prefill, the decode has no row, and it is counted under the name
+    /// the settings give its side's policy all the same. That cell stops at
+    /// the pair's first decision: it asks no decode again.
+    #[tokio::test]
+    async fn a_placed_pair_is_counted_under_each_sides_row_name() {
+        use crate::{
+            config::{RouterConfig, RoutingMode},
+            policies::Side as PairSide,
+        };
+
+        let settings = RouterConfig {
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: Vec::new(),
+                decode_urls: Vec::new(),
+                prefill_policy: Some(PolicyConfig::Random),
+                decode_policy: Some(PolicyConfig::RoundRobin),
+            },
+            ..Default::default()
+        };
+        // The registry a gateway's start makes of these settings, with the
+        // option on or off and a document supplied or not, its sides named
+        // as its routers name them at their build.
+        let gateway = |grand_central: bool, supplied: Option<&PolicySpec>| {
+            let config = RouterConfig {
+                grand_central,
+                policy_spec: supplied.cloned(),
+                ..settings.clone()
+            };
+            let (main, mode) = (&config.policy, &config.mode);
+            let policies = PolicyRegistry::of_config(&config);
+            policies.set_side_policy(PairSide::Prefill, mode.get_prefill_policy(main));
+            policies.set_side_policy(PairSide::Decode, mode.get_decode_policy(main));
+            assert_eq!(policies.keeps_classic_policies(), !grand_central);
+            assert_eq!(policies.runs_supplied_document(), supplied.is_some());
+            policies
+        };
+        let stock = settings.policy_document().expect("the settings' document");
+        let renamed = with_sides_renamed(&stock);
+        let mut later = stock.clone();
+        later.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        let (prefill, decode) = ("grpc://p:1", "grpc://d:1");
+        let as_classic = ["random", "round_robin"];
+        let (classic, of_settings) = (gateway(false, None), || gateway(true, None));
+        let supplied = gateway(true, Some(&stock));
+        // A cell: the document its engine runs, none for the classic pair,
+        // its registry, the names of its two lines and the count of rows
+        // its traced request writes.
+        let cells = [
+            (None, classic, as_classic, 2),
+            (Some(&stock), of_settings(), as_classic, 2),
+            (Some(&renamed), of_settings(), ["first", "second"], 2),
+            (Some(&stock), supplied, ["prefill", "decode"], 2),
+            (Some(&later), of_settings(), as_classic, 1),
+        ];
+        // One recorder for every cell, and what the counter gained since
+        // its last read.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let mut counted = BTreeMap::new();
+        let mut gained = || {
+            let now = selections_by_side(&handle.render());
+            let since = |(line, count): (&(String, String), &u64)| {
+                let before = counted.get(line).copied().unwrap_or(0);
+                (*count != before).then(|| (line.clone(), count - before))
+            };
+            let fresh: BTreeMap<_, _> = now.iter().filter_map(since).collect();
+            counted = now;
+            fresh
+        };
+        for (document, policies, names, written) in cells {
+            let origin = document.map_or("policy", |_| "engine");
+            let cell = format!("{origin}, {written} rows: {names:?}");
+            let registry = one_pair();
+            if let Some(document) = document {
+                let spec = AppliedSpec::validate(document);
+                engine_on(&policies, spec.expect("a valid document"));
+            }
+            let place = || {
+                let placed = || pair_from(&registry, &policies);
+                let pair = metrics::with_local_recorder(&recorder, placed);
+                let pair = pair.expect("the pair is placed");
+                assert_eq!((pair.prefill.url(), pair.decode.url()), (prefill, decode));
+            };
+            // One under each line a placement, untraced and traced.
+            let line = |side: &str, name: &str| ((side.to_owned(), name.to_owned()), 1);
+            let lines = [line("prefill", names[0]), line("decode", names[1])];
+            let lines = BTreeMap::from(lines);
+            place();
+            assert_eq!(gained(), lines, "{cell}, untraced");
+            let rows = cache_trace::scope(true, async {
+                place();
+                traced_rows()
+            })
+            .await;
+            assert_eq!(gained(), lines, "{cell}, traced");
+            let row = |name: &str, worker: &str| -> TracedRow {
+                let (worker, origin) = (worker.to_owned(), origin.to_owned());
+                (name.to_owned(), origin, worker.clone(), vec![worker])
+            };
+            let stated = [row(names[0], prefill), row(names[1], decode)];
+            assert_eq!(rows, stated[..written], "{cell}");
+        }
+    }
+
     /// A traced pair Grand Central did not place records one row, with
     /// no worker, where its refusal is judged from the pools: the pool of
     /// the side judged to have nobody the request may use. A decline that
@@ -10438,7 +11789,7 @@ pub(crate) mod tests {
                 let pairs = pairs_of(&registry, &policies);
                 let stated = Stated::nothing;
                 let placed = select_pair(
-                    &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+                    &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
                 );
                 placed.err().expect("the engine places no pair").role
             };
@@ -10492,7 +11843,7 @@ pub(crate) mod tests {
                 let pairs = pairs_of(&registry, &policies);
                 let stated = Stated::nothing;
                 let placed = select_pair(
-                    &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+                    &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
                 );
                 let failure = placed.err().expect("the number reaches nobody on a side");
                 (failure, traced_rows())
@@ -10513,6 +11864,32 @@ pub(crate) mod tests {
                 "number {number}"
             );
         }
+    }
+
+    /// A traced pair whose decision the engine refuses keeps its one row,
+    /// with no worker, though no pool is judged for its answer: the row of
+    /// the side the fleet's state names, as for a refusal the pools judge,
+    /// and the decodes' where both sides stand open. Without it the record
+    /// of a decision that failed named no candidate at all, where a single
+    /// request's names its pool.
+    #[tokio::test]
+    async fn a_traced_pair_whose_decision_the_engine_refuses_keeps_its_row() {
+        let registry = one_pair();
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        Refusing::Faulted.pair_on(&policies);
+        let (failure, rows) = cache_trace::scope(true, async {
+            let placed = pair_from(&registry, &policies);
+            let failure = placed.err().expect("a refused decision places no pair");
+            (failure, traced_rows())
+        })
+        .await;
+        assert_eq!(failure.role, WorkerRole::Single);
+        assert!(
+            matches!(failure.verdict, PlacementFailure::DecisionFailed(_)),
+            "{:?}",
+            failure.verdict
+        );
+        assert_eq!(rows, [by_engine("round_robin", "", &["grpc://d:1"])]);
     }
 
     // ---- a pair under Grand Central ----------------------------------------------------------
@@ -10539,7 +11916,44 @@ pub(crate) mod tests {
         hearing_pairs(policies, false, true)
     }
 
+    /// [`hearing_pair_sides_on`] where the document picks a pair's decode
+    /// behind its prefill: a decode asked again there may move.
+    pub(crate) fn hearing_later_pair_sides_on(policies: &PolicyRegistry) -> Heard {
+        hearing_pairs(policies, true, true)
+    }
+
+    /// One pair a hearing engine placed, for a case of another module. Its
+    /// stage names the side at each end. Answers what the stage hears and the
+    /// pair's two answers, neither sent yet.
+    pub(crate) fn heard_pair() -> (Heard, PlacedPair) {
+        let registry = one_pair();
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let heard = hearing_pair_sides_on(&policies);
+        let pair = pair_from(&registry, &policies).expect("the engine places the pair");
+        (heard, pair)
+    }
+
     fn hearing_pairs(policies: &PolicyRegistry, later: bool, sides: bool) -> Heard {
+        let document = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = document.expect("the pair presets");
+        if later {
+            document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        }
+        hearing_under(policies, document, sides)
+    }
+
+    /// [`hearing_pairs_on`] under an encode gateway's stock document for
+    /// round robin, its decode side ranked by [`Hears`] and picked as the
+    /// best: the stage hears the pair of a request with an item, and of
+    /// one with none.
+    pub(crate) fn hearing_encode_on(policies: &PolicyRegistry) -> Heard {
+        let document = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+        hearing_under(policies, document.expect("the three sides' presets"), false)
+    }
+
+    /// Hands `policies` an engine under `document` with [`Hears`] ranking
+    /// its decode side, and what that stage heard.
+    fn hearing_under(policies: &PolicyRegistry, mut document: PolicySpec, sides: bool) -> Heard {
         let heard = Heard::default();
         let kept = Arc::clone(&heard);
         let mut stages = StageRegistry::builtin();
@@ -10550,16 +11964,11 @@ pub(crate) mod tests {
         stages
             .scorer("hears", move || Box::new(hears()))
             .expect("a free name");
-        let document = PolicySpec::pair_presets("round_robin", "round_robin");
-        let mut document = document.expect("the pair presets");
         document.generation = 1;
         let decode = document.profiles.get_mut("decode");
         let decode = decode.expect("the decode side's profile");
         decode.score = vec!["hears".into()];
         decode.pick = "best".into();
-        if later {
-            document.plans.pd_pair.decode = DecodePick::AfterPrefill;
-        }
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         engine_on(policies, spec.expect("the stages hold the scorer"));
         heard
@@ -10572,13 +11981,9 @@ pub(crate) mod tests {
         let document = PolicySpec::pair_presets("round_robin", "round_robin");
         let mut document = document.expect("the pair presets");
         document.generation = 1;
-        document.bindings[0].routing_key = Some(RoutingKeySpec {
-            sources: vec![KeySourceSpec {
-                rid: true,
-                ..KeySourceSpec::default()
-            }],
-            strip_lineage: false,
-        });
+        let mut source = KeySourceSpec::default();
+        source.rid = true;
+        document.bindings[0].routing_key = Some(RoutingKeySpec::of(vec![source]));
         let spec = AppliedSpec::validate(&document);
         engine_on(policies, spec.expect("a valid document"));
     }
@@ -10629,6 +12034,57 @@ pub(crate) mod tests {
         assert_eq!(workers.map(|worker| worker.load()), [0, 0]);
     }
 
+    /// Hands `policies` an engine under the stock pair document as it
+    /// stands: none of its stages takes a word of a lease.
+    fn stock_pairs_on(policies: &PolicyRegistry) {
+        let document = PolicySpec::pair_presets("round_robin", "round_robin");
+        let mut document = document.expect("the pair presets");
+        document.generation = 1;
+        let spec = AppliedSpec::validate(&document);
+        engine_on(policies, spec.expect("a valid document"));
+    }
+
+    /// A pair the engine placed under a document that takes no word of a
+    /// lease holds none, and the gateway keeps no side of it. Where the
+    /// engine names no routing value and the request stated nothing, each
+    /// worker's answer is a classic pick's, and each guard counts its
+    /// worker as a classic pair's does. What the request stated is kept by
+    /// the decode's answer alone, with no side, for the retry that states
+    /// it again. Before, every pair held a lease and each answer a side.
+    #[test]
+    fn a_pair_the_engine_is_owed_nothing_of_keeps_no_side() {
+        let registry = one_pair();
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        stock_pairs_on(&policies);
+        let pair = pair_from(&registry, &policies).expect("the engine places the pair");
+        assert_eq!(
+            (pair.prefill.url(), pair.decode.url()),
+            ("grpc://p:1", "grpc://d:1")
+        );
+        assert!(!pair.prefill.owed_behind_prefill() && !pair.decode.owed_behind_prefill());
+        let prefill = pair.prefill.guard(Some("the route's own key"));
+        let ahead = pair.decode.ahead(Some("the route's own key"));
+        let decode = pair.decode.sent(ahead);
+        assert_eq!((pair.prefill.load(), pair.decode.load()), (1, 1));
+        drop((prefill, decode));
+        assert_eq!((pair.prefill.load(), pair.decode.load()), (0, 0));
+
+        let limit = || Stated::of_limit(Some(64));
+        let pairs = pairs_of(&registry, &policies);
+        let inputs = PlacementInputs::default();
+        let stated = select_pair(
+            &registry, &policies, MODEL, &pairs, None, None, inputs, limit, None,
+        );
+        let stated = stated.expect("the engine places the pair");
+        assert!(!stated.prefill.owed_behind_prefill(), "asked nothing again");
+        assert_eq!(stated.decode.stated(), limit());
+        assert!(
+            stated.decode.owed_behind_prefill(),
+            "what the request stated"
+        );
+        assert!(!stated.decode.keeps_side(), "and no side of the pair");
+    }
+
     /// A pair of the engine that no guard was made from gives each side up
     /// where that side's answer is dropped. A decode's guard made ahead and
     /// dropped unsent says nothing of its own: the decode's answer still
@@ -10656,30 +12112,30 @@ pub(crate) mod tests {
     /// A pair's decision the engine refuses is written at `warn` as a
     /// single request's is, with the model and the engine's reason, and the
     /// pair placement answers no pair. The stage that fails here ranks the
-    /// decode side.
+    /// decode side. The failure is no side's and no pool's: the 500 of a
+    /// decision the engine refused, where the decode's role read as
+    /// unavailable on a fleet with nobody down. The gateway's own pair
+    /// selection has no like case: it has no engine to refuse.
     #[test]
     fn a_pairs_decision_the_engine_refuses_is_written_at_warn() {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
         let registry = one_pair();
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        let mut stages = StageRegistry::builtin();
-        stages
-            .scorer("faults", || Box::new(Faults))
-            .expect("a free name");
-        let document = PolicySpec::pair_presets("round_robin", "round_robin");
-        let mut document = document.expect("the pair presets");
-        document.generation = 1;
-        let decode = document.profiles.get_mut("decode");
-        let decode = decode.expect("the decode side's profile");
-        decode.score = vec!["faults".into()];
-        decode.pick = "best".into();
-        let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-        engine_on(&policies, spec.expect("the stages hold the scorer"));
+        Refusing::Faulted.pair_on(&policies);
 
-        assert!(
-            pair_from(&registry, &policies).is_err(),
-            "a refused decision places no pair"
+        let failure = pair_from(&registry, &policies)
+            .err()
+            .expect("a refused decision places no pair");
+        assert_eq!(failure.role, WorkerRole::Single);
+        let refusal = match failure.verdict {
+            PlacementFailure::DecisionFailed(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refusal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            DECISION_FAILED_CODE
         );
         let lines = lines.lock().unwrap();
         let refused: Vec<_> = lines
@@ -10749,6 +12205,7 @@ pub(crate) mod tests {
             connection: grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         };
         let refuses_one = |worker: &dyn Worker| worker.url() != "grpc://d:2";
         let placed_over = |wire: Option<WireConstraint>, rule: Option<CandidateFilter<'_>>| {
@@ -10767,6 +12224,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 let pair = pair.expect("a pair the request may use");
                 seen.insert((pair.prefill.url().to_owned(), pair.decode.url().to_owned()));
@@ -10842,6 +12300,7 @@ pub(crate) mod tests {
                 limit,
                 inputs,
                 Stated::nothing,
+                None,
             )
         };
         let placed = pick(None).ok().map(|pair| pair.decode.url().to_owned());
@@ -10905,10 +12364,9 @@ pub(crate) mod tests {
         // and its engine decides under that word.
         let shedding = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let mut sheds = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
-        sheds.bindings[0].overload = Some(OverloadSpec {
-            shed_when_all_vetoed: true,
-            ..OverloadSpec::default()
-        });
+        let mut overload = OverloadSpec::default();
+        overload.shed_when_all_vetoed = true;
+        sheds.bindings[0].overload = Some(overload);
         engine_on(
             &shedding,
             AppliedSpec::validate(&sheds).expect("a valid document"),
@@ -10933,6 +12391,7 @@ pub(crate) mod tests {
                 limit,
                 inputs,
                 Stated::nothing,
+                None,
             )
         };
         let steered = pick(&policies, "grpc://d:2", None).ok();
@@ -10996,6 +12455,7 @@ pub(crate) mod tests {
             connection: grpc,
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
+            hints: false,
         };
         let taken = ["grpc://pv:0", "grpc://dv:0", "grpc://p:12", "grpc://d:12"];
         let takes = |worker: &dyn Worker| taken.contains(&worker.url());
@@ -11016,6 +12476,7 @@ pub(crate) mod tests {
                     None,
                     inputs,
                     Stated::nothing,
+                    None,
                 );
                 let pair = pair.expect("the pair the rule takes on the wire");
                 seen.insert((pair.prefill.url().to_owned(), pair.decode.url().to_owned()));
@@ -11266,9 +12727,7 @@ pub(crate) mod tests {
     /// body no more by then.
     #[test]
     fn a_pairs_second_ask_reads_the_output_limit_its_first_decision_stated() {
-        let stated = || Stated {
-            max_output_tokens: 64,
-        };
+        let stated = || Stated::of_limit(Some(64));
         let inputs = PlacementInputs::default();
 
         // The decode picked with its prefill: the one decision reads it.
@@ -11277,7 +12736,7 @@ pub(crate) mod tests {
         let heard = hearing_pairs_on(&policies, false);
         let pairs = pairs_of(&registry, &policies);
         let pair = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         drop(pair.expect("the engine places the pair"));
         assert_eq!(
@@ -11297,7 +12756,7 @@ pub(crate) mod tests {
         let said = || heard.lock().expect("the stage heard").clone();
         let pairs = pairs_of(&registry, &policies);
         let pair = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         let pair = pair.expect("the engine places the pair");
         drop(pair.prefill.guard(None));
@@ -11316,9 +12775,7 @@ pub(crate) mod tests {
     /// of a classic pair does.
     #[test]
     fn a_pairs_decode_keeps_what_its_request_stated_through_a_move() {
-        let stated = || Stated {
-            max_output_tokens: 64,
-        };
+        let stated = || Stated::of_limit(Some(64));
         let fleet = || {
             pd_registry(&[
                 ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
@@ -11333,7 +12790,7 @@ pub(crate) mod tests {
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let pairs = pairs_of(&registry, &policies);
         let pair = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         let pair = pair.expect("a classic pair");
         assert_eq!(pair.prefill.stated(), Stated::nothing());
@@ -11345,7 +12802,7 @@ pub(crate) mod tests {
         let _heard = hearing_pairs_on(&policies, true);
         let pairs = pairs_of(&registry, &policies);
         let pair = select_pair(
-            &registry, &policies, MODEL, &pairs, None, None, inputs, stated,
+            &registry, &policies, MODEL, &pairs, None, None, inputs, stated, None,
         );
         let pair = pair.expect("the engine places the pair");
         assert_eq!(pair.prefill.stated(), Stated::nothing());
@@ -11453,4 +12910,120 @@ pub(crate) mod tests {
         assert_eq!(reads.get(), 1, "the one request reads the pair index");
         drop(guard);
     }
+
+    /// A gateway takes a sessions rule on a `pd-pair` binding of a spec that
+    /// matches on a fact of the request, and a pair's later decode finds the
+    /// binding its request names. Here the short prompts' binding states a
+    /// rule, and the long prompts' binding states none. A session's first
+    /// short pair is sent on both sides, and pins its key there. Its next
+    /// one asks its decode again behind the prefill, when the other decode
+    /// holds the fewest requests: the key's pin answers the ask, and the
+    /// decode stands. A long pair of the same header runs under no rule at
+    /// both asks, and its decode moves to the decode that holds the fewest
+    /// requests.
+    #[test]
+    fn a_later_decode_under_a_sessions_rule_beside_a_match_finds_its_requests_binding() {
+        use crate::config::RouterConfig;
+
+        fn inputs_of<'a>(tokens: &'a [u32], headers: &'a HeaderMap) -> PlacementInputs<'a> {
+            PlacementInputs {
+                tokens: Some(tokens),
+                headers: Some(headers),
+                ..Default::default()
+            }
+        }
+
+        let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        document.view.headers = vec!["x-talk".to_owned()];
+        let mut long = document.bindings[0].clone();
+        let sized = serde_json::json!({"min": 8});
+        long.matcher.prompt_tokens = serde_json::from_value(sized).expect("a size's bounds");
+        // The rule states no cap: a session's pairs are in flight together.
+        let rule = r#"{"sticky_header":"x-talk","inflight_cap":65535}"#;
+        document.bindings[0].sessions = Some(serde_json::from_str(rule).expect("a sessions rule"));
+        document.bindings.insert(0, long);
+        let policies = supplied_with(&document, true);
+        let settings = RouterConfig::default();
+        let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+        engine_on(
+            &policies,
+            spec.expect("the gateway's check takes the rule on a pair's binding"),
+        );
+
+        let registry = pd_registry(&[
+            ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+            ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+        ]);
+        let worker = |url: &str| registry.get_by_url(url).expect("registered");
+        let (named, other) = (worker("grpc://d:1"), worker("grpc://d:2"));
+        let mut session = HeaderMap::new();
+        session.insert("x-talk", "s-1".parse().expect("a header value"));
+        let (long, short): (Vec<u32>, Vec<u32>) = ((0..8).collect(), (0..4).collect());
+        let placed = |tokens: &[u32]| {
+            let pairs = pairs_of(&registry, &policies);
+            let pair = select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                None,
+                inputs_of(tokens, &session),
+                Stated::nothing,
+                None,
+            );
+            pair.expect("the engine places the pair")
+        };
+        let again = |tokens: &[u32], pair: &PlacedPair, ahead: WorkerLoadGuard| {
+            let pairs = || pairs_of(&registry, &policies);
+            decode_again(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                inputs_of(tokens, &session),
+                &pair.decode,
+                ahead,
+                false,
+            )
+        };
+
+        // The session's first pair: the second decode holds a request, so
+        // the first is picked at both asks. Each side's send pins the key.
+        other.increment_load();
+        let first = placed(&short);
+        assert_eq!(first.decode.url(), "grpc://d:1");
+        drop(first.prefill.guard(None));
+        let ahead = first.decode.ahead(None);
+        let (moved, guard) = again(&short, &first, ahead);
+        assert!(moved.is_none(), "the session's first decode stands");
+        drop(first.decode.sent(guard));
+        other.decrement_load();
+
+        for (tokens, moves) in [(&short, None), (&long, Some("grpc://d:2"))] {
+            let size = tokens.len();
+            // At the first ask the second decode holds a request. Behind
+            // the prefill the two change places.
+            other.increment_load();
+            let pair = placed(tokens);
+            assert_eq!(pair.decode.url(), "grpc://d:1", "{size} token ids");
+            drop(pair.prefill.guard(None));
+            let ahead = pair.decode.ahead(None);
+            other.decrement_load();
+            named.increment_load();
+            let (moved, guard) = again(tokens, &pair, ahead);
+            let moved_to = moved.as_ref().map(|decode| decode.url().to_owned());
+            assert_eq!(moved_to.as_deref(), moves, "{size} token ids");
+            let decode = moved.as_ref().unwrap_or(&pair.decode);
+            drop(decode.sent(guard));
+            named.decrement_load();
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/holders_by_profile.rs"]
+mod holders_by_profile;

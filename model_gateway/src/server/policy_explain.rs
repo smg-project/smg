@@ -9,9 +9,9 @@
 //! the route reads the body and hands that id on. Where the route stated
 //! none, it stands under the gateway's own id of the request: the one its
 //! response's `x-request-id` header shows. The gateway restates that id on
-//! the request under a policy spec that keeps a sample, and the placement
-//! reads it off the headers its route hands it
-//! (`middleware::request_id`). Of a request that states no id of its own
+//! the request under a policy spec that keeps a sample
+//! (`middleware::request_id`), and the engine reads what stands there as
+//! that id. Of a request that states no id of its own
 //! and whose route hands its placement no headers, no decision is kept. An
 //! id that finds no record is answered 404 with the reason, in the control
 //! plane's error envelope.
@@ -20,6 +20,13 @@
 //! a request forwarded unread that is handed back to the buffered path
 //! behind its pick is placed again, and where its body states an id the
 //! second decision stands under that id.
+//!
+//! Under a controller (`--grand-central-address`) the ring holds the
+//! decisions of this gateway's own engine alone. A request the controller
+//! placed leaves no record here: the controller keeps its sample, and its
+//! own `Explain` call reads it. The 404 of an id that finds no record says
+//! so there, and ends with the name this gateway states to its controller:
+//! the `gateway_id` that call takes beside the request's ID.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -56,6 +63,19 @@ const NOT_KEPT: (&str, &str) = (
     "No decision of that request id is in the ring",
 );
 
+/// [`NOT_KEPT`] on a gateway under a controller (`--grand-central-address`):
+/// the same code, and one sentence more. A request the controller placed
+/// leaves no record in this gateway's ring, and the controller's own
+/// `Explain` call answers for it, asked by the request's ID and the
+/// gateway's. The handler ends the reason with that second ID: the name
+/// this gateway states to its controller.
+const NOT_KEPT_HERE: (&str, &str) = (
+    NOT_KEPT.0,
+    "No decision of that request id is in the ring. This gateway is under a Grand Central \
+     controller (--grand-central-address): the controller's Explain call answers for a \
+     request the controller placed, by its request_id and the gateway_id",
+);
+
 /// The 404 of an id that finds no record, with its code and its reason.
 fn not_found((code, reason): (&str, &str)) -> Response {
     refusal(StatusCode::NOT_FOUND, code, reason.to_string())
@@ -73,8 +93,10 @@ fn addresses(workers: &[Arc<dyn Worker>]) -> HashMap<WorkerId, &str> {
 
 /// `GET /policy/explain/{request_id}`: 200 with the kept decision of the
 /// request the id names, or 404 with one of three reasons ([`OFF`],
-/// [`NO_SAMPLE`], [`NOT_KEPT`]). This handler refuses no id for its form:
-/// an id the path extractor read is looked up as it is given.
+/// [`NO_SAMPLE`], [`NOT_KEPT`]). On a gateway under a controller the third
+/// says one sentence more, which ends with the gateway's stated name
+/// ([`NOT_KEPT_HERE`]). This handler refuses no id for its form: an id the
+/// path extractor read is looked up as it is given.
 ///
 /// The answer is the Grand Central crate's JSON of the record
 /// (`DecisionRecord::json`), under the engine of the policy spec in force.
@@ -98,7 +120,11 @@ pub(super) async fn get(
         return not_found(NO_SAMPLE);
     }
     let Some(record) = engine.explained(request_id.as_bytes()) else {
-        return not_found(NOT_KEPT);
+        let Some(name) = &state.context.stated_name else {
+            return not_found(NOT_KEPT);
+        };
+        let (code, reason) = NOT_KEPT_HERE;
+        return refusal(StatusCode::NOT_FOUND, code, format!("{reason} {name}"));
     };
     let workers = state.context.worker_registry.get_all();
     let addresses = addresses(&workers);
@@ -107,25 +133,5 @@ pub(super) async fn get(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
-
-    /// A worker is found by the id the engine knows it by and written with
-    /// the address a request's success path shows. A registered URL that
-    /// carries a credential is written without it.
-    #[test]
-    fn a_worker_is_written_with_the_address_a_success_path_shows() {
-        let plain = "http://127.0.0.1:8001";
-        let keyed = "http://user:secret@127.0.0.1:8002";
-        let workers = [plain, keyed]
-            .map(|url| -> Arc<dyn Worker> { Arc::new(BasicWorkerBuilder::new(url).build()) });
-        let found = addresses(&workers);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[&worker_id(workers[0].as_ref())], plain);
-        let shown = found[&worker_id(workers[1].as_ref())];
-        assert_eq!(shown, workers[1].redacted_url());
-        assert!(!shown.contains("secret"), "{shown}");
-        assert!(shown.contains("127.0.0.1:8002"), "{shown}");
-    }
-}
+#[path = "../../tests/unit/server/policy_explain/tests.rs"]
+mod tests;

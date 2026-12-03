@@ -156,8 +156,9 @@ pub(crate) mod labels_full {
 /// keeps the handles it has used in a map of its own and a record is a local
 /// lookup plus the atomic update of the value. The label sets are bounded
 /// (static values, the route templates, the capped model labels), and so is
-/// every map. Nothing is kept before the recorder is installed: a handle
-/// from the no-op recorder would be a dead end for the series.
+/// every map. Nothing is kept before the process says that its recorder
+/// is installed, or that it installs none. Ahead of a recorder a handle
+/// is the no-op recorder's, a dead end for the series.
 pub mod handles {
     use std::{
         cell::Cell,
@@ -183,8 +184,10 @@ pub mod handles {
     /// map.
     pub const MAX_KEPT_PER_MAP: usize = MAX_MODEL_LABELS + 1;
 
-    /// The process's Prometheus recorder is installed: records keep their
-    /// handles from here on.
+    /// The process's word that its Prometheus recorder is installed, or that
+    /// it installs none: records keep their handles from here on. Where it
+    /// installs none, a kept handle is the no-op recorder's and writes
+    /// nowhere, as a key built for each record does there.
     pub fn recorder_installed() {
         RECORDER_INSTALLED.store(true, Ordering::Release);
     }

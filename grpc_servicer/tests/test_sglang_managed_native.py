@@ -280,6 +280,9 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
         def __init__(self, *args):
             self.drained = False
 
+        def reserve_cpu_bytes(self, size):
+            raise AssertionError("fake backend has no active requests")
+
         def drain(self):
             self.drained = True
             events.append("drain")
@@ -305,6 +308,7 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
 
     backend = SimpleNamespace(
         encoder=SimpleNamespace(
+            _smg_item_cache_budget_bytes=0,
             preprocessor=SimpleNamespace(max_artifact_bytes=1024),
             model_config=SimpleNamespace(
                 hidden_size=64, hf_config=SimpleNamespace(model_type="qwen3_vl", image_token_id=1)
@@ -320,7 +324,7 @@ async def test_encoder_shutdown_drains_and_exits_on_stuck_active(monkeypatch):
     monkeypatch.setattr(model_artifacts, "encoder_artifact_dirs", lambda args: ("/m", "/t"))
     monkeypatch.setattr(epd_encoder, "launch_runtime", lambda args, max_active: backend)
 
-    async def fake_serve_native(cfg, b):
+    async def fake_serve_native(cfg, b, reserve_cpu):
         signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
         await asyncio.Future()
 
@@ -842,16 +846,3 @@ def test_managed_launcher_launch_wires_bootstrap_and_scheduler_metrics(monkeypat
     assert decode_launcher.scheduler_metrics is metrics_sentinel
     assert calls[0] == ("ranks", 5556, None)
     assert calls[1] == ("metrics", args)
-
-
-def test_encoder_embedding_width_accounts_for_deepstack():
-    """DeepStack multi-layer vision outputs widen per-token staging bytes beyond hidden_size."""
-    import smg_grpc_servicer.sglang.epd_launcher as epd_launcher
-
-    encoder = SimpleNamespace(model_config=SimpleNamespace(hidden_size=4096))
-    plain_cfg = SimpleNamespace(vision_config=SimpleNamespace())
-    deepstack_cfg = SimpleNamespace(
-        vision_config=SimpleNamespace(deepstack_visual_indexes=[8, 16, 24])
-    )
-    assert epd_launcher._encoder_embedding_width(encoder, plain_cfg) == 4096
-    assert epd_launcher._encoder_embedding_width(encoder, deepstack_cfg) == 16384

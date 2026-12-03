@@ -11,10 +11,11 @@ use super::{
 use crate::{
     document::spec::Needs,
     engine::{
+        affinity_feed::Feed,
         decision::{Decision, Target, MAX_TARGETS},
         view::{
-            AffinityFacts, Candidate, Feed, HashKind, Health, Identity, LoadRow, OverloadRegime,
-            Phase, PoolFacts, RequestFacts, Role, SignalSource, WireModes, ZoneCapacity,
+            AffinityFacts, Candidate, HashKind, Health, Identity, LoadRow, OverloadRegime, Phase,
+            PoolFacts, RequestFacts, Role, SignalSource, WireModes, ZoneCapacity,
         },
     },
     plugins::shared::{shown_hashes, shown_size},

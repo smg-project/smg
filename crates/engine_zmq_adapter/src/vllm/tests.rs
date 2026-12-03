@@ -1392,8 +1392,10 @@ fn a_schema_xgrammar_cannot_enforce_is_refused_wherever_xgrammar_is_the_backend(
     // parser with structural tags sends them (one `tag` per tool, the
     // parameters its `json_schema` content): refused under `auto` and a
     // pinned xgrammar, the message naming the keyword and where it
-    // stands in the tag; a pinned guidance takes the tag as it is; a tag
-    // whose schemas xgrammar compiles whole passes, stamped xgrammar.
+    // stands in the tag; a pinned guidance takes a tag by its
+    // `structures` and `triggers`, the one it reads, as it is, keyword
+    // and all; a tag whose schemas xgrammar compiles whole passes,
+    // stamped xgrammar.
     let tag = |parameters: serde_json::Value| {
         let tag = serde_json::json!({"format": {"type": "triggered_tags",
             "triggers": ["<tool_call>"], "tags": [
@@ -1426,7 +1428,15 @@ fn a_schema_xgrammar_cannot_enforce_is_refused_wherever_xgrammar_is_the_backend(
             "{config:?}: {refused}"
         );
     }
-    let params = translate(tag(unique_items), Pinned(StructuredOutputBackend::Guidance))
+    let by_structures = tokenized_req(vllm::SamplingParams {
+        constraint: Some(vllm::sampling_params::Constraint::StructuralTag(
+            serde_json::json!({"structures": [{"begin": "<tool_call>", "schema": unique_items,
+                "end": "</tool_call>"}], "triggers": ["<tool_call>"]})
+            .to_string(),
+        )),
+        ..Default::default()
+    });
+    let params = translate(by_structures, Pinned(StructuredOutputBackend::Guidance))
         .expect("translated")
         .sampling_params
         .and_then(|sp| sp.structured_outputs)
@@ -2431,4 +2441,63 @@ fn a_validation_error_naming_the_prefix_mid_message_is_no_refusal() {
     assert!(!smg_grpc_client::is_constraint_refusal(&status));
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert_eq!(status.message(), "x: Invalid structured outputs: y");
+}
+
+/// A structural tag that is a JSON answer's schema alone reaches an engine
+/// whose backend is pinned to another name than the tags are spelled for as
+/// that schema, its keys in the order written; a call's tag by its
+/// `structures` and `triggers`, the spelling that backend reads, reaches it
+/// as it came.
+#[tokio::test]
+async fn an_answer_tag_reaches_a_pinned_other_backend_as_its_schema() {
+    use engine_zmq_client::protocol::vllm::structured_outputs::StructuredOutputConstraint;
+    use vllm::sampling_params::Constraint;
+
+    use crate::test_support::{
+        answer_tag, pinned_other_backend, structures_call_tag, ANSWER_SCHEMA,
+    };
+
+    let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+    client.set_structured_outputs_support(pinned_other_backend());
+    let (mut input, _output) = engine.split();
+    let mut streams = Vec::new();
+    for (id, tag, schema) in [
+        ("answer", answer_tag(), Some(ANSWER_SCHEMA)),
+        ("call", structures_call_tag(), None),
+    ] {
+        let req = vllm::GenerateRequest {
+            request_id: id.to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: vec![1, 2, 3],
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(8),
+                constraint: Some(Constraint::StructuralTag(tag.clone())),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        streams.push(client.generate_vllm_streams(req).await.expect(id));
+        let EngineInbound::Add(sent) = input.recv().await.unwrap() else {
+            panic!("{id}: expected an add request");
+        };
+        let constraint = sent
+            .sampling_params
+            .and_then(|sp| sp.structured_outputs)
+            .expect("structured outputs")
+            .constraint;
+        // The text, not the value: two JSON objects compare equal whatever
+        // the order of their keys.
+        match (constraint, schema) {
+            (StructuredOutputConstraint::Json(sent), Some(schema)) => {
+                assert_eq!(sent.to_string(), schema, "{id}");
+            }
+            (StructuredOutputConstraint::StructuralTag(sent), None) => assert_eq!(sent, tag),
+            (other, _) => panic!("{id}: the engine got {other:?}"),
+        }
+    }
 }

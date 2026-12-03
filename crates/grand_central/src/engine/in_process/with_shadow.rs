@@ -1,21 +1,33 @@
 //! A single request's decision under a binding that names a shadow profile.
 //!
 //! A binding may name a shadow: a second profile that decides each request
-//! of the binding after the live one. Its decision is counted, by the
-//! binding's position and by how it compares with the live decision
-//! ([`Shadowed::kind`]), and no request is ever sent by it.
+//! of the binding after the live one. Beside a canary it decides only the
+//! requests the canary leaves ([`super::by_canary`]). Its decision is
+//! counted, by the binding's position and by how it compares with the live
+//! decision ([`Shadowed::kind`]), and no request is ever sent by it.
 //!
 //! **The path.** A single request of a binding that names a shadow comes
-//! here for its whole decision ([`decide`]). Its list keeps the document's
-//! word of the binding. So a request of a binding that names no shadow is
-//! decided as it is under any other document, behind one read of that
-//! word.
+//! here for its whole decision ([`decide`]), less one its binding's canary
+//! decides. Its list keeps the document's word of the binding. So a
+//! request of a binding that names no shadow is decided as it is under any
+//! other document, behind one read of that word.
 //!
 //! A shadow profile runs inside the whole decision, over the records the
 //! live decision read and before that decision is returned
 //! ([`records::with_shadow`]). So no request of a binding with a shadow is
 //! answered by one pick of its picker or by its key's rows: each takes the
 //! whole decision.
+//!
+//! **Inside a lent placement map.** A head of the map stands by the live
+//! profile's test of the rows named for it, whatever the profile's sample
+//! ([`single::decide`]). A shadow profile held to another test could be
+//! named another head, and no caller names a shadow rows of its own. So
+//! for a request that reaches a boundary of the map a shadow that reads
+//! the live rows runs only where the engine can tell the two profiles are
+//! held to one test ([`Engine::shadow_held_alike`]). Any other such
+//! shadow is not run, and its decision is counted as skipped. Rows a
+//! request's host named itself came by no such test: a shadow reads
+//! them as its word says.
 //!
 //! **What a shadow leaves untouched.** The answer is the live profile's,
 //! and the one lease issued is that answer's: the stages hear its events
@@ -26,7 +38,7 @@
 //! panic is counted with the engine's faults.
 //!
 //! **The counts.** A shadow decision is counted in the tables of its
-//! document ([`ShadowCounts`](crate::engine::shadow::ShadowCounts)): a
+//! document ([`ShadowCounts`](crate::engine::explain::shadow::ShadowCounts)): a
 //! single request's in one, and each side of a pair's in its own
 //! ([`count`], [`ShadowSide`]). It is counted behind the issue of its
 //! live decision: a pick's lease is issued first, and a live shed, which
@@ -41,7 +53,7 @@
 //!
 //! **A pair.** A pair's binding names its shadows by side. Its first
 //! decision asks them where its entry lends room for what they say
-//! (`pair::side_shadows`), and counts them here.
+//! (`pair::side_shadows::side_shadows`), and counts them here.
 
 use std::{
     sync::{atomic::Ordering, Arc},
@@ -58,9 +70,9 @@ use super::{
 use crate::engine::{
     decision::Decision,
     decision_engine::{DecideOutcome, Request, RequestMaker},
+    explain::shadow::{Shadow, ShadowCount, ShadowSide, Shadowed, ShadowsRead},
     framework::{Engine, ShadowRows},
     records,
-    shadow::{Shadow, ShadowCount, ShadowSide, Shadowed},
     view::{Constraints, RequestFacts},
 };
 
@@ -73,6 +85,10 @@ struct WithShadow<'a> {
     /// rows of the live decision ([`Engine::shadow_for`]), and what the
     /// request lends that profile alone ([`RequestMaker::shadow_ring`]).
     binding: (u32, ShadowRows, records::with_shadow::Lends<'a>),
+    /// Whether the request came with rows its host named for it: the
+    /// engine's lookup then names none, and no head of a lent placement
+    /// map is put to the live profile's test.
+    host_named: bool,
     outcome: &'a mut Shadow,
 }
 
@@ -86,8 +102,28 @@ impl WholeDecision for WithShadow<'_> {
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
+        // Inside a lent placement map a head stands by the live profile's
+        // test of the rows named for it, under any cap. A shadow profile
+        // not known to be held to that test is owed rows named by its
+        // own, which no caller builds: it is not run, and its decision is
+        // counted as skipped. The head is the one the engine's own lookup
+        // named: rows the request's host named came by no such test. One
+        // that shows those rows to a plugin reads them by the same word
+        // and is held to the same: its scope is not opened.
+        let (at, rows, lends) = self.binding;
+        let named = if self.host_named { None } else { facts.named };
+        let head = named.and_then(|named| named.tree);
+        let rows = match rows {
+            ShadowRows::Same | ShadowRows::SameShown
+                if head.is_some_and(|head| head.counted) && !engine.shadow_held_alike(at) =>
+            {
+                ShadowRows::Own
+            }
+            rows => rows,
+        };
+        let binding = (at, rows, lends);
         let (decided, outcome) =
-            records::with_shadow::decide(engine, records, workers, live, facts, cx, self.binding);
+            records::with_shadow::decide(engine, records, workers, live, facts, cx, binding);
         *self.outcome = outcome;
         decided
     }
@@ -136,6 +172,31 @@ impl Loaded<'_, '_> {
             count(self, said, ShadowSide::Single);
         }
     }
+
+    /// The counts of the shadow decisions made under the document this
+    /// value holds ([`InProcess::shadow_counts`]), for a host that shows
+    /// each count as a series that only rises. It tells `each` every count
+    /// with what the count grew by since `last` read it, and `last` keeps
+    /// each count as read now.
+    ///
+    /// A count read under another document than `last`'s grew by itself
+    /// whole. A document put in force later starts its counts at zero, and
+    /// a series set to such a count would stand still until the new count
+    /// passed the old one. What the document before it counted behind its
+    /// last read is told to nobody.
+    ///
+    /// The call takes no lock and allocates nothing, and it is no entry of
+    /// the engine: the calling thread keeps no document. A store's scrape
+    /// asks it of the store's newest world, whose document is the one in
+    /// force on the store's engine. `last` is that host's, held under the
+    /// lock of its scrape, so two scrapes at once add a growth once.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(dead_code, reason = "a controller's scrape calls it")
+    )]
+    pub(crate) fn shadow_growth(self, last: &mut ShadowsRead, each: impl FnMut(ShadowCount, u64)) {
+        self.document.shadow_growth(last, each);
+    }
 }
 
 impl InProcess {
@@ -154,7 +215,7 @@ impl InProcess {
     ///
     /// A row is told once, in the order of the rows: the bindings from the
     /// last row on share it
-    /// ([`SHADOW_ROWS`](crate::engine::shadow::SHADOW_ROWS)). A shadow
+    /// ([`SHADOW_ROWS`](crate::engine::explain::shadow::SHADOW_ROWS)). A shadow
     /// that panicked is in no count here: it is one of the engine's faults
     /// ([`DecisionEngine::faults`](crate::engine::DecisionEngine::faults)).
     ///
@@ -171,15 +232,31 @@ impl InProcess {
 /// said beside it where one was due: the whole decision followed by the
 /// shadow profile's ([`WithShadow`]). `binding` is the document's word of
 /// the request's binding ([`Engine::shadow_for`]), as its list keeps it.
-/// `maker` is the request's own, handed on for its entry in a tree
-/// its host lends ([`single::decide`]): the live answer is the one the
-/// binding would give with no shadow.
+/// `maker` is the request's own, handed on for its entry in a tree or a
+/// placement map its host lends ([`single::decide`]): the live answer is
+/// the one the binding would give with no shadow.
 ///
 /// The answer is the live decision's. A request refused ahead of the whole
 /// decision has no shadow decision: no profile decided it. Nothing is
 /// issued here, and no shadow decision is counted. A shadow's panic is
 /// counted here, with the engine's faults, whatever becomes of the lease
 /// after it.
+///
+/// A list keeps one more word in a shadow's place: that of a model whose
+/// requests are named their holders by the request
+/// ([`Engine::BY_REQUEST`]), under a document a binding of which matches
+/// by a fact of the request. No shadow stands there. Such a request is
+/// decided here alone, by its own word ([`single::ByRequest`]): named its
+/// holders from the rows the profile that decides it reads
+/// ([`Engine::names_holders`]), the list's own table or a later set's,
+/// and by the whole pass with nothing kept of its prompt where that
+/// profile reads none. A request of any other model never asks.
+///
+/// A second such word stands for a model one of whose bindings names a
+/// canary ([`Engine::SECOND_BY_REQUEST`]): its request is decided here
+/// alone too, and the canary of the binding the engine finds takes it
+/// there or leaves it ([`single::SecondByRequest`]). No shadow stands
+/// beside a binding that matches by the request.
 ///
 /// Out of line, as [`issued`] is.
 #[inline(never)]
@@ -197,11 +274,30 @@ pub(super) fn decide(
     now: Instant,
     binding: (u32, ShadowRows),
 ) -> (Decision, Option<Shadowed>) {
-    let mut outcome = Shadow::NotDue;
     let spec = &own.document.spec;
+    // One test tells both words of a model whose requests ask by the
+    // request from a binding's position: a shadowed request pays what it
+    // paid under the one word.
+    if binding.0 >= Engine::SECOND_BY_REQUEST.0 {
+        let engine = spec.engine();
+        // Each word returns its own decision: one value of both would be
+        // copied into the answer.
+        if binding.0 == Engine::BY_REQUEST.0 {
+            // The word says a binding of the phase reads holders: the
+            // request's own profile is all that is asked.
+            let whole = single::ByRequest(engine.reads_holders_itself(&request.facts));
+            let decision = single::decide(own, request, members, maker, late, loads, now, whole);
+            return (decision, None);
+        }
+        let whole = single::SecondByRequest(engine.names_holders(&request.facts));
+        let decision = single::decide(own, request, members, maker, late, loads, now, whole);
+        return (decision, None);
+    }
+    let mut outcome = Shadow::NotDue;
     let lends = |shadow| maker.shadow_ring(spec, shadow);
     let whole = WithShadow {
         binding: (binding.0, binding.1, &lends),
+        host_named: request.facts.named.is_some(),
         outcome: &mut outcome,
     };
     let decision = single::decide(own, request, members, maker, late, loads, now, whole);

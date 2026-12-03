@@ -22,10 +22,10 @@ use wfaas::{
 };
 
 use super::{
-    facts, found::engine_of, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
-    Objects, Over, Precondition, Remover, RowRevision,
+    found::engine_of, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Objects,
+    Over, Precondition, Remover, RowRevision,
 };
-use crate::store::{ProviderKeyError, Registrant, WorkersStore};
+use crate::store::{ProviderKeyError, Registrant};
 
 /// The provider name used by the host's own discovery source.
 pub const DISCOVERY: &str = "discovery";
@@ -71,23 +71,7 @@ pub const REMOVE_WORKERS_FROM_STORE_STEP: &str = "remove_workers_at_door";
 pub struct WriteWorkersToStore<G> {
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<G>>,
-    /// The store the write's door writes, where the write keeps. A row
-    /// holds no credential: the holder keeps what each registration states
-    /// ahead of its rows, in the keeper it reads at an object's build, and
-    /// answers that keeper with the door's answer
-    /// ([`Objects::register_keeping`]). Where the keeper's answer says so,
-    /// the holder lays the address's objects again, and a lay hands each
-    /// row's count to this store. No row is read from it.
-    keeping: Option<Arc<dyn WorkersStore>>,
 }
-
-/// A registration that keeps credentials was asked over worker objects built
-/// to keep none ([`Objects::with_credentials`]). The objects built there
-/// would hold nothing of what the registration kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the holder was built with no keeper, so its registration line can keep no credential")]
-#[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
-pub struct NoCredentials;
 
 /// Mark the rows that still stand for the workers this removal names.
 pub struct DrainWorkersInStore<G> {
@@ -121,70 +105,12 @@ pub struct RemoveWorkersFromStore<G> {
 /// behind the registry's worker of that id, read through `objects` at the
 /// revision the job names.
 ///
-/// The write keeps no credential: the object the holder builds from a row
-/// carries none. [`registration_into_store_keeping_credentials`] is the line of
-/// a host that keeps its workers' credentials.
+/// The write keeps no credential: a row holds none.
 pub fn registration_into_store<H: WorkflowHost>(
     settings: &RegistrationSettings,
     gates: RegistrationGates,
     door: Arc<dyn MembershipWriter>,
     objects: Arc<Objects<H::Generation>>,
-    behind: &[&'static str],
-) -> WorkflowDefinition<WorkerRegistrationWorkflowData<H>> {
-    registration_line(settings, gates, door, objects, None, behind)
-}
-
-/// [`registration_into_store`] for a caller that keeps its workers'
-/// credentials. The write keeps the credential each worker states ahead of
-/// the row, in the keeper `objects` was built with
-/// ([`Objects::with_credentials`]), and the holder builds the row's object
-/// with it.
-///
-/// `door` writes through the holder's write calls ([`Objects::upsert`],
-/// [`Objects::patch`], [`Objects::remove`]), so a row's object stands when
-/// the door answers: the line follows no store. A row written around the
-/// holder has no object when its registration is answered, and the keeper
-/// forgets it there.
-///
-/// `store` is the store that door writes: where the keeper's answer says
-/// so, the write has the holder lay the address's objects again, and a lay
-/// hands each row's count to it. No row is read from it.
-///
-/// The write runs in the holder's turn, from its keep to that lay-again. A
-/// registration that states another credential alone moves no row, and the
-/// holder lays another object while the row's revision stands. So a
-/// replacement by id is refused as moved, ahead of its keep, where another
-/// object stands under its URL by then.
-///
-/// A holder built with no keeper is refused ([`NoCredentials`]).
-pub fn registration_into_store_keeping_credentials<H: WorkflowHost>(
-    settings: &RegistrationSettings,
-    gates: RegistrationGates,
-    door: Arc<dyn MembershipWriter>,
-    objects: Arc<Objects<H::Generation>>,
-    store: Arc<dyn WorkersStore>,
-    behind: &[&'static str],
-) -> Result<WorkflowDefinition<WorkerRegistrationWorkflowData<H>>, NoCredentials> {
-    if !objects.keeps_credentials() {
-        return Err(NoCredentials);
-    }
-    Ok(registration_line(
-        settings,
-        gates,
-        door,
-        objects,
-        Some(store),
-        behind,
-    ))
-}
-
-/// The registration line of both doors above.
-fn registration_line<H: WorkflowHost>(
-    settings: &RegistrationSettings,
-    gates: RegistrationGates,
-    door: Arc<dyn MembershipWriter>,
-    objects: Arc<Objects<H::Generation>>,
-    keeping: Option<Arc<dyn WorkersStore>>,
     behind: &[&'static str],
 ) -> WorkflowDefinition<WorkerRegistrationWorkflowData<H>> {
     let dependencies = if behind.is_empty() {
@@ -196,11 +122,7 @@ fn registration_line<H: WorkflowHost>(
         StepDefinition::new(
             WRITE_WORKERS_TO_STORE_STEP,
             "Write workers at the membership door",
-            Arc::new(WriteWorkersToStore {
-                door,
-                objects,
-                keeping,
-            }),
+            Arc::new(WriteWorkersToStore { door, objects }),
         )
         .with_timeout(Duration::from_secs(5))
         .with_failure_action(FailureAction::FailWorkflow)
@@ -261,7 +183,6 @@ pub fn removal_from_store<H: WorkflowHost>(
 
 const NOT_LEADING: &str = "the membership door does not lead";
 const MOVED: &str = "the membership row moved";
-const IN_FLIGHT: &str = "another registration is writing at the worker's address";
 const ABSENT: &str = "no row is registered under the URL";
 
 fn failed(step: &str, message: impl Into<String>) -> WorkflowError {
@@ -286,9 +207,6 @@ fn registration_refusal(engine: &str, refusal: MembershipWriteRefused) -> Workfl
             Endpoint::redacted_str(engine)
         ),
         MembershipWriteRefused::OutOfScope => MembershipWriteRefused::OUT_OF_SCOPE.to_owned(),
-        MembershipWriteRefused::NotLabelsAlone => {
-            MembershipWriteRefused::NOT_LABELS_ALONE.to_owned()
-        }
     };
     failed(WRITE_WORKERS_TO_STORE_STEP, message)
 }
@@ -372,31 +290,20 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>>
         Ok(StepResult::Success)
     }
 
-    /// A step's error carries text: the three fixed messages name the
+    /// A step's error carries text: the two fixed messages name the
     /// refusals worth a second attempt.
     fn is_retryable(&self, error: &WorkflowError) -> bool {
         matches!(
             error,
             WorkflowError::StepFailed { message, .. }
-                if message == NOT_LEADING || message == MOVED || message == IN_FLIGHT
+                if message == NOT_LEADING || message == MOVED
         )
     }
 }
 
 impl<G: Generation> WriteWorkersToStore<G> {
-    /// Write a registration's workers at the door, in one call. A line
-    /// that keeps has its holder run the whole of it in the holder's turn
-    /// ([`Objects::register_keeping`]): the keep, the door's write, the
-    /// keeper's answer and the lay-again that answer asks for. A guarded
-    /// write is refused there as moved, ahead of its keep, where another
-    /// object stands under the URL by then. The plain line takes no turn
-    /// here.
-    ///
-    /// The workers are the ranks of one engine and dial one address, where
-    /// one registration is in flight. So the keep is the registration's:
-    /// it holds the credential the first worker states, and its acceptance
-    /// binds every row the door answered. A second registration in flight
-    /// there fails before the door, and is tried again.
+    /// Write a registration's workers at the door, in one call: the ranks
+    /// of one engine, which dial one address. The step takes no turn here.
     fn write_at_door(
         &self,
         maker: &Registrant,
@@ -407,20 +314,7 @@ impl<G: Generation> WriteWorkersToStore<G> {
         let first = workers.first();
         // The refusal names the engine as the rows' facts state it.
         let engine = first.map_or("", |worker| engine_of(worker.as_ref()));
-        let write = || self.door.found_rows(maker, expect, workers, over);
-        let answer = match &self.keeping {
-            None => write(),
-            Some(store) => {
-                let url = first.map_or("", |worker| worker.url());
-                let stating = first.map(|worker| facts(worker.as_ref(), None));
-                let stated = first
-                    .zip(stating.as_ref())
-                    .map(|(worker, facts)| (facts, worker.api_key().cloned()));
-                self.objects
-                    .register_keeping(store.as_ref(), stated, (url, over.map(Over::object)), write)
-                    .map_err(|_| failed(WRITE_WORKERS_TO_STORE_STEP, IN_FLIGHT))?
-            }
-        };
+        let answer = self.door.found_rows(maker, expect, workers, over);
         answer.map_err(|refusal| registration_refusal(engine, refusal))
     }
 }
@@ -492,9 +386,6 @@ fn removal_answer(
         }
         Err(MembershipWriteRefused::Draining) => {
             return Err(failed(step, "the door answered a removal as a replacement"))
-        }
-        Err(MembershipWriteRefused::NotLabelsAlone) => {
-            return Err(failed(step, "the door answered a removal as a refresh"))
         }
         Err(MembershipWriteRefused::Past(past)) => {
             return Err(failed(step, format!("{}: {}", past.fact, past.why)))

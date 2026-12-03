@@ -31,11 +31,11 @@ use std::{
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3,
-    function_gemma, gemma4, glm, glm4, hy4, hy_v3, inkling, inkling2, iquest, json, k2_horizon,
-    kimi, kimi_k2, kimi_k3, lfm2_5, ling, llama4, llama_nemotron, longcat, minicpm5, minimax_m2,
-    minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain, qwen2_5, qwen3, seed_oss, steptml,
-    xlam,
+    command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3, ergo,
+    function_gemma, gemma4, glm, glm4, gpt_oss, hy4, hy_v3, inkling, inkling2, iquest, json,
+    k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, lfm2_5_quoted, ling, llama4, llama_nemotron,
+    longcat, minicpm5, minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain,
+    qwen2_5, qwen3, ripple, seed_oss, steptml, xlam, zaya,
 };
 use crate::{
     format::{CallSyntax, Format},
@@ -47,7 +47,7 @@ use crate::{
 /// table cannot be added without its row, wherever in the list it goes; the rows stand in the
 /// variants' order, at their discriminants, and their count is the list's.
 macro_rules! tables {
-    ($( $(#[$doc:meta])* $variant:ident => $name:literal, $build:expr; )*) => {
+    ($( $(#[$doc:meta])* $variant:ident => $name:literal, $build:expr $(, marked $marks:expr)?; )*) => {
         /// A table under [`formats`](super), by the function that builds it and, where the function
         /// takes one, its call syntax. [`Table::name`] is how an operator names one: the gateway's
         /// `--tool-call-parser` and `--reasoning-parser` flags, and a worker's labels, take a table's
@@ -61,11 +61,13 @@ macro_rules! tables {
         /// variant. [`Table::ALL`], [`Table::name`], [`Table::format`] and the lookups by name
         /// read it; a table reads its own by `self as usize`.
         const ROWS: [Row; tables!(@count $($variant)*)] = [
-            $( row(Table::$variant, $name, $build), )*
+            $( row(Table::$variant, $name, $build, tables!(@marks $($marks)?)), )*
         ];
     };
     (@count $($variant:ident)*) => { <[()]>::len(&[$( tables!(@unit $variant) ),*]) };
     (@unit $variant:ident) => { () };
+    (@marks) => { Marks::NONE };
+    (@marks $marks:expr) => { $marks };
 }
 
 tables! {
@@ -99,6 +101,8 @@ tables! {
     Olmo3 => "olmo3", olmo3;
     /// [`lfm2_5()`].
     Lfm2_5 => "lfm2.5", lfm2_5;
+    /// [`lfm2_5_quoted()`].
+    Lfm2_5Quoted => "lfm2.5_quoted", lfm2_5_quoted;
     /// [`xlam()`].
     Xlam => "xlam", xlam;
     /// [`json()`].
@@ -155,6 +159,18 @@ tables! {
     KimiK2 => "kimi_k2", kimi_k2;
     /// [`kimi()`].
     Kimi => "kimi", kimi;
+    /// [`gpt_oss()`].
+    GptOss => "gpt_oss", gpt_oss, marked Marks {
+        architectures: &["GptOssForCausalLM"],
+        model_types: &["gpt_oss"],
+        id_part: Some("gpt-oss"),
+    };
+    /// [`ergo()`].
+    Ergo => "ergo", ergo;
+    /// [`ripple()`].
+    Ripple => "ripple", ripple;
+    /// [`zaya()`].
+    Zaya => "zaya", zaya;
 }
 
 /// A table's row in the registry: the table, its name and the function that builds it. The rows
@@ -163,11 +179,57 @@ struct Row {
     table: Table,
     name: &'static str,
     build: fn() -> Format,
+    /// What a model card says that marks its checkpoint as this table's family ([`Marks`]).
+    marks: Marks,
+}
+
+/// What a model card says of a checkpoint that marks it as a table's family, whatever name it is
+/// served under: an architecture or a model type of its configuration, as written, or a part its
+/// id holds in any ASCII case. A row says the three that mark its family; most rows say none, and
+/// their checkpoints are found by repository name alone ([`table_for`]).
+struct Marks {
+    architectures: &'static [&'static str],
+    model_types: &'static [&'static str],
+    id_part: Option<&'static str>,
+}
+
+impl Marks {
+    /// No mark: the row's checkpoints are found by name alone.
+    const NONE: Self = Self {
+        architectures: &[],
+        model_types: &[],
+        id_part: None,
+    };
+
+    /// Whether one of `architectures`, the `model_type` or a part of `id` is a mark of the row.
+    fn mark<A: AsRef<str>>(&self, architectures: &[A], model_type: Option<&str>, id: &str) -> bool {
+        architectures.iter().any(|said| {
+            self.architectures
+                .iter()
+                .any(|known| *known == said.as_ref())
+        }) || model_type.is_some_and(|said| self.model_types.contains(&said))
+            || self.id_part.is_some_and(|part| holds(id, part))
+    }
+}
+
+/// Whether `text` holds `part` in any ASCII case, without an allocation; no text holds an empty
+/// part.
+fn holds(text: &str, part: &str) -> bool {
+    !part.is_empty()
+        && text
+            .as_bytes()
+            .windows(part.len())
+            .any(|window| window.eq_ignore_ascii_case(part.as_bytes()))
 }
 
 /// A row ([`ROWS`]).
-const fn row(table: Table, name: &'static str, build: fn() -> Format) -> Row {
-    Row { table, name, build }
+const fn row(table: Table, name: &'static str, build: fn() -> Format, marks: Marks) -> Row {
+    Row {
+        table,
+        name,
+        build,
+        marks,
+    }
 }
 
 impl Table {
@@ -389,6 +451,22 @@ pub fn for_model_shared(model: &str) -> Option<Arc<Format>> {
 /// know.
 pub fn table_for(model: &str) -> Option<Table> {
     group_for(model).map(|(_, group)| group.table)
+}
+
+/// The table a model card marks: the first, in the tables' order, whose row names one of the
+/// card's `architectures` or its `model_type` as written, or a part that `id` holds in any ASCII
+/// case; `None` where no row is marked by any of the three. It reads what a server reports of a
+/// checkpoint's configuration where [`table_for`] reads a repository name, so a checkpoint served
+/// under a name no group lists is still found by what its card says. An id alone is asked with
+/// no architecture and no model type.
+pub fn table_for_card<A: AsRef<str>>(
+    architectures: &[A],
+    model_type: Option<&str>,
+    id: &str,
+) -> Option<Table> {
+    ROWS.iter()
+        .find(|row| row.marks.mark(architectures, model_type, id))
+        .map(|row| row.table)
 }
 
 /// Every group the registry knows: the primary's id, its other checkpoints by repository name,
@@ -639,6 +717,8 @@ mod tests {
             ("openbmb/MiniCPM-OCR-1.0-AWQ", Table::Qwen3Tagged),
             ("openbmb/MiniCPM-OCR-1.0-GPTQ", Table::Qwen3Tagged),
             ("XHToken/Spark-X2.6-1.7B", Table::Glm),
+            ("stepfun-ai/Step-5-Preview-NVFP4", Table::Qwen3Tagged),
+            ("stepfun-ai/Step-5-Preview-BF16", Table::Qwen3Tagged),
         ] {
             assert_eq!(table_for(model), Some(table), "{model}");
             assert!(for_model(model).is_some(), "{model}");
@@ -657,10 +737,47 @@ mod tests {
                 "meta-llama/Llama-3.2-1B-Instruct",
             ),
             ("arcee-ai/arcee-blitz-caller-beta", "arcee-ai/Caller"),
+            ("LiquidAI/LFM3-1.7B-NVFP4", "LiquidAI/LFM3-1.7B"),
+            ("LiquidAI/LFM3-Audio-2B", "LiquidAI/LFM3-1.7B"),
+            ("LiquidAI/LFM2-1.2B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-1.2B-RAG", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-2.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-2.6B-Exp", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2-2.6B-Longevity",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            (
+                "LiquidAI/LFM2-350M-Extract",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2-350M-Math", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2-350M-PII-Extract-JP",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2-8B-A1B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-VL-1.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-VL-3B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-1.2B-Base", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-1.2B-JP", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2.5-1.2B-JP-202606",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2.5-350M-Base", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-VL-1.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2.5-VL-1.6B-Extract",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
             (
                 "fixie-ai/turntaking-pretraining-it-multilingual-3c",
                 "meta-llama/Llama-3.1-8B-Instruct",
             ),
+            ("openbmb/MiniCPM5-1B", "openbmb/MiniCPM5-2B"),
+            ("openbmb/MiniCPM5-1B-Base", "openbmb/MiniCPM5-2B-Base"),
+            ("openbmb/MiniCPM5-1B-SFT", "openbmb/MiniCPM5-2B-SFT"),
         ] {
             let format = for_model(group);
             assert!(format.is_some(), "{group}: not in the registry");
@@ -1084,5 +1201,57 @@ mod tests {
                 table.name()
             );
         }
+    }
+
+    #[test]
+    fn a_card_marks_its_table_by_each_fact_alone() {
+        let none: [&str; 0] = [];
+        assert_eq!(
+            table_for_card(&["GptOssForCausalLM"], None, "served-name"),
+            Some(Table::GptOss)
+        );
+        assert_eq!(
+            table_for_card(&none, Some("gpt_oss"), "served-name"),
+            Some(Table::GptOss)
+        );
+        for id in [
+            "openai/gpt-oss-20b",
+            "GPT-OSS-120B",
+            "/models/my-Gpt-Oss-tune",
+        ] {
+            assert_eq!(table_for_card(&none, None, id), Some(Table::GptOss), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_card_no_row_is_marked_by_finds_no_table() {
+        let none: [&str; 0] = [];
+        // An architecture and a model type are read as written; only the id part is read in any case.
+        assert_eq!(
+            table_for_card(&["gptossforcausallm"], Some("GPT_OSS"), "served-name"),
+            None
+        );
+        assert_eq!(
+            table_for_card(&["Qwen3ForCausalLM"], Some("qwen3"), "Qwen/Qwen3-8B"),
+            None
+        );
+        assert_eq!(table_for_card(&none, None, "gpt_oss"), None);
+        assert_eq!(table_for_card(&none, None, ""), None);
+        assert!(!holds("anything", ""));
+    }
+
+    #[test]
+    fn one_row_alone_says_what_marks_its_family() {
+        let marked: Vec<Table> = ROWS
+            .iter()
+            .filter(|row| {
+                !row.marks.architectures.is_empty()
+                    || !row.marks.model_types.is_empty()
+                    || row.marks.id_part.is_some()
+            })
+            .map(|row| row.table)
+            .collect();
+        assert_eq!(marked, [Table::GptOss]);
+        assert_eq!(Table::named("gpt_oss"), Some(Table::GptOss));
     }
 }

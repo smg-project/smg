@@ -269,6 +269,19 @@ impl WorkerFacts {
     /// What a row is charged beside its numbers where its worker takes
     /// images: the wire's bit.
     pub const VISION: usize = 3;
+    /// What a row is charged beside its numbers where its worker's encode
+    /// offer states anything: the wire's block with every role stated and
+    /// no text. A connector and a contract are each charged as any text is.
+    pub const ENCODE: usize = 11;
+    /// What a row is charged beside its numbers where its worker states a
+    /// priority other than zero: the wire's number at its widest.
+    pub const PRIORITY: usize = 7;
+    /// What a row is charged beside its numbers where its worker states a
+    /// drain window: the wire's number at its widest.
+    pub const DRAIN_WINDOW: usize = 7;
+    /// What a row is charged beside its numbers where it states the HTTP
+    /// version its worker answered: the wire's number.
+    pub const HTTP_VERSION: usize = 3;
     /// What a text is charged beside its own bytes.
     pub const FRAME: usize = 5;
     /// The most a row weighs.
@@ -288,6 +301,24 @@ impl WorkerFacts {
         }
         if self.vision {
             bytes += Self::VISION;
+        }
+        if self.encode != super::EncodeOffer::default() {
+            bytes += Self::ENCODE;
+            if let Some(connector) = &self.encode.connector {
+                bytes += text(connector);
+            }
+            if let Some(contract) = &self.encode.contract {
+                bytes += text(contract);
+            }
+        }
+        if self.priority != 0 {
+            bytes += Self::PRIORITY;
+        }
+        if self.drain_settle_secs.is_some() {
+            bytes += Self::DRAIN_WINDOW;
+        }
+        if self.http_version != super::HttpVersion::Unknown {
+            bytes += Self::HTTP_VERSION;
         }
         if let Some(zone) = &self.zone {
             bytes += text(zone);

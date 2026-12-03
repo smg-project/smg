@@ -13,7 +13,7 @@ use parking_lot::RwLock;
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    common::{intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
+    common::{ensure_tenant_row, intern_tenant, MatchResult, TenantId, MATCHED_TENANTS_CAP},
     RadixTree,
 };
 use crate::snapshot::{SnapshotNode, TreeSnapshot};
@@ -172,6 +172,14 @@ fn take_chars(s: &str, n: usize) -> String {
         .unwrap_or_else(|| s.to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Characters [`NodeText::split_at_char`] walked on this thread to find a
+    /// byte index. A test reads it to pin that an insert splits an edge
+    /// without that walk.
+    static SPLIT_WALK_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Node text with cached character count to avoid repeated O(n) chars().count() calls.
 #[derive(Debug)]
 struct NodeText {
@@ -223,6 +231,8 @@ impl NodeText {
         }
 
         // Find byte index for the character boundary
+        #[cfg(test)]
+        SPLIT_WALK_CHARS.set(SPLIT_WALK_CHARS.get() + char_idx);
         let byte_idx = self
             .text
             .char_indices()
@@ -230,6 +240,16 @@ impl NodeText {
             .map(|(i, _)| i)
             .unwrap_or(self.text.len());
 
+        self.split_at(char_idx, byte_idx)
+    }
+
+    /// Split the text at a boundary the caller already located: `char_idx`
+    /// characters and `byte_idx` bytes from the start, as
+    /// [`shared_prefix_len`] reports them for this text, with `char_idx` at
+    /// most the text's character count. Both halves are copied by the byte
+    /// index: nothing walks the text to find it again.
+    #[inline]
+    fn split_at(&self, char_idx: usize, byte_idx: usize) -> (NodeText, NodeText) {
         let prefix = NodeText {
             text: self.text[..byte_idx].to_string(),
             char_count: char_idx,
@@ -680,14 +700,8 @@ impl Tree {
         let tenant_id = intern_tenant(tenant);
 
         // Ensure tenant exists at root (don't update timestamp - root is never evicted)
-        self.root
-            .tenant_last_access_time
-            .entry(Arc::clone(&tenant_id))
-            .or_insert(0);
-
-        self.tenant_char_count
-            .entry(Arc::clone(&tenant_id))
-            .or_insert(0);
+        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
+        ensure_tenant_row(&self.tenant_char_count, &tenant_id);
 
         // Descend from the root inserting the whole text.
         self.insert_from(text, None, tenant_id, naming);
@@ -795,7 +809,7 @@ impl Tree {
                     if shared_count < matched_node_text_count {
                         // Split the matched node
                         let (matched_text, contracted_text) =
-                            matched_node_text.split_at_char(shared_count);
+                            matched_node_text.split_at(shared_count, shared_bytes);
                         let matched_text_count = shared_count;
 
                         // Drop read lock before creating new node
@@ -1157,23 +1171,9 @@ impl Tree {
         let tenant_id = intern_tenant(tenant);
 
         // ---- Phase 2: INSERT for `tenant_id` without re-walking the prefix ----
-        // Root bookkeeping (mirrors insert_text): ensure-present, so read first
-        // and take the write-locked entry only when it is missing.
-        if !self
-            .root
-            .tenant_last_access_time
-            .contains_key(tenant_id.as_ref())
-        {
-            self.root
-                .tenant_last_access_time
-                .entry(Arc::clone(&tenant_id))
-                .or_insert(0);
-        }
-        if !self.tenant_char_count.contains_key(tenant_id.as_ref()) {
-            self.tenant_char_count
-                .entry(Arc::clone(&tenant_id))
-                .or_insert(0);
-        }
+        // The root bookkeeping of insert_text: ensure-present, read first.
+        ensure_tenant_row(&self.root.tenant_last_access_time, &tenant_id);
+        ensure_tenant_row(&self.tenant_char_count, &tenant_id);
 
         // Re-attach the inserting tenant to every full-match ancestor node, the
         // epoch-0 intermediate attach `insert_text` performs while descending.
@@ -2143,12 +2143,16 @@ impl Tree {
         let edge_chars = snap_node.edge.chars().count();
         for (tenant_str, epoch) in &snap_node.tenants {
             let tenant_id = intern_tenant(tenant_str);
-            target
+            let listed_before = target
                 .tenant_last_access_time
-                .insert(Arc::clone(&tenant_id), *epoch);
+                .insert(Arc::clone(&tenant_id), *epoch)
+                .is_some();
 
-            // Track char counts
-            self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
+            // Track char counts: once a membership, also where the snapshot
+            // lists a tenant twice on one node (the entry listed last stands).
+            if !listed_before {
+                self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
+            }
         }
 
         // Restore children
@@ -2184,7 +2188,11 @@ impl Tree {
             });
 
             self.restore_node(&child_node, nodes, idx);
-            target.children.insert(first_char, child_node);
+            // A later child under the same first character replaces the
+            // earlier one: the replaced subtree gives its credit back.
+            if let Some(replaced) = target.children.insert(first_char, child_node) {
+                self.release_tenant_counts(&replaced);
+            }
         }
     }
 
@@ -2417,6 +2425,28 @@ impl Tree {
         }
     }
 
+    /// Walk a subtree that a restore replaced and take its tenant char
+    /// counts back out of the tree-level `tenant_char_count` map: the
+    /// reverse of `accumulate_tenant_counts`. A count left at zero leaves
+    /// where the root does not list the tenant, as it does behind a removal.
+    fn release_tenant_counts(&self, node: &NodeRef) {
+        let edge_chars = node.text.read().char_count();
+        for entry in &node.tenant_last_access_time {
+            let tenant_id = entry.key();
+            self.sub_tenant_chars(tenant_id, edge_chars + NODE_WEIGHT);
+            if !self
+                .root
+                .tenant_last_access_time
+                .contains_key(tenant_id.as_ref())
+            {
+                self.drop_count_at_zero(tenant_id);
+            }
+        }
+        for child_entry in &node.children {
+            self.release_tenant_counts(child_entry.value());
+        }
+    }
+
     /// Deep clone a subtree, setting parent pointers correctly.
     fn clone_subtree(node: &NodeRef, parent: Option<&NodeRef>) -> NodeRef {
         let text = node.text.read().clone_text();
@@ -2482,4 +2512,5 @@ impl RadixTree for Tree {
 //  Unit tests
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "test diagnostics")]
+#[path = "../tests/unit/string_tree/tests.rs"]
 mod tests;

@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use smg_grand_central::{
     engine::WireModes,
-    store::{MemoryStore, Overload, Registrant, WorkerFacts, WorkersStore},
+    store::{MemoryStore, Overload, Registrant, WorkerFacts},
     worker_host::{load_monitor, Members, Objects},
 };
 use smg_worker::{
@@ -204,7 +204,7 @@ impl Bed {
                 .with_host_local_unchecked()
                 .with_overload_thresholds(defaults),
         );
-        let store = MemoryStore::with_publish_window(Duration::ZERO);
+        let store = MemoryStore::new();
         // Each row's key and the rank it states.
         let keys: Vec<(String, u16)> = match laid {
             Laid::Ranks if ranks > 1 => (0..ranks)
@@ -227,10 +227,9 @@ impl Bed {
             };
             let written = objects.upsert(&store, facts, Registrant::Control);
             let id = written.ok_or("a write the store did not take")?.id();
-            let stored = WorkersStore::get(&store, id).ok_or("no row behind its write")?;
+            let stored = objects.read_row(id).ok_or("no row behind its write")?;
             objects.connect_row(&store, id, stored.revision);
         }
-        store.publish_now();
         let mut workers = Vec::with_capacity(keys.len());
         for (key, _) in &keys {
             let object = objects.registry().get_by_url(key);

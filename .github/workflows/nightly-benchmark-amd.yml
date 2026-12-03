@@ -7,11 +7,9 @@ name: Nightly Benchmark (AMD)
 # front of several, over HTTP and gRPC) and the same summary
 # (nightly_summarize.py), for a few of its models. Each engine runs in its own
 # ROCm image. Off until AMD's runner is registered and SMG_RUN_AMD_LEGS is
-# "true".
+# "true". Started by hand alone: no schedule runs it.
 
 on:
-  schedule:
-    - cron: '0 7 * * 1' # Mondays 07:00 UTC, outside the Sunday PD deferral
   workflow_dispatch:
     inputs:
       models:

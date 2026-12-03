@@ -1391,6 +1391,185 @@ fn a_root_and_a_developer_message_merge_root_first_without_either_branch() {
     );
 }
 
+/// A template handed one string a message, with a branch for a developer
+/// message, a root message, both or neither.
+fn string_template(developer: bool, root: bool) -> String {
+    let mut template =
+        "{% for m in messages %}{% if m.role == 'system' %}<sys>{{ m.content }}</sys>\
+                        {% elif m.role == 'user' %}<usr>{{ m.content }}</usr>"
+            .to_string();
+    if developer {
+        template.push_str("{% elif m.role == 'developer' %}<dev>{{ m.content }}</dev>");
+    }
+    if root {
+        template.push_str("{% elif m.role == 'root' %}<root>{{ m.content }}</root>");
+    }
+    template + "{% endif %}{% endfor %}"
+}
+
+/// A template that takes a parts list and writes `[id]` for an image part;
+/// it writes every role, and names the developer and the root role where
+/// it is to count as having their branch.
+fn parts_template(developer: bool, root: bool) -> String {
+    let mut template = "{% for message in messages %}<{{ message['role'] }}>\
+                        {% if message['content'] is string %}{{ message['content'] }}{% else %}\
+                        {% for part in message['content'] %}{% if part['type'] == 'image' %}\
+                        [{{ part['id'] }}]{% elif part['type'] == 'text' %}{{ part['text'] }}\
+                        {% endif %}{% endfor %}{% endif %}{% endfor %}"
+        .to_string();
+    if developer {
+        template.push_str("{# 'developer' #}");
+    }
+    if root {
+        template.push_str("{# 'root' #}");
+    }
+    template
+}
+
+/// The places a prompt names as `[place]`, in the order it names them.
+fn places_named(prompt: &str) -> Vec<usize> {
+    prompt
+        .split('[')
+        .skip(1)
+        .filter_map(|rest| rest.split(']').next()?.parse().ok())
+        .collect()
+}
+
+/// Where a developer or root message is merged into the system turn at the
+/// front, the media of the merged messages stand first in a prompt whose
+/// messages are strings, in the order of the merged texts; the composed
+/// case merges the root step first, then the developer step.
+#[test]
+fn the_media_of_merged_messages_stand_first_in_the_order_of_their_texts() {
+    let state = ChatTemplateState::new(Some(string_template(false, false))).unwrap();
+    let order = |roles: &[&str]| state.rendered_message_order(roles, false);
+    assert_eq!(order(&["developer", "user", "system"]), Some(vec![0, 2, 1]));
+    assert_eq!(order(&["user", "developer"]), Some(vec![1, 0]));
+    assert_eq!(
+        order(&["developer", "root", "system", "user"]),
+        Some(vec![1, 2, 0, 3])
+    );
+    // Nothing is rewritten, the rewritten message stays first, or the merge
+    // keeps the request order: the request order holds.
+    assert_eq!(order(&["user", "system"]), None);
+    assert_eq!(order(&["system", "user"]), None);
+    assert_eq!(order(&["developer", "user"]), None);
+    assert_eq!(order(&["system", "developer", "user"]), None);
+    // A template with both branches rewrites nothing.
+    let state = ChatTemplateState::new(Some(string_template(true, true))).unwrap();
+    assert_eq!(
+        state.rendered_message_order(&["developer", "root", "system", "user"], false),
+        None
+    );
+}
+
+/// A template that takes a parts list gets the merged system turn as its
+/// texts alone, so the media of a merged message reach no prompt: their
+/// places are left out, also where one stands ahead of a kept one.
+#[test]
+fn a_parts_list_template_holds_no_media_of_a_merged_message() {
+    let state = ChatTemplateState::new(Some(parts_template(false, false))).unwrap();
+    assert_eq!(state.content_format(), ChatTemplateContentFormat::OpenAI);
+    let order = |roles: &[&str]| state.rendered_message_order(roles, false);
+    assert_eq!(order(&["developer", "user", "system"]), Some(vec![1]));
+    assert_eq!(order(&["user", "developer"]), Some(vec![0]));
+    assert_eq!(order(&["system", "developer", "user"]), Some(vec![2]));
+    assert_eq!(order(&["user", "system"]), None);
+    assert_eq!(order(&["system", "user"]), None);
+    assert_eq!(order(&["developer", "user"]), None);
+}
+
+/// The order answered is the order rendered: for every conversation of up to
+/// four system, user, developer and root messages, on string and parts-list
+/// templates with and without the two branches, the prompt names the places
+/// of the messages whose media it holds in the order the answer gives (the
+/// request order where it gives none).
+#[test]
+fn the_order_answered_is_the_order_rendered() {
+    use crate::encoders::kimi_k25_tools::apply_kimi_k25_tools;
+    const ROLES: [&str; 4] = ["system", "user", "developer", "root"];
+    let tools = [serde_json::json!({"type": "function", "function": {
+        "name": "lookup",
+        "description": "Look a word up",
+        "parameters": {"type": "object", "properties": {"word": {"type": "string"}}},
+    }})];
+    let mut reordered = 0;
+    for parts in [false, true] {
+        for (developer, root) in [(false, false), (false, true), (true, false), (true, true)] {
+            let template = if parts {
+                parts_template(developer, root)
+            } else {
+                string_template(developer, root)
+            };
+            let state = ChatTemplateState::new(Some(template.clone())).unwrap();
+            let expected_format = if parts {
+                ChatTemplateContentFormat::OpenAI
+            } else {
+                ChatTemplateContentFormat::String
+            };
+            assert_eq!(state.content_format(), expected_format, "{template}");
+            for len in 1..=4_u32 {
+                for code in 0..4_usize.pow(len) {
+                    let roles: Vec<&str> = (0..len)
+                        .map(|place| ROLES[code / 4_usize.pow(place) % 4])
+                        .collect();
+                    let messages: Vec<serde_json::Value> = roles
+                        .iter()
+                        .enumerate()
+                        .map(|(place, role)| {
+                            if parts {
+                                serde_json::json!({"role": role, "content": [
+                                    {"type": "text", "text": "t"},
+                                    {"type": "image", "id": place},
+                                ]})
+                            } else {
+                                serde_json::json!({"role": role, "content": format!("[{place}]")})
+                            }
+                        })
+                        .collect();
+                    let prompt = state
+                        .apply(&messages, ChatTemplateParams::default())
+                        .unwrap();
+                    let answered = state.rendered_message_order(&roles, false);
+                    reordered += usize::from(answered.is_some());
+                    // A renderer that hands its template the tools as one
+                    // more keyword adds no message: the prompt of a request
+                    // with a tool names the same places.
+                    let (with_tool, _) = apply_kimi_k25_tools(
+                        &state,
+                        &messages,
+                        ChatTemplateParams {
+                            tools: Some(&tools),
+                            ..ChatTemplateParams::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        state.rendered_message_order(&roles, true),
+                        answered,
+                        "{roles:?}"
+                    );
+                    assert_eq!(
+                        places_named(&with_tool),
+                        places_named(&prompt),
+                        "{roles:?} on {template}"
+                    );
+                    assert!(
+                        answered.is_none() || !(developer && root),
+                        "{roles:?}: a template with both branches merges nothing"
+                    );
+                    assert_eq!(
+                        places_named(&prompt),
+                        answered.unwrap_or_else(|| (0..roles.len()).collect()),
+                        "{roles:?} on {template}: {prompt}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(reordered > 0, "no conversation was merged");
+}
+
 #[test]
 fn a_root_message_reaches_a_template_that_handles_the_role() {
     let template = "{% for m in messages %}{% if m.role == 'root' %}<root>{{ m.content }}</root>\
@@ -2643,4 +2822,156 @@ fn none_renders_python_style() {
     let state = ChatTemplateState::new(Some("{{ undefined_value }}".to_string())).unwrap();
     let out = state.apply(&[], ChatTemplateParams::default()).unwrap();
     assert_eq!(out, "");
+}
+
+/// A template that does to a message everything a map answers: prints it,
+/// dumps it as it stands and sorted, sorts its items, reverses its keys,
+/// compares it, loops its keys and its items, asks its length, a key, its
+/// type.
+const WALKS_A_MESSAGE: &str = "{%- for message in messages %}{{ message | tojson }}|{{ message }}|\
+    {{ message | tojson(indent=2, sort_keys=true) }}|{{ message | dictsort }}|\
+    {{ message | reverse | list }}|{{ message == messages[0] }}|\
+    {%- for key in message %}{{ key }}={{ message[key] }};{%- endfor %}|\
+    {%- for key, value in message | items %}{{ key }}:{{ value }},{%- endfor %}|\
+    {%- for key, value in message.items() %}{{ key }}:{{ value }},{%- endfor %}|\
+    {{ message | length }}|{{ 'role' in message }}|{{ 'name' in message }}|\
+    {{ message is mapping }}|{{ message.role }}|{{ message['content'] }}|\
+    {{ message.get('name', 'nobody') }}|{{ message.missing is defined }}\n\
+    {%- endfor %}";
+
+fn a_tool_conversation() -> Vec<JsonValue> {
+    vec![
+        serde_json::json!({"role": "system", "content": "Be brief."}),
+        serde_json::json!({"role": "user", "content": [{"type": "text", "text": "Paris?"}]}),
+        serde_json::json!({"role": "assistant", "content": null, "tool_calls": [{
+            "id": "call_1", "type": "function",
+            "function": {"name": "lookup", "arguments": {"city": "Paris", "days": 2}}
+        }]}),
+        serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "{\"sky\": 1.5}"}),
+        serde_json::json!({"role": "assistant", "content": "Clear.", "name": "guide"}),
+    ]
+}
+
+/// A message handed to the template as an object that owns its JSON reads
+/// as the map the conversion builds: every answer of the walk is the same
+/// text, in the same key order.
+#[test]
+fn a_message_that_owns_its_json_reads_as_the_converted_map_does() {
+    let state = ChatTemplateState::new(Some(WALKS_A_MESSAGE.to_string())).unwrap();
+    let env = state.env.as_ref().unwrap();
+    let messages = a_tool_conversation();
+    let converted = render_messages(
+        env,
+        messages.iter(),
+        ChatTemplateParams::default(),
+        &state.output_len,
+    )
+    .unwrap();
+    let owned = render_values(
+        env,
+        messages.into_iter().map(OwnedMessage::value).collect(),
+        ChatTemplateParams::default(),
+        &state.output_len,
+    )
+    .unwrap();
+    assert_eq!(owned, converted);
+    assert!(
+        converted.0.contains("role=system;content=Be brief.;|")
+            && converted
+                .0
+                .ends_with("|3|True|True|True|assistant|Clear.|guide|False"),
+        "the walk reads every message: {}",
+        converted.0
+    );
+
+    // An empty message is as false as the empty map.
+    let state = ChatTemplateState::new(Some(
+        "{%- for message in messages %}{{ 'y' if message else 'n' }}{%- endfor %}".to_string(),
+    ))
+    .unwrap();
+    let env = state.env.as_ref().unwrap();
+    let messages = vec![serde_json::json!({}), serde_json::json!({"role": "user"})];
+    let converted = render_messages(
+        env,
+        messages.iter(),
+        ChatTemplateParams::default(),
+        &state.output_len,
+    )
+    .unwrap();
+    let owned = render_values(
+        env,
+        messages.into_iter().map(OwnedMessage::value).collect(),
+        ChatTemplateParams::default(),
+        &state.output_len,
+    )
+    .unwrap();
+    assert_eq!(owned, converted);
+    assert_eq!(converted.0, "ny");
+}
+
+/// Messages handed over render the prompt of the borrowed slice whichever
+/// rewrite the render makes first: none, string content wrapped as text
+/// parts, a root or a developer message turned into the system message, a
+/// continued final message.
+#[test]
+fn messages_handed_over_render_as_the_borrowed_slice_does() {
+    let parts = "{%- for message in messages %}<{{ message.role }}>\
+                 {%- if message.content is string %}{{ message.content }}\
+                 {%- else %}{%- for part in message.content %}[{{ part.text }}]{%- endfor %}\
+                 {%- endif %}{{ message | tojson }}\n{%- endfor %}";
+    let with_roles = |first: &str| {
+        let mut messages = a_tool_conversation();
+        messages.insert(
+            2,
+            serde_json::json!({"role": first, "content": "Be terse."}),
+        );
+        messages
+    };
+    let continued = || ChatTemplateParams {
+        continue_final_message: true,
+        ..ChatTemplateParams::default()
+    };
+    for (template, messages, params) in [
+        (
+            WALKS_A_MESSAGE,
+            a_tool_conversation(),
+            ChatTemplateParams::default(),
+        ),
+        (
+            WALKS_A_MESSAGE,
+            with_roles("developer"),
+            ChatTemplateParams::default(),
+        ),
+        (
+            WALKS_A_MESSAGE,
+            with_roles("root"),
+            ChatTemplateParams::default(),
+        ),
+        (WALKS_A_MESSAGE, a_tool_conversation(), continued()),
+        (
+            parts,
+            with_roles("developer"),
+            ChatTemplateParams::default(),
+        ),
+        (parts, a_tool_conversation(), continued()),
+    ] {
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        let borrowed = state
+            .apply_with_continuation(&messages, ChatTemplateParams { ..params })
+            .unwrap();
+        let owned = state.apply_messages(Cow::Owned(messages), params).unwrap();
+        assert_eq!(owned, borrowed, "{template}");
+    }
+    let state = ChatTemplateState::new(Some(parts.to_string())).unwrap();
+    assert_eq!(state.content_format(), ChatTemplateContentFormat::OpenAI);
+    assert_eq!(
+        state
+            .apply_messages(
+                Cow::Owned(vec![serde_json::json!({"role": "developer", "content": "Be terse."})]),
+                ChatTemplateParams::default(),
+            )
+            .unwrap()
+            .0,
+        "<system>[Be terse.]{\"role\": \"system\", \"content\": [{\"type\": \"text\", \"text\": \"Be terse.\"}]}",
+    );
 }

@@ -143,9 +143,12 @@ pub struct SglangModelInfo {
 /// without which (`--skip-tokenizer-init`) its grammar manager builds no
 /// backend at all. `none` enforces nothing: the scheduler admits such a
 /// request and aborts it with a 400. `outlines` compiles JSON schemas and
-/// regular expressions and fails the other kinds at compile; `xgrammar` and
+/// regular expressions and fails the other kinds at compile (this wire
+/// carries neither a bare JSON object nor a choice); `xgrammar` and
 /// `llguidance` compile all four, xgrammar with the schema features it lacks
-/// dropped. A name this servicer does not know is a plugin backend of the
+/// dropped, llguidance a structural tag by its `structures` and `triggers`
+/// alone (the adapter refuses it a tag without them). A name this servicer
+/// does not know is a plugin backend of the
 /// scheduler's: nothing is judged ahead of it. A launcher that wrote no
 /// backend (an older one) leaves the engine's default, xgrammar. The adapter
 /// refuses a constraint outside this before the scheduler, as on every wire.
@@ -173,8 +176,10 @@ pub(super) fn structured_outputs_support(model: &SglangModelInfo) -> StructuredO
             Pinned(StructuredOutputBackend::Outlines),
             ConstraintKinds {
                 json_schema: true,
+                json_object: false,
                 regex: true,
                 ebnf: false,
+                choice: false,
                 structural_tag: false,
             },
         ),

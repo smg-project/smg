@@ -33,11 +33,11 @@ use tonic::{
 use tracing::{info, warn};
 
 use super::{
-    election::ElectionObservation,
+    election::{ElectionObservation, Leader},
     generations::Generations,
     principal::ENTRY,
     replication::BEAT,
-    service::{Leader, Shared},
+    service::Shared,
     worker_wire::{self, Refused},
 };
 use crate::{
@@ -49,7 +49,7 @@ use crate::{
         },
         replication::{Log, LogPositionLost},
     },
-    store::{LeasesStore, MemoryStore, Position, StoreCheckpoint, WorkerRow},
+    store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -70,6 +70,20 @@ pub(crate) enum Halt {
 const UNAPPLIED: Refused = Refused {
     path: "batch.events",
     why: "an event this build does not apply",
+};
+
+/// A part's refusal where its batch says the leader's word: the snapshot
+/// follows the word, a part a batch.
+const PART_BESIDE_THE_WORD: Refused = Refused {
+    path: "batch.snapshot",
+    why: "a part in a batch that says resync_required",
+};
+
+/// An event's refusal where its batch says the leader's word: the log
+/// follows the snapshot the word announces.
+const EVENTS_BESIDE_THE_WORD: Refused = Refused {
+    path: "batch.events",
+    why: "an event in a batch that says resync_required",
 };
 
 /// The standby's applier over one store, the log it journals to and the
@@ -256,8 +270,8 @@ pub(crate) struct Staged {
     /// The next part's number.
     part: u32,
     rows: Vec<WorkerRow>,
-    /// The leader's standing generation, as the first part that states one
-    /// said it: the last part hands it on with the cut.
+    /// The leader's standing generation, as the snapshot's first part
+    /// stated it: the last part hands it on with the cut.
     generation: Option<proto::GenerationEvent>,
 }
 
@@ -265,10 +279,11 @@ impl Staged {
     /// One batch of the stream inside a snapshot, read at `now`: the
     /// snapshot's next part, staged, and at the last part the snapshot
     /// whole, as [`Follower::restore`] takes it: the cut the store is
-    /// restored from, and the leader's standing generation where a part
-    /// stated one. A part is its snapshot's next where its
+    /// restored from, and the leader's standing generation where the first
+    /// part stated one. A part is its snapshot's next where its
     /// batch carries no event and says the place and the epoch the first
-    /// part said, under the next number. Anything else is refused by its
+    /// part said, under the next number. The first part alone states a
+    /// generation. Anything else is refused by its
     /// path, and the stream is left with nothing restored.
     pub(crate) fn take(
         &mut self,
@@ -302,10 +317,19 @@ impl Staged {
         if part.part != self.part {
             return refused("batch.snapshot.part", "a part out of its snapshot's order");
         }
-        self.part += 1;
-        if self.generation.is_none() {
-            self.generation = part.generation.as_deref().cloned();
+        // Behind the order's test the part's number is its snapshot's own:
+        // the first part alone states the generation.
+        match (part.part, &part.generation) {
+            (0, stated) => self.generation = stated.as_deref().cloned(),
+            (_, None) => {}
+            (_, Some(_)) => {
+                return refused(
+                    "batch.snapshot.generation",
+                    "a generation past its snapshot's first part",
+                );
+            }
         }
+        self.part += 1;
         worker_wire::told_part(part, now, &mut self.rows)?;
         Ok(part.last.then(|| {
             let cut = StoreCheckpoint {
@@ -320,8 +344,9 @@ impl Staged {
 
 /// How far behind its leader a standby is, as its last frame at the head
 /// says it: a frame that left it at the head its leader stated there, or
-/// any applied frame of a leader that states none. The loop writes it, and
-/// `Leader` and the readiness read it.
+/// any applied frame of a leader that states none. The standby writes it
+/// through the one writer made with it ([`LagWriter`]), and `Leader` and
+/// the readiness read it: no method of this type writes.
 #[derive(Debug)]
 pub(crate) struct Lag {
     origin: Instant,
@@ -331,6 +356,10 @@ pub(crate) struct Lag {
     /// `0` before any, and once this replica has led since or its lease
     /// has named another leader's term.
     frame: AtomicU64,
+    /// The frame the last forget took, in the same word; `0` before any.
+    /// The sync reads no such frame. Its one reader is the seed of this
+    /// replica's probes at a take ([`Self::heard`]).
+    left: AtomicU64,
     /// Whether the serve runs a standby that writes this lag.
     follows: AtomicBool,
     /// How many times the standby asked its leader to be restored.
@@ -342,86 +371,67 @@ pub(crate) struct Lag {
 }
 
 impl Lag {
-    pub(crate) fn new(within: Duration) -> Self {
-        Self {
+    /// A lag under the bound `within`, with its one writer. The writer is
+    /// made here with its lag and is no `Clone`, and its field is private:
+    /// no code outside this module makes a second writer of that lag.
+    pub(crate) fn new(within: Duration) -> (LagWriter, Arc<Self>) {
+        let lag = Arc::new(Self {
             origin: Instant::now(),
             within,
             frame: AtomicU64::new(0),
+            left: AtomicU64::new(0),
             follows: AtomicBool::new(false),
             asked: AtomicU64::new(0),
             turns: watch::Sender::new(0),
-        }
-    }
-
-    /// A frame of the leader's stream, or the last part of its snapshot,
-    /// left this replica at the head at `at`.
-    pub(crate) fn applied(&self, at: Instant) {
-        let before = self.store(at);
-        // The clock is read after the write: whoever read the frame before
-        // this one read it no later.
-        self.turn(before, Instant::now());
-    }
-
-    /// Forgets the last frame at the head, and tells a turn where there was
-    /// one. The standby loop's call once this replica has held the lease,
-    /// and once its lease names another leader's term: a frame it applied
-    /// before says nothing of the leader it follows next.
-    pub(crate) fn forget(&self) {
-        if self.frame.swap(0, Ordering::Relaxed) != 0 {
-            self.turns.send_modify(|turns| *turns += 1);
-        }
-    }
-
-    /// Stores the frame's instant, and returns what the frame before left.
-    fn store(&self, at: Instant) -> u64 {
-        let micros = at.saturating_duration_since(self.origin).as_micros();
-        let micros = u64::try_from(micros).unwrap_or(u64::MAX - 1);
-        self.frame.swap(micros + 1, Ordering::Relaxed)
-    }
-
-    /// Tells a turn where the frame `before` left was none, or was as old
-    /// as the bound at `wrote`, the clock of the write that replaced it. A
-    /// reader judges the sync by the clock at its read, so one may have
-    /// read it gone whatever instant the new frame carries: an apply that
-    /// straddles the lapse writes a frame dated before it.
-    fn turn(&self, before: u64, wrote: Instant) {
-        let silent = before.checked_sub(1).is_none_or(|before| {
-            let last = self.origin + Duration::from_micros(before);
-            wrote.saturating_duration_since(last) >= self.within
         });
-        if silent {
-            self.turns.send_modify(|turns| *turns += 1);
-        }
+        let writer = LagWriter {
+            lag: Arc::clone(&lag),
+        };
+        (writer, lag)
     }
 
     /// The last frame at the head at `now`, by one read of it: its age, and
-    /// the instant the sync lapses with no further such frame, none where the
-    /// frame is as old as the bound already. `None` where the lag holds no
-    /// frame. This replica is synced while there is such an instant: the
-    /// `Leader` call's `synced` and a follower's readiness are this read.
-    pub(crate) fn read(&self, now: Instant) -> Option<(Duration, Option<Instant>)> {
+    /// when the sync lapses with no further such frame ([`Lapse`]). `None`
+    /// where the lag holds no frame. A replica that follows is synced until
+    /// its sync has lapsed: its `Leader` call's `synced` and, while it
+    /// serves, its readiness are this read.
+    ///
+    /// The sync lapses at the frame's instant as the lag keeps it, a whole
+    /// microsecond, plus the bound. A bound the clock cannot add to that
+    /// instant does not lapse on this clock ([`Lapse::Never`]).
+    pub(crate) fn read(&self, now: Instant) -> Option<(Duration, Lapse)> {
         let frame = self.frame.load(Ordering::Relaxed).checked_sub(1)?;
         let applied = self.origin + Duration::from_micros(frame);
-        let lapse = applied + self.within;
         let age = now.saturating_duration_since(applied);
-        Some((age, (now < lapse).then_some(lapse)))
+        let lapse = match applied.checked_add(self.within) {
+            Some(lapse) if now < lapse => Lapse::At(lapse),
+            Some(_) => Lapse::Lapsed,
+            None => Lapse::Never,
+        };
+        Some((age, lapse))
     }
 
-    /// The standby asks its leader to be restored: an event of the
-    /// leader's did not land on it.
-    pub(crate) fn asked(&self) {
-        self.asked.fetch_add(1, Ordering::Relaxed);
+    /// When this replica last heard a leader at its head: the instant of
+    /// the last frame there, whether its sync stands or a forget took it
+    /// ([`LagWriter::forget`]). `None` before any such frame.
+    ///
+    /// The seed of this replica's probes reads it at a take
+    /// ([`Prober`](super::worker_objects::Prober)). That take's own forget
+    /// runs in the standby's task, ahead of the seed or behind it. So the
+    /// forget keeps the instant it takes, and the seed reads it in either
+    /// order.
+    pub(crate) fn heard(&self) -> Option<Instant> {
+        let frame = match self.frame.load(Ordering::Acquire) {
+            0 => self.left.load(Ordering::Relaxed),
+            frame => frame,
+        };
+        let frame = frame.checked_sub(1)?;
+        Some(self.origin + Duration::from_micros(frame))
     }
 
     /// How many times this replica asked to be restored since its start.
     pub(crate) fn asks(&self) -> u64 {
         self.asked.load(Ordering::Relaxed)
-    }
-
-    /// The serve runs a standby from here: this replica is ready as a
-    /// follower only while it is synced.
-    pub(crate) fn follow(&self) {
-        self.follows.store(true, Ordering::Relaxed);
     }
 
     /// Whether the serve runs a standby that writes this lag.
@@ -436,11 +446,121 @@ impl Lag {
     }
 }
 
+/// The one writer of a [`Lag`], made with it ([`Lag::new`]): every other
+/// holder of that lag reads. The bind keeps the writer for the serve,
+/// which hands it to the standby it runs.
+pub(crate) struct LagWriter {
+    lag: Arc<Lag>,
+}
+
+impl LagWriter {
+    /// A frame of the leader's stream, or the last part of its snapshot,
+    /// left this replica at the head at `at`.
+    pub(crate) fn applied(&self, at: Instant) {
+        let before = self.store(at);
+        // The clock is read after the write: whoever read the frame before
+        // this one read it no later.
+        self.turn(before, Instant::now());
+    }
+
+    /// Forgets the last frame at the head, and tells a turn where there was
+    /// one. The standby loop's call once this replica has held the lease,
+    /// and once its lease names another leader's term: a frame it applied
+    /// before says nothing of the leader it follows next.
+    ///
+    /// The instant it takes is kept for [`Lag::heard`], and written there
+    /// first: a reader between the two writes finds it in one word or the
+    /// other. This writer is the lag's one, so no frame comes between them.
+    pub(crate) fn forget(&self) {
+        let frame = self.lag.frame.load(Ordering::Relaxed);
+        if frame != 0 {
+            self.lag.left.store(frame, Ordering::Relaxed);
+            self.lag.frame.store(0, Ordering::Release);
+            self.lag.turns.send_modify(|turns| *turns += 1);
+        }
+    }
+
+    /// Stores the frame's instant, and returns what the frame before left.
+    /// What the lag keeps of it is whole microseconds past the origin, never
+    /// more of them than `at` is past it. So the origin plus them is an
+    /// instant the clock holds, and the two sums that make the kept instant
+    /// again ([`Self::turn`], [`Lag::read`]) need no check.
+    ///
+    /// The word is that count plus one, `0` being no frame. A count of the
+    /// most the word holds, or of more, is kept one under that most.
+    fn store(&self, at: Instant) -> u64 {
+        let micros = at.saturating_duration_since(self.lag.origin).as_micros();
+        let micros = u64::try_from(micros).unwrap_or(u64::MAX - 1);
+        self.lag
+            .frame
+            .swap(micros.saturating_add(1), Ordering::Relaxed)
+    }
+
+    /// Tells a turn where the frame `before` left was none, or was as old
+    /// as the bound at `wrote`, the clock of the write that replaced it. A
+    /// reader judges the sync by the clock at its read, so one may have
+    /// read it gone whatever instant the new frame carries: an apply that
+    /// straddles the lapse writes a frame dated before it.
+    fn turn(&self, before: u64, wrote: Instant) {
+        let silent = before.checked_sub(1).is_none_or(|before| {
+            let last = self.lag.origin + Duration::from_micros(before);
+            wrote.saturating_duration_since(last) >= self.lag.within
+        });
+        if silent {
+            self.lag.turns.send_modify(|turns| *turns += 1);
+        }
+    }
+
+    /// The standby asks its leader to be restored: an event of the
+    /// leader's did not land on it.
+    pub(crate) fn asked(&self) {
+        self.lag.asked.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A standby writes this lag from here, as its build says
+    /// ([`Standby::new`]): this replica is ready as a follower only while
+    /// it is synced.
+    pub(crate) fn follow(&self) {
+        self.lag.follows.store(true, Ordering::Relaxed);
+    }
+}
+
+/// When a standby's sync lapses with no further frame at the head: the
+/// second word of one read of its lag ([`Lag::read`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Lapse {
+    /// The sync has lapsed: the clock has reached the instant the bound
+    /// ends at.
+    Lapsed,
+    /// The sync lapses at this instant, which the clock has not reached.
+    At(Instant),
+    /// The sync does not lapse on this clock, which cannot hold the instant
+    /// the bound ends at.
+    Never,
+}
+
+impl Lapse {
+    /// Whether a replica that follows is synced: its sync has not lapsed.
+    pub(crate) fn synced(self) -> bool {
+        self != Self::Lapsed
+    }
+
+    /// The instant the clock alone ends the sync at, where there is one.
+    /// A readiness whose fence is closed at its sample says it as the next
+    /// turn, or the fence's next turn where that is the earlier.
+    pub(crate) fn instant(self) -> Option<Instant> {
+        match self {
+            Self::At(lapse) => Some(lapse),
+            Self::Lapsed | Self::Never => None,
+        }
+    }
+}
+
 /// The lag a standby reads synced under: one load poll interval, and never
-/// under two of the leader's heartbeats, which an idle stream's lag reaches
-/// by itself.
-/// The lag is the first of the counts synced reads (design 5.4): the live
-/// ranks and the generation narrow the same bit with their steps.
+/// under two of the leader's heartbeats. An idle stream brings a frame a
+/// heartbeat, so its lag reaches one of them by itself.
+/// `synced` reads the lag alone: the ranks and the generation the sync
+/// state names beside it are left at zero, and narrow nothing.
 pub(crate) fn synced_within(load_poll_interval: Duration) -> Duration {
     load_poll_interval.max(2 * BEAT)
 }
@@ -587,6 +707,10 @@ struct Ended {
 pub(crate) struct Standby {
     shared: Arc<Shared>,
     follower: Follower,
+    /// The one writer of the lag `shared` reads, as the serve hands it in:
+    /// the bind made the two together ([`Lag::new`]). The standby's writes
+    /// of that lag go through it.
+    lag: LagWriter,
     /// The port of this replica's own replication listener. The leader is
     /// dialed at its advertised host under this port: replicas are
     /// configured alike.
@@ -604,16 +728,18 @@ pub(crate) struct Standby {
 }
 
 impl Standby {
-    pub(crate) fn new(shared: Arc<Shared>, port: u16) -> Self {
-        let follower = Follower::new(
-            Arc::clone(&shared.store),
-            Arc::clone(&shared.feed.log),
-            Arc::clone(&shared.objects),
-        )
-        .through(Arc::clone(&shared.generations));
+    /// The standby of the replica `shared` stands for. `lag` is the one
+    /// writer of the lag that state reads: the bind makes the two together.
+    /// The build says through it that a standby writes that lag
+    /// ([`LagWriter::follow`]): from here the replica is ready as a
+    /// follower only while it is synced.
+    pub(crate) fn new(shared: Arc<Shared>, port: u16, lag: LagWriter) -> Self {
+        lag.follow();
+        let follower = shared.follower().through(Arc::clone(&shared.generations));
         Self {
             shared,
             follower,
+            lag,
             port,
             quiet: QUIET_BEATS * BEAT,
             pace: Pace::new(RESYNC),
@@ -631,21 +757,23 @@ impl Standby {
     /// for. A replica that has held the lease is synced again at the first
     /// frame of the leader it follows next, and so is one whose lease
     /// names another leader, or the same one under another term: the sync
-    /// is with one leader's term ([`Lag::forget`]).
+    /// is with one leader's term ([`LagWriter::forget`]).
+    ///
+    /// A lease that names nobody under a stream's own term ends no stream
+    /// that stands: its leader does ([`Self::turned`]).
     pub(crate) async fn run(self, mut stop: watch::Receiver<bool>) {
-        let mut steps = self.shared.standing.clone();
+        let mut steps = self.shared.steps();
         let mut streak = Streak::default();
-        let mut led = self.shared.fence.term();
+        let mut led = self.shared.held_term();
         // The term of the leader the last stream was opened against.
         let mut followed = None;
         loop {
-            let leading = self.shared.fence.leader_term(Instant::now());
-            let leader = self.shared.leader(leading);
+            let leader = self.shared.leader(Instant::now());
             // The fence's term moves at a take alone: this replica has
             // held the lease since the loop's last look.
-            let term = self.shared.fence.term();
+            let term = self.shared.held_term();
             if term != led {
-                self.shared.lag.forget();
+                self.lag.forget();
                 led = term;
             }
             let next = if leader.is_leader || leader.address.is_empty() {
@@ -655,7 +783,7 @@ impl Standby {
                 // says nothing of the one the lease names now: this
                 // replica reads not synced until that leader's first.
                 if followed.replace(leader.term) != Some(leader.term) {
-                    self.shared.lag.forget();
+                    self.lag.forget();
                 }
                 let applied = AtomicBool::new(false);
                 let ended = tokio::select! {
@@ -673,7 +801,7 @@ impl Standby {
                         leader = %leader.controller_id,
                         address = %self.target(&leader.address),
                         why = %why,
-                        "this standby does not follow its leader; it reads not synced until it does"
+                        "this standby does not follow its leader; it reads synced only while its lag is under its bound"
                     );
                 }
                 ended.next
@@ -681,7 +809,7 @@ impl Standby {
             let wait = match next {
                 Next::Join | Next::Turn => continue,
                 Next::Lease => MOST,
-                Next::Wait => streak.wait(&self.shared.identity),
+                Next::Wait => streak.wait(self.shared.identity()),
             };
             tokio::select! {
                 () = pause(&mut steps, next == Next::Lease, wait) => {}
@@ -694,6 +822,19 @@ impl Standby {
     /// lease's sake: with [`Next::Turn`] once the lease names another
     /// holder, another term of the same one or this replica, with
     /// [`Next::Lease`] once the election is gone.
+    ///
+    /// A lease that names nobody under the stream's own term ends no
+    /// stream: the end is its leader's to say. That leader released the
+    /// lease, or its record is gone, or this replica's look failed or
+    /// read a lower term. A leader that left for a named successor says
+    /// the name at that end, behind its release's write
+    /// ([`Self::stream`]), and a step of this replica's election can read
+    /// the release first.
+    ///
+    /// The frames of a stream kept so are a leader's: it sends none once
+    /// its fence closed, and it ends the stream at its next look. One
+    /// that says nothing is left at the quiet bound. The election's steps
+    /// wait for no stream.
     async fn turned(
         &self,
         steps: &mut watch::Receiver<ElectionObservation>,
@@ -703,8 +844,11 @@ impl Standby {
             if steps.changed().await.is_err() {
                 return Next::Lease;
             }
-            let leading = self.shared.fence.leader_term(Instant::now());
-            let named = self.shared.leader(leading);
+            let named = self.shared.leader(Instant::now());
+            // Nobody under the stream's own term: its leader ends it.
+            if named.controller_id.is_empty() && named.term == leader.term {
+                continue;
+            }
             if named.controller_id != leader.controller_id
                 || named.address != leader.address
                 || named.term != leader.term
@@ -794,23 +938,35 @@ impl Ended {
 
 impl Standby {
     /// One stream's life against `leader`: the dial, the hello at the log's
-    /// head, then every batch applied and acknowledged until the stream
-    /// ends. Where the leader's log does not continue this one the leader
-    /// says so (`resync_required`) and sends its snapshot on the same
-    /// stream, in parts: they are staged, the store is restored at the last
-    /// one, whole, and the stream goes on from the snapshot's place. A
-    /// stream that ends inside a snapshot leaves the store as it was.
+    /// head, then the leader's batches until the stream ends. A batch of
+    /// events that lands draws an acknowledgement of the place reached,
+    /// sent where the frames' channel has room; a heartbeat, the word and
+    /// a part of a snapshot draw none. Where the leader's log does not
+    /// continue this one the leader says so (`resync_required`) and sends
+    /// its snapshot on the same stream, in parts: they are staged, the
+    /// store is restored at the last one, whole, and the stream goes on
+    /// from the snapshot's place. The parts follow the word, a part a
+    /// batch, and the log follows the snapshot: a part or an event that
+    /// rides the word's own batch is refused by its path. A stream that
+    /// ends inside a snapshot leaves the store as it was.
     ///
-    /// An event that does not land ends the stream, and the next one asks
-    /// to be restored ([`Standby::lost`]). `applied` is set once a frame of
-    /// the stream landed: the loop reads it where it leaves the stream
-    /// itself. A leader that opens no stream, or sends no frame, within the
-    /// quiet bound is left and asked again.
+    /// An event that does not land, refused by the standby's log or its
+    /// tables, ends the stream, and the next one asks to be restored
+    /// ([`Standby::lost`]). A value this build cannot read ends the stream
+    /// for a wait and raises no ask of its own. `applied` is set once a
+    /// frame of the stream landed: the loop reads it where it leaves the
+    /// stream itself. A leader that opens no stream, or sends no frame,
+    /// within the quiet bound is left and asked again.
+    ///
+    /// A leader that left for a named successor says the name where it
+    /// ends a stream that stood. The election is told whether the name is
+    /// this replica's ([`Shared::stream_ended`]): its next step then comes
+    /// at once, or one renew period later.
     async fn stream(&self, leader: &Leader, applied: &AtomicBool) -> Ended {
         let asks = self.asks.load(Ordering::Relaxed);
         if asks {
             self.pace.wait().await;
-            if self.shared.fence.leader_term(Instant::now()).is_some() {
+            if self.shared.leading(Instant::now()).is_some() {
                 return Ended::leads(false);
             }
         }
@@ -839,7 +995,7 @@ impl Standby {
             // under the term its store stands under. A hello that asks to
             // be restored names its place under no term, and states the
             // floor all the same.
-            term_seen: leader.term.max(self.shared.store.term()),
+            term_seen: leader.term.max(self.shared.store_term()),
             max_backlog: 0,
             last_applied_term: place.term,
         };
@@ -861,13 +1017,29 @@ impl Standby {
                 Ok(Ok(None)) => {
                     return Ended::waits(landed, "the leader ended the stream".to_owned())
                 }
-                Ok(Err(status)) => return Ended::refused(&status, landed),
+                Ok(Err(status)) => {
+                    // A leader that left for a named successor says the
+                    // name here, and nowhere else. The term is the one
+                    // this stream's leader was dialed under.
+                    self.shared.stream_ended(&status, leader.term);
+                    return Ended::refused(&status, landed);
+                }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),
             };
             let now = Instant::now();
             if batch.resync_required {
-                // The leader's snapshot follows: a second word starts its
-                // staging over.
+                // The leader's snapshot follows its word, a part a batch,
+                // and its log follows the snapshot. No leader of this build
+                // sends a part or an event beside the word, where nothing
+                // would stage the one or apply the other: the wire's guards
+                // alone.
+                if batch.snapshot.is_some() {
+                    return Ended::waits(landed, unread(PART_BESIDE_THE_WORD));
+                }
+                if !batch.events.is_empty() {
+                    return Ended::waits(landed, unread(EVENTS_BESIDE_THE_WORD));
+                }
+                // A second word starts its staging over.
                 staged = Some(Staged::default());
                 continue;
             }
@@ -893,6 +1065,11 @@ impl Standby {
                 );
                 self.asks.store(false, Ordering::Relaxed);
                 self.fresh.store(true, Ordering::Relaxed);
+                // A restore is acknowledged as a batch of events is: the
+                // leader reads there that this standby holds the
+                // snapshot's place.
+                let seq = at.seq;
+                let _ = frames.try_send(frame(Frame::Ack(proto::ReplicationAck { seq })));
             } else {
                 match self.follower.apply(&batch, now) {
                     Ok(()) => {}
@@ -936,7 +1113,7 @@ impl Standby {
             // and a head stated at its number is another event's.
             let place = self.follower.place();
             if batch.head_seq == 0 || (place.term != 0 && batch.head_seq == place.seq) {
-                self.shared.lag.applied(now);
+                self.lag.applied(now);
             }
         }
     }
@@ -954,8 +1131,8 @@ impl Standby {
     /// restore's tail.
     fn lost(&self, leader: &Leader, at: Position, landed: bool) -> Ended {
         self.asks.store(true, Ordering::Relaxed);
-        self.shared.lag.asked();
-        self.shared.lag.forget();
+        self.lag.asked();
+        self.lag.forget();
         warn!(
             controller_id = %self.shared.controller_id,
             leader = %leader.controller_id,
@@ -985,5 +1162,5 @@ fn unread(refused: Refused) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/service/controller/standby/tests.rs"]
+#[path = "../../../tests/unit/service/controller/standby/tests/mod.rs"]
 mod tests;

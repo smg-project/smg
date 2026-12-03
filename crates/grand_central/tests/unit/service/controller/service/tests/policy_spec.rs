@@ -33,9 +33,9 @@ async fn the_read_call_answers_the_standing_document_once_a_source_applied_one()
     let older = control.get_policy_spec(read(4)).await.expect_err("refused");
     assert_eq!(older.code(), Code::NotFound);
     assert_eq!(
-            older.message(),
-            "no document is held for generation 4: the spec source's document is generation 1, generation 1 stands, and the standing generation's document alone is retained"
-        );
+        older.message(),
+        "no document is held for generation 4: the spec source's document is generation 1, generation 1 stands, and the standing generation's document alone is retained"
+    );
 
     let unplaced = control
         .get_policy_spec(Request::new(proto::GetPolicySpecRequest::default()))
@@ -187,8 +187,8 @@ async fn a_dry_run_names_the_field_a_registered_filters_factory_refuses() {
     let standing = control.shared.generations.standing();
     let dry_run = |slots: u32| {
         let document = format!(
-                "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, {{ min-free: {{ slots: {slots} }} }}]\n    pick: random\n"
-            );
+            "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy, {{ min-free: {{ slots: {slots} }} }}]\n    pick: random\n"
+        );
         apply(proto::ApplyMode::DryRun, document, "yaml", "")
     };
 
@@ -241,9 +241,9 @@ async fn the_write_call_names_the_binding_that_differs_on_the_overload_switch() 
         };
         assert_eq!(issue.field_path, FIELD);
         assert_eq!(
-                issue.message,
-                format!("{FIELD} = true is not the false bindings[0] says, by its block or the block's default: a controller builds its workers with one default set of overload thresholds, so the bindings of its document say one word")
-            );
+            issue.message,
+            format!("{FIELD} = true is not the false bindings[0] says, by its block or the block's default: a controller builds its workers with one default set of overload thresholds, so the bindings of its document say one word")
+        );
     }
     assert_eq!(control.shared.generations.generation(), 1);
 }
@@ -277,6 +277,154 @@ async fn a_write_under_a_file_source_answers_read_only() {
         .into_inner();
     assert_eq!(rollback, read_only);
     assert_eq!(control.shared.generations.standing().0, 1);
+}
+
+/// An audit under a file, on the leader: the audited document serves no
+/// request and is written nowhere. The standing document runs on as the
+/// next generation with the audited profile beside its binding as a
+/// shadow. The answer is accepted, with that generation's number and
+/// digest, and reads `read_only`: the source takes no write. The read
+/// call answers the composed document and says that it is an audit's,
+/// and the sessions that wait on the door are told the generation. An
+/// audit that cannot run beside the standing document answers the
+/// standing number and one issue by its field, and a guard that names
+/// another digest refuses it. An enforce and a rollback answer
+/// `read_only` as ever and end no audit. A follower refuses an audit by
+/// the leader's name.
+#[tokio::test]
+async fn an_audit_under_a_file_source_runs_the_audited_profile_as_a_shadow() {
+    let (_elector, _standing, control) = sourced(true);
+    let generations = &control.shared.generations;
+    let file = generations.standing().1.expect("a digest").to_string();
+    let mut entries = generations.entries();
+    let write = |mode: proto::ApplyMode, document: &'static str, expected: &str| {
+        control.apply_policy_spec(apply(mode, document, "yaml", expected))
+    };
+
+    let audited = write(proto::ApplyMode::Audit, RANDOM, &file)
+        .await
+        .expect("an answer")
+        .into_inner();
+    assert!(audited.accepted && audited.read_only, "{audited:?}");
+    assert!(audited.issues.is_empty(), "{audited:?}");
+    assert_eq!(audited.generation, 2);
+    assert_ne!(audited.digest, file);
+    assert!(audited.needs.is_some(), "the feed before and after");
+    assert!(
+        entries.has_changed().expect("the door stands"),
+        "the sessions are told"
+    );
+    assert_eq!(*entries.borrow_and_update(), 2);
+    let read = from("operator-a", proto::GetPolicySpecRequest::default());
+    let standing = control.get_policy_spec(read).await;
+    let standing = standing.expect("the standing document").into_inner();
+    assert_eq!(
+        (standing.generation, standing.mode),
+        (2, i32::from(proto::ApplyMode::Audit))
+    );
+    assert_eq!(
+        (&standing.digest, standing.format.as_str()),
+        (&audited.digest, "yaml")
+    );
+    let composed = String::from_utf8(standing.document).expect("a YAML document");
+    assert!(composed.contains("shadow: audit/default"), "{composed}");
+
+    // The standing document's own profile again shadows nothing.
+    let refused = write(proto::ApplyMode::Audit, LEAST_LOAD, "")
+        .await
+        .expect("an answer")
+        .into_inner();
+    assert!(!refused.accepted && refused.read_only, "{refused:?}");
+    assert_eq!((refused.generation, &refused.digest), (2, &audited.digest));
+    let [issue] = refused.issues.as_slice() else {
+        panic!("one issue: {refused:?}")
+    };
+    assert_eq!(issue.field_path, "bindings");
+    // The file's digest is the standing one no longer.
+    let guarded = write(proto::ApplyMode::Audit, RANDOM, &file)
+        .await
+        .expect_err("another digest stands");
+    assert_eq!(guarded.code(), Code::FailedPrecondition);
+
+    // An enforce and a rollback take nothing under a file, and end no
+    // audit.
+    let read_only = proto::ApplyResult {
+        accepted: false,
+        generation: 2,
+        digest: audited.digest.clone(),
+        read_only: true,
+        ..proto::ApplyResult::default()
+    };
+    let enforced = write(proto::ApplyMode::Enforce, RANDOM, "")
+        .await
+        .expect("an answer")
+        .into_inner();
+    assert_eq!(enforced, read_only);
+    let rollback = from("operator-a", proto::RollbackRequest { generation: 1 });
+    let rolled = control.rollback_policy_spec(rollback).await;
+    assert_eq!(rolled.expect("an answer").into_inner(), read_only);
+    assert_eq!(generations.standing().0, 2);
+
+    let (_elector, _standing, follower) = sourced(false);
+    let refused = follower
+        .apply_policy_spec(apply(proto::ApplyMode::Audit, RANDOM, "yaml", ""))
+        .await
+        .expect_err("a follower");
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    assert_eq!(refused.message(), "this replica does not lead");
+    assert_eq!(follower.shared.generations.standing().0, 1);
+}
+
+/// A leader that was built with no source and holds a spec it followed
+/// takes no audit: it has no file whose next spec would end one. Its
+/// audit answers `read_only` with the standing number and digest, as its
+/// enforce does, whatever the guard, the format and the document. Nothing
+/// is validated, entered or counted. The door's own audit is refused
+/// there too, in the words an enforce is refused by, and enters nothing.
+#[tokio::test]
+async fn an_audit_on_a_leader_built_with_no_source_answers_read_only() {
+    use crate::service::controller::SpecRejected;
+
+    let (_elector, _standing, leader) = sourced(true);
+    let told = leader.shared.generations.standing_sent();
+    let told = told.expect("the file's document stands");
+    let (_elector, _standing, control) = electing(true);
+    let generations = &control.shared.generations;
+    let followed = generations.following(&told);
+    followed
+        .and_then(|following| following.land(None))
+        .expect("above no generation");
+    assert!(generations.bound() && !generations.takes_audits());
+    let (generation, digest) = generations.standing();
+    let digest = digest.expect("a digest");
+    let read_only = proto::ApplyResult {
+        accepted: false,
+        generation,
+        digest: digest.to_string(),
+        read_only: true,
+        ..proto::ApplyResult::default()
+    };
+    let counted = generations.apply_counts();
+    for (document, format, expected) in [
+        (RANDOM, "yaml", ""),
+        (RANDOM, "toml", ""),
+        ("no document at all: [", "yaml", "sha256:another"),
+    ] {
+        let audit = apply(proto::ApplyMode::Audit, document, format, expected);
+        let answer = control.apply_policy_spec(audit).await;
+        assert_eq!(answer.expect("an answer").into_inner(), read_only);
+    }
+    assert_eq!(generations.standing(), (generation, Some(digest)));
+    assert_eq!(generations.apply_counts(), counted);
+
+    // The door's own: no spec store is bound, and nothing enters.
+    let refused = generations.audit_now(RANDOM);
+    assert!(
+        matches!(&refused, Err(SpecRejected::Unpersisted(_))),
+        "{refused:?}"
+    );
+    assert_eq!(generations.standing(), (generation, Some(digest)));
+    assert!(!generations.status().expect("a source").audit);
 }
 
 /// The lease is taken before the store is told its term. In between a
@@ -356,8 +504,8 @@ async fn the_checks_of_a_write_call_run_in_one_order() {
         assert_eq!(refused.message(), "this replica does not lead");
     }
 
-    // The mode before the source: a write states its mode, and audit is
-    // not served; neither reads the read-only answer of the source.
+    // The mode before the source: a write states its mode, and one that
+    // states none does not read the read-only answer of the source.
     for mode in [unstated.into(), 99] {
         let refused = leader
             .apply_policy_spec(apply(mode, RANDOM, "yaml", ""))
@@ -369,15 +517,6 @@ async fn the_checks_of_a_write_call_run_in_one_order() {
             "mode: a write states its mode, enforce, audit or dry-run"
         );
     }
-    let audit = leader
-        .apply_policy_spec(apply(proto::ApplyMode::Audit, RANDOM, "yaml", ""))
-        .await
-        .expect_err("refused");
-    assert_eq!(audit.code(), Code::Unimplemented);
-    assert_eq!(
-        audit.message(),
-        "ApplyPolicySpec in audit mode is not served by this build"
-    );
 
     // The source before the guard: an enforce whose guard names another
     // digest is answered read-only; no write could follow it.
@@ -563,6 +702,92 @@ async fn an_enforce_under_a_spec_store_runs_as_the_next_generation() {
     );
 }
 
+/// An audit under a spec store, on the leader: the audited document
+/// serves no request. The standing document runs on as the next
+/// generation with the audited profile beside its binding as a shadow,
+/// and the answer is an enforce's: accepted, with that generation's
+/// number and digest. The read call answers the composed document and
+/// says that it is an audit's, until an enforce ends the audit. An audit
+/// that cannot run beside the standing document answers the standing
+/// number and one issue by its field, and one with no standing document
+/// to run beside is not found.
+#[tokio::test]
+async fn an_audit_under_a_spec_store_runs_the_audited_profile_as_a_shadow() {
+    let (dir, _elector, _standing, control) = stored(true);
+    let on_file = || names(dir.path()).len();
+    let read = |generation: u64| {
+        let wanted = proto::GetPolicySpecRequest { generation };
+        control.get_policy_spec(from("operator-a", wanted))
+    };
+    let write = |mode: proto::ApplyMode, document: &'static str, expected: &str| {
+        control.apply_policy_spec(apply(mode, document, "yaml", expected))
+    };
+    let (enforce, audit) = (
+        i32::from(proto::ApplyMode::Enforce),
+        i32::from(proto::ApplyMode::Audit),
+    );
+    let none = write(proto::ApplyMode::Audit, RANDOM, "")
+        .await
+        .expect_err("no standing document");
+    assert_eq!(none.code(), Code::NotFound);
+    assert_eq!(on_file(), 0);
+
+    let first = write(proto::ApplyMode::Enforce, LEAST_LOAD, "")
+        .await
+        .expect("an answer")
+        .into_inner();
+    let standing = read(0).await.expect("the standing document").into_inner();
+    assert_eq!((standing.generation, standing.mode), (1, enforce));
+
+    let audited = write(proto::ApplyMode::Audit, RANDOM, &first.digest)
+        .await
+        .expect("an answer")
+        .into_inner();
+    assert!(audited.accepted && !audited.read_only, "{audited:?}");
+    assert!(audited.issues.is_empty(), "{audited:?}");
+    assert_eq!((audited.generation, on_file()), (2, 2));
+    assert_ne!(audited.digest, first.digest);
+    let standing = read(0).await.expect("the standing document").into_inner();
+    assert_eq!((standing.generation, standing.mode), (2, audit));
+    assert_eq!(
+        (&standing.digest, standing.format.as_str()),
+        (&audited.digest, "yaml")
+    );
+    let composed = String::from_utf8(standing.document).expect("a YAML document");
+    assert!(composed.contains("shadow: audit/default"), "{composed}");
+    // The generation before it is an enforce's, as it was.
+    let older = read(1).await.expect("on file").into_inner();
+    assert_eq!((older.generation, older.mode), (1, enforce));
+    assert_eq!(older.document, LEAST_LOAD.as_bytes());
+
+    // The standing document's own profile again shadows nothing.
+    let refused = write(proto::ApplyMode::Audit, LEAST_LOAD, &audited.digest)
+        .await
+        .expect("an answer")
+        .into_inner();
+    assert!(!refused.accepted && !refused.read_only, "{refused:?}");
+    assert_eq!((refused.generation, &refused.digest), (2, &audited.digest));
+    let [issue] = refused.issues.as_slice() else {
+        panic!("one issue: {refused:?}")
+    };
+    assert_eq!(issue.field_path, "bindings");
+    assert_eq!(
+        issue.message,
+        "bindings: an audit whose profiles are the standing spec's shadows nothing"
+    );
+    assert_eq!(on_file(), 2);
+
+    // An enforce writes its document as ever, and the audit ends.
+    let third = write(proto::ApplyMode::Enforce, RANDOM, &audited.digest)
+        .await
+        .expect("an answer")
+        .into_inner();
+    assert!(third.accepted, "{third:?}");
+    let standing = read(0).await.expect("the standing document").into_inner();
+    assert_eq!((standing.generation, standing.mode), (3, enforce));
+    assert_eq!(standing.document, RANDOM.as_bytes());
+}
+
 /// A follower takes no write under a spec store either: it refuses an
 /// enforce and a rollback by the leader's name, and nothing is on file.
 #[tokio::test]
@@ -649,9 +874,9 @@ async fn a_rollback_under_a_spec_store_runs_a_generation_on_file_again() {
     for refused in gone {
         assert_eq!(refused.code(), Code::NotFound);
         assert_eq!(
-                refused.message(),
-                "no document is held for generation 9: the spec store has 3 on file, from generation 1 to generation 3"
-            );
+            refused.message(),
+            "no document is held for generation 9: the spec store has 3 on file, from generation 1 to generation 3"
+        );
     }
     assert_eq!(control.shared.generations.generation(), 3);
 }
@@ -664,4 +889,84 @@ fn a_write_call_that_found_no_place_is_told_to_ask_again() {
         full.message(),
         "32 applies wait their turn: ask again later"
     );
+}
+
+/// An audit under a file whose replica stopped leading under the call
+/// entered nothing: the caller is told to try again, as a call is that a
+/// take-over passed.
+#[test]
+fn an_audit_whose_replicas_lead_ended_is_told_to_try_again() {
+    let ended = unanswered(Unanswered::Unled);
+    assert_eq!(ended.code(), Code::Unavailable);
+    assert_eq!(
+        ended.message(),
+        "this replica's lead ended under this call and nothing was entered: retry"
+    );
+}
+
+/// The read call lists the gateways that answered a pushed document: one
+/// row for each gateway whose standing session said a `SpecAck`, in the
+/// gateways' order, with the generation its answer names. A gateway that
+/// answered nothing has no row, and a session's end takes its row. An
+/// answer changes its row once: one said again changes nothing, and
+/// neither does the answer of a session a newer one replaced.
+#[tokio::test]
+async fn the_read_call_lists_each_standing_sessions_answer_to_a_pushed_document() {
+    use crate::service::controller::gateways::SpecAnswer;
+
+    let (_elector, _standing, control) = sourced(true);
+    let now = Instant::now();
+    let term = control.shared.leading(now).expect("the bed leads");
+    let seat = |subject: &str| {
+        let gateway = told(subject).gateway();
+        let seated = control.shared.welcome(gateway, subject, term, now);
+        seated.expect("a seat")
+    };
+    let rows = || async {
+        let read = from("operator-a", proto::GetPolicySpecRequest::default());
+        let answer = control.get_policy_spec(read).await;
+        answer.expect("the standing document").into_inner().acks
+    };
+    let row = |gateway_id: &str, generation, accepted, error: &str| proto::GatewayAckRow {
+        gateway_id: gateway_id.to_owned(),
+        generation,
+        accepted,
+        error: error.to_owned(),
+    };
+
+    // Three gateways are present, and none answered yet.
+    let (ahead, behind, silent) = (seat("gateway-b"), seat("gateway-a"), seat("gateway-c"));
+    assert_eq!(rows().await, []);
+
+    // One took the standing generation and one refused another: a row
+    // carries the generation its own answer names.
+    let took = SpecAnswer {
+        generation: 1,
+        accepted: true,
+        error: String::new(),
+    };
+    let refusal = SpecAnswer {
+        generation: 7,
+        accepted: false,
+        error: "no such stage".to_owned(),
+    };
+    assert!(ahead.answered(took));
+    assert!(behind.answered(refusal.clone()));
+    let refused = row("gateway-a", 7, false, "no such stage");
+    let both = [refused.clone(), row("gateway-b", 1, true, "")];
+    assert_eq!(rows().await, both);
+
+    // An answer the row holds changes nothing: its session logs a refusal
+    // once. Nor does the answer of a session a newer one replaced.
+    assert!(!behind.answered(refusal.clone()));
+    let (replaced, newer) = (silent, seat("gateway-c"));
+    assert!(!replaced.answered(refusal));
+    assert_eq!(rows().await, both);
+
+    // A session's end takes its row: the gateway's next session answers
+    // for itself.
+    drop(ahead);
+    assert_eq!(rows().await, [refused]);
+    drop((behind, replaced, newer));
+    assert_eq!(rows().await, []);
 }

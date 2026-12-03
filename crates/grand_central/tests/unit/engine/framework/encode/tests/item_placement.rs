@@ -151,6 +151,47 @@ fn the_admitted_rows_answer_by_their_place_in_the_hosts_pools() {
     assert_eq!(bed.placed(), ((1, 1), vec![1], false));
 }
 
+/// Each row a stage reads carries its own entry of the column its host
+/// handed beside the pool. The decode that takes images stands second in
+/// its pool, and a stage reads it there, by its host's number. The
+/// encoder of the prefill's class stands second in its pool and first
+/// among the encoders offered, a list numbered anew, and a stage reads it
+/// there. Each reads the blocks the host stated for that row: not the
+/// first entry of the pool's column, and not a column of no entry.
+#[test]
+fn each_row_a_stage_reads_carries_its_own_affinity() {
+    let mut engine = engine();
+    let notes = noting(&mut engine);
+    let holding = |overlap_blocks| AffinityFacts {
+        overlap_blocks,
+        ..AffinityFacts::default()
+    };
+    let mut bed = Bed::new();
+    // The first decode takes no image and the request asks one of its
+    // decode; the first encoder is of another class than the prefill's.
+    bed.decodes = vec![
+        Candidate {
+            vision: false,
+            ..row(0, Role::Decode, 1, 0)
+        },
+        row(1, Role::Decode, 1, 0),
+    ];
+    bed.decode_affinity = vec![holding(3), holding(7)];
+    bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 0)];
+    bed.facts = vec![pushing(2), pushing(1)];
+    bed.encode_affinity = vec![holding(4), holding(9)];
+    bed.decode_images = true;
+    let (decision, placed) = bed.decide_with(&engine);
+    assert_eq!(pair_of(&decision), (0, 1));
+    assert_eq!(placed.encoders().first().map(|t| t.position), Some(1));
+    for (phase, at, blocks) in [(Phase::Decode, 1, 7), (Phase::Encode, 0, 9)] {
+        let read = noted_under(&notes, phase);
+        assert!(!read.is_empty(), "{phase:?}: no stage was asked");
+        let own = |note: &Noted| (note.at, note.blocks) == (at, Some(blocks));
+        assert!(read.iter().all(own), "{phase:?}: {read:?}");
+    }
+}
+
 #[test]
 fn a_gap_no_retry_closes_is_named_by_membership() {
     // An encoder that takes the request is registered and not ready.

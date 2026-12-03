@@ -4,7 +4,10 @@
 //! ([`DemandFacts`]). The door keeps the demands before any stage runs, in
 //! the pass that keeps its gateway's wires: a row that fails one is no
 //! candidate, and no stage, no rule and no plugin is shown it. No document
-//! writes a filter for a demand, so none can leave one out.
+//! writes a filter for a demand, so none can leave one out. A route's own
+//! rule is its caller's and stands outside the door: the call that places
+//! a request in a host's own process may ask it of a worker that fails a
+//! demand (`PlaceRequest::admits`).
 //!
 //! A worker's facts are stated by its registration. Whether it takes images
 //! is the bit its row carries
@@ -43,13 +46,11 @@
 //! runtime with the wire, the references and their pipeline with the
 //! items', vision with the request's pixels. So the name follows the
 //! pass's order whether a request states a fact as a demand or as its own.
-
-#![expect(
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
-
-use crate::engine::{decision, framework, view::Role};
+//!
+//! No code of this file names another module of the engine:
+//! [`Demands::held_by`] is written beside `Role` in `engine/view.rs`, and
+//! [`UnmetDemand::stage`] beside the stage names it answers in
+//! `engine/decision.rs`.
 
 /// Where a request's media by reference may be processed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,9 +71,11 @@ pub enum References {
 }
 
 /// What a request demands of the worker that takes it. The default demands
-/// nothing. Further demands add their fields: a host writes the rest of the
-/// type as `..Demands::default()`.
+/// nothing. Further demands add their fields: a host starts from
+/// `Demands::default()` and assigns the demands it states, since no literal
+/// of the record builds outside this crate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Demands {
     /// The runtime the request stays on: a retry states the number its
     /// first attempt's worker registered ([`DemandFacts::runtime`]), and
@@ -181,24 +184,6 @@ impl Demands {
         None
     }
 
-    /// What a worker of `role`'s pool is held to: the request's demands,
-    /// less its completion's bound and the way its constraint was decided
-    /// for a prefill worker. A prefill runs the input: the decode beside it
-    /// holds the budget and generates the tokens a constraint holds. The
-    /// door reads a request's demands through this where it judges rows:
-    /// the role is the door's to know.
-    #[must_use]
-    pub const fn held_by(self, role: Role) -> Self {
-        match role {
-            Role::Prefill => Self {
-                output_window: 0,
-                decoding: 0,
-                ..self
-            },
-            Role::Single | Role::Decode | Role::Encode => self,
-        }
-    }
-
     /// What an encoder is held to where a pair takes the request beside
     /// it: these demands less both windows and the way the constraint was
     /// decided. Such an encoder runs neither the input nor the completion:
@@ -273,23 +258,6 @@ pub struct DemandFacts {
     pub decoding: u8,
 }
 
-/// The stage a pool is shed under when none of its rows processes media by
-/// reference ([`UnmetDemand::References`]).
-pub(crate) const REFERENCES: &str = "references";
-
-/// The stage a pool is shed under when its rows that process media by
-/// reference all run the other pipeline than the request names
-/// ([`UnmetDemand::Pipeline`]).
-pub(crate) const PIPELINE: &str = "pipeline";
-
-/// The stage a pool is shed under when each of its rows states a context
-/// window that holds less than the request needs ([`UnmetDemand::Window`]).
-pub(crate) const CONTEXT_WINDOW: &str = "context-window";
-
-/// The stage a pool is shed under when none of its rows decides a
-/// constraint as the request's was decided ([`UnmetDemand::Decoding`]).
-pub(crate) const DECODING: &str = "decoding";
-
 /// The demand a worker fails first. The order is the order a host answers
 /// for them: a pool is cut to its request's runtime, then to the workers
 /// that take images, then to those that process media by reference, then
@@ -314,26 +282,6 @@ pub enum UnmetDemand {
     /// The worker decides a constraint another way than the request's was
     /// decided, or states no way.
     Decoding,
-}
-
-impl UnmetDemand {
-    /// The stage a pool this demand left nobody is shed under. A runtime is
-    /// the rest of a request's wire, and is shed as its gateway's wires
-    /// are. Vision is shed under the word of the `epd` plan's vision rule.
-    /// An encode request's encoders are shed under none of these: the
-    /// encode pass keeps their part of a demand in its one test of an
-    /// encoder, and names what they lack in its own order.
-    #[must_use]
-    pub const fn stage(self) -> &'static str {
-        match self {
-            Self::Runtime => decision::WIRES,
-            Self::Vision => framework::VISION,
-            Self::References => REFERENCES,
-            Self::Pipeline => PIPELINE,
-            Self::Window => CONTEXT_WINDOW,
-            Self::Decoding => DECODING,
-        }
-    }
 }
 
 #[cfg(test)]

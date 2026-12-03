@@ -1,0 +1,161 @@
+//! The cases of a frame whose model's binding holds its workers to labels
+//! (`match.labels`): the served decision is made among the workers whose
+//! registrations carry them, a single request's and a pair's.
+
+use super::*;
+use crate::service::controller::Controller;
+
+/// A ready single worker of [`MODEL`] named `name`, whose registration
+/// carries `tier` under the label of that name.
+fn of_tier(store: &MemoryStore, objects: &Objects<Members>, name: &str, tier: &str) -> WorkerId {
+    let key = format!("http://{name}:8000");
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role: Role::Single,
+        models: vec![MODEL.to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        labels: [("tier".to_owned(), tier.to_owned())].into(),
+        ..WorkerFacts::default()
+    };
+    written_ready(store, objects, facts)
+}
+
+/// The document of generation `generation` whose one binding holds every
+/// request to the workers of `tier`, as a controller's store applies it:
+/// validated over the catalog a controller serves, which says of itself
+/// that it holds a binding's labels.
+fn held_to(tier: &str, generation: u64) -> AppliedSpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+            "view":{{"labels":["tier={tier}"]}},
+            "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "bindings":[
+              {{"match":{{"model":"*","labels":["tier={tier}"]}},"profile":"turns"}}]}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    staged(
+        &document,
+        &Controller::served_catalog(StageRegistry::builtin()),
+    )
+}
+
+/// A frame of a model whose binding lists labels is answered workers that
+/// carry them and no other. Over two workers of each of two tiers, 48
+/// frames name the two of the binding's tier, alternates too. Under a
+/// document whose binding asks a tier no worker carries, the frame is shed
+/// with no endpoint under the engine's own name for the labels.
+#[test]
+fn a_frame_is_decided_among_the_workers_that_carry_its_bindings_labels() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let gold = ["g0", "g1"].map(|name| of_tier(&store, &objects, name, "gold"));
+    for name in ["s0", "s1"] {
+        of_tier(&store, &objects, name, "silver");
+    }
+    let applied = store.apply(held_to("gold", 1));
+    applied.expect("above the unbound start");
+    let now = Instant::now();
+    let decided = |id: u8| {
+        let frame = frame_for(MODEL, id, u64::from(id));
+        served(&store, &objects, frame, GATEWAY, (now, now), None)
+    };
+    let mut named = BTreeSet::new();
+    for id in 1..=48 {
+        let decision = decided(id);
+        let pick = decision.pick().expect("a pick");
+        named.extend(pick.targets.as_slice().iter().map(|target| target.id));
+    }
+    assert_eq!(named, BTreeSet::from(gold));
+
+    let applied = store.apply(held_to("bronze", 2));
+    applied.expect("the next generation");
+    let shed = shed_of(&decided(49));
+    assert_eq!(shed, Some((ShedReason::NoEndpoints, "binding-labels")));
+}
+
+/// A ready member `name` of [`PAIRED`] on `role`'s side, on the HTTP wire,
+/// whose registration carries `tier` under the label of that name.
+fn side_of_tier(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    (name, role): (&str, Role),
+    tier: &str,
+) -> WorkerId {
+    let key = format!("http://{name}:8000");
+    let facts = WorkerFacts {
+        key: key.clone(),
+        engine: key,
+        incarnation: 1,
+        role,
+        wire_modes: WireModes::HTTP,
+        models: vec![PAIRED.to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        labels: [("tier".to_owned(), tier.to_owned())].into(),
+        ..WorkerFacts::default()
+    };
+    written_ready(store, objects, facts)
+}
+
+/// The pair plan's document of generation `generation` whose pair binding
+/// holds its workers to those of `tier`, each side by a seeded draw, as a
+/// controller's store applies it.
+fn pair_held_to(tier: &str, generation: u64) -> AppliedSpec {
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+            "view":{{"labels":["tier={tier}"]}},
+            "profiles":{{
+              "prefills":{{"filter":["healthy"],"pick":"random"}},
+              "decodes":{{"filter":["healthy"],"pick":"random"}}}},
+            "bindings":[
+              {{"match":{{"phase":["prefill","decode"],"labels":["tier={tier}"]}},
+                "plan":"pd-pair","profiles":{{"prefill":"prefills","decode":"decodes"}}}},
+              {{"profile":"prefills"}}]}}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    staged(
+        &document,
+        &Controller::served_catalog(StageRegistry::builtin()),
+    )
+}
+
+/// A pair's frame of a model whose binding lists labels is answered a
+/// prefill and a decode that carry them, and no other. Over two workers of
+/// the binding's tier and one of another on each side, 48 frames name the
+/// two of its tier on each side, alternates too. Under a document whose
+/// binding asks a tier no worker carries, the frame is shed with no
+/// endpoint under the engine's own name for the labels.
+#[test]
+fn a_pairs_frame_is_decided_among_the_workers_of_each_side_that_carry_its_labels() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    let of = |side, tier| side_of_tier(&store, &objects, side, tier);
+    let prefills = [("p0", Role::Prefill), ("p1", Role::Prefill)].map(|side| of(side, "gold"));
+    let decodes = [("d0", Role::Decode), ("d1", Role::Decode)].map(|side| of(side, "gold"));
+    for side in [("p2", Role::Prefill), ("d2", Role::Decode)] {
+        of(side, "silver");
+    }
+    let applied = store.apply(pair_held_to("gold", 1));
+    applied.expect("above the unbound start");
+    let now = Instant::now();
+    let decided = |n: u8| {
+        let frame = at_prefill(n, WireModes::HTTP, None);
+        served_pair(&store, &objects, frame, GATEWAY, now)
+    };
+    let mut named = [BTreeSet::new(), BTreeSet::new()];
+    for n in 1..=48 {
+        for (prefill, decode) in pairs_of(&decided(n)) {
+            named[0].insert(prefill);
+            named[1].insert(decode);
+        }
+    }
+    assert_eq!(named, [BTreeSet::from(prefills), BTreeSet::from(decodes)]);
+
+    let applied = store.apply(pair_held_to("bronze", 2));
+    applied.expect("the next generation");
+    let shed = shed_of(&decided(49));
+    assert_eq!(shed, Some((ShedReason::NoEndpoints, "binding-labels")));
+}

@@ -48,6 +48,9 @@ pub(crate) struct ToolLoopState {
     pub existing_mcp_list_tools_labels: HashSet<String>,
     /// Transformed output items (mcp_call, web_search_call, etc.) - stored to avoid reconstruction
     pub mcp_call_items: Vec<Value>,
+    /// The output index the client read for each of `mcp_call_items`, kept
+    /// by the streamed loop alone (see [`Self::retain_streamed_item`]).
+    streamed_item_indices: Vec<usize>,
     /// The `mcp_list_tools` items this loop renders, built at their first use
     /// and kept (see [`Self::mcp_list_tools_items`]).
     mcp_list_tools_items: Option<Vec<Value>>,
@@ -68,6 +71,7 @@ impl ToolLoopState {
             conversation_history: Vec::new(),
             existing_mcp_list_tools_labels: known_labels,
             mcp_call_items: Vec::new(),
+            streamed_item_indices: Vec::new(),
             mcp_list_tools_items: None,
             history_in_payload: 0,
         }
@@ -153,6 +157,51 @@ impl ToolLoopState {
                 self.mcp_call_items.extend(openai_output_items);
             }
         }
+    }
+
+    /// Says that the items recorded since the last one placed are those of
+    /// the streamed call the client read at `output_index`: the call's own
+    /// item and the items its output carried. They take the place of that
+    /// index, behind the last kept item of no higher index: an upstream may
+    /// close its calls in another order than it opened them, and the
+    /// response lists them in the order the stream numbered them. The
+    /// usual turn closes its calls in that order: the last kept item is
+    /// found at once and nothing moves.
+    fn streamed_call_recorded(&mut self, output_index: usize) {
+        let placed = self
+            .streamed_item_indices
+            .len()
+            .min(self.mcp_call_items.len());
+        let recorded = self.mcp_call_items.len() - placed;
+        self.streamed_item_indices
+            .resize(self.mcp_call_items.len(), output_index);
+        let at = self.streamed_item_indices[..placed]
+            .iter()
+            .rposition(|&index| index <= output_index)
+            .map_or(0, |last| last + 1);
+        if at < placed {
+            self.streamed_item_indices[at..].rotate_right(recorded);
+            self.mcp_call_items[at..].rotate_right(recorded);
+        }
+    }
+
+    /// Keeps an item of a streamed turn that the last turn's own output
+    /// does not carry (a call that did not run, an item a cut turn or the
+    /// tool-call limit left half-open, an item the upstream closed in an
+    /// earlier turn whose calls ran or in the turn that limit ended) for the
+    /// final response, at
+    /// the place of `output_index`, the index the client read for it: before
+    /// the first kept item of a higher index. So the response lists a turn's
+    /// items in the order the stream numbered them, whatever the order they
+    /// were closed in.
+    pub fn retain_streamed_item(&mut self, output_index: usize, item: Value) {
+        let at = self
+            .streamed_item_indices
+            .iter()
+            .position(|&index| index > output_index)
+            .unwrap_or(self.streamed_item_indices.len());
+        self.streamed_item_indices.insert(at, output_index);
+        self.mcp_call_items.insert(at, item);
     }
 }
 
@@ -408,6 +457,7 @@ async fn close_streaming_call(
     {
         return false;
     }
+    let output_index = call.effective_output_index();
     state.record_call(
         dispatch.session.is_builtin_tool(&call.name),
         call.call_id,
@@ -416,21 +466,27 @@ async fn close_streaming_call(
         output_str,
         mcp_call_item,
     );
+    state.streamed_call_recorded(output_index);
     true
 }
 
-/// The calls of a batch beyond the request's tool-call allowance: none runs.
-/// Each is closed on the wire under the type the stream announced for it,
-/// with the item the non-streamed loop renders for the same call
-/// ([`not_executed_tool_call_item`]): an `mcp_call` gets
+/// The calls the streamed loop does not run: those of a batch beyond the
+/// request's tool-call allowance ([`NOT_EXECUTED_AT_TOOL_CALL_LIMIT`]), or a
+/// call an upstream turn left half-open when its stream broke
+/// ([`NOT_EXECUTED_AT_STREAM_BREAK`]); `error` says which. None runs. Each
+/// is closed on the wire under the type the stream announced for it, with
+/// the item of [`not_executed_tool_call_item`] (the item the non-streamed
+/// loop renders for a call past the allowance): an `mcp_call` gets
 /// `response.mcp_call.failed` and then its `response.output_item.done`; a
 /// call in a hosted format gets its `response.output_item.done` alone (the
 /// API has no failed sub-event for those item types; the item's status says
-/// it). So no item the stream announced stays open, and each takes its place
-/// among the final response's items after the calls that ran. Returns false
-/// when the client left.
+/// it). So no item the stream announced stays open, and each takes the place
+/// of its output index among the final response's items (see
+/// [`ToolLoopState::retain_streamed_item`]). Returns false when the client
+/// left.
 pub(crate) async fn skip_streaming_tool_calls(
     skipped: Vec<FunctionCallInProgress>,
+    error: &str,
     session: &McpToolSession<'_>,
     format_registry: &FormatRegistry,
     tx: &SseSender,
@@ -453,6 +509,7 @@ pub(crate) async fn skip_streaming_tool_calls(
             &server_label,
             &call.name,
             arguments,
+            error,
         );
         if let Some(obj) = item.as_object_mut() {
             obj.insert("id".to_string(), Value::String(item_id.clone()));
@@ -493,7 +550,43 @@ pub(crate) async fn skip_streaming_tool_calls(
             return false;
         }
 
-        state.mcp_call_items.push(item);
+        state.retain_streamed_item(output_index, item);
+    }
+    true
+}
+
+/// The items other than function calls that an upstream turn left half-open
+/// when it was cut behind a call that ran or stopped there at the tool-call
+/// limit, as
+/// [`super::StreamingToolHandler::take_open_items`] hands them over: each gets the
+/// `response.output_item.done` the upstream did not write, with the item as
+/// closed there, and takes the place of its output index among the final
+/// response's items (see [`ToolLoopState::retain_streamed_item`]). Returns
+/// false when the client left.
+pub(crate) async fn close_streaming_open_items(
+    open_items: Vec<(usize, Value)>,
+    tx: &SseSender,
+    state: &mut ToolLoopState,
+    sequence_number: &mut u64,
+) -> bool {
+    for (output_index, item) in open_items {
+        let done_payload = json!({
+            "type": OutputItemEvent::DONE,
+            "sequence_number": *sequence_number,
+            "output_index": output_index,
+            "item": item
+        });
+        *sequence_number += 1;
+        let done_event = format!(
+            "event: {}\ndata: {}\n\n",
+            OutputItemEvent::DONE,
+            done_payload
+        );
+        if tx.send(Ok(Bytes::from(done_event))).await.is_err() {
+            return false;
+        }
+
+        state.retain_streamed_item(output_index, item);
     }
     true
 }
@@ -978,15 +1071,10 @@ fn build_approval_response(
     Ok(response)
 }
 
-/// The upstream's output items a response keeps when the loop ends short of
-/// an answer: everything but the model's asks for server calls (the
-/// `function_call` items bound to the session's tools), which the loop
-/// renders as its own `mcp_call` items; a client function's call stays.
-pub(crate) fn retained_output_items(
-    output_array: &[Value],
-    original_body: &ResponsesRequest,
-) -> Vec<Value> {
-    let user_function_names: HashSet<&str> = original_body
+/// The names of the functions the request declares itself (its tools of type
+/// `function`).
+fn request_function_names(original_body: &ResponsesRequest) -> HashSet<&str> {
+    original_body
         .tools
         .as_deref()
         .map(|tools| {
@@ -1000,8 +1088,69 @@ pub(crate) fn retained_output_items(
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
+/// The names of the functions the client runs: those the request declares
+/// itself that the session does not expose. A call for one is never the
+/// session's, in either mode: it stays a `function_call` item, and the loop
+/// ends behind the upstream turn that holds it, since that call waits for
+/// the client's answer. Empty for a request that declares no function.
+pub(crate) fn client_function_names<'a>(
+    original_body: &'a ResponsesRequest,
+    session: &McpToolSession<'_>,
+) -> HashSet<&'a str> {
+    let mut names = request_function_names(original_body);
+    names.retain(|name| !session.has_exposed_tool(name));
+    names
+}
+
+/// The response of a round that holds a call for a function the client
+/// runs: the session calls of the round ran and stand as the loop's own
+/// items, the model's asks for them leave, the client's call stays as the
+/// upstream wrote it. A loop that ran no call answers the round as the
+/// upstream wrote it.
+fn client_call_response(
+    mut response: Value,
+    mut state: ToolLoopState,
+    session: &McpToolSession<'_>,
+    original_body: &ResponsesRequest,
+) -> Value {
+    if state.total_calls > 0 {
+        if let Some(output_array) = response.get_mut("output").and_then(Value::as_array_mut) {
+            let retained_items = client_call_output_items(output_array, original_body, session);
+            *output_array = retained_items;
+        }
+        inject_mcp_metadata_last(&mut response, &mut state, session);
+    }
+    response
+}
+
+/// The upstream's output items a response keeps when the loop ends short of
+/// an answer: everything but the model's asks for server calls (the
+/// `function_call` items bound to the session's tools), which the loop
+/// renders as its own `mcp_call` items; a client function's call stays.
+pub(crate) fn retained_output_items(
+    output_array: &[Value],
+    original_body: &ResponsesRequest,
+) -> Vec<Value> {
+    without_other_function_calls(output_array, &request_function_names(original_body))
+}
+
+/// [`retained_output_items`] for a response that ends at a call the client
+/// runs: the session ran every call for a name it exposes, a name the
+/// request declares too, so only the calls for the client's own functions
+/// stay.
+pub(crate) fn client_call_output_items(
+    output_array: &[Value],
+    original_body: &ResponsesRequest,
+    session: &McpToolSession<'_>,
+) -> Vec<Value> {
+    without_other_function_calls(output_array, &client_function_names(original_body, session))
+}
+
+/// The items but the function calls for a name outside `kept_names`.
+fn without_other_function_calls(output_array: &[Value], kept_names: &HashSet<&str>) -> Vec<Value> {
     output_array
         .iter()
         .filter(|item| {
@@ -1012,7 +1161,7 @@ pub(crate) fn retained_output_items(
 
             item.get("name")
                 .and_then(|value| value.as_str())
-                .is_some_and(|name| user_function_names.contains(name))
+                .is_some_and(|name| kept_names.contains(name))
         })
         .cloned()
         .collect()
@@ -1055,6 +1204,7 @@ pub(crate) async fn execute_tool_loop(
 
     let mut state = ToolLoopState::new(existing_mcp_list_tools_labels.to_vec());
     let max_tool_calls = original_body.max_tool_calls.map(|n| n as usize);
+    let client_functions = client_function_names(original_body, session);
     let mut current_payload = initial_payload;
 
     info!(
@@ -1086,6 +1236,28 @@ pub(crate) async fn execute_tool_loop(
             }
             Round::Calls(response_json, function_calls) => (response_json, function_calls),
         };
+
+        // The client runs the functions of its own: a call for one is not
+        // sent to the session, and the round that holds one is the loop's
+        // last.
+        let round_calls = function_calls.len();
+        let function_calls = if client_functions.is_empty() {
+            function_calls
+        } else {
+            function_calls
+                .into_iter()
+                .filter(|call| !client_functions.contains(call.name.as_str()))
+                .collect()
+        };
+        let waits_for_client = function_calls.len() != round_calls;
+        if function_calls.is_empty() {
+            return Ok(client_call_response(
+                response_json,
+                state,
+                session,
+                original_body,
+            ));
+        }
 
         state.iteration += 1;
         Metrics::record_mcp_tool_iteration(&original_body.model);
@@ -1131,6 +1303,15 @@ pub(crate) async fn execute_tool_loop(
             }
         }
 
+        if waits_for_client {
+            return Ok(client_call_response(
+                response_json,
+                state,
+                session,
+                original_body,
+            ));
+        }
+
         resume_payload_in_place(&mut current_payload, state.history_to_append(), false)?;
     }
 }
@@ -1142,12 +1323,18 @@ pub(crate) const TOOL_CALL_LIMIT_REASON: &str = "max_tool_calls";
 /// allowance was spent before it, in both modes.
 pub(crate) const NOT_EXECUTED_AT_TOOL_CALL_LIMIT: &str =
     "Not executed - response stopped due to limit";
+/// The error of a call the streamed loop did not run because the upstream
+/// turn's stream broke before the call was complete.
+pub(crate) const NOT_EXECUTED_AT_STREAM_BREAK: &str =
+    "Not executed - the upstream stream ended before this call was complete";
 
-/// The item of a call the loop did not run because the request's tool-call
-/// allowance was spent before it, in the call's own format, in both modes:
-/// an `mcp_call` that `failed` with [`NOT_EXECUTED_AT_TOOL_CALL_LIMIT`], or,
-/// for a tool answered in a hosted format, the item type the stream announces
-/// for the call (`web_search_call`, ...) with the status `failed`. The id is
+/// The item of a call the loop did not run, in the call's own format, in
+/// both modes: an `mcp_call` that `failed` with `error`
+/// ([`NOT_EXECUTED_AT_TOOL_CALL_LIMIT`] where the request's tool-call
+/// allowance was spent before the call, [`NOT_EXECUTED_AT_STREAM_BREAK`]
+/// where the turn's stream broke before the call was complete), or, for a
+/// tool answered in a hosted format, the item type the stream announces for
+/// the call (`web_search_call`, ...) with the status `failed`. The id is
 /// derived from the call's, as an executed call's is.
 fn not_executed_tool_call_item(
     response_format: ResponseFormat,
@@ -1155,16 +1342,11 @@ fn not_executed_tool_call_item(
     server_label: &str,
     tool_name: &str,
     arguments: &str,
+    error: &str,
 ) -> Value {
     if response_format == ResponseFormat::Passthrough {
-        let mut item = build_mcp_call_item(
-            tool_name,
-            arguments,
-            "",
-            server_label,
-            false,
-            Some(NOT_EXECUTED_AT_TOOL_CALL_LIMIT),
-        );
+        let mut item =
+            build_mcp_call_item(tool_name, arguments, "", server_label, false, Some(error));
         if let Some(obj) = item.as_object_mut() {
             obj.insert(
                 "id".to_string(),
@@ -1174,7 +1356,7 @@ fn not_executed_tool_call_item(
         return item;
     }
     let mut item = build_transformed_mcp_call_item(
-        &json!({ "error": NOT_EXECUTED_AT_TOOL_CALL_LIMIT }),
+        &json!({ "error": error }),
         response_format,
         item_id_source,
         server_label,
@@ -1407,21 +1589,7 @@ fn build_incomplete_response(
         json!({ "reason": reason }),
     );
 
-    let user_function_names: HashSet<&str> = original_body
-        .tools
-        .as_deref()
-        .map(|tools| {
-            tools
-                .iter()
-                .filter_map(|tool| match tool {
-                    ResponseTool::Function(function_tool) => {
-                        Some(function_tool.function.name.as_str())
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let user_function_names = request_function_names(original_body);
 
     // The calls this loop ran, each already among the executed items: a turn
     // the allowance cut in two renders them once.
@@ -1473,6 +1641,7 @@ fn build_incomplete_response(
                     &resolved_label,
                     tool_name,
                     args,
+                    NOT_EXECUTED_AT_TOOL_CALL_LIMIT,
                 ));
             }
         }

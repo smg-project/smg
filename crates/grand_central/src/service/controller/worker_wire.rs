@@ -10,13 +10,19 @@
 //! row past [`ROW_BYTES`] whole: an answer's two rows and a snapshot's page
 //! then fit a frame.
 
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Instant};
 
 use prost::Message as _;
 
+// A file imports what it reads from its home, and the home of these names
+// is `service::protocol::told_rows`: the gateway's watcher reads them too.
+// This line names them here, where they stood. The controller's files and
+// the cases read them by this module, and changes in flight stand on many
+// of those files. One change turns every reader to the home, and this line
+// leaves with it.
+pub(crate) use crate::service::protocol::told_rows::{
+    demand_facts, narrow, offer, refused, told_change, told_row, Refused,
+};
 use crate::{
     document::operator::snapshot,
     engine::{
@@ -28,22 +34,12 @@ use crate::{
         replication::{Entry, Event as Written},
     },
     store::{
-        membership::blank, GatewayId, HealthPolicy, MembershipChange, Overload, Position,
-        ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
+        membership::blank, EncodeHandoff, EncodeOffer, HealthPolicy, HttpVersion, MembershipChange,
+        Overload, Position, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
         WorkerStatus,
     },
+    worker_host::runtime,
 };
-
-/// A request field the door refuses: its path in the request, and why.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Refused {
-    pub(crate) path: &'static str,
-    pub(crate) why: &'static str,
-}
-
-const fn refused(path: &'static str, why: &'static str) -> Refused {
-    Refused { path, why }
-}
 
 /// What a new row names itself: its wire, and its role.
 const NEW_WIRE: Refused = refused("spec.wire", "a new row names its one wire");
@@ -110,6 +106,15 @@ const fn role(role: Role) -> proto::Role {
     }
 }
 
+/// The wire's word for the HTTP version a row states.
+const fn http_version(version: HttpVersion) -> proto::HttpVersion {
+    match version {
+        HttpVersion::Unknown => proto::HttpVersion::Unspecified,
+        HttpVersion::Http11 => proto::HttpVersion::Http11,
+        HttpVersion::Http2 => proto::HttpVersion::Http2,
+    }
+}
+
 const fn health_policy(policy: HealthPolicy) -> proto::HealthPolicy {
     proto::HealthPolicy {
         failure_threshold: policy.failure_threshold,
@@ -171,6 +176,7 @@ fn told(id: WorkerId, facts: &WorkerFacts, state: WorkerStatus, revision: u64) -
         reachable: Some(reachable(facts.reachable_from)),
         policy: facts.labels.get("policy").cloned().unwrap_or_default(),
         engine: facts.engine.clone(),
+        encode: stated_offer(&facts.encode),
         ..numbers(id, facts, state, revision)
     };
     // A scrape reads the row's engine kind as its family.
@@ -223,6 +229,9 @@ fn numbers(
         health_policy: Some(health_policy(facts.health)),
         demand_facts: stated_demand_facts(facts.demand_facts),
         vision: facts.vision,
+        priority: facts.priority,
+        drain_settle_secs: facts.drain_settle_secs,
+        http_version: http_version(facts.http_version) as i32,
         ..Default::default()
     }
 }
@@ -249,28 +258,48 @@ fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
     })
 }
 
-/// The store's facts of the contract's block. The way to decide a
-/// constraint is a byte in the store: a wider number is refused by `path`,
-/// in a registration and in a told row alike.
-fn demand_facts(block: &proto::DemandFacts, path: &'static str) -> Result<DemandFacts, Refused> {
-    // Every field by its name: one the contract gains stops the build here,
-    // so none passes unread.
-    let proto::DemandFacts {
-        runtime,
-        references,
-        host_pipeline,
-        window,
-        decoding,
-    } = block;
-    let decoding = u8::try_from(*decoding)
-        .map_err(|_| refused(path, "a way to decide a constraint is at most 255"))?;
-    Ok(DemandFacts {
-        runtime: *runtime,
-        references: *references,
-        host_pipeline: *host_pipeline,
-        window: *window,
-        decoding,
+/// The contract's block of a worker's end of the encode handoff: its
+/// numbers ([`offer_numbers`]) with its two texts laid over them, the
+/// connector and the contract. An offer that states nothing tells no block,
+/// so its row is the row a build before the block told, byte for byte. An
+/// offer that states a role, a text or references tells its block, also
+/// where it names no form.
+fn stated_offer(offer: &EncodeOffer) -> Option<proto::EncodeOffer> {
+    (*offer != EncodeOffer::default()).then(|| proto::EncodeOffer {
+        connector: offer.connector.clone().unwrap_or_default(),
+        contract: offer.contract.clone().unwrap_or_default(),
+        ..offer_numbers(offer)
     })
+}
+
+/// The fields of the block that are no text, in a block whose two texts
+/// are empty. Nothing is allocated to tell them, so [`weight`] measures an
+/// offer's numbers here and copies no text.
+const fn offer_numbers(offer: &EncodeOffer) -> proto::EncodeOffer {
+    // Every field by its name: one the store's type gains stops the build
+    // here, so none stays behind unseen.
+    let EncodeOffer {
+        handoff,
+        producer,
+        consumer,
+        connector: _,
+        references,
+        contract: _,
+    } = offer;
+    let handoff = match handoff {
+        EncodeHandoff::None => proto::EncodeHandoff::Unspecified,
+        EncodeHandoff::Push => proto::EncodeHandoff::Push,
+        EncodeHandoff::Rendezvous => proto::EncodeHandoff::Rendezvous,
+        EncodeHandoff::PreparedInput => proto::EncodeHandoff::PreparedInput,
+    };
+    proto::EncodeOffer {
+        handoff: handoff as i32,
+        producer: *producer,
+        consumer: *consumer,
+        connector: String::new(),
+        references: *references,
+        contract: String::new(),
+    }
 }
 
 /// A new key's row.
@@ -361,7 +390,7 @@ pub(crate) fn event(
 /// cases' full row holds them together: a text the row gains later is
 /// stated in that row first.
 fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
-    use prost::encoding::{btree_map, encoded_len_varint, string};
+    use prost::encoding::{btree_map, encoded_len_varint, key_len, string};
     // A length's own bytes, and a text under its tag: nothing when empty.
     let length = |bytes: usize| encoded_len_varint(u64::try_from(bytes).unwrap_or(u64::MAX));
     let text = |tag: u32, text: &String| {
@@ -390,9 +419,24 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
         Reachability::Any => 4,
         Reachability::Gateway(_) => 20,
     };
+    // An encode offer's block: its numbers, its connector and its contract
+    // as texts under them, and the block's own key and length. An offer
+    // that states nothing is no block.
+    let offer = if facts.encode == EncodeOffer::default() {
+        0
+    } else {
+        let numbers = offer_numbers(&facts.encode).encoded_len();
+        let connector = facts.encode.connector.as_ref();
+        let contract = facts.encode.contract.as_ref();
+        let block = numbers
+            + connector.map_or(0, |connector| text(4, connector))
+            + contract.map_or(0, |contract| text(6, contract));
+        key_len(30) + length(block) + block
+    };
     row.encoded_len()
         + (family + length(signals + family) - length(signals))
         + reachable
+        + offer
         + text(2, &facts.key)
         + text(4, &facts.key)
         + text(7, &facts.engine_kind)
@@ -433,11 +477,13 @@ fn maker_weight(maker: &Registrant) -> usize {
 /// Refuses, by its fact's path, a row the log would not give back whole. A
 /// standby builds its rows from the log, so it would hold the row without
 /// the fact, and a promoted one would decide by other facts than its leader
-/// did. The row on the wire carries a pairing's port alone and no encode
-/// offer, priority or drain window, and it reads an empty zone and a zero
-/// admission window, block size or port as none. The facts are written as
-/// the log writes them and read back as a standby reads them, so a fact the
-/// wire gains is taken here with no second list.
+/// did. The row on the wire carries a pairing's port alone. It reads an
+/// empty zone, an empty connector of an encode offer and a zero admission
+/// window, block size or port as none. The facts are written as the log
+/// writes them and read back as a standby reads them, so a fact the wire
+/// gains is taken here with no second list. A text the log tells comes back
+/// as it was told, so the door holds an encode offer's connector to no rule
+/// of its words.
 #[cfg_attr(
     not(any(test, feature = "discovery")),
     expect(dead_code, reason = "the host's door asks it of each registration")
@@ -449,7 +495,6 @@ pub(crate) fn carried(facts: &WorkerFacts) -> Result<(), Refused> {
     let lost = [
         ("row.pairing", back.pairing != facts.pairing),
         ("row.encode", back.encode != facts.encode),
-        ("row.priority", back.priority != facts.priority),
         ("row.zone", back.zone != facts.zone),
         ("row.max_running", back.max_running != facts.max_running),
         (
@@ -459,10 +504,6 @@ pub(crate) fn carried(facts: &WorkerFacts) -> Result<(), Refused> {
         (
             "row.bootstrap_port",
             back.bootstrap_port != facts.bootstrap_port,
-        ),
-        (
-            "row.drain_settle_secs",
-            back.drain_settle_secs != facts.drain_settle_secs,
         ),
         ("row", back != *facts),
     ];
@@ -547,34 +588,43 @@ pub(crate) fn start_again(floor: Position) -> proto::WorkerEvent {
 
 /// A log entry of a membership or status write in its envelope, at the
 /// entry's position and term. `None` for any other entry, and for a shape
-/// the store never tells.
+/// the store never tells. An entry's kind says which it is: a status
+/// entry holds no row, and its event tells none.
 pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
-    let Written::Member {
-        epoch,
-        change,
-        row,
-        left,
-    } = &entry.event
-    else {
-        return None;
+    let (epoch, told) = match &entry.event {
+        Written::Member {
+            epoch,
+            change,
+            row,
+            left,
+        } => {
+            let told = match (*change, row.as_deref(), left.as_deref()) {
+                (MembershipChange::Registered { .. }, Some(new), _) => registered(new),
+                (
+                    MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. },
+                    Some(now),
+                    _,
+                ) => relabelled(now),
+                // A fresh row is pending: any other status the write left
+                // came over from the old incarnation.
+                (MembershipChange::Replaced { .. }, Some(new), Some(old)) => {
+                    replaced(old, new, new.status != WorkerStatus::Pending)
+                }
+                (MembershipChange::Removed { .. }, _, Some(last)) => removed(last),
+                _ => return None,
+            };
+            (*epoch, told)
+        }
+        Written::Status {
+            epoch,
+            id,
+            from,
+            to,
+            ..
+        } => (*epoch, status_changed(*id, *from, *to)),
+        Written::Term | Written::Generation { .. } => return None,
     };
-    let told = match (*change, row.as_deref(), left.as_deref()) {
-        (MembershipChange::Registered { .. }, Some(new), _) => registered(new),
-        (MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. }, Some(now), _) => {
-            relabelled(now)
-        }
-        // A fresh row is pending: any other status the write left came
-        // over from the old incarnation.
-        (MembershipChange::Replaced { .. }, Some(new), Some(old)) => {
-            replaced(old, new, new.status != WorkerStatus::Pending)
-        }
-        (MembershipChange::Removed { .. }, _, Some(last)) => removed(last),
-        (MembershipChange::StatusChanged { id, from, to }, Some(_), _) => {
-            status_changed(id, from, to)
-        }
-        _ => return None,
-    };
-    Some(event(told, entry.at.seq, *epoch, entry.at.term))
+    Some(event(told, entry.at.seq, epoch, entry.at.term))
 }
 
 /// A log entry as a standby is sent it. An entry this build
@@ -583,7 +633,7 @@ pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
 pub(crate) fn replication(entry: &Entry) -> proto::ReplicationEvent {
     use proto::replication_event::Event as Sent;
     let event = match &entry.event {
-        Written::Member { .. } => member(entry).map(Sent::Membership),
+        Written::Member { .. } | Written::Status { .. } => member(entry).map(Sent::Membership),
         Written::Term => Some(Sent::TermStart(proto::TermStart {})),
         Written::Generation { generation } => Some(Sent::Generation(generation_told(*generation))),
     };
@@ -602,214 +652,6 @@ pub(crate) fn generation_told(generation: u64) -> proto::GenerationEvent {
         }),
         document: None,
     }
-}
-
-const fn unknown(path: &'static str) -> Refused {
-    refused(path, "a value this build does not know")
-}
-
-/// A count the wire carries wide and the store holds narrow.
-fn narrow(value: u32, path: &'static str) -> Result<u16, Refused> {
-    u16::try_from(value).map_err(|_| refused(path, "past the store's width"))
-}
-
-/// The store's status of the wire's; `None` for a word this build does not
-/// know.
-fn told_status(status: i32) -> Option<WorkerStatus> {
-    Some(match proto::WorkerStatus::try_from(status).ok()? {
-        proto::WorkerStatus::Pending => WorkerStatus::Pending,
-        proto::WorkerStatus::Ready => WorkerStatus::Ready,
-        proto::WorkerStatus::NotReady => WorkerStatus::NotReady,
-        proto::WorkerStatus::Failed => WorkerStatus::Failed,
-        proto::WorkerStatus::Draining => WorkerStatus::Draining,
-        proto::WorkerStatus::Unspecified => return None,
-    })
-}
-
-/// The store's row of the wire's, the standby's half of [`row`]: every fact
-/// the wire's row tells, as told, the admission instant `now` less the age
-/// the row crossed with. Of a pairing descriptor the wire's row tells the
-/// bootstrap port alone. The facts it does not tell (the store's typed
-/// descriptor, the priority) stand at the store's defaults: no call states
-/// them in this build.
-///
-/// A value this build cannot hold (a status, a role or a scope it does not
-/// know, a count past the store's width) is refused by its path: a standby
-/// that guessed would hold another row than its leader's.
-pub(crate) fn told_row(told: &proto::WorkerRow, now: Instant) -> Result<WorkerRow, Refused> {
-    use proto::reachability::Scope;
-    let status = told_status(told.status).ok_or_else(|| unknown("row.status"))?;
-    let role = match proto::Role::try_from(told.role) {
-        Ok(proto::Role::Single) => Role::Single,
-        Ok(proto::Role::Prefill) => Role::Prefill,
-        Ok(proto::Role::Decode) => Role::Decode,
-        Ok(proto::Role::Encode) => Role::Encode,
-        Ok(proto::Role::Unspecified) | Err(_) => return Err(unknown("row.role")),
-    };
-    // A wire this build does not know is a bit `from_bits` drops.
-    let wire_modes = u8::try_from(told.wire)
-        .map(WireModes::from_bits)
-        .ok()
-        .filter(|modes| i32::from(modes.bits()) == told.wire)
-        .ok_or_else(|| unknown("row.wire"))?;
-    let reachable_from = match told.reachable.as_ref().and_then(|from| from.scope.as_ref()) {
-        Some(Scope::Any(true)) => Reachability::Any,
-        Some(Scope::GatewayId(gateway)) => u64::from_str_radix(gateway, 16)
-            .map(|gateway| Reachability::Gateway(GatewayId(gateway)))
-            .map_err(|_| unknown("row.reachable"))?,
-        Some(Scope::Any(false)) | None => return Err(unknown("row.reachable")),
-    };
-    let overload = told
-        .overload
-        .as_ref()
-        .ok_or_else(|| unknown("row.overload"))?;
-    let signals = told
-        .signals
-        .as_ref()
-        .ok_or_else(|| unknown("row.signals"))?;
-    let policy = told
-        .health_policy
-        .as_ref()
-        .ok_or_else(|| unknown("row.health_policy"))?;
-    // Of a descriptor the leader tells the bootstrap port alone ([`row`]):
-    // one that tells more is of a build this one does not follow. A number
-    // the contract reserves is no field: the generated reader passes over
-    // it, so a row that states one reads as the row of its port alone.
-    let port = told
-        .pairing
-        .as_ref()
-        .map_or(0, |pairing| pairing.bootstrap_port);
-    let port_alone = proto::PairingDescriptor {
-        bootstrap_port: port,
-        ..Default::default()
-    };
-    if told
-        .pairing
-        .as_ref()
-        .is_some_and(|told| *told != port_alone)
-    {
-        return Err(unknown("row.pairing"));
-    }
-    let bootstrap_port = narrow(port, "row.pairing.bootstrap_port")?;
-    let facts = WorkerFacts {
-        key: told.registration_key.clone(),
-        engine: told.engine.clone(),
-        incarnation: told.incarnation,
-        role,
-        wire_modes,
-        engine_kind: told.runtime.clone(),
-        models: told.models.clone(),
-        dp_rank: narrow(told.dp_rank, "row.dp_rank")?,
-        dp_size: narrow(told.dp_size, "row.dp_size")?,
-        labels: told
-            .labels
-            .iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect(),
-        zone: (!told.zone.is_empty()).then(|| told.zone.clone()),
-        max_running: (told.max_running != 0).then_some(told.max_running),
-        kv_block_size: (told.kv_block_size != 0).then_some(told.kv_block_size),
-        bootstrap_port: (bootstrap_port != 0).then_some(bootstrap_port),
-        reachable_from,
-        signals: Signals {
-            events: signals.events,
-            loads: signals.loads,
-            scrape_interval_ms: signals.scrape_interval_ms,
-        },
-        health: HealthPolicy {
-            failure_threshold: policy.failure_threshold,
-            success_threshold: policy.success_threshold,
-            check_interval_ms: policy.check_interval_ms,
-            timeout_ms: policy.timeout_ms,
-            probes: !policy.disabled,
-        },
-        overload: Overload {
-            kv_usage_permille: overload
-                .kv_usage_permille
-                .map(|permille| narrow(permille, "row.overload.kv_usage_permille"))
-                .transpose()?,
-            waiting_requests: overload.queue_limit,
-        },
-        demand_facts: told
-            .demand_facts
-            .as_ref()
-            .map(|block| demand_facts(block, "row.demand_facts.decoding"))
-            .transpose()?
-            .unwrap_or_default(),
-        vision: told.vision,
-        ..WorkerFacts::default()
-    };
-    let maker = match &told.maker {
-        None => Registrant::Control,
-        Some(by) => match Registrant::provider(by.provider.clone(), by.key.clone()) {
-            Ok(maker) => maker,
-            Err(ProviderKeyError::Provider(why)) => return Err(refused("row.maker.provider", why)),
-            Err(ProviderKeyError::Key(why)) => return Err(refused("row.maker.key", why)),
-        },
-    };
-    let age = Duration::from_millis(told.admitted_age_ms);
-    Ok(WorkerRow {
-        id: WorkerId(told.id),
-        facts,
-        status,
-        revision: told.revision,
-        admitted_at: now.checked_sub(age).unwrap_or(now),
-        maker,
-    })
-}
-
-/// A membership event of the leader's stream as a standby's store takes it
-/// ([`crate::store::MemoryStore::follow`]): the epoch, the change, and the
-/// row the write left where the event tells one. A resize crosses as a
-/// relabel; the store reads which it was from the widths.
-pub(crate) fn told_change(
-    told: &proto::WorkerEvent,
-    now: Instant,
-) -> Result<(u64, MembershipChange, Option<WorkerRow>), Refused> {
-    let (change, row) = match told.event.as_ref() {
-        Some(Event::Registered(row)) => {
-            let row = told_row(row, now)?;
-            (MembershipChange::Registered { id: row.id }, Some(row))
-        }
-        Some(Event::Relabelled(row)) => {
-            let row = told_row(row, now)?;
-            (MembershipChange::Relabelled { id: row.id }, Some(row))
-        }
-        Some(Event::Replaced(replaced)) => {
-            let (Some(old), Some(new)) = (&replaced.old, &replaced.new) else {
-                return Err(unknown("membership.replaced"));
-            };
-            let row = told_row(new, now)?;
-            let change = MembershipChange::Replaced {
-                old: WorkerId(old.id),
-                new: row.id,
-            };
-            (change, Some(row))
-        }
-        Some(Event::Removed(removed)) => {
-            let id = WorkerId(removed.worker_id);
-            (MembershipChange::Removed { id }, None)
-        }
-        Some(Event::Status(status)) => {
-            let id = WorkerId(status.worker_id);
-            let from = told_status(status.old).ok_or_else(|| unknown("membership.status.old"))?;
-            let to = told_status(status.new).ok_or_else(|| unknown("membership.status.new"))?;
-            (MembershipChange::StatusChanged { id, from, to }, None)
-        }
-        // The answer of a registration that states several ranks: no watch
-        // tells it, and a reader lets the stream go by its name.
-        Some(Event::Ranks(_)) => {
-            return Err(refused(
-                "membership.ranks",
-                "a registration's answer rides no watch",
-            ));
-        }
-        // A watch's own cases, and one this build does not know.
-        Some(Event::Snapshot(_) | Event::Needs(_) | Event::SnapshotRequired(_)) | None => {
-            return Err(unknown("membership.event"));
-        }
-    };
-    Ok((told.membership_epoch, change, row))
 }
 
 /// One part of a leader's snapshot, read at `now`, into the rows a standby
@@ -934,7 +776,11 @@ pub(crate) fn rank_registration(
 ///
 /// A name is taken as written, so one that holds a blank or a control
 /// character is refused, never mended: the URL, the runtime and each model
-/// id key the store's rows, its pools and its classes.
+/// id key the store's rows, its pools and its classes. One reading stands
+/// apart, the runtime as the worker crate reads a name it knows. A pair's
+/// classes and the encode classes key it, the controller's store counts
+/// the members outside a list of engine families by it, and a scrape's
+/// family is held to it below.
 ///
 /// A registration of one rank makes the row under its URL. One that states
 /// more is laid a rank at a time ([`rank_registration`]): `rank` is that
@@ -1042,7 +888,9 @@ fn over(
     if !spec.models.is_empty() {
         facts.models.clone_from(&spec.models);
     }
-    // The labels of record are the registration's, whole.
+    // The labels of record are the registration's, whole. The call that
+    // lays them then keeps one a registration in place is silent of: the
+    // engine's KV transfer id the standing row holds.
     facts.labels = spec
         .labels
         .iter()
@@ -1070,6 +918,21 @@ fn over(
     if let Some(vision) = spec.vision {
         facts.vision = vision;
     }
+    // The worker's end of the encode handoff is the block's, whole: an
+    // empty one states nothing, and one left out keeps the row's. Its
+    // connector is read as the store holds it, past the blanks around it,
+    // so a registration that states the row's offer again finds it unmoved.
+    if let Some(block) = &spec.encode {
+        facts.encode = offer(block, "spec.encode.handoff")?.normalized();
+    }
+    // A priority and a drain window are the registration's where it states
+    // them: one that states none keeps the row's.
+    if let Some(priority) = spec.priority {
+        facts.priority = priority;
+    }
+    if let Some(window) = spec.drain_settle_secs {
+        facts.drain_settle_secs = Some(window);
+    }
     // The health policy of record is the registration's, whole: one that
     // states none is checked under the defaults.
     let default = HealthPolicy::default();
@@ -1096,7 +959,10 @@ fn over(
                 "an interval comes with the scrape flag",
             ));
         }
-        if !signals.scrape_family.is_empty() && signals.scrape_family != facts.engine_kind {
+        // The two are compared as the worker host reads a runtime's name:
+        // the spellings that host knows of one runtime are one family.
+        let family = &signals.scrape_family;
+        if !family.is_empty() && runtime(family) != runtime(&facts.engine_kind) {
             return Err(refused(
                 "spec.signals.scrape_family",
                 "a scrape reads the registration's runtime as its family",
@@ -1134,11 +1000,6 @@ fn bootstrap_port(pairing: &proto::PairingDescriptor) -> Result<Option<u16>, Ref
         bootstrap_port,
         bootstrap_host,
         kv_layout,
-        ec_producer,
-        ec_consumer,
-        encode_handoff,
-        ec_connector,
-        encode_references,
     } = pairing;
     let others = [
         (!protocol.is_empty(), "spec.pairing.protocol"),
@@ -1146,11 +1007,6 @@ fn bootstrap_port(pairing: &proto::PairingDescriptor) -> Result<Option<u16>, Ref
         (!transport.is_empty(), "spec.pairing.transport"),
         (!version.is_empty(), "spec.pairing.version"),
         (!kv_layout.is_empty(), "spec.pairing.kv_layout"),
-        (*ec_producer, "spec.pairing.ec_producer"),
-        (*ec_consumer, "spec.pairing.ec_consumer"),
-        (*encode_handoff != 0, "spec.pairing.encode_handoff"),
-        (!ec_connector.is_empty(), "spec.pairing.ec_connector"),
-        (*encode_references, "spec.pairing.encode_references"),
     ];
     if let Some(&(_, path)) = others.iter().find(|(stated, _)| *stated) {
         return Err(refused(path, NOT_HELD));
@@ -1247,5 +1103,5 @@ pub(crate) fn patch(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/service/controller/worker_wire/tests.rs"]
+#[path = "../../../tests/unit/service/controller/worker_wire/tests/mod.rs"]
 mod tests;

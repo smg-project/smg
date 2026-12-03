@@ -5,7 +5,7 @@
 //! its kind, the block hashes of a request its view carries, the names its
 //! stages carry, and the three adapters that bind a
 //! plugin's decision to a profile as the framework's filter, scorer and
-//! picker, each with the fallback stage its row names.
+//! picker, each over a fallback stage where its host gave it one.
 //!
 //! A kind (the WebAssembly host in the `wasm` module) implements
 //! `BoundPlugin`, a trait of this crate alone, for the plugin it bound and
@@ -25,7 +25,7 @@ pub use open::OpenDecisions;
 pub(crate) use open::{Budget, HalfOpen, Part};
 #[cfg(feature = "controller")]
 pub(crate) use stages::Stage;
-pub(crate) use stages::{BoundPlugin, Fallback};
+pub(crate) use stages::{BoundPlugin, BuildHold, Fallback, Loaded};
 pub use stages::{PluginFilter, PluginPicker, PluginScorer};
 
 // A stage's name lives as long as the process: the trace and the shed carry

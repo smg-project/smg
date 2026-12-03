@@ -1077,9 +1077,9 @@ fn a_request_hashed_as_deep_as_its_generation_reads_keeps_its_boundary_keys() {
         engine::view::HashKind,
     };
     let document: PolicySpec = serde_json::from_str(
-            r#"{"apiVersion":"smg.policy/v1","view":{"boundaries":[64,256]},"profiles":{"p":{"score":[{"consistent-hash":{"prefix_tokens":128}}],"pick":"best"}}}"#,
-        )
-        .expect("a well-formed document");
+        r#"{"apiVersion":"smg.policy/v1","view":{"boundaries":[64,256]},"profiles":{"p":{"score":[{"consistent-hash":{"prefix_tokens":128}}],"pick":"best"}}}"#,
+    )
+    .expect("a well-formed document");
     let applied = AppliedSpec::validate(&document).expect("the document validates");
     let scorer = levelled(None);
     let hashes: Vec<u64> = (1..=300).collect();

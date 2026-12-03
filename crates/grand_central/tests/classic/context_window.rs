@@ -13,9 +13,21 @@
 //!
 //! A refusal replays in the gateway's words ([`refusal`]): a pool whose
 //! windows all hold less than the request has words of its own.
+//!
+//! The rows replay a second way ([`Found`]). There each worker is built as
+//! a worker object on its transport, its card stating the window it
+//! registered, and the window it states is the one the crate's own reading
+//! takes of that object ([`facts`]): what a controller states of a worker
+//! it finds.
 
 use serde::Deserialize;
-use smg_grand_central::engine::{Constraints, DemandFacts, Demands, ShedReason};
+use smg_grand_central::{
+    engine::{Constraints, DemandFacts, Demands, ShedReason},
+    worker_host::facts,
+};
+use smg_worker::{
+    identity::builder::BasicWorkerBuilder, model_card::ModelCard, worker::ConnectionMode,
+};
 
 use super::demand_bed::{
     self, pool_refusal, wire_of, Answer, Bed, Pooled, Refusal, Replayed, Runtimes, State, Wire,
@@ -44,6 +56,28 @@ impl Worker {
     fn window(&self) -> u32 {
         let bound = self.transport == BOUND;
         self.window.filter(|_| bound).unwrap_or(0)
+    }
+
+    /// The window the crate's own reading states of the worker: the worker
+    /// is built as a worker object on its transport, with one card that
+    /// states the window it registered, and [`facts`] reads that object
+    /// over no standing row.
+    fn found_window(&self) -> Result<u32, String> {
+        let dialed = match self.transport.as_str() {
+            "grpc" => ConnectionMode::Grpc,
+            "zmq" => ConnectionMode::Zmq,
+            other => return Err(format!("no wire is named {other}")),
+        };
+        let card = ModelCard::new("m");
+        let card = match self.window {
+            Some(window) => card.with_context_length(window),
+            None => card,
+        };
+        let object = <BasicWorkerBuilder>::new("grpc://found:9000")
+            .connection_mode(dialed)
+            .model(card)
+            .build();
+        Ok(facts(&object, None).demand_facts.window)
     }
 }
 
@@ -101,6 +135,17 @@ impl Replayed for Row {
     }
 
     fn replay(&self) -> Result<Vec<Answer>, String> {
+        self.replay_by(|worker| Ok(worker.window()))
+    }
+}
+
+impl Row {
+    /// The row's answers over workers that each state the window `window`
+    /// reads of them.
+    fn replay_by(
+        &self,
+        window: impl Fn(&Worker) -> Result<u32, String>,
+    ) -> Result<Vec<Answer>, String> {
         let mut runtimes = Runtimes::default();
         let mut pooled = Vec::with_capacity(self.workers.len());
         for worker in &self.workers {
@@ -111,7 +156,7 @@ impl Replayed for Row {
                 facts: {
                     let mut demand_facts = DemandFacts::default();
                     demand_facts.runtime = runtimes.number(&worker.runtime);
-                    demand_facts.window = worker.window();
+                    demand_facts.window = window(worker)?;
                     demand_facts
                 },
             });
@@ -122,12 +167,11 @@ impl Replayed for Row {
             let (wire_modes, runtime) = runtimes.stays_on(asked.wire.as_ref())?;
             let mut constraints = Constraints::default();
             constraints.wire_modes = wire_modes;
-            constraints.demands = Demands {
-                runtime,
-                input_window: asked.input_window(),
-                output_window: asked.output_tokens.unwrap_or(0),
-                ..Demands::default()
-            };
+            let mut demands = Demands::default();
+            demands.runtime = runtime;
+            demands.input_window = asked.input_window();
+            demands.output_window = asked.output_tokens.unwrap_or(0);
+            constraints.demands = demands;
             answers.push(bed.answer(constraints, refusal)?);
         }
         Ok(answers)
@@ -137,6 +181,32 @@ impl Replayed for Row {
 /// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Row>(text, source, POLICY)
+}
+
+/// A row replayed the second way: its workers state the windows the
+/// crate's own reading takes of their worker objects
+/// ([`Worker::found_window`]).
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub struct Found(Row);
+
+impl Replayed for Found {
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    fn recorded(&self) -> &[Answer] {
+        &self.0.answers
+    }
+
+    fn replay(&self) -> Result<Vec<Answer>, String> {
+        self.0.replay_by(Worker::found_window)
+    }
+}
+
+/// [`replay_rows`] the second way ([`Found`]).
+pub fn replay_rows_found(text: &str, source: &str) -> (usize, Vec<String>) {
+    demand_bed::replay_rows::<Found>(text, source, POLICY)
 }
 
 /// The recorded sheet, whole: its rows are few. Each runtime's spelling is

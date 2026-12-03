@@ -405,18 +405,12 @@ impl Lists {
     /// limit ([`NoLimit`]).
     fn pair(&self) -> PairLists<'_> {
         let cut = self.cut();
-        PairLists {
-            prefill: cut.prefill.lent(),
-            decode: cut.decode.lent(),
-            classes: &cut.classes,
-            admission: &NoLimit,
-            prefill_places: None,
-            decode_places: None,
-            prefill_stalled: &[],
-            prefill_held: &[],
-            decode_stalled: &[],
-            decode_held: &[],
-        }
+        PairLists::of(
+            cut.prefill.lent(),
+            cut.decode.lent(),
+            &cut.classes,
+            &NoLimit,
+        )
     }
 
     /// An encode request's three lists lent: the pair's two as a pair lends
@@ -425,15 +419,12 @@ impl Lists {
     /// veto of its own.
     fn encode(&self) -> EncodeLists<'_> {
         let cut = self.cut();
-        EncodeLists {
-            pair: self.pair(),
-            encoders: cut.encode.lent(),
-            encoders_places: None,
-            encoders_stalled: &[],
-            encoders_held: &[],
-            facts: &cut.encoder_facts,
-            prefill_classes: &cut.prefill_classes,
-        }
+        EncodeLists::of(
+            self.pair(),
+            cut.encode.lent(),
+            &cut.encoder_facts,
+            &cut.prefill_classes,
+        )
     }
 }
 
@@ -504,10 +495,13 @@ impl ModelLists for PublishedLists {
 /// (`Needs::sent_prefixes`), and a gateway asks them before it makes its
 /// trees.
 ///
-/// The engine decides no request but a single one inside a lent tree, so the
-/// program lends its tree at no other phase. It keeps no index of its workers'
-/// cache events, since its workers read as publishing none. It keeps no tree
-/// of prompts held as text, since it holds every prompt as token ids.
+/// The program keeps one tree a model, of the prompts it sent to single
+/// workers, and lends it for a single request alone. The engine decides a
+/// side of a pair inside a tree too, where its host lends one for the side's
+/// phase, a tree a side: this program keeps none for a side, so its pairs
+/// read the engine's own record of sent prefixes. It keeps no index of its
+/// workers' cache events, since its workers read as publishing none. It keeps
+/// no tree of prompts held as text, since it holds every prompt as token ids.
 struct Trees(Arc<ModelTrees>);
 
 impl CacheIndexes for Trees {
@@ -649,17 +643,29 @@ impl InFlight {
     }
 
     /// Moves the decode's load guard to the decode the placement names
-    /// now, under the routing key it held: behind a second ask that took
-    /// another decode. The request is counted there before the first
-    /// decode counts it no more. A guard that counts that decode already
-    /// stays as it is.
-    fn follow_decode(&mut self) {
-        let (Some(decode), Some(guard)) = (&self.placement.decode, &self.decode) else {
+    /// now: behind a second ask that took a decode. `key` is the routing
+    /// key that ask read where the first decision read another
+    /// ([`Placement::decode_again_keyed`]): the guard counts the request
+    /// under it from here, and under the key it held where the ask names
+    /// none. The request is counted under the new key, and on the new
+    /// decode, before the first counts it no more. A guard that counts
+    /// that decode already stays there.
+    fn follow_decode(&mut self, key: Option<&str>) {
+        let Some(decode) = &self.placement.decode else {
             return;
         };
-        if !guard.counts(decode) {
-            self.decode = Some(guard.onto(Arc::clone(decode)));
-        }
+        let Some(guard) = self.decode.take() else {
+            return;
+        };
+        let guard = match key {
+            Some(key) => guard.under_key(key),
+            None => guard,
+        };
+        self.decode = Some(if guard.counts(decode) {
+            guard
+        } else {
+            guard.onto(Arc::clone(decode))
+        });
     }
 
     /// `side` of the attempt ended with `reply`, what its send answered:
@@ -754,11 +760,7 @@ impl Program {
         let handed: Arc<WorkerRegistry<Lists>> = Arc::clone(&registry);
         let trees = Arc::new(ModelTrees::new(spec.block_size() as usize));
         let lent: Arc<dyn CacheIndexes> = Arc::new(Trees(Arc::clone(&trees)));
-        let data = WorkerData {
-            registry: handed,
-            loads,
-            cache_indexes: Some(lent),
-        };
+        let data = WorkerData::of(handed, loads, Some(lent));
         let (engine, task) = InProcess::start(spec, data);
         engine.set_lists(Arc::new(PublishedLists(Arc::clone(&registry))));
         let program = Self {
@@ -893,10 +895,8 @@ impl Program {
         let ring = lists.map(|lists| lists.ring() as &dyn LentRing);
         // A retry stays on its first worker's wire: the engine holds it to
         // the workers that state the same number, ahead of every stage.
-        let demands = Demands {
-            runtime: stated.wire,
-            ..Demands::default()
-        };
+        let mut demands = Demands::default();
+        demands.runtime = stated.wire;
         // The prompt as the program holds it: its token ids, and the
         // request itself as its entry in the program's tree. The engine
         // asks the entry where a decision reads that tree, and of no other
@@ -906,18 +906,17 @@ impl Program {
             prompt.tokens = asked.tokens;
             prompt.entry = Some(asked);
         }
-        PlaceRequest {
-            prompt,
-            headers,
-            demands,
-            encode: carries.then_some(items),
-            attempt: stated.number,
-            tried: stated.tried,
-            decode_again: self.in_turn,
-            ring,
-            admits: stated.admits,
-            ..PlaceRequest::of(asked.model, lent)
-        }
+        let mut request = PlaceRequest::of(asked.model, lent);
+        request.prompt = prompt;
+        request.headers = headers;
+        request.demands = demands;
+        request.encode = carries.then_some(items);
+        request.attempt = stated.number;
+        request.tried = stated.tried;
+        request.decode_again = self.in_turn;
+        request.ring = ring;
+        request.admits = stated.admits;
+        request
     }
 
     /// One attempt placed. The engine is asked once, over the generation that
@@ -1144,8 +1143,10 @@ impl Program {
     ///
     /// That ask ends one of two ways:
     ///
-    /// - Where it takes a decode, the prefill's end is said, the guard follows
-    ///   the decode, and the decode's send is said behind it.
+    /// - Where it takes a decode, the guard follows the decode, the prefill's
+    ///   end is said, and the decode's send is said behind it. The guard
+    ///   counts the request under the key that ask read, where the first
+    ///   decision read another ([`Placement::decode_again_keyed`]).
     /// - Where it takes none, the first decision's decode is sent under the
     ///   guard it has, and its send is said ahead of the prefill's end.
     ///
@@ -1181,15 +1182,19 @@ impl Program {
         // decode to send, and no request is stated again for it.
         let taken = attempt.placement.decode_chosen() && {
             let lists = self.published(asked.model);
-            let request = PlaceRequest {
-                counted_on_decode: true,
-                ..self.request(asked, lists.as_deref(), stated)
-            };
-            attempt.placement.decode_again(&request).is_ok()
+            let mut request = self.request(asked, lists.as_deref(), stated);
+            request.counted_on_decode = true;
+            // The key the ask read, where it is another than the first
+            // decision's, is read off the request: the guard follows the
+            // decode while the request stands.
+            let keyed = attempt.placement.decode_again_keyed(&request);
+            keyed.is_ok_and(|key| {
+                attempt.follow_decode(key);
+                true
+            })
         };
         if taken {
             attempt.prefill_ended(reply);
-            attempt.follow_decode();
             attempt.placement.sent(Side::Decode);
         } else {
             attempt.placement.sent(Side::Decode);

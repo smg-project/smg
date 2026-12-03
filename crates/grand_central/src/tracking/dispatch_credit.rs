@@ -7,10 +7,14 @@ use std::{
 
 use arc_swap::Guard;
 
+#[cfg(feature = "in-process")]
+use crate::tracking::rank_credit::RankSend;
 use crate::{
     engine::{Candidate, RequestFacts, Target},
-    stages::scorers::{Credits, RankTable, SentCredit},
-    tracking::{Lease, Membership, Side},
+    tracking::{
+        rank_credit::{Credits, DispatchCounts, RankTable, SendSize, SentCredit},
+        Lease, Membership, Side,
+    },
 };
 
 /// What the deciding host sent a row that no report of the row reflects.
@@ -22,6 +26,9 @@ pub struct CreditedDispatches {
     /// The number of sends.
     pub requests: u32,
     /// The prompt tokens the sends stated. A send of unstated size adds none.
+    /// Under a profile that writes `spill.uncached_credit` a send to a
+    /// worker its decision says holds part of the prompt adds what is left
+    /// to prefill, as the classic policy books it ([`DispatchCredit`]).
     pub tokens: u64,
     /// How many of the sends stated no size. A reader that prices such a
     /// send chooses the price: `least-load` takes its mean prefill.
@@ -30,35 +37,15 @@ pub struct CreditedDispatches {
     /// each, the bytes of its text over four, and nothing for a send of
     /// no text. A reader that prices such a send by its text adds this to
     /// `tokens`, as a document's `sent.` terms do
-    /// ([`DispatchCounts::tokens`]). Such a reader asks for each request's
-    /// size ([`Needs::prompt_size`](crate::document::Needs::prompt_size)):
-    /// a host that can send a request on without reading its prompt states
-    /// a text's bytes only where a stage asks.
+    /// ([`DispatchCounts::tokens`]). Such a reader is to ask for each
+    /// request's size
+    /// ([`Needs::prompt_size`](crate::document::Needs::prompt_size)):
+    /// where no stage asks, a host that can send a request on without
+    /// reading its prompt may state no bytes of its text.
     pub estimated_tokens: u64,
 }
 
-/// The sends a row holds and their prompt tokens: the two numbers a
-/// document's `sent.` terms read ([`DispatchCreditPass::counts`]). A send
-/// that stated no token count is one of `requests` and adds its estimate,
-/// the bytes of its text over four: [`CreditedDispatches`] states the
-/// stated tokens and the estimates apart, and how many such sends there
-/// are. The pair is closed: a further number goes on
-/// [`CreditedDispatches`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[expect(clippy::exhaustive_structs, reason = "the pair is closed: see its doc")]
-pub struct DispatchCounts {
-    /// The number of sends.
-    pub requests: u32,
-    /// The prompt tokens of the sends: the count each one stated, and for
-    /// a send that stated none the bytes of its text over four. A send of
-    /// no tokens and no text adds none. A stage that reads this number
-    /// asks for each request's size
-    /// ([`Needs::prompt_size`](crate::document::Needs::prompt_size)), as
-    /// the document's two stages do where a term names `sent.tokens`.
-    pub tokens: u64,
-}
-
-/// A profile's two settings on its count of sends, as its document writes
+/// A profile's settings on its count of sends, as its document writes
 /// them: an unset one is `None`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SentSettings {
@@ -67,6 +54,12 @@ pub(crate) struct SentSettings {
     /// `sent_report_delay_ms`: how long behind a send a report is sampled
     /// before it ends the send.
     pub(crate) report_delay_ms: Option<u32>,
+    /// The least a send to a holder counts, in tokens, where the profile's
+    /// `prefix-affinity` writes `spill.uncached_credit: true`: the mean
+    /// prefill of the profile's `least-load`, or that parameter's default
+    /// where the profile holds no `least-load`. `None` where the profile
+    /// does not write the word: every send then counts whole.
+    pub(crate) uncached_floor: Option<u32>,
 }
 
 /// A profile's count of what its host sent each row since the row's last
@@ -75,9 +68,30 @@ pub(crate) struct SentSettings {
 /// its `sent.` terms, and `least-load` for its credit. Under a standalone
 /// controller it counts sends from every gateway through that controller.
 /// The profiles of a document that set the same time limit and report
-/// delay read one count: the engine records a send in every count, and
-/// only a decision's read lets one go, so a count of its own would keep
-/// the sends of a profile that decides no request.
+/// delay read one count: the engine tells every count each send it
+/// counts, and a report or a time limit ends a send only at a read. A
+/// profile that decides no request would give a count of its own no read
+/// from its decisions.
+///
+/// A send enters the count at its dispatch. A pair's decode enters where
+/// its side's issue is told: with its prefill at the pair's first decision,
+/// or at its decode call. So it counts ahead of a send that waits for its
+/// prefill's answer, and the pairs decided meanwhile read it. A decode that
+/// stood chosen enters at its dispatch, as does one sent to another target
+/// than its pick's first. A decode that is issued and never sent counts
+/// until its row's next report or the time limit.
+///
+/// Under a profile whose `prefix-affinity` writes `spill.uncached_credit`
+/// a send counts the prompt its worker still has to prefill, as the
+/// classic policy books a hit: the tokens its lease states less the tokens
+/// its decision says the worker holds
+/// ([`Pick::overlap`](crate::engine::Pick::overlap)), never under the mean
+/// prefill of the profile's `least-load` and never over the whole prompt.
+/// A decode's send, a send of no stated size and a send whose decision
+/// states no holding of its worker count whole. Every reader of the count
+/// reads the remainder: `least-load`, `least-cost`'s `sent.` terms,
+/// `resident-work`, `has-room` and a registered stage. Two profiles that
+/// differ in the word, or in the floor, read two counts.
 ///
 /// Where a new document keeps a profile that reads a count, its engine
 /// goes on with that count, and the count built for the document's
@@ -93,15 +107,21 @@ pub(crate) struct SentSettings {
 /// the most, and its own reads let go what its own settings end.
 ///
 /// Two stages of a decision read under the same row sample and clock. With
-/// the same membership, their reads differ only if a send lands or another
-/// decision releases sends between them. The later read has the newer count.
+/// the same membership, their reads can still differ: a send can land
+/// between them, a send to a row whose folds are full can let sends go,
+/// and another read can release sends. The later read has the newer count.
 ///
 /// A report sampled at or after a send ends it, as do the profile's time
 /// limit and the row's removal. Under a report delay the report that ends
 /// a send is one sampled that long after the send, or longer: a report
-/// sampled sooner behind it leaves it counted. When a send arrives with
-/// 8,192 already held on a row, the tally lets the row's oldest go to
-/// bound the count. This threshold applies at any age.
+/// sampled sooner behind it leaves it counted. A row folds what stands
+/// past 8,192 entries: its newest sends keep an entry each, and one or
+/// two folds hold the older ones, each dated at the newest send it holds.
+/// A folded send counts on, and a fold's sends end together: at a report
+/// sampled at or after that newest send, or when it reaches the time
+/// limit. So a folded send can count for longer than it would alone. A
+/// row whose folds hold 49,152 sends folds no more: where it would fold,
+/// it lets go the oldest sends outside its folds, down to 8,192 of them.
 #[derive(Debug)]
 pub struct DispatchCredit {
     /// The rows' entries of this count's own: what every word of it reads
@@ -122,6 +142,10 @@ pub struct DispatchCredit {
     /// Whether the profile sets either of the two: what a pass asks once
     /// ([`Self::limited`]).
     limited: bool,
+    /// The least a send to a holder counts where the profile credits a
+    /// send's remainder, and zero where it counts every send whole: a
+    /// floor is one token at the least.
+    floor: u32,
     /// The two settings as the document writes them: a later profile of
     /// the document that writes the same two reads this count, and a
     /// later document's count under the same two takes its entries over
@@ -138,8 +162,16 @@ impl DispatchCredit {
             ttl_micros: settings.ttl_ms.map_or(u64::MAX, micros),
             report_delay_micros: settings.report_delay_ms.map_or(0, micros),
             limited: settings.ttl_ms.is_some() || settings.report_delay_ms.is_some(),
+            floor: settings.uncached_floor.map_or(0, |floor| floor.max(1)),
             settings,
         }
+    }
+
+    /// Whether the count credits a send to a holder with its remainder
+    /// ([`SentSettings::uncached_floor`]).
+    #[inline]
+    pub(crate) fn credits_remainder(&self) -> bool {
+        self.floor != 0
     }
 
     /// The rows' entries every word of this count reads and writes: its
@@ -192,7 +224,8 @@ impl DispatchCredit {
     /// Takes a copy of the sends the `standing` counts hold, none of them
     /// under this count's two settings: of each row, the sends of the
     /// standing count that holds the most there, each at its instant and
-    /// its size ([`Credits::copy_fullest`]). The count shares no entry
+    /// its size, and a folded send in its fold
+    /// ([`Credits::copy_fullest`]). The count shares no entry
     /// with them: a read of it releases its own alone, and it starts
     /// empty where no count stands. An engine alone calls this, with its
     /// own count and a standing engine's own.
@@ -223,6 +256,77 @@ impl DispatchCredit {
             present,
             |since, at_micros, size| since.record(at_micros, size),
         );
+    }
+
+    /// Counts one send that no lease states: the send of a placement that
+    /// owes it under no lease
+    /// ([`Placement::sent`](super::Placement::sent)). It enters the count
+    /// by the function a lease's dispatch enters it by ([`Credits::sent`]),
+    /// and `present` is asked as [`Self::dispatched`] asks it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+        self.credits()
+            .sent(sent, present, |since, at_micros, size| {
+                since.record(at_micros, size);
+            });
+    }
+
+    /// [`Self::sent`] by the share the send states of what its worker
+    /// holds, as [`Self::dispatched_holding`] counts a lease's dispatch by
+    /// its decision's statement: a count that credits a remainder counts
+    /// the send at what is left to prefill ([`Self::remainder`]). The
+    /// engine tells an owed send this way to a count that credits one: the
+    /// count in force at the send may be a later document's than the one
+    /// that decided.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+        let held = sent.share.held_of(sent.size.tokens());
+        self.credits()
+            .sent(sent, present, |since, at_micros, size| {
+                since.record(at_micros, self.remainder(Side::Single, size, held));
+            });
+    }
+
+    /// Counts one send whose worker holds `held` tokens of its prompt, by
+    /// its decision's statement. A count that credits a remainder
+    /// ([`Self::credits_remainder`]) counts the send at what is left to
+    /// prefill ([`Self::remainder`]); any other counts it whole, as
+    /// [`Self::dispatched`] does. The engine tells a send this way where
+    /// one of its counts credits a remainder, and never under a document
+    /// that writes no such profile.
+    pub(crate) fn dispatched_holding(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl FnOnce() -> bool,
+        held: u32,
+    ) {
+        self.credits().dispatched(
+            lease,
+            target,
+            side,
+            since_decision_micros,
+            present,
+            |since, at_micros, size| since.record(at_micros, self.remainder(side, size, held)),
+        );
+    }
+
+    /// The size a send counts at where its worker holds `held` tokens of
+    /// the prompt: the tokens its lease states less those, never under the
+    /// count's floor and never over the tokens stated, as the classic
+    /// policy credits a pick on a holder. A count with no floor counts the
+    /// send whole. So does every count for a decode's send, as a decode
+    /// worker prefills nothing, for a send of no stated size, which each
+    /// reader prices, and for a send that states no holding.
+    fn remainder(&self, side: Side, size: SendSize, held: u32) -> SendSize {
+        let tokens = size.tokens();
+        if self.floor == 0 || held == 0 || tokens == 0 || side == Side::Decode {
+            return size;
+        }
+        let left = tokens.saturating_sub(held);
+        SendSize::stated(left.max(self.floor).min(tokens))
     }
 
     pub(crate) fn membership(&self, change: &Membership<'_>) {
@@ -314,7 +418,7 @@ impl DispatchCreditPass<'_> {
             .get(&(row.id, row.dp_rank))
             .map_or_else(CreditedDispatches::default, |since| {
                 let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
-                let sent = since.sent_through(self.through(sample));
+                let (sent, estimated_tokens) = since.credited_through(self.through(sample));
                 // The count of sends of no stated size and their
                 // estimates are read apart from the other two: beside a
                 // send that lands between the reads the count is held to
@@ -323,7 +427,7 @@ impl DispatchCreditPass<'_> {
                     requests: sent.requests,
                     tokens: sent.tokens,
                     unsized_requests: sent.unsized_requests.min(sent.requests),
-                    estimated_tokens: since.estimated(),
+                    estimated_tokens,
                 }
             })
     }
@@ -346,8 +450,10 @@ impl DispatchCreditPass<'_> {
     }
 
     /// Calls `each` with the instant and the stated prompt tokens of every
-    /// send of the row that still counts: the sends [`Self::of`] counts,
-    /// one call a send. The instant is the one the count dates the send
+    /// send that has an entry of its own: the sends [`Self::of`] counts,
+    /// one call a send, but for the older sends that a row past 8,192 has
+    /// folded, which keep no instant and no size of their own
+    /// ([`DispatchCredit`]). The instant is the one the count dates the send
     /// by: its lease's issue instant plus the time its host reported from
     /// the decision to the dispatch, in microseconds of the engine's
     /// clock. A send of no stated size states no tokens. The sends come

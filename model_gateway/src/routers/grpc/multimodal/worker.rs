@@ -8,19 +8,34 @@
 //! shared-memory transport, metrics) stay with the Router. The servicer's
 //! lifecycle owner implements its `MediaProcessor` over [`WorkerMediaPipeline`].
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use anyhow::Context;
 use llm_multimodal::{
-    configure_parallelism, data_url::data_url_payload_bytes, jpeg_turbo::TurboJpegPolicy,
-    registry::modality_limit_override, vision::PreProcessorConfig, EncoderDtype, FrameSampling,
-    ImageDetail, MediaConnector, MediaConnectorConfig, MediaConnectorError, MediaContentPart,
-    MediaErrorCode, MediaFault, Modality, ModelMetadata, ModelRegistry, MultiModalError,
-    Parallelism, POOL_THREADS_ENV,
+    configure_parallelism,
+    data_url::data_url_payload_bytes,
+    jpeg_turbo::TurboJpegPolicy,
+    registry::modality_limit_override,
+    vision::{
+        processor::{VideoBuffer, VideoMemoryReservation},
+        PreProcessorConfig,
+    },
+    EncoderDtype, FrameSampling, ImageDetail, MediaConnector, MediaConnectorConfig,
+    MediaConnectorError, MediaContentPart, MediaErrorCode, MediaFault, Modality, ModelMetadata,
+    ModelRegistry, MultiModalError, Parallelism, TransformError, POOL_THREADS_ENV,
 };
 use llm_tokenizer::TokenizerTrait;
 use openai_protocol::worker::MmProcessingMode;
-use smg_grpc_client::{sglang_proto as sglang, vllm_proto as vllm, WorkerMediaFault};
+use smg_grpc_client::{
+    sglang_proto as sglang, vllm_proto as vllm, MediaItemHints, WorkerMediaFault,
+};
 use smg_worker::{
     connection::http_client::build_with,
     identity::basic::{RuntimeType, WorkerType},
@@ -29,17 +44,19 @@ use tracing::{info, warn};
 
 use super::{
     assemble::{
-        assemble_sglang_batches, assemble_vllm_batches_with, FloatsForDeviceNormalization,
-        VllmAssembly,
+        assemble_sglang_batches, assemble_sglang_compact_batches, assemble_vllm_batches_with,
+        CompactItemOptions, FloatsForDeviceNormalization, SglangCompactOutput, VllmAssembly,
     },
     capability::runtime_reads_format,
-    config::{MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig},
-    encoder_budget::ItemOverEncoderBudget,
+    config::{
+        MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig, VisionProcessors,
+    },
+    encoder_budget::{check_image_size_feature_budget, ItemOverEncoderBudget},
     media_verdict, mm_settings,
     pixel_cache::pixel_cache_with_budget,
     plan::{prepare_placeholder_tokens, validate_rendered_media_anchors, MediaPlan},
-    process::process_multimodal_plan,
-    RegistryTokenizer,
+    process::{on_pool_unrecorded, process_multimodal_plan_with_admission, PreprocessAdmission},
+    MediaBatch, RegistryTokenizer,
 };
 use crate::routers::grpc::proto_wrapper::vllm_mm_identity;
 
@@ -111,7 +128,8 @@ pub struct WorkerMediaSettings {
     /// loader the engine registers for its processor class, none for a
     /// sampler that never followed a loader): a spec that samples the way a
     /// loader does would otherwise sample a clip differently from the engine's
-    /// own server.
+    /// own server. The interval walk is refused none and takes the rate a
+    /// `video.fps` entry states (`interval_walk_start_fps`).
     pub video_loader_rule: Option<String>,
     /// The engine's encoder budget: the most feature tokens it can place for
     /// one media item (vLLM's encoder-cache budget, the "budget of N tokens"
@@ -183,7 +201,9 @@ fn default_loader_reads(entry: &str) -> bool {
 /// stamps of a clip without decoder timing). A key one of these loaders
 /// ignores (`min_frames` for the walk, `temporal_patch_size` for the spread)
 /// is refused with the others rather than telling the per-class loaders apart
-/// by key.
+/// by key. The interval walk ([`FrameSampling::Interval`]) is the walk of
+/// such a loader as well, one that reads the rate alone of these keys: no
+/// rule refuses it, and it follows the rate ([`interval_walk_start_fps`]).
 fn loader_rule_conflict(
     rule: Option<&str>,
     spec_name: &str,
@@ -211,6 +231,43 @@ fn loader_rule_conflict(
          inprocess or redis",
         conflicting.join("; ")
     ))
+}
+
+/// The rate the reported loader rules state for the interval walk
+/// ([`FrameSampling::Interval`]): the engine's loader for that walk reads the
+/// `fps` of the media kwargs as its rate, so the engine's own server walks a
+/// clip at the rate its start states, and the pipeline does the same. A value
+/// that is no number inside the range a part's own rate is held to is no
+/// rate: the walk keeps the spec's default, as under a start that states
+/// none, and says so in one warning that names the key and the range. The
+/// engine's own default, `-1`, alone gets no warning: it states no rate. No
+/// other sampler takes a rate from the rules: [`loader_rule_conflict`]
+/// refuses the loader-style ones, and the rest never followed a loader.
+fn interval_walk_start_fps(rule: Option<&str>, sampling: FrameSampling) -> Option<f64> {
+    if sampling != FrameSampling::Interval {
+        return None;
+    }
+    let stated = rule?
+        .split("; ")
+        .find_map(|entry| {
+            entry
+                .trim()
+                .strip_prefix(LOADER_FLAG_RULE)?
+                .strip_prefix("video.fps=")
+        })?
+        .trim();
+    match stated.parse::<f64>() {
+        Ok(fps) if llm_multimodal::sample_fps_in_range(fps) => Some(fps),
+        Ok(-1.0) => None,
+        _ => {
+            warn!(
+                stated,
+                "the video.fps of the engine's start is no rate from 0.2 to 5, the range the \
+                 interval walk takes; the walk keeps the processor's default rate"
+            );
+            None
+        }
+    }
 }
 
 /// What set a modality's effective per-request item limit.
@@ -332,21 +389,25 @@ fn check_item_counts(
     Ok(())
 }
 
-/// One `media_refs` item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One `media_refs` item, with the per-item hints the request carried, which
+/// the pipeline applies and bounds as it does on the Router.
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorkerMediaItem {
     pub modality: Modality,
     pub url: String,
     pub detail: Option<ImageDetail>,
+    pub hints: MediaItemHints,
 }
 
 impl WorkerMediaItem {
-    /// Construct a plain item without per-item image detail overrides.
+    /// Construct a plain item without per-item image detail overrides or
+    /// hints.
     pub fn new(modality: Modality, url: String) -> Self {
         Self {
             modality,
             url,
             detail: None,
+            hints: MediaItemHints::default(),
         }
     }
 }
@@ -357,6 +418,11 @@ pub type SglangMediaOutput = (
     sglang::MultimodalInputs,
     Vec<sglang::MultimodalInputs>,
 );
+
+pub use super::assemble::{
+    SglangCompactBatch as WorkerSglangCompactBatch,
+    SglangCompactOutput as WorkerSglangCompactOutput,
+};
 
 /// What the pipeline produced: the prompt with its anchors expanded, the
 /// request's multimodal batches (the first is `mm_inputs`, the rest
@@ -369,6 +435,136 @@ pub struct WorkerMediaOutput {
     pub identity: Option<vllm::MediaIdentity>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct EncoderPixelBudgetExhausted(String);
+
+/// Plans buffers that coexist during managed preprocessing and native handoff.
+struct EncoderPixels {
+    dtype: EncoderDtype,
+    copies: usize,
+    reserve: Arc<dyn Fn(usize) -> Result<(), String> + Send + Sync>,
+    planned: Arc<AtomicUsize>,
+}
+
+impl PreprocessAdmission for EncoderPixels {
+    /// Apply the request's reservation to media fetched by the shared client.
+    fn connector(&self, connector: &MediaConnector) -> Arc<MediaConnector> {
+        let reserve = self.reserve.clone();
+        Arc::new(connector.with_byte_reservation(move |bytes| reserve(bytes)))
+    }
+
+    /// Admit output before decoding images or allocating processor tensors.
+    fn admit(
+        &mut self,
+        batches: &[MediaBatch],
+        processors: &VisionProcessors,
+        resizes_source_images: bool,
+    ) -> anyhow::Result<()> {
+        let mut resize_bytes = 0usize;
+        let mut planned = 0usize;
+        for batch in batches {
+            let elements = match batch {
+                MediaBatch::Images(images) => {
+                    if resizes_source_images {
+                        // The model's source resize is deferred until lazy decode.
+                        for image in images {
+                            let size = image.size();
+                            resize_bytes = resize_bytes.saturating_add(
+                                (size.width as usize)
+                                    .saturating_mul(size.height as usize)
+                                    .saturating_mul(8),
+                            );
+                        }
+                    }
+                    let processor = processors.image()?;
+                    images.iter().try_fold(0usize, |total, image| {
+                        let size = image.size();
+                        let Some(elements) =
+                            processor.image_input_elements(size.width, size.height)
+                        else {
+                            // Let preprocessing report the processor's own size refusal.
+                            if matches!(
+                                check_image_size_feature_budget(
+                                    processor.as_ref(),
+                                    std::slice::from_ref(image),
+                                    None
+                                ),
+                                Ok(Some(_))
+                            ) {
+                                return Ok(total);
+                            }
+                            return Err(MultiModalError::Validation(format!(
+                                "managed Encoder cannot plan {} image pixels at {}x{}",
+                                processor.model_name(),
+                                size.width,
+                                size.height
+                            )));
+                        };
+                        Ok::<_, MultiModalError>(total.saturating_add(elements))
+                    })?
+                }
+                MediaBatch::Videos(videos) => {
+                    // The decoded input and a sampled-frame copy can coexist.
+                    // The processor separately reports the geometry of its output.
+                    for video in videos {
+                        let bytes = video.rgb_video().map_or_else(
+                            || {
+                                video
+                                    .frames()
+                                    .iter()
+                                    .map(|frame| frame.as_bytes().len())
+                                    .sum()
+                            },
+                            |rgb| rgb.frames.iter().map(|frame| frame.len).sum(),
+                        );
+                        resize_bytes = resize_bytes.saturating_add(bytes);
+                    }
+                    continue;
+                }
+                MediaBatch::Audios(_) => continue,
+            };
+            planned = planned.saturating_add(elements.saturating_mul(self.dtype.element_size()));
+        }
+        self.reserve_bytes(resize_bytes.saturating_add(planned.saturating_mul(self.copies)))?;
+        self.planned.store(planned, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Account for model-planned video output before patch and resize allocations.
+    fn video_memory(&self) -> Option<VideoMemoryReservation> {
+        let reserve = self.reserve.clone();
+        let planned = self.planned.clone();
+        let width = self.dtype.element_size();
+        let copies = self.copies;
+        Some(Arc::new(move |buffer| match buffer {
+            VideoBuffer::OutputElements(elements) => {
+                let bytes = elements.saturating_mul(width);
+                reserve(bytes.saturating_mul(copies))?;
+                planned.fetch_add(bytes, Ordering::Relaxed);
+                Ok(())
+            }
+            VideoBuffer::ScratchBytes(bytes) => reserve(bytes),
+        }))
+    }
+}
+
+impl EncoderPixels {
+    /// Reconcile the plan with the assembled size before allocating SHM or inline IPC.
+    fn admit_artifact(&self, bytes: usize) -> anyhow::Result<()> {
+        self.reserve_bytes(
+            bytes
+                .saturating_sub(self.planned.load(Ordering::Relaxed))
+                .saturating_mul(self.copies),
+        )
+    }
+
+    /// Preserve the overload classification when admission fails.
+    fn reserve_bytes(&self, bytes: usize) -> anyhow::Result<()> {
+        (self.reserve)(bytes).map_err(|message| EncoderPixelBudgetExhausted(message).into())
+    }
+}
+
 /// Why a request was refused or failed, by whose fault.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerMediaError {
@@ -376,6 +572,9 @@ pub enum WorkerMediaError {
     /// media than the model takes.
     #[error("{0}")]
     Invalid(String),
+    /// This managed encoder has insufficient CPU bytes to admit the request.
+    #[error("{0}")]
+    ResourceExhausted(String),
     /// The media the request names failed, by whose fault (see
     /// [`WorkerMediaFault`]): the request's own (a host that cannot be
     /// resolved or refuses the connection, its 4xx, a payload that is not the
@@ -604,7 +803,10 @@ impl WorkerMediaPipeline {
             settings.max_items,
             modality_limit_override,
         );
-        if serves_video(&item_limits) {
+        // Both reads of the loader rule stand behind this one test: a
+        // pipeline that is never handed a video walks no clip, so the rate
+        // its start states is not read and a dropped one draws no warning.
+        let video_start_fps = if serves_video(&item_limits) {
             if let Some(message) = loader_rule_conflict(
                 settings.video_loader_rule.as_deref(),
                 spec_name,
@@ -612,7 +814,10 @@ impl WorkerMediaPipeline {
             ) {
                 anyhow::bail!(message);
             }
-        }
+            interval_walk_start_fps(settings.video_loader_rule.as_deref(), video_sampling)
+        } else {
+            None
+        };
         // The processors of the modalities the pipeline serves are built here,
         // so a preprocessor config they cannot serve stops the engine's start
         // rather than failing its requests.
@@ -678,6 +883,7 @@ impl WorkerMediaPipeline {
             drain_fetches_on_error: true,
             inflight: None,
             video_frame_budget: settings.video_frame_budget,
+            video_start_fps,
             // The worker processes its own requests' media: no router's
             // mode applies.
             pixels_go_to: WorkerType::Regular,
@@ -839,14 +1045,85 @@ impl WorkerMediaPipeline {
             .await
     }
 
-    /// Preprocess single- or multi-modality items for Managed E using the visual
-    /// model dtype directly and resolving anchor tokens from the model spec.
-    pub async fn process_sglang_encoder_items(
+    /// Upper bound of the pixel cache and idle processor buffers on the host.
+    pub fn host_cache_capacity_bytes(&self) -> usize {
+        self.components
+            .pixel_cache
+            .as_ref()
+            .map_or(0, |cache| cache.max_bytes())
+            .saturating_add(llm_multimodal::buffer_pool::idle_capacity_bytes())
+    }
+
+    /// Preprocess items for Managed E into compact metadata + zero-copy `/dev/shm` (or inline)
+    /// pixel bytes with Rust BLAKE3 item hashes, avoiding protobuf pixel serialization.
+    /// Returns the artifact and the host bytes to retain during its native handoff.
+    pub async fn process_sglang_encoder_compact(
         &self,
         items: Vec<WorkerMediaItem>,
-    ) -> Result<SglangMediaOutput, WorkerMediaError> {
-        self.process_sglang_with_wire_dtype(None, items, self.assembly.image_wire_dtype())
-            .await
+        max_artifact_bytes: usize,
+        tp_size: usize,
+        reserve: impl Fn(usize) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Result<(SglangCompactOutput, usize), WorkerMediaError> {
+        let item_options: Vec<CompactItemOptions> = items
+            .iter()
+            .map(|item| CompactItemOptions {
+                modality: Some(item.modality),
+                detail: item.detail,
+            })
+            .collect();
+        let dtype = super::serialize::wire_dtype(&self.assembly.encoder_dtype, true);
+        // The wire can coexist with a float processor output or a native copy per rank.
+        let copies = (1 + 4usize.div_ceil(dtype.element_size())).max(1 + tp_size);
+        let mut pixels = EncoderPixels {
+            dtype,
+            copies,
+            reserve: Arc::new(reserve),
+            planned: Arc::new(AtomicUsize::new(0)),
+        };
+        let output = self
+            .process_inputs_inner(
+                None,
+                items,
+                RuntimeType::Sglang,
+                self.assembly.image_wire_dtype(),
+                Some(&mut pixels),
+            )
+            .await?;
+        let encoder_dtype = self.assembly.encoder_dtype.clone();
+        let spec_name = self.spec_name;
+        let span = tracing::Span::current();
+        on_pool_unrecorded(move || -> anyhow::Result<_> {
+            let _entered = span.enter();
+            let compact = assemble_sglang_compact_batches(
+                output.intermediate,
+                &encoder_dtype,
+                spec_name,
+                &item_options,
+                max_artifact_bytes,
+                |size| pixels.admit_artifact(size),
+            )?;
+            // SHM shares one source buffer and allows a materialized copy per
+            // rank. Inline IPC also holds serialized and writable input copies.
+            let native_copies = if compact.inline_pixels.is_some() {
+                4 * tp_size
+            } else {
+                1 + tp_size
+            };
+            let wire_bytes = compact
+                .batches
+                .last()
+                .map_or(0, |batch| batch.pixel_offset + batch.pixel_nbytes);
+            let handoff_bytes = wire_bytes.saturating_mul(native_copies);
+            Ok((compact, handoff_bytes))
+        })
+        .await
+        .map_err(|error| WorkerMediaError::Internal(format!("media assembly task: {error}")))?
+        .map_err(|error| {
+            if error.is::<EncoderPixelBudgetExhausted>() {
+                return classify(error);
+            }
+            WorkerMediaError::Invalid(format!("{error:#}"))
+        })
     }
 
     /// Share SGLang assembly while applying a visual dtype only when explicitly supplied.
@@ -862,11 +1139,12 @@ impl WorkerMediaPipeline {
                 items,
                 RuntimeType::Sglang,
                 image_wire_dtype,
+                None,
             )
             .await?;
         let dtype = self.assembly.encoder_dtype.clone();
         let span = tracing::Span::current();
-        let inputs = tokio::task::spawn_blocking(move || {
+        let inputs = on_pool_unrecorded(move || {
             let _entered = span.enter();
             assemble_sglang_batches(output.intermediate, &dtype).map(|data| data.into_protos())
         })
@@ -884,8 +1162,14 @@ impl WorkerMediaPipeline {
         runtime: RuntimeType,
         image_wire_dtype: Option<EncoderDtype>,
     ) -> Result<super::MultimodalOutput, WorkerMediaError> {
-        self.process_inputs_inner(Some(prompt_token_ids), items, runtime, image_wire_dtype)
-            .await
+        self.process_inputs_inner(
+            Some(prompt_token_ids),
+            items,
+            runtime,
+            image_wire_dtype,
+            None,
+        )
+        .await
     }
 
     /// Shared fetch, placeholder synthesis/validation, and preprocessing core.
@@ -895,6 +1179,7 @@ impl WorkerMediaPipeline {
         items: Vec<WorkerMediaItem>,
         runtime: RuntimeType,
         image_wire_dtype: Option<EncoderDtype>,
+        pixels: Option<&mut dyn PreprocessAdmission>,
     ) -> Result<super::MultimodalOutput, WorkerMediaError> {
         if items.is_empty() {
             return Err(WorkerMediaError::Invalid(
@@ -931,7 +1216,7 @@ impl WorkerMediaPipeline {
             .map_err(|error| WorkerMediaError::Invalid(format!("{error:#}")))?;
         // Follow the destination engine's image loader. SGLang drops alpha,
         // while vLLM composites over white; model overrides still apply.
-        let output = process_multimodal_plan(
+        let output = process_multimodal_plan_with_admission(
             plan,
             &self.model_id,
             tokenizer,
@@ -945,6 +1230,7 @@ impl WorkerMediaPipeline {
             None,
             super::transparency::runtime_transparency_policy(runtime),
             self.encoder_budget,
+            pixels,
         )
         .await
         .map_err(classify)?;
@@ -957,7 +1243,9 @@ impl WorkerMediaPipeline {
     /// the worker as the flag's owner: the router relays the refusal in its
     /// 400, and its own per-item input bound (`SMG_*_MAX_INPUT_BYTES`, 256 MiB
     /// by default) is checked earlier with a message of its own, so a reader
-    /// of either knows which launcher to set.
+    /// of either knows which launcher to set. The item's hints become the
+    /// part's, as the Router's request would have carried them; a sampling
+    /// rate on an image is refused, since an image part has none.
     fn part(
         &self,
         index: usize,
@@ -975,29 +1263,42 @@ impl WorkerMediaPipeline {
         }
         if let (Some(cap), Some(size)) = (self.max_item_bytes, data_url_payload_bytes(&item.url)) {
             if size > cap {
-                return Err(WorkerMediaError::Invalid(format!(
-                    "media_refs[{index}]: inline payload is {size} bytes, above the {cap}-byte cap \
-                     (the worker's --mm-max-item-bytes)"
-                )));
+                // The request's own media, under the code the pipeline answers
+                // for a payload over a size cap.
+                return Err(WorkerMediaError::Media {
+                    fault: WorkerMediaFault::Client,
+                    code: MediaErrorCode::TooLarge,
+                    message: format!(
+                        "media_refs[{index}]: inline payload is {size} bytes, above the \
+                         {cap}-byte cap (the worker's --mm-max-item-bytes)"
+                    ),
+                });
             }
         }
+        let hints = item.hints;
         Ok(match item.modality {
+            Modality::Image if hints.fps.is_some() => {
+                return Err(WorkerMediaError::Invalid(format!(
+                    "media_refs[{index}]: fps is a video hint; an image takes max_long_side_pixel \
+                     alone"
+                )));
+            }
             Modality::Image => MediaContentPart::ImageUrl {
                 url: Arc::new(item.url),
                 detail: item.detail,
-                max_long_side_pixel: None,
+                max_long_side_pixel: hints.max_long_side_pixel,
                 uuid: None,
             },
             Modality::Video => MediaContentPart::VideoUrl {
                 url: Arc::new(item.url),
                 uuid: None,
-                fps: None,
-                max_long_side_pixel: None,
+                fps: hints.fps,
+                max_long_side_pixel: hints.max_long_side_pixel,
             },
             other => {
                 return Err(WorkerMediaError::Invalid(format!(
                     "media_refs[{index}]: unsupported modality {other}"
-                )))
+                )));
             }
         })
     }
@@ -1027,7 +1328,7 @@ fn synthesize_anchor_token_ids(
             _ => {
                 return Err(WorkerMediaError::Invalid(
                     "managed encoder supports images and videos only".to_string(),
-                ))
+                ));
             }
         };
         let anchor = placeholders.get(modality).ok_or_else(|| {
@@ -1094,12 +1395,21 @@ fn apply_processor_kwargs(
 /// fetch or decode failure is the media's, by the connector's own reading of
 /// it (the request's, or its host's for now) and under the connector's code
 /// (the verdict the router-side pipeline answers directly, see
-/// `multimodal::processing_failed_response`); an image size the processor's
-/// rule refuses is the request's media too; a bad part or a prompt the
-/// anchors do not fit or an item above the engine's encoder budget the
-/// caller's; anything else ours.
+/// `multimodal::processing_failed_response`); an image size or preprocessing
+/// transform refusal (other than allocator or CPU-budget refusal) is the
+/// request's media too; a bad part or a prompt the anchors do not fit or an
+/// item above the engine's encoder budget the caller's; anything else ours.
 fn classify(error: anyhow::Error) -> WorkerMediaError {
     let message = format!("{error:#}");
+    if error.chain().any(|cause| {
+        cause.is::<EncoderPixelBudgetExhausted>()
+            || matches!(
+                cause.downcast_ref::<TransformError>(),
+                Some(TransformError::CpuBudgetExhausted(_))
+            )
+    }) {
+        return WorkerMediaError::ResourceExhausted(message);
+    }
     if error
         .chain()
         .any(|cause| cause.downcast_ref::<ItemOverEncoderBudget>().is_some())
@@ -1107,6 +1417,9 @@ fn classify(error: anyhow::Error) -> WorkerMediaError {
         return WorkerMediaError::Invalid(message);
     }
     if let Some(fetch) = media_verdict(&error) {
+        if matches!(fetch, MediaConnectorError::InputBudgetExhausted(_)) {
+            return WorkerMediaError::ResourceExhausted(message);
+        }
         return classify_fetch(fetch, message);
     }
     // The request's media, as a decoder's refusal of it is.
@@ -1115,6 +1428,31 @@ fn classify(error: anyhow::Error) -> WorkerMediaError {
             fault: WorkerMediaFault::Client,
             code: MediaErrorCode::InvalidRequest,
             message,
+        };
+    }
+    // Preserve typed transform refusals (e.g. aspect ratio or video frame
+    // shape mismatches) as client media faults instead of falling through to
+    // 500 Internal; allocator refusal remains internal.
+    if let Some(transform) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TransformError>())
+    {
+        return match transform {
+            TransformError::ReserveRefused(_) => WorkerMediaError::Internal(message),
+            TransformError::CpuBudgetExhausted(_) => WorkerMediaError::ResourceExhausted(message),
+            TransformError::DecodedTooLarge { .. } => WorkerMediaError::Media {
+                fault: WorkerMediaFault::Client,
+                code: MediaErrorCode::TooLarge,
+                message,
+            },
+            TransformError::InvalidShape { .. }
+            | TransformError::EmptyBatch
+            | TransformError::InconsistentShapes
+            | TransformError::ShapeError(_) => WorkerMediaError::Media {
+                fault: WorkerMediaFault::Client,
+                code: MediaErrorCode::InvalidRequest,
+                message,
+            },
         };
     }
     match error
@@ -1525,11 +1863,53 @@ mod tests {
         .await
     }
 
+    #[tokio::test]
+    async fn managed_encoder_rejects_an_image_without_a_size_plan() {
+        let (_dir, pipeline) = vision_test_pipeline(
+            r#"{"model_type":"llava","image_token_index":32000}"#,
+            &[("<image>", 32000)],
+        )
+        .await;
+        let result = pipeline
+            .process_sglang_encoder_compact(vec![blank_png_item()], 32 * 1024 * 1024, 1, |_| Ok(()))
+            .await;
+
+        assert!(matches!(result, Err(WorkerMediaError::Invalid(message))
+            if message.contains("cannot plan llava image pixels")));
+    }
+
+    #[tokio::test]
+    async fn managed_encoder_preserves_qwen_image_size_refusal() {
+        let (_dir, pipeline) = vision_test_pipeline(
+            r#"{"model_type":"qwen3_vl","image_token_id":32000,"vision_config":{"patch_size":16,"temporal_patch_size":2,"spatial_merge_size":2}}"#,
+            &[("<|image_pad|>", 32000)],
+        )
+        .await;
+        let result = pipeline
+            .process_sglang_encoder_compact(
+                vec![blank_png_item_with_size(300, 1)],
+                32 * 1024 * 1024,
+                1,
+                |_| Ok(()),
+            )
+            .await;
+
+        assert!(matches!(result, Err(WorkerMediaError::Media {
+            fault: WorkerMediaFault::Client,
+            code: MediaErrorCode::InvalidRequest,
+            message,
+        }) if message.contains("aspect ratio < 200:1")));
+    }
+
     /// A blank 56x56 PNG as an image item.
     fn blank_png_item() -> WorkerMediaItem {
+        blank_png_item_with_size(56, 56)
+    }
+
+    fn blank_png_item_with_size(width: u32, height: u32) -> WorkerMediaItem {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(image::RgbImage::new(56, 56))
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height))
             .write_to(&mut png, image::ImageFormat::Png)
             .unwrap();
         WorkerMediaItem::new(
@@ -1991,6 +2371,28 @@ mod tests {
                 output.batches[0].pixel_values.as_ref().unwrap().shape,
                 vec![(tokens * 4) as u32, 1176]
             );
+            // The same cap on the worker's own item is applied as the router
+            // applies it below.
+            let hinted = WorkerMediaItem {
+                hints: MediaItemHints {
+                    max_long_side_pixel: Some(1000),
+                    fps: None,
+                },
+                ..item.clone()
+            };
+            let worker_side = pipeline
+                .process(vec![1, 32000, 2], vec![hinted], false)
+                .await
+                .unwrap();
+            assert_eq!(
+                worker_side
+                    .prompt_token_ids
+                    .iter()
+                    .filter(|&&id| id == 32000)
+                    .count(),
+                router_tokens,
+                "{width}x{height}: the worker applies the item's cap"
+            );
             // The router also accepts a non-grid request cap, before handing
             // the aligned dimensions to the same cached image processor.
             let plan = MediaPlan::new(vec![MediaContentPart::ImageUrl {
@@ -1999,7 +2401,7 @@ mod tests {
                 uuid: None,
                 max_long_side_pixel: Some(1000),
             }]);
-            let routed = process_multimodal_plan(
+            let routed = super::super::process::process_multimodal_plan(
                 plan,
                 &pipeline.model_id,
                 pipeline.tokenizer.as_ref(),
@@ -2028,7 +2430,8 @@ mod tests {
     /// The inline payload cap sizes a `data:` URL by the shared rule: the
     /// scheme's case does not matter, so an uppercase scheme cannot slip a
     /// payload past `--mm-max-item-bytes` that the router and the servicer
-    /// refuse; the refusal names the worker as the flag's owner.
+    /// refuse; the refusal names the worker as the flag's owner and is the
+    /// request's own media, under the size code.
     #[tokio::test]
     async fn pipeline_caps_an_inline_payload_whatever_the_scheme_case() {
         let dir = std::env::temp_dir().join(format!(
@@ -2063,15 +2466,142 @@ mod tests {
             assert!(
                 matches!(
                     &error,
-                    WorkerMediaError::Invalid(message)
-                        if message.contains("inline payload is 6 bytes")
-                            && message.contains("(the worker's --mm-max-item-bytes)")
+                    WorkerMediaError::Media {
+                        fault: WorkerMediaFault::Client,
+                        code: MediaErrorCode::TooLarge,
+                        message,
+                    } if message.contains("inline payload is 6 bytes")
+                        && message.contains("(the worker's --mm-max-item-bytes)")
                 ),
-                "{url}: {error}"
+                "{url}: {error:?}"
             );
         }
         std::fs::remove_file(config).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// The hints of `max_long_side_pixel` and `fps`.
+    fn hints(max_long_side_pixel: Option<u32>, fps: Option<f64>) -> MediaItemHints {
+        MediaItemHints {
+            max_long_side_pixel,
+            fps,
+        }
+    }
+
+    /// An item's hints become its content part's, as the Router's request
+    /// would carry them; a sampling rate on an image is refused before any
+    /// fetch, since an image part has none.
+    #[tokio::test]
+    async fn an_items_hints_become_its_content_parts() {
+        let (_dir, pipeline) = glm_video_test_pipeline().await;
+        let image = WorkerMediaItem {
+            hints: hints(Some(504), None),
+            ..WorkerMediaItem::new(Modality::Image, "https://a/1.png".to_string())
+        };
+        let MediaContentPart::ImageUrl {
+            max_long_side_pixel,
+            ..
+        } = pipeline.part(0, image.clone()).unwrap()
+        else {
+            panic!("an image item is an image part");
+        };
+        assert_eq!(max_long_side_pixel, Some(504));
+        let video = WorkerMediaItem {
+            hints: hints(Some(1008), Some(2.0)),
+            ..WorkerMediaItem::new(Modality::Video, "https://a/1.mp4".to_string())
+        };
+        let MediaContentPart::VideoUrl {
+            max_long_side_pixel,
+            fps,
+            ..
+        } = pipeline.part(1, video).unwrap()
+        else {
+            panic!("a video item is a video part");
+        };
+        assert_eq!((max_long_side_pixel, fps), (Some(1008), Some(2.0)));
+        let error = pipeline
+            .part(
+                2,
+                WorkerMediaItem {
+                    hints: hints(Some(504), Some(2.0)),
+                    ..image
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, WorkerMediaError::Invalid(message) if message.contains("fps is a video hint")),
+            "{error}"
+        );
+    }
+
+    /// The worker holds an item's hints to the bounds the Router's pipeline
+    /// holds them to, as the request's own media fault the Router answers a
+    /// 400 `invalid_multimodal_request` for: a video's rate outside 0.2 to
+    /// 5 fps, a frame cap outside 150 to 3584 pixels or off the 28-pixel
+    /// grid, an image cap off that grid. A process with no video decoder
+    /// refuses a video part up front, so the video cases run where ffmpeg
+    /// and ffprobe are installed and skip elsewhere; the image case runs on
+    /// every host.
+    #[tokio::test]
+    async fn a_hint_out_of_the_pipelines_bounds_is_the_requests_media_fault() {
+        let (_dir, pipeline) = glm_video_test_pipeline().await;
+        let videos_decode = video_tools_available();
+        let video = |hinted| WorkerMediaItem {
+            hints: hinted,
+            ..testsrc_video_item()
+        };
+        let image = |hinted| WorkerMediaItem {
+            hints: hinted,
+            ..blank_png_item()
+        };
+        for (name, item, prompt) in [
+            ("fps below the range", video(hints(None, Some(0.1))), 32003),
+            ("fps above the range", video(hints(None, Some(6.0))), 32003),
+            (
+                "fps not a number",
+                video(hints(None, Some(f64::NAN))),
+                32003,
+            ),
+            (
+                "frame cap below the range",
+                video(hints(Some(140), None)),
+                32003,
+            ),
+            (
+                "frame cap above the range",
+                video(hints(Some(3612), None)),
+                32003,
+            ),
+            (
+                "frame cap off the grid",
+                video(hints(Some(1000), None)),
+                32003,
+            ),
+            (
+                "image cap off the grid",
+                image(hints(Some(500), None)),
+                32000,
+            ),
+        ] {
+            if item.modality == Modality::Video && !videos_decode {
+                continue;
+            }
+            let error = pipeline
+                .process(vec![1, prompt, 2], vec![item], false)
+                .await
+                .expect_err(name);
+            assert!(
+                matches!(
+                    error,
+                    WorkerMediaError::Media {
+                        fault: WorkerMediaFault::Client,
+                        code: MediaErrorCode::InvalidRequest,
+                        ..
+                    }
+                ),
+                "{name}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -2098,6 +2628,18 @@ mod tests {
     /// as is a failure with no connector error in its chain.
     #[test]
     fn fetch_failures_are_classified_by_fault() {
+        for error in [
+            anyhow::Error::new(MultiModalError::Media(
+                MediaConnectorError::InputBudgetExhausted("decode budget".into()),
+            )),
+            anyhow::Error::new(EncoderPixelBudgetExhausted("artifact budget".into())),
+            anyhow::Error::new(TransformError::CpuBudgetExhausted("video budget".into())),
+        ] {
+            assert!(matches!(
+                classify(error.context("managed media preprocessing")),
+                WorkerMediaError::ResourceExhausted(_)
+            ));
+        }
         let timeout = anyhow::Error::new(MultiModalError::Media(MediaConnectorError::Timeout {
             url: "https://media.example/clip.mp4".to_string(),
             budget: Duration::from_secs(1),
@@ -2191,6 +2733,63 @@ mod tests {
                 ..
             }
         ));
+        // Client-side preprocessing transform refusals (direct or wrapped in
+        // PreprocessingError) stay client media faults; allocator ReserveRefused
+        // remains internal, and CpuBudgetExhausted remains resource exhausted.
+        for error in [
+            anyhow::Error::new(TransformError::EmptyBatch),
+            anyhow::Error::new(TransformError::InvalidShape {
+                expected: "aspect ratio < 200:1".to_string(),
+                actual: vec![4, 1200],
+            }),
+            anyhow::Error::new(TransformError::InconsistentShapes),
+            anyhow::Error::new(super::super::process::PreprocessingError::new(
+                "Video preprocessing failed",
+                TransformError::ShapeError("video frames must have identical dimensions".into()),
+            )),
+        ] {
+            assert!(matches!(
+                classify(error),
+                WorkerMediaError::Media {
+                    fault: WorkerMediaFault::Client,
+                    code: MediaErrorCode::InvalidRequest,
+                    ..
+                }
+            ));
+        }
+        let decoded_audio_too_large =
+            anyhow::Error::new(super::super::process::PreprocessingError::new(
+                "Audio preprocessing failed",
+                TransformError::DecodedTooLarge {
+                    bytes: 16,
+                    limit: 8,
+                    knob: "SMG_AUDIO_MAX_DECODED_BYTES",
+                },
+            ));
+        assert!(matches!(
+            classify(decoded_audio_too_large),
+            WorkerMediaError::Media {
+                fault: WorkerMediaFault::Client,
+                code: MediaErrorCode::TooLarge,
+                ..
+            }
+        ));
+        let reserve_refused = anyhow::Error::new(super::super::process::PreprocessingError::new(
+            "Video preprocessing failed",
+            TransformError::ReserveRefused("no room".into()),
+        ));
+        assert!(matches!(
+            classify(reserve_refused),
+            WorkerMediaError::Internal(_)
+        ));
+        let cpu_budget = anyhow::Error::new(super::super::process::PreprocessingError::new(
+            "Video preprocessing failed",
+            TransformError::CpuBudgetExhausted("cpu memory budget exhausted".into()),
+        ));
+        assert!(matches!(
+            classify(cpu_budget),
+            WorkerMediaError::ResourceExhausted(_)
+        ));
     }
     /// SGLang follows its day-0 source geometry and advertises pixel-less Decode reuse.
     #[tokio::test]
@@ -2241,6 +2840,15 @@ mod tests {
         assert_eq!(
             loaded.video_preprocessor_config.as_ref().unwrap().do_resize,
             Some(false)
+        );
+        // The family's entry stamps a video only where its config carries the mark.
+        assert_eq!(
+            loaded
+                .video_preprocessor_config
+                .as_ref()
+                .unwrap()
+                .get_extra::<bool>(llm_multimodal::minimax_resize::SGLANG_RESIZE_KEY),
+            Some(true)
         );
         // Independent day-0 source resize: 112², 504², 1036², and 2016x112.
         for (width, height, tokens) in [
@@ -2451,6 +3059,112 @@ mod unsupported_model_tests {
             );
         }
         assert_eq!(loader_rule_conflict(None, "gemma4", loader), None);
+    }
+
+    /// A start that states a loader rate walks a clip of the interval walk at
+    /// that rate, the rate the engine's own loader reads: a clip of twelve
+    /// seconds gives 25 frames at the rate 2 where the spec's default of 1
+    /// gives 13.
+    /// A value the loader takes for no rate, a start that states none and
+    /// every other sampler keep the default.
+    #[tokio::test]
+    async fn the_interval_walk_follows_the_rate_the_start_states() {
+        let dir = tempfile::Builder::new()
+            .prefix("minimax-m3-")
+            .tempdir()
+            .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"minimax_m3_vl","image_token_index":32000,"video_token_index":32003}"#,
+        )
+        .unwrap();
+        let settings = WorkerMediaSettings {
+            video_loader_rule: Some("--media-io-kwargs video.fps=2".to_string()),
+            ..pipeline_settings(dir.path().to_str().unwrap())
+        };
+        let tokenizer = Arc::new(MockTokenizer::new().with_tokens(&[
+            ("]<]image[>[", 32000),
+            ("]<]start of image[>[", 32001),
+            ("]<]end of image[>[", 32002),
+            ("]<]video[>[", 32003),
+        ]));
+        let pipeline = WorkerMediaPipeline::new(settings, tokenizer).await.unwrap();
+        assert_eq!(pipeline.components.video_start_fps, Some(2.0));
+        let frames = |sample_fps| {
+            let walk = llm_multimodal::VideoFetchConfig {
+                sample_fps,
+                sampling: FrameSampling::Interval,
+                ..Default::default()
+            };
+            llm_multimodal::media::sampled_frame_indices(360, 30.0, walk).len()
+        };
+        assert_eq!((frames(1.0), frames(2.0)), (13, 25));
+
+        let stated = "--media-io-kwargs video.fps=2";
+        for (rule, rate) in [
+            (Some(stated), Some(2.0)),
+            (
+                Some("VLLM_VIDEO_LOADER_BACKEND=opencv_dynamic; --media-io-kwargs video.fps=0.5"),
+                Some(0.5),
+            ),
+            (Some("--media-io-kwargs video.fps=-1"), None),
+            (Some("--media-io-kwargs video.fps=10"), None),
+            (Some("--media-io-kwargs video.fps=fast"), None),
+            (Some("--media-io-kwargs video.num_frames=8"), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                interval_walk_start_fps(rule, FrameSampling::Interval),
+                rate,
+                "{rule:?}"
+            );
+        }
+        assert_eq!(
+            interval_walk_start_fps(Some(stated), FrameSampling::Even),
+            None
+        );
+    }
+
+    /// A stated rate the interval walk does not take is named in one warning
+    /// with its key and the range, zero and the negatives too. The engine's
+    /// own default, `-1`, and a rate inside the range, its edges included,
+    /// stay silent.
+    #[test]
+    fn a_start_rate_the_interval_walk_does_not_take_is_warned() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        for (stated, rate, warned) in [
+            ("0.2", Some(0.2), false),
+            ("5", Some(5.0), false),
+            ("-1", None, false),
+            ("-1.0", None, false),
+            ("0", None, true),
+            ("-2", None, true),
+            ("0.19", None, true),
+            ("5.01", None, true),
+            ("NaN", None, true),
+            ("fast", None, true),
+        ] {
+            let rule = format!("--media-io-kwargs video.fps={stated}");
+            assert_eq!(
+                interval_walk_start_fps(Some(&rule), FrameSampling::Interval),
+                rate,
+                "{stated}"
+            );
+            let field = format!("stated=\"{stated}\"");
+            logs.assert(|lines: &[&str]| {
+                let said: Vec<&&str> = lines.iter().filter(|line| line.contains(&field)).collect();
+                let named = said
+                    .iter()
+                    .filter(|line| line.contains("video.fps") && line.contains("0.2 to 5"))
+                    .count();
+                if (said.len(), named) == (usize::from(warned), usize::from(warned)) {
+                    Ok(())
+                } else {
+                    Err(format!("{stated}: {said:?}"))
+                }
+            });
+        }
     }
 
     /// A family on the engine's default loader passes the rules that loader
@@ -2712,5 +3426,47 @@ mod unsupported_model_tests {
         assert!(!serves_video(&HashMap::new()), "no video in the spec");
         assert!(!serves_video(&at(0)), "an engine limit of 0");
         assert!(serves_video(&at(1)));
+    }
+
+    /// Nor is the rate the start states read there: a value the interval
+    /// walk does not take draws no warning from a pipeline that walks no
+    /// clip, and the one warning from a pipeline that can be handed one.
+    #[tokio::test]
+    async fn a_start_rate_is_read_only_where_a_video_can_be_handed_in() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
+        let dir = tempfile::Builder::new()
+            .prefix("minimax-m3-")
+            .tempdir()
+            .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"minimax_m3_vl","image_token_index":32000,"video_token_index":32003}"#,
+        )
+        .unwrap();
+        for (stated, video_limit, warnings) in [("7", Some(0), 0), ("9", None, 1)] {
+            let settings = WorkerMediaSettings {
+                video_loader_rule: Some(format!("--media-io-kwargs video.fps={stated}")),
+                engine_item_limits: video_limit
+                    .map(|limit| HashMap::from([(Modality::Video, limit)]))
+                    .unwrap_or_default(),
+                ..pipeline_settings(dir.path().to_str().unwrap())
+            };
+            let tokenizer = Arc::new(MockTokenizer::new().with_tokens(&[
+                ("]<]image[>[", 32000),
+                ("]<]start of image[>[", 32001),
+                ("]<]end of image[>[", 32002),
+                ("]<]video[>[", 32003),
+            ]));
+            let pipeline = WorkerMediaPipeline::new(settings, tokenizer).await.unwrap();
+            assert_eq!(pipeline.components.video_start_fps, None, "{stated}");
+            let field = format!("stated=\"{stated}\"");
+            logs.assert(|lines: &[&str]| {
+                match lines.iter().filter(|line| line.contains(&field)).count() {
+                    said if said == warnings => Ok(()),
+                    said => Err(format!("{stated}: {said} warning lines, not {warnings}")),
+                }
+            });
+        }
     }
 }

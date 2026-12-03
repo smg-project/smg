@@ -35,8 +35,9 @@
 //! hears the membership as it stands, as one snapshot of ids: the models a
 //! worker left, among the changes it missed, are not told. Each profile that
 //! binds the plugin holds one [`PluginBinding`] set, taken from its engine
-//! build's [`Binder`] (one adapter of a build forwards the lifecycle, so an
-//! event reaches the plugin once per engine); the engine opens it once per
+//! build's [`Binder`] (of the scorers and pickers made through one binder
+//! the first forwards the lifecycle, so an event reaches the plugin once at
+//! most through them); the engine opens it once per
 //! decision over the profile's view (a pair decision opens one per side) and
 //! the stages read one `decision` resource, dropped at the end. The view
 //! carries the request's block hashes only where the plugin's row declares them
@@ -142,8 +143,7 @@
 //! snapshot, before its first stage call. A row that lists none is never
 //! told: no call is made, and a thread that only tells makes no instance. A
 //! row that lists any has its plugin's scorer and picker say they need the
-//! lifecycle's calls ([`crate::stages::Lifecycle::needs_lifecycle`]), so a host
-//! that makes none refuses them.
+//! lifecycle's calls ([`crate::stages::Lifecycle::needs_lifecycle`]).
 //!
 //! What a failure does: a `decline` falls back to the stage's configured
 //! fallback and keeps the instance; a trap, an exhausted budget or an answer
@@ -186,11 +186,14 @@
 //! and `failure: closed` sheds (an emptied pool or a declined pick naming
 //! the plugin).
 //!
-//! What is not here yet: the spec's `plugins` section that names a module,
-//! its memory budget over every row and `max_candidates` (the row lands with
-//! the configuration schema; until then a host builds a [`PluginSpec`]
-//! itself and no document names a plugin), sourcing (a file or an image
-//! reference pulled at validation), and the gRPC plugin service.
+//! What a document names: a plugin its host loaded and handed to the stage
+//! catalog ([`StageRegistry::plugin`](crate::stages::StageRegistry::plugin)),
+//! by the name of its [`PluginSpec`], in the spec's `plugins` block. The
+//! block states no source: a host builds a [`PluginSpec`] itself and loads
+//! it, and a document loads nothing.
+//!
+//! What is not here yet: a stock program's list of the plugins it loads at
+//! its start, and a memory budget over every plugin of a process.
 
 mod bindings;
 pub(crate) mod config;

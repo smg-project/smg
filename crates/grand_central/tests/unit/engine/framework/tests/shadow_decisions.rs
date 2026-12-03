@@ -1252,6 +1252,10 @@ fn shadow_stages_count_live_dispatches_but_a_shadow_pick_sends_nothing() {
         fn on_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Dispatched])
+        }
     }
 
     impl Scorer for Dispatches {
@@ -1381,4 +1385,200 @@ fn shadow_respects_binding_order_and_separate_profile_state() {
         fallback,
     );
     assert!(run(&reused, "second").is_none());
+}
+
+/// What each open of a case's scope was handed: the request's budget, and
+/// the places whose own stalled bit was set.
+type Opens = Arc<Mutex<Vec<(u32, Vec<u32>)>>>;
+
+/// A filter of a host's own build that opens a scope over the rows, as a
+/// plugin's stage does, and states a frame. It keeps every row, and keeps
+/// what each open was handed.
+#[derive(Debug)]
+struct Framed {
+    frame: u32,
+    opens: Opens,
+}
+
+impl Lifecycle for Framed {}
+
+impl DecisionScope for Framed {
+    fn open(&self, facts: &RequestFacts<'_>, rows: &[Candidate], _: &PoolFacts<'_>) {
+        let stalled = rows.iter().filter(|row| row.health.stalled);
+        let stalled = stalled.map(|row| row.position).collect();
+        let mut opens = self.opens.lock().expect("no case panics under the lock");
+        opens.push((facts.budget_micros, stalled));
+    }
+
+    fn close(&self) {}
+
+    fn frame_micros(&self) -> u32 {
+        self.frame
+    }
+}
+
+impl Filter for Framed {
+    fn name(&self) -> &'static str {
+        "framed"
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        Some(self)
+    }
+}
+
+/// The engine of [`with_shadow`] whose shadow profile holds a scope of
+/// each frame of `frames` and picks by `picker`, and what the scopes were
+/// handed.
+fn with_framed_shadow(frames: &[u32], picker: Box<dyn Picker>) -> (Engine, Opens) {
+    let opens = Opens::default();
+    let framed = |&frame: &u32| -> Box<dyn Filter> {
+        Box::new(Framed {
+            frame,
+            opens: Arc::clone(&opens),
+        })
+    };
+    let shadow = Profile {
+        name: "framed".into(),
+        filters: frames.iter().map(framed).collect(),
+        picker,
+        ..by_sessions()
+    };
+    (with_shadow(shadow, None), opens)
+}
+
+/// What the scopes of a case were handed since the last read.
+fn handed(opens: &Opens) -> Vec<(u32, Vec<u32>)> {
+    std::mem::take(&mut *opens.lock().expect("no case panics under the lock"))
+}
+
+/// A shadow profile that shows its rows to a plugin is asked under its
+/// scope where its request has the plugins' frames left beside the floor
+/// of every shadow: each scope opens once, under the budget less the
+/// floor. A request with a microsecond less is declined under a word of
+/// its own and no scope opens: its host counts that shadow as one it did
+/// not ask. The widest budget, which a host that states none shows, holds
+/// every frame. A scope that states no frame waits for no answer: its
+/// shadow is asked at the floor.
+#[test]
+fn a_shadow_that_shows_its_rows_is_asked_where_its_frames_are_left() {
+    let rows = [candidate(0, 3), candidate(1, 5)];
+    let floor = u32::try_from(SHADOW_FLOOR.as_micros()).expect("a floor in microseconds");
+    let asked = |engine: &Engine, budget_micros: u32| {
+        let facts = RequestFacts {
+            model: "m",
+            budget_micros,
+            ..RequestFacts::default()
+        };
+        let (pool, cx) = (PoolFacts::default(), Constraints::default());
+        let shadow = engine.shadow(&facts, &pool, &rows, &cx, &mut Scratch::new());
+        shadow.expect("a shadow decision")
+    };
+    let (engine, opens) = with_framed_shadow(&[2_000, 3_000], Box::new(Best));
+    let held = floor + 5_000;
+    let picked = asked(&engine, held);
+    assert!(picked.pick().is_some(), "{picked:?}");
+    assert_eq!(picked.trace().profile, 1);
+    assert_eq!(handed(&opens), [(5_000, vec![]), (5_000, vec![])]);
+    for short in [held - 1, floor, floor - 1, 0] {
+        let decision = asked(&engine, short);
+        // The decline is no decision of the shadow profile: beside a live
+        // pick and beside a live shed it is counted as one not asked.
+        for live in [&picked, &decision] {
+            let kind = decision::ShadowKind::of(live, &decision);
+            assert_eq!(kind, decision::ShadowKind::Skipped, "{short}");
+        }
+        let Decision::Shed(shed) = decision else {
+            panic!("a decline");
+        };
+        assert_eq!(
+            (shed.reason, shed.emptied_by),
+            (ShedReason::PolicyDeclined, SHADOW_FRAMES)
+        );
+        assert_eq!(shed.trace.profile, 1);
+    }
+    assert!(
+        handed(&opens).is_empty(),
+        "a request declined opens no scope"
+    );
+    assert!(asked(&engine, u32::MAX).pick().is_some());
+    assert_eq!(handed(&opens)[0].0, u32::MAX - floor);
+
+    let (unframed, opens) = with_framed_shadow(&[0], Box::new(Best));
+    assert!(asked(&unframed, floor).pick().is_some());
+    assert_eq!(handed(&opens), [(0, vec![])]);
+    let short = asked(&unframed, floor - 1);
+    assert!(matches!(short, Decision::Shed(shed) if shed.emptied_by == SHADOW_FRAMES));
+    assert!(handed(&opens).is_empty());
+}
+
+/// A shadow profile that shows its rows declines rows that carry a mask
+/// beside them, as a live profile that shows its rows does, and no scope
+/// opens: the rows were not written for the plugin. The binding's one word
+/// says so to its host, which writes the rows for the two decisions; the
+/// needs alone carry no mark of it. Over written rows the scope is shown
+/// the bit. An assignment that places runs under the open scope too.
+#[test]
+fn a_shadow_that_shows_its_rows_reads_rows_written_for_it() {
+    let (engine, opens) = with_framed_shadow(&[1_000], Box::new(Best));
+    let plain = with_shadow(by_sessions(), None);
+    let needs = plain.needs_for("m", Phase::Single);
+    assert_eq!(plain.reads_for("m", Phase::Single), (needs, false, false));
+    assert_eq!(engine.reads_for("m", Phase::Single), (needs, true, false));
+    assert_eq!(engine.needs_for("m", Phase::Single), needs);
+
+    let facts = RequestFacts {
+        model: "m",
+        budget_micros: u32::MAX,
+        ..RequestFacts::default()
+    };
+    let pool = PoolFacts::default();
+    let rows = [candidate(0, 3), candidate(1, 5)];
+    let masked = Constraints {
+        stalled: &[0],
+        ..Constraints::default()
+    };
+    let shadow = engine.shadow(&facts, &pool, &rows, &masked, &mut Scratch::new());
+    let Some(Decision::Shed(shed)) = shadow else {
+        panic!("a mask beside the rows is declined");
+    };
+    assert_eq!(
+        (shed.reason, shed.emptied_by),
+        (ShedReason::PolicyDeclined, WRITTEN_ROWS)
+    );
+    assert!(handed(&opens).is_empty(), "no scope opens over a mask");
+
+    let mut stalled = candidate(0, 3);
+    stalled.health.stalled = true;
+    let written = [stalled, candidate(1, 5)];
+    let cx = Constraints::default();
+    let shadow = engine.shadow(&facts, &pool, &written, &cx, &mut Scratch::new());
+    assert!(shadow.is_some_and(|decision| decision.pick().is_some()));
+    let floor = u32::try_from(SHADOW_FLOOR.as_micros()).expect("a floor in microseconds");
+    assert_eq!(handed(&opens), [(u32::MAX - floor, vec![0])]);
+
+    let (assigned, opens) = with_framed_shadow(&[1_000], Box::new(Manual));
+    let shadow = assigned.shadow(&facts, &pool, &rows, &cx, &mut Scratch::new());
+    assert!(shadow.is_some());
+    assert_eq!(handed(&opens).len(), 1, "one open under the assignment");
+}
+
+/// A shadow's run marks its thread until it ends, and no longer. A run
+/// inside another leaves the outer one's mark standing at its own end: the
+/// close of the outer run's scopes still reads it.
+#[cfg(feature = "wasm")]
+#[test]
+fn a_shadows_run_marks_its_thread_until_it_ends() {
+    assert!(!ShadowRun::on_this_thread());
+    let outer = ShadowRun::enter();
+    let inner = ShadowRun::enter();
+    assert!(ShadowRun::on_this_thread());
+    drop(inner);
+    assert!(ShadowRun::on_this_thread(), "the outer run still stands");
+    drop(outer);
+    assert!(!ShadowRun::on_this_thread());
 }

@@ -50,8 +50,11 @@ use crate::{
         },
         error,
         grpc::{
-            backend_client::BackendClient,
-            common::stages::{dispatch_metadata::weight_version_of, encode::EncodeDispatchPlan},
+            backend_client::{BackendClient, EncodeDispatchFailure},
+            common::stages::{
+                dispatch_metadata::weight_version_of,
+                encode::{EncodeDispatchPlan, PreparedInputJob, PreparedInputPlan},
+            },
             context::{
                 stage_output, ClientSelection, DispatchContext, EncodeOutputs, ExecutionPlan,
                 ExecutionPlanKind, ExecutionResult, LoadGuards, PdTiming, WorkerSelection,
@@ -65,7 +68,7 @@ use crate::{
             utils::{
                 account_pd_side_failure,
                 stream_failure::UpstreamClass,
-                tonic_ext::{TonicResultExt, TonicStatusExt},
+                tonic_ext::{is_receive_bound_refusal, TonicResultExt, TonicStatusExt},
             },
         },
     },
@@ -323,15 +326,16 @@ pub(crate) fn execute_plan<'a>(
         let ledger = &ctx.ledger;
 
         // A pair's decode goes out with the dispatch, and its guard says so
-        // where it is made. One request of a sequential dispatch is the
-        // exception, where its decode is owed anything behind its prefill: the
-        // guard is made ahead of the decode's send, and the dispatch asks the
-        // decode again and says the send once the prefill has answered. A
-        // classic pair is owed neither and takes the rule.
-        let behind_prefill = decode_is_owed_behind_its_prefill(&execution_plan, workers);
+        // where it is made. A decode Grand Central placed is the exception
+        // where its dispatch may refuse the request, or wait for the
+        // prefill, ahead of the decode's send
+        // ([`decode_guard_is_made_ahead`]): the guard is made ahead of that
+        // send, and the dispatch says the send where the decode goes out. A
+        // classic pair is owed nothing there and takes the rule.
+        let ahead = decode_guard_is_made_ahead(&execution_plan, workers);
         let sticky_key = ctx.sticky_key.as_deref();
-        let guards = if behind_prefill {
-            LoadGuards::behind_prefill(workers, sticky_key)
+        let guards = if ahead {
+            LoadGuards::behind_prefill(workers, sticky_key, sub_requests)
         } else {
             LoadGuards::scaled(workers, sticky_key, sub_requests)
         };
@@ -343,7 +347,9 @@ pub(crate) fn execute_plan<'a>(
         let mut moved = None;
         // The dispatch below borrows this slot and a pair arm takes the hold out
         // of it: moved in, the hold would sit in every request's dispatch future.
-        let mut behind = behind_prefill.then(|| DecodeBehindPrefill {
+        // A batch's dispatch is handed the slot, and says its decode's send
+        // from the hold.
+        let mut behind = ahead.then(|| DecodeBehindPrefill {
             stage: selection,
             model_id: ctx.model_id.as_str(),
             routing: &ctx.routing,
@@ -418,6 +424,9 @@ pub(crate) fn execute_plan<'a>(
         let dispatched_at = tokio::time::Instant::now();
         let deadline =
             request_timeout.map(|timeout| RequestDeadline::after_from(dispatched_at, timeout));
+        // The decode form of a grid-bearing request on a disaggregated pair
+        // turns on the model's answer the snapshot keeps.
+        let language_model_reads_grids = ctx.routing.language_model_reads_grids;
         let dispatch = async {
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
@@ -447,12 +456,13 @@ pub(crate) fn execute_plan<'a>(
                         ledger,
                         room_residue,
                         None,
+                        None,
                         behind.take(),
+                        language_model_reads_grids,
                     ))
                     .await
                 }
                 ExecutionPlan::EncodePrefillDecode { request } => {
-                    let push_encode = matches!(encode, Some(EncodeOutputs::Push(_)));
                     // A rendezvous plan's bootstrap info went into the prefill
                     // request at request building and its encode jobs go with the
                     // prefill/decode pair; a push plan runs its encode call first.
@@ -467,16 +477,9 @@ pub(crate) fn execute_plan<'a>(
                         prefill,
                         ledger,
                         behind.take(),
+                        language_model_reads_grids,
                     ))
                     .await
-                    .map_err(|mut response| {
-                        // A push may already have reserved buffers on this
-                        // prefill replica.
-                        if push_encode {
-                            mark_non_retryable(&mut response);
-                        }
-                        response
-                    })
                 }
                 ExecutionPlan::Batch { kind, requests, .. } => {
                     execute_batch_dispatch(
@@ -488,6 +491,8 @@ pub(crate) fn execute_plan<'a>(
                         prefill_guard,
                         ledger,
                         dispatched_at.into_std(),
+                        &mut behind,
+                        language_model_reads_grids,
                     )
                     .await
                 }
@@ -509,15 +514,31 @@ pub(crate) fn execute_plan<'a>(
             },
             None => dispatch.await,
         };
-        // Grand Central hears the attempt's end from here, and from no
-        // dispatch: the plan holds the guards the handle is asked of. No await
-        // lies between the dispatch's return and this, so a stream takes its
+        // Grand Central hears a single request's end and a pair's decode from
+        // here: the plan holds the guards their handle is asked of. A pair's
+        // prefill is told inside its dispatch, through its load. No await
+        // lies between the dispatch's return and this. So a stream takes its
         // layer ahead of any reader's watch for its client (see
-        // `ProtoStream::put_report_layer`) and a failed call is told ahead of
-        // its retry's backoff. The selection's test stands here in line: a
+        // `ProtoStream::put_report_layer`), and a failed call is told ahead
+        // of its retry's backoff. The selection's test stands here in line: a
         // request the classic policies placed pays it and no more.
-        if workers.tells_end() {
-            tell_end(&mut result, workers.end(ctx.load_guards.as_ref()));
+        match workers {
+            WorkerSelection::Single { worker } => {
+                if worker.tells_end() {
+                    tell_end(&mut result, workers.end(ctx.load_guards.as_ref()));
+                }
+            }
+            // A pair's decode is told through its own handle, by a test and a
+            // teller of its own. A single request reads one worker's word here
+            // and nothing of a pair. The hint lays the pair's arm out of the
+            // single request's line, which then runs no jump past it. A pair
+            // pays the jump to its arm and nothing else for the hint.
+            WorkerSelection::Disaggregated { decode, .. } => {
+                std::hint::cold_path();
+                if decode.tells_end() {
+                    tell_decode_end(&mut result, workers, ctx.load_guards.as_ref());
+                }
+            }
         }
         // A pair's decode that moved behind its prefill: the attempt's selection
         // names the decode that was sent, for the response's stages and for a
@@ -564,7 +585,8 @@ pub(crate) fn execute_plan<'a>(
 /// ([`WorkerSelection::end`]). The plan calls it once, behind the dispatch's
 /// return, for a request that tells its end
 /// ([`WorkerSelection::tells_end`]): a classic request never comes here, so
-/// it stands out of line.
+/// it stands out of line. A pair comes here with its decode's handle
+/// ([`tell_decode_end`]).
 ///
 /// A dispatch that answered hands the handle to its result, which tells its
 /// own end from here on ([`ExecutionResult::report_through`]). A dispatch
@@ -582,6 +604,19 @@ fn tell_end(result: &mut Result<ExecutionResult, Response>, end: RequestEnd) {
             }
         }
     }
+}
+
+/// [`tell_end`] for a pair: its decode's end, through the decode's handle
+/// ([`WorkerSelection::decode_end`]). The plan calls it for a pair whose
+/// decode tells its end. It is a teller of its own, out of line: the plan's
+/// code for a single request holds nothing of a pair's.
+#[inline(never)]
+fn tell_decode_end(
+    result: &mut Result<ExecutionResult, Response>,
+    workers: &WorkerSelection,
+    guards: Option<&LoadGuards>,
+) {
+    tell_end(result, workers.decode_end(guards));
 }
 
 /// A request's end that its dispatch owes Grand Central and cannot
@@ -627,6 +662,73 @@ impl UntoldEnd {
     }
 }
 
+/// Mark `response`, the client's answer for a pair's decode that failed,
+/// with the end that decode owes Grand Central ([`UntoldEnd`]). `read`
+/// answers it as the circuit breaker samples the failure on the decode.
+/// The mark follows the side the breaker charges, not the name the failure
+/// arrives under. A pair's answers are made in this file and in the
+/// sequential dispatch's: this is the one maker of their mark. `read` is
+/// asked only for a pair whose decode tells its end
+/// ([`WorkerSelection::decode_tells_end`]): a single request's answer takes
+/// no mark here.
+pub(in crate::routers::grpc) fn owe_decode_end(
+    response: &mut Response,
+    workers: &WorkerSelection,
+    read: impl FnOnce() -> Option<(u16, bool)>,
+) {
+    if !workers.decode_tells_end() {
+        return;
+    }
+    if let Some((status, answered)) = read() {
+        UntoldEnd { status, answered }.mark(response);
+    }
+}
+
+/// Tell Grand Central a pair's prefill that failed, through its load where the
+/// dispatch holds it. It is told the status the circuit breaker samples for the
+/// failure, and whether the worker answered it. A failure the breaker takes no
+/// sample of is told by nobody. A load the classic policies placed keeps no
+/// side, and the failure is not read for it.
+pub(in crate::routers::grpc) fn tell_prefill_failure(guard: &PrefillLoadGuard, e: &tonic::Status) {
+    let end = guard.end();
+    if !end.is_empty() {
+        if let Some((status, answered)) = e.end_status() {
+            end.report(status, || answered);
+        }
+    }
+}
+
+/// [`tell_prefill_failure`] for a prefill sent beside its decode, where the
+/// circuit breaker sampled the failure on the prefill. A dispatch that ended
+/// with its request's failed encode dispatch, or with the verdict on its
+/// stalled decode, is no sample of the prefill: nobody is told through its
+/// load. Answers whether the failure was the prefill's own sample. Cold and
+/// out of line: a dispatch whose prefill answers well never comes here.
+#[cold]
+#[inline(never)]
+fn tell_sampled_prefill_failure(guard: &PrefillLoadGuard, e: &tonic::Status) -> bool {
+    let sampled = !is_encode_dispatch_failure(e) && !is_decode_silence(e);
+    if sampled {
+        tell_prefill_failure(guard, e);
+    }
+    sampled
+}
+
+/// The client's answer where both dispatches of a pair failed: the prefill's.
+/// It takes the end the decode's answer owed where the prefill's failure was
+/// its own sample (`sampled_apart`). Beside a prefill dispatch that was no
+/// sample of the prefill, the decode's failure is none either: the answer
+/// keeps what it bears. Cold and out of line: a pair with a side that
+/// answers never comes here.
+#[cold]
+#[inline(never)]
+fn both_sides_failed(mut prefill: Response, mut decode: Response, sampled_apart: bool) -> Response {
+    if let Some(untold) = UntoldEnd::take(&mut decode).filter(|_| sampled_apart) {
+        untold.mark(&mut prefill);
+    }
+    prefill
+}
+
 /// The client's answer for an attempt whose deadline passed before the
 /// worker answered the call that opens the stream (a worker that took the
 /// request and never spoke; on a disaggregated pair, a side the pair's own
@@ -640,9 +742,11 @@ impl UntoldEnd {
 /// prefill side's first response waits for the decode side; a prefill side
 /// that is itself silent is the prefill silence bound's to charge, which
 /// fires before this deadline when it is on. The dropped call is what
-/// cancels the request on the worker(s). The answer bears the end a single
+/// cancels the request on the worker(s). The answer bears the end the
 /// request owes Grand Central, the timeout as the breaker samples it
-/// ([`UntoldEnd`]): the plan takes it off the answer and tells it.
+/// ([`UntoldEnd`]): the plan takes it off the answer and tells it. A
+/// pair's is its decode's, told through the decode's guard once its send
+/// was said: a decode still behind its prefill is told nothing.
 fn dispatch_timed_out(
     deadline: RequestDeadline,
     workers: &WorkerSelection,
@@ -677,6 +781,8 @@ fn dispatch_timed_out(
     if let Some(untold) = UntoldEnd::owed(workers, || status.end_status()) {
         untold.mark(&mut response);
     }
+    // A pair's timeout is its decode's.
+    owe_decode_end(&mut response, workers, || status.end_status());
     response
 }
 
@@ -722,24 +828,36 @@ impl PrefillSend for PrefillLoadGuard {
     }
 }
 
-/// Whether the dispatch owes the plan's decode anything behind its prefill
-/// ([`DecodeBehindPrefill`]): one disaggregated request under a runtime
-/// whose protocol sends its two sides one behind the other, with a decode
-/// that is owed its ask and its send there
-/// ([`Placed::owed_behind_prefill`]). A batch's sub-requests, and both sides
-/// of the parallel shape, go out with the dispatch. A decode the classic
-/// policies picked goes out behind its prefill and is owed nothing there:
-/// its answer's test is made ahead of the runtime's, and the dispatch holds
+/// Whether the plan's decode guards are made ahead of the decode's send
+/// ([`LoadGuards::behind_prefill`]), which the dispatch then says from what
+/// the plan holds for it ([`DecodeBehindPrefill`]): a pair Grand Central
+/// placed ([`Placed::owed_behind_prefill`]) whose dispatch may refuse the
+/// request, or wait for the prefill, ahead of that send. That is a pair's
+/// request or batch under a runtime whose protocol sends the two sides one
+/// behind the other, and under a runtime with no pair protocol. One request
+/// of the first is asked its decode again once the prefill has answered and
+/// says the send there, and a batch says it once, behind what refuses a
+/// sub-request ahead of its send ([`pd_batch_refusal`]). The second's
+/// dispatch refuses the request and says nothing. Both sides of the
+/// parallel shape go out with the dispatch, which refuses nothing ahead of
+/// them: that guard says its send where it is made. A decode the classic
+/// policies picked, and a request with no decode, leave at the answer's
+/// test: the guard is whole where it is made, and the dispatch holds
 /// nothing for it.
-fn decode_is_owed_behind_its_prefill(plan: &ExecutionPlan, workers: &WorkerSelection) -> bool {
-    matches!(
-        plan,
-        ExecutionPlan::PrefillDecode(_) | ExecutionPlan::EncodePrefillDecode { .. }
-    ) && workers.decode().is_some_and(Placed::owed_behind_prefill)
+fn decode_guard_is_made_ahead(plan: &ExecutionPlan, workers: &WorkerSelection) -> bool {
+    workers.decode().is_some_and(Placed::owed_behind_prefill)
+        && match plan {
+            ExecutionPlan::PrefillDecode(_) | ExecutionPlan::EncodePrefillDecode { .. } => true,
+            ExecutionPlan::Batch { kind, .. } => matches!(
+                kind,
+                ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode
+            ),
+            ExecutionPlan::Single(_) | ExecutionPlan::EmbedBatch { .. } => false,
+        }
         && workers
             .disaggregated_runtime_type()
             .and_then(|runtime| PdProtocol::for_runtime(*runtime))
-            .is_some_and(|protocol| protocol.dispatch == PdDispatch::Sequential)
+            .is_none_or(|protocol| protocol.dispatch == PdDispatch::Sequential)
 }
 
 /// What answers a pair's request whose selection is no pair's, which is
@@ -779,15 +897,18 @@ fn pd_runtime_unsupported(runtime_type: &RuntimeType) -> Response {
 /// send ([`execute_pd_dispatch`]), asked of every sub-request of a batch:
 /// the runtime's refusals and, where the two sides go out one behind the
 /// other, the sequential plan's, by the check that builds no plan
-/// ([`SequentialPlan::refuses`]). A batch asks this ahead of its one word of
-/// the send, where that word says anything
-/// ([`PrefillAhead::says_its_send`]).
+/// ([`SequentialPlan::refuses`]). A batch asks this ahead of its words of
+/// its two sends, where those words say anything
+/// ([`PrefillAhead::ahead_of_its_send`]). `language_model_reads_grids` is
+/// the model's answer the routing snapshot keeps, as the dispatch asks it
+/// ([`execute_pd_dispatch`]).
 // Out of line: a batch of a classic answer never comes here, and its
 // dispatch keeps the body it had.
 #[inline(never)]
 fn pd_batch_refusal(
     requests: &[ProtoGenerateRequest],
     workers: &WorkerSelection,
+    language_model_reads_grids: bool,
 ) -> Result<(), Response> {
     let Some(runtime_type) = workers.disaggregated_runtime_type() else {
         return Err(pd_selection_missing());
@@ -796,10 +917,26 @@ fn pd_batch_refusal(
         return Err(pd_runtime_unsupported(runtime_type));
     };
     match protocol.dispatch {
-        PdDispatch::Sequential => requests
-            .iter()
-            .try_for_each(|request| SequentialPlan::refuses(request, workers)),
+        PdDispatch::Sequential => requests.iter().try_for_each(|request| {
+            SequentialPlan::refuses(request, workers, language_model_reads_grids)
+        }),
         PdDispatch::Parallel => Ok(()),
+    }
+}
+
+/// A batch that goes out says its decode's send, once, where its decode
+/// guards were made ahead of that send: `behind` is the plan's slot for
+/// what it holds of them, empty where the guards said the send as they were
+/// made. The first decode guard takes the answer's side
+/// ([`LoadGuards::map_decode`]), as the first guard made of an answer does.
+/// A batch asks this behind its refusals ([`pd_batch_refusal`]): a batch
+/// refused there leaves the slot as it is, and its guards are dropped
+/// unsent.
+// Out of line: a batch of a classic answer never comes here.
+#[inline(never)]
+fn batch_decode_sent(behind: &mut Option<DecodeBehindPrefill<'_>>, workers: &WorkerSelection) {
+    if let (Some(behind), Some(decode)) = (behind.take(), workers.decode()) {
+        behind.guards.map_decode(|ahead| decode.sent(ahead));
     }
 }
 
@@ -809,13 +946,18 @@ fn pd_batch_refusal(
 /// request's samples take too.
 /// `encode` is the watch on an EPD request's encode dispatch (see
 /// [`launch_encode_dispatch`]), `None` for every other request.
-/// `behind` is what one request of the sequential shape holds for its
-/// decode, which goes out behind its prefill (see [`DecodeBehindPrefill`]);
-/// `None` for every dispatch whose decode guard said its send where it was
-/// made.
+/// `behind` is what one request holds for its decode where the decode's
+/// guard was made ahead of its send (see [`DecodeBehindPrefill`]): the
+/// sequential shape asks the decode again and says the send behind its
+/// prefill, and a request refused here drops what it holds unsent. `None`
+/// for every dispatch whose decode's send is said already: by the guard
+/// where it was made, or by the batch for its sub-requests.
 /// `prefill` is the prefill's load as the dispatch was handed it
 /// ([`PrefillSend`]): one request's send is said here, where the shape is
 /// dispatched.
+/// `language_model_reads_grids` is the model's answer the routing snapshot
+/// keeps (`RoutingSnapshot::language_model_reads_grids`), read where the
+/// sequential shape's plan is decided.
 #[expect(clippy::too_many_arguments)]
 async fn execute_pd_dispatch(
     proto_request: ProtoGenerateRequest,
@@ -826,7 +968,9 @@ async fn execute_pd_dispatch(
     ledger: &AttemptLedger,
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
+    prepared_deadline: Option<tokio::time::Instant>,
     behind: Option<DecodeBehindPrefill<'_>>,
+    language_model_reads_grids: bool,
 ) -> Result<ExecutionResult, Response> {
     let Some(runtime_type) = workers.disaggregated_runtime_type() else {
         return Err(pd_selection_missing());
@@ -850,7 +994,7 @@ async fn execute_pd_dispatch(
     // refusals ahead of it ([`pd_batch_refusal`]), so none comes behind it.
     let result = match protocol.dispatch {
         PdDispatch::Sequential => {
-            let plan = SequentialPlan::decide(&proto_request, workers)?;
+            let plan = SequentialPlan::decide(&proto_request, workers, language_model_reads_grids)?;
             execute_sequential_pd(
                 plan,
                 proto_request,
@@ -876,6 +1020,7 @@ async fn execute_pd_dispatch(
                         ledger,
                         room_residue,
                         encode,
+                        None,
                     )
                     .await
                 }
@@ -887,6 +1032,7 @@ async fn execute_pd_dispatch(
                         prefill_guard,
                         ledger,
                         encode,
+                        prepared_deadline,
                     )
                     .await
                 }
@@ -942,6 +1088,29 @@ fn attribute_pd_sides(result: ExecutionResult, workers: &WorkerSelection) -> Exe
     }
 }
 
+/// Build per-sample native encoder jobs from an n>1 fan-out's sub-requests.
+fn build_fanout_prepared_encodes(
+    subs: &mut [ProtoGenerateRequest],
+    input: PreparedInputPlan,
+    workers: &WorkerSelection,
+) -> Result<Vec<PreparedInputJob>, Response> {
+    let mut jobs = Vec::with_capacity(subs.len());
+    for sub in subs {
+        let ProtoGenerateRequest::Sglang(sglang_sub) = sub else {
+            return Err(error::internal_error(
+                "prepared_input",
+                "expected SGLang request",
+            ));
+        };
+        let job = input
+            .clone()
+            .job(sglang_sub, workers)
+            .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
+        jobs.push(job);
+    }
+    Ok(jobs)
+}
+
 /// Dispatch an n>1 request as `n` concurrent single-sample PD pairs, each
 /// with its own rendezvous room ([`pd_fanout_requests`]), and merge their
 /// sides into one PD result whose responses carry the sample index.
@@ -957,21 +1126,46 @@ async fn execute_fanout_pd(
     ledger: &AttemptLedger,
     room_residue: Option<RoomResidue>,
     encode: Option<EncodeWatch>,
+    prepared: Option<PreparedInputPlan>,
 ) -> Result<ExecutionResult, Response> {
-    let subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
+    let mut subs = pd_fanout_requests(&proto_request, n, workers, room_residue);
     debug!(
         request_id = proto_request.request_id(),
         samples = n,
         "PD fan-out: one single-sample pair per sample, each with its own room"
     );
+    let child_encodes: Vec<(Option<EncodeWatch>, Option<tokio::time::Instant>)> =
+        if let Some(input) = prepared {
+            build_fanout_prepared_encodes(&mut subs, input, workers)?
+                .into_iter()
+                .map(|job| {
+                    let deadline = job.deadline();
+                    (Some(launch_prepared_encode(job.dispatch())), Some(deadline))
+                })
+                .collect()
+        } else {
+            vec![(encode, None); subs.len()]
+        };
     // The samples share the one admission slot; each pair's Prefill phase
     // ends on its own, so each carries its own handle.
     let guards = prefill_guard.replicate_to(subs.len());
-    let dispatches = subs.into_iter().zip(guards).map(|(sub, guard)| {
-        let mut clients = clients.clone();
-        let encode = encode.clone();
-        async move { execute_parallel_pd(sub, &mut clients, workers, guard, ledger, encode).await }
-    });
+    let dispatches = subs.into_iter().zip(guards).zip(child_encodes).map(
+        |((sub, guard), (child_encode, child_deadline))| {
+            let mut clients = clients.clone();
+            async move {
+                execute_parallel_pd(
+                    sub,
+                    &mut clients,
+                    workers,
+                    guard,
+                    ledger,
+                    child_encode,
+                    child_deadline,
+                )
+                .await
+            }
+        },
+    );
     let results = try_join_all(dispatches).await?;
 
     let mut prefills = Vec::with_capacity(results.len());
@@ -1028,6 +1222,8 @@ async fn execute_fanout_pd(
 /// the prefill side's wait (see [`launch_encode_dispatch`]) on this attempt
 /// and on a replay (see [`prepare_epd_attempt`]). `encode_watch` is the
 /// dispatch context's slot for the watch on that dispatch.
+/// `language_model_reads_grids` is the model's answer the routing snapshot
+/// keeps, for the pair's decode side ([`execute_pd_dispatch`]).
 #[expect(clippy::too_many_arguments)]
 async fn execute_epd_dispatch(
     mut proto_request: ProtoGenerateRequest,
@@ -1039,29 +1235,69 @@ async fn execute_epd_dispatch(
     prefill: PrefillAhead,
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
+    language_model_reads_grids: bool,
 ) -> Result<ExecutionResult, Response> {
-    let mut cleanup = prepare_epd_attempt(&mut proto_request, encode, encode_watch).await?;
-    // An EPD request's room is left as minted: no sticky prefill rank.
-    let result = execute_pd_dispatch(
-        proto_request,
-        clients,
-        workers,
-        model,
-        prefill,
-        ledger,
-        None,
-        encode_watch.clone(),
-        behind,
-    )
-    .await;
-    if result.is_ok() {
-        if let Some(cleanups) = cleanup.as_mut() {
-            for cleanup in cleanups {
-                cleanup.disarm();
+    let non_retryable_encode = matches!(
+        encode,
+        Some(EncodeOutputs::Push(_) | EncodeOutputs::PreparedInput(_))
+    );
+    let outcome: Result<ExecutionResult, Response> = async {
+        if let Some(n) = workers
+            .disaggregated_runtime_type()
+            .and_then(|runtime| PdProtocol::for_runtime(*runtime))
+            .and_then(|protocol| pd_fanout_width(&proto_request, protocol))
+        {
+            if let Some(EncodeOutputs::PreparedInput(input)) = encode {
+                let result = execute_fanout_pd(
+                    proto_request,
+                    n,
+                    clients,
+                    workers,
+                    prefill.sent(),
+                    ledger,
+                    None,
+                    None,
+                    Some(*input),
+                )
+                .await?;
+                return Ok(attribute_pd_sides(result, workers));
             }
         }
+        let (mut cleanup, prepared_deadline) =
+            prepare_epd_attempt(&mut proto_request, workers, encode, encode_watch).await?;
+        // An EPD request's room is left as minted: no sticky prefill rank.
+        let result = execute_pd_dispatch(
+            proto_request,
+            clients,
+            workers,
+            model,
+            prefill,
+            ledger,
+            None,
+            encode_watch.clone(),
+            prepared_deadline,
+            behind,
+            language_model_reads_grids,
+        )
+        .await;
+        if result.is_ok() {
+            if let Some(cleanups) = cleanup.as_mut() {
+                for cleanup in cleanups {
+                    cleanup.disarm();
+                }
+            }
+        }
+        result
     }
-    result
+    .await;
+    outcome.map_err(|mut response| {
+        // A push or prepared-input handoff already bound encoder work to this
+        // attempt and consumed `encode_outputs`, so a retry cannot replay it.
+        if non_retryable_encode {
+            mark_non_retryable(&mut response);
+        }
+        response
+    })
 }
 
 /// Ready an EPD attempt's prefill request for its encode handoff, and leave
@@ -1078,26 +1314,50 @@ async fn execute_epd_dispatch(
 /// Text-only leaves nothing.
 async fn prepare_epd_attempt(
     proto_request: &mut ProtoGenerateRequest,
+    workers: &WorkerSelection,
     encode: Option<EncodeOutputs>,
     carried: &mut Option<EncodeWatch>,
-) -> Result<Option<Vec<PushCleanup>>, Response> {
+) -> Result<(Option<Vec<PushCleanup>>, Option<tokio::time::Instant>), Response> {
     match encode {
-        Some(EncodeOutputs::Push(plan)) => Ok(Some(plan.encode(proto_request).await?)),
+        Some(EncodeOutputs::PreparedInput(input)) => {
+            let ProtoGenerateRequest::Sglang(request) = proto_request else {
+                return Err(error::internal_error(
+                    "prepared_input",
+                    "expected SGLang request",
+                ));
+            };
+            let job = input
+                .job(request, workers)
+                .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?;
+            let deadline = job.deadline();
+            *carried = Some(launch_prepared_encode(job.dispatch()));
+            Ok((None, Some(deadline)))
+        }
+        Some(EncodeOutputs::Push(plan)) => Ok((Some(plan.encode(proto_request).await?), None)),
         Some(EncodeOutputs::Rendezvous { dispatch, .. }) => {
             *carried = launch_encode_dispatch(dispatch);
             proto_request.clear_mm_pixel_values();
-            Ok(None)
+            Ok((None, None))
         }
         None => {
             proto_request.clear_mm_pixel_values();
-            Ok(None)
+            Ok((None, None))
         }
     }
 }
 
 /// The watch on an EPD request's encode dispatch: `None` until a send has
-/// failed, then the first failure's words (see [`launch_encode_dispatch`]).
-pub(crate) type EncodeWatch = watch::Receiver<Option<String>>;
+/// failed, then the first failure (see [`launch_encode_dispatch`] and
+/// [`launch_prepared_encode`]).
+pub(crate) type EncodeWatch = watch::Receiver<Option<EncodeDispatchFailure>>;
+
+/// Short grace window to let an already-failing encode RPC publish its typed
+/// status before surfacing a cascading prefill or layout-export failure.
+const ENCODE_FAILURE_GRACE: Duration = Duration::from_millis(150);
+
+/// Status message emitted locally by [`attach_decode_layout`] when the prefill
+/// side fails before exporting a prepared layout.
+const PREPARED_LAYOUT_EXPORT_FAILED: &str = "P layout export failed";
 
 /// The watch on an EPD request's encode dispatch as the parallel dispatch
 /// races it beside both sides (see [`dispatch_pd_sides`]), with what the
@@ -1108,6 +1368,21 @@ struct EncodeRace {
     worker: Arc<dyn Worker>,
     connection: &'static str,
     request_id: String,
+}
+
+impl EncodeRace {
+    /// Build the prefill side's verdict for an encode failure in the dispatch phase.
+    fn verdict(&self, failure: &EncodeDispatchFailure) -> tonic::Status {
+        encode_failure_verdict(&self.worker, &self.request_id, failure, "dispatch")
+    }
+
+    /// Wait briefly for an already-failing encode dispatch and return its
+    /// dispatch-phase verdict when one lands.
+    async fn failed_verdict(&mut self) -> Option<tonic::Status> {
+        await_encode_failure_grace(&mut self.watch)
+            .await
+            .map(|failure| self.verdict(&failure))
+    }
 }
 
 /// Launch a rendezvous plan's encode jobs beside the prefill/decode pair and
@@ -1145,19 +1420,38 @@ pub(super) fn launch_encode_dispatch(encode_dispatch: EncodeDispatchPlan) -> Opt
     // Each send's outcome as it lands, a panicked task counted as a failed
     // send: one refused encoder is published while its siblings still run.
     let outcomes = sends.map(|join_res| match join_res {
-        Ok(outcome) => outcome,
+        Ok(outcome) => outcome.map_err(EncodeDispatchFailure::Transport),
         Err(join_err) => {
             error!(
                 function = "execute_epd_dispatch",
                 error = %join_err,
                 "Encode dispatch task panicked after EPD dispatch"
             );
-            Err(join_err.to_string())
+            Err(EncodeDispatchFailure::Transport(join_err.to_string()))
         }
     });
     let (failed_tx, failed_rx) = watch::channel(None);
     tokio::spawn(supervise_encode_sends(outcomes, failed_tx));
     Some(failed_rx)
+}
+
+/// Observe the single native encoder RPC until it answers or the last request
+/// watch leaves. Its native owner retains the transfer through cleanup.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the request watches own the encoder RPC"
+)]
+fn launch_prepared_encode(
+    send: impl Future<Output = Result<(), EncodeDispatchFailure>> + Send + 'static,
+) -> EncodeWatch {
+    let (failed, watch) = watch::channel(None);
+    tokio::spawn(async move {
+        tokio::select! {
+            () = failed.closed() => {},
+            () = supervise_encode_sends(Box::pin(futures::stream::once(send)), failed.clone()) => {},
+        }
+    });
+    watch
 }
 
 /// Supervise an EPD request's encode sends: the first failure among
@@ -1167,8 +1461,8 @@ pub(super) fn launch_encode_dispatch(encode_dispatch: EncodeDispatchPlan) -> Opt
 /// watch. Once nothing holds it the request is over: the supervisor goes,
 /// and the sends still in flight are dropped with `outcomes`.
 async fn supervise_encode_sends(
-    mut outcomes: impl Stream<Item = Result<(), String>> + Unpin,
-    failed: watch::Sender<Option<String>>,
+    mut outcomes: impl Stream<Item = Result<(), EncodeDispatchFailure>> + Unpin,
+    failed: watch::Sender<Option<EncodeDispatchFailure>>,
 ) {
     while let Some(outcome) = tokio::select! {
         () = failed.closed() => None,
@@ -1193,26 +1487,58 @@ async fn supervise_encode_sends(
     }
 }
 
-/// Wait for the encode dispatch `watch` to report a failure, and give its
-/// words. Pending for good without a watch, and once the supervisor has
-/// gone without a failure (every job was taken).
-async fn encode_dispatch_failed(watch: Option<&mut EncodeWatch>) -> String {
+/// Wait for the encode dispatch `watch` to report a failure, returning `None`
+/// once the supervisor finishes without a failure.
+async fn next_encode_failure(watch: &mut EncodeWatch) -> Option<EncodeDispatchFailure> {
+    loop {
+        if let Some(failure) = watch.borrow_and_update().clone() {
+            return Some(failure);
+        }
+        if watch.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// Wait for the encode dispatch `watch` to report a failure, and return it.
+/// Pending for good without a watch, and once the supervisor has gone without
+/// a failure (every job was taken).
+async fn encode_dispatch_failed(watch: Option<&mut EncodeWatch>) -> EncodeDispatchFailure {
     let Some(watch) = watch else {
         return std::future::pending().await;
     };
-    loop {
-        if let Some(failure) = &*watch.borrow_and_update() {
-            return failure.clone();
-        }
-        if watch.changed().await.is_err() {
-            return std::future::pending().await;
-        }
+    match next_encode_failure(watch).await {
+        Some(failure) => failure,
+        None => std::future::pending().await,
     }
+}
+
+/// Check if `watch` already holds an encode failure; if not and the encoder
+/// supervisor is still running, wait up to [`ENCODE_FAILURE_GRACE`] for an
+/// in-flight encode failure (such as one that triggered `notify_forget` on P).
+/// Returns `None` immediately once the supervisor finishes without a failure.
+async fn await_encode_failure_grace(watch: &mut EncodeWatch) -> Option<EncodeDispatchFailure> {
+    tokio::time::timeout(ENCODE_FAILURE_GRACE, next_encode_failure(watch))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether a decode failure is the local cascade from [`attach_decode_layout`]
+/// observing that the prefill side failed before exporting a prepared layout.
+fn is_prepared_layout_export_cancelled(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Cancelled && status.message() == PREPARED_LAYOUT_EXPORT_FAILED
 }
 
 /// Dispatch one backend request per batched prompt concurrently, preserving
 /// prompt order. Fail-fast: the first failed dispatch fails the batch and
 /// drops the remaining streams (abort-on-drop reclaims them backend-side).
+/// `behind` is the plan's slot for what it holds of a pair's decode guards
+/// made ahead of their send (see [`DecodeBehindPrefill`]): a batch that
+/// goes out says that send from it. The slot is empty for every other
+/// batch. `language_model_reads_grids` is the model's answer the routing
+/// snapshot keeps, for every pair sub-request's decode side
+/// ([`execute_pd_dispatch`]).
 #[expect(clippy::too_many_arguments)]
 async fn execute_batch_dispatch(
     kind: ExecutionPlanKind,
@@ -1223,6 +1549,8 @@ async fn execute_batch_dispatch(
     prefill_guard: Option<PrefillAhead>,
     ledger: &AttemptLedger,
     dispatched_at: Instant,
+    behind: &mut Option<DecodeBehindPrefill<'_>>,
+    language_model_reads_grids: bool,
 ) -> Result<ExecutionResult, Response> {
     // One Prefill handle per PD sub-request, all on the one admission slot.
     // The batch's prefills go out with the dispatches below: the send is
@@ -1230,21 +1558,32 @@ async fn execute_batch_dispatch(
     // word says anything, for an answer of Grand Central, what a
     // sub-request's dispatch refuses ahead of its send is asked first
     // ([`pd_batch_refusal`]): a batch refused there sent nothing, and its
-    // load is dropped as it was acquired. A classic answer's send says
-    // nothing and asks nothing here: its sub-requests make their refusals
-    // as before.
+    // load and its decode guards are dropped as they were acquired. Behind
+    // the refusals the decode's send is said too, where its guards were
+    // made ahead of it ([`batch_decode_sent`]). A classic answer's send
+    // says nothing and asks nothing here: its sub-requests make their
+    // refusals as before.
     let prefill_guards: Vec<Option<PrefillLoadGuard>> = match kind {
         ExecutionPlanKind::Single => requests.iter().map(|_| None).collect(),
         ExecutionPlanKind::PrefillDecode | ExecutionPlanKind::EncodePrefillDecode => {
-            // The look is at the load where it lies. A load that is named,
-            // or handed through an answer, ahead of its send is carried to
-            // another place on a classic answer's path too.
-            if prefill_guard
-                .as_ref()
-                .is_some_and(PrefillAhead::says_its_send)
-            {
-                pd_batch_refusal(&requests, workers)?;
+            // The load is asked where it lies: one that is moved into a
+            // name, or handed through an answer, ahead of its send is
+            // carried to another place on a classic answer's path too.
+            if let Some(load) = prefill_guard.as_ref() {
+                load.ahead_of_its_send(|| -> Result<(), Response> {
+                    pd_batch_refusal(&requests, workers, language_model_reads_grids)?;
+                    batch_decode_sent(behind, workers);
+                    Ok(())
+                })?;
             }
+            // Both answers of a pair are one placement's ([`PlacedPair`]):
+            // decode guards made ahead of their send lie beside a prefill's
+            // load that asks here, and the ask takes what the plan holds of
+            // them.
+            debug_assert!(
+                prefill_guard.is_none() || behind.is_none(),
+                "a prefill's load whose send says nothing lies beside decode guards made ahead of their send"
+            );
             require_prefill_guard(prefill_guard)?
                 .sent()
                 .replicate_to(requests.len())
@@ -1276,7 +1615,9 @@ async fn execute_batch_dispatch(
                             ledger,
                             None, // the room as minted: no sticky prefill rank
                             None, // no encode dispatch on this path
-                            None, // the decode's guard said its send where it was made
+                            None, // no prepared-input handoff on batch completion path
+                            None, // the decode's send is said: by its guard, or by the batch above
+                            language_model_reads_grids,
                         )
                         .await
                     }
@@ -1807,6 +2148,7 @@ async fn execute_parallel_pd(
     prefill_guard: PrefillLoadGuard,
     ledger: &AttemptLedger,
     encode: Option<EncodeWatch>,
+    prepared_deadline: Option<tokio::time::Instant>,
 ) -> Result<ExecutionResult, Response> {
     let streaming = proto_request.stream();
     let runtime = workers
@@ -1817,6 +2159,19 @@ async fn execute_parallel_pd(
         clients.disaggregated_or_mismatch("execute_parallel_pd")?;
 
     let (mut prefill_request, mut decode_request) = parallel_pd_requests(proto_request, workers);
+    let prepared = ProtoGenerateRequest::split_prepared(&mut prefill_request, &mut decode_request)
+        .map_err(|s| s.to_http_error("prepared_input", s.message().to_owned()))?
+        .map(|timeout| {
+            let relative_deadline = tokio::time::Instant::now() + timeout;
+            let deadline =
+                prepared_deadline.map_or(relative_deadline, |abs| abs.min(relative_deadline));
+            let (tx, rx) = oneshot::channel();
+            ((deadline, tx), (deadline, rx))
+        });
+    let (prepared_prefill, prepared_decode) = match prepared {
+        Some((p, d)) => (Some(p), Some(d)),
+        None => (None, None),
+    };
     let reuse_key = sglang_media_reuse_key(&prefill_request, workers);
     if reuse_key.is_some() {
         if let ProtoGenerateRequest::Sglang(req) = &mut prefill_request {
@@ -1870,6 +2225,9 @@ async fn execute_parallel_pd(
         },
         Box::pin(async move {
             let mut stream = prefill_client.generate(prefill_request).await?;
+            if let Some((deadline, tx)) = prepared_prefill {
+                relay_prefill_layout(deadline, stream.next(), tx).await?;
+            }
             if await_identity {
                 // This is a preprocessing control item, not a token or proof
                 // that KV transfer completed. Consume it before tracking TTFT.
@@ -1899,6 +2257,9 @@ async fn execute_parallel_pd(
         sides.prompt_tokens,
     ));
     let decode_dispatch: SideDispatch = Box::pin(async move {
+        if let Some((deadline, prepared_rx)) = prepared_decode {
+            attach_decode_layout(deadline, prepared_rx, &mut decode_request).await?;
+        }
         if let Some(key) = reuse_key {
             // Bound the optimization, not just inference. Stale capability
             // metadata or a legacy worker must not deadlock the PD rendezvous.
@@ -1951,8 +2312,48 @@ async fn execute_parallel_pd(
             side,
             error,
             partner,
-        } => Err(parallel_side_failed_first(&sides, side, &error, partner)),
+        } => {
+            // The side that answered is told, as it is recorded: a prefill
+            // through its load here, a decode by the end its answer owes.
+            // The partner is dropped or retired, and nobody tells it.
+            if side == PdSide::Prefill {
+                tell_sampled_prefill_failure(&prefill_guard, &error);
+            }
+            Err(parallel_side_failed_first(&sides, side, &error, partner))
+        }
     }
+}
+
+/// Receive P's prepared layout bytes before `deadline` and forward them to D.
+pub(crate) async fn relay_prefill_layout(
+    deadline: tokio::time::Instant,
+    first: impl Future<Output = Option<Result<ProtoGenerateResponse, tonic::Status>>>,
+    tx: oneshot::Sender<Vec<u8>>,
+) -> Result<(), tonic::Status> {
+    let item = tokio::time::timeout_at(deadline, first)
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("prepared layout expired"))?;
+    let input = match item {
+        Some(Ok(response)) => response.into_prepared_layout(),
+        Some(Err(error)) => return Err(error),
+        None => None,
+    }
+    .ok_or_else(|| tonic::Status::data_loss("P did not export prepared input"))?;
+    let _ = tx.send(input);
+    Ok(())
+}
+
+/// Wait for P's exported layout before `deadline`, validate its size, and attach it to D.
+pub(crate) async fn attach_decode_layout(
+    deadline: tokio::time::Instant,
+    rx: oneshot::Receiver<Vec<u8>>,
+    decode: &mut ProtoGenerateRequest,
+) -> Result<(), tonic::Status> {
+    let bytes = tokio::time::timeout_at(deadline, rx)
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("prepared layout expired"))?
+        .map_err(|_| tonic::Status::cancelled(PREPARED_LAYOUT_EXPORT_FAILED))?;
+    decode.attach_prepared_layout(bytes, deadline)
 }
 
 /// Both sides explicitly advertise the same supported processor contract.
@@ -1960,7 +2361,7 @@ fn sglang_media_reuse_key(req: &ProtoGenerateRequest, workers: &WorkerSelection)
     let ProtoGenerateRequest::Sglang(req) = req else {
         return None;
     };
-    if !media_contract::reusable_request(req) {
+    if !req.prepared_control.is_empty() || !media_contract::reusable_request(req) {
         return None;
     }
     let prefill = workers.prefill_worker()?;
@@ -2025,6 +2426,14 @@ async fn parallel_sides_answered(
     let prefill_silence = prefill_result.as_ref().is_err_and(|e| {
         is_prefill_silence(e) || is_decode_silence(e) || is_encode_dispatch_failure(e)
     });
+    // Grand Central hears each side as the breaker sampled it above. A
+    // prefill dispatch that ended with the encode's failure or with the
+    // decode's verdict is no sample of the prefill, and the decode's own
+    // failure beside it is none either.
+    let sampled_apart = match &prefill_result {
+        Err(e) => tell_sampled_prefill_failure(&prefill_guard, e),
+        Ok(_) => true,
+    };
     let prefill = prefill_result
         .map_err(|e| pd_side_error(PdSide::Prefill, sides.prefill_label, &e, workers));
     let decode =
@@ -2041,9 +2450,16 @@ async fn parallel_sides_answered(
             drop(decode.defer_abort_until_first_item());
             return Err(response);
         }
+        // Both sides failed: the client sees the prefill's answer, which
+        // takes the end the decode's answer owed. The dispatch hands on its
+        // first failure alone today, so no request reaches this arm: it
+        // keeps the rule for a join that hands on both.
+        (Err(response), Err(decode)) => {
+            return Err(both_sides_failed(response, decode, sampled_apart));
+        }
         // Any other failure: the surviving side's stream drops here,
         // which aborts its room on the worker.
-        (Err(response), _) | (Ok(_), Err(response)) => return Err(response),
+        (Err(response), Ok(_)) | (Ok(_), Err(response)) => return Err(response),
     };
 
     // The prefill side's prompt has been pending prefill on its worker
@@ -2081,6 +2497,9 @@ async fn parallel_sides_answered(
             drop(prefill_stream);
             drop(decode_stream.defer_abort_until_first_item());
             record_silence_outcome(workers, sides.ledger, &e);
+            // A verdict on the prefill is told through its load. One that
+            // charges the decode is owed on the answer (`pd_side_error`).
+            tell_sampled_prefill_failure(&prefill_guard, &e);
             return Err(pd_side_error(
                 PdSide::Prefill,
                 sides.prefill_label,
@@ -2093,7 +2512,14 @@ async fn parallel_sides_answered(
         // where its reader meets it (the streaming layer's
         // accounting); a stream that ended with nothing on it is no
         // success of the side either.
-        Ok(FirstItem::Response) => workers.record_outcome_prefill(sides.ledger, 200),
+        Ok(FirstItem::Response) => {
+            workers.record_outcome_prefill(sides.ledger, 200);
+            // The one place a prefill sent beside its decode is told its
+            // good answer. Its reader tells a failure it meets later. With
+            // the silence bound off nothing is read here: the side counts
+            // as answered where its call returned, and is told there.
+            prefill_guard.end().report(200, || true);
+        }
         Ok(FirstItem::Failure | FirstItem::End) => {}
     }
 
@@ -2233,7 +2659,7 @@ async fn dispatch_pd_sides(
         Witnessed(bool),
         /// The request's encode dispatch failed: the prefill side is given
         /// up on, whatever either side has answered.
-        EncodeFailed(String),
+        EncodeFailed(EncodeDispatchFailure),
     }
 
     // At most one of these is `Some` at the top of the loop: the second
@@ -2280,8 +2706,7 @@ async fn dispatch_pd_sides(
                 let Some(race) = encode.take() else {
                     continue;
                 };
-                let error =
-                    encode_failure_verdict(&race.worker, &race.request_id, &failure, "dispatch");
+                let error = race.verdict(&failure);
                 // The prefill side is given up on: a call still pending is
                 // retired off the request path (its clock stops with the
                 // watch, see `dispatch_prefill_within`; its room is aborted
@@ -2315,6 +2740,41 @@ async fn dispatch_pd_sides(
                 }
             }
             DispatchStep::Alone(side, error) => {
+                // When Prefill fails (or Decode fails locally because Prefill did
+                // not export a prepared layout), an encoder failure that triggered
+                // `notify_forget` may still be racing in flight. Give it a short
+                // grace window so the encoder's typed client/media status wins
+                // deterministically over Prefill/Decode's cascading abort.
+                let prefer_encode = side == PdSide::Prefill
+                    || (side == PdSide::Decode && is_prepared_layout_export_cancelled(&error));
+                if prefer_encode {
+                    if let Some(mut race) = encode.take() {
+                        if let Some(verdict) = race.failed_verdict().await {
+                            if side == PdSide::Decode {
+                                if prefill_result.take().is_none() {
+                                    retire_pd_side(
+                                        PdSide::Prefill,
+                                        race.connection,
+                                        Arc::clone(&race.worker),
+                                        prefill,
+                                        Retirement::Silent,
+                                    );
+                                }
+                                return PdDispatchOutcome::FailedFirst {
+                                    side: PdSide::Prefill,
+                                    error: verdict,
+                                    partner: Box::pin(std::future::ready(Err(error))),
+                                };
+                            }
+                            drop(prefill_result.take());
+                            return PdDispatchOutcome::FailedFirst {
+                                side: PdSide::Prefill,
+                                error: verdict,
+                                partner: decode,
+                            };
+                        }
+                    }
+                }
                 let partner = match side {
                     PdSide::Prefill => decode,
                     PdSide::Decode => prefill,
@@ -2325,12 +2785,41 @@ async fn dispatch_pd_sides(
                     partner,
                 };
             }
-            DispatchStep::Prefill(result) => match decode_result.take() {
-                Some(decode) => return PdDispatchOutcome::Both(result, decode),
+            DispatchStep::Prefill(mut result) => match decode_result.take() {
+                Some(decode) => {
+                    if result.is_err() {
+                        if let Some(mut race) = encode.take() {
+                            if let Some(verdict) = race.failed_verdict().await {
+                                result = Err(verdict);
+                            }
+                        }
+                    }
+                    return PdDispatchOutcome::Both(result, decode);
+                }
                 None => prefill_result = Some(result),
             },
             DispatchStep::Decode(result) => match prefill_result.take() {
-                Some(prefill) => return PdDispatchOutcome::Both(prefill, result),
+                Some(prefill_answer) => {
+                    // When Prefill opened its stream headers (`Ok`) and then
+                    // failed without exporting a layout, Decode's local
+                    // cancellation may arrive before `prefill_failed_ahead`.
+                    if result
+                        .as_ref()
+                        .is_err_and(is_prepared_layout_export_cancelled)
+                    {
+                        if let Some(mut race) = encode.take() {
+                            if let Some(verdict) = race.failed_verdict().await {
+                                drop(prefill_answer);
+                                return PdDispatchOutcome::FailedFirst {
+                                    side: PdSide::Prefill,
+                                    error: verdict,
+                                    partner: Box::pin(std::future::ready(result)),
+                                };
+                            }
+                        }
+                    }
+                    return PdDispatchOutcome::Both(prefill_answer, result);
+                }
                 None => decode_result = Some(result),
             },
         }
@@ -2374,7 +2863,7 @@ fn pd_side_error(
     workers: &WorkerSelection,
 ) -> Response {
     if side == PdSide::Prefill && is_encode_dispatch_failure(error) {
-        return encode_dispatch_failure_response();
+        return encode_dispatch_failure_response_for(error);
     }
     if side == PdSide::Prefill && is_prefill_silence(error) {
         if let Some(prefill) = workers.prefill_worker() {
@@ -2383,7 +2872,11 @@ fn pd_side_error(
     }
     if side == PdSide::Prefill && is_decode_silence(error) {
         if let Some(decode) = workers.decode_worker() {
-            return decode_silence_response(error, decode);
+            // The verdict arrives under the prefill's name and charges the
+            // decode: the answer bears the decode's end.
+            let mut response = decode_silence_response(error, decode);
+            owe_decode_end(&mut response, workers, || error.end_status());
+            return response;
         }
     }
     UpstreamClass::account_dispatch_failure(side.name(), connection, error);
@@ -2392,7 +2885,13 @@ fn pd_side_error(
         PdSide::Prefill => workers.prefill_worker(),
         PdSide::Decode => workers.decode_worker(),
     };
-    pd_start_failure_response(side, worker, error, "execute_parallel_pd")
+    let mut response = pd_start_failure_response(side, worker, error, "execute_parallel_pd");
+    // A prefill's own failure is told through the prefill's load, where the
+    // dispatch holds it. The decode's is owed to the plan.
+    if side == PdSide::Decode {
+        owe_decode_end(&mut response, workers, || error.end_status());
+    }
+    response
 }
 
 /// The client answer for a disaggregated side that failed to start, under the
@@ -2742,18 +3241,42 @@ pub(crate) fn is_prefill_silence(status: &tonic::Status) -> bool {
 /// The words a prefill side's verdict for a failed encode dispatch begins with.
 const ENCODE_DISPATCH_FAILED_MESSAGE: &str = "the request's encode dispatch failed";
 
+/// Internal trailer attached to a typed encoder `tonic::Status` when it is
+/// surfaced as the prefill side's encode-dispatch verdict. Keeps the encoder's
+/// status code, message, and media trailers intact while marking the verdict
+/// for [`is_encode_dispatch_failure`] so neither prefill nor decode is charged.
+const ENCODE_VERDICT_METADATA_KEY: &str = "x-smg-encode-verdict";
+
+/// Whether an encoder worker's gRPC status represents a request/media fault
+/// that should be surfaced to the client with its own HTTP status and error
+/// code rather than collapsed into a generic 502 `encode_dispatch_failed`.
+fn is_client_media_encode_status(status: &tonic::Status) -> bool {
+    if status.media_fault().is_some() {
+        return true;
+    }
+    !is_transport_failure(status)
+        && !is_receive_bound_refusal(status)
+        && status.http_status() == http::StatusCode::BAD_REQUEST
+}
+
 /// The verdict on a prefill side whose request's encode dispatch failed, in
 /// `phase` (the phases of [`prefill_side_silent`]): the embedding the side
 /// waits for at its rendezvous is not coming, so the side is given up on
 /// at once instead of at its silence bound. One WARN naming the worker,
 /// the request and the encode's failure; nothing is charged to the prefill
 /// worker, which never got to answer (see [`record_pd_dispatch_outcomes`]).
-/// The attempt fails here and is not replayed (see
-/// [`encode_dispatch_failure_response`]).
+///
+/// When the encoder returned a typed client/media gRPC status (such as
+/// `smg-media-fault`, `media_too_large`, `invalid_multimodal_request`, or
+/// `INVALID_ARGUMENT`), that status and its trailers are preserved with
+/// [`ENCODE_VERDICT_METADATA_KEY`] so [`encode_dispatch_failure_response_for`]
+/// answers with the media/client error instead of a generic 502.
+/// Genuine encoder transport/infra/internal failures keep the generic
+/// [`ENCODE_DISPATCH_FAILED_MESSAGE`] verdict (502).
 fn encode_failure_verdict(
     worker: &Arc<dyn Worker>,
     request_id: &str,
-    failure: &str,
+    failure: &EncodeDispatchFailure,
     phase: &'static str,
 ) -> tonic::Status {
     warn!(
@@ -2764,6 +3287,16 @@ fn encode_failure_verdict(
         error = %failure,
         "PD prefill side given up on: the request's encode dispatch failed, so its embedding is not coming"
     );
+    if let EncodeDispatchFailure::Status(status) = failure {
+        if is_client_media_encode_status(status) {
+            let mut verdict = (**status).clone();
+            verdict.metadata_mut().insert(
+                ENCODE_VERDICT_METADATA_KEY,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+            return verdict;
+        }
+    }
     tonic::Status::failed_precondition(format!(
         "{ENCODE_DISPATCH_FAILED_MESSAGE} ({phase}): {failure}"
     ))
@@ -2771,8 +3304,28 @@ fn encode_failure_verdict(
 
 /// Whether `status` is a prefill side's verdict for a failed encode dispatch.
 pub(crate) fn is_encode_dispatch_failure(status: &tonic::Status) -> bool {
-    status.code() == tonic::Code::FailedPrecondition
-        && status.message().starts_with(ENCODE_DISPATCH_FAILED_MESSAGE)
+    status.metadata().contains_key(ENCODE_VERDICT_METADATA_KEY)
+        || (status.code() == tonic::Code::FailedPrecondition
+            && status.message().starts_with(ENCODE_DISPATCH_FAILED_MESSAGE))
+}
+
+/// The client answer for a failed encode dispatch: when `status` carries a
+/// typed client/media verdict preserved from the encoder worker (marked by
+/// [`ENCODE_VERDICT_METADATA_KEY`]), answer with that media/client HTTP status
+/// and error code instead of collapsing it into a generic 502; otherwise answer
+/// with the fixed 502 `encode_dispatch_failed` response. All encode-dispatch
+/// answers are final for the retry layer.
+fn encode_dispatch_failure_response_for(status: &tonic::Status) -> Response {
+    if status.metadata().contains_key(ENCODE_VERDICT_METADATA_KEY) {
+        let mut response = if let Some(fault) = status.media_fault() {
+            status.to_http_error(status.media_code().as_str(), status.media_message(fault))
+        } else {
+            status.to_http_error("invalid_request", status.client_message().to_string())
+        };
+        mark_non_retryable(&mut response);
+        return response;
+    }
+    encode_dispatch_failure_response()
 }
 
 /// The client answer for a failed encode dispatch: a 502 under its own
@@ -2949,6 +3502,49 @@ pub(crate) fn prefill_silence_response(
     response
 }
 
+/// How late the timer of a side's silence bound may be polled before the
+/// round it ended is void (see [`void_round`]).
+const LATE_POLL_TOLERANCE: Duration = Duration::from_millis(250);
+
+/// Until when a side waits on, unjudged, when the timer of its silence
+/// bound was polled later than `deadline` by more than
+/// [`LATE_POLL_TOLERANCE`]: the router itself did not run across the
+/// deadline, so the round says nothing about the worker, whose answer may
+/// sit unread. Nothing is judged and nothing is charged: the side waits on
+/// for the lateness, where an answer that sat unread ends the wait at once.
+/// `voided` is what the void rounds of this wait have added so far: they add
+/// up to one `bound` at most, so a worker that is silent gets its verdict
+/// at most one `bound` later, however late the router's timers stay. `None`
+/// when the timer was polled on time, or the wait has spent that `bound`:
+/// the round is judged. The clock is read behind an elapsed timer alone; a
+/// void round is told in one DEBUG line with the request, the worker and
+/// the lateness.
+pub(crate) fn void_round(
+    deadline: Instant,
+    bound: Duration,
+    voided: &mut Duration,
+    worker: &Arc<dyn Worker>,
+    request_id: &str,
+) -> Option<Instant> {
+    let now = Instant::now();
+    let late = now.saturating_duration_since(deadline);
+    if late <= LATE_POLL_TOLERANCE {
+        return None;
+    }
+    let more = late.min(bound.saturating_sub(*voided));
+    if more.is_zero() {
+        return None;
+    }
+    *voided += more;
+    debug!(
+        request_id = %request_id,
+        worker = worker.redacted_url(),
+        late_ms = u64::try_from(late.as_millis()).unwrap_or(u64::MAX),
+        "a silence round is void: its timer was polled late"
+    );
+    Some(now + more)
+}
+
 /// One check of a prefill side past its deadline, in `phase`: how much
 /// longer it waits (see [`liveness::prefill_side_reprieve`]), or the
 /// verdict that takes its place. Once its worker has answered nothing
@@ -3017,7 +3613,8 @@ fn judge_prefill_side(
 /// request's other encode sends alive past the request (see
 /// [`supervise_encode_sends`]). The first-response phase races the watch
 /// again ([`first_prefill_response_within`], through its own
-/// [`PrefillWait`]).
+/// [`PrefillWait`]). In both phases a round whose timer was polled late is
+/// void and judges nothing (see [`void_round`]).
 pub(crate) async fn dispatch_prefill_within(
     wait: PrefillWait,
     mut dispatch: SideDispatch,
@@ -3037,6 +3634,7 @@ pub(crate) async fn dispatch_prefill_within(
         return dispatch.await;
     };
     let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
     loop {
         let timed = tokio::select! {
             biased;
@@ -3053,6 +3651,10 @@ pub(crate) async fn dispatch_prefill_within(
         };
         if let Ok(result) = timed {
             return result;
+        }
+        if let Some(later) = void_round(deadline, bound.bound, &mut voided, &worker, &request_id) {
+            deadline = later;
+            continue;
         }
         match judge_prefill_side(
             &worker,
@@ -3110,19 +3712,31 @@ pub(crate) async fn first_prefill_response_within(
         let Some(watch) = encode.as_mut() else {
             return Ok(FirstItem::Response);
         };
-        return tokio::select! {
+        let first = tokio::select! {
             biased;
             failure = encode_dispatch_failed(Some(watch)) => {
-                Err(encode_failure_verdict(worker, request_id, &failure, "first_response"))
+                return Err(encode_failure_verdict(worker, request_id, &failure, "first_response"));
             }
-            first = stream.first_response() => Ok(first),
+            first = stream.first_response() => first,
         };
+        if matches!(first, FirstItem::Failure) {
+            if let Some(failure) = await_encode_failure_grace(watch).await {
+                return Err(encode_failure_verdict(
+                    worker,
+                    request_id,
+                    &failure,
+                    "first_response",
+                ));
+            }
+        }
+        return Ok(first);
     };
     let partner_worker = partner.as_ref().map(|(partner, _)| *partner);
     let mut decode = partner
         .map(|(_, decode)| decode)
         .filter(|decode| !decode.holds_item_ahead());
     let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
     loop {
         tokio::select! {
             biased;
@@ -3140,9 +3754,25 @@ pub(crate) async fn first_prefill_response_within(
             }
             first = stream.first_response_within(deadline) => {
                 if let Ok(first) = first {
+                    if matches!(first, FirstItem::Failure) {
+                        if let Some(watch) = encode.as_mut() {
+                            if let Some(failure) = await_encode_failure_grace(watch).await {
+                                return Err(encode_failure_verdict(
+                                    worker,
+                                    request_id,
+                                    &failure,
+                                    "first_response",
+                                ));
+                            }
+                        }
+                    }
                     return Ok(first);
                 }
             }
+        }
+        if let Some(later) = void_round(deadline, bound.bound, &mut voided, worker, request_id) {
+            deadline = later;
+            continue;
         }
         let more = judge_prefill_side(
             worker,
@@ -3172,18 +3802,55 @@ pub(crate) mod tests {
     use crate::routers::{
         common::{
             attempt_ledger::FailedSide,
-            placement::tests::{heard_request, Heard},
+            placement::tests::{heard_pair, heard_request, Heard},
             retry::is_retryable_response,
         },
         grpc::{
             backend_client::BasicWorkerBuilder,
+            common::stages::encode,
             proto_wrapper::ProtoEmbedComplete,
             regular::streaming::tests::eof::{complete, scripted_stream},
         },
     };
 
     /// A boxed encode send, as the supervisor's tests build them.
-    type EncodeSend = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+    type EncodeSend = Pin<Box<dyn Future<Output = Result<(), EncodeDispatchFailure>> + Send>>;
+
+    /// The void rounds of one wait add up to one bound at most: late polls
+    /// are void until the wait has spent it, and the late poll after that is
+    /// judged, as a poll on time is.
+    #[test]
+    fn the_void_rounds_of_one_wait_add_up_to_one_bound() {
+        let bound = Duration::from_secs(1);
+        let late = Duration::from_millis(400);
+        let polled_late = || {
+            Instant::now()
+                .checked_sub(late)
+                .expect("an instant 400 ms back")
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prefill:30000")
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        let mut voided = Duration::ZERO;
+        let mut rounds = 0;
+        while let Some(later) = void_round(polled_late(), bound, &mut voided, &worker, "request") {
+            assert!(later > Instant::now(), "a void round waits on");
+            rounds += 1;
+            assert!(rounds <= 3, "one bound of void rounds, then a verdict");
+        }
+        assert_eq!(voided, bound, "the void rounds add up to the bound");
+        assert!(rounds >= 2, "400 ms of lateness a round: {rounds} rounds");
+
+        let mut unspent = Duration::ZERO;
+        assert_eq!(
+            void_round(Instant::now(), bound, &mut unspent, &worker, "request"),
+            None
+        );
+        assert_eq!(unspent, Duration::ZERO, "a poll on time is judged");
+    }
 
     /// A decode side retired because its prefill fell silent is not charged
     /// for failing late: the handoff it waited for never came, and the
@@ -4076,18 +4743,21 @@ pub(crate) mod tests {
 
     /// A watch on an encode dispatch, with the sender its failure is
     /// published on.
-    fn encode_watch() -> (EncodeWatch, watch::Sender<Option<String>>) {
+    fn encode_watch() -> (EncodeWatch, watch::Sender<Option<EncodeDispatchFailure>>) {
         let (failed_tx, failed_rx) = watch::channel(None);
         (failed_rx, failed_tx)
     }
 
     /// The encode dispatch failing `after` a while: its failure published on
     /// `failed_tx` (joined with the wait under test; nothing is spawned).
-    async fn encode_fails_after(after: Duration, failed_tx: watch::Sender<Option<String>>) {
+    async fn encode_fails_after(
+        after: Duration,
+        failed_tx: watch::Sender<Option<EncodeDispatchFailure>>,
+    ) {
         tokio::time::sleep(after).await;
-        let _ = failed_tx.send(Some(
+        let _ = failed_tx.send(Some(EncodeDispatchFailure::Transport(
             "connect to encode worker grpc://encode:30002 failed: connection refused".to_string(),
-        ));
+        )));
     }
 
     /// The request's encode dispatch fails while both sides still dispatch,
@@ -4236,10 +4906,10 @@ pub(crate) mod tests {
         let (failed_tx, mut failed_rx) = watch::channel(None);
         let outcomes: FuturesUnordered<EncodeSend> = FuturesUnordered::new();
         outcomes.push(Box::pin(async {
-            Err(
+            Err(EncodeDispatchFailure::Transport(
                 "connect to encode worker grpc://encode:30002 failed: connection refused"
                     .to_string(),
-            )
+            ))
         }));
         outcomes.push(Box::pin(std::future::pending()));
         let (first, ()) = tokio::join!(
@@ -4256,7 +4926,7 @@ pub(crate) mod tests {
             },
         );
         let first = first.expect("published before the pending sibling ends");
-        assert!(first.contains("connection refused"), "{first}");
+        assert!(first.to_string().contains("connection refused"), "{first}");
     }
 
     /// An encode dispatch that was taken (the supervisor goes without a
@@ -4318,7 +4988,9 @@ pub(crate) mod tests {
             "in flight before the failure"
         );
         supervisor
-            .send(Some("encode worker refused".to_string()))
+            .send(Some(EncodeDispatchFailure::Transport(
+                "encode worker refused".to_string(),
+            )))
             .expect("the dispatch holds the watch");
         tokio::time::advance(Duration::from_secs(30)).await;
         assert!(
@@ -4610,10 +5282,12 @@ pub(crate) mod tests {
         let (first_attempts_watch, failed_tx) = encode_watch();
         let mut carried = Some(first_attempts_watch);
         let mut request = tokenspeed_request(1, None);
-        let cleanups = prepare_epd_attempt(&mut request, None, &mut carried)
-            .await
-            .expect("nothing to encode");
+        let (cleanups, deadline) =
+            prepare_epd_attempt(&mut request, &tokenspeed_pair(), None, &mut carried)
+                .await
+                .expect("nothing to encode");
         assert!(cleanups.is_none(), "no push plan, nothing to disarm");
+        assert!(deadline.is_none());
         let mut watch = carried
             .clone()
             .expect("the first attempt's watch stands for the replay");
@@ -4627,7 +5301,314 @@ pub(crate) mod tests {
             elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(1),
             "the replay's wait ends at the first attempt's encode failure: {elapsed:?}"
         );
-        assert!(failure.contains("connection refused"), "{failure}");
+        assert!(
+            failure.to_string().contains("connection refused"),
+            "{failure}"
+        );
+    }
+
+    /// Build a typed client media fault status from an encoder worker.
+    fn encoder_media_fault(
+        fault: smg_grpc_client::WorkerMediaFault,
+        code: &'static str,
+        message: &str,
+    ) -> EncodeDispatchFailure {
+        let base = match fault {
+            smg_grpc_client::WorkerMediaFault::Client => tonic::Status::invalid_argument(message),
+            smg_grpc_client::WorkerMediaFault::Transient => tonic::Status::unavailable(message),
+        };
+        let status = smg_grpc_client::stamp_media_code(fault.stamp(base), code);
+        EncodeDispatchFailure::Status(Box::new(status))
+    }
+
+    /// Typed client/media gRPC statuses returned by a managed encoder worker are
+    /// surfaced with their own HTTP status and error code (non-retryable, uncharged
+    /// to P/D), while genuine encoder internal/unavailable/transport failures stay
+    /// 502 `encode_dispatch_failed`.
+    #[tokio::test]
+    async fn encoder_client_media_verdicts_preserve_status_while_infra_stays_502() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+
+        // 1. Client media fault -> 400 with the media error code.
+        let client_fault = encoder_media_fault(
+            smg_grpc_client::WorkerMediaFault::Client,
+            "invalid_multimodal_request",
+            "Video preprocessing failed: expected aspect ratio < 200:1",
+        );
+        let verdict = encode_failure_verdict(&prefill, "req-client", &client_fault, "dispatch");
+        assert!(is_encode_dispatch_failure(&verdict), "{verdict:?}");
+        let resp = pd_side_error(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            &verdict,
+            &workers,
+        );
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|v| v.to_str().ok()),
+            Some("invalid_multimodal_request")
+        );
+        assert!(!is_retryable_response(&resp));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("expected aspect ratio < 200:1"),
+            "{body:?}"
+        );
+
+        // 2. Transient media origin fault -> 502 with `media_fetch_failed` and
+        // clean remote-host message (never `encode_dispatch_failed` or internal URL).
+        let transient_fault = encoder_media_fault(
+            smg_grpc_client::WorkerMediaFault::Transient,
+            "media_fetch_failed",
+            "dns lookup failed for https://origin.invalid/a.png",
+        );
+        let verdict =
+            encode_failure_verdict(&prefill, "req-transient", &transient_fault, "dispatch");
+        assert!(is_encode_dispatch_failure(&verdict), "{verdict:?}");
+        let resp = pd_side_error(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            &verdict,
+            &workers,
+        );
+        assert_eq!(resp.status(), http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            resp.headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|v| v.to_str().ok()),
+            Some("media_fetch_failed")
+        );
+        assert!(!is_retryable_response(&resp));
+
+        // 3. Plain INVALID_ARGUMENT (e.g. item count/budget validation) -> 400.
+        let invalid = EncodeDispatchFailure::Status(Box::new(tonic::Status::invalid_argument(
+            "too many images: 20 > 10",
+        )));
+        let verdict = encode_failure_verdict(&prefill, "req-invalid", &invalid, "dispatch");
+        assert!(is_encode_dispatch_failure(&verdict), "{verdict:?}");
+        let resp = pd_side_error(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            &verdict,
+            &workers,
+        );
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|v| v.to_str().ok()),
+            Some("invalid_request")
+        );
+        assert!(!is_retryable_response(&resp));
+
+        // 4. Genuine encoder server/infra error -> 502 `encode_dispatch_failed`.
+        for infra in [
+            EncodeDispatchFailure::Status(Box::new(tonic::Status::internal("cuda oom"))),
+            EncodeDispatchFailure::Status(Box::new(tonic::Status::unavailable("shutting down"))),
+            EncodeDispatchFailure::Transport("connection refused".into()),
+        ] {
+            let verdict = encode_failure_verdict(&prefill, "req-infra", &infra, "dispatch");
+            assert!(is_encode_dispatch_failure(&verdict), "{verdict:?}");
+            let resp = pd_side_error(
+                PdSide::Prefill,
+                metrics_labels::CONNECTION_GRPC,
+                &verdict,
+                &workers,
+            );
+            assert_eq!(resp.status(), http::StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                resp.headers()
+                    .get(error::HEADER_X_SMG_ERROR_CODE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("encode_dispatch_failed")
+            );
+            assert!(!is_retryable_response(&resp));
+        }
+    }
+
+    /// When Prefill fails first with a cascading abort (e.g. 500 from encoder
+    /// `notify_forget`), the grace window lets the encoder's in-flight typed
+    /// client/media error win deterministically instead of surfacing a 500.
+    #[tokio::test(start_paused = true)]
+    async fn prefill_cascading_abort_waits_briefly_for_typed_encode_failure() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let (watch, failed_tx) = encode_watch();
+        let prefill_abort: SideDispatch = Box::pin(async {
+            Err(tonic::Status::internal(
+                "Failed to register receive URL with encoder: 404",
+            ))
+        });
+        let (outcome, ()) = tokio::join!(
+            dispatch_pd_sides(
+                prefill_abort,
+                never_answers(),
+                None,
+                Some(encode_race(&prefill, watch)),
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = failed_tx.send(Some(encoder_media_fault(
+                    smg_grpc_client::WorkerMediaFault::Client,
+                    "invalid_multimodal_request",
+                    "image decode error: invalid PNG",
+                )));
+            }
+        );
+        let PdDispatchOutcome::FailedFirst { side, error, .. } = outcome else {
+            panic!("expected FailedFirst with encoder verdict");
+        };
+        assert_eq!(side, PdSide::Prefill);
+        assert!(is_encode_dispatch_failure(&error), "{error:?}");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let resp = pd_side_error(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            &error,
+            &workers,
+        );
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|v| v.to_str().ok()),
+            Some("invalid_multimodal_request")
+        );
+    }
+
+    /// When Decode fails locally with `P layout export failed` (either before or
+    /// after Prefill opened stream headers), the grace window lets the encoder's
+    /// typed media fault win so neither Decode nor Prefill surfaces a spurious 502/500.
+    #[tokio::test(start_paused = true)]
+    async fn decode_layout_export_cancel_waits_for_typed_encode_failure() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+
+        for prefill_opened_stream in [false, true] {
+            let (watch, failed_tx) = encode_watch();
+            let prefill_call: SideDispatch = if prefill_opened_stream {
+                Box::pin(async { Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new()))) })
+            } else {
+                never_answers()
+            };
+            let decode_cancel: SideDispatch = Box::pin(async move {
+                if prefill_opened_stream {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(tonic::Status::cancelled("P layout export failed"))
+            });
+            let (outcome, ()) = tokio::join!(
+                dispatch_pd_sides(
+                    prefill_call,
+                    decode_cancel,
+                    None,
+                    Some(encode_race(&prefill, watch)),
+                ),
+                async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = failed_tx.send(Some(encoder_media_fault(
+                        smg_grpc_client::WorkerMediaFault::Client,
+                        "media_too_large",
+                        "video exceeds size cap",
+                    )));
+                }
+            );
+            let PdDispatchOutcome::FailedFirst { side, error, .. } = outcome else {
+                panic!(
+                    "expected FailedFirst with encoder verdict (opened={prefill_opened_stream})"
+                );
+            };
+            assert_eq!(side, PdSide::Prefill);
+            assert!(is_encode_dispatch_failure(&error), "{error:?}");
+            let resp = pd_side_error(
+                PdSide::Prefill,
+                metrics_labels::CONNECTION_GRPC,
+                &error,
+                &workers,
+            );
+            assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+            assert_eq!(
+                resp.headers()
+                    .get(error::HEADER_X_SMG_ERROR_CODE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("media_too_large")
+            );
+        }
+    }
+
+    /// When Prefill fails on its own after the encoder supervisor already
+    /// finished cleanly, the grace helper returns immediately without waiting
+    /// out `ENCODE_FAILURE_GRACE`.
+    #[tokio::test(start_paused = true)]
+    async fn prefill_failure_after_clean_encode_returns_without_grace_delay() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let (watch, failed_tx) = encode_watch();
+        drop(failed_tx); // supervisor completed with Ok
+        let started = tokio::time::Instant::now();
+        let prefill_err: SideDispatch = Box::pin(async { Err(tonic::Status::internal("boom")) });
+        let outcome = dispatch_pd_sides(
+            prefill_err,
+            never_answers(),
+            None,
+            Some(encode_race(&prefill, watch)),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_millis(10));
+        let PdDispatchOutcome::FailedFirst { side, error, .. } = outcome else {
+            panic!("expected prefill error");
+        };
+        assert_eq!(side, PdSide::Prefill);
+        assert!(!is_encode_dispatch_failure(&error));
+        assert_eq!(error.code(), tonic::Code::Internal);
+    }
+
+    /// When Prefill's first stream item is `FirstItem::Failure` while the
+    /// encoder's typed client/media fault is arriving, `first_prefill_response_within`
+    /// surfaces the encoder's verdict (with or without a silence bound) rather than
+    /// leaving Prefill's cascading 500.
+    #[tokio::test]
+    async fn first_prefill_failure_waits_for_typed_encode_failure() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        for bound in [Some(three_second_bound()), None] {
+            let (watch, failed_tx) = encode_watch();
+            let (stream, _server) = scripted_stream(Vec::new(), "13").await;
+            let mut stream = stream.tracked_prefill_side_booked(
+                Arc::clone(&prefill),
+                PrefillTicket::book(&prefill, 256),
+            );
+            let (result, ()) = tokio::join!(
+                first_prefill_response_within(
+                    &mut stream,
+                    PrefillWait {
+                        bound,
+                        encode: Some(watch),
+                    },
+                    Some(&prefill),
+                    None,
+                    metrics_labels::CONNECTION_GRPC,
+                    "chatcmpl-first-failure-race",
+                    256,
+                ),
+                async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = failed_tx.send(Some(encoder_media_fault(
+                        smg_grpc_client::WorkerMediaFault::Client,
+                        "invalid_multimodal_request",
+                        "corrupt image payload",
+                    )));
+                }
+            );
+            let status = result.expect_err("expected encoder verdict");
+            assert!(is_encode_dispatch_failure(&status), "{status:?}");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     /// A text-only EPD request has no encode dispatch to watch, on its first
@@ -4637,12 +5618,119 @@ pub(crate) mod tests {
         let mut carried = None;
         let mut request = tokenspeed_request(1, None);
         for _attempt in 0..2 {
-            let cleanups = prepare_epd_attempt(&mut request, None, &mut carried)
-                .await
-                .expect("nothing to encode");
+            let (cleanups, deadline) =
+                prepare_epd_attempt(&mut request, &tokenspeed_pair(), None, &mut carried)
+                    .await
+                    .expect("nothing to encode");
             assert!(cleanups.is_none());
+            assert!(deadline.is_none());
             assert!(carried.is_none());
         }
+    }
+
+    #[test]
+    fn pd_fanout_splits_prepared_epd_samples_with_unique_rooms_and_rids() {
+        use std::collections::HashSet;
+
+        use prost::Message as _;
+        use smg_grpc_client::sglang_managed::{proto as managed_proto, LAYOUT, VERSION};
+        use smg_worker::pd::prepared_input::CAPABILITY_LABEL;
+
+        use crate::routers::grpc::context::{EncodeWorkerAssignment, RequestContext};
+
+        let make_worker = |role: WorkerType| -> Arc<dyn Worker> {
+            let mut cap = encode::test_capability(role, 1);
+            cap.bootstrap_host = "10.0.0.8".into();
+            cap.bootstrap_port = 8998;
+            cap.receive_endpoint = "10.0.0.9:5000".into();
+            cap.ready = true;
+            let url = format!("grpc://{}:30000", cap.role);
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .runtime_type(RuntimeType::Sglang)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .worker_type(role)
+                    .label(CAPABILITY_LABEL, serde_json::to_string(&cap).unwrap())
+                    .build(),
+            )
+        };
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: Some(vec![EncodeWorkerAssignment {
+                item_index: 0,
+                worker: make_worker(WorkerType::Encode),
+            }]),
+            prefill: make_worker(WorkerType::Prefill),
+            decode: make_worker(WorkerType::Decode).into(),
+            runtime_type: RuntimeType::Sglang,
+        };
+        let req = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "model": "qwen3-vl",
+                "n": 3,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+                ]}]
+            }))
+            .unwrap(),
+        );
+        let ctx = RequestContext::for_chat(req, None, "qwen3-vl".into(), encode::test_components());
+        let prepared = encode::plan_prepared_input(&ctx).unwrap().unwrap();
+        let proto_request = ProtoGenerateRequest::Sglang(Box::new(sglang::GenerateRequest {
+            request_id: "epd-fan".to_string(),
+            sampling_params: Some(sglang::SamplingParams {
+                n: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let sglang_protocol = PdProtocol::for_runtime(RuntimeType::Sglang).unwrap();
+        let n = pd_fanout_width(&proto_request, sglang_protocol).unwrap();
+        assert_eq!(n, 3);
+        let mut subs = pd_fanout_requests(&proto_request, n, &workers, None);
+        let jobs = build_fanout_prepared_encodes(&mut subs, prepared, &workers).unwrap();
+        assert_eq!(jobs.len(), 3);
+        let mut rooms = HashSet::new();
+        let mut prefill_rids = HashSet::new();
+        let mut decode_rids = HashSet::new();
+        for (i, sub) in subs.iter().enumerate() {
+            assert_eq!(sub.request_id(), format!("epd-fan-{i}"));
+            assert_eq!(sub.sampling_n(), 1);
+            let ProtoGenerateRequest::Sglang(sg) = sub else {
+                panic!("expected Sglang sub-request");
+            };
+            let control = managed_proto::PrefillStart::decode(sg.prepared_control.as_slice())
+                .expect("prepared control must be stamped");
+            assert_eq!(control.version, VERSION);
+            assert_eq!(control.image_count, 1);
+            let binding = control.binding.unwrap();
+            assert_eq!(binding.layout_contract, LAYOUT);
+            let room = binding.bootstrap.unwrap().room;
+            assert!(rooms.insert(room));
+            assert!(prefill_rids.insert(binding.prefill_rid));
+            assert!(decode_rids.insert(binding.decode_rid));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    /// Prepared encode observers must terminate after their final request owner disappears.
+    async fn prepared_encode_observers_end_when_the_last_request_watch_leaves() {
+        let (owner, mut released) = oneshot::channel::<()>();
+        let watch = launch_prepared_encode(async move {
+            let _owner = owner;
+            std::future::pending().await
+        });
+        let retry_watch = watch.clone();
+        drop(watch);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), &mut released)
+                .await
+                .is_err()
+        );
+        drop(retry_watch);
+        assert!(tokio::time::timeout(Duration::from_millis(1), released)
+            .await
+            .unwrap()
+            .is_err());
     }
 
     /// The encode verdict charges neither side's breaker: the prefill worker
@@ -5689,13 +6777,13 @@ pub(crate) mod tests {
         assert_eq!(plan_sub_requests(&batch, None), 4);
     }
 
-    /// One request of a sequential dispatch holds something for its decode
-    /// where Grand Central placed the pair: the decode is owed its ask
-    /// and its send behind the prefill. A pair the classic policies picked
-    /// is owed neither, so its dispatch holds nothing and makes the guard
-    /// it made with no engine. The parallel shape holds nothing for either,
-    /// and neither does a batch, whose sub-requests go out with the dispatch
-    /// whatever placed the pair.
+    /// A pair's dispatch holds something for its decode where Grand Central
+    /// placed the pair and the dispatch may refuse the request, or wait for
+    /// the prefill, ahead of the decode's send: one request and a batch of
+    /// the sequential shape, and of a runtime with no pair protocol. A pair
+    /// the classic policies picked is owed nothing there, so its dispatch
+    /// holds nothing and makes the guard it made with no engine. The
+    /// parallel shape holds nothing for either.
     #[test]
     fn a_sequential_dispatch_holds_nothing_for_a_classic_pairs_decode() {
         use crate::{
@@ -5722,6 +6810,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             );
             let pair = pair.expect("the pair is placed");
             WorkerSelection::Disaggregated {
@@ -5733,20 +6822,24 @@ pub(crate) mod tests {
         };
 
         let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        assert!(!decode_is_owed_behind_its_prefill(
+        assert!(!decode_guard_is_made_ahead(
             &plan,
             &selected(&classic, RuntimeType::Vllm)
         ));
 
         let by_engine = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let _heard = hearing_pairs_on(&by_engine, true);
-        assert!(decode_is_owed_behind_its_prefill(
+        assert!(decode_guard_is_made_ahead(
             &plan,
             &selected(&by_engine, RuntimeType::Vllm)
         ));
         assert!(
-            !decode_is_owed_behind_its_prefill(&plan, &selected(&by_engine, RuntimeType::Sglang)),
+            !decode_guard_is_made_ahead(&plan, &selected(&by_engine, RuntimeType::Sglang)),
             "both sides of the parallel shape go out with the dispatch"
+        );
+        assert!(
+            decode_guard_is_made_ahead(&plan, &selected(&by_engine, RuntimeType::Mlx)),
+            "a runtime with no pair protocol refuses the request ahead of its sends"
         );
 
         // A batch over the engine's pair, under the runtime that sends one
@@ -5757,8 +6850,81 @@ pub(crate) mod tests {
             requests: vec![ProtoGenerateRequest::Vllm(Box::default())],
         };
         assert!(
-            !decode_is_owed_behind_its_prefill(&batch, &selected(&by_engine, RuntimeType::Vllm)),
-            "a batch's sub-requests go out with the dispatch"
+            decode_guard_is_made_ahead(&batch, &selected(&by_engine, RuntimeType::Vllm)),
+            "a batch says its decode's send behind its sub-requests' refusals"
+        );
+        assert!(decode_guard_is_made_ahead(
+            &batch,
+            &selected(&by_engine, RuntimeType::Mlx)
+        ));
+        assert!(
+            !decode_guard_is_made_ahead(&batch, &selected(&by_engine, RuntimeType::Sglang)),
+            "a batch of the parallel shape refuses nothing ahead of its sends"
+        );
+        assert!(!decode_guard_is_made_ahead(
+            &batch,
+            &selected(&classic, RuntimeType::Vllm)
+        ));
+    }
+
+    /// A batch's ask reads the selection and every sub-request: a batch
+    /// whose second sub-request alone the sequential plan refuses is
+    /// refused by that sub-request's code, and a selection that is no
+    /// pair's is the pipeline's own fault.
+    #[test]
+    fn a_batchs_ask_reads_the_selection_and_every_sub_request() {
+        use smg_worker::labels::SUPPORTS_VISION_LABEL;
+
+        let side = |url: &str, worker_type, vision: Option<&str>| {
+            let mut worker = BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .kv_connector("NixlConnector");
+            if let Some(vision) = vision {
+                worker = worker.label(SUPPORTS_VISION_LABEL, vision);
+            }
+            let worker: Arc<dyn Worker> = Arc::new(worker.build());
+            worker
+        };
+        let code = |asked: Result<(), Response>| {
+            asked.err().and_then(|refused| {
+                refused
+                    .headers()
+                    .get(error::HEADER_X_SMG_ERROR_CODE)
+                    .and_then(|code| code.to_str().ok())
+                    .map(str::to_owned)
+            })
+        };
+        let text = || ProtoGenerateRequest::Vllm(Box::default());
+        // Media references, which a decode that takes text alone cannot
+        // expand: the sequential plan refuses such a request for the pair.
+        let references = || {
+            ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+                media_refs: Some(vllm::MediaRefs::default()),
+                ..Default::default()
+            }))
+        };
+
+        let pair = WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: side("grpc://prefill:30000", WorkerType::Prefill, None),
+            decode: side("grpc://decode:30000", WorkerType::Decode, Some("false")).into(),
+            runtime_type: RuntimeType::Vllm,
+        };
+        assert_eq!(code(pd_batch_refusal(&[text(), text()], &pair, true)), None);
+        assert_eq!(
+            code(pd_batch_refusal(&[text(), references()], &pair, true)).as_deref(),
+            Some("pd_decode_language_model_only_media_refs"),
+            "the second sub-request alone is refused"
+        );
+
+        let single = WorkerSelection::Single {
+            worker: side("grpc://single:30000", WorkerType::Regular, None).into(),
+        };
+        assert_eq!(
+            code(pd_batch_refusal(&[text()], &single, true)).as_deref(),
+            Some("pd_mode_requires_disaggregated_workers")
         );
     }
 
@@ -5817,12 +6983,13 @@ pub(crate) mod tests {
     #[test]
     /// Preserve vLLM reference requests when constructing the pixel-free decode request.
     fn clone_without_mm_pixels_keeps_vllm_media_refs() {
-        // The clone keeps the references; on the sequential path they are
-        // replaced by the prefill side's identity before decode is sent.
+        // The clone keeps the references: an identity-only decode side falls
+        // back to them when the prefill side returns no identity.
         let refs = vllm::MediaRefs {
             items: vec![vllm::MediaRef {
                 modality: smg_grpc_client::common_proto::Modality::Image as i32,
                 url: "https://a/1.png".to_string(),
+                ..Default::default()
             }],
         };
         let mut request = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
@@ -5839,6 +7006,62 @@ pub(crate) mod tests {
         };
         assert_eq!(decode.media_refs, Some(refs));
         assert!(decode.mm_inputs.is_none());
+    }
+
+    /// The clone for a side whose references another side's answer replaces
+    /// leaves them, and the pixels, on the original: the clone has neither,
+    /// and keeps the rest of the request (its prompt ids and the batch's
+    /// identity among it).
+    #[test]
+    fn clone_without_mm_pixels_or_media_refs_leaves_both_on_the_original() {
+        let mut request = media_refs_request("pd-refs-out", 1);
+        // A hashed batch, so the clone keeps its identity and the check of
+        // the pixels reads that batch rather than its absence.
+        if let ProtoGenerateRequest::Vllm(req) = &mut request {
+            req.mm_inputs = Some(vllm::MultimodalInputs {
+                pixel_values: Some(vllm::TensorData {
+                    shape: vec![1, 3],
+                    dtype: "float32".to_string(),
+                    payload: Some(vllm::tensor_data::Payload::Inline(vec![0; 12].into())),
+                }),
+                mm_hashes: vec!["h1".to_string()],
+                mm_placeholders: vec![vllm::PlaceholderRange {
+                    offset: 2,
+                    length: 1,
+                }],
+                ..Default::default()
+            });
+        }
+        let clone = request.clone_without_mm_pixels_or_media_refs();
+        let ProtoGenerateRequest::Vllm(original) = request else {
+            panic!("expected vLLM request");
+        };
+        let ProtoGenerateRequest::Vllm(side) = clone else {
+            panic!("expected vLLM clone");
+        };
+        assert_eq!(
+            original.media_refs.map(|refs| refs.items.len()),
+            Some(1),
+            "the original keeps its references"
+        );
+        assert!(
+            original
+                .mm_inputs
+                .is_some_and(|mm| mm.pixel_values.is_some()),
+            "and its pixels"
+        );
+        assert!(side.media_refs.is_none(), "the clone carries no references");
+        let side_mm = side
+            .mm_inputs
+            .as_ref()
+            .expect("the clone keeps the batch's identity");
+        assert!(side_mm.pixel_values.is_none(), "but not its pixels");
+        assert_eq!(side_mm.mm_hashes, vec!["h1".to_string()]);
+        let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &side.input else {
+            panic!("the clone stays tokenized");
+        };
+        assert_eq!(tokenized.input_ids, vec![7, 8, 9]);
+        assert_eq!(side.request_id, "pd-refs-out");
     }
 
     /// Build a reference request for the PD clone and routing regression tests.
@@ -5862,6 +7085,7 @@ pub(crate) mod tests {
                 items: vec![vllm::MediaRef {
                     modality: smg_grpc_client::common_proto::Modality::Image as i32,
                     url: "https://a/1.png".to_string(),
+                    ..Default::default()
                 }],
             })
             .expect("vLLM request accepts media refs");
@@ -6047,6 +7271,7 @@ pub(crate) mod tests {
                 items: vec![vllm::MediaRef {
                     modality: smg_grpc_client::common_proto::Modality::Image as i32,
                     url: "https://a/1.png".to_string(),
+                    ..Default::default()
                 }],
             })
             .expect("vLLM request accepts media refs");
@@ -6390,9 +7615,10 @@ pub(crate) mod tests {
     /// connector's pick, which takes any engine, rather than pinned where the
     /// connector may refuse it, and each such request is logged at debug; a
     /// key whose rank the connection places keeps it.
-    #[tracing_test::traced_test]
     #[test]
     fn a_key_whose_rank_the_connection_cannot_place_is_left_to_the_connector() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let workers = grouped_worker("ipc:///tmp/partial.ipc", 4);
         let hash = |ranks: usize, key: &str| {
             attempt_on(GroupedDpSticky::Hash, &workers, Some(ranks), Some(key))
@@ -6410,7 +7636,7 @@ pub(crate) mod tests {
         assert!((1..32).contains(&left), "keys on either side: {left} left");
         // One debug line per request left to the connector, naming the
         // worker, its size and the ranks its connection places.
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             let logged: Vec<&&str> = lines
                 .iter()
                 .filter(|line| line.contains("keeps the connector's pick"))
@@ -6815,7 +8041,8 @@ pub(crate) mod tests {
     /// the end its dispatch owes: the plan takes it off the answer and tells
     /// it, with the status and with who answered as the mark says them. An
     /// answer that bears none tells nothing. A request the classic policies
-    /// placed and a pair owe no end, and their failure is not read for one.
+    /// placed owes no end, single or pair, and its failure is not read for
+    /// one.
     #[test]
     fn the_plan_takes_the_end_a_failed_dispatch_owes_off_its_answer_and_tells_it() {
         let failed = || error::internal_error("stub_failed", "the stub's answer");
@@ -6850,9 +8077,139 @@ pub(crate) mod tests {
             worker: worker.into(),
         };
         for selection in [classic, tokenspeed_pair()] {
-            assert!(!selection.tells_end());
+            assert!(!selection.tells_end() && !selection.decode_tells_end());
             let owed = UntoldEnd::owed(&selection, || panic!("no end is owed"));
             assert!(owed.is_none());
+            let mut answer = failed();
+            owe_decode_end(&mut answer, &selection, || panic!("no end is owed"));
+            assert!(!bears_untold_end(&answer));
+        }
+    }
+
+    /// A pair a hearing engine placed, as its dispatch holds it. Answers what
+    /// the stage hears, the selection, the prefill's load with its send said,
+    /// and the attempt's guards, which hold the decode's.
+    fn heard_pair_dispatch() -> (Heard, WorkerSelection, PrefillLoadGuard, LoadGuards) {
+        let (heard, pair) = heard_pair();
+        let prefill = PrefillLoadGuard::Unbounded {
+            _guard: pair.prefill.guard(None),
+        };
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: Arc::clone(pair.prefill.worker()),
+            decode: pair.decode,
+            runtime_type: RuntimeType::TokenSpeed,
+        };
+        let guards = LoadGuards::new(&workers, None);
+        (heard, workers, prefill, guards)
+    }
+
+    /// What a stage that names sides heard of each side's end, sorted.
+    fn ends_of(heard: &Heard) -> Vec<String> {
+        let mut ends = heard_of(heard);
+        ends.retain(|word| word.starts_with("completed") || word.starts_with("released"));
+        ends.sort();
+        ends
+    }
+
+    /// A silence verdict is told to the side the circuit breaker charges with
+    /// it, whichever name it arrives under. The prefill's own silence is told
+    /// through the prefill's load, and its answer bears no end for the decode.
+    /// A prefill given up on for its decode's stall arrives under the prefill's
+    /// name and charges the decode. Its answer bears the decode's end, the plan
+    /// tells it, and the prefill is told nothing.
+    #[test]
+    fn a_silence_verdict_is_told_to_the_side_the_breaker_charges() {
+        let verdict =
+            |words: &str| tonic::Status::deadline_exceeded(format!("{words} 3s of its dispatch"));
+        let rows = [
+            (
+                verdict(PREFILL_SILENCE_MESSAGE),
+                [
+                    "completed Decode Cancelled",
+                    "completed Prefill Timeout 504",
+                ],
+            ),
+            (
+                verdict(DECODE_SILENCE_MESSAGE),
+                [
+                    "completed Decode Timeout 504",
+                    "completed Prefill Cancelled",
+                ],
+            ),
+        ];
+        for (silence, ends) in rows {
+            let (heard, workers, prefill, guards) = heard_pair_dispatch();
+            assert!(workers.decode_tells_end() && !workers.tells_end());
+            let on_the_prefill = tell_sampled_prefill_failure(&prefill, &silence);
+            let answer = pd_side_error(
+                PdSide::Prefill,
+                metrics_labels::CONNECTION_GRPC,
+                &silence,
+                &workers,
+            );
+            assert_eq!(bears_untold_end(&answer), !on_the_prefill, "{silence:?}");
+            let mut result = Err(answer);
+            tell_end(&mut result, workers.decode_end(Some(&guards)));
+            assert!(result.is_err_and(|answer| !bears_untold_end(&answer)));
+            drop((prefill, guards));
+            assert_eq!(ends_of(&heard), ends, "{silence:?}");
+        }
+    }
+
+    /// Two dispatches that both answered with a failure tell each side its own,
+    /// as the circuit breaker samples each. The prefill is told through its
+    /// load. The decode is told by the end the client's answer bears, which is
+    /// the prefill's answer here. A prefill dispatch that ended with its
+    /// request's failed encode dispatch is no sample of either side, and nobody
+    /// is told. One that ended with the verdict on its decode charges the
+    /// decode once, with the verdict. The case takes the steps the dispatch
+    /// takes with two failures in hand.
+    #[test]
+    fn two_failed_dispatches_tell_each_side_as_the_breaker_samples_it() {
+        let encode_failed = tonic::Status::failed_precondition(format!(
+            "{ENCODE_DISPATCH_FAILED_MESSAGE} (dispatch): refused"
+        ));
+        let stalled = tonic::Status::deadline_exceeded(format!(
+            "{DECODE_SILENCE_MESSAGE} 3s of the prefill side's dispatch"
+        ));
+        let rows = [
+            (
+                tonic::Status::unavailable("the prefill refused"),
+                [
+                    "completed Decode ServerError 500",
+                    "completed Prefill ServerError 503",
+                ],
+            ),
+            (
+                encode_failed,
+                ["completed Decode Cancelled", "completed Prefill Cancelled"],
+            ),
+            (
+                stalled,
+                [
+                    "completed Decode Timeout 504",
+                    "completed Prefill Cancelled",
+                ],
+            ),
+        ];
+        for (prefill_failure, ends) in rows {
+            let (heard, workers, prefill, guards) = heard_pair_dispatch();
+            let row = format!("{prefill_failure:?}");
+            let grpc = metrics_labels::CONNECTION_GRPC;
+            let decode_failure = tonic::Status::internal("the decode failed");
+            let sampled_apart = tell_sampled_prefill_failure(&prefill, &prefill_failure);
+            let prefill_answer = pd_side_error(PdSide::Prefill, grpc, &prefill_failure, &workers);
+            let decode_answer = pd_side_error(PdSide::Decode, grpc, &decode_failure, &workers);
+            let answer = both_sides_failed(prefill_answer, decode_answer, sampled_apart);
+            let mut result = Err(answer);
+            tell_end(&mut result, workers.decode_end(Some(&guards)));
+            assert!(
+                result.is_err_and(|answer| !bears_untold_end(&answer)),
+                "{row}"
+            );
+            drop((prefill, guards));
+            assert_eq!(ends_of(&heard), ends, "{row}");
         }
     }
 
@@ -6896,8 +8253,12 @@ pub(crate) mod tests {
         // streams read to their end, in that order, and the end heard.
         let orders: [([&'static str; 2], &[usize], &str); 4] = [
             (["13", "0"], &[0, 1], "completed ServerError 500"),
-            (["0", "13"], &[0, 1], "completed ServerError 500"),
-            (["0", "0"], &[0, 1], "completed Ok 200"),
+            (
+                ["0", "13"],
+                &[0, 1],
+                "completed ServerError 500 in 1 out 12",
+            ),
+            (["0", "0"], &[0, 1], "completed Ok 200 in 2 out 24"),
             (["0", "0"], &[1], "completed Cancelled"),
         ];
         for (statuses, read, end_heard) in orders {
@@ -6930,6 +8291,43 @@ pub(crate) mod tests {
                 "{statuses:?}, read {read:?}"
             );
         }
+    }
+
+    /// A batch's stream may hold its end before its layer is put: a decode
+    /// sent behind its prefill is waited for, and may end with nothing on
+    /// it. The layer meets that end where it is put. Every reader has its
+    /// share by then, so that end is no good end of the batch, and a
+    /// sibling that fails behind it is told.
+    #[tokio::test]
+    async fn a_batchs_stream_that_ended_ahead_of_its_layer_waits_for_its_siblings() {
+        let (heard, guard, end) = heard_request();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+        let (ended, _first) = scripted_stream(Vec::new(), "0").await;
+        let mut ended = ended.tracked_decode_side(worker);
+        assert_eq!(ended.first_response().await, FirstItem::End);
+        let (failing, _second) = scripted_stream(vec![complete(0, "stop")], "13").await;
+        let unit = |stream| ExecutionResult::Single {
+            stream,
+            dispatch_start: Instant::now(),
+        };
+        let mut batch = ExecutionResult::Batch {
+            results: vec![unit(ended), unit(failing)],
+        };
+        batch.report_through(end);
+        let ExecutionResult::Batch { results } = &mut batch else {
+            panic!("a batch");
+        };
+        for result in results {
+            let ExecutionResult::Single { stream, .. } = result else {
+                panic!("a single request's result");
+            };
+            while stream.next().await.is_some() {}
+        }
+        drop((batch, guard));
+        assert_eq!(
+            heard_of(&heard),
+            ["issued", "dispatched Single", "completed ServerError 500"]
+        );
     }
 
     /// A failed embedding owes Grand Central the breaker's one sample,
@@ -6972,165 +8370,264 @@ pub(crate) mod tests {
         }
     }
 
-    /// A pair Grand Central placed, held as a pair route holds it ahead of
-    /// its prefill's send: one prefill and one decode on the KV transport
-    /// `connector`, what the hearing stage heard, the selection under the
-    /// runtime `runtime_type`, which the dispatch reads its shape from, and
-    /// the prefill's load not yet sent.
-    fn a_pair_ahead_of_its_send(
-        connector: &str,
-        runtime_type: RuntimeType,
-    ) -> (Heard, WorkerSelection, PrefillAhead) {
-        use openai_protocol::model_card::ModelCard;
-
-        use crate::{
-            config::types::PolicyConfig,
-            policies::PolicyRegistry,
-            routers::common::{
-                placement::{
-                    select_pair,
-                    tests::{hearing_pairs_on, pairs_of, MODEL},
-                    PlacedPair, PlacementInputs, Stated,
-                },
-                prefill_admission::hold_unbounded,
-                snapshot::WorkerRegistry,
-            },
-        };
-
-        let registry = WorkerRegistry::new();
-        for (url, worker_type) in [
-            ("grpc://p:1", WorkerType::Prefill),
-            ("grpc://d:1", WorkerType::Decode),
-        ] {
-            let worker = BasicWorkerBuilder::new(url)
-                .model(ModelCard::new(MODEL))
-                .worker_type(worker_type)
-                .connection_mode(ConnectionMode::Grpc)
-                .runtime_type(RuntimeType::Vllm)
-                .health_config(no_health_check())
-                .kv_connector(connector)
-                .build();
-            registry
-                .register(Arc::new(worker))
-                .expect("worker registers");
-        }
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        let heard = hearing_pairs_on(&policies, false);
-        let pairs = pairs_of(&registry, &policies);
-        let inputs = PlacementInputs::default();
-        let pair = select_pair(
-            &registry,
-            &policies,
-            MODEL,
-            &pairs,
-            None,
-            None,
-            inputs,
-            Stated::nothing,
-        );
-        let Ok(pair) = pair else {
-            panic!("the engine places the pair");
-        };
-        let ((prefill, decode), ahead) = hold_unbounded(
-            pair,
-            Some("key"),
-            |pair: &PlacedPair| &pair.prefill,
-            |pair: PlacedPair| {
-                let (prefill, unsent) = pair.prefill.unsent();
-                ((prefill, pair.decode), unsent)
-            },
-        );
-        let workers = WorkerSelection::Disaggregated {
-            encode_assignments: None,
-            prefill,
-            decode,
-            runtime_type,
-        };
-        (heard, workers, ahead)
-    }
-
-    /// A pair's dispatch says its prefill's send behind the request's
-    /// refusals, the runtime's and the sequential plan's: one request
-    /// refused there drops its load as it was acquired, and Grand Central
-    /// hears the prefill's side released. A batch refused at the same
-    /// refusals sent nothing either and is heard alike: a release, with no
-    /// dispatch and no end.
     #[tokio::test]
-    async fn a_batch_refused_ahead_of_its_send_is_heard_as_a_release() {
-        use smg_worker::identity::basic::MORIIO_CONNECTOR;
+    async fn prepared_input_epd_failure_is_marked_non_retryable() {
+        use smg_worker::identity::basic::WorkerLoadGuard;
 
-        use crate::routers::grpc::regular::stages::testing::mock_backend_client;
+        use crate::routers::grpc::{
+            context::RequestContext, regular::stages::testing::mock_backend_client,
+        };
 
         let (client, engine) = mock_backend_client("m").await;
-        let clients = ClientSelection::Disaggregated {
+        let mut clients = ClientSelection::Disaggregated {
             prefill: client.clone(),
             decode: client,
         };
-        // Each refusal by a pair that meets it: a runtime with no pair
-        // protocol, and a decode whose connector the sequential plan refuses.
-        let refusals = [
-            (
-                RuntimeType::Mlx,
-                "NixlConnector",
-                "runtime_pd_not_supported",
-            ),
-            (
-                RuntimeType::Vllm,
-                MORIIO_CONNECTOR,
-                "moriio_grpc_pd_unsupported",
-            ),
-        ];
-        for (runtime_type, connector, code) in refusals {
-            for batched in [false, true] {
-                let (heard, workers, ahead) = a_pair_ahead_of_its_send(connector, runtime_type);
-                assert_eq!(heard_of(&heard), ["issued", "issued"]);
-                let ledger = AttemptLedger::default();
-                let request = || ProtoGenerateRequest::Vllm(Box::default());
-                let refused = if batched {
-                    execute_batch_dispatch(
-                        ExecutionPlanKind::PrefillDecode,
-                        vec![request(), request()],
-                        &clients,
-                        &workers,
-                        "m",
-                        Some(ahead),
-                        &ledger,
-                        Instant::now(),
-                    )
-                    .await
-                } else {
-                    let mut clients = clients.clone();
-                    execute_pd_dispatch(
-                        request(),
-                        &mut clients,
-                        &workers,
-                        "m",
-                        ahead,
-                        &ledger,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await
-                };
-                let Err(refused) = refused else {
-                    panic!("{code}, batched {batched}: the dispatch is refused");
-                };
-                assert_eq!(
-                    refused
-                        .headers()
-                        .get(error::HEADER_X_SMG_ERROR_CODE)
-                        .unwrap(),
-                    code
-                );
-                assert_eq!(
-                    heard_of(&heard)[2..],
-                    ["released Abandoned"],
-                    "{code}, batched {batched}: the prefill's side, with no dispatch and no end"
-                );
+        let side = |url, worker_type| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(worker_type)
+                    .runtime_type(RuntimeType::Vllm)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .build(),
+            )
+        };
+        let prefill = side("grpc://p:1", WorkerType::Prefill);
+        let workers = WorkerSelection::Disaggregated {
+            encode_assignments: None,
+            prefill: Arc::clone(&prefill),
+            decode: side("grpc://d:1", WorkerType::Decode).into(),
+            runtime_type: RuntimeType::Vllm,
+        };
+        let ahead = PrefillAhead::classic(PrefillLoadGuard::Unbounded {
+            _guard: WorkerLoadGuard::with_key(prefill, None),
+        });
+        let ledger = AttemptLedger::default();
+        let mut watch = None;
+        let req = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]}]
+            }))
+            .unwrap(),
+        );
+        let ctx = RequestContext::for_chat(req, None, "m".into(), encode::test_components());
+        let prepared = encode::plan_prepared_input(&ctx)
+            .expect("valid image ref prepares")
+            .expect("image produces PreparedInput");
+        let Err(resp) = execute_epd_dispatch(
+            ProtoGenerateRequest::Vllm(Box::default()),
+            &mut clients,
+            &workers,
+            "m",
+            Some(EncodeOutputs::PreparedInput(Box::new(prepared))),
+            &mut watch,
+            ahead,
+            &ledger,
+            None,
+            false,
+        )
+        .await
+        else {
+            panic!("non-SGLang request with PreparedInput must fail");
+        };
+        assert!(!is_retryable_response(&resp));
+        engine.abort();
+    }
+
+    /// The layout relay of the prepared-input handoff.
+    mod prepared_layout {
+        use prost::Message as _;
+        use smg_grpc_client::{
+            sglang_managed::{proto, Limits},
+            sglang_proto,
+        };
+        use tonic::Status;
+
+        use super::super::*;
+
+        fn base_gen_request() -> sglang_proto::GenerateRequest {
+            sglang_proto::GenerateRequest {
+                request_id: "client".into(),
+                disaggregated_params: Some(sglang_proto::DisaggregatedParams {
+                    bootstrap_host: "prefill.service".into(),
+                    bootstrap_port: 8998,
+                    bootstrap_room: 17,
+                }),
+                ..Default::default()
             }
         }
-        engine.abort();
+
+        /// The first answer of the prefill side gives the relay the layout bytes
+        /// of a control item; every other first answer is refused with its code
+        /// and words, and the side's own error passes as it is.
+        #[tokio::test]
+        async fn relay_takes_the_layout_of_a_control_item_and_refuses_the_rest() {
+            type First = Option<Result<ProtoGenerateResponse, Status>>;
+            fn soon() -> tokio::time::Instant {
+                tokio::time::Instant::now() + Duration::from_secs(5)
+            }
+            fn item(response: sglang_proto::GenerateResponse) -> ProtoGenerateResponse {
+                ProtoGenerateResponse::Sglang(Box::new(response))
+            }
+            async fn refused(first: First) -> (tonic::Code, String) {
+                let (tx, _rx) = oneshot::channel();
+                let status = relay_prefill_layout(soon(), std::future::ready(first), tx)
+                    .await
+                    .unwrap_err();
+                (status.code(), status.message().to_owned())
+            }
+            let layout = sglang_proto::GenerateResponse {
+                prepared_input: vec![7, 8, 9],
+                ..Default::default()
+            };
+
+            let (tx, rx) = oneshot::channel();
+            relay_prefill_layout(
+                soon(),
+                std::future::ready(Some(Ok(item(layout.clone())))),
+                tx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rx.await.unwrap(), vec![7, 8, 9]);
+
+            let no_export = (
+                tonic::Code::DataLoss,
+                "P did not export prepared input".to_owned(),
+            );
+            let empty = sglang_proto::GenerateResponse::default();
+            assert_eq!(refused(Some(Ok(item(empty)))).await, no_export);
+            let output = sglang_proto::GenerateResponse {
+                response: Some(sglang_proto::generate_response::Response::Chunk(
+                    sglang_proto::GenerateStreamChunk::default(),
+                )),
+                ..layout
+            };
+            assert_eq!(refused(Some(Ok(item(output)))).await, no_export);
+            let other_wire = Some(Ok(ProtoGenerateResponse::Vllm(Box::default())));
+            assert_eq!(refused(other_wire).await, no_export);
+            assert_eq!(refused(None).await, no_export);
+            assert_eq!(
+                refused(Some(Err(Status::unavailable("prefill left")))).await,
+                (tonic::Code::Unavailable, "prefill left".to_owned())
+            );
+
+            let (tx, _rx) = oneshot::channel();
+            let late = relay_prefill_layout(
+                tokio::time::Instant::now(),
+                std::future::pending::<First>(),
+                tx,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                (late.code(), late.message()),
+                (tonic::Code::DeadlineExceeded, "prepared layout expired")
+            );
+        }
+
+        /// A decode request that carries the control of one prepared attempt
+        /// whose time left reads `timeout_ms`.
+        fn decode_with_control(timeout_ms: u64) -> sglang_proto::GenerateRequest {
+            let mut decode = base_gen_request();
+            decode.prepared_control = proto::PrefillStart {
+                version: 1,
+                timeout_ms,
+                binding: Some(proto::InputBinding {
+                    prefill_rid: "attempt-p".into(),
+                    decode_rid: "attempt-d".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            decode
+        }
+
+        fn wrapped(decode: sglang_proto::GenerateRequest) -> ProtoGenerateRequest {
+            ProtoGenerateRequest::Sglang(Box::new(decode))
+        }
+
+        /// The decode side takes the layout the prefill side exported and a
+        /// fresh time left; a layout over the size bound, a prefill side that
+        /// left, a wait past the deadline and a control that does not parse are
+        /// each refused with their code and words.
+        #[tokio::test]
+        async fn attach_lays_the_layout_on_the_decode_request_and_refuses_the_rest() {
+            fn soon() -> tokio::time::Instant {
+                tokio::time::Instant::now() + Duration::from_secs(5)
+            }
+            async fn refused(
+                deadline: tokio::time::Instant,
+                layout: Option<Vec<u8>>,
+                decode: sglang_proto::GenerateRequest,
+            ) -> (tonic::Code, String) {
+                let (tx, rx) = oneshot::channel();
+                let _held = match layout {
+                    Some(layout) => {
+                        tx.send(layout).unwrap();
+                        None
+                    }
+                    None => Some(tx),
+                };
+                let status = attach_decode_layout(deadline, rx, &mut wrapped(decode))
+                    .await
+                    .unwrap_err();
+                (status.code(), status.message().to_owned())
+            }
+
+            let mut decode = wrapped(decode_with_control(90_000));
+            let (tx, rx) = oneshot::channel();
+            tx.send(vec![7, 8, 9]).unwrap();
+            attach_decode_layout(soon(), rx, &mut decode).await.unwrap();
+            let decode = decode.as_sglang();
+            assert_eq!(decode.prepared_input, vec![7, 8, 9]);
+            let control = proto::PrefillStart::decode(decode.prepared_control.as_slice()).unwrap();
+            assert!((1..=5_000).contains(&control.timeout_ms));
+            assert_eq!(control.binding.unwrap().decode_rid, "attempt-d");
+
+            let over = vec![0; Limits::default().manifest_bytes + 1];
+            assert_eq!(
+                refused(soon(), Some(over), decode_with_control(90_000)).await,
+                (
+                    tonic::Code::ResourceExhausted,
+                    "prepared input exceeds limit".to_owned()
+                )
+            );
+            let (tx, rx) = oneshot::channel::<Vec<u8>>();
+            drop(tx);
+            let left = attach_decode_layout(soon(), rx, &mut wrapped(decode_with_control(90_000)))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (left.code(), left.message()),
+                (tonic::Code::Cancelled, "P layout export failed")
+            );
+            assert_eq!(
+                refused(
+                    tokio::time::Instant::now(),
+                    None,
+                    decode_with_control(90_000)
+                )
+                .await,
+                (
+                    tonic::Code::DeadlineExceeded,
+                    "prepared layout expired".to_owned()
+                )
+            );
+            let mut garbled = decode_with_control(90_000);
+            garbled.prepared_control = vec![0xff];
+            assert_eq!(
+                refused(soon(), Some(vec![7]), garbled).await,
+                (
+                    tonic::Code::InvalidArgument,
+                    "invalid prepared control".to_owned()
+                )
+            );
+        }
     }
 }
 

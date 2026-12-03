@@ -254,10 +254,10 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
                 )
             } else if layer == Layer::AsTold && stated && *method == "Session" {
                 (
-                        Code::FailedPrecondition,
-                        "no session stands on this stream: Hello is the first frame, a frame of no kind came first"
-                            .to_owned(),
-                    )
+                    Code::FailedPrecondition,
+                    "no session stands on this stream: Hello is the first frame, a frame of no kind came first"
+                        .to_owned(),
+                )
             } else if layer == Layer::AsTold
                 && stated
                 && matches!(
@@ -277,13 +277,12 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
                     "request_id is out of its range in this protocol version".to_owned(),
                 )
             } else if layer == Layer::AsTold && stated {
-                match call.and_then(refused_off_the_leader) {
-                    Some((code, why)) => (code, why.to_owned()),
-                    None => (
-                        Code::Unimplemented,
-                        format!("{method} is not served by this build"),
-                    ),
-                }
+                // Every other call is served by a step: none answers as
+                // a call this build does not serve.
+                let (code, why) = call
+                    .and_then(refused_off_the_leader)
+                    .expect("a served call's refusal off the leader");
+                (code, why.to_owned())
             } else {
                 (Code::Unauthenticated, NO_PRINCIPAL.to_owned())
             };

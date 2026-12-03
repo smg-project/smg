@@ -3,8 +3,8 @@
 //! server, bound to a profile as the framework's filter, scorer and picker
 //! through the stage adapters every plugin kind shares ([`crate::plugins::shared`]).
 //!
-//! What a plugin is: a `PolicyPlugin` server behind an address the spec
-//! names ([`Transport`]: a Unix socket whose peer credentials are checked at
+//! What a plugin is: a `PolicyPlugin` server behind an address its host
+//! states ([`Transport`]: a Unix socket whose peer credentials are checked at
 //! connect, or TCP under mutual TLS with a server-name pin). The engine is
 //! the client. The first frame on a stream is the hello: the protocol range,
 //! the plugin's name and its opaque config, the exposure, the declared
@@ -86,8 +86,8 @@
 //! ([`GrpcPluginSpec::observes`]), none by default. A row that lists none is
 //! told nothing and has no `Observe` stream. A row that lists any has its
 //! plugin's scorer and picker say they need the lifecycle's calls
-//! ([`crate::stages::Lifecycle::needs_lifecycle`]), so a host that makes none
-//! refuses them. One `Observe` stream per such plugin, opened once a
+//! ([`crate::stages::Lifecycle::needs_lifecycle`]).
+//! One `Observe` stream per such plugin, opened once a
 //! `Decide` stream has settled, carries the events it hears (among issued,
 //! dispatched, completed, released, membership, signals) in order, each
 //! numbered by the I/O thread where it enters the stream, so the numbers
@@ -115,8 +115,9 @@
 //! a minute says one line an age. The process's panic hook writes its own
 //! line to stderr at every panicked turn. Each profile
 //! that binds the plugin holds one [`PluginBinding`] set, taken from its engine
-//! build's [`Binder`]: one adapter of a build forwards, so an event reaches
-//! the plugin once per engine. An `Observe` stream's hello names the
+//! build's [`Binder`]: of the scorers and pickers made through one binder
+//! the first forwards, so an event reaches the plugin once at most through
+//! them. An `Observe` stream's hello names the
 //! version the plugin's `Decide` streams last fixed: none opens before one
 //! has settled (the events wait in the queue), a call that ends is opened
 //! again under that version, and once a settle fixes another the call is
@@ -140,18 +141,26 @@
 //! it arrived and sampled at its whole flight: a miss is a frame the thread
 //! stopped waiting for, and a late answer's lateness is the latency rule's.
 //!
-//! What is not here yet: the spec's `plugins` row that names a gRPC plugin
-//! by address (it lands with the configuration schema; until then a host
-//! builds a [`GrpcPluginSpec`] itself), the view messages rendered from the
-//! engine's types as the WIT is, and the controller's shards, where one
-//! stream carries many decisions at once (its window holds one decision's
-//! frames today).
+//! What a document names: a plugin its host loaded and handed to the stage
+//! catalog ([`StageRegistry::plugin`](crate::stages::StageRegistry::plugin)),
+//! by the name of its [`GrpcPluginSpec`], in the spec's `plugins` block. The
+//! block states no address: a host builds a [`GrpcPluginSpec`] itself and
+//! loads it, and a document dials nothing. The validator refuses a document
+//! that names the plugin at a place of a stage the ack left out when the
+//! plugin was loaded ([`Plugin::load`]). That ack is the plugin's word for
+//! its life: a later stream whose ack lists fewer stages takes the fallback
+//! at a place it leaves out, as above.
+//!
+//! What is not here yet: a stock program's list of the plugins it loads at
+//! its start, the view messages rendered from the engine's types as the WIT
+//! is, and the controller's shards, where one stream carries many decisions
+//! at once (its window holds one decision's frames today).
 
 pub(crate) mod config;
 mod plugin;
 mod runtime;
 mod unit;
-mod view;
+pub(crate) mod view;
 
 pub use config::{GrpcPluginSpec, Tls, Transport};
 pub use plugin::{Binder, LoadError, Plugin, PluginBinding, Stats};

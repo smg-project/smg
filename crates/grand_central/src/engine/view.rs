@@ -4,8 +4,8 @@
 //! host. The names are the wire's: a candidate on the wire is this row with
 //! its affinity facts and without its position and sample instant, a request
 //! this request without its host clock and its affinity column, and positions
-//! into the spec's declared lists (zones, engine kinds, connectors, labels,
-//! headers) are the same positions here.
+//! into the spec's declared lists (zones, engine kinds, labels, headers) are
+//! the same positions here.
 
 use std::sync::atomic::AtomicU64;
 
@@ -58,6 +58,26 @@ impl From<smg_worker::worker::WorkerType> for Role {
             WorkerType::Prefill => Self::Prefill,
             WorkerType::Decode => Self::Decode,
             WorkerType::Encode => Self::Encode,
+        }
+    }
+}
+
+impl crate::engine::Demands {
+    /// What a worker of `role`'s pool is held to: the request's demands,
+    /// less its completion's bound and the way its constraint was decided
+    /// for a prefill worker. A prefill runs the input: the decode beside it
+    /// holds the budget and generates the tokens a constraint holds. The
+    /// door reads a request's demands through this where it judges rows:
+    /// the role is the door's to know.
+    #[must_use]
+    pub const fn held_by(self, role: Role) -> Self {
+        match role {
+            Role::Prefill => Self {
+                output_window: 0,
+                decoding: 0,
+                ..self
+            },
+            Role::Single | Role::Decode | Role::Encode => self,
         }
     }
 }
@@ -180,9 +200,14 @@ pub enum SignalSource {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OverloadRegime {
+    /// The overload veto refuses no usable worker of the pool. Also what a
+    /// host that reads no regime hands.
     #[default]
     None,
+    /// The overload veto refuses some of the pool's usable workers.
     Partial,
+    /// The overload veto refuses every usable worker of the pool, or the
+    /// pool holds none.
     Saturated,
 }
 
@@ -497,8 +522,9 @@ impl Session {
         std::str::from_utf8(buffer).unwrap_or_default()
     }
 
-    /// A session from the scoped value a lease carries on the wire.
-    #[cfg(any(test, feature = "client"))]
+    /// A session from the scoped value the wire carries: a lease's, and a
+    /// key a snapshot's request asks.
+    #[cfg(any(test, feature = "follower", feature = "controller"))]
     pub(crate) const fn from_raw(value: u64) -> Self {
         Self(value)
     }
@@ -553,7 +579,10 @@ pub struct AffinityRows<'a> {
     /// The pool's warming rows, ascending, by the warm-up stage's rule as
     /// the host applied it: the thin whatever the fleet's age, else the
     /// young unless every row is young. The in-process engine names none
-    /// while the model's index of cache events holds no block.
+    /// while the model's index of cache events holds no block, and none
+    /// under a tree index for a profile that reads its holders in a tree
+    /// alone: a scorer of it reads sent prefixes, and no stage of it reads
+    /// a request's holders from the cache events.
     pub warming: &'a [u32],
     /// The warming rows are the thin.
     pub thin: bool,
@@ -563,12 +592,13 @@ pub struct AffinityRows<'a> {
     /// leaves `None`, which reads as the mean of the rows a stage is
     /// handed, and a debug build asserts that it did.
     pub mean_in_flight: Option<f32>,
-    /// The match the holders were named from, where a tree a host lends
-    /// named them ([`TreeMatch`]): every holder holds that match. `None`
-    /// from any other naming, whose holders say what each holds in whole
-    /// blocks. The built-in prefix stage reads the match in place of the
-    /// holders' blocks: it divides the two counts as the classic policy
-    /// divides a tree's match, and holds every row named a holder alike.
+    /// The match the holders were named from, where a tree or a placement
+    /// map a host lends named them ([`TreeMatch`]): every holder holds
+    /// that match. `None` from any other naming, whose holders say what
+    /// each holds in whole blocks. The built-in prefix stage reads the
+    /// match in place of the holders' blocks: it divides the two counts
+    /// as the classic policy divides a tree's match, and holds every row
+    /// named a holder alike.
     pub tree: Option<TreeMatch>,
 }
 
@@ -582,6 +612,11 @@ pub struct AffinityRows<'a> {
 /// count is rounded to a block: a match that ends inside a block is larger
 /// than its whole blocks say.
 ///
+/// A placement map a host lends names its rows by the same record: the
+/// head of the request whose live holders are named, and the request's
+/// size, both in tokens. Such a head is priced by its whole count
+/// ([`Self::counted`]).
+///
 /// The record gains fields: code outside this crate starts from the default
 /// and assigns what it knows, and a pattern of it ends with `..`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -591,6 +626,16 @@ pub struct TreeMatch {
     pub matched: u32,
     /// The request's size, in the same unit.
     pub of: u32,
+    /// Whether the match is priced by its whole count. A tree's match is
+    /// priced by its whole blocks, as the classic policy prices it. A
+    /// placement map holds a head at its boundary, which need be no whole
+    /// number of blocks, and the classic policy prices a holder of it by
+    /// the boundary's tokens. A counted match is in tokens, both of its
+    /// counts, whatever the request's hash kind. The price is held in
+    /// single precision: a head of more than 16,777,216 tokens is priced
+    /// by the nearest count that holds, where the classic policy's double
+    /// holds each.
+    pub counted: bool,
 }
 
 impl TreeMatch {
@@ -598,7 +643,23 @@ impl TreeMatch {
     /// walk makes, in the engine over a host's worker lists.
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) const fn new(matched: u32, of: u32) -> Self {
-        Self { matched, of }
+        Self {
+            matched,
+            of,
+            counted: false,
+        }
+    }
+
+    /// A head of `matched` tokens of a request of `of`, priced by its whole
+    /// count ([`Self::counted`]): what the read of a lent placement map
+    /// makes, in the engine over a host's worker lists.
+    #[cfg(any(test, feature = "in-process"))]
+    pub(crate) const fn head(matched: u32, of: u32) -> Self {
+        Self {
+            matched,
+            of,
+            counted: true,
+        }
     }
 
     /// Whether the match is more than the share `threshold` of the request:
@@ -668,12 +729,6 @@ impl<'a> AffinityRows<'a> {
             .is_some_and(|holder| holder.row == index)
     }
 
-    /// One pass's reads of the rows, walked beside the rows the pass asks.
-    #[inline]
-    pub(crate) fn walk(self) -> NamedWalk<'a> {
-        NamedWalk(Walk::new(self.holders))
-    }
-
     /// Whether the engine drew the rows a stage is handed: it set their
     /// mean ([`AffinityRows::mean_in_flight`]). They stand in the draw's
     /// order, so a pass reads each row by a search and keeps no cursor; a
@@ -690,187 +745,11 @@ impl AffinityHolder {
     /// The row's entry of a column: what it holds by both readings, and
     /// nothing said of its age or its index.
     #[inline]
-    fn facts(self) -> AffinityFacts {
+    pub(super) fn facts(self) -> AffinityFacts {
         AffinityFacts {
             overlap_blocks: self.overlap_blocks,
             predicted_blocks: self.predicted_blocks,
             ..AffinityFacts::default()
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many times a walk on this thread looked behind its cursor: a
-    /// case reads it to tell a walk from a search.
-    pub(crate) static LOOKS_BEHIND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// A forward cursor over a list its host keeps ascending by row, for one
-/// pass that asks its rows in order: a read is a compare, and each entry is
-/// passed once. A row before the cursor starts it over by a search, so rows
-/// asked in any order read as a search reads them.
-#[derive(Debug)]
-pub(crate) struct Walk<'a, T> {
-    list: &'a [T],
-    at: usize,
-    last: u32,
-}
-
-impl<'a, T: Copy> Walk<'a, T> {
-    pub(crate) fn new(list: &'a [T]) -> Self {
-        Self {
-            list,
-            at: 0,
-            last: 0,
-        }
-    }
-
-    /// The entry of row `index`, where the list names it; `row` reads an
-    /// entry's row.
-    #[inline]
-    pub(crate) fn find(&mut self, index: u32, row: impl Fn(&T) -> u32) -> Option<T> {
-        // The cursor stands at the first entry at or past the last row
-        // asked, so a row before that one is looked for again.
-        if index < self.last {
-            self.at = self.behind(index, &row);
-        }
-        self.last = index;
-        while let Some(entry) = self.list.get(self.at) {
-            let at = row(entry);
-            if at >= index {
-                return (at == index).then_some(*entry);
-            }
-            self.at += 1;
-        }
-        None
-    }
-
-    /// Where the entries at or past row `index` start: the search a row
-    /// behind the cursor costs, out of the walk's own line.
-    #[cold]
-    #[inline(never)]
-    fn behind(&self, index: u32, row: &impl Fn(&T) -> u32) -> usize {
-        #[cfg(test)]
-        LOOKS_BEHIND.with(|looks| looks.set(looks.get() + 1));
-        self.list.partition_point(|entry| row(entry) < index)
-    }
-}
-
-/// One pass's reads of the rows a host named, in the pass's own order.
-#[derive(Debug)]
-pub(crate) struct NamedWalk<'a>(Walk<'a, AffinityHolder>);
-
-impl NamedWalk<'_> {
-    /// Row `index`'s entry, as [`AffinityRows::entry`] reads it.
-    #[inline]
-    pub(crate) fn entry(&mut self, index: u32) -> AffinityFacts {
-        self.0
-            .find(index, |holder| holder.row)
-            .map_or_else(AffinityFacts::default, AffinityHolder::facts)
-    }
-
-    /// Whether row `index` is named, as [`AffinityRows::names`] answers.
-    #[inline]
-    pub(crate) fn names(&mut self, index: u32) -> bool {
-        self.0.find(index, |holder| holder.row).is_some()
-    }
-}
-
-/// What a pass reads of what the candidates hold, taken once
-/// ([`RequestFacts::feed`]): the host's column, or the rows it named in the
-/// column's place.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Feed<'a> {
-    Column(&'a [AffinityFacts]),
-    Named(AffinityRows<'a>),
-}
-
-impl Feed<'_> {
-    /// Nobody holds anything: an empty column, or no holder named.
-    pub(crate) fn is_empty(self) -> bool {
-        match self {
-            Self::Column(column) => column.is_empty(),
-            Self::Named(named) => named.holders.is_empty(),
-        }
-    }
-
-    /// The mean in flight the engine set behind a draw
-    /// ([`AffinityRows::mean_in_flight`]): the rows named carry it, a
-    /// column carries none.
-    pub(crate) fn drawn_mean(self) -> Option<f32> {
-        match self {
-            Self::Column(_) => None,
-            Self::Named(named) => named.mean_in_flight,
-        }
-    }
-
-    /// Row `index`'s entry: a column's own, where an index past the end
-    /// fails, or a named row's ([`AffinityRows::entry`]).
-    #[inline]
-    pub(crate) fn entry(self, index: u32) -> AffinityFacts {
-        match self {
-            Self::Column(column) => column[index as usize],
-            Self::Named(named) => named.entry(index),
-        }
-    }
-
-    /// Row `index`'s entry behind a decision: a row past a column holds
-    /// nothing, as a row no host named. Only what is stated of a pick reads
-    /// this way: it orders nothing, and the decision may have read no entry
-    /// of that row. A pass reads [`Self::entry`].
-    #[inline]
-    pub(crate) fn entry_or_default(self, index: u32) -> AffinityFacts {
-        match self {
-            Self::Column(column) => column.get(index as usize).copied().unwrap_or_default(),
-            Self::Named(named) => named.entry(index),
-        }
-    }
-
-    /// Row `index`'s entry as one pass reads it: by the pass's own `reads`
-    /// where the pool is read whole, and by a search behind a draw
-    /// (`DRAWN`), where the rows stand in the draw's order and a pass
-    /// keeps no cursor. The choice is a constant of the body that reads.
-    #[inline(always)]
-    pub(crate) fn read<const DRAWN: bool>(
-        self,
-        reads: &mut Reads<'_>,
-        index: u32,
-    ) -> AffinityFacts {
-        if DRAWN {
-            self.entry(index)
-        } else {
-            reads.entry(index)
-        }
-    }
-}
-
-impl<'a> Feed<'a> {
-    /// One pass's reads of the feed: the column by index, or a walk of the
-    /// rows named. Taken where a pass starts, so no two passes share a
-    /// cursor.
-    pub(crate) fn reads(self) -> Reads<'a> {
-        match self {
-            Self::Column(column) => Reads::Column(column),
-            Self::Named(named) => Reads::Named(named.walk()),
-        }
-    }
-}
-
-/// What one pass reads of what the candidates hold: see [`Feed::reads`].
-#[derive(Debug)]
-pub(crate) enum Reads<'a> {
-    Column(&'a [AffinityFacts]),
-    Named(NamedWalk<'a>),
-}
-
-impl Reads<'_> {
-    /// Row `index`'s entry, as [`Feed::entry`] reads it.
-    #[inline]
-    pub(crate) fn entry(&mut self, index: u32) -> AffinityFacts {
-        match self {
-            Self::Column(column) => column[index as usize],
-            Self::Named(walk) => walk.entry(index),
         }
     }
 }
@@ -923,15 +802,16 @@ pub struct Candidate {
     /// The engine family, as a position into the spec's declared list; `0`
     /// when unspecified.
     pub engine_kind: u16,
-    /// The pairing descriptor's connector, as a position into the spec's
-    /// declared list; `0` when none.
+    /// The pairing descriptor's connector, as a number a host assigns; `0`
+    /// when none. The spec declares no list of connectors, and the rows this
+    /// crate builds read `0`.
     pub connector: u16,
     /// Requests the deciding host holds on the worker right now: what
     /// [`RequestFacts::in_flight`] reads.
     ///
     /// The in-process front reads it off the worker object at every
     /// decision, but for a pair's or an encode request's rows filled with
-    /// no read of the object, under a document no stage of which reads this
+    /// no read of the object, under a binding nothing of which reads this
     /// count. It is the object's own counter, which a host raises where it
     /// makes the worker's load guard and lowers where the guard is
     /// dropped. A guard can be made ahead of its send. The decode of a
@@ -945,7 +825,8 @@ pub struct Candidate {
     /// The sample instant of `load` on the host's clock, in microseconds since
     /// the host's origin: dispatches made at or before it are the engine's by
     /// now and leave a load scorer's credit, or those made a profile's
-    /// `sent_report_delay_ms` before it where the profile sets one.
+    /// `sent_report_delay_ms` before it where the profile sets one. A
+    /// dispatch a row has folded leaves with the newest of its fold.
     /// In-process only; the wire carries the row's age.
     pub load_sampled_at_micros: u64,
     /// The session key of the request is pinned to this worker. A host
@@ -1324,7 +1205,10 @@ pub struct RequestFacts<'a> {
     /// on an event-fed request, the configured one on a tree-fed request;
     /// `0` reads the view's. Under the text kind it is the window's size in
     /// bytes, and a text request always states it: the wire refuses one
-    /// that carries hashes and states none. Last on the wire (the
+    /// that carries hashes and states none. A request the engine's own
+    /// placing call makes under a document no stage of which declares the
+    /// request's hashes or reads what the workers hold of it states `0`, of
+    /// either kind: no block of it is counted. Last on the wire (the
     /// numbering follows the record's order).
     pub block_size: u32,
     /// The length of the request's text in characters, where the request
@@ -1549,15 +1433,6 @@ impl<'a> RequestFacts<'a> {
         }
     }
 
-    /// What the candidates hold as the host fed this decision: the rows it
-    /// named where they answer, else its column. A pass takes it once.
-    pub(crate) fn feed(&self) -> Feed<'a> {
-        match self.named_alone() {
-            Some(named) => Feed::Named(named),
-            None => Feed::Column(self.affinity),
-        }
-    }
-
     /// The request's size in blocks: its token count over the block size
     /// (the text kind's bytes over the window's size in bytes), never under
     /// one and never under the block hashes the host sent. The host caps
@@ -1594,26 +1469,6 @@ impl<'a> RequestFacts<'a> {
     )]
     pub fn in_flight(&self, row: &Candidate) -> u32 {
         row.in_flight
-    }
-
-    /// The affinity facts of the candidate at `index` of the slice the
-    /// decision is made over. An empty column reads as nothing held for
-    /// every candidate. Any other column holds the candidate's own entry,
-    /// and the read is that entry: an index past its end is a host's
-    /// mistake and fails as an index past the candidates does, never as a
-    /// default in the entry's place. Where the host named rows in the
-    /// column's place ([`AffinityRows`]), a named row reads what the host
-    /// said it holds and every other row nothing held. Each read tests the
-    /// feed and its bound: a pass over a pool takes the column once
-    /// ([`RequestFacts::affinity`]) and walks it beside the rows, as this
-    /// crate's stages and its packed plugin fill do.
-    pub fn affinity_at(&self, index: u32) -> AffinityFacts {
-        let feed = self.feed();
-        if feed.is_empty() {
-            AffinityFacts::default()
-        } else {
-            feed.entry(index)
-        }
     }
 
     /// The key a ring places the request by: its session key's fingerprint,
@@ -1685,10 +1540,17 @@ pub struct Constraints<'a> {
     /// not: its host says so here.
     pub overload_lifted: bool,
     /// This pair's decode is sent after its prefill has run. Default: false.
-    /// A door in process reads it. A link does not carry it yet: it sends
-    /// the field as false, the controller issues both sides at the first
-    /// ask, and a decode call over the link answers that the side was not
-    /// chosen.
+    /// A door in process reads it. Over a link a frame carries it over a
+    /// session of protocol 2 or later, the placing call's
+    /// (`InProcess::place_asked`) and a handle's own ask
+    /// (`DecisionGuard::asked`): the controller issues the prefill alone.
+    /// Over a session welcomed on a version the hello did not offer the
+    /// frame states none, and the controller issues both sides at the
+    /// first ask. The decode is asked again over the link by a call that
+    /// waits: the placing call's two halves (`Placement::decode_asked`,
+    /// then `decode_placed`), or a handle's own call
+    /// (`DecisionGuard::asked_decode`). The engine's own call on a linked
+    /// handle answers that the side was not chosen.
     pub decode_later: bool,
     /// The host counts this request on the decode its pair's first
     /// decision named while it asks that decode again: one of that
@@ -1697,7 +1559,15 @@ pub struct Constraints<'a> {
     /// with one request less in flight: the record of that id in the list
     /// handed at the call. Where a stage reads the count of the key's
     /// requests on a worker, that record carries one of the key's requests
-    /// less too: the host's guard counts the request under its key. Its
+    /// less too: the host's guard counts the request under its key. That
+    /// key is the one the pair's first decision read. An answer that holds
+    /// the host's guard across the call says that guard's own key in its
+    /// place, which is the route's own where the first decision named
+    /// none (`Placed::decode_again`). A call that holds the first
+    /// decision, a guard's or a placement's, and reads another key
+    /// takes the request off no count of the key it reads. A call handed
+    /// a bare target reads the word as stated: its host says it where its
+    /// guard counts the request under the key of this call. Its
     /// count of session keys is read as the worker states it. A first
     /// decision does not read it, and no frame carries it: a controller's
     /// requests are counted by the leases it holds on file.
@@ -1719,9 +1589,10 @@ pub struct Constraints<'a> {
     /// each encoder to what its encode side's constraints state, against
     /// what the encoder states beside its row
     /// ([`EncodePool::demands`](crate::engine::EncodePool::demands)).
-    /// Over a link a request states them on its frame where its controller
-    /// holds them (`DecideRequest.demands`). A handle refuses any other
-    /// request that states one before it sends it (`DecisionGuard::asked`).
+    /// Over a link a request states them on its frame where its session's
+    /// protocol carries them (`DecideRequest.demands`). Over any other
+    /// session a handle refuses a request that states one before it sends
+    /// it (`DecisionGuard::asked`).
     pub demands: crate::engine::Demands,
     /// The rows a standing veto of this host masks, by position, in order,
     /// where the host did not write them into the rows: a view of a
@@ -1777,6 +1648,12 @@ pub struct Constraints<'a> {
     /// no row the pair's decision is shed under `target-worker`, and asks
     /// the partners of no other prefill.
     ///
+    /// Under a binding that lists labels the engine's own door holds the
+    /// side to the decodes that carry them, and the number goes on
+    /// counting the places its host lent, whatever their labels. A number
+    /// that reaches a decode the labels leave out is shed under
+    /// `target-worker` too.
+    ///
     /// It is the count the gateway's own pair selection makes only where
     /// the host states, as the decode side's places, the decodes that
     /// selection counts: the ones the request can be sent to. So a number
@@ -1797,6 +1674,21 @@ pub struct Constraints<'a> {
     /// a controller states it for a pair's frame whose decode side alone
     /// reads the number the frame names its worker by.
     pub target_worker: Option<u32>,
+    /// The places a decode's number counts ([`Self::target_worker`]) where
+    /// they are more than the side may take: ascending, each once, with
+    /// every place of [`Self::places`] among them. The number then counts
+    /// the rows at these places that the side's classes keep, and reaches
+    /// a row only at a place the side may take: at any other the pair's
+    /// decision is shed under `target-worker`. Nothing else reads them.
+    /// The side's set, the classes with an open partner and the pair's
+    /// default for a pool its vetoes refuse read the side's own places.
+    /// `None`: the number counts those.
+    ///
+    /// Private to the crate. Its one writer is the door of a pair whose
+    /// binding lists labels: the labels cut the side's places, and the
+    /// number goes on counting the places the pair's host lent that meet
+    /// the request's demand, as it counts them under any binding.
+    pub(crate) counted: Option<&'a [u32]>,
 }
 
 impl Constraints<'_> {

@@ -11,6 +11,10 @@ use clap::{
     builder::{StringValueParser, TypedValueParser},
     ArgAction, ValueEnum,
 };
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer},
+    RootCertStore,
+};
 use smg_service_discovery::{
     ConsulDiscoveryConfig, DiscoveryConfig, DiscoveryConfigError, FileDiscoveryConfig,
     KubernetesDiscoveryConfig, ModelIdSource, Roles, SlurmDiscoveryConfig,
@@ -33,6 +37,9 @@ enum Provider {
 
 /// The worker discovery flags, under the gateway's names.
 /// The gateway's peer discovery and routing flags, `--router-selector` and `--model-alias`, stay there.
+/// Three of the gateway's worker flags stand here too, for the workers a
+/// discovery finds: how long a starting worker is waited for
+/// ([`StartTiming`]).
 #[derive(Clone, clap::Args)]
 #[group(skip)]
 pub(crate) struct DiscoveryFlags {
@@ -124,6 +131,21 @@ pub(crate) struct DiscoveryFlags {
     #[arg(long, help_heading = "Service Discovery")]
     discovery_check_interval_secs: Option<u64>,
 
+    /// Timeout in seconds for the startup and registration of a discovered
+    /// worker, positive (default: 1800)
+    #[arg(long, help_heading = "Service Discovery")]
+    worker_startup_timeout_secs: Option<u64>,
+
+    /// Grace period in seconds before the first startup check of a
+    /// discovered worker, at most 31536000, one year (default: 0)
+    #[arg(long, help_heading = "Service Discovery")]
+    worker_startup_delay: Option<u64>,
+
+    /// Interval in seconds between the startup checks of a discovered
+    /// worker, positive and at most 31536000, one year (default: 30)
+    #[arg(long, help_heading = "Service Discovery")]
+    worker_startup_check_interval: Option<u64>,
+
     /// Slurm job name whose nodes are regular workers, for
     /// `--discovery-provider slurm` (can be specified multiple times)
     #[arg(long, action = ArgAction::Append, help_heading = "Service Discovery (Slurm)")]
@@ -193,6 +215,21 @@ pub(crate) struct DiscoveryFlags {
     /// SMG_API_KEY_FILE). Surrounding whitespace is dropped
     #[arg(long, help_heading = "Service Discovery")]
     api_key_file: Option<PathBuf>,
+
+    /// Client certificate (PEM) presented to discovered workers for mTLS;
+    /// with --client-key-path, both or neither
+    #[arg(long, help_heading = "Service Discovery")]
+    client_cert_path: Option<PathBuf>,
+
+    /// Client private key (PEM) for mTLS with discovered workers; with
+    /// --client-cert-path
+    #[arg(long, help_heading = "Service Discovery")]
+    client_key_path: Option<PathBuf>,
+
+    /// CA certificates (PEM) the discovered workers' TLS certificates are
+    /// verified against; several paths per flag, and the flag repeats
+    #[arg(long, num_args = 0.., help_heading = "Service Discovery")]
+    ca_cert_paths: Vec<PathBuf>,
 }
 
 /// The key a discovered worker is called with.
@@ -208,6 +245,87 @@ impl Credential {
 impl fmt::Debug for Credential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
+    }
+}
+
+/// The client identity and the private CAs a discovered worker is dialed
+/// with, as the files of the start held them.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub(crate) struct ClientTls {
+    /// The certificate and its key in one PEM, the certificate first.
+    identity: Option<Vec<u8>>,
+    /// The PEM of each CA file.
+    ca_certificates: Vec<Vec<u8>>,
+}
+
+impl ClientTls {
+    /// Whether the start gave neither an identity nor a CA.
+    pub(super) fn is_empty(&self) -> bool {
+        self.identity.is_none() && self.ca_certificates.is_empty()
+    }
+
+    pub(super) fn identity(&self) -> Option<&[u8]> {
+        self.identity.as_deref()
+    }
+
+    pub(super) fn ca_certificates(&self) -> &[Vec<u8>] {
+        &self.ca_certificates
+    }
+
+    /// The flag a client that does not build from these files is refused
+    /// under: the certificate's, where an identity was given. A CA file is
+    /// held to its kind ahead of that build, where it is read
+    /// ([`read_ca`]).
+    pub(super) fn flag(&self) -> &'static str {
+        if self.identity.is_some() {
+            "--client-cert-path"
+        } else {
+            "--ca-cert-paths"
+        }
+    }
+}
+
+/// The identity holds a private key, so no PEM prints: the text says what
+/// was given.
+impl fmt::Debug for ClientTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientTls")
+            .field("identity", &self.identity.is_some())
+            .field("ca_certificates", &self.ca_certificates.len())
+            .finish()
+    }
+}
+
+/// The most seconds a start may state for the delay ahead of a found
+/// worker's first probe, and for the pause between two probes: one year.
+/// The workflow engine adds each to the instant it reads, and that sum
+/// panics where it overflows.
+const MAX_START_PAUSE_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// How long a registration waits for a found worker that is still
+/// starting, in whole seconds: what the start's three timing flags state,
+/// under a gateway's names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StartTiming {
+    /// How long a starting worker is polled before its registration fails:
+    /// `--worker-startup-timeout-secs`.
+    pub(super) timeout_secs: u64,
+    /// How long a found worker is left alone ahead of its first probe:
+    /// `--worker-startup-delay`.
+    pub(super) delay_secs: u64,
+    /// The pause between two probes of a starting worker:
+    /// `--worker-startup-check-interval`.
+    pub(super) check_interval_secs: u64,
+}
+
+/// A start that states none of the three: a gateway's defaults.
+impl Default for StartTiming {
+    fn default() -> Self {
+        Self {
+            timeout_secs: 1800,
+            delay_secs: 0,
+            check_interval_secs: 30,
+        }
     }
 }
 
@@ -229,10 +347,11 @@ impl DiscoveryFlags {
         }
     }
 
-    /// The selected provider with its roles and its key, or `None` where no
-    /// flag selects one. The key's two variables are read through `env`, and
-    /// only for a selected provider: a variable left set for another program
-    /// fails no start that has no use for it.
+    /// The selected provider with its roles, its key, its client identity
+    /// and its startup timing, or `None` where no flag selects one. The
+    /// identity's files are read here, once. The key's two variables are
+    /// read through `env`, and only for a selected provider: a variable
+    /// left set for another program fails no start that has no use for it.
     pub(crate) fn configured(
         &self,
         env: impl Fn(&str) -> Option<OsString>,
@@ -240,8 +359,58 @@ impl DiscoveryFlags {
         let Some(settings) = self.settings()? else {
             return Ok(None);
         };
+        let timing = self.start_timing()?;
         let credential = self.credential_with_env(env)?;
-        DiscoverySettings::new(settings, self.roles(), credential).map(Some)
+        let dial = self.client_tls()?;
+        let found = DiscoverySettings::new(settings, self.roles(), credential)?;
+        Ok(Some(found.dialing_with(dial).starting_by(timing)))
+    }
+
+    /// How long a found worker that is still starting is waited for: the
+    /// three timing flags, each a gateway's default where it is absent
+    /// ([`StartTiming::default`]). A timeout or a check interval of zero is
+    /// refused under its flag, as a gateway's validator refuses each. A
+    /// delay of zero dials a found worker at once.
+    ///
+    /// A delay or a check interval over one year is refused under its flag
+    /// too ([`MAX_START_PAUSE_SECS`]). The workflow engine adds each to the
+    /// instant it reads, and that sum panics where it overflows: at a value
+    /// near the most a number holds. A gateway takes such a value under the
+    /// same flag. The timeout keeps its range: no sum of the engine's own
+    /// takes it, and a job's wait stops at the most a wait holds.
+    fn start_timing(&self) -> Result<StartTiming, ConfigError> {
+        let stock = StartTiming::default();
+        let positive = |flag, stated: Option<u64>, stock| match stated {
+            Some(0) => Err(refuse(flag, "must be positive")),
+            stated => Ok(stated.unwrap_or(stock)),
+        };
+        let within_a_year = |flag, secs: u64| {
+            if secs <= MAX_START_PAUSE_SECS {
+                return Ok(secs);
+            }
+            let most = format!("must be at most {MAX_START_PAUSE_SECS} (one year)");
+            Err(refuse(flag, most))
+        };
+        // Each flag is checked in the flags' own order: the first one a
+        // start states wrongly is the one refused.
+        let timeout_secs = positive(
+            "--worker-startup-timeout-secs",
+            self.worker_startup_timeout_secs,
+            stock.timeout_secs,
+        )?;
+        let delay = self.worker_startup_delay.unwrap_or(stock.delay_secs);
+        let delay_secs = within_a_year("--worker-startup-delay", delay)?;
+        let interval = "--worker-startup-check-interval";
+        let stated = positive(
+            interval,
+            self.worker_startup_check_interval,
+            stock.check_interval_secs,
+        )?;
+        Ok(StartTiming {
+            timeout_secs,
+            delay_secs,
+            check_interval_secs: within_a_year(interval, stated)?,
+        })
     }
 
     /// The selected provider's settings, or `None` where no flag selects one.
@@ -343,14 +512,30 @@ impl DiscoveryFlags {
             ));
         }
         if provider.is_none() {
-            // The key is sent to discovered workers alone.
+            // The key, the client identity and the startup timing are for
+            // discovered workers alone.
             for (flag, given) in [
                 (
                     "--discovery-check-interval-secs",
                     self.discovery_check_interval_secs.is_some(),
                 ),
+                (
+                    "--worker-startup-timeout-secs",
+                    self.worker_startup_timeout_secs.is_some(),
+                ),
+                (
+                    "--worker-startup-delay",
+                    self.worker_startup_delay.is_some(),
+                ),
+                (
+                    "--worker-startup-check-interval",
+                    self.worker_startup_check_interval.is_some(),
+                ),
                 ("--api-key", self.api_key.is_some()),
                 ("--api-key-file", self.api_key_file.is_some()),
+                ("--client-cert-path", self.client_cert_path.is_some()),
+                ("--client-key-path", self.client_key_path.is_some()),
+                ("--ca-cert-paths", !self.ca_cert_paths.is_empty()),
             ] {
                 if given {
                     return Err(refuse(flag, "needs a discovery provider"));
@@ -446,6 +631,86 @@ impl DiscoveryFlags {
             (None, Some(path)) => read_key(&path).map(Some),
         }
     }
+
+    /// The client identity and the CAs the discovered workers are dialed
+    /// with, read from the files the flags name. A certificate and its key
+    /// come together or not at all.
+    fn client_tls(&self) -> Result<ClientTls, ConfigError> {
+        let identity = match (&self.client_cert_path, &self.client_key_path) {
+            (None, None) => None,
+            (Some(cert), Some(key)) => {
+                // One PEM, the certificate first, as the HTTP client takes
+                // an identity: each part ends its line.
+                let mut pem = read_pem("--client-cert-path", cert)?;
+                if !pem.ends_with(b"\n") {
+                    pem.push(b'\n');
+                }
+                pem.extend(read_pem("--client-key-path", key)?);
+                if !pem.ends_with(b"\n") {
+                    pem.push(b'\n');
+                }
+                Some(pem)
+            }
+            (Some(_), None) => {
+                return Err(refuse(
+                    "--client-key-path",
+                    "give the key of the --client-cert-path certificate",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(refuse(
+                    "--client-cert-path",
+                    "give the certificate of the --client-key-path key",
+                ));
+            }
+        };
+        let ca_certificates = self
+            .ca_cert_paths
+            .iter()
+            .map(|path| read_ca(path))
+            .collect::<Result<_, _>>()?;
+        Ok(ClientTls {
+            identity,
+            ca_certificates,
+        })
+    }
+}
+
+/// The bytes of a `--ca-cert-paths` file, held to their kind here, where
+/// the path is known: the file holds a certificate, and each certificate
+/// of it is one a root store takes. The HTTP client's build passes over a
+/// file that holds none and adds no CA for it, and its refusal of a
+/// certificate that does not read names no file.
+fn read_ca(path: &Path) -> Result<Vec<u8>, ConfigError> {
+    const FLAG: &str = "--ca-cert-paths";
+    let pem = read_pem(FLAG, path)?;
+    let bad_file = |reason: &str| refuse(FLAG, format!("{}: {reason}", path.display()));
+    let mut roots = RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(&pem) {
+        // The reader's error stays out of the text: it can quote a line of
+        // the file.
+        certificate
+            .ok()
+            .and_then(|certificate| roots.add(certificate).ok())
+            .ok_or_else(|| bad_file("a certificate of the file does not read"))?;
+    }
+    if roots.is_empty() {
+        return Err(bad_file("the file holds no certificate"));
+    }
+    Ok(pem)
+}
+
+/// The bytes of the file `path`, which `flag` names. One that cannot be
+/// read and an empty one are refused under the flag, with the path. An
+/// identity is held to its kind where the HTTP client is built, and a CA
+/// file where it is read ([`read_ca`]).
+fn read_pem(flag: &'static str, path: &Path) -> Result<Vec<u8>, ConfigError> {
+    let bad_file = |reason: String| refuse(flag, format!("{}: {reason}", path.display()));
+    let content = fs::read(path).map_err(|error| bad_file(error.to_string()))?;
+    if content.iter().all(u8::is_ascii_whitespace) {
+        return Err(bad_file("the file is empty".to_owned()));
+    }
+    Ok(content)
 }
 
 fn read_key(path: &Path) -> Result<Credential, ConfigError> {

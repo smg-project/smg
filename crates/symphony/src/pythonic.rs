@@ -29,13 +29,18 @@
 //!
 //! Notes on what this module decides, and on what it leaves open: `docs/assemblers.md`.
 
+pub(crate) mod dicts;
+
 use crate::{
     event::{CallEnd, DropReason, Event, Events, MalformedReason, Text},
     ids::CallIds,
     tagged::{
         assembler::push_escaped,
         end_cut_call,
-        value::{cut as cut_json, json, python_literal, reads_back_as_an_argument, Kind},
+        value::{
+            cut as cut_json, json, literal_with_json_slashes, python_literal,
+            reads_back_as_an_argument, Kind,
+        },
     },
     Declared,
 };
@@ -61,7 +66,8 @@ pub enum Framing {
 pub enum Values {
     /// `True`, `False`, `None`, `'Paris'` or `"Paris"`.
     Python,
-    /// `true`, `false`, `null`, `"Paris"`.
+    /// `true`, `false`, `null`, `"Paris"`: a double-quoted string is JSON's, so an escaped slash
+    /// in it is the slash (`"a\/b"` is `a/b`, where Python keeps the backslash).
     Json,
     /// `"Paris"`, `"3"`, `"True"`, `"['a', 'b']"`: every value as `"%s"` of it, the quotes
     /// carrying no type and the text between them the value's characters as they are, no escape
@@ -74,6 +80,19 @@ pub enum Values {
     /// declared; a value the model writes bare, a single-quoted string included and the strings
     /// inside a bare list or object, reads as Python's, escapes and all.
     Quoted,
+    /// `"Paris"`, `True`, `None`, `3`, `['a', 'b']`: Python's values, save that the template
+    /// writes a string between double quotes as it is, so the text between them reads as under
+    /// [`Values::Quoted`] and is always a string: the quotes are a string's, `"None"` and `"3"`
+    /// those strings whatever the tool declares.
+    QuotedStrings,
+}
+
+impl Values {
+    /// Whether a double-quoted string at a value's top level is the template's text as it
+    /// stands, so that no backslash in it escapes the `"` that ends it.
+    fn verbatim(self) -> bool {
+        matches!(self, Self::Quoted | Self::QuotedStrings)
+    }
 }
 
 /// How a template spells its pythonic calls: how it frames them and how it writes a value.
@@ -98,6 +117,12 @@ impl Dialect {
     pub const LLAMA4: Self = Self {
         framing: Framing::List,
         values: Values::Quoted,
+    };
+    /// LFM2.5-VL: a Python list of calls with Python values, every string between double quotes
+    /// as it is.
+    pub const LFM2_5_QUOTED: Self = Self {
+        framing: Framing::List,
+        values: Values::QuotedStrings,
     };
 }
 
@@ -185,7 +210,7 @@ struct Extent {
     depth: u32,
     quote: Option<char>,
     escaped: bool,
-    /// Under [`Values::Quoted`]: a double-quoted string at the value's top level is the
+    /// Where [`Values::verbatim`] holds: a double-quoted string at the value's top level is the
     /// template's text as it stands, so no backslash in it escapes the `"` that ends it; a string
     /// inside a list or an object the model writes bare is Python's, escapes and all.
     verbatim: bool,
@@ -208,7 +233,7 @@ impl Extent {
             depth: 0,
             quote: None,
             escaped: false,
-            verbatim: values == Values::Quoted,
+            verbatim: values.verbatim(),
             escapes: true,
             tentative: false,
             own_quote: false,
@@ -271,7 +296,7 @@ struct ListExtent {
     quote: Option<char>,
     escaped: bool,
     /// As [`Extent::verbatim`]: a double-quoted string at a value's top level, inside the list's
-    /// `[` and the call's `(` and nothing else, takes no escape under [`Values::Quoted`].
+    /// `[` and the call's `(` and nothing else, takes no escape where [`Values::verbatim`] holds.
     verbatim: bool,
     /// As [`Extent::escapes`].
     escapes: bool,
@@ -286,7 +311,7 @@ impl ListExtent {
             depth: 1,
             quote: None,
             escaped: false,
-            verbatim: values == Values::Quoted,
+            verbatim: values.verbatim(),
             escapes: true,
             tentative: false,
         }
@@ -673,10 +698,13 @@ impl Assembler {
                 }
                 '=' => {
                     let key = self.carried[*start..].trim_end().to_string();
-                    // The quotes of [`Values::Quoted`] carry no type: the tool's declaration does.
-                    let kind = (self.values == Values::Quoted)
-                        .then(|| declared.kind(&self.name, &key))
-                        .flatten();
+                    // The quotes of [`Values::Quoted`] carry no type: the tool's declaration does;
+                    // those of [`Values::QuotedStrings`] are a string's.
+                    let kind = match self.values {
+                        Values::Quoted => declared.kind(&self.name, &key),
+                        Values::QuotedStrings => Some(Kind::String),
+                        Values::Python | Values::Json => None,
+                    };
                     self.carried.push('=');
                     let start = self.carried.len();
                     self.stage = Stage::Value {
@@ -787,7 +815,11 @@ impl Assembler {
         }
         let value = match self.values {
             Values::Quoted => quoted_value(&text, kind, scan.own_quote),
-            Values::Python | Values::Json => python_literal(&text)
+            // The string between the template's quotes, or a value written bare as Python's.
+            Values::QuotedStrings => self
+                .whole_value(&text, kind, scan.own_quote)
+                .unwrap_or_else(|| json(&text, None)),
+            Values::Python | Values::Json => literal(self.values, &text)
                 .filter(|json| reads_back_as_an_argument(json))
                 .unwrap_or_else(|| json(&text, None)),
         };
@@ -837,7 +869,7 @@ impl Assembler {
         // quote, so that quote was one of its characters and the value is still open, and it is
         // read again as that open string. No quote of the template is open at its end, so no
         // backslash there is in doubt.
-        let template_quoted = self.values == Values::Quoted && raw.starts_with('"');
+        let template_quoted = self.values.verbatim() && raw.starts_with('"');
         // The scan of that second reading: in the quote `raw` begins with, at depth 0, so one of
         // the two `Some` arms below takes it and it is never read a third time.
         let open = Extent {
@@ -875,16 +907,16 @@ impl Assembler {
     }
 
     /// The JSON a value whole before its separator stands for, when its text is one the dialect
-    /// reads whole: the text between a quoted value's quotes typed by `kind` under
-    /// [`Values::Quoted`], a Python or JSON literal that reads back under every dialect; nothing
-    /// for text that is no whole value yet.
+    /// reads whole: the text between a quoted value's quotes typed by `kind` where
+    /// [`Values::verbatim`] holds (a string under [`Values::QuotedStrings`]), a Python or JSON
+    /// literal that reads back under every dialect; nothing for text that is no whole value yet.
     fn whole_value(&self, text: &str, kind: Option<Kind>, own_quote: bool) -> Option<String> {
-        if self.values == Values::Quoted {
+        if self.values.verbatim() {
             if let Some(inner) = between_double_quotes(text) {
                 return Some(typed(inner, kind, own_quote));
             }
         }
-        python_literal(text).filter(|json| reads_back_as_an_argument(json))
+        literal(self.values, text).filter(|json| reads_back_as_an_argument(json))
     }
 
     /// The call's own `)`: `}` (or `{}`) with `source`, then `ToolCallEnd` with the parenthesis.
@@ -1058,21 +1090,35 @@ fn cut_word(text: &str) -> String {
 /// A string the end of the stream cut open, as the open JSON string the dialect would have
 /// written for its text so far: `inner`, the bytes after the opening `quote`, decoded as the
 /// dialect reads them and escaped as JSON requires, after the opening `"` and with no closing
-/// one. Under [`Values::Quoted`] nothing is decoded but the model's own escaped quotes in a
+/// one. Where [`Values::verbatim`] holds nothing is decoded but the model's own escaped quotes in a
 /// double-quoted value ([`without_the_models_escapes`]), a backslash the cut left in doubt held
 /// back with the quote and the whitespace after it, since the next character decides whether it
 /// is the model's escape or the value's last character; under the
 /// other dialects the string is closed as the model would have closed it and read whole, the
 /// closing quote then taken off again, and when the cut left an escape unfinished (`\u00`) the
 /// text from the last backslash that begins an escape is left out, since what it would have
-/// stood for is not known, the escapes before it decoded as before; text the literal reader
-/// cannot read even so stands as written.
+/// stood for is not known, the escapes before it decoded as before; when that escape can
+/// still become the second of a surrogate pair the first half is left out with it, since a half
+/// alone is no character; text the literal reader cannot read even so stands as written.
 fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String {
-    if values != Values::Quoted {
-        let decoded = [Some(inner.len()), last_escape_start(inner)]
+    if !values.verbatim() {
+        let escape = last_escape_start(inner);
+        let before_the_pair = escape.and_then(|at| {
+            let start = at.checked_sub(6)?;
+            let half = |text: &str| u32::from_str_radix(text.strip_prefix("\\u")?, 16).ok();
+            let high = half(inner.get(start..at)?)?;
+            // What the cut left of the second escape, filled up as a low half would go on.
+            let rest = &inner[at..];
+            let low = half(&format!("{rest}{}", "\\udc00".get(rest.len()..)?))?;
+            ((0xd800..=0xdbff).contains(&high)
+                && (0xdc00..=0xdfff).contains(&low)
+                && last_escape_start(&inner[..at]) == Some(start))
+            .then_some(start)
+        });
+        let decoded = [Some(inner.len()), escape, before_the_pair]
             .into_iter()
             .flatten()
-            .find_map(|end| python_literal(&format!("{quote}{}{quote}", &inner[..end])));
+            .find_map(|end| literal(values, &format!("{quote}{}{quote}", &inner[..end])));
         if let Some(mut json) = decoded.filter(|json| json.starts_with('"') && json.len() > 1) {
             json.pop();
             return json;
@@ -1097,6 +1143,17 @@ fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String
     }
     push_escaped(&mut json, known);
     json
+}
+
+/// The JSON of a literal as the dialect's `values` write it: under [`Values::Json`] the template
+/// wrote each value with `tojson`, so in a double-quoted string `\/` is the slash, as JSON has
+/// it; under the other dialects every string is Python's.
+fn literal(values: Values, text: &str) -> Option<String> {
+    if values == Values::Json {
+        literal_with_json_slashes(text)
+    } else {
+        python_literal(text)
+    }
 }
 
 /// Where the last escape of `text` begins: the byte of its last backslash that is not itself the

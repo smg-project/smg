@@ -71,8 +71,8 @@ use tracing::{info, warn};
 
 use crate::{
     engine::view::WorkerId,
-    service::{elector::Fence, proto::gateway_veto::Kind},
-    store::{GatewayId, HealthSink, LeasesStore, MemoryStore, VetoWrite, WorkersStore},
+    service::{elector::Fence, proto::gateway_veto::Kind, protocol::frame_ranges::VETOES_MAX},
+    store::{GatewayId, MemoryStore, VetoWrite},
 };
 
 /// A worker's ends, one a kind's number: most hold one or two.
@@ -101,10 +101,46 @@ fn hold_of(ends: &[(i32, Instant)]) -> Option<Instant> {
 /// would be a peer's to choose. The contract names two.
 pub(crate) const KINDS_MAX: usize = 8;
 
-/// How many vetoes one gateway holds at most, over all its workers: what a
-/// `Hello` lists whole. A frame is held to it, so every state a session
-/// reaches is one its next `Hello` can carry.
-pub(crate) const VETOES_MAX: usize = 4_096;
+/// How many bytes of a gateway's reason the table keeps of an answer that
+/// refused a pushed policy spec: a peer's text takes no more of the
+/// controller's memory.
+pub(crate) const ANSWER_ERROR_MAX: usize = 256;
+
+/// How many bytes of a zone the table keeps of a `Hello`: a worker's zone
+/// is held to the same length. A longer zone is kept as none: a peer's
+/// text takes no more of the controller's memory.
+pub(crate) const ZONE_MAX: usize = 256;
+
+/// A gateway of the table as an operator's snapshot reads it: its row's
+/// plain fields, copied under the table's lock ([`Gateways::seen`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Seen {
+    pub(crate) gateway: GatewayId,
+    /// The verified subject.
+    pub(crate) subject: String,
+    /// The generation of the latest session's last answer that accepted a
+    /// pushed policy spec, and `0` before the first.
+    pub(crate) accepted: u64,
+    /// When the gateway's last session ended, and `None` while one stands.
+    pub(crate) gone: Option<Instant>,
+    /// What the latest session's `Hello` said: zero and empty where the
+    /// row holds none.
+    pub(crate) protocol: u32,
+    pub(crate) zone: String,
+}
+
+/// A gateway's answer to a policy spec its session pushed, as its `SpecAck`
+/// states it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SpecAnswer {
+    /// The generation the answer names.
+    pub(crate) generation: u64,
+    /// Whether the gateway's own engine took the document.
+    pub(crate) accepted: bool,
+    /// The gateway's reason where it refused, [`ANSWER_ERROR_MAX`] bytes
+    /// of it at most.
+    pub(crate) error: String,
+}
 
 /// Whether a list holds more than [`KINDS_MAX`] kinds for one worker: a
 /// `Hello` that lists so is refused whole, before anything is applied.
@@ -175,9 +211,6 @@ struct Table {
     /// The next instant each row needs a sweep visit, ordered by instant.
     /// A row has at most one entry, kept in step with [`Row::deadline`].
     deadlines: BTreeSet<(Instant, GatewayId)>,
-    /// A case reads the sweep's visits, and the sweep itself counts them here.
-    #[cfg(test)]
-    sweep_visits: usize,
     /// The highest term the table was read under since this replica last
     /// led; `None` when the last read found the fence closed, and before
     /// the first.
@@ -211,6 +244,19 @@ struct Row {
     /// ends past their instants ([`Row::prune`]) sets it to the earliest
     /// end left. `None` only while the note holds no end.
     next_end: Option<Instant>,
+    /// The last answer the gateway's standing session gave to a pushed
+    /// policy spec: `None` from each `Welcome` until the first.
+    answered: Option<SpecAnswer>,
+    /// The generation of the last answer of that session that accepted,
+    /// and `0` from each `Welcome` until the first: a refusal moves
+    /// nothing. Behind the session's end it stays that session's.
+    accepted: u64,
+    /// What the latest session's `Hello` said: the protocol version the
+    /// session speaks, and the gateway's zone, empty where it stated none
+    /// or one over [`ZONE_MAX`] bytes. Zero and empty from a `Welcome`
+    /// until the session's word ([`SessionPlace::said`]).
+    protocol: u32,
+    zone: String,
     /// This row's entry in [`Table::deadlines`].
     deadline: Option<Instant>,
     /// The membership epoch at the note's last walk for rows that left
@@ -237,15 +283,6 @@ pub(crate) struct SessionPlace {
     gateway: GatewayId,
     session: u64,
     superseded: Arc<Replaced>,
-    /// A case arms this pause, and the place's own drop waits on it.
-    #[cfg(test)]
-    drop_pause: Option<Arc<DropPause>>,
-}
-
-#[cfg(test)]
-struct DropPause {
-    gone: std::sync::Barrier,
-    swept: std::sync::Barrier,
 }
 
 impl Row {
@@ -298,6 +335,12 @@ impl SessionPlace {
         self.superseded.told.load(Ordering::Acquire)
     }
 
+    /// The grace period of the table this seat stands in: the session's
+    /// `Welcome` tells it in whole milliseconds.
+    pub(crate) fn grace(&self) -> Duration {
+        self.gateways.grace()
+    }
+
     /// One kind's veto on `worker` set until `until`, or lifted, at `now`:
     /// the other kinds' ends stand, and the store shows the latest of them
     /// with the hold among them ([`hold_of`]).
@@ -312,6 +355,23 @@ impl SessionPlace {
             .veto(self.gateway, self.session, worker, kind, until, now)
     }
 
+    /// Keeps the gateway's answer to a pushed policy spec with its row,
+    /// while this session is the gateway's standing one, and says whether
+    /// the row's answer changed. A replaced session's answer is not kept,
+    /// and an answer the row holds already changes nothing.
+    pub(crate) fn answered(&self, answer: SpecAnswer) -> bool {
+        self.gateways.answer(self.gateway, self.session, answer)
+    }
+
+    /// Keeps what this session's `Hello` said with the gateway's row, while
+    /// this session is the gateway's standing one. That is the protocol
+    /// version it speaks and the zone it stated, empty where it stated
+    /// none. An operator's snapshot tells both.
+    pub(crate) fn said(&self, protocol: u32, zone: &str) {
+        self.gateways
+            .say(self.gateway, self.session, protocol, zone);
+    }
+
     /// The gateway's standing vetoes as its `Hello` lists them, whole: a
     /// veto the list omits is lifted. Returns how many ends are kept.
     pub(crate) fn restore(&self, vetoes: &[(WorkerId, i32, Instant)], now: Instant) -> usize {
@@ -322,14 +382,10 @@ impl SessionPlace {
 
 impl Drop for SessionPlace {
     fn drop(&mut self) {
-        // A no-op after `end`: the row's period started there.
+        // The session's end. It starts no period where a newer session
+        // stands, the period runs already, or the row was let go.
         self.gateways
             .gone(self.gateway, self.session, &self.superseded, Instant::now());
-        #[cfg(test)]
-        if let Some(pause) = &self.drop_pause {
-            pause.gone.wait();
-            pause.swept.wait();
-        }
     }
 }
 
@@ -490,6 +546,10 @@ impl Gateways {
             vetoes: FxHashMap::default(),
             held: 0,
             next_end: None,
+            answered: None,
+            accepted: 0,
+            protocol: 0,
+            zone: String::new(),
             deadline: None,
             left_at: None,
             ended: watch::channel(()).0,
@@ -504,6 +564,12 @@ impl Gateways {
         }
         row.session = session;
         row.gone = None;
+        // The new session is pushed the policy spec anew and answers for
+        // itself: nothing the session before it said stands.
+        row.answered = None;
+        row.accepted = 0;
+        row.protocol = 0;
+        row.zone.clear();
         row.superseded = Arc::new(Replaced::default());
         let superseded = Arc::clone(&row.superseded);
         let deadline = self.deadline(row, now);
@@ -513,18 +579,42 @@ impl Gateways {
             gateway,
             session,
             superseded,
-            #[cfg(test)]
-            drop_pause: None,
         })
     }
 
-    /// The gateway's presence at `now` for a decide stream's open: `None`
-    /// when it is not present. No decision asks: a stream's open and end do.
+    /// The gateway's presence at `now` for a decide stream: `None` when it
+    /// is not present. No decision asks: a stream does where it is placed
+    /// under a term, at its open or at a request's receipt.
     pub(crate) fn presence(&self, gateway: GatewayId, now: Instant) -> Option<Presence> {
         let mut table = self.table.lock();
         self.observe(&mut table, self.fence.leader_term(now), now);
         let row = table.rows.get(&gateway)?;
         (!self.over(row, now)).then(|| Presence(row.ended.subscribe()))
+    }
+
+    /// The subject of `gateway` where the table holds its row: the name an
+    /// operator's snapshot tells a lease's gateway by. The row is one whose
+    /// session stands or one inside its grace period. It is also one whose
+    /// period is over, until the sweep takes it. One hold of the table's
+    /// lock, for one row.
+    pub(crate) fn subject(&self, gateway: GatewayId) -> Option<String> {
+        let table = self.table.lock();
+        table.rows.get(&gateway).map(|row| row.subject.clone())
+    }
+
+    /// The earliest of `deadlines`, taken out of the set, where it is due
+    /// at `now`. `None`, and the set as it stood, where the earliest is
+    /// later or the set holds none.
+    fn pop_due(
+        deadlines: &mut BTreeSet<(Instant, GatewayId)>,
+        now: Instant,
+    ) -> Option<(Instant, GatewayId)> {
+        let (earliest, _) = *deadlines.first()?;
+        if earliest <= now {
+            deadlines.pop_first()
+        } else {
+            None
+        }
     }
 
     /// One pass of the sweep at `now`: every gateway whose period is over
@@ -536,18 +626,7 @@ impl Gateways {
             return 0;
         }
         let mut gone = Vec::new();
-        while table
-            .deadlines
-            .first()
-            .is_some_and(|(deadline, _)| *deadline <= now)
-        {
-            let Some((deadline, gateway)) = table.deadlines.pop_first() else {
-                break;
-            };
-            #[cfg(test)]
-            {
-                table.sweep_visits += 1;
-            }
+        while let Some((deadline, gateway)) = Self::pop_due(&mut table.deadlines, now) {
             let Some(row) = table.rows.get_mut(&gateway) else {
                 continue;
             };
@@ -570,7 +649,7 @@ impl Gateways {
 
     /// The sweep's task: a pass every tenth of the grace period until
     /// `stop`, on no stream's path. The leases' due ends ride it too
-    /// ([`LeasesStore::expire`]): a file of leases whose decider waits for
+    /// ([`MemoryStore::expire`]): a file of leases whose decider waits for
     /// a job issues nothing, so nothing else would end its due leases. So
     /// does the upkeep of the engine that decides under the store's
     /// standing document: that engine runs no task of its own.
@@ -588,7 +667,7 @@ impl Gateways {
                     // So do the leases past their dispatch deadline in
                     // a file whose decider waits for a job: one at work
                     // ends its own file's at its issues.
-                    drop(LeasesStore::expire(&*self.store, now));
+                    drop(self.store.expire(now));
                     // So does the upkeep of the standing document's engine,
                     // which that engine's own task runs in a gateway's
                     // process: a session key past its end leaves its
@@ -665,7 +744,7 @@ impl Gateways {
                         // the store is asked once an epoch, and a frame
                         // refused again under it asks nothing. The prune
                         // above walks the note only past its earliest end.
-                        let epoch = WorkersStore::epoch(&*self.store);
+                        let epoch = self.store.epoch();
                         if row.left_at != Some(epoch) {
                             row.left(&self.store, gateway, now);
                             row.left_at = Some(epoch);
@@ -713,6 +792,84 @@ impl Gateways {
         let deadline = self.deadline(row, now);
         Self::set_deadline(&mut table, gateway, deadline);
         vetoed
+    }
+
+    /// An answer of the session `session` of `gateway` to a pushed policy
+    /// spec, under the table's lock: kept with the row where that session
+    /// stands. Whether the row's answer changed: not where the session
+    /// does not stand, and not where the row held the same answer.
+    fn answer(&self, gateway: GatewayId, session: u64, answer: SpecAnswer) -> bool {
+        let mut table = self.table.lock();
+        let Some(row) = Self::standing(&mut table, gateway, session) else {
+            return false;
+        };
+        let changed = row.answered.as_ref() != Some(&answer);
+        if changed {
+            // A refusal moves nothing: the gateway runs what it last took.
+            if answer.accepted {
+                row.accepted = answer.generation;
+            }
+            row.answered = Some(answer);
+        }
+        changed
+    }
+
+    /// What the `Hello` of the session `session` of `gateway` said, under
+    /// the table's lock: kept with the row where that session stands. A
+    /// zone over [`ZONE_MAX`] bytes is kept as none.
+    fn say(&self, gateway: GatewayId, session: u64, protocol: u32, zone: &str) {
+        let mut table = self.table.lock();
+        let Some(row) = Self::standing(&mut table, gateway, session) else {
+            return;
+        };
+        row.protocol = protocol;
+        row.zone.clear();
+        if zone.len() <= ZONE_MAX {
+            row.zone.push_str(zone);
+        }
+    }
+
+    /// Every gateway the table holds at `now`, standing or inside its
+    /// grace period, as an operator's snapshot reads it. One hold of the
+    /// table's lock.
+    ///
+    /// The take's rule is applied first ([`Self::observe`]), as a `Hello`,
+    /// a decide stream's read and the sweep apply it. Behind a take, a gone
+    /// gateway's period starts at this read, once a term. A read that finds
+    /// the fence closed notes it, as a decide stream's read does.
+    ///
+    /// Then each row's plain fields are copied and nothing else: no order,
+    /// no row of the answer. A row whose period is over, the sweep not yet
+    /// passed, is not told.
+    pub(crate) fn seen(&self, now: Instant) -> Vec<Seen> {
+        let mut table = self.table.lock();
+        self.observe(&mut table, self.fence.leader_term(now), now);
+        let held = table.rows.iter().filter(|(_, row)| !self.over(row, now));
+        held.map(|(&gateway, row)| Seen {
+            gateway,
+            subject: row.subject.clone(),
+            accepted: row.accepted,
+            gone: row.gone,
+            protocol: row.protocol,
+            zone: row.zone.clone(),
+        })
+        .collect()
+    }
+
+    /// Each present gateway's last answer to a pushed policy spec, by its
+    /// subject and in the subjects' order: the gateways whose session
+    /// stands and gave one. A gateway that answered nothing has no place
+    /// in it, and neither has one whose last session ended. The table's
+    /// ceiling of rows bounds it.
+    pub(crate) fn answers(&self) -> Vec<(String, SpecAnswer)> {
+        let table = self.table.lock();
+        let standing = table.rows.values().filter(|row| row.gone.is_none());
+        let mut answers: Vec<(String, SpecAnswer)> = standing
+            .filter_map(|row| Some((row.subject.clone(), row.answered.clone()?)))
+            .collect();
+        drop(table);
+        answers.sort_unstable_by(|one, other| one.0.cmp(&other.0));
+        answers
     }
 
     /// A `Hello`'s list for the session `session` of `gateway`, under the
@@ -823,7 +980,9 @@ impl Gateways {
     /// The end of presences, under the table's lock: what the store holds
     /// for each gateway (its lease records and its vetoes) is let go
     /// through the store's one door for a gone gateway, in one write for
-    /// them all, then the rows go and their decide streams are told.
+    /// them all, then the rows go and their decide streams are told. Each
+    /// lease's stages hear its release there, as the stream rule's grace
+    /// ended it.
     fn end(&self, gone: Vec<(GatewayId, Row)>) {
         let gateways: Vec<GatewayId> = gone.iter().map(|(gateway, _)| *gateway).collect();
         let leases = self.store.drop_gateways(&gateways);

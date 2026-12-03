@@ -2,18 +2,21 @@
 //!
 //! A host applies its start's document through [`DocumentManager::apply`]. It
 //! can read the running document and status and check another document with a
-//! dry run. Without a spec store, an enforce and a rollback are refused. A host
-//! that runs a document and keeps no store for it checks another against the
-//! one it runs with [`dry_run_against`]. The calls run on the caller's thread.
+//! dry run. Without a spec store, an enforce, an audit and a rollback are
+//! refused. A host that runs a document and keeps no store for it checks
+//! another against the one it runs with [`dry_run_against`]. The calls run on
+//! the caller's thread.
 //!
 //! A host that starts from a file names the file's form with [`Format::of`]
 //! and reads the file's bytes with [`Format::read`]: the read every source's
 //! document passes, an apply's too.
 
 mod answers;
+pub(crate) mod audit;
 mod document_manager;
 pub(crate) mod reader;
-pub mod snapshot;
+#[cfg(feature = "controller")]
+pub(crate) mod snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod spec_store;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -28,6 +31,8 @@ pub use answers::{
     ApplyCounts, ApplyOutcome, Document, DryRun, EnforceOutcome, EnforceRefused, NeedsRow, NotHeld,
     OnFile, SpecRejected, Status,
 };
+#[cfg(feature = "follower")]
+pub(crate) use document_manager::pushed_against;
 #[cfg(feature = "controller")]
 pub(crate) use document_manager::{above, Checked, Entered, FollowerTurn, Held, Line};
 pub use document_manager::{dry_run_against, DocumentManager};

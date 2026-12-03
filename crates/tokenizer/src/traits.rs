@@ -10,6 +10,7 @@ use crate::{
         ChatTemplateContentFormat, ChatTemplateParams, ThinkingKeyName, ThinkingToggle,
     },
     decode_activity::note_prefix_mismatch,
+    python_chat::PythonChatRenderer,
 };
 
 /// Type alias for token IDs
@@ -52,6 +53,8 @@ pub enum MediaHandling {
     /// The template renders media as plain text. Preserve authored content order
     /// and skip media processing; the resulting prompt needs only text tokenization.
     TemplateText,
+    /// Accept text conversations only.
+    TextOnly,
 }
 
 /// Renderer behaviours the gateway mirrors when it prepares a request, so
@@ -444,6 +447,16 @@ pub trait Tokenizer: Encoder + Decoder {
         None
     }
 
+    /// The async renderer loaded from a registered checkpoint without a native or Jinja renderer.
+    fn python_chat_renderer(&self) -> Option<&PythonChatRenderer> {
+        None
+    }
+
+    /// Whether a registration could retry a failed attempt to start Python.
+    fn python_chat_startup_failed(&self) -> bool {
+        false
+    }
+
     /// Apply chat template to messages. Default returns an error for tokenizers without template support.
     fn apply_chat_template(
         &self,
@@ -516,6 +529,39 @@ pub trait Tokenizer: Encoder + Decoder {
     ) -> ChatTemplateContentFormat {
         let _ = has_tools;
         self.chat_template_content_format()
+    }
+
+    /// The places of the request messages whose media the prompt holds, in
+    /// the order the prompt holds them, for messages with these `roles`
+    /// rendered through the template of the request. The answer plays the
+    /// role rewrites of a renderer and the merge they end in, and no other
+    /// move: `None` when those leave the request order.
+    ///
+    /// `tools` is how many tools the request declares. `None`, a request
+    /// that declares none, renders through the template of a request
+    /// without tools. `Some(0)`, a declared list that holds no tool, renders
+    /// through the template of a request with tools (a declared list picks
+    /// it, as `has_tools` of
+    /// [`Self::chat_template_content_format_for_request`]), and a renderer
+    /// that hands its template the tools as one more message hands it none.
+    /// `Some` of a count above zero renders through that template with that
+    /// message, which the answer plays at its place.
+    ///
+    /// A renderer hands a template with no branch for a role that message as
+    /// a `system` message, and then merges the system messages into one at
+    /// the front when one stands behind the first place. The merged message
+    /// keeps the texts of its messages alone: where each message reaches the
+    /// template as one string, its media are written in that text and so
+    /// stand first, in the order of the merged texts; where the content
+    /// stays a parts list, the media of a merged message reach no prompt and
+    /// their places are left out. A renderer that moves messages another way
+    /// (one that writes a run of tool results in the order of their calls,
+    /// say) is not played: the answer keeps those messages in request order.
+    /// A caller that pairs the media of a request with the placeholders of
+    /// its prompt walks the messages by this answer.
+    fn rendered_message_order(&self, roles: &[&str], tools: Option<usize>) -> Option<Vec<usize>> {
+        let _ = (roles, tools);
+        None
     }
 
     /// Get the thinking toggle support for this template.

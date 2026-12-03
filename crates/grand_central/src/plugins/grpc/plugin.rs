@@ -36,9 +36,10 @@ use crate::{
     },
     plugins::shared::{
         config::{EventSet, Exposure, Failure, FrameBudget},
-        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Stage,
+        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Stage,
     },
     service::proto,
+    stages::registry::StageKind,
     tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
@@ -279,6 +280,10 @@ pub struct Plugin {
     /// One stream per deciding thread, by `thread_local`'s thread id (a
     /// thread that exited leaves its lane to the next thread with its id).
     lanes: ThreadLocal<Arc<Lane>>,
+    /// The stage bits the ack listed on the loading thread's stream: the
+    /// plugin's word on the stages it serves, kept for its life. A document
+    /// that names the plugin at a place of another stage is refused.
+    served: u32,
 }
 
 impl fmt::Debug for Plugin {
@@ -357,12 +362,15 @@ impl Plugin {
             observe_tx,
             observe_rx: Mutex::new((!spec.observes.is_empty()).then_some(observe_rx)),
         });
-        let plugin = Arc::new(Self {
+        let mut plugin = Self {
             inner,
             lanes: ThreadLocal::new(),
-        });
-        plugin.warm()?;
-        Ok(plugin)
+            served: 0,
+        };
+        // A load that hands a plugin back heard its ack: the wait reads the
+        // ack's stages where it reads the stream open.
+        plugin.served = plugin.open()?;
+        Ok(Arc::new(plugin))
     }
 
     fn lane(&self) -> &Arc<Lane> {
@@ -383,10 +391,16 @@ impl Plugin {
     /// and settles behind. A failed stream is asked for at once: the pause
     /// between two asks is the decisions' alone.
     pub fn warm(&self) -> Result<(), LoadError> {
+        self.open().map(|_stages| ())
+    }
+
+    /// [`Self::warm`], with the stage bits the ack listed on this thread's
+    /// stream.
+    fn open(&self) -> Result<u32, LoadError> {
         let lane = self.lane();
         lane.connect(&self.inner.runtime);
         match lane.wait_ready(Instant::now() + self.inner.peer.connect) {
-            Readiness::Ready => Ok(()),
+            Readiness::Ready(stages) => Ok(stages),
             Readiness::NotYet => Err(LoadError::Connect(
                 "the hello was not acked within the connect frame".to_owned(),
             )),
@@ -470,6 +484,34 @@ impl Plugin {
     /// set would forward the lifecycle.
     pub fn bind(self: &Arc<Self>) -> Arc<PluginBinding> {
         self.binder().bind()
+    }
+}
+
+/// The plugin as a stage catalog takes it: a document names it by the name
+/// its row gave it, and each engine build takes one binder of it.
+impl Loaded for Plugin {
+    type Bound = PluginBinding;
+
+    fn name(&self) -> &'static str {
+        Plugin::name(self)
+    }
+
+    fn observes(&self) -> EventSet {
+        Plugin::observes(self)
+    }
+
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<PluginBinding>> {
+        let binder = self.binder();
+        Box::new(move || binder.bind())
+    }
+
+    fn serves(&self, kind: StageKind) -> bool {
+        let bit = match kind {
+            StageKind::Filter => FILTER,
+            StageKind::Scorer => SCORE,
+            StageKind::Picker => PICK,
+        };
+        self.served & bit != 0
     }
 }
 
@@ -572,13 +614,14 @@ impl Open {
 #[derive(Default)]
 struct Opens([Open; 4]);
 
-/// One engine build's hold on a plugin. The engine hands every lifecycle
-/// event to the scorers and the picker of every profile, and a plugin bound
-/// to several profiles hears it once: the bound sets a build takes from its
-/// one binder share the build's observer, the first scorer or picker adapter
-/// made from any of them. A later build over the same connected plugin (a
-/// spec applied again) takes a binder of its own, so its adapters forward for
-/// it while the earlier build stands and once it is gone.
+/// One engine build's hold on a plugin. A lifecycle event the engine
+/// tells may reach several stages of a build, in more than one profile,
+/// and a plugin bound to several of them hears it once at most: the bound
+/// sets a build takes from its one binder share the build's observer, the
+/// first scorer or picker adapter made from any of them. A later build over
+/// the same connected plugin (a spec applied again) takes a binder of its
+/// own, so its adapters forward for it while the earlier build stands and
+/// once it is gone.
 #[derive(Debug)]
 pub struct Binder {
     plugin: Arc<Plugin>,
@@ -641,8 +684,9 @@ impl PluginBinding {
     }
 
     /// The first scorer or picker adapter made from any bound set of the
-    /// build forwards the lifecycle; the others do not, so an event reaches
-    /// the plugin once per build, whichever of its profiles bind the plugin.
+    /// binder forwards the lifecycle; the others do not, so an event reaches
+    /// the plugin once at most through them, whichever of its profiles bind
+    /// the plugin.
     pub(crate) fn take_observer(&self) -> bool {
         !self.observer_taken.swap(true, Ordering::Relaxed)
     }
@@ -1113,6 +1157,12 @@ impl DecisionScope for PluginBinding {
 
     fn close(&self) {
         PluginBinding::close(self);
+    }
+
+    /// The plugin's own frame, or the default one where its row states
+    /// none: what one decision waits for its answer at the longest.
+    fn frame_micros(&self) -> u32 {
+        self.plugin.inner.frame.frame_micros(u32::MAX)
     }
 }
 

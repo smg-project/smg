@@ -1,8 +1,9 @@
 //! Inkling2 native still-image preprocessing, without training-only virtual resizing.
 //!
 //! Features retain separate F32 divide/subtract/divide normalization; a
-//! bfloat16 or float16 wire narrows each level of it in the processor's own
-//! per-byte table, any other destination in the common wire conversion. Grid
+//! float wire whose dtype is known before preprocessing takes each level of
+//! it from the processor's own per-byte table (narrowed for bfloat16 and
+//! float16), any other destination in the common wire conversion. Grid
 //! cells are pixel-major RGB patches with two identical temporal slices; every
 //! cell produces one language-model token.
 
@@ -381,35 +382,48 @@ impl VisionPreProcessor for Inkling2ImageProcessor {
         )
     }
 
-    /// The two narrow float dtypes are written in one pass into a buffer of
-    /// the pool: a byte maps to the bytes of its level on the wire, so neither
-    /// the float tensor nor the pass that narrows it is made.
+    /// The float dtypes are written in one pass into a buffer of the pool: a
+    /// byte maps to the bytes of its level on the wire, so neither the float
+    /// tensor nor the pass that writes it out is made. A `float32` wire holds
+    /// the levels of the float tensor themselves, each as its four bytes.
+    /// `None` for a byte wire (the pipeline emits floats).
     fn preprocess_wire(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
-        let narrow: fn(f32) -> u16 = match dtype {
-            EncoderDtype::BFloat16 => f32_to_bf16_bits,
-            EncoderDtype::Float16 => f32_to_f16_bits,
-            EncoderDtype::Float32 | EncoderDtype::Uint8 => return None,
-        };
         // Mean and std in byte units: a byte's level is this norm's in both
-        // narrow dtypes, and not in float32.
+        // narrow dtypes, and not in float32, where the norm approximates the
+        // levels the wire holds.
         let norm = PixelNorm {
             scale: 1.0,
             offset: MEAN.map(|mean| mean * 255.0),
             divisor: STD.map(|std| std * 255.0),
             channel_block: 1,
         };
+        let take = |elements: usize| buffer_pool::take_empty(elements).map_err(refused);
+        let finish = |wire: Vec<u8>, total: usize| {
+            EncoderInput::wire(wire, dtype, vec![total, 2, 40, 40, 3], norm)
+                .map_err(TransformError::ShapeError)
+        };
+        let narrow: fn(f32) -> u16 = match dtype {
+            EncoderDtype::BFloat16 => f32_to_bf16_bits,
+            EncoderDtype::Float16 => f32_to_f16_bits,
+            EncoderDtype::Float32 => {
+                return Some(Self::batch(
+                    images,
+                    take,
+                    |raw, channel| Self::normalized(raw, channel).to_le_bytes(),
+                    finish,
+                ));
+            }
+            EncoderDtype::Uint8 => return None,
+        };
         Some(Self::batch(
             images,
-            |elements| buffer_pool::take_empty(elements).map_err(refused),
+            take,
             |raw, channel| narrow(Self::normalized(raw, channel)).to_le_bytes(),
-            |wire, total| {
-                EncoderInput::wire(wire, dtype, vec![total, 2, 40, 40, 3], norm)
-                    .map_err(TransformError::ShapeError)
-            },
+            finish,
         ))
     }
 
@@ -647,6 +661,9 @@ mod tests {
         wrong = config();
         wrong.patch_size.as_mut().expect("patch size").width = Some(20);
         assert!(Inkling2ImageProcessor::validate_config(&wrong).is_err());
+        wrong = config();
+        wrong.patch_size.as_mut().expect("patch size").height = Some(20);
+        assert!(Inkling2ImageProcessor::validate_config(&wrong).is_err());
     }
 
     /// The `image_processor` section of the released `processor_config.json`.
@@ -730,6 +747,69 @@ mod tests {
         assert!(processor.keeps_alpha());
     }
 
+    /// A generic field refuses both policies by being set at all, each field by itself.
+    #[test]
+    fn inkling2_rejects_each_generic_override_by_itself() {
+        type Set = fn(&mut PreProcessorConfig);
+        let overrides: [(&str, Set); 18] = [
+            ("do_pad", |c| c.do_pad = Some(false)),
+            ("do_resize", |c| c.do_resize = Some(false)),
+            ("do_center_crop", |c| c.do_center_crop = Some(false)),
+            ("resampling", |c| c.resampling = Some(0)),
+            ("crop_size", |c| c.crop_size = Some(HashMap::new())),
+            ("merge_size", |c| c.merge_size = Some(1)),
+            ("min_pixels", |c| c.min_pixels = Some(1)),
+            ("max_pixels", |c| c.max_pixels = Some(1)),
+            ("num_crops", |c| c.num_crops = Some(1)),
+            ("dynamic_hd", |c| c.dynamic_hd = Some(1)),
+            ("max_image_tiles", |c| c.max_image_tiles = Some(1)),
+            ("num_img_tokens", |c| c.num_img_tokens = Some(1)),
+            ("im_start_token", |c| c.im_start_token = Some(String::new())),
+            ("im_end_token", |c| c.im_end_token = Some(String::new())),
+            ("slice_start_token", |c| {
+                c.slice_start_token = Some(String::new());
+            }),
+            ("slice_end_token", |c| {
+                c.slice_end_token = Some(String::new());
+            }),
+            ("vision_start_token", |c| {
+                c.vision_start_token = Some(String::new());
+            }),
+            ("vision_end_token", |c| {
+                c.vision_end_token = Some(String::new());
+            }),
+        ];
+        let section = PreProcessorConfig::from_value(released_section()).expect("section");
+        for base in [config(), section] {
+            Inkling2ImageProcessor::validate_config(&base).expect("the base loads");
+            for (name, set) in overrides {
+                let mut changed = base.clone();
+                set(&mut changed);
+                assert!(
+                    Inkling2ImageProcessor::validate_config(&changed).is_err(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// The patch bound counts the whole batch: one patch above it is refused by that bound, in
+    /// one image and in two images that exceed it only together.
+    #[test]
+    fn inkling2_refuses_a_batch_above_the_patch_bound() {
+        let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
+        let strip = |patches: usize| {
+            DynamicImage::ImageRgb8(RgbImage::new((patches * PATCH_SIZE) as u32, 1))
+        };
+        let (above, half) = (strip(MAX_PATCHES + 1), strip(MAX_PATCHES / 2 + 1));
+        for batch in [vec![&above], vec![&half, &half]] {
+            let Err(TransformError::ShapeError(why)) = processor.preprocess(&batch) else {
+                panic!("a batch above the patch bound was not refused as a shape");
+            };
+            assert!(why.contains("allocation limit"), "{why}");
+        }
+    }
+
     #[test]
     fn inkling2_wire_is_the_float_tensor_written_in_both_narrow_dtypes() {
         let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
@@ -765,7 +845,40 @@ mod tests {
             );
         }
         assert!(processor
-            .preprocess_wire(&images, EncoderDtype::Float32)
+            .preprocess_wire(&images, EncoderDtype::Uint8)
             .is_none());
+    }
+
+    #[test]
+    fn inkling2_float32_wire_is_the_float_tensor_written_out() {
+        let processor = Inkling2ImageProcessor::from_preprocessor_config(&config()).unwrap();
+        // Both walks (RGB and RGBA), each image with padded cells.
+        let images = [&pixels(83, 121, false), &pixels(57, 80, true)];
+        let two_pass = processor.preprocess(&images).unwrap();
+        let wire = processor
+            .preprocess_wire(&images, EncoderDtype::Float32)
+            .unwrap()
+            .unwrap();
+        assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
+        assert_eq!(
+            integers(&wire, "vision_grid_thw"),
+            integers(&two_pass, "vision_grid_thw")
+        );
+        assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+        // A wire, so no float tensor was made on the way.
+        assert!(matches!(
+            wire.encoder_input,
+            EncoderInput::Wire {
+                dtype: EncoderDtype::Float32,
+                ..
+            }
+        ));
+        assert!(
+            wire.encoder_input
+                .into_bytes_as(EncoderDtype::Float32)
+                .unwrap()
+                == two_pass.encoder_input.write_as(EncoderDtype::Float32),
+            "float32: the wire differs from the float tensor's bytes"
+        );
     }
 }

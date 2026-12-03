@@ -26,15 +26,17 @@ profiles:
   cache_aware:
     filter: [healthy, not-overloaded, not-tried]
     score:
-      - warmup-slice: { weight: 8, secs: 0 }
+      - warmup-slice: { weight: 8, secs: 0, thin_ratio: 0 }
       - prefix-affinity:
           weight: 4
-          decay: 0.5
+          threshold: 0
+          temperature: 0.05
           accounting_ttl_ms: 200
           spill: { prefix_margin_tokens: 1024, uncached_credit: true }
       - kv-pressure: { spread: 0.3, ceiling: 0.9 }
       - least-load
-    pick: { best-with-temperature: { temperature: 0.05 } }
+    pick:
+      best: { sample: 16 }
 bindings:
   - match: { model: "*" }
     profile: cache_aware

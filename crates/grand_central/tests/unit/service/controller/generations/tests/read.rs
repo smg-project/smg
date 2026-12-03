@@ -68,9 +68,9 @@ fn the_read_answer_is_the_sources_bytes_beside_the_number_and_the_digest() {
 
     let older = generations.document(2).expect_err("no generation 2");
     assert_eq!(
-            older.to_string(),
-            "no document is held for generation 2: the spec source's document is generation 1, generation 1 stands, and the standing generation's document alone is retained"
-        );
+        older.to_string(),
+        "no document is held for generation 2: the spec source's document is generation 1, generation 1 stands, and the standing generation's document alone is retained"
+    );
 
     let mut preset = PolicySpec::preset("random").expect("a preset");
     preset.generation = 7;

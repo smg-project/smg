@@ -9,13 +9,11 @@
 //! - `policy_store_journal/member_write/<plain|journaled>/<n>`: one refresh
 //!   of a member's facts, the pool derived again;
 //! - `policy_store_journal/read/<events>`: one reader's copy of a batch of
-//!   status events out of the log, each with its row, the longest the log's
-//!   lock is held;
+//!   status events out of the log, each with the models its row serves, the
+//!   longest the log's lock is held;
 //! - `policy_store_journal/read/watched_at_head`: a watch's read at the
 //!   log's head: nothing to copy, the lock and the look at the log alone.
-//!   The log of the three read cells holds a full ring;
-//! - `policy_store_journal/cut/watched/<n>`: one cut of the rows: the copy
-//!   a writer of the rows waits for, and the sort after it.
+//!   The log of the three read cells holds a full ring.
 //!
 //! Every member is ready, in a store that leads a term as a serving
 //! controller's does. The journaled store's log retains 4,096 events.
@@ -38,11 +36,11 @@ use criterion::{
     criterion_group, criterion_main, measurement::WallTime, BenchmarkGroup, BenchmarkId, Criterion,
 };
 use smg_grand_central::{
-    engine::{Role, WorkerId},
+    engine::WorkerId,
     service::replication::Log,
     store::{
-        identity, LeasesStore, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts,
-        WorkerRow, WorkerStatus, WorkersStore,
+        identity, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts, WorkerRow,
+        WorkerStatus,
     },
 };
 
@@ -94,7 +92,7 @@ fn moved(store: &MemoryStore, epoch: u64, id: WorkerId, from: WorkerStatus, to: 
 
 /// The store stands at the epoch the bench counted: each write landed.
 fn landed(store: &MemoryStore, epoch: u64) {
-    assert_eq!(WorkersStore::epoch(store), epoch, "a write did not land");
+    assert_eq!(MemoryStore::epoch(store), epoch, "a write did not land");
 }
 
 /// One pool of `n` members, each ready and published, in a store with no
@@ -122,14 +120,13 @@ fn pool_on(n: usize, log: Option<Log>) -> Pool {
     // The store leads: its writes are journaled under its term.
     store.set_term(1);
     let now = Instant::now();
-    let mut epoch = WorkersStore::epoch(&store);
+    let mut epoch = MemoryStore::epoch(&store);
     let ids: Vec<WorkerId> = (0..n)
         .map(|index| {
             let row = row_of(facts(index, 0), WorkerStatus::Pending, 1, now);
             let id = row.id;
             let registered = MembershipChange::Registered { id };
             store.follow(Position::default(), epoch + 1, registered, Some(row));
-            store.publish_now();
             epoch += 2;
             moved(
                 &store,
@@ -142,7 +139,7 @@ fn pool_on(n: usize, log: Option<Log>) -> Pool {
         })
         .collect();
     landed(&store, epoch);
-    filled::filled(&store, MODEL, Role::Single, n);
+    filled::filled(&ids, MODEL);
     Pool { store, log, ids }
 }
 
@@ -171,7 +168,7 @@ fn status_write(c: &mut Criterion) {
 fn flips(group: &mut BenchmarkGroup<'_, WallTime>, kind: &str, n: usize, pool: &Pool) {
     let id = pool.ids[n / 2];
     let (mut from, mut to) = (WorkerStatus::Ready, WorkerStatus::NotReady);
-    let mut epoch = WorkersStore::epoch(&pool.store);
+    let mut epoch = MemoryStore::epoch(&pool.store);
     group.bench_with_input(BenchmarkId::new(kind, n), &n, |b, _| {
         b.iter(|| {
             epoch += 1;
@@ -191,7 +188,7 @@ fn member_write(c: &mut Criterion) {
             let id = pool.ids[n / 2];
             let now = Instant::now();
             let mut turn = 0i32;
-            let mut epoch = WorkersStore::epoch(&pool.store);
+            let mut epoch = MemoryStore::epoch(&pool.store);
             let mut revision = 1;
             group.bench_with_input(BenchmarkId::new(kind, n), &n, |b, _| {
                 b.iter(|| {
@@ -203,7 +200,6 @@ fn member_write(c: &mut Criterion) {
                     let refreshed = MembershipChange::Relabelled { id };
                     let store = &pool.store;
                     store.follow(Position::default(), epoch, refreshed, Some(black_box(row)));
-                    store.publish_now();
                 });
             });
             landed(&pool.store, epoch);
@@ -219,7 +215,7 @@ fn read(c: &mut Criterion) {
     // The ring full and written half over again, as a controller
     // that ran a while holds it: the ring's buffer is wrapped at its
     // middle, and a reader's search of it is the search of a full ring.
-    let mut epoch = WorkersStore::epoch(&pool.store);
+    let mut epoch = MemoryStore::epoch(&pool.store);
     for turn in 0..WATCHED + WATCHED / 2 {
         let (from, to) = if turn % 2 == 0 {
             (WorkerStatus::Ready, WorkerStatus::NotReady)
@@ -261,16 +257,5 @@ fn read(c: &mut Criterion) {
     group.finish();
 }
 
-fn cut(c: &mut Criterion) {
-    let mut group = c.benchmark_group("policy_store_journal/cut");
-    for n in SIZES {
-        let pool = pool_of(n, true);
-        group.bench_with_input(BenchmarkId::new("watched", n), &n, |b, _| {
-            b.iter(|| black_box(pool.store.checkpoint()));
-        });
-    }
-    group.finish();
-}
-
-criterion_group!(benches, status_write, member_write, read, cut);
+criterion_group!(benches, status_write, member_write, read);
 criterion_main!(benches);

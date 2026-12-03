@@ -38,7 +38,12 @@ fn a_target_names_the_records_it_is_made_of() {
 
     let mut targets = Targets::new();
     targets.push(Target::of(&decode));
-    targets.pair_under(&Target::of(&prefill), SessionVerdict::None, Placing::Stages);
+    targets.pair_under(
+        &Target::of(&prefill),
+        SessionVerdict::None,
+        Placing::Stages,
+        false,
+    );
     assert_eq!(targets.first(), Some(&pair));
 }
 
@@ -279,6 +284,13 @@ fn an_entry_is_stated_by_its_larger_reading_of_the_requests_blocks() {
     let halved = stated(17_500, 50_000, OverlapSource::Tree);
     assert_eq!(in_tree(70_000, 200_000), halved);
     assert_eq!(in_tree(0, 100), stated(0, 100, OverlapSource::None));
+    // A lent placement map's head is stated in tokens of the request's
+    // ids, and halved as blocks are. A head of nothing states nothing at
+    // all, where a tree's miss states zero of the request.
+    assert_eq!(Overlap::in_map(48, 64), stated(48, 64, OverlapSource::Map));
+    let halved = stated(512, 50_000, OverlapSource::Map);
+    assert_eq!(Overlap::in_map(2_048, 200_000), halved);
+    assert_eq!(Overlap::in_map(0, 64), Overlap::NONE);
 }
 
 /// The word of who placed a pick costs the pick no byte: it sits in the
@@ -379,9 +391,13 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
                 Placing::Stages => {}
                 Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
                 Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
+                #[cfg(feature = "in-process")]
+                Placing::StagesBooked | Placing::RuleBooked => {
+                    panic!("no decision's list bears a booked word")
+                }
             }
             pick.targets
-                .pair_under(&target(2), SessionVerdict::None, prefill);
+                .pair_under(&target(2), SessionVerdict::None, prefill, false);
             let pairs: Vec<Pair> = pick.targets.iter().filter_map(|t| t.pair).collect();
             assert_eq!(pairs.len(), 2);
             assert!(pairs.iter().all(|pair| pair.decode_placing == in_pair));
@@ -397,7 +413,7 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
             again.targets.by_rule(RulePlaced::Untold);
             again
                 .targets
-                .pair_under(&target(2), SessionVerdict::None, Placing::Stages);
+                .pair_under(&target(2), SessionVerdict::None, Placing::Stages, false);
             assert_eq!(again.placed_by(), PlacedBy::Stages);
             again.targets.placed_as(&pick.targets);
             assert_eq!((again.placed_by(), again.untold()), prefill_word);
@@ -423,7 +439,7 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
             found.targets.by_rule(RulePlaced::Untold);
             found
                 .targets
-                .pair_under(&target(2), SessionVerdict::None, prefill);
+                .pair_under(&target(2), SessionVerdict::None, prefill, false);
             let held = Pair {
                 decode_id: WorkerId(4),
                 ..pairs[1]
@@ -447,6 +463,73 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
         (other.placed_by(), other.untold()),
         (PlacedBy::Stages, false)
     );
+}
+
+/// One bit of a pair's decode byte says that the binding's canary decided
+/// the pair, beside each of the three words. The word's two readers read
+/// the byte less the bit: each word reads as it does of a pair under no
+/// canary. The whole byte of such a pair equals none of the three
+/// constants. A decode asked again that keeps the word of the pair it is
+/// held by keeps its own bit, the answer of the canary at its own
+/// decision, whatever the held pair said.
+#[test]
+fn a_pairs_decode_byte_says_its_canary_beside_each_word() {
+    assert_eq!(size_of::<DecodePlacing>(), 1);
+    assert!(!Pair::default().decode_placing.under_canary());
+    // One decode's pair as a decision under `canary` makes it, its decode
+    // side placed as `decode` says.
+    let made = |decode: Placing, canary: bool| {
+        let decoded = Target {
+            position: 0,
+            id: WorkerId(1),
+            dp_rank: 0,
+            pair: None,
+        };
+        let mut pick = Pick::default();
+        pick.targets.push(decoded);
+        match decode {
+            Placing::Stages => {}
+            Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
+            Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
+            #[cfg(feature = "in-process")]
+            Placing::StagesBooked | Placing::RuleBooked => {
+                panic!("no decision's list bears a booked word")
+            }
+        }
+        let (prefill, verdict) = (Target::default(), SessionVerdict::None);
+        pick.targets
+            .pair_under(&prefill, verdict, Placing::Stages, canary);
+        pick
+    };
+    let pair_of = |pick: &Pick| pick.targets.first().and_then(|first| first.pair);
+    let byte = |pick: &Pick| pair_of(pick).expect("a pair").decode_placing;
+    let words = [
+        (Placing::Stages, DecodePlacing::STAGES),
+        (Placing::Rule, DecodePlacing::RULE),
+        (Placing::RuleUntold, DecodePlacing::RULE_UNTOLD),
+    ];
+    for (decode, word) in words {
+        let (plain, taken) = (made(decode, false), made(decode, true));
+        assert_eq!(byte(&plain), word);
+        let said = [&plain, &taken].map(|pick| byte(pick).under_canary());
+        assert_eq!(said, [false, true], "{word:?}");
+        let taken = byte(&taken);
+        let read = (taken.placed_by(), taken.untold());
+        assert_eq!(read, (word.placed_by(), word.untold()), "{word:?}");
+        assert_eq!(made(decode, true).decode_untold(), word.untold());
+        assert!(words.iter().all(|(_, whole)| taken != *whole), "{word:?}");
+        // A decode asked again names the decode it is held by: it keeps
+        // the held pair's word, and the bit of its own decision.
+        for (held, own) in [(false, true), (true, false), (true, true)] {
+            let held_by = pair_of(&made(decode, held)).expect("a pair");
+            let mut again = made(Placing::RuleUntold, own);
+            again.targets.decode_placed_as(&held_by);
+            let kept = byte(&again);
+            let read = (kept.placed_by(), kept.untold());
+            assert_eq!(read, (word.placed_by(), word.untold()), "{word:?}");
+            assert_eq!(kept.under_canary(), own, "{word:?}, held {held}");
+        }
+    }
 }
 
 /// The decode side's verdict costs a pair no byte: it sits in one the
@@ -646,6 +729,7 @@ fn a_decodes_targets_turn_into_a_pairs_where_they_stand() {
         &prefill,
         SessionVerdict::Claimed(decode(0).id),
         Placing::Stages,
+        false,
     );
     assert_eq!(turned, pushed);
     // The first pair reads its side's whole verdict back with its decode.
@@ -669,13 +753,13 @@ fn a_decodes_targets_turn_into_a_pairs_where_they_stand() {
     ] {
         let mut list = Targets::new();
         list.push(decode(0));
-        list.pair_under(&prefill, verdict, Placing::Stages);
+        list.pair_under(&prefill, verdict, Placing::Stages, false);
         let pair = list.as_slice()[0].pair.expect("a pair");
         assert_eq!(pair.decode_verdict.on(pair.decode_id), verdict);
     }
     // An empty list stays empty.
     let mut none = Targets::new();
-    none.pair_under(&prefill, SessionVerdict::None, Placing::Stages);
+    none.pair_under(&prefill, SessionVerdict::None, Placing::Stages, false);
     assert_eq!(none, Targets::new());
 }
 
@@ -702,4 +786,249 @@ fn survivors_hold_a_count_or_none_in_one_word() {
         ..counted
     };
     assert!(drew.drew_first());
+}
+
+/// The one bare word `text` is in quotes, as a stage is named: lower-case
+/// letters, digits and hyphens behind a letter.
+fn bare_word(text: &str) -> Option<&str> {
+    let word = text.strip_prefix('"')?.strip_suffix('"')?;
+    let plain = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-';
+    (word.starts_with(|ch: char| ch.is_ascii_lowercase()) && word.chars().all(plain))
+        .then_some(word)
+}
+
+/// The arguments of the call whose opening bracket ends `lines[at][..open]`,
+/// read to the bracket that closes it, on that line or on lines below: each
+/// argument between two commas of the call's own, trimmed.
+fn arguments(lines: &[&str], at: usize, open: usize) -> Vec<String> {
+    let mut found = vec![String::new()];
+    let mut depth = 1_usize;
+    let mut rest = &lines[at][open..];
+    let mut below = at + 1;
+    loop {
+        for ch in rest.chars() {
+            match ch {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return found.iter().map(|one| one.trim().to_owned()).collect();
+            }
+            if ch == ',' && depth == 1 {
+                found.push(String::new());
+            } else if let Some(last) = found.last_mut() {
+                last.push(ch);
+            }
+        }
+        let Some(next) = lines.get(below) else {
+            return Vec::new();
+        };
+        rest = next;
+        below += 1;
+    }
+}
+
+/// The bare words a source file spells where a name of the engine's own
+/// would stand, outside their list ([`KEPT`]), each with its place. `file`
+/// is the file's path under `src`. Two things are read, and a line comment
+/// is not: a `&str` constant of one bare word, and a bare word where a
+/// refusal takes its name. Those places are a shed's `emptied_by` field, an
+/// argument of a call that makes a refusal (`shed`, `turned_away`,
+/// `declined`, `gap`, `Emptied`), and under `engine` a name handed on as
+/// `Some(..)` or `unwrap_or(..)`.
+fn own_names_spelled(file: &str, text: &str) -> Vec<String> {
+    const MAKERS: [&str; 5] = ["shed(", "turned_away(", "declined(", "gap(", "Emptied("];
+    const HANDED_ON: [&str; 2] = ["Some(", "unwrap_or("];
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default().trim())
+        .collect();
+    let mut faults = Vec::new();
+    for (at, line) in lines.iter().enumerate() {
+        let place = format!("src/{file}:{}", at + 1);
+        let constant = line
+            .split_once(": &str = ")
+            .or_else(|| line.split_once(": &'static str = "))
+            .filter(|(declared, _)| declared.contains("const "));
+        if let Some((declared, value)) = constant {
+            if let Some(word) = bare_word(value.trim_end_matches(';')) {
+                let name = declared.rsplit(' ').next().unwrap_or_default();
+                faults.push(format!("{place}: the constant {name} spells {word:?}"));
+            }
+        }
+        if let Some((_, value)) = line.split_once("emptied_by: ") {
+            if let Some(word) = bare_word(value.trim_end_matches(',')) {
+                faults.push(format!("{place}: a shed's `emptied_by` spells {word:?}"));
+            }
+        }
+        let handed_on = HANDED_ON.iter().filter(|_| file.starts_with("engine/"));
+        for maker in MAKERS.iter().chain(handed_on) {
+            for (found, _) in line.match_indices(maker) {
+                // A longer name that ends so is another function.
+                let own = !line[..found].ends_with(|ch: char| ch.is_alphanumeric() || ch == '_');
+                for argument in arguments(&lines, at, found + maker.len()) {
+                    if let Some(word) = bare_word(&argument).filter(|_| own) {
+                        faults.push(format!("{place}: `{maker}..)` spells {word:?}"));
+                    }
+                }
+            }
+        }
+    }
+    faults
+}
+
+/// Every `.rs` file under `dir`, as its path under `src` with `/` between
+/// its parts and its text, in the order of the paths.
+fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("{}: {error}", dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            read_sources(src, &path, out);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let under = path.strip_prefix(src).expect("a file under src");
+            out.push((under.to_string_lossy().replace('\\', "/"), text));
+        }
+    }
+}
+
+/// At the places the guard reads ([`own_names_spelled`]), the engine's own
+/// refusal names are spelled in one place, the list of the decision's
+/// module ([`KEPT`]): the validator refuses a document that names a host's
+/// stage under one. No other file under `src/engine` or `src/service`
+/// spells such a name there: a refusal reads a constant of the list or a
+/// stage's own name. A new word written at one of those places then enters
+/// by the list. No other file of the two folders declares a constant of
+/// one bare word but eight, none a name of the engine's own: the names of
+/// the stock filter `has-capacity`, of the stock pickers `round-robin`,
+/// `manual`, `best` and `passthrough` and of the stock scorers
+/// `consistent-hash` and `bucket`, which the stock table holds, and a
+/// header's name.
+#[test]
+fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
+    // Each by its file and what the guard says of it behind the line.
+    const OTHER_WORDS: [(&str, &str); 8] = [
+        (
+            "src/engine/framework.rs:",
+            ": the constant TURNS_ITS_SET spells \"round-robin\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant PICKS_IN_ORDER spells \"passthrough\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant PLACES_BY_ITS_RULE spells \"manual\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant SCORES_BY_NO_COUNT spells \"consistent-hash\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant SCORES_BY_ITS_BOOK spells \"bucket\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant PICKS_THE_BEST_SCORE spells \"best\"",
+        ),
+        (
+            "src/engine/in_process/pair/mod.rs:",
+            ": the constant HAS_CAPACITY spells \"has-capacity\"",
+        ),
+        (
+            "src/service/protocol.rs:",
+            ": the constant PRINCIPAL_ENTRY spells \"x-smg-principal\"",
+        ),
+    ];
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    read_sources(&src, &src.join("engine"), &mut files);
+    read_sources(&src, &src.join("service"), &mut files);
+    assert!(files.len() > 60, "the walk read {} files", files.len());
+    let mut faults = Vec::new();
+    for (file, text) in &files {
+        if file != "engine/decision.rs" {
+            faults.extend(own_names_spelled(file, text));
+        }
+    }
+    faults.retain(|fault| {
+        !OTHER_WORDS
+            .iter()
+            .any(|(file, said)| fault.starts_with(file) && fault.ends_with(said))
+    });
+    assert!(
+        faults.is_empty(),
+        "{}\nA name the engine refuses under goes in `KEPT` (src/engine/decision.rs); \
+         a word that is no refusal goes in `OTHER_WORDS` above.",
+        faults.join("\n")
+    );
+    // The list's own file spells each of its names once, as a constant.
+    let list = std::fs::read_to_string(src.join("engine/decision.rs")).expect("the list's file");
+    let spelled = own_names_spelled("engine/decision.rs", &list);
+    for name in KEPT {
+        let ends = format!(" spells {name:?}");
+        let times = spelled
+            .iter()
+            .filter(|fault| fault.ends_with(&ends))
+            .count();
+        assert_eq!(times, 1, "{name}: {spelled:?}");
+    }
+    assert_eq!(spelled.len(), KEPT.len(), "{spelled:?}");
+}
+
+/// The guard reads a name at each place it reads for one, over the lines
+/// the format step wraps a call into, and reads no line comment, no longer
+/// function's name and no word that is not a stage's shape.
+#[test]
+fn the_guard_reads_a_name_where_a_refusal_takes_one() {
+    let spelled = "\
+const WORD: &str = \"new-word\";
+pub(crate) const OTHER: &'static str = \"other\";
+    return shed(ShedReason::NoEndpoints, \"partners\", trace);
+        emptied_by: \"budget\",
+    turned_away(
+        ShedReason::PolicyDeclined,
+        \"binding\",
+        unbound,
+    )
+    return Some(\"none\");
+    .unwrap_or(\"none\")
+    Taken::Emptied(\"wires\")
+";
+    assert_eq!(
+        own_names_spelled("engine/made_up.rs", spelled),
+        [
+            "src/engine/made_up.rs:1: the constant WORD spells \"new-word\"",
+            "src/engine/made_up.rs:2: the constant OTHER spells \"other\"",
+            "src/engine/made_up.rs:3: `shed(..)` spells \"partners\"",
+            "src/engine/made_up.rs:4: a shed's `emptied_by` spells \"budget\"",
+            "src/engine/made_up.rs:5: `turned_away(..)` spells \"binding\"",
+            "src/engine/made_up.rs:10: `Some(..)` spells \"none\"",
+            "src/engine/made_up.rs:11: `unwrap_or(..)` spells \"none\"",
+            "src/engine/made_up.rs:12: `Emptied(..)` spells \"wires\"",
+        ]
+    );
+    // A name handed on is read under `engine` alone.
+    assert_eq!(
+        own_names_spelled("service/made_up.rs", "    .unwrap_or(\"none\")\n"),
+        [""; 0]
+    );
+    let clean = "\
+// return shed(ShedReason::NoEndpoints, \"partners\", trace);
+    return shed(ShedReason::NoEndpoints, PARTNERS, trace); // \"partners\"
+    return shed(reason_of(stage), stage, trace);
+    watershed(\"partners\");
+    emptied_by: TARGET_WORKER,
+    const TOTAL: &str = \"smg_policy_faults_total\";
+    return Some(\"Mixed-Case\");
+    let stage = filter(profile, facts).unwrap_or(NO_STAGE);
+";
+    assert_eq!(own_names_spelled("engine/made_up.rs", clean), [""; 0]);
 }

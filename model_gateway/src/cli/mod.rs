@@ -151,9 +151,11 @@ enum Commands {
 // launcher's `RouterArgs`: --cache-match-threshold (--cache-threshold),
 // --spill-abs-threshold (--balance-abs-threshold), --spill-rel-threshold
 // (--balance-rel-threshold), --sticky-key-idle-secs (--max-idle-secs),
-// --sticky-sessions (--routing-key-override) and --worker-auto-recovery
-// (--remove-unhealthy-workers); the hidden ones: --model (--model-path),
-// --runtime (--backend), and `start` for the `launch` subcommand.
+// --sticky-sessions (--routing-key-override), --worker-auto-recovery
+// (--remove-unhealthy-workers) and --policy-controller (--grand-central;
+// --policy-controller is the switch's name before #8451); the hidden ones:
+// --model (--model-path), --runtime (--backend), and `start` for the
+// `launch` subcommand.
 // Keep clap's generated construction functions on sibling stack frames. In
 // debug builds, deriving all flags together exceeds a 2 MiB thread stack.
 // Add flags to their responsibility's group so construction stays bounded;
@@ -536,11 +538,13 @@ struct RoutingArgs {
     eviction_interval: u64,
 
     /// Maximum total size of each model's approximation tree for cache-aware
-    /// routing, shared across all workers: for requests routed by text the
-    /// chars of its texts plus 1024 for each node a worker stands on, for
-    /// requests routed by token ids (gRPC, and HTTP requests that carry
-    /// them) tokens; each eviction cycle trims every tree back toward this
-    /// bound, and writes take a tree past it until the next cycle
+    /// routing, summed over all workers: for requests routed by text the
+    /// chars of the nodes each worker stands on plus 1024 for each such
+    /// node, for requests routed by token ids (gRPC, and HTTP requests that
+    /// carry them) the tokens each worker holds, so a prefix that several
+    /// workers hold counts once for each of them; each eviction cycle trims
+    /// every tree back toward this bound, and writes take a tree past it
+    /// until the next cycle
     #[arg(long, default_value_t = 67108864, help_heading = "Routing Policy")]
     max_tree_size: usize,
 
@@ -643,9 +647,11 @@ struct RoutingArgs {
     /// transfer protocol. `lenient` refuses only a known difference in
     /// runtime, transport or KV layout (unknown components and engine
     /// versions pair with anything); `strict` also refuses unknown
-    /// components and version differences; `off` compares nothing of it.
-    /// On the gRPC wire two known runtimes never pair, in any mode: its
-    /// requests are in the runtime's own message type.
+    /// components and version differences; `off` compares nothing of it,
+    /// except prepared-input (`sglang_prepared_key`) compatibility so managed
+    /// and unmanaged workers never mix. On the gRPC wire two known runtimes
+    /// never pair, in any mode: its requests are in the runtime's own message
+    /// type.
     #[arg(
         long,
         value_parser = ["off", "lenient", "strict"],
@@ -724,21 +730,50 @@ struct RoutingArgs {
 
     /// Choose off for the classic routing policies or on for Grand
     /// Central. With on, the routing flags keep their meaning through a
-    /// policy document
+    /// policy document. Under a provider backend alone (such as --backend
+    /// openai, without --enable-igw) the gateway places by no routing
+    /// policy: on without a policy document moves nothing there, and the
+    /// start says so once
     #[arg(
         long,
+        visible_alias = "policy-controller",
         value_parser = ["on", "off"],
         default_value = "off",
         help_heading = "Routing Policy"
     )]
     grand_central: String,
 
+    /// Put this gateway under a Grand Central controller: the address of
+    /// the controller's gateway listener. The controller supplies the
+    /// workers. The gateway follows its worker list, and registers,
+    /// discovers and health-checks no worker of its own and polls no load.
+    /// The controller decides a request's worker on the routes that ask it
+    /// (crates/grand_central/docs/service.md lists them). The gateway's own
+    /// engine places every other request over that list. On those routes it
+    /// also decides a request when it has no session with the controller, no
+    /// answer in time or no target it can send to. Needs --grand-central on
+    /// and Linux or macOS, and is refused beside worker URLs, a discovery
+    /// provider or a mesh
+    #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
+    grand_central_address: Option<String>,
+
+    /// Dial that controller under TLS: the PEM file of the root that proves
+    /// the controller's certificate. The gateway trusts that root alone for
+    /// the dial, holds the certificate to the address's host, and presents
+    /// no certificate of its own. With no file the dial is plain. A file
+    /// that cannot be read, that holds a block that does not decode, or
+    /// that holds no certificate, refuses the start.
+    /// Needs --grand-central-address
+    #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
+    grand_central_ca_cert_path: Option<String>,
+
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
-    /// setting, the overload switch and shed flag and the warm-up and pairing
-    /// settings are each refused beside it by name. The two overload
-    /// thresholds stand beside it: the gateway builds its workers with them,
-    /// unless the document switches its overload block off.
+    /// setting, the overload switch and shed flag, the warm-up and pairing
+    /// settings, --routing-key-override, --grouped-dp-sticky and
+    /// --dp-minimum-tokens-scheduler are each refused beside it by name. The
+    /// two overload thresholds stand beside it: the gateway builds its workers
+    /// with them, unless the document switches its overload block off.
     /// A file named `.json` is read as JSON, any other name as YAML
     #[arg(
         long,
@@ -904,9 +939,14 @@ struct WorkerArgs {
     // ==================== Multimodal ====================
     /// Multimodal tensor transport mode: `inline` (default), `shm` (same-host
     /// /dev/shm), `auto` (shm only when the worker shares /dev/shm), or `rdma`
-    /// (the NIXL lane; needs the `mm-rdma` build and falls back to inline
-    /// where the lane is unavailable). A per-worker
-    /// `WorkerSpec.multimodal_tensor_transport` overrides this.
+    /// (the NIXL lane; needs the `mm-rdma` build and `--rdma-listen-ip`, and
+    /// falls back to inline where the lane is unavailable). A per-worker
+    /// `WorkerSpec.multimodal_tensor_transport` overrides this, but only the
+    /// router-level settings turn the lane on (`rdma` here, or the legacy
+    /// `--mm-pixel-rdma`): `rdma` per worker alone does not, and while the
+    /// lane is on, the gateway tries it first for each encoder input of a
+    /// TokenSpeed gRPC worker that did not go to shared memory, under a
+    /// per-worker `inline` too.
     #[arg(long, value_parser = parse_transport_mode, help_heading = "Multimodal")]
     multimodal_tensor_transport: Option<TransportMode>,
 
@@ -936,8 +976,11 @@ struct WorkerArgs {
     /// else router), `router` (always the gateway), `worker` (the engine,
     /// except that a request whose items carry per-item hints
     /// (max_long_side_pixel, fps) is preprocessed by the gateway, which
-    /// applies them; models without worker expansion are rejected). Falls
-    /// back to `SMG_MM_PROCESSING`, then `auto`.
+    /// applies them, unless every media-processing worker of the model
+    /// applies them itself (mm_item_hints) and the request sets no image
+    /// detail, carries no audio and is not pinned to SGLang (a LoRA adapter,
+    /// scoring); models without worker expansion are rejected). Falls back to
+    /// `SMG_MM_PROCESSING`, then `auto`.
     #[arg(long, value_parser = parse_mm_processing, help_heading = "Multimodal")]
     mm_processing: Option<MmProcessingMode>,
 
@@ -1092,7 +1135,11 @@ struct DiscoveryArgs {
     /// including workers registered by Kubernetes service discovery.
     /// Matching is case-sensitive. A vendor-named alias (kimi-*, minimax-*,
     /// ...) also gives the served model that vendor's contract profile under
-    /// both names.
+    /// both names. An alias that is the name of a checkpoint Symphony lists
+    /// gives the served model that checkpoint's table, where the served name
+    /// is not listed, the legacy parsers detect no parser by it and no
+    /// parser name is set for the model; of several such aliases the first
+    /// in sorted order gives its table.
     #[arg(long = "model-alias", action = ArgAction::Append, value_parser = parse_model_alias, help_heading = "Service Discovery (Kubernetes)")]
     model_alias: Vec<String>,
 
@@ -1208,6 +1255,15 @@ struct ServingArgs {
     #[arg(long, value_delimiter = ',', value_parser = parse_access_log_field, help_heading = "Logging")]
     access_log_fields: Vec<AccessLogField>,
 
+    /// Send the response headers that describe how a request was served:
+    /// the worker it went to (x-smg-routed-worker-id) and the parser that
+    /// read the answer (x-smg-parser). Off by default: the worker's header is
+    /// its address, which a client outside the deployment should not see. The
+    /// access log records the worker either way under
+    /// --access-log-fields worker
+    #[arg(long, default_value_t = false, help_heading = "Logging")]
+    debug_headers: bool,
+
     // ==================== Prometheus Metrics ====================
     /// Port to expose Prometheus metrics (at least 1). Each listener (--port,
     /// --prometheus-port, --health-check-port, --mesh-port) needs its own
@@ -1224,6 +1280,13 @@ struct ServingArgs {
     /// Custom buckets for Prometheus duration metrics
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
+
+    /// Report worker-reported token usage by authenticated tenant on regular
+    /// HTTP workers (`smg_tenant_tokens_total` and
+    /// `smg_tenant_token_usage_outcomes_total`). Only configured
+    /// `tenant_api_keys` tenants are labelled.
+    #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]
+    tenant_token_metrics_enabled: bool,
 
     // ==================== Profiling ====================
     /// Directory where `POST /heap_profile` (an admin route) writes a jemalloc
@@ -1294,10 +1357,11 @@ struct ServingArgs {
     /// below the backend HTTP server's keep-alive timeout (vLLM and SGLang
     /// default to 5), or reused connections the server already closed fail
     /// non-idempotent sends. 0 keeps idle connections forever. While a
-    /// nonzero value is below --load-monitor-interval, an idle HTTP worker is
-    /// connected anew for every load poll; where the server's keep-alive can
-    /// be raised above that interval, a value between the two keeps the
-    /// connection.
+    /// nonzero value is below the interval the load monitor polls a worker
+    /// at (the router's, unless a worker of its group sets its own), an idle
+    /// HTTP worker is connected anew for every load poll; where the server's
+    /// keep-alive can be raised above that interval, a value between the two
+    /// keeps the connection.
     #[arg(long, default_value_t = 3, help_heading = "Request Handling")]
     upstream_pool_idle_timeout_secs: u64,
 
@@ -1329,7 +1393,8 @@ struct ServingArgs {
     /// validation defers to the worker, and the provider profile's request
     /// normalization (which the buffered path applies) is skipped. This also
     /// bounds the transcription audio held for one resend after a pre-response
-    /// connection failure; 0 disables both kinds of buffering.
+    /// connection failure and for the retries that take a failed transcription
+    /// to another worker; 0 disables both kinds of buffering.
     #[arg(long, default_value_t = 1_048_576, help_heading = "Request Handling")]
     max_buffered_request_bytes: u64,
 
@@ -1593,6 +1658,10 @@ struct ModelArgs {
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
 
+    /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
+    #[arg(long, help_heading = "Tokenizer")]
+    trust_remote_code: bool,
+
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
     disable_tokenizer_autoload: bool,
@@ -1645,7 +1714,8 @@ struct ModelArgs {
     tool_call_parser: Option<String>,
 
     /// Which parser reads a chat completion's reasoning and tool calls:
-    /// Symphony (the default) or the per-model parsers (legacy). With
+    /// Symphony (the default) or the per-model parsers (legacy); a model
+    /// whose cards mark a table is read by it under either choice. With
     /// Symphony, a model's worker labels decide, else --tool-call-parser and
     /// --reasoning-parser, else Symphony's registry for a model it knows (a
     /// reasoning name alone that a table answers to comes after the
@@ -2233,6 +2303,8 @@ mod tests {
             (&[][..], false),
             (&["--grand-central", "on"][..], true),
             (&["--grand-central", "off"][..], false),
+            (&["--policy-controller", "on"][..], true),
+            (&["--policy-controller", "off"][..], false),
         ] {
             let config = cli_args_from(flags)
                 .to_router_config(vec![], vec![])
@@ -2243,6 +2315,17 @@ mod tests {
             .expect_err("the switch takes only on and off");
         assert_eq!(refusal.kind(), ErrorKind::InvalidValue);
         assert!(refusal.to_string().contains("--grand-central"));
+    }
+
+    /// `--help` names the switch's earlier spelling beside it, so a launch
+    /// check that reads the help for the flags it passes finds it.
+    #[test]
+    fn the_help_names_the_switchs_earlier_spelling() {
+        use clap::CommandFactory;
+
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--grand-central"), "{help}");
+        assert!(help.contains("[alias: --policy-controller]"), "{help}");
     }
 
     fn policy_file(
@@ -2300,8 +2383,10 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 8] = [
+    const BESIDE_A_DOCUMENT: [&str; 10] = [
         "grand_central",
+        "grand_central_address",
+        "grand_central_ca_cert_path",
         "policy_spec",
         "print_policy_spec",
         "dp_aware",
@@ -4841,6 +4926,20 @@ mod tests {
         assert!(!server_config.router_config.mm_allow_private_media_hosts);
     }
 
+    /// `--debug-headers` turns the routed worker's response header on, in
+    /// both configs; without it the header stays off.
+    #[test]
+    fn debug_headers_flow_into_both_configs() {
+        let cli = cli_args_from(&["--debug-headers"]);
+        let router_config = cli.to_router_config(vec![], vec![]).unwrap();
+        assert!(router_config.debug_headers);
+        let server_config = cli.to_server_config(router_config).unwrap();
+        assert!(server_config.router_config.debug_headers);
+
+        let unset = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(!unset.debug_headers);
+    }
+
     /// `--access-log-fields` takes the record's optional fields by name,
     /// comma-separated or repeated, into both configs; without the flag the
     /// record keeps its fields; an unknown name is refused with the known
@@ -4873,6 +4972,17 @@ mod tests {
             text.contains("peer") && text.contains("forwarded_for"),
             "the refusal names the unknown field and the known ones: {text}"
         );
+    }
+
+    #[test]
+    fn tenant_token_metrics_enabled_defaults_false_and_flows_to_router_config() {
+        let default_cfg = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert!(!default_cfg.tenant_token_metrics_enabled);
+
+        let enabled_cfg = cli_args_from(&["--tenant-token-metrics-enabled"])
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        assert!(enabled_cfg.tenant_token_metrics_enabled);
     }
 
     #[test]

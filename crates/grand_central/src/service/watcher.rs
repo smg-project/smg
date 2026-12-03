@@ -23,6 +23,14 @@
 //! the object of each row stands when the event that told it returns, and
 //! the host follows nothing behind the watch.
 //!
+//! **A row another gateway alone reaches.** A watch tells every row, also
+//! one that names another gateway as the one that dials it. A watcher
+//! opened on a link tells the holder its host's own gateway first, from
+//! the subject the link's welcome echoes ([`Watcher::open_on`]). The
+//! holder keeps such a row in the copy and, as the one exception to the
+//! above, puts no object of it in the registry. A watcher opened on a
+//! bare client tells the holder nothing, and every row gets its object.
+//!
 //! **One stream at a time.** A stream is followed through the watcher
 //! ([`WatchStream`]), which borrows it: the watcher takes that stream's
 //! events and no other's, and opens its next stream only once this one is
@@ -52,8 +60,11 @@ use smg_worker::registry::Generation;
 use crate::{
     service::{
         client::{self, Client, Link, Watch},
-        controller::worker_wire::{self, Refused},
         proto::{self, worker_event::Event},
+        protocol::{
+            gateway_id,
+            told_rows::{self, Refused},
+        },
     },
     store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::Objects,
@@ -239,7 +250,23 @@ impl<G: Generation> Watcher<G> {
     }
 
     /// Opens the watch as [`Self::open`] does, on the link's channel.
+    ///
+    /// The holder is told its host's own gateway ahead of the stream: the
+    /// key of the subject the link's welcome echoes, as the controller
+    /// keys that gateway. A row that names another gateway then gets no
+    /// object in the host's registry, and stays in the copy.
+    ///
+    /// The holder learns it here and nowhere else. A link that never had
+    /// a session echoes no subject. So a watch opened ahead of its link's
+    /// first welcome tells the holder nothing. Each row of that stream
+    /// gets its object, and keeps it until the row is put again. The
+    /// crate's keeper opens its watch behind a session's welcome.
     pub async fn open_on(&mut self, link: &Link) -> Result<WatchStream<'_, G>, client::Error> {
+        let welcome = link.welcome();
+        let subject = welcome.principal.as_ref().map(|by| by.subject.as_str());
+        if let Some(subject) = subject.filter(|subject| !subject.is_empty()) {
+            self.objects.follow_as(gateway_id(subject));
+        }
         self.open_with(|request| link.watch_workers(request)).await
     }
 
@@ -309,8 +336,7 @@ impl<G: Generation> Watcher<G> {
                     return Err(WatchPositionLost::Order);
                 }
                 if !matches!(event, Event::Needs(_)) {
-                    let (epoch, change, row) =
-                        worker_wire::told_change(told, now).map_err(unread)?;
+                    let (epoch, change, row) = told_rows::told_change(told, now).map_err(unread)?;
                     // A change that does not fit writes nothing, and one
                     // at the epoch the store held already moves none: the
                     // holder says whether the store took it.
@@ -354,7 +380,7 @@ impl<G: Generation> Watcher<G> {
         for row in &page.workers {
             staged
                 .rows
-                .push(worker_wire::told_row(row, now).map_err(unread)?);
+                .push(told_rows::told_row(row, now).map_err(unread)?);
         }
         if !page.last {
             self.stands = Stands::Inside(staged);

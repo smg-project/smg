@@ -12,8 +12,7 @@
 //! [`Picker::unit`]: super::Picker::unit
 
 use super::{
-    combine, keep_folded, places, run_single, score_survivors, trace_ordered, Buffers, Engine,
-    Profile, Set, DRAW_BOUND,
+    places, run_single, score_survivors, trace_ordered, Buffers, Engine, Profile, Set, DRAW_BOUND,
 };
 use crate::{
     engine::{
@@ -121,16 +120,16 @@ pub(super) fn run_engines(
     let mut decision = match rows {
         // A row the draw kept passes the fold, so the fold's one pass over
         // the pool keeps a row and leaves the rows the stages would
-        // ([`keep_folded`]): the stages are not asked one by one. Under a
-        // standing veto they are: the fold asks its tests of a row before
-        // the host's mask, the stages behind it.
+        // ([`Buffers::keep_folded`]): the stages are not asked one by one.
+        // Under a standing veto they are: the fold asks its tests of a row
+        // before the host's mask, the stages behind it.
         Some(tests)
             if stood
                 && set.plain()
                 && !tests.masked(cx)
-                && keep_folded(tests, &resumed, candidates, cx, &mut buf.kept) =>
+                && buf.keep_folded(tests, &resumed, candidates, cx) =>
         {
-            score_survivors(profile, index, &resumed, pool, candidates, buf, None)
+            score_survivors::<true>(profile, index, &resumed, pool, candidates, buf, None)
         }
         _ => run_single(profile, index, &resumed, pool, set, cx, buf),
     };
@@ -175,8 +174,7 @@ pub(super) fn run_owned(
     let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
     let weighted = profile.scorers.first()?;
     let stage = &weighted.scorer;
-    buf.reserve(candidates.len());
-    buf.kept.clear();
+    buf.reserve_empty(candidates.len());
     let kept = &mut buf.kept;
     let owned = match rows {
         Some(tests) if tests.masked(cx) => {
@@ -268,13 +266,12 @@ fn by_engines(
     let (taken, held, other) = match drawn {
         None => (0, None, None),
         Some(((a_engine, a), (b_engine, b))) => {
-            buf.kept.clear();
-            buf.kept.extend([a, b]);
-            let (kept, scores) = (&buf.kept, &mut buf.scores);
-            let band = combine(profile, &after, candidates, kept, scores, &mut buf.stage);
+            buf.keep_none();
+            buf.keep_rows([a, b]);
+            let band = buf.combine(profile, &after, candidates);
             let mut two = Targets::new();
             let picker = &profile.picker;
-            picker.order_drawn(&after, candidates, kept, scores, band, &mut two);
+            picker.order_drawn(&after, candidates, &buf.kept, buf.scores(), band, &mut two);
             match two.first() {
                 Some(better) if better.position == b => (b_engine, Some(b), Some(a)),
                 Some(_) => (a_engine, Some(a), Some(b)),
@@ -282,17 +279,15 @@ fn by_engines(
             }
         }
     };
-    buf.kept.clear();
-    for &row in engines.rows(taken as usize) {
-        if held == Some(row) || candidates.get(row as usize).is_some_and(&mut keep) {
-            buf.kept.push(row);
-        }
-    }
-    if buf.kept.is_empty() {
+    buf.keep_none();
+    buf.keep_among(engines.rows(taken as usize), |row| {
+        held == Some(row) || candidates.get(row as usize).is_some_and(&mut keep)
+    });
+    if buf.is_empty() {
         return Err(false);
     }
-    let (kept, scores) = (&buf.kept, &mut buf.scores);
-    let band = combine(profile, &after, candidates, kept, scores, &mut buf.stage);
+    let band = buf.combine(profile, &after, candidates);
+    let kept = &buf.kept;
     // The slots the answer carries, and no more: the taken engine's least
     // row, and its next where no other engine's row was drawn. The trace
     // names the taken engine's rows as they are handed out; the other
@@ -300,7 +295,7 @@ fn by_engines(
     let other = other.and_then(|row| candidates.get(row as usize));
     let mut best = [0; ENGINE_TARGETS];
     let slots = ENGINE_TARGETS - usize::from(other.is_some());
-    let filled = draw_best(ties, scores, band, &mut best[..slots]);
+    let filled = draw_best(ties, buf.scores(), band, &mut best[..slots]);
     let best = &best[..filled];
     let mut targets = Targets::new();
     for &at in best {
@@ -311,7 +306,7 @@ fn by_engines(
     }
     let handed = best
         .iter()
-        .map(|&at| (candidates[kept[at] as usize].id, scores[at]));
+        .map(|&at| (candidates[kept[at] as usize].id, buf.scores()[at]));
     let trace = trace_ordered(index, facts, pool, handed);
     Ok(Decision::Pick(Pick {
         targets,

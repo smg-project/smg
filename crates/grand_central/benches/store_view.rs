@@ -69,8 +69,8 @@ use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{Candidate, Role, WorkerId},
     store::{
-        identity, GatewayId, HealthSink, MembershipChange, MemoryStore, Position, Registrant,
-        WorkerFacts, WorkerRow, WorkerStatus, WorkersStore,
+        identity, GatewayId, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts,
+        WorkerRow, WorkerStatus,
     },
 };
 
@@ -111,10 +111,9 @@ fn row_of(
 fn ready_member(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
     let row = row_of(facts, WorkerStatus::Pending, 1, Instant::now());
     let id = row.id;
-    let epoch = WorkersStore::epoch(store) + 1;
+    let epoch = MemoryStore::epoch(store) + 1;
     let registered = MembershipChange::Registered { id };
     store.follow(Position::default(), epoch, registered, Some(row));
-    store.publish_now();
     let ready = MembershipChange::StatusChanged {
         id,
         from: WorkerStatus::Pending,
@@ -127,7 +126,7 @@ fn ready_member(store: &MemoryStore, facts: WorkerFacts) -> WorkerId {
 
 /// The store stands at the epoch the bench counted: each write landed.
 fn landed(store: &MemoryStore, epoch: u64) {
-    assert_eq!(WorkersStore::epoch(store), epoch, "a write did not land");
+    assert_eq!(MemoryStore::epoch(store), epoch, "a write did not land");
 }
 
 /// One row written again in place as the store's write `epoch`, and the
@@ -135,7 +134,6 @@ fn landed(store: &MemoryStore, epoch: u64) {
 fn written_again(store: &MemoryStore, epoch: u64, row: WorkerRow) {
     let refreshed = MembershipChange::Relabelled { id: row.id };
     store.follow(Position::default(), epoch, refreshed, Some(row));
-    store.publish_now();
 }
 
 /// A store with one pool of `n` members, every one registered, ready and
@@ -157,8 +155,7 @@ fn pool_of(n: usize) -> (Arc<MemoryStore>, Vec<WorkerId>) {
             ready_member(&store, facts)
         })
         .collect();
-    assert_eq!(store.publish_due(), None);
-    filled::filled(&store, MODEL, Role::Single, n);
+    filled::filled(&ids, MODEL);
     (store, ids)
 }
 
@@ -206,7 +203,7 @@ impl Turn {
     fn of(store: &MemoryStore) -> Self {
         Self {
             joined: false,
-            epoch: WorkersStore::epoch(store),
+            epoch: MemoryStore::epoch(store),
         }
     }
 }
@@ -226,7 +223,6 @@ fn join_or_leave(store: &MemoryStore, joining: &WorkerRow, turn: &mut Turn) {
         store.follow(Position::default(), turn.epoch, registered, Some(row));
     }
     turn.joined = !turn.joined;
-    store.publish_now();
 }
 
 /// The store's rare writes beside standing vetoes, in the largest pool
@@ -280,13 +276,15 @@ fn writes_beside_vetoes(c: &mut Criterion, fixtures: &mut [Fixture]) {
     if turn.joined {
         join_or_leave(store, &joining, &mut turn);
     }
+    // Each write of the turn landed, and a turn that wrote ended on a
+    // leave: the joining member is out, and the pool is as it was.
     landed(store, turn.epoch);
     for gateway in others {
         for nth in 0..64 {
             store.gateway_veto(gateway, vetoed(nth), None);
         }
     }
-    filled::filled(store, MODEL, Role::Single, n);
+    filled::filled(&fixture.ids, MODEL);
 }
 
 /// A membership write beside vetoes spread over pools, in a store of its
@@ -315,9 +313,8 @@ fn member_write_beside_spread_vetoes(c: &mut Criterion) {
             ready_member(&store, facts)
         })
         .collect();
-    assert_eq!(store.publish_due(), None);
-    let spread = (0..MEMBERS).step_by(POOLS).count();
-    filled::filled(&store, "spread-0", Role::Single, spread);
+    let spread: Vec<WorkerId> = ids.iter().copied().step_by(POOLS).collect();
+    filled::filled(&spread, "spread-0");
     let until = Instant::now() + Duration::from_secs(3_600);
     for gateway in (2..14).map(GatewayId) {
         for id in &ids {
@@ -389,15 +386,10 @@ fn member_write_under(c: &mut Criterion, group: &str, cell: &str, places: bool) 
             .collect(),
         ..WorkerFacts::default()
     };
-    for index in 0..MEMBERS {
-        ready_member(&store, facts(format!("http://l{index}:8000"), index));
-    }
-    assert_eq!(store.publish_due(), None);
-    filled::filled(&store, MODEL, Role::Single, MEMBERS);
-    // A fifth of the members state a zone the list of zones does not
-    // name: where that list stands, the store counts those members
-    // outside, and under the selectors alone it counts none.
-    assert_eq!(store.outside_lists().zones > 0, places);
+    let ids: Vec<WorkerId> = (0..MEMBERS)
+        .map(|index| ready_member(&store, facts(format!("http://l{index}:8000"), index)))
+        .collect();
+    filled::filled(&ids, MODEL);
     let joining = facts("http://joining-listed:8000".to_string(), MEMBERS);
     let joining = row_of(joining, WorkerStatus::Pending, 1, Instant::now());
     let mut turn = Turn::of(&store);
@@ -435,13 +427,12 @@ fn pair_writes(c: &mut Criterion) {
             }
         };
         let store = MemoryStore::new();
-        for index in 0..2 * n {
-            ready_member(&store, facts_of(index));
-        }
-        assert_eq!(store.publish_due(), None);
-        for role in [Role::Prefill, Role::Decode] {
-            filled::filled(&store, MODEL, role, n);
-        }
+        let ids: Vec<WorkerId> = (0..2 * n)
+            .map(|index| ready_member(&store, facts_of(index)))
+            .collect();
+        let (prefills, decodes) = ids.split_at(n);
+        filled::filled(prefills, MODEL);
+        filled::filled(decodes, MODEL);
         let written = facts_of(n / 2);
         let named = WorkerFacts {
             engine_kind: "rt-b".to_string(),
@@ -450,7 +441,7 @@ fn pair_writes(c: &mut Criterion) {
         // Each write is the prefill's row as a refresh leaves it: ready,
         // one revision on.
         let now = Instant::now();
-        let (mut epoch, mut revision) = (WorkersStore::epoch(&store), 1);
+        let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
         let mut group = c.benchmark_group("policy_store_pairs");
         group.bench_with_input(BenchmarkId::new("kept", n), &n, |b, _| {
             b.iter_batched(
@@ -511,15 +502,14 @@ fn member_write_beside_many_models(c: &mut Criterion) {
         let listed = (0..ids).map(|model| format!("model-{model}")).collect();
         let wide = facts_of("http://wide:8000".to_string(), listed);
         let store = MemoryStore::new();
-        for facts in (0..8).map(&small).chain([wide]) {
-            ready_member(&store, facts);
-        }
-        assert_eq!(store.publish_due(), None);
-        filled::filled(&store, MODEL, Role::Single, 8);
-        filled::filled(&store, "model-0", Role::Single, 1);
+        let facts = (0..8).map(&small).chain([wide]);
+        let members: Vec<WorkerId> = facts.map(|facts| ready_member(&store, facts)).collect();
+        let (small_ones, wide_one) = members.split_at(8);
+        filled::filled(small_ones, MODEL);
+        filled::filled(wide_one, "model-0");
         let written = small(3);
         let now = Instant::now();
-        let (mut epoch, mut revision) = (WorkersStore::epoch(&store), 1);
+        let (mut epoch, mut revision) = (MemoryStore::epoch(&store), 1);
         group.bench_with_input(BenchmarkId::new("member_write", ids), &ids, |b, _| {
             b.iter_batched(
                 || {

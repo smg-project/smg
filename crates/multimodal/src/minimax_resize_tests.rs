@@ -455,3 +455,79 @@ fn a_resized_frame_returns_the_decoders_buffer() {
         assert_eq!(MINE.held(), 0);
     });
 }
+
+/// A clip's identity carries the size its frames take: a cap that gives
+/// another size is another identity, and one that gives the same size is not.
+#[test]
+fn a_clip_identity_carries_its_aligned_size() {
+    let identity = |cap: Option<u32>| {
+        let mut video = VideoClip::new(
+            vec![DynamicImage::new_rgb8(816, 720); 2],
+            bytes::Bytes::new(),
+            crate::VideoSource::InlineBytes,
+            "source".to_string(),
+        );
+        clip(&mut video, cap);
+        video.hash
+    };
+    // 816x720 takes 672x588 under the default cap and 840x728 under 1008.
+    assert_ne!(identity(None), "source");
+    assert_ne!(identity(None), identity(Some(1008)));
+    // 672 is the default cap, and 2016 leaves the 840x728 of 1008.
+    assert_eq!(identity(None), identity(Some(672)));
+    assert_eq!(identity(Some(1008)), identity(Some(2016)));
+    // Frames a decoder left in its shared buffer give the same identity.
+    let frame = crate::types::DecodedRgbFrame {
+        width: 816,
+        height: 720,
+        offset: 0,
+        len: 816 * 720 * 3,
+    };
+    let mut shared = VideoClip::new_rgb(
+        crate::types::DecodedRgbVideo::new(vec![0; frame.len].into(), vec![frame]),
+        bytes::Bytes::new(),
+        crate::VideoSource::InlineBytes,
+        "source".to_string(),
+    );
+    clip(&mut shared, None);
+    assert_eq!(shared.hash, identity(None));
+}
+
+/// A request's size words give each modality its long side: `detail` picks a
+/// tier, a stated cap goes ahead of it unless it equals that modality's
+/// default, and what the processor refuses or no part is sized by is no cap.
+#[test]
+fn a_requests_size_words_give_each_modality_its_long_side() {
+    for (detail, cap, image, video) in [
+        (None, None, None, None),
+        (Some("auto"), None, None, None),
+        (Some(""), None, None, None),
+        (Some("low"), None, Some(672), Some(504)),
+        (Some("high"), None, Some(3584), Some(2184)),
+        (None, Some(1008), Some(1008), Some(1008)),
+        (Some("low"), Some(1008), Some(1008), Some(1008)),
+        // A cap equal to one modality's default is unstated there alone.
+        (Some("low"), Some(2016), Some(672), Some(2016)),
+        (Some("high"), Some(672), Some(672), Some(2184)),
+        (None, Some(2016), None, Some(2016)),
+        (None, Some(672), Some(672), None),
+        // Off the patch grid an image keeps the word and a clip is cut to it.
+        (None, Some(1000), Some(1000), Some(980)),
+        (None, Some(690), Some(690), None),
+        // No part is sized by these.
+        (None, Some(0), None, None),
+        (None, Some(27), None, None),
+        (None, Some(140), Some(140), None),
+        (None, Some(3612), None, None),
+        (None, Some(u32::MAX), None, None),
+        // A word the processor refuses binds neither modality.
+        (Some("LOW"), Some(1008), None, None),
+        (Some("medium"), None, None, None),
+    ] {
+        assert_eq!(
+            request_long_sides(detail, cap),
+            (image, video),
+            "{detail:?} {cap:?}"
+        );
+    }
+}

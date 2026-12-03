@@ -11,7 +11,7 @@ use crate::{
         view::{AffinityHolder, RequestFacts, WorkerId},
         Affinity, PoolAffinity,
     },
-    store::{MemoryStore, Registrant, Signals, WorkerFacts, WorkersStore},
+    store::{MemoryStore, Registrant, Signals, WorkerFacts},
     worker_host::{objects::tests::stored_chain, Members},
 };
 
@@ -67,7 +67,7 @@ impl Bed {
 
     /// The row `id` leaves, and the holder is told.
     fn leaves(&self, id: WorkerId) {
-        let row = self.store.get(id).expect("the row stands");
+        let row = self.objects.read_row(id).expect("the row stands");
         let removed = self.objects.remove(&self.store, id, row.revision);
         assert!(removed.is_some());
     }

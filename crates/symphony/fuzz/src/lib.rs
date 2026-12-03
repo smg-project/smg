@@ -327,11 +327,31 @@ pub struct Prepared {
 /// libFuzzer's longest dictionary word, in bytes: a longer entry it skips without a word.
 pub const DICTIONARY_WORD_MAX: usize = 64;
 
+/// `entry` as dictionary words: itself where it fits one, otherwise its pieces in order, each the
+/// longest that fits a word and ends on a character boundary.
+fn dictionary_words(entry: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut rest = entry;
+    while rest.len() > DICTIONARY_WORD_MAX {
+        // A character is at most four bytes, so this steps back three at most.
+        let mut at = DICTIONARY_WORD_MAX;
+        while !rest.is_char_boundary(at) {
+            at -= 1;
+        }
+        let (word, tail) = rest.split_at(at);
+        words.push(word);
+        rest = tail;
+    }
+    words.push(rest);
+    words
+}
+
 /// Writes what a run starts from under `out`: `dict/<target>.dict`, a dictionary per target in
 /// libFuzzer's syntax (every terminal of its table, of every table for `any_table`, the declared
-/// names and the atoms of the call syntaxes), and `seeds/<table>/<family>`, a seed per recorded
-/// slice of the groups recorded under `root`, the tree `BELLWETHER_FIXTURES` names
-/// ([`slices::recorded`]), each the case that replays the slice ([`encode`]).
+/// names and the atoms of the call syntaxes, an entry longer than a word cut into words on
+/// character boundaries), and `seeds/<table>/<family>`, a seed per recorded slice of the groups
+/// recorded under `root`, the tree `BELLWETHER_FIXTURES` names ([`slices::recorded`]), each the
+/// case that replays the slice ([`encode`]).
 pub fn prepare(root: &Path, out: &Path) -> Result<Prepared, String> {
     let dict = out.join("dict");
     fs::create_dir_all(&dict).map_err(|e| format!("{}: {e}", dict.display()))?;
@@ -349,17 +369,15 @@ pub fn prepare(root: &Path, out: &Path) -> Result<Prepared, String> {
         }
         entries.extend(declared_names().into_iter().map(str::to_owned));
         entries.extend(ATOMS.iter().map(|atom| (*atom).to_owned()));
-        entries.sort();
-        entries.dedup();
-        for entry in entries {
-            if entry.len() > DICTIONARY_WORD_MAX {
-                return Err(format!(
-                    "{}: {entry:?} is {} bytes; a dictionary word is at most {DICTIONARY_WORD_MAX}",
-                    path.display(),
-                    entry.len()
-                ));
-            }
-            writeln!(file, "{}", quoted(&entry)).map_err(|e| format!("{}: {e}", path.display()))?;
+        // An entry longer than a word goes in as its pieces: the driver would skip it whole.
+        let mut words: Vec<&str> = entries
+            .iter()
+            .flat_map(|entry| dictionary_words(entry))
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        for word in words {
+            writeln!(file, "{}", quoted(word)).map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
     let recorded = slices::recorded(root)?;
@@ -699,9 +717,10 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
     let mut finished = false;
     // Whether the last event was the word of a call, or a string in it, that the stream's stop
     // closed (`Malformed { OpenAtTheStop }`, of no bytes), or of a string the call's closing
-    // marker closed (`Malformed { OpenAtTheMarker }`): the fragment right after it may close the
-    // string with no byte of the output behind it, since the model's own end of output, or of
-    // the call, is what closed it.
+    // marker closed (`Malformed { OpenAtTheMarker }`) or the tag of a parameter declared beside
+    // it closed (`Malformed { OpenAtASiblingsTag }`): the fragment right after it may close the
+    // string with no byte of the output behind it, since the model's own end of output, of the
+    // call, or of the value is what closed it, its bytes the call's or the next parameter's.
     let mut after_the_stops_word = false;
     for (at, event) in replayed.events.iter().enumerate() {
         let place = || format!("{} ({which}), event {at}: {event:?}", describe(case));
@@ -732,9 +751,10 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
                     // A fragment that closes a string the arguments so far left open carries the
                     // bytes that closed it, the model's quote, closing tag or token: a closing
                     // quote with no byte of the output behind it (none, or whitespace alone) is
-                    // one the reader made up for a value the model never closed. The one
-                    // exception is the model's own end of output: the stop has no bytes, and the
-                    // word right before the fragment says the stop closed the string.
+                    // one the reader made up for a value the model never closed. The exception
+                    // is a string the model's own end closed (of output, of the call, or of the
+                    // value at a sibling's tag), whose bytes are no byte of the string: the word
+                    // right before the fragment says so.
                     breach(
                         "made-up-quote",
                         !closes_an_open_string(so_far, json)
@@ -865,12 +885,15 @@ fn check_well_formed(case: &Case, which: &str, replayed: &Replayed) {
             }
             Event::Malformed { text, why } => {
                 // The word of a call, or a string in it, that the stream's stop closed, or of a
-                // string the call's closing marker closed: the fragment right after it may close
-                // the string with no bytes behind it, and the call's arguments at its end are
-                // whole JSON, which the end checks as for a call no word was said about.
+                // string the call's closing marker or a sibling parameter's tag closed: the
+                // fragment right after it may close the string with no bytes behind it, and the
+                // call's arguments at its end are whole JSON, which the end checks as for a call
+                // no word was said about.
                 let stops_word = matches!(
                     why,
-                    MalformedReason::OpenAtTheStop | MalformedReason::OpenAtTheMarker
+                    MalformedReason::OpenAtTheStop
+                        | MalformedReason::OpenAtTheMarker
+                        | MalformedReason::OpenAtASiblingsTag
                 ) && text.text.is_empty();
                 after_the_stops_word = stops_word;
                 for index in &started {
@@ -1256,7 +1279,7 @@ mod tests {
         assert_eq!((prepared.dictionaries, prepared.seeds), (TARGETS.len(), 0));
         assert_eq!(prepared.missing.len(), slices::GROUPS.len());
         let out_dir = out.join("prepared");
-        for (target, _) in TARGETS {
+        for (target, table) in TARGETS {
             let path = out_dir.join("dict").join(format!("{target}.dict"));
             let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             assert!(text.lines().count() > 1, "{target}: an empty dictionary");
@@ -1266,9 +1289,67 @@ mod tests {
                     "{target}: {line} is longer than a dictionary word"
                 );
             }
+            // No word is written twice: a name that is an atom as well is one line.
+            let mut once: Vec<&str> = text.lines().collect();
+            once.sort_unstable();
+            once.dedup();
+            assert_eq!(
+                once.len(),
+                text.lines().count(),
+                "{target}: a word is written twice"
+            );
+            // Every terminal is in: one line where it fits a word, a line a piece where it is
+            // longer, and the pieces together are its text.
+            let tables: Vec<Table> = match table {
+                Some(table) => vec![*table],
+                None => Table::ALL.to_vec(),
+            };
+            for table in tables {
+                for terminal in table.format().terminal_texts() {
+                    let words = dictionary_words(terminal);
+                    assert_eq!(words.concat(), terminal, "{target}: a byte is lost");
+                    for word in words {
+                        let line = quoted(word);
+                        assert!(
+                            text.lines().any(|written| written == line),
+                            "{target}: {word:?} of {terminal:?} is not in the dictionary"
+                        );
+                    }
+                }
+            }
         }
         fs::remove_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
         Ok(())
+    }
+
+    #[test]
+    fn an_entry_longer_than_a_word_is_cut_on_character_boundaries() {
+        let fits = "a".repeat(DICTIONARY_WORD_MAX);
+        assert_eq!(dictionary_words("<tool_call>"), ["<tool_call>"]);
+        assert_eq!(dictionary_words(&fits), [fits.as_str()]);
+        // One byte over: the longest word that fits, then the rest.
+        let over = format!("{fits}b");
+        assert_eq!(dictionary_words(&over), [fits.as_str(), "b"]);
+        // A space at a word's end stays: the cut drops no byte.
+        let spaced = format!("{} b", &fits[1..]);
+        assert_eq!(
+            dictionary_words(&spaced),
+            [&spaced[..DICTIONARY_WORD_MAX], "b"]
+        );
+        // A character that would cross the limit goes whole into the next word, from one, two
+        // and three bytes before it.
+        let across = format!("{}\u{ff5c}>", &fits[1..]);
+        assert_eq!(dictionary_words(&across), [&fits[1..], "\u{ff5c}>"]);
+        let two_before = format!("{}\u{ff5c}>", &fits[2..]);
+        assert_eq!(dictionary_words(&two_before), [&fits[2..], "\u{ff5c}>"]);
+        let three_before = format!("{}\u{1f600}>", &fits[3..]);
+        assert_eq!(dictionary_words(&three_before), [&fits[3..], "\u{1f600}>"]);
+        // Fifty characters of three bytes: twenty-one to a word, and no byte lost.
+        let long = "\u{ff5c}".repeat(50);
+        let words = dictionary_words(&long);
+        let lengths: Vec<usize> = words.iter().map(|word| word.len()).collect();
+        assert_eq!(lengths, [63, 63, 24]);
+        assert_eq!(words.concat(), long);
     }
 
     /// The name of the breach `check_well_formed` reports on `events`, as the stream of one
@@ -1397,6 +1478,21 @@ mod tests {
             finish(1),
         ]);
         assert_eq!(breach_in(Table::Qwen3Tagged, closed), None);
+        // A string the tag of a parameter declared beside it closed: the word of no bytes right
+        // before the quote says so, and the tag's bytes go with the parameter it opens.
+        let mut at_a_sibling = open();
+        at_a_sibling.extend([
+            Event::Malformed {
+                text: Text::uncounted(""),
+                why: MalformedReason::OpenAtASiblingsTag,
+            },
+            arguments(0, "\"", ""),
+            arguments(0, ", \"days\": 3", "<days>3</days>"),
+            arguments(0, "}", ""),
+            end(0, "</invoke>"),
+            finish(1),
+        ]);
+        assert_eq!(breach_in(Table::MinimaxM3, at_a_sibling), None);
         assert!(closes_an_open_string("{\"a\": \"x", "\""));
         assert!(closes_an_open_string("{\"a\": \"x\\\"", "y\""));
         assert!(!closes_an_open_string("{\"a\": \"x\"", "}"));

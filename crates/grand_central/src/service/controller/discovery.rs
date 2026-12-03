@@ -4,15 +4,20 @@
 //!
 //! What a pass finds is registered through the host's job queue, and what
 //! its source lists no more is removed through it ([`jobs`]).
+//!
+//! While the replica leads, the rows a discovery made state their event
+//! signal again behind each generation that enters ([`event_signal`]).
 
+mod event_signal;
 mod flags;
 mod host;
 mod jobs;
 
 use std::{
+    convert::Infallible,
     error::Error,
     fmt,
-    future::Future,
+    future::{self, Future},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -21,23 +26,29 @@ use smg_service_discovery::{
     start_service_discovery, DiscoveryConfig, Roles, RuntimeDiscoveryConfig,
     DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
-use smg_worker::health::overload::OverloadThresholds;
+use smg_worker::{health::overload::OverloadThresholds, worker::HttpPoolConfig};
 use tokio::{sync::watch, task::JoinHandle, time};
 use tracing::error;
 
 pub(super) use self::flags::DiscoveryFlags;
 use self::{
-    flags::{refuse, refuse_settings, Credential},
+    event_signal::EventSignals,
+    flags::{refuse, refuse_settings, ClientTls, Credential, StartTiming},
     host::Host,
     jobs::Jobs,
 };
-use super::{election::ElectionObservation, readiness::reached, ConfigError};
+use super::{
+    election::ElectionObservation, readiness::reached, worker_objects::FoundDial, ConfigError,
+};
 use crate::{
     service::elector::Fence,
+    store::MemoryStore,
     worker_host::{Members, MembershipWriter, Objects},
 };
 
-/// The selected worker discovery provider and the credential it stamps.
+/// The selected worker discovery provider, the credential it stamps, the
+/// client identity its workers are dialed with and how long a worker that
+/// is still starting is waited for.
 #[derive(Clone)]
 pub struct DiscoverySettings(Box<Settings>);
 
@@ -47,6 +58,8 @@ struct Settings {
     roles: Roles,
     runtime: RuntimeDiscoveryConfig,
     credential: Option<Credential>,
+    dial: ClientTls,
+    timing: StartTiming,
 }
 
 impl DiscoverySettings {
@@ -64,7 +77,28 @@ impl DiscoverySettings {
             roles,
             runtime,
             credential,
+            dial: ClientTls::default(),
+            timing: StartTiming::default(),
         })))
+    }
+
+    /// The settings with `dial`: the client identity and the private CAs
+    /// the replica dials a found worker with.
+    pub(super) fn dialing_with(mut self, dial: ClientTls) -> Self {
+        self.0.dial = dial;
+        self
+    }
+
+    /// The settings with `timing`: how long the replica waits for a found
+    /// worker that is still starting. Settings that state none wait as a
+    /// gateway that states none does.
+    pub(super) fn starting_by(mut self, timing: StartTiming) -> Self {
+        self.0.timing = timing;
+        self
+    }
+
+    pub(super) fn timing(&self) -> StartTiming {
+        self.0.timing
     }
 
     pub(super) fn runtime(&self) -> &RuntimeDiscoveryConfig {
@@ -74,6 +108,18 @@ impl DiscoverySettings {
     pub(super) fn credential(&self) -> Option<&Credential> {
         self.0.credential.as_ref()
     }
+
+    /// What the replica's start gives for the workers its discovery finds:
+    /// the worker key, and HTTP clients that present the client identity
+    /// and trust the private CAs. The replica's holder hands them to the
+    /// object of each such worker's row.
+    pub(super) fn found_dial(&self) -> FoundDial {
+        let dial = &self.0.dial;
+        FoundDial {
+            credential: self.credential().map(|key| key.value().to_owned()),
+            clients: (!dial.is_empty()).then(|| Arc::new(jobs::clients(dial))),
+        }
+    }
 }
 
 impl fmt::Debug for DiscoverySettings {
@@ -82,6 +128,8 @@ impl fmt::Debug for DiscoverySettings {
             .field("runtime", self.runtime())
             .field("roles", &self.0.roles)
             .field("credential", &self.credential())
+            .field("dial", &self.0.dial)
+            .field("timing", &self.0.timing)
             .finish()
     }
 }
@@ -93,6 +141,8 @@ impl PartialEq for DiscoverySettings {
         self.0.config == other.0.config
             && self.0.roles == other.0.roles
             && self.0.credential == other.0.credential
+            && self.0.dial == other.0.dial
+            && self.0.timing == other.0.timing
     }
 }
 
@@ -107,6 +157,10 @@ pub(crate) struct Discovery {
     /// registers what they find ([`Self::registering`]). The queue holds it
     /// weakly, so the discovery keeps it.
     _jobs: Option<Arc<Jobs>>,
+    /// What states the event signal of this discovery's rows again while
+    /// the replica leads, beside the document door's word of each
+    /// generation that enters ([`Self::restating`]).
+    signals: Option<(EventSignals, watch::Receiver<u64>)>,
 }
 
 impl Discovery {
@@ -117,25 +171,52 @@ impl Discovery {
     /// overload thresholds the replica's start states, which a registration's
     /// own object states too.
     ///
-    /// A configured worker key is refused. The replica keeps no key of a
-    /// worker it finds yet: dropped, it would leave the worker's object
-    /// calling its engine with none.
+    /// A configured worker key is stamped on each worker a pass finds, so
+    /// its registration calls the worker with it. No row holds the key:
+    /// the replica's holder hands it to the object of each row a
+    /// discovery made
+    /// ([`WorkerObjects::stating`](super::worker_objects::WorkerObjects::stating)),
+    /// on the replica that found the worker and on every other one that
+    /// was started with the key.
+    ///
+    /// A registration dials its worker with the client identity and the
+    /// private CAs of the start, where it gave any, and so does the object
+    /// of each row a discovery made. A certificate and a key that make no
+    /// identity are refused here, under the certificate's flag.
+    ///
+    /// A registration waits for a worker that is still starting as the
+    /// settings' timing says: the start's three timing flags, or a
+    /// gateway's defaults.
+    ///
+    /// The last pair is the replica's store, whose generation in force says
+    /// what each row asks, and the document door's word of each generation
+    /// that enters. Behind each, while the replica leads, the rows a
+    /// discovery made state their event signal again at `door`
+    /// ([`EventSignals`]).
     pub(crate) fn registering(
         settings: &DiscoverySettings,
         objects: &Arc<Objects<Members>>,
         door: Arc<dyn MembershipWriter>,
         fence: Arc<Fence>,
         overload: OverloadThresholds,
+        (store, entered): (&Arc<MemoryStore>, watch::Receiver<u64>),
     ) -> Result<Self, ConfigError> {
-        if settings.credential().is_some() {
-            return Err(refuse(
-                "--api-key",
-                "a controller keeps no key of a worker its discovery finds yet: start it with no \
-                 worker key",
-            ));
+        let host = Arc::new(Host::new(
+            Arc::clone(objects.registry()),
+            settings.credential().cloned(),
+        ));
+        // A client is built here from the start's identity and CAs, before
+        // a pass runs: a certificate and a key that make no identity are
+        // refused. Each CA file was held to its kind where it was read.
+        let dial = &settings.0.dial;
+        if !dial.is_empty() {
+            jobs::clients(dial)
+                .get(&HttpPoolConfig::default(), false)
+                .map_err(|reason| refuse(dial.flag(), reason))?;
         }
-        let host = Arc::new(Host::new(Arc::clone(objects.registry()), None));
-        let jobs = Jobs::new(objects, door, overload).map_err(|error| {
+        let signals = EventSignals::new(objects, store, Arc::clone(&door));
+        let timing = settings.timing();
+        let jobs = Jobs::new(objects, door, overload, timing, dial).map_err(|error| {
             refuse(
                 "--discovery-provider",
                 format!("the jobs of a pass do not run: {error}"),
@@ -148,7 +229,23 @@ impl Discovery {
             host,
             fence,
             _jobs: Some(jobs),
+            signals: Some((signals, entered)),
         })
+    }
+
+    /// States the event signal of this discovery's rows again, for as long
+    /// as it is polled: now, and behind each generation that enters, and
+    /// once more behind each of those, the provider's check interval later
+    /// ([`EventSignals::run`]). The task polls it while the replica leads
+    /// under one term. A discovery that registers nothing states none.
+    async fn restating(&self) -> Infallible {
+        match &self.signals {
+            Some((signals, entered)) => {
+                let (_, interval) = self.provider();
+                signals.run(entered.clone(), interval).await
+            }
+            None => future::pending().await,
+        }
     }
 
     /// Runs the provider while this replica leads, until the stop. The
@@ -198,6 +295,10 @@ impl Discovery {
             // ends the old provider even when both reads find a leader.
             let left = self.left(term, &mut standing);
             tokio::pin!(left);
+            // The rows' event signal, stated again while the term lasts:
+            // it is dropped where the term's provider is.
+            let restating = self.restating();
+            tokio::pin!(restating);
             let mut task = tokio::select! {
                 biased;
                 () = &mut stopped => return,
@@ -215,11 +316,13 @@ impl Discovery {
                     ended = None;
                     task
                 }
+                never = &mut restating => match never {},
             };
             let open = tokio::select! {
                 biased;
                 () = &mut stopped => None,
                 open = &mut left => Some(open),
+                never = &mut restating => match never {},
                 end = &mut task.0 => {
                     // A provider that stops by itself would leave the
                     // workers as they stood: it is said and started again.

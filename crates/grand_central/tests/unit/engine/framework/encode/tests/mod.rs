@@ -1,7 +1,7 @@
 //! The encode side of a pair decision, over small pools built by hand: what
 //! the recorded sheet does not hold (a column of another length, a binding
-//! of another plan, the rows read back from the admitted pools, the
-//! affinity columns) and each gap by its stage.
+//! of another plan, the rows read back from the lists a decision reads,
+//! the affinity columns) and each gap by its stage.
 
 use std::sync::{
     atomic::{AtomicU32, Ordering},
@@ -24,11 +24,14 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
+mod bound_families;
+mod by_request;
 mod item_placement;
 mod lent_rings;
 mod masks;
 mod pins_and_claims;
 mod places;
+mod prepared_input;
 mod rotations;
 mod scratch;
 mod sheds_and_declines;
@@ -38,6 +41,18 @@ mod wires;
 /// A profile of an engine no other engine shares yet, to change in a case.
 fn own(profile: &mut Arc<Profile>) -> &mut Profile {
     Arc::get_mut(profile).expect("a profile held once")
+}
+
+/// The engine's fold of each profile's filters, taken again from the
+/// profiles as they stand ([`RowTests::of`]). An engine takes the fold
+/// where it is built, and a pair's side asks it ahead of the stages: a
+/// case that changes a built engine's filters calls this behind the
+/// change, or the side is asked the filters the engine was built with.
+fn refold(engine: &mut Engine) {
+    use crate::stages::filters::RowTests;
+
+    let fold = |profile: &Arc<Profile>| RowTests::of(&profile.filters);
+    engine.row_tests = engine.profiles.iter().map(fold).collect();
 }
 
 /// The document of [`engine`]: the `epd` plan with every side taking the row
@@ -84,7 +99,16 @@ fn unready(row: Candidate) -> Candidate {
 fn pushing(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
-        pushes: true,
+        handoff: EncodeHandoff::Push,
+        references: false,
+    }
+}
+
+/// An encoder's facts: its class, taking a prepared input and no references.
+fn prepared(class: u32) -> EncoderFacts {
+    EncoderFacts {
+        class,
+        handoff: EncodeHandoff::PreparedInput,
         references: false,
     }
 }
@@ -122,6 +146,9 @@ struct Bed {
     /// encoder states for one; none until a case states them.
     demands: Demands,
     stated: Vec<DemandFacts>,
+    /// Each encoder's limit of running requests, by its place; empty
+    /// until a case states them, and the pool then states no limit.
+    limits: Vec<u32>,
 }
 
 impl Bed {
@@ -150,6 +177,7 @@ impl Bed {
             ring: None,
             demands: Demands::default(),
             stated: Vec::new(),
+            limits: Vec::new(),
         }
     }
 
@@ -229,6 +257,8 @@ impl Bed {
             decode_signal_cells: decode.as_ref(),
             ..self.pools()
         };
+        let limit = |at: usize| self.limits.get(at).copied().unwrap_or(u32::MAX);
+        let limit: &dyn Fn(usize) -> u32 = &limit;
         let encode = EncodePool {
             encoders: &self.encoders,
             facts: &self.facts,
@@ -236,6 +266,7 @@ impl Bed {
             affinity: &self.encode_affinity,
             signal_cells: encoders.as_ref(),
             demands: &self.stated,
+            limit: (!self.limits.is_empty()).then_some(limit),
         };
         let items = EncodeItems {
             keys: &self.keys,
@@ -348,6 +379,19 @@ fn decide_under(
     pools: PairPools<'_>,
     sides: [&Constraints<'_>; 3],
 ) -> (Decision, EncodePlaced) {
+    decide_under_in(bed, engine, facts, pools, sides, &mut Scratch::new())
+}
+
+/// [`decide_under`], made with `scratch`: the scratch keeps the decision's
+/// word of the list it shed over.
+fn decide_under_in(
+    bed: &Bed,
+    engine: &Engine,
+    facts: &RequestFacts<'_>,
+    pools: PairPools<'_>,
+    sides: [&Constraints<'_>; 3],
+    scratch: &mut Scratch,
+) -> (Decision, EncodePlaced) {
     let (_, pool) = bed.asked();
     let encode = EncodePool {
         encoders: &bed.encoders,
@@ -374,7 +418,7 @@ fn decide_under(
         cx,
         decode_cx,
         encode_cx,
-        &mut Scratch::new(),
+        scratch,
         &mut placed,
     );
     (decision, placed)
@@ -406,4 +450,82 @@ fn pair_of(decision: &Decision) -> (u32, u32) {
         target.position,
         target.pair.expect("a pair").decode_position,
     )
+}
+
+/// What a stage was handed with one row it was asked: the request's phase,
+/// the row's place, the blocks of the row's entry of the affinity column
+/// (`None` where the column holds no entry for it), whether the request
+/// carries signal cells, and the mask.
+#[derive(Clone, Debug, PartialEq)]
+struct Noted {
+    phase: Phase,
+    at: u32,
+    blocks: Option<u32>,
+    cells: bool,
+    mask: Vec<u32>,
+}
+
+/// What [`NotesItsRows`] noted, in the order it was asked.
+type Notes = Arc<parking_lot::Mutex<Vec<Noted>>>;
+
+/// A filter that keeps every row and notes what it was handed with it.
+#[derive(Debug)]
+struct NotesItsRows {
+    notes: Notes,
+    soft: bool,
+}
+
+impl framework::Filter for NotesItsRows {
+    fn name(&self) -> &'static str {
+        "notes-its-rows"
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, row: &Candidate, cx: &Constraints<'_>) -> bool {
+        let entry = facts.affinity.get(row.position as usize);
+        self.notes.lock().push(Noted {
+            phase: facts.phase,
+            at: row.position,
+            blocks: entry.map(|of| of.overlap_blocks),
+            cells: facts.signal_cells.is_some(),
+            mask: cx.stalled.to_vec(),
+        });
+        true
+    }
+
+    fn soft(&self) -> bool {
+        self.soft
+    }
+}
+
+/// Puts [`NotesItsRows`] on `engine`'s decode profile and on its encode
+/// profile, and answers what it notes. On the encode profile it is soft:
+/// the pass that opens the encoders asks the hard filters alone, so a key's
+/// run alone asks it there, over the encoders offered.
+fn noting(engine: &mut Engine) -> Notes {
+    let notes = Notes::default();
+    let binding = engine.binding("m", Phase::Prefill).expect("the binding");
+    let Plan::Epd { encode } = binding.plan else {
+        panic!("the epd plan");
+    };
+    let decode = binding.decode_profile.unwrap_or(binding.profile);
+    for (profile, soft) in [(decode, false), (encode, true)] {
+        let profile = usize::from(profile);
+        let filter = NotesItsRows {
+            notes: Arc::clone(&notes),
+            soft,
+        };
+        let filters = &mut own(&mut engine.profiles[profile]).filters;
+        filters.push(Box::new(filter));
+        engine.marks[profile] =
+            framework::Marks::of(&engine.profiles[profile], engine.orders[profile]);
+    }
+    refold(engine);
+    notes
+}
+
+/// What the stages of `phase` noted of each row they were asked.
+fn noted_under(notes: &Notes, phase: Phase) -> Vec<Noted> {
+    let notes = notes.lock();
+    let of_phase = notes.iter().filter(|note| note.phase == phase);
+    of_phase.cloned().collect()
 }

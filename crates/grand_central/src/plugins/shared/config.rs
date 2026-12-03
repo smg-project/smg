@@ -3,11 +3,6 @@
 //! when it cannot answer, when the breaker bypasses it, and the frame budget
 //! of one call.
 
-#![expect(
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
-
 // A row lists the kinds of lifecycle event its plugin hears in the
 // lifecycle's own set.
 pub(crate) use crate::tracking::lease::EventSet;
@@ -51,28 +46,23 @@ impl HeaderSet {
 }
 
 /// The exposure of one plugin: what of the request's identities and headers
-/// it may read.
+/// it may read. The default shows the tenant and the session key as their
+/// fingerprints and no header.
+///
+/// The record gains fields: code outside this crate starts from the default
+/// and assigns what the plugin may read, and a pattern of it ends with `..`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Exposure {
     pub tenant: Reveal,
     pub session_key: Reveal,
     pub headers: HeaderSet,
 }
 
-/// What a stage does when its plugin cannot answer (a trap, an exhausted
-/// budget, a decline without a fallback stage, an open breaker).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Failure {
-    /// The stage steps aside: a filter keeps every row, a scorer writes a
-    /// flat score, a picker ranks by the combined scores.
-    #[default]
-    Open,
-    /// The decision sheds, naming the stage: a filter empties the pool, a
-    /// picker declines. A scorer has no shed path and writes a flat score
-    /// under either policy.
-    Closed,
-}
+/// What a stage does when its plugin cannot answer: the word a document
+/// writes of a plugin it names (`plugins.<name>.failure`), and a row's own
+/// for the stages a host builds in code. One type states both.
+pub use crate::document::spec::PluginFailure as Failure;
 
 /// When the plugin is bypassed to its fallbacks for a cool-down: this many
 /// failures (traps, invalid answers, the budget hits the plugin ran out of
@@ -84,7 +74,13 @@ pub enum Failure {
 /// its own frames under a request that states no budget too, so a budget of
 /// at least twice a plugin's usual time keeps one that answers in time under
 /// the mark.
+///
+/// The record gains fields: code outside this crate starts from the default
+/// (five failures in one window of ten seconds, a cool-down of thirty
+/// seconds) and assigns what it states otherwise, and a pattern of it ends
+/// with `..`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BreakerSpec {
     pub failures: u32,
     pub window_micros: u64,

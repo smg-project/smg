@@ -513,3 +513,33 @@ async fn the_client_names_identity_so_a_server_compressing_unasked_answers_in_th
     let key = provider.get_key("k1").await.unwrap();
     assert_eq!(key.jwk.common.key_id.as_deref(), Some("k1"));
 }
+
+/// Both an unknown JWK `kty` and a malformed known key type deserialize into
+/// `AlgorithmParameters::Other` under `jsonwebtoken` 12 and are rejected by
+/// `decoding_key` with a validation failure naming the `kty`.
+#[test]
+fn decoding_key_rejects_unknown_or_malformed_jwk_key_type() {
+    for (raw, expected_kty) in [
+        (
+            json!({ "kty": "AKP", "kid": "unknown-1", "alg": "RS256" }),
+            "AKP",
+        ),
+        (
+            json!({ "kty": "RSA", "kid": "malformed-rsa", "alg": "RS256", "n": "abc" }),
+            "RSA",
+        ),
+    ] {
+        let jwk: Jwk = serde_json::from_value(raw).unwrap();
+        assert!(
+            matches!(jwk.algorithm, AlgorithmParameters::Other(_)),
+            "expected AlgorithmParameters::Other for {expected_kty}, got {:?}",
+            jwk.algorithm
+        );
+
+        let err = decoding_key(&jwk).unwrap_err();
+        assert!(
+            matches!(&err, JwtValidatorError::ValidationFailed(msg) if msg.contains(expected_kty)),
+            "expected ValidationFailed naming {expected_kty}, got {err:?}"
+        );
+    }
+}

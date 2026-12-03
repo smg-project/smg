@@ -22,6 +22,12 @@
 //! is read apart ([`KeySources::target`]), by the one call that places a
 //! request in process.
 //!
+//! A sessions rule can have a request that brings no key issued one
+//! (`issue_session_id`). The id is one more source, read behind the
+//! binding's own under a name no request header bears
+//! ([`ISSUED_SESSION`]). A host that issues ids answers that name, and a
+//! request that brings a key is never asked it.
+//!
 //! [`RequestFacts::client_key`]: crate::engine::RequestFacts::client_key
 //! [`RequestFacts::ring_positions`]: crate::engine::RequestFacts::ring_positions
 //! [`RequestFacts::session_key`]: crate::engine::RequestFacts::session_key
@@ -32,6 +38,38 @@ use crate::{
     names::intern,
     policies::consistent_hashing::LentRing,
 };
+
+/// The first part of the name an issued session id is asked under: the
+/// one source of a key that is no request header and not the request's
+/// own id. The whole name is this part, a colon and the name of the header
+/// the id comes back under: `:session:x-session-id`. A header's name holds
+/// no colon, so no request bears such a name and no document can write it.
+///
+/// A binding whose sessions rule says `issue_session_id` reads it behind
+/// its own sources ([`KeySources::issues`]). The value is a key as the
+/// header the id comes back under would hand it. So the request that
+/// brings the id back keys as the one that was issued it. The key's source
+/// reads so: [`KeySource::Header`] of the whole name.
+pub const ISSUED_SESSION: &str = ":session";
+
+/// The header an issued id comes back under, as the name `asked` says it:
+/// what stands behind [`ISSUED_SESSION`] and its colon. `None` for a
+/// name of any other form, a request header's among them.
+#[cfg(feature = "in-process")]
+pub(crate) fn issued_under(asked: &str) -> Option<&str> {
+    asked.strip_prefix(ISSUED_SESSION)?.strip_prefix(':')
+}
+
+/// Whether `name` is an issued id's source and no request header: it
+/// begins with [`ISSUED_SESSION`]. Every test of a source's name asks it
+/// here, by that first part alone.
+fn is_issued(name: &str) -> bool {
+    name.starts_with(ISSUED_SESSION)
+}
+
+/// The bytes of an id the engine's own issuer draws: the header an issued
+/// id comes back under takes that many.
+pub(crate) const ISSUED_BYTES: usize = 32;
 
 /// The sources a binding's requests take their routing key from, as a host
 /// reads them ([`AppliedSpec::key_sources_for`]): in order, and the first
@@ -45,6 +83,8 @@ pub struct KeySources {
     /// The header of the block's target source, where it names one
     /// ([`Self::target`]): no source of a key.
     target: Option<Box<str>>,
+    /// That header's name as a map of headers finds it.
+    target_kept: KeptName,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +93,9 @@ struct Source {
     /// its source past the document it was derived under. `None` for the
     /// request's own id.
     header: Option<&'static str>,
+    /// The header's name as a map of headers finds it: none for the
+    /// request's own id.
+    kept: KeptName,
     /// The most bytes of a value this source hands.
     max_bytes: usize,
     /// Whether the key leaves in the clear: the document lets a stage read
@@ -61,6 +104,35 @@ struct Source {
     /// Whether the source tells one client from another: it hands the
     /// client's key and never the session's.
     client: bool,
+}
+
+/// What a source finds of a request.
+enum Found<'a> {
+    /// The source is the request's own id.
+    Rid,
+    /// The source's header, by its name, and the value under it as sent.
+    Header(&'static str, &'a [u8]),
+}
+
+impl Source {
+    /// What the source finds of a request whose headers `read` holds:
+    /// `None` where the request carries no such header. The kept form is
+    /// asked first, so a request with no such header is passed over on
+    /// one test.
+    #[inline(always)]
+    fn find<'a>(&self, read: &impl SourceRead<'a>) -> Option<Found<'a>> {
+        #[cfg(feature = "in-process")]
+        if let Some(parsed) = &self.kept.parsed {
+            // A kept form is a header's: the name stands beside it.
+            debug_assert!(self.header.is_some(), "a kept form is a header's");
+            let value = read.by_parsed(parsed)?;
+            return Some(Found::Header(self.header.unwrap_or_default(), value));
+        }
+        match self.header {
+            Some(name) => Some(Found::Header(name, read.by_name(name)?)),
+            None => Some(Found::Rid),
+        }
+    }
 }
 
 /// Where a derived key came from.
@@ -116,16 +188,168 @@ pub struct DerivedKeys<'a> {
     pub ring_position: Option<u64>,
 }
 
+impl<'a> DerivedKeys<'a> {
+    /// The keys of a request that carries the routing key `key`: no
+    /// client's key is read beside one. `ring_position` is where the key's
+    /// text stands on the ring its caller lends, none where none is lent.
+    pub(crate) const fn keyed(key: DerivedKey<'a>, ring_position: Option<u64>) -> Self {
+        Self {
+            session: Some(key),
+            client_key: 0,
+            ring_position,
+        }
+    }
+
+    /// The keys of a request that carries no routing key, by `client`,
+    /// its client's value as [`KeySources::client`] answered it: none for
+    /// a request that carries neither. `place` is asked where that
+    /// value's text stands on the ring the request's caller lends, and is
+    /// not asked for a request with no such value.
+    pub(crate) fn of_client(
+        client: Option<&'a str>,
+        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
+    ) -> Self {
+        Self {
+            session: None,
+            client_key: client.map_or(0, |value| fingerprint(value.as_bytes())),
+            ring_position: client.and_then(|value| place(value, None)),
+        }
+    }
+}
+
+/// A header's name in the form an HTTP server's map of headers finds it
+/// by, parsed once where a document is applied: a reader that holds such a
+/// map finds the header by it, and no name is parsed at a request
+/// ([`SourceRead::by_parsed`]).
+///
+/// It holds no such form for a name the map would write another way than
+/// the document does, and none in a build that holds no such map: the
+/// header is then read by its text, as the document writes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptName {
+    #[cfg(feature = "in-process")]
+    parsed: Option<http::HeaderName>,
+}
+
+impl KeptName {
+    /// The kept form of `name`, a header's name as a document writes it.
+    pub(crate) fn of(name: &str) -> Self {
+        #[cfg(feature = "in-process")]
+        {
+            let parsed = http::HeaderName::from_bytes(name.as_bytes()).ok();
+            Self {
+                parsed: parsed.filter(|parsed| parsed.as_str() == name),
+            }
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            let _ = name;
+            Self {}
+        }
+    }
+
+    /// The value of the header `name`, whose kept form this is, as `read`
+    /// finds it: by the kept form where there is one.
+    #[inline]
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "a build with no map of headers keeps no parsed form"
+        )
+    )]
+    pub(crate) fn read<'a>(&self, name: &str, read: &impl SourceRead<'a>) -> Option<&'a [u8]> {
+        #[cfg(feature = "in-process")]
+        if let Some(parsed) = &self.parsed {
+            return read.by_parsed(parsed);
+        }
+        read.by_name(name)
+    }
+}
+
+/// How a request's headers are read for the names a document writes: by a
+/// header's lowercase name. A function of a name is such a reader.
+pub(crate) trait SourceRead<'a> {
+    /// The value of the header `name`, where the request carries it.
+    fn by_name(&self, name: &str) -> Option<&'a [u8]>;
+
+    /// [`Self::by_name`] for a name in its kept form ([`KeptName`]). A
+    /// reader that does not say reads by the name's text, which is the
+    /// name the document writes.
+    #[cfg(feature = "in-process")]
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.by_name(name.as_str())
+    }
+}
+
+impl<'a, F: Fn(&str) -> Option<&'a [u8]>> SourceRead<'a> for F {
+    fn by_name(&self, name: &str) -> Option<&'a [u8]> {
+        self(name)
+    }
+}
+
 impl KeySources {
     /// The sources of `binding`: its `routing_key` block, or the headers of
     /// its sessions rule where the rule names them. `None` where the
     /// binding names neither: its requests carry no key.
     pub(crate) fn of_binding(binding: &BindingSpec, view: &ViewSpec) -> Option<Self> {
-        match (&binding.routing_key, &binding.sessions) {
-            (Some(block), _) => Some(Self::of_block(block, view)),
-            (None, Some(rule)) if !rule.sticky_header.is_empty() => Some(Self::of_rule(rule)),
-            _ => None,
-        }
+        let sources = match (&binding.routing_key, &binding.sessions) {
+            (Some(block), _) => Self::of_block(block, view),
+            (None, Some(rule)) if !rule.sticky_header.is_empty() => Self::of_rule(rule),
+            _ => return None,
+        };
+        let rule = binding.sessions.as_ref();
+        let issues = rule.is_some_and(|rule| rule.issue_session_id);
+        Some(if issues { sources.issuing() } else { sources })
+    }
+
+    /// These sources with the issued id's behind them. Its name says the
+    /// header the id comes back under ([`ISSUED_SESSION`]): so the value
+    /// that answers the name learns that header from the ask itself, of
+    /// the binding and the spec that decide. The source takes the bytes
+    /// that header takes, and its key leaves in the clear where that
+    /// header's does. Its name is no header's, so it keeps no parsed form
+    /// and is asked by its text. Sources with no such header stay as they
+    /// are: the validator refuses the rule over them.
+    fn issuing(mut self) -> Self {
+        let Some(under) = self.returned() else {
+            return self;
+        };
+        let name = under.header.unwrap_or_default();
+        let issued = Source {
+            header: Some(intern(&format!("{ISSUED_SESSION}:{name}"))),
+            kept: KeptName::default(),
+            ..under.clone()
+        };
+        let mut sources = std::mem::take(&mut self.sources).into_vec();
+        sources.push(issued);
+        self.sources = sources.into();
+        self
+    }
+
+    /// The source an issued id comes back under: the first header that
+    /// hands a session's key and takes an id's bytes. The target's header
+    /// is passed over where it hands a session's key too: a request names
+    /// a worker by the number under it ([`Self::target`]), and an id is no
+    /// number.
+    fn returned(&self) -> Option<&Source> {
+        let target = self.target.as_deref();
+        let mut session = self.sources.iter().filter(|source| !source.client);
+        session.find(|source| {
+            let takes = |name| !is_issued(name) && Some(name) != target;
+            source.header.is_some_and(takes) && source.max_bytes >= ISSUED_BYTES
+        })
+    }
+
+    /// The header a request brings an issued id back under, where the
+    /// binding's rule issues one. It is the first header these sources
+    /// read a session's key from that takes an id's thirty-two bytes and
+    /// is not the target's. A host hands the id out under it. `None`
+    /// where the rule issues none.
+    pub fn issues(&self) -> Option<&str> {
+        let last = self.sources.last()?;
+        let issues = last.header.is_some_and(is_issued);
+        self.returned().filter(|_| issues)?.header
     }
 
     fn of_block(block: &RoutingKeySpec, view: &ViewSpec) -> Self {
@@ -141,6 +365,11 @@ impl KeySources {
                     .as_ref()
                     .is_none_or(|name| view.headers.contains(name)),
                 header: source.header.as_deref().map(intern),
+                kept: source
+                    .header
+                    .as_deref()
+                    .map(KeptName::of)
+                    .unwrap_or_default(),
                 max_bytes: bytes(source.max_bytes.unwrap_or(KEY_BYTES)),
                 client: source.client,
             })
@@ -149,6 +378,7 @@ impl KeySources {
             sources,
             strip_lineage: block.strip_lineage,
             target: target.map(Box::from),
+            target_kept: target.map(KeptName::of).unwrap_or_default(),
         }
     }
 
@@ -164,6 +394,7 @@ impl KeySources {
             .iter()
             .map(|name| Source {
                 header: Some(intern(name)),
+                kept: KeptName::of(name),
                 max_bytes: bytes(KEY_BYTES),
                 plain: true,
                 client: false,
@@ -173,13 +404,16 @@ impl KeySources {
             sources,
             strip_lineage: false,
             target: None,
+            target_kept: KeptName::default(),
         }
     }
 
     /// The headers these sources read, in order: what a host keeps of a
-    /// request for [`Self::derive`].
+    /// request for [`Self::derive`]. An issued id's name is no header and
+    /// is not among them.
     pub fn headers(&self) -> impl Iterator<Item = &str> {
-        self.sources.iter().filter_map(|source| source.header)
+        let named = self.sources.iter().filter_map(|source| source.header);
+        named.filter(|name| !is_issued(name))
     }
 
     /// Whether a source is the request's own id: a host that reads it keeps
@@ -198,6 +432,10 @@ impl KeySources {
     /// and retry suffixes leave the key ([`strip_lineage`]): a header is
     /// measured as sent, and the request's id without them. `None` where no
     /// source holds a value: the request carries no key.
+    ///
+    /// Under a rule that issues a session id `header` is asked the issued
+    /// id's name too, behind every other source ([`ISSUED_SESSION`]). A
+    /// reader that issues none answers nothing under it.
     pub fn derive<'a>(
         &self,
         header: impl Fn(&str) -> Option<&'a [u8]>,
@@ -207,39 +445,50 @@ impl KeySources {
     }
 
     /// [`Self::derive`], with the key's text as its source handed it: the
-    /// text a lent ring places the request by.
-    fn session<'a>(
+    /// text a lent ring places the request by. A maker that is asked ahead
+    /// of its request's making whether the request states a key asks it
+    /// here, and keeps what it was answered for that making
+    /// ([`Self::derive_keys_from`], [`DerivedKeys::keyed`]): the one rule
+    /// says the key both times.
+    ///
+    /// Built into each caller, by a mark that takes the compiler's size
+    /// bound off, and written as one loop: the engine's own call asks it
+    /// at two places by one reader's type. One copy with two callers stays
+    /// a call, and so does an iterator's pass over the sources. A request
+    /// that carries no key pays for either.
+    #[inline(always)]
+    pub(crate) fn session<'a>(
         &self,
-        header: &impl Fn(&str) -> Option<&'a [u8]>,
+        header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
     ) -> Option<(DerivedKey<'a>, &'a str)> {
-        let lineage = |key| {
-            if self.strip_lineage {
-                strip_lineage(key)
-            } else {
-                key
+        for source in &self.sources {
+            if source.client {
+                continue;
             }
-        };
-        let mut session = self.sources.iter().filter(|source| !source.client);
-        session.find_map(|source| {
-            let (key, from) = match source.header {
-                Some(name) => {
-                    let value = header(name)?;
+            let (key, from) = match source.find(header) {
+                Some(Found::Header(name, value)) => {
                     if value.is_empty() || value.len() > source.max_bytes {
-                        return None;
+                        continue;
                     }
-                    let value = std::str::from_utf8(value).ok()?;
-                    (lineage(value), KeySource::Header(name))
+                    let Ok(value) = std::str::from_utf8(value) else {
+                        continue;
+                    };
+                    (self.lineage(value), KeySource::Header(name))
                 }
                 // The suffixes are the gateway's own marks on an id: the id
                 // is measured as the key it hands.
-                None => {
-                    let key = lineage(rid?);
+                Some(Found::Rid) => {
+                    let Some(rid) = rid else {
+                        continue;
+                    };
+                    let key = self.lineage(rid);
                     if key.is_empty() || key.len() > source.max_bytes {
-                        return None;
+                        continue;
                     }
                     (key, KeySource::Rid)
                 }
+                None => continue,
             };
             let derived = DerivedKey {
                 key: if source.plain {
@@ -249,8 +498,20 @@ impl KeySources {
                 },
                 source: from,
             };
-            Some((derived, key))
-        })
+            return Some((derived, key));
+        }
+        None
+    }
+
+    /// `key` as the sources hand it: without its turn and retry suffixes
+    /// under `strip_lineage` ([`strip_lineage`]), and whole otherwise.
+    #[inline]
+    fn lineage<'k>(&self, key: &'k str) -> &'k str {
+        if self.strip_lineage {
+            strip_lineage(key)
+        } else {
+            key
+        }
     }
 
     /// The request's client key: the fingerprint of the value under the
@@ -265,10 +526,30 @@ impl KeySources {
     }
 
     /// The value [`Self::derive_client`] takes the client's key of, where
-    /// it can be handed: visible ASCII, and so text.
-    fn client<'a>(&self, header: &impl Fn(&str) -> Option<&'a [u8]>) -> Option<&'a str> {
-        let mut clients = self.sources.iter().filter(|source| source.client);
-        text(clients.find_map(|source| header(source.header?))?)
+    /// it can be handed: visible ASCII, and so text. A maker that is
+    /// asked ahead of its request's making whether the request states a
+    /// client's value asks it here, and keeps what it was answered for
+    /// that making ([`DerivedKeys::of_client`]): the one rule says the
+    /// value both times. Built into each caller as one loop, as
+    /// [`Self::session`] is.
+    #[inline(always)]
+    pub(crate) fn client<'a>(&self, header: &impl SourceRead<'a>) -> Option<&'a str> {
+        for source in &self.sources {
+            if !source.client {
+                continue;
+            }
+            if let Some(Found::Header(_, value)) = source.find(header) {
+                return text(value);
+            }
+        }
+        None
+    }
+
+    /// Whether a routing key a header hands is that header's whole value:
+    /// no lineage suffix leaves it ([`strip_lineage`]). The header's text
+    /// is then the key's own, where the key leaves in the clear.
+    pub(crate) const fn hands_values_whole(&self) -> bool {
+        !self.strip_lineage
     }
 
     /// Whether the block names a target source: a host reads
@@ -286,7 +567,15 @@ impl KeySources {
     /// `+` ahead of them or none. Which workers it counts, and so which
     /// worker it reaches, is its reader's to say.
     pub fn target<'a>(&self, header: impl Fn(&str) -> Option<&'a [u8]>) -> Option<Option<u32>> {
-        let named = text(header(self.target.as_deref()?)?)?;
+        self.target_by(&header)
+    }
+
+    /// [`Self::target`] by a reader of a document's names
+    /// ([`SourceRead`]): the engine's own placing call reads the header by
+    /// its kept name.
+    pub(crate) fn target_by<'a>(&self, header: &impl SourceRead<'a>) -> Option<Option<u32>> {
+        let name = self.target.as_deref()?;
+        let named = text(self.target_kept.read(name, header)?)?;
         Some(named.parse().ok())
     }
 
@@ -326,20 +615,24 @@ impl KeySources {
         rid: Option<&'a str>,
         place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
     ) -> DerivedKeys<'a> {
-        match self.session(&header, rid) {
-            Some((key, text)) => DerivedKeys {
-                session: Some(key),
-                client_key: 0,
-                ring_position: place(text, Some(key.source)),
-            },
-            None => {
-                let client = self.client(&header);
-                DerivedKeys {
-                    session: None,
-                    client_key: client.map_or(0, |value| fingerprint(value.as_bytes())),
-                    ring_position: client.and_then(|value| place(value, None)),
-                }
-            }
+        let session = self.session(&header, rid);
+        self.derive_keys_from(session, header, place)
+    }
+
+    /// [`Self::derive_keys_by`] behind the request's routing key, which
+    /// `session` hands as [`Self::session`] answered it for the same
+    /// request: the sources of the key are read no second time. The
+    /// client's sources are read here, where the request carries no
+    /// routing key.
+    pub(crate) fn derive_keys_from<'a>(
+        &self,
+        session: Option<(DerivedKey<'a>, &'a str)>,
+        header: impl SourceRead<'a>,
+        place: impl FnOnce(&str, Option<KeySource<'a>>) -> Option<u64>,
+    ) -> DerivedKeys<'a> {
+        match session {
+            Some((key, text)) => DerivedKeys::keyed(key, place(text, Some(key.source))),
+            None => DerivedKeys::of_client(self.client(&header), place),
         }
     }
 }

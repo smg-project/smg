@@ -119,6 +119,13 @@ class _ContextLengthContract:
     mock="RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8",
 )
 @pytest.mark.workers(extra_engine_args=_WINDOW_ARGS)
+# The first answer of a prefill worker that has just started can take longer
+# than the gateway's default silence threshold of three seconds; the gateway
+# then gives up on the worker, and after a few such requests the worker's
+# breaker opens and the pair serves nothing. These cases are about the
+# context window, not about a worker's first answer, so the gateway waits
+# for it here.
+@pytest.mark.gateway(extra_args=["--worker-wedge-secs", "120"])
 @pytest.mark.parametrize(
     "setup_backend", [pytest.param(("pd_grpc", (1, 1)), id="1p1d")], indirect=True
 )

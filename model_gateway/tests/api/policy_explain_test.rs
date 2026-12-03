@@ -93,6 +93,8 @@ async fn gateway_over(
         .worker_startup_check_interval_secs(1)
         .build_unchecked();
     config.health_check.disable_health_check = true;
+    // The cases read which worker served a request off its answer.
+    config.debug_headers = true;
     turned(&mut config);
     if let Some(sample) = sample {
         sampled(&mut config, sample);
@@ -521,7 +523,9 @@ async fn a_worker_is_sent_no_header_of_the_private_name() {
 /// decode of a pair record what they are sent of a generation request and
 /// of a count of tokens: each request carries the request-id header the
 /// client sent and none under the private name. Both requests are found by
-/// the client's id, with the prefill as the one target.
+/// the client's id, with the prefill as the one target. A count of tokens
+/// that states no id is found by the id its response's `x-request-id`
+/// header shows, and its worker is sent none under the private name.
 #[tokio::test]
 async fn a_pairs_workers_are_sent_no_header_of_the_private_name() {
     let mut config = RouterConfig::builder()
@@ -558,6 +562,10 @@ async fn a_pairs_workers_are_sent_no_header_of_the_private_name() {
         "model": RECORDED_MODEL,
         "messages": [{"role": "user", "content": "count me"}],
     });
+    // A count of tokens that states no id, sent behind the two that state one.
+    let mut unnamed = posted("/v1/messages/count_tokens", &count);
+    let private = HeaderValue::from_static("a-clients-value");
+    unnamed.headers_mut().insert(PRIVATE_HEADER, private);
     for (path, asked, id) in [
         ("/generate", generation, "explain-recorded-pair"),
         ("/v1/messages/count_tokens", count, "explain-recorded-count"),
@@ -571,6 +579,10 @@ async fn a_pairs_workers_are_sent_no_header_of_the_private_name() {
         let target = one_target(&app, id).await;
         assert_eq!(target, json!(prefill), "{path}");
     }
+    let (status, headers, answer) = sent(&app, unnamed).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let target = one_target(&app, &own_id(&headers)).await;
+    assert_eq!(target, json!(prefill), "no id stated");
 
     let (prefill_got, decode_got) = (prefill_got.lock().await, decode_got.lock().await);
     for (side, got) in [("prefill", &prefill_got), ("decode", &decode_got)] {
@@ -581,9 +593,9 @@ async fn a_pairs_workers_are_sent_no_header_of_the_private_name() {
         }
         assert!(!holds_the_private_header(got), "{side}: {:?}", listed(got));
     }
-    // A count of tokens goes to the prefill alone.
+    // Each count of tokens goes to the prefill alone.
     let counts = sent_to(&prefill_got, "/v1/messages/count_tokens");
-    assert_eq!(counts.len(), 1, "{:?}", listed(&prefill_got));
+    assert_eq!(counts.len(), 2, "{:?}", listed(&prefill_got));
     assert_eq!(counts[0]["x-request-id"], "explain-recorded-count");
     let counted_by_decode = sent_to(&decode_got, "/v1/messages/count_tokens");
     assert!(counted_by_decode.is_empty(), "{:?}", listed(&decode_got));
@@ -821,6 +833,122 @@ async fn a_grpc_pairs_request_that_states_no_id_is_read_by_the_gateways_own_id()
         let sent_to = format!("grpc://127.0.0.1:{prefill}");
         assert_eq!(targets[0]["url"], json!(sent_to), "{limit}: {kept}");
     }
+}
+
+/// The policy spec of the case below: three `pd-pair` bindings that take
+/// every model's requests. The first takes a request whose `x-tier` header
+/// says `gold`, the second a prompt of eight tokens or more, and the third
+/// every other request. Each names a prefill profile of its own, and all
+/// three name the one decode profile.
+#[expect(clippy::expect_used, reason = "test helper: failures should panic")]
+fn pairs_by_request() -> PolicySpec {
+    let spec = json!({
+        "apiVersion": "smg.policy/v1",
+        "view": {"headers": ["x-tier"]},
+        "profiles": {
+            "tier": {"pick": "random"},
+            "long": {"pick": "random"},
+            "short": {"pick": "random"},
+            "decode": {"pick": "random"},
+        },
+        "bindings": [
+            {
+                "match": {"header": {"name": "x-tier", "values": ["gold"]}},
+                "plan": "pd-pair",
+                "profiles": {"prefill": "tier", "decode": "decode"},
+            },
+            {
+                "match": {"prompt_tokens": {"min": 8}},
+                "plan": "pd-pair",
+                "profiles": {"prefill": "long", "decode": "decode"},
+            },
+            {"plan": "pd-pair", "profiles": {"prefill": "short", "decode": "decode"}},
+        ],
+    });
+    serde_json::from_value(spec).expect("a well-formed policy spec")
+}
+
+/// A pair's first decision runs under the binding its request takes, on
+/// both pair routes. The gateway starts under a policy spec whose `pd-pair`
+/// bindings match on a header and on a prompt's size
+/// ([`pairs_by_request`]): its own check takes the spec. The decision kept
+/// of a request names the binding the request took and that binding's
+/// prefill profile. A long prompt takes the second binding and a short one
+/// the third. A request that carries the header takes the first, whatever
+/// its prompt's size. The HTTP pair route holds no token ids and reads a
+/// prompt's size as its text's bytes over four. The gRPC pair route counts
+/// the ids of its tokenizer.
+#[tokio::test]
+async fn a_pairs_decision_is_kept_under_the_binding_its_request_takes() {
+    const MODEL: &str = "explain-pairs-by-request-model";
+    // Sixteen words of the mock tokenizer's vocabulary, and two of them.
+    let long = ["Hello world test token"; 4].join(" ");
+    let short = "Hello world";
+
+    // The HTTP pair route, over a prefill and a decode that record.
+    let mut config = RouterConfig::builder()
+        .prefill_decode_mode(vec![], vec![])
+        .host("127.0.0.1")
+        .port(0)
+        .worker_startup_timeout_secs(5)
+        .worker_startup_check_interval_secs(1)
+        .build_unchecked();
+    config.health_check.disable_health_check = true;
+    sampled_under(&mut config, pairs_by_request(), 1);
+    let gateway = AppTestContext::new_with_config(config, vec![]).await;
+    for kind in [WorkerType::Prefill, WorkerType::Decode] {
+        let (url, _) = recording_worker(StatusCode::OK, json!({"text": "ok"})).await;
+        registered(&gateway, &url, kind, RuntimeType::Unspecified);
+    }
+    let http = gateway.create_app();
+
+    // The gRPC pair route, over a canned prefill and a canned decode.
+    let canned = || {
+        serve_canned_worker(Canned {
+            model: MODEL,
+            gen_delay: Duration::ZERO,
+            output_tokens: 2,
+        })
+    };
+    let (prefill, decode) = (canned().await, canned().await);
+    let mut config = grpc_router_config()
+        .prefill_decode_mode(vec![], vec![])
+        .build_unchecked();
+    sampled_under(&mut config, pairs_by_request(), 1);
+    let context = grpc_test_context(config, MODEL).await;
+    let workers = grpc_workers(
+        &[(prefill, WorkerType::Prefill), (decode, WorkerType::Decode)],
+        RuntimeType::TokenSpeed,
+        MODEL,
+    );
+    let router: Arc<dyn RouterTrait> = Arc::from(grpc_router(&context, workers).await);
+    let grpc = create_test_app_with_context(router, context);
+
+    for (route, app, model) in [("http", &http, RECORDED_MODEL), ("grpc", &grpc, MODEL)] {
+        for (id, text, tier, binding, profile) in [
+            ("pair-long", long.as_str(), None, 1, "long"),
+            ("pair-short", short, None, 2, "short"),
+            ("pair-short-gold", short, Some("gold"), 0, "tier"),
+            ("pair-long-gold", long.as_str(), Some("gold"), 0, "tier"),
+        ] {
+            let asked = json!({"model": model, "text": text, "stream": false});
+            let mut request = posted("/generate", &asked);
+            let headers = request.headers_mut();
+            headers.insert("x-request-id", HeaderValue::from_static(id));
+            if let Some(tier) = tier {
+                headers.insert("x-tier", HeaderValue::from_static(tier));
+            }
+            let (status, _, answer) = sent(app, request).await;
+            assert_eq!(status, StatusCode::OK, "{route} {id}: {answer}");
+            let (status, _, kept) = sent(app, explain(id)).await;
+            assert_eq!(status, StatusCode::OK, "{route} {id}: {kept}");
+            assert_eq!(kept["plan_name"], json!("pd-pair"), "{route} {id}: {kept}");
+            assert_eq!(kept["binding"], json!(binding), "{route} {id}: {kept}");
+            assert_eq!(kept["profile_name"], json!(profile), "{route} {id}: {kept}");
+        }
+    }
+
+    gateway.shutdown().await;
 }
 
 /// A run in a task of its own states the gateway's id too. A Responses

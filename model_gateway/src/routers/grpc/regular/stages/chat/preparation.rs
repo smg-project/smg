@@ -1,9 +1,11 @@
 //! Chat preparation stage: Filter tools, process messages, tokenize, build constraints
 
+use std::sync::Arc;
+
 use axum::response::Response;
 use openai_protocol::{
     chat::ChatCompletionRequest,
-    common::{ToolChoice, ToolChoiceValue},
+    common::{Tool, ToolChoice, ToolChoiceValue},
     profile::ProviderProfile,
 };
 use tracing::{error, warn};
@@ -12,7 +14,7 @@ use crate::routers::{
     common::snapshot::RoutingPool,
     error,
     grpc::{
-        context::{PreparationOutput, RequestContext},
+        context::{EncodeOutputs, PreparationOutput, RequestContext},
         multimodal,
         regular::{
             stages::{
@@ -57,7 +59,7 @@ impl ChatPreparationStage {
     async fn prepare_chat(
         &self,
         ctx: &mut RequestContext,
-        request: &ChatCompletionRequest,
+        request: &Arc<ChatCompletionRequest>,
     ) -> Result<(), Response> {
         // Which parser reads this response: the request's X-SMG-Parser header
         // when it carries one, else the gateway's --parser flag (see
@@ -87,12 +89,26 @@ impl ChatPreparationStage {
 /// `ctx.state.preparation`.
 pub(crate) async fn prepare_chat_like(
     ctx: &mut RequestContext,
-    request: &ChatCompletionRequest,
+    request: &Arc<ChatCompletionRequest>,
     wire_pools: &'static [RoutingPool],
 ) -> Result<(Vec<u32>, ProcessedMessages, symphony::PreparedConstraint), Response> {
     // Validate against the rendered tool set, which allowed_tools may narrow.
-    let body_ref = utils::request_as_rendered(request);
-    utils::validate_chat_template_content_parts(&body_ref)
+    let mut body_ref = utils::request_as_rendered(request);
+    // How this request's road lists its media. The prepared-input road built
+    // its list ahead of this stage, in request order, and binds the prompt's
+    // placeholders in that order: until that list follows the rendered
+    // prompt, the stage keeps such a request to the roles and to the plan
+    // that order is right for. Every other road lists its media as the
+    // prompt holds them.
+    let media_listing = if matches!(
+        ctx.state.encode_outputs,
+        Some(EncodeOutputs::PreparedInput(_))
+    ) {
+        utils::MediaListing::RequestOrder
+    } else {
+        utils::MediaListing::AsRendered
+    };
+    utils::validate_chat_template_content_parts(&body_ref, media_listing)
         .map_err(|e| error::bad_request("unsupported_content_part", e))?;
     {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
@@ -110,6 +126,25 @@ pub(crate) async fn prepare_chat_like(
         )
         .map_err(|e| error::bad_request("logit_bias_invalid_key", e))?;
 
+        // The plan of the request's media. A road that lists them as the
+        // prompt holds them refuses, here, a media part in a message the
+        // rendered prompt leaves out (the template takes that message as
+        // text alone): as at the door above, before anything of the request
+        // is counted, fetched or sent. The count of the declared tools tells
+        // an empty list, which renders no tools message, from one that does.
+        let plan = match media_listing {
+            utils::MediaListing::AsRendered => multimodal::media_plan_chat_as_rendered(
+                &request.messages,
+                &request.other,
+                &*tokenizer,
+                body_ref.tools.as_deref().map(<[_]>::len),
+            )
+            .map_err(|e| error::bad_request("unsupported_content_part", e))?,
+            utils::MediaListing::RequestOrder => {
+                multimodal::media_plan_chat(&request.messages, &request.other)
+            }
+        };
+
         // The media-part order and, for a request with media, the plan and
         // the placeholder tokens, resolved from the registries as the
         // Messages stage resolves them (`multimodal::resolve_media`).
@@ -119,7 +154,7 @@ pub(crate) async fn prepare_chat_like(
             model_id,
             &*tokenizer,
             "ChatPreparationStage::execute",
-            || multimodal::media_plan_chat(&request.messages),
+            || plan,
             true,
             body_ref.tools.is_some(),
         )
@@ -133,15 +168,66 @@ pub(crate) async fn prepare_chat_like(
         let provider = ProviderProfile::for_model(&request.model);
         ctx.state.provider = Some(provider);
 
-        // Step 1: Process messages and apply chat template
-        let (processed_messages, prompt_encoding) =
-            match utils::process_chat_messages_with_placeholders(
-                &body_ref,
-                &*tokenizer,
+        // Step 1: Process messages and apply chat template (a render long
+        // enough to hold this thread for milliseconds runs on the blocking
+        // pool, see `utils::render_chat_blocking`)
+        let (mut processed_messages, prompt_encoding, forced_calls) =
+            match utils::render_chat_blocking(
+                request,
+                &mut body_ref,
+                &tokenizer,
                 media.placeholders(),
                 media_order,
                 provider,
-            ) {
+                // Asked once at most, and only for a history that holds a
+                // thought beside calls or a turn of several calls: the table
+                // that reads the model is decided for it as
+                // `reading::prepare` decides it below.
+                &|| {
+                    reading::call_turns(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+                // Asked only for a request that declares a tool with no
+                // description: the same table, by the same rule.
+                &|| {
+                    reading::needs_tool_descriptions(
+                        &ctx.components,
+                        ctx.state.parser,
+                        &ctx.input.model_id,
+                        &request.model,
+                    )
+                },
+                // The same two for a render that takes the blocking pool,
+                // which borrows nothing of this task: made from the bound on
+                // alone, over handles of their own.
+                || {
+                    let (components, parser) = (Arc::clone(&ctx.components), ctx.state.parser);
+                    let (model_id, asked) = (ctx.input.model_id.clone(), Arc::clone(request));
+                    let call_turns = {
+                        let (components, model_id, asked) = (
+                            Arc::clone(&components),
+                            model_id.clone(),
+                            Arc::clone(&asked),
+                        );
+                        move || reading::call_turns(&components, parser, &model_id, &asked.model)
+                    };
+                    let needs_tool_descriptions = move || {
+                        reading::needs_tool_descriptions(
+                            &components,
+                            parser,
+                            &model_id,
+                            &asked.model,
+                        )
+                    };
+                    (call_turns, needs_tool_descriptions)
+                },
+            )
+            .await
+            {
                 Ok(msgs) => msgs,
                 Err(e) => {
                     // Only a refusal typed as the request's own is the
@@ -177,7 +263,7 @@ pub(crate) async fn prepare_chat_like(
         } = prepare_rendered_prompt(
             ctx,
             &tokenizer,
-            &processed_messages.text,
+            &mut processed_messages.text,
             prompt_encoding,
             media.media,
             wire_pools,
@@ -197,8 +283,8 @@ pub(crate) async fn prepare_chat_like(
         // All of it, and whether the decoder keeps the special tokens the
         // reader needs, is decided as for a Messages request
         // (`reading::prepare`). Only the chat stage chooses a parser:
-        // transcription, which shares this preparation, keeps the legacy
-        // parsers.
+        // transcription, which shares this preparation, takes the legacy
+        // choice (the legacy parsers, or the table a model's cards mark).
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,
@@ -210,6 +296,11 @@ pub(crate) async fn prepare_chat_like(
             ctx,
             symphony::Asks::Chat(request),
             &constraint_tools,
+            kept_for_callable(
+                forced_calls.as_deref(),
+                body_ref.tools.as_deref(),
+                &constraint_tools,
+            ),
             &processed_messages.text,
             utils::chat_reasoning_starts_in_rendered_prefill_for(
                 request,
@@ -286,189 +377,20 @@ fn skips_special_tokens(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use openai_protocol::validated::Normalizable;
-    use serde_json::{json, Value};
-
-    use super::*;
-    use crate::routers::grpc::testing::tool;
-
-    /// A system message declaring `tools`, as the profiles that read such
-    /// declarations take it.
-    fn declaring(tools: &[Value]) -> Value {
-        json!({"role": "system", "content": "", "tools": tools})
-    }
-
-    fn user() -> Value {
-        json!({"role": "user", "content": "weather?"})
-    }
-
-    /// A request as the HTTP layer hands it on: normalized, so an empty `tools`
-    /// list has become `tool_choice: none`.
-    fn request(value: Value) -> ChatCompletionRequest {
-        let mut request: ChatCompletionRequest =
-            serde_json::from_value(value).expect("request deserializes");
-        request.normalize();
-        request
-    }
-
-    /// [`skips_special_tokens`] under the request's own provider profile.
-    fn skips(request: &ChatCompletionRequest, json_schema_constraint: bool, kept: bool) -> bool {
-        skips_special_tokens(
-            request,
-            ProviderProfile::for_model(&request.model),
-            json_schema_constraint,
-            kept,
-        )
-    }
-
-    fn message_level_only() -> ChatCompletionRequest {
-        request(json!({
-            "model": "kimi-k3",
-            "messages": [declaring(&[tool("get_weather")]), user()]
-        }))
-    }
-
-    #[test]
-    fn tools_keep_the_special_tokens_wherever_they_are_declared() {
-        let request_level_only = request(json!({
-            "model": "kimi-k3",
-            "messages": [user()],
-            "tools": [tool("get_time")]
-        }));
-        assert!(!skips(&request_level_only, false, false));
-
-        assert!(!skips(&message_level_only(), false, false));
-
-        let both = request(json!({
-            "model": "kimi-k3",
-            "messages": [declaring(&[tool("get_weather")]), user()],
-            "tools": [tool("get_time")]
-        }));
-        assert!(!skips(&both, false, false));
-
-        // No tools anywhere: the request's own setting, whichever way it goes.
-        let none = request(json!({"model": "kimi-k3", "messages": [user()]}));
-        assert!(skips(&none, false, false));
-        let kept = request(json!({
-            "model": "kimi-k3",
-            "messages": [user()],
-            "skip_special_tokens": false
-        }));
-        assert!(!skips(&kept, false, false));
-    }
-
-    #[test]
-    fn conflicting_declarations_resolve_as_the_other_gates_resolve_them() {
-        // An empty request-level list beside a message's declaration: the
-        // normalizer's `tool_choice: none` switches the calls off, as it does
-        // without the message, so the parser is off too and nothing is kept.
-        let empty_list = request(json!({
-            "model": "kimi-k3",
-            "messages": [declaring(&[tool("get_weather")]), user()],
-            "tools": []
-        }));
-        assert!(matches!(
-            empty_list.tool_choice,
-            Some(ToolChoice::Value(ToolChoiceValue::None))
-        ));
-        assert!(skips(&empty_list, false, false));
-
-        // `tool_choice: none` written by the client, over a message's declaration.
-        let switched_off = request(json!({
-            "model": "kimi-k3",
-            "messages": [declaring(&[tool("get_weather")]), user()],
-            "tool_choice": "none"
-        }));
-        assert!(skips(&switched_off, false, false));
-
-        // A message's declaration under a profile that reads none widens nothing.
-        let unread = request(json!({
-            "model": "self-hosted-model",
-            "messages": [declaring(&[tool("get_weather")]), user()]
-        }));
-        assert!(skips(&unread, false, false));
-    }
-
-    #[test]
-    fn the_constraint_and_the_reasoning_markers_decide_before_the_tools() {
-        // A JSON-schema constraint forces the call's JSON: nothing to keep, the
-        // request's setting stands even with a message-declared tool.
-        assert!(skips(&message_level_only(), true, false));
-
-        // Reasoning markers the decoder would drop are kept whatever the request says.
-        let none = request(json!({"model": "kimi-k3", "messages": [user()]}));
-        assert!(!skips(&none, false, true));
-        assert!(!skips(&none, true, true));
-    }
-
-    /// Media of a model without a media spec is judged by the template the
-    /// request renders through, the one for requests with tools when the
-    /// request declares tools and the default one otherwise: refused where
-    /// that template takes one string per message, served where it takes
-    /// content parts.
-    #[tokio::test]
-    async fn media_without_a_spec_is_judged_by_the_template_the_request_renders_through() {
-        use std::sync::Arc;
-
-        use llm_tokenizer::{chat_template::ChatTemplateContentFormat, mock::MockTokenizer};
-
-        use crate::routers::grpc::regular::stages::testing::components_forwarding_media_of;
-
-        for (default, with_tools) in [
-            (
-                ChatTemplateContentFormat::String,
-                ChatTemplateContentFormat::OpenAI,
-            ),
-            (
-                ChatTemplateContentFormat::OpenAI,
-                ChatTemplateContentFormat::String,
-            ),
-        ] {
-            let tokenizer = MockTokenizer::new()
-                .with_deferred_chat_ids(vec![1, 2, 3])
-                .with_content_format(default)
-                .with_tool_content_format(with_tools);
-            let (_dir, components) = components_forwarding_media_of("m", Arc::new(tokenizer)).await;
-            for (declares_tools, format) in [(true, with_tools), (false, default)] {
-                let mut body = json!({
-                    "model": "m",
-                    "messages": [{"role": "user", "content": [
-                        {"type": "text", "text": "What is this?"},
-                        {"type": "image_url", "image_url": {"url": "https://a/1.png"}}
-                    ]}]
-                });
-                if declares_tools {
-                    body["tools"] = json!([{"type": "function", "function": {
-                        "name": "lookup", "parameters": {"type": "object", "properties": {}}
-                    }}]);
-                }
-                let mut ctx = RequestContext::for_chat(
-                    Arc::new(request(body)),
-                    None,
-                    "m".into(),
-                    components.clone(),
-                );
-                let refused_with = ChatPreparationStage::new(&[])
-                    .prepare(&mut ctx)
-                    .await
-                    .err()
-                    .map(|response| {
-                        response
-                            .headers()
-                            .get("x-smg-error-code")
-                            .and_then(|code| code.to_str().ok())
-                            .unwrap_or_default()
-                            .to_owned()
-                    });
-                assert_eq!(
-                    refused_with.as_deref(),
-                    (format == ChatTemplateContentFormat::String)
-                        .then_some("multimodal_not_supported"),
-                    "declares tools: {declares_tools}"
-                );
-            }
-        }
-    }
+/// What the prepared set of the tools the template rendered keeps for its
+/// forced calls (`kept`, `utils::prepared_tools`), for a constraint over
+/// `callable`: handed where the constraint reads the very list the template
+/// rendered (the same slice of the request, by address and length), and
+/// nothing where the choice narrows the tools or a message declares more: the
+/// tag is then of another list and is built for its request alone.
+fn kept_for_callable<'a>(
+    kept: Option<&'a utils::ForcedCalls>,
+    rendered: Option<&[Tool]>,
+    callable: &[Tool],
+) -> Option<&'a utils::ForcedCalls> {
+    kept.filter(|_| rendered.is_some_and(|rendered| std::ptr::eq(rendered, callable)))
 }
+
+#[cfg(test)]
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/chat/preparation/tests.rs"]
+mod tests;

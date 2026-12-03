@@ -15,10 +15,10 @@ use crate::{
         decision, decision_engine::DecisionEngine, framework, Candidate, Constraints, Engine,
         Filter, LoadRow, Pair, PoolFacts, RequestFacts, Scorer, Scratch, Target, TieBand, WorkerId,
     },
-    stages::{pickers, scorers::tests::take_lane, Lifecycle, StageRegistry},
+    stages::{pickers, Lifecycle, StageRegistry, DEFAULT_MEAN_PREFILL_TOKENS},
     tracking::{
-        decision_guard::DecisionGuard, CreditedDispatches, DispatchCounts, DispatchCredit, Lease,
-        Membership, Side,
+        decision_guard::DecisionGuard, rank_credit::tests::take_lane, CreditedDispatches,
+        DispatchCounts, DispatchCredit, Lease, Membership, Side,
     },
 };
 
@@ -289,29 +289,44 @@ fn a_send_of_no_stated_size_leaves_the_count_with_its_release() {
 }
 
 #[test]
-fn a_retired_send_of_no_stated_size_leaves_that_count_too() {
+fn a_folded_send_of_no_stated_size_leaves_that_count_with_its_fold() {
     let (engine, sent) = built(None);
-    let a = row(181, 5);
+    let mut a = row(181, 5);
     for _ in 0..300 {
         send(&engine, &a, START, 0);
     }
     for _ in 300..8201 {
         send(&engine, &a, START + 1, 13);
     }
-    // The nine oldest sends went, each of no stated size.
+    // Every send counts past the bound of 8,192, the ones of no stated
+    // size among them.
+    let every = CreditedDispatches {
+        requests: 8201,
+        tokens: 7901 * 13,
+        unsized_requests: 300,
+        estimated_tokens: 0,
+    };
+    assert_eq!(sent.read(&clock(0), &a), every);
+    // The row's ten oldest stand in a fold from its first read with a
+    // sample, each of no stated size. A report short of them takes none.
+    a.load = Some(LoadRow::default());
+    a.load_sampled_at_micros = sent_at(START) - 1;
+    assert_eq!(sent.read(&clock(0), &a), every);
+    // A report sampled at their instant takes the fold and the rest of
+    // that instant: every send of no stated size.
+    a.load_sampled_at_micros = sent_at(START);
     assert_eq!(
         sent.read(&clock(0), &a),
         CreditedDispatches {
-            requests: 8192,
+            requests: 7901,
             tokens: 7901 * 13,
-            unsized_requests: 291,
-            estimated_tokens: 0,
+            ..CreditedDispatches::default()
         }
     );
 }
 
 #[test]
-fn a_busy_rows_tally_lets_its_oldest_go_past_the_bound() {
+fn a_busy_row_counts_every_send_past_the_bound_and_hands_its_newest_one_by_one() {
     let (engine, sent) = built(None);
     let a = row(111, 3);
     for _ in 0..8037 {
@@ -328,14 +343,21 @@ fn a_busy_rows_tally_lets_its_oldest_go_past_the_bound() {
     for _ in 8037..8201 {
         send(&engine, &a, START + 1, 19);
     }
-    assert_eq!(
-        sent.read(&clock(0), &a),
-        CreditedDispatches {
-            requests: 8192,
-            tokens: 8028 * 13 + 164 * 19,
-            ..CreditedDispatches::default()
-        }
-    );
+    let every = CreditedDispatches {
+        requests: 8201,
+        tokens: 8037 * 13 + 164 * 19,
+        ..CreditedDispatches::default()
+    };
+    assert_eq!(sent.read(&clock(0), &a), every);
+    // A stage that reads the sends one by one is handed the ones the
+    // row's lanes hold. The read folds the row's oldest first, as a
+    // release does: the ten oldest stand in a fold, which keeps no
+    // instant and no size of each, and the read hands the other 8,191.
+    let handed = instants(&sent, &clock(0), &a);
+    assert_eq!(handed.len(), 8191);
+    let newest = handed.iter().filter(|&&(_, tokens)| tokens == 19);
+    assert_eq!(newest.count(), 164);
+    assert_eq!(sent.read(&clock(0), &a), every, "the read takes none");
 }
 
 #[test]
@@ -481,10 +503,11 @@ fn a_later_count_under_the_standing_settings_shares_the_standing_entries() {
 }
 
 /// A copy holds each send at its instant and its size, a send of text alone
-/// with its estimate, whichever lane of the standing row held it: the later
-/// count reads what the standing count reads. It then lets go what its own
-/// shorter limit ends, and the standing count, under no limit, holds every
-/// send still.
+/// with its estimate, in the lane of the standing row that held it: the
+/// later count reads what the standing count reads, and hands the sends
+/// lane by lane as that one does. It then lets go what its own shorter
+/// limit ends, and the standing count, under no limit, holds every send
+/// still.
 #[test]
 fn a_copy_holds_each_send_at_its_instant_and_size_and_reads_under_its_own_limit() {
     let (standing, stood) = built(None);
@@ -510,12 +533,14 @@ fn a_copy_holds_each_send_at_its_instant_and_size_and_reads_under_its_own_limit(
         estimated_tokens: 101,
     };
     assert_eq!(later.read(&facts, &a), whole);
-    let oldest_first = [
+    // The first lane's two, then the second lane's one.
+    let lane_by_lane = [
         (sent_at(START), TOKENS),
-        (sent_at(START + 9), 0),
         (sent_at(START + 5_000), 0),
+        (sent_at(START + 9), 0),
     ];
-    assert_eq!(instants(&later, &facts, &a), oldest_first);
+    assert_eq!(instants(&stood, &facts, &a), lane_by_lane);
+    assert_eq!(instants(&later, &facts, &a), lane_by_lane);
     // One millisecond behind the last send and six behind the others: the
     // limit of two ends those.
     let now = clock(sent_at(START + 5_000) + 1_000);
@@ -637,12 +662,12 @@ fn sent_at(issued_micros: u64) -> u64 {
     issued_micros + u64::from(DELAY)
 }
 
-/// The sends a stage reads one by one are the sends the two numbers count,
-/// to the send, across a release: each with its own instant and its stated
-/// tokens, none for a send of no stated size. A report ends the sends it
-/// reaches for both reads, and the read of the instants lets them go
-/// itself. Each rank of a worker hands its own sends, and a row the count
-/// holds nothing of hands nothing.
+/// Of a row under its bound, the sends a stage reads one by one are the
+/// sends the two numbers count, to the send, across a release: each with
+/// its own instant and its stated tokens, none for a send of no stated
+/// size. A report ends the sends it reaches for both reads, and the read
+/// of the instants lets them go itself. Each rank of a worker hands its
+/// own sends, and a row the count holds nothing of hands nothing.
 #[test]
 fn the_instants_read_are_the_sends_the_two_numbers_count_across_a_release() {
     let (engine, sent) = built(None);
@@ -1630,350 +1655,198 @@ fn a_registered_picker_reads_the_sends_of_its_profile() {
     held_to_a_delay_of_nine(&readers.lock()[0], &a);
 }
 
-/// A send told through a decision's handle, over the engine that decides
-/// over worker lists.
-#[cfg(feature = "in-process")]
-mod over_lists {
-    use std::{
-        sync::Arc,
-        time::{Duration, Instant},
+/// [`document`] under a profile whose `prefix-affinity` writes the uncached
+/// credit, beside a `least-load` whose mean prefill is `floor` where one
+/// is written.
+fn credited(floor: Option<u32>) -> PolicySpec {
+    let load = match floor {
+        Some(floor) => json!({ "least-load": { "mean_prefill_tokens": floor } }),
+        None => json!("least-load"),
     };
-
-    use serde_json::json;
-    use smg_worker::{
-        identity::basic::Worker,
-        load::state::{one_rank_load, LoadSnapshot},
-        test_support::ready_worker,
-    };
-
-    use super::{
-        catalog, chosen, clock, document, one, send, validated, Readers, DELAY, POOL, TOKENS,
-    };
-    use crate::{
-        document::{AppliedSpec, PolicySpec, API_VERSION},
-        engine::{
-            decision_engine::{Request, RequestMaker, WorkerLists},
-            in_process::InProcess,
-            list_cell::PublishedList,
-            Candidate, Constraints, Live, RequestFacts,
-        },
-        store::{GatewayId, StaleGeneration},
-        tracking::{decision_guard::DecisionGuard, CreditedDispatches},
-    };
-
-    /// A request stated ahead, with the list its host hands for it.
-    struct Asks<'a>(Request<'a>, &'a PublishedList);
-
-    impl RequestMaker for Asks<'_> {
-        fn model(&self) -> &str {
-            self.0.facts.model
+    let prefix = json!({ "prefix-affinity": { "spill": { "uncached_credit": true } } });
+    serde_json::from_value(json!({
+        "apiVersion": API_VERSION,
+        "generation": 4,
+        "profiles": {
+            "work": { "score": ["avoid-sent", prefix, load], "pick": "best" }
         }
+    }))
+    .expect("a document")
+}
 
-        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
-            self.0
-        }
+/// One send of `tokens` to `row` on `side`, whose decision says the worker
+/// holds `held` tokens of the prompt.
+fn send_held(engine: &Engine, row: &Candidate, side: Side, tokens: u32, held: u32) {
+    let lease = Lease {
+        issued_micros: START,
+        tokens,
+        ..Lease::default()
+    };
+    engine.dispatched_held(&lease, &target(row), side, DELAY, || true, || held);
+}
 
-        fn workers(&self) -> WorkerLists<'_> {
-            WorkerLists::Single(self.1.lent())
-        }
-    }
-
-    /// The engine of the standing document, two ready workers as it reads
-    /// their list, and the document's readers.
-    fn bed() -> (InProcess, PublishedList, Readers) {
-        let (catalog, readers) = catalog();
-        let engine = InProcess::new(validated(&document(None), &catalog));
-        let list: Arc<[Arc<dyn Worker>]> = ["http://first:8000", "http://second:8000"]
-            .iter()
-            .map(|url| ready_worker(url, POOL))
-            .collect();
-        let members = PublishedList::new(list);
-        (engine, members, readers)
-    }
-
-    /// A decision for a request of [`TOKENS`] tokens over `members`, held
-    /// by its handle.
-    fn decide<'a>(
-        engine: &'a InProcess,
-        members: &PublishedList,
-        id: &[u8],
-        now: Instant,
-    ) -> DecisionGuard<&'a InProcess> {
-        let request = Request {
-            id,
-            facts: RequestFacts {
-                model: POOL,
-                prompt_tokens: TOKENS,
-                ..RequestFacts::default()
-            },
-            constraints: Constraints::default(),
-        };
-        let asks = Asks(request, members);
-        DecisionGuard::decide_under(engine, GatewayId::LOCAL, &asks, now).expect("a decision")
-    }
-
-    /// A send told through a decision's handle is read by the profile's
-    /// reader, and the engine's next decision goes to the other worker.
-    #[test]
-    fn a_handle_dispatch_changes_the_next_in_process_pick() {
-        let (engine, members, readers) = bed();
-        let now = Instant::now();
-        let mut first = decide(&engine, &members, b"first", now);
-        let sent_to = chosen(&first);
-        let sent = Arc::clone(&readers.lock()[0]);
+/// Under a profile whose `prefix-affinity` writes the uncached credit a
+/// send to a worker that holds part of the prompt counts what is left to
+/// prefill: the tokens stated less the tokens held, never under the mean
+/// prefill of the profile's `least-load` and never over the tokens stated,
+/// as the classic policy credits a pick on a holder. A send whose decision
+/// states no holding counts whole.
+#[test]
+fn under_the_uncached_credit_a_send_to_a_holder_counts_what_is_left_to_prefill() {
+    let (engine, sent) = counting(credited(Some(100)));
+    assert!(sent.credits_remainder());
+    let facts = clock(START + 700);
+    // The worker, the tokens stated, the tokens held and the tokens counted.
+    let sends = [
+        (401, 1_000, 600, 400),
+        (409, 1_000, 950, 100),
+        (419, 1_000, 2_000, 100),
+        (421, 60, 30, 60),
+        (431, 1_000, 0, 1_000),
+    ];
+    for (id, tokens, held, counted) in sends {
+        let worker = row(id, 3);
+        send_held(&engine, &worker, Side::Single, tokens, held);
         assert_eq!(
-            sent.read(&clock(0), &sent_to),
-            CreditedDispatches::default()
+            sent.read(&facts, &worker),
+            one(counted),
+            "{tokens} stated, {held} held"
         );
-        first.dispatched(now);
-        let second = decide(&engine, &members, b"second", now);
-        assert_ne!(chosen(&second).id, sent_to.id);
-        assert_eq!(sent.read(&clock(0), &sent_to), one(TOKENS));
-    }
-
-    /// A send counted under one document is read under the next: where a
-    /// new document is put in force on the running engine, a profile's
-    /// count takes over the standing count.
-    #[test]
-    fn a_send_counted_under_one_document_is_read_under_the_next() {
-        let (engine, members, _) = bed();
-        let now = Instant::now();
-        let mut first = decide(&engine, &members, b"first", now);
-        let sent_to = chosen(&first);
-        first.dispatched(now);
-
-        let (catalog, later) = catalog();
-        let mut next = document(None);
-        next.generation += 1;
-        let applied = engine.apply(validated(&next, &catalog));
-        applied.expect("a number above the standing one");
-        assert_eq!(later.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
-    }
-
-    /// [`document`] under the number behind the standing one's.
-    fn next_document(limit: Option<u32>) -> PolicySpec {
-        let mut next = document(limit);
-        next.generation += 1;
-        next
-    }
-
-    /// `next` put in force on `engine`, validated over a catalog of its
-    /// own: the readers of that document.
-    fn put(engine: &InProcess, next: &PolicySpec) -> Readers {
-        let (catalog, readers) = catalog();
-        let applied = engine.apply(validated(next, &catalog));
-        applied.expect("a number above the standing one");
-        readers
-    }
-
-    /// The engine with one send told under its standing document: the
-    /// worker the send went to, the list, and the standing readers.
-    fn sent_once() -> (InProcess, PublishedList, Readers, Candidate) {
-        let (engine, members, readers) = bed();
-        let now = Instant::now();
-        let sent_to = {
-            let mut first = decide(&engine, &members, b"before", now);
-            first.dispatched(now);
-            chosen(&first)
-        };
-        (engine, members, readers, sent_to)
-    }
-
-    /// The next document's time limit applies to the sends its profile
-    /// took over: a send ends at that limit for the new reader and stays
-    /// for the standing one.
-    #[test]
-    fn the_new_profiles_limit_applies_to_the_sends_it_took_over() {
-        let (engine, members, readers) = bed();
-        let now = Instant::now();
-        let mut first = decide(&engine, &members, b"before", now);
-        let sent_to = chosen(&first);
-        let issued = first.lease().expect("the pick's lease").lease.issued_micros;
-        first.dispatched(now);
-
-        let limit = 29;
-        let later = put(&engine, &next_document(Some(limit)));
-        let edge = issued + u64::from(limit) * 1000;
-        let (standing, next) = (&readers.lock()[0], &later.lock()[0]);
-        assert_eq!(next.read(&clock(edge - 1), &sent_to), one(TOKENS));
-        assert_eq!(standing.read(&clock(edge), &sent_to), one(TOKENS));
-        let nothing = CreditedDispatches::default();
-        assert_eq!(next.read(&clock(edge), &sent_to), nothing);
-    }
-
-    /// A document whose number is not above the standing one is refused,
-    /// and its profile took no send from the standing one.
-    #[test]
-    fn a_refused_document_takes_no_sends_from_the_standing_profile() {
-        let (engine, _members, readers, sent_to) = sent_once();
-        let (catalog, later) = catalog();
-        let stale = document(None);
-        let refused = StaleGeneration {
-            standing: stale.generation,
-            offered: stale.generation,
-        };
-        assert_eq!(engine.apply(validated(&stale, &catalog)), Err(refused));
-        let nothing = CreditedDispatches::default();
-        assert_eq!(later.lock()[0].read(&clock(0), &sent_to), nothing);
-        assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
-    }
-
-    /// The standing profile and the one that took its count over read one
-    /// entry for a worker both knew. A send told to that worker under the
-    /// next document is read by the standing profile's reader too, which a
-    /// decision under way may still ask.
-    #[test]
-    fn a_send_under_the_next_document_is_read_by_the_standing_profiles_reader() {
-        let (engine, _members, readers, sent_to) = sent_once();
-        let later = put(&engine, &next_document(None));
-        send(engine.standing_spec().engine(), &sent_to, 1, TOKENS);
-        let both = CreditedDispatches {
-            requests: 2,
-            tokens: 2 * u64::from(TOKENS),
-            ..CreditedDispatches::default()
-        };
-        for reader in [&readers.lock()[0], &later.lock()[0]] {
-            assert_eq!(reader.read(&clock(0), &sent_to), both);
-        }
-    }
-
-    /// A document with no reader keeps no count, so the document put in
-    /// force behind it starts with no sends.
-    #[test]
-    fn a_document_with_no_reader_leaves_the_sends_behind() {
-        let (engine, _members, readers, sent_to) = sent_once();
-        let unread: PolicySpec = serde_json::from_value(json!({
-            "apiVersion": API_VERSION,
-            "generation": 5,
-            "profiles": { (POOL): { "pick": "random" } }
-        }))
-        .expect("a document");
-        assert!(put(&engine, &unread).lock().is_empty());
-        let mut next = document(None);
-        next.generation = 6;
-        let later = put(&engine, &next);
-        let nothing = CreditedDispatches::default();
-        assert_eq!(later.lock()[0].read(&clock(0), &sent_to), nothing);
-        assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
-    }
-
-    /// A send said behind a new document, for a decision made under the
-    /// replaced one, is counted by the count in force: a send is a fact of
-    /// its worker, whatever document decided it. The later document was
-    /// validated over a catalog of its own, so its count is built new.
-    #[test]
-    fn a_send_said_behind_a_new_document_is_counted_by_the_count_in_force() {
-        let (engine, members, _readers) = bed();
-        let now = Instant::now();
-        let mut first = decide(&engine, &members, b"first", now);
-        let sent_to = chosen(&first);
-        let later = put(&engine, &next_document(None));
-        let nothing = CreditedDispatches::default();
-        assert_eq!(later.lock()[0].read(&clock(0), &sent_to), nothing);
-
-        first.dispatched(now);
-        assert_eq!(later.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
-    }
-
-    /// A send said behind a new document, for a decision the document
-    /// before made, is counted where the new document kept the profile's
-    /// count: both were validated over one catalog, and the profile's text
-    /// is the same. The reader the later validation built is let go, and
-    /// the count it was handed follows the standing one: it reads the same
-    /// send.
-    #[test]
-    fn a_send_said_behind_a_document_that_kept_its_count_is_counted() {
-        let (catalog, readers) = catalog();
-        let engine = InProcess::new(validated(&document(None), &catalog));
-        let (_, members, _) = bed();
-        let now = Instant::now();
-        let mut first = decide(&engine, &members, b"first", now);
-        let sent_to = chosen(&first);
-        let applied = engine.apply(validated(&next_document(None), &catalog));
-        applied.expect("a number above the standing one");
-
-        first.dispatched(now);
-        let readers = readers.lock();
-        assert_eq!(readers[0].read(&clock(0), &sent_to), one(TOKENS));
-        assert_eq!(readers[1].read(&clock(0), &sent_to), one(TOKENS));
-    }
-
-    /// A document validated and never put in force leaves the standing
-    /// count as it was, over one catalog and under the same text, where
-    /// an apply would keep the profile. A count follows another only
-    /// where an apply keeps its reader: the count that validation built
-    /// reads no send, and the standing count reads the send once.
-    #[test]
-    fn a_document_validated_and_never_applied_leaves_the_standing_count_as_it_was() {
-        let (catalog, readers) = catalog();
-        let engine = InProcess::new(validated(&document(None), &catalog));
-        let (_, members, _) = bed();
-        let now = Instant::now();
-        let mut first = decide(&engine, &members, b"first", now);
-        let sent_to = chosen(&first);
-        let unapplied = validated(&next_document(None), &catalog);
-
-        first.dispatched(now);
-        let nothing = CreditedDispatches::default();
-        let read = |at: usize| readers.lock()[at].read(&clock(0), &sent_to);
-        assert_eq!((read(0), read(1)), (one(TOKENS), nothing));
-        drop(unapplied);
-        assert_eq!(read(0), one(TOKENS), "as it was");
-    }
-
-    /// A handle says its dispatch once, so a second word of the same send
-    /// counts nothing. The engine files no lease: the handle is the one
-    /// that tells it a word, and no entry takes a report by a lease's id.
-    #[test]
-    fn a_second_dispatch_word_of_one_handle_counts_nothing() {
-        let (engine, members, readers) = bed();
-        let now = Instant::now();
-        let mut first = decide(&engine, &members, b"first", now);
-        let sent_to = chosen(&first);
-        first.dispatched(now);
-        first.dispatched(now);
-        assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
-    }
-
-    /// A report sampled behind a send ends the send's credit. A report
-    /// sampled ahead of the send, read later, leaves the credit ended: no
-    /// older report brings a send back.
-    #[test]
-    fn a_released_send_stays_retired_when_an_older_report_arrives() {
-        let (engine, members, readers) = bed();
-        let sent = Arc::clone(&readers.lock()[0]);
-        let url = "http://first:8000";
-        let time = engine.clock();
-        let records = engine
-            .members_of(members.lent())
-            .records(engine.standing_spec(), time);
-        let stages = engine.standing_spec().engine();
-
-        let issued = Instant::now();
-        let dispatched = issued + Duration::from_micros(u64::from(DELAY));
-        let newer = dispatched + Duration::from_millis(13);
-        let later = newer + Duration::from_millis(1);
-        send(stages, &records.fixed()[0], time.micros(issued), TOKENS);
-
-        // The first worker's report, sampled at `sampled_at` and read at
-        // `now`: what the profile's reader counts for the worker then.
-        let read = |sampled_at, running: u16, now| {
-            let mut report = one_rank_load(0, 0.0, 0.0);
-            report.loads[0].num_running_reqs = i32::from(running);
-            report.sampled_at = Some(sampled_at);
-            let loads = LoadSnapshot::from_loads_for_test(vec![(url.to_owned(), report)]);
-            let live = Live::at(stages, time, now, Some(&loads), None);
-            let row = records
-                .read(members.workers(), &live, 0)
-                .expect("the worker record");
-            assert_eq!(row.load.expect("the report").running, u32::from(running));
-            assert_eq!(row.load_sampled_at_micros, time.micros(sampled_at));
-            sent.read(&clock(live.now_micros()), &row)
-        };
-
-        let empty = CreditedDispatches::default();
-        assert_eq!(read(issued, 19, dispatched), one(TOKENS));
-        assert_eq!(read(newer, 7, newer), empty);
-        assert_eq!(read(issued, 19, later), empty, "the send stays retired");
     }
 }
+
+/// A decode's send counts whole under the word: a decode worker prefills
+/// nothing. A send of no stated size counts as it did too, as a request
+/// each reader prices.
+#[test]
+fn under_the_uncached_credit_a_decodes_send_and_an_unsized_one_count_as_they_did() {
+    let (engine, sent) = counting(credited(Some(100)));
+    let facts = clock(START + 700);
+    let (decode, plain) = (row(433, 3), row(439, 3));
+    send_held(&engine, &decode, Side::Decode, 1_000, 600);
+    assert_eq!(sent.read(&facts, &decode), one(1_000));
+    send_held(&engine, &plain, Side::Single, 0, 600);
+    assert_eq!(
+        sent.read(&facts, &plain),
+        CreditedDispatches {
+            unsized_requests: 1,
+            ..one(0)
+        }
+    );
+}
+
+/// The least a send to a holder counts is the mean prefill the profile's
+/// `least-load` writes, and that parameter's default where it writes none.
+#[test]
+fn the_uncached_credits_floor_is_the_mean_prefill_of_the_profiles_least_load() {
+    for (written, floor) in [(Some(100), 100), (None, DEFAULT_MEAN_PREFILL_TOKENS)] {
+        let (engine, sent) = counting(credited(written));
+        let worker = row(443, 3);
+        send_held(&engine, &worker, Side::Single, 5_000, 4_999);
+        assert_eq!(sent.read(&clock(START + 700), &worker), one(floor));
+    }
+}
+
+/// A profile that does not write the word counts a send whole whatever
+/// its worker holds, and its engine never asks what the worker holds: one
+/// count is told in line, and two counts that both count whole are told
+/// with no holding read.
+#[test]
+fn a_profile_without_the_uncached_credit_counts_a_send_whole_and_asks_no_holding() {
+    let lease = Lease {
+        issued_micros: START,
+        tokens: 1_000,
+        ..Lease::default()
+    };
+    let facts = clock(START + 700);
+    let worker = row(449, 3);
+    let unasked = || -> u32 { panic!("no count credits a remainder") };
+
+    let (engine, sent) = built(None);
+    assert!(!sent.credits_remainder());
+    engine.dispatched_held(
+        &lease,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        unasked,
+    );
+    assert_eq!(sent.read(&facts, &worker), one(1_000));
+
+    let (engine, counts) = two_counts([Some(60_000), None]);
+    engine.dispatched_held(
+        &lease,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        unasked,
+    );
+    for count in &counts {
+        assert_eq!(count.read(&facts, &worker), one(1_000));
+    }
+}
+
+/// Two profiles that differ in the word read two counts, and each send is
+/// told to both: the profile that writes the word counts what is left to
+/// prefill, and the other the whole send. The holding is read once for
+/// the send.
+#[test]
+fn two_profiles_that_differ_in_the_uncached_credit_read_two_counts() {
+    let credited = credited(Some(100));
+    let mut document = document(None);
+    let work = credited.profiles.get(POOL).expect("the profile").clone();
+    document.profiles.insert("credited".to_owned(), work);
+    document.bindings = serde_json::from_value(json!([
+        { "match": { "model": "m" }, "profile": "credited" },
+        { "match": { "model": "*" }, "profile": POOL }
+    ]))
+    .expect("two bindings");
+    let (catalog, readers) = catalog();
+    let engine = document.validate_in(&catalog, &[]);
+    let engine = engine.expect("the profiles validate");
+    assert_eq!(engine.sent_credits.len(), 2);
+    let readers = readers.lock();
+    let count = |credits: bool| {
+        let mut counts = readers.iter();
+        let found = counts.find(|count| count.credits_remainder() == credits);
+        Arc::clone(found.expect("a count of each kind"))
+    };
+    let worker = row(457, 3);
+    let asked = std::cell::Cell::new(0);
+    let lease = Lease {
+        issued_micros: START,
+        tokens: 1_000,
+        ..Lease::default()
+    };
+    let holding = || {
+        asked.set(asked.get() + 1);
+        600
+    };
+    engine.dispatched_held(
+        &lease,
+        &target(&worker),
+        Side::Single,
+        DELAY,
+        || true,
+        holding,
+    );
+    let facts = clock(START + 700);
+    assert_eq!(count(true).read(&facts, &worker), one(400));
+    assert_eq!(count(false).read(&facts, &worker), one(1_000));
+    assert_eq!(asked.get(), 1);
+}
+
+/// A host that tells the engine a dispatch itself states no holding of
+/// the send's worker: under the word such a send counts whole.
+#[test]
+fn a_dispatch_a_host_tells_the_engine_itself_counts_whole_under_the_uncached_credit() {
+    let (engine, sent) = counting(credited(Some(100)));
+    let worker = row(461, 3);
+    send(&engine, &worker, START, 1_000);
+    assert_eq!(sent.read(&clock(START + 700), &worker), one(1_000));
+}
+
+#[cfg(feature = "in-process")]
+mod over_lists;

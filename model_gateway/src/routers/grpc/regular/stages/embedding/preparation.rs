@@ -76,7 +76,7 @@ impl PipelineStage for EmbeddingPreparationStage {
                     token_input(
                         tokenizer.as_ref(),
                         ids,
-                        &format!("input[{b}]"),
+                        format_args!("input[{b}]"),
                         embedding_rows,
                     )
                 })
@@ -164,9 +164,9 @@ fn empty_member(members: impl ExactSizeIterator<Item = bool>) -> Option<String> 
 /// text takes the single encode, a batch the in-place pass over its texts.
 async fn encode_inputs(
     tokenizer: &std::sync::Arc<dyn Tokenizer>,
-    texts: Vec<String>,
+    mut texts: Vec<String>,
 ) -> Result<Vec<EmbeddingInput>, Response> {
-    let encodings = match texts.as_slice() {
+    let encodings = match texts.as_mut_slice() {
         [text] => utils::encode_blocking(tokenizer.clone(), text, true)
             .await
             .map(|encoding| vec![encoding]),
@@ -194,11 +194,13 @@ async fn encode_inputs(
 /// encode and no text beside it, once every id is bound to a row of the
 /// model's embedding table ([`reject_unknown_token_id`], the rule the
 /// completion and `/generate` prompts apply). `field` names the input in a
-/// refusal: `input`, or `input[b]` for one member of a batch.
+/// refusal: `input`, or `input[b]` for one member of a batch. It is written
+/// into the refusal alone, so a batch hands over the format arguments of its
+/// member's name and builds no text for a member that passes.
 fn token_input(
     tokenizer: &dyn Tokenizer,
     ids: Vec<u32>,
-    field: &str,
+    field: impl std::fmt::Display,
     embedding_rows: impl FnOnce() -> Option<usize>,
 ) -> Result<EmbeddingInput, Response> {
     reject_unknown_token_id(tokenizer, &ids, field, embedding_rows).map_err(|message| {
@@ -216,92 +218,5 @@ fn token_input(
 }
 
 #[cfg(test)]
-mod tests {
-    use axum::http::StatusCode;
-    use serde_json::json;
-
-    use super::*;
-
-    /// The error code of a refusal.
-    async fn code_of(response: Response) -> (StatusCode, String) {
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .expect("the body");
-        let body: Value = serde_json::from_slice(&body).expect("the error envelope");
-        (
-            status,
-            body["error"]["code"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        )
-    }
-
-    #[tokio::test]
-    async fn the_four_input_shapes_parse_and_the_rest_are_refused_by_name() {
-        let texts = embedding_inputs(&json!(["hello", "world"])).expect("a batch of texts");
-        assert_eq!(
-            texts,
-            CompletionPrompt::Texts(vec!["hello".to_owned(), "world".to_owned()])
-        );
-        assert_eq!(
-            embedding_inputs(&json!("hello")).expect("one text"),
-            CompletionPrompt::Text("hello".to_owned())
-        );
-        assert_eq!(
-            embedding_inputs(&json!([1, 2, 3])).expect("one input of ids"),
-            CompletionPrompt::TokenIds(vec![1, 2, 3])
-        );
-        assert_eq!(
-            embedding_inputs(&json!([[1, 2], [3]])).expect("a batch of id inputs"),
-            CompletionPrompt::TokenIdBatches(vec![vec![1, 2], vec![3]])
-        );
-        for (shape, code) in [
-            (json!([{"text": "a"}]), INVALID_INPUT_CODE),
-            (json!({"text": "hello"}), INVALID_INPUT_CODE),
-            (json!(["hello", 1]), INVALID_INPUT_CODE),
-            (json!([-1, 2]), INVALID_INPUT_CODE),
-            (json!(""), EMPTY_INPUT_CODE),
-            (json!([]), EMPTY_INPUT_CODE),
-            (json!(["hello", ""]), EMPTY_INPUT_CODE),
-            (json!([[1, 2], []]), EMPTY_INPUT_CODE),
-        ] {
-            let refused = embedding_inputs(&shape).expect_err("refused");
-            let (status, got) = code_of(refused).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{shape}");
-            assert_eq!(got, code, "{shape}");
-        }
-    }
-
-    #[tokio::test]
-    async fn an_empty_member_is_refused_by_its_position() {
-        let refused = embedding_inputs(&json!(["hello", "", "world"])).expect_err("refused");
-        let body = axum::body::to_bytes(refused.into_body(), 4096)
-            .await
-            .expect("the body");
-        let body: Value = serde_json::from_slice(&body).expect("the error envelope");
-        assert_eq!(
-            body["error"]["message"], "input[1] cannot be empty",
-            "{body}"
-        );
-    }
-
-    /// The structured-member array is refused by the stage's own arm, not by
-    /// the deserializer behind it: the code alone cannot tell the two apart,
-    /// the message names what this route does not serve.
-    #[tokio::test]
-    async fn an_array_of_structured_members_is_refused_as_not_served_here() {
-        let refused = embedding_inputs(&json!([{"text": "a"}])).expect_err("refused");
-        let body = axum::body::to_bytes(refused.into_body(), 4096)
-            .await
-            .expect("the body");
-        let body: Value = serde_json::from_slice(&body).expect("the error envelope");
-        assert_eq!(body["error"]["code"], INVALID_INPUT_CODE, "{body}");
-        let message = body["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.starts_with("input as an array of objects (structured members) is not served"),
-            "{body}"
-        );
-    }
-}
+#[path = "../../../../../../tests/unit/routers/grpc/regular/stages/embedding/preparation/tests.rs"]
+mod tests;

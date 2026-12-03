@@ -5,6 +5,8 @@
 use smg_grpc_client::{sglang_proto as sglang, vllm_proto as vllm};
 use smg_worker::identity::basic::RuntimeType;
 
+use super::request::counted_len;
+
 /// Unified EmbedRequest that works with all backends
 #[derive(Clone)]
 pub enum ProtoEmbedRequest {
@@ -21,12 +23,30 @@ impl ProtoEmbedRequest {
         }
     }
 
-    /// Serialized wire size, for the release metric.
+    /// Serialized wire size, by prost's read of every field: the reference
+    /// of [`Self::counted_wire_len`], which the release metric reads.
     pub fn wire_len(&self) -> usize {
         use prost::Message;
         match self {
             Self::Sglang(req) => req.encoded_len(),
             Self::Vllm(req) => req.encoded_len(),
+        }
+    }
+
+    /// [`Self::wire_len`] to the byte, for the release metric, at a count of
+    /// the input ids in place of prost's walk of them ([`counted_len`]).
+    pub(crate) fn counted_wire_len(&mut self) -> usize {
+        match self {
+            Self::Sglang(req) => counted_len(
+                &mut **req,
+                |req| req.tokenized.as_mut(),
+                |input| &mut input.input_ids,
+            ),
+            Self::Vllm(req) => counted_len(
+                &mut **req,
+                |req| req.tokenized.as_mut(),
+                |input| &mut input.input_ids,
+            ),
         }
     }
 
@@ -93,38 +113,5 @@ impl ProtoEmbedComplete {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Both counters of the embed pair come from the wire's own fields, on each wire.
-    #[test]
-    fn embed_counters_read_each_wires_own_fields() {
-        let one = ProtoEmbedComplete::Sglang(sglang::EmbedResponse {
-            embedding_dim: 7,
-            prompt_tokens: 3,
-            ..Default::default()
-        });
-        let other = ProtoEmbedComplete::Vllm(vllm::EmbedResponse {
-            embedding_dim: 11,
-            prompt_tokens: 5,
-            ..Default::default()
-        });
-        assert_eq!((one.prompt_tokens(), one.embedding_dim()), (3, 7));
-        assert_eq!((other.prompt_tokens(), other.embedding_dim()), (5, 11));
-    }
-
-    /// The embedding comes from the wire's own vector, on each wire.
-    #[test]
-    fn the_embedding_reads_each_wires_own_vector() {
-        let one = ProtoEmbedComplete::Sglang(sglang::EmbedResponse {
-            embedding: vec![0.5, 0.25],
-            ..Default::default()
-        });
-        let other = ProtoEmbedComplete::Vllm(vllm::EmbedResponse {
-            embedding: vec![0.125],
-            ..Default::default()
-        });
-        assert_eq!(one.embedding(), &[0.5, 0.25][..]);
-        assert_eq!(other.embedding(), &[0.125][..]);
-    }
-}
+#[path = "../../../../tests/unit/routers/grpc/proto_wrapper/embed/tests.rs"]
+mod tests;

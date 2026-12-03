@@ -16,7 +16,7 @@ use std::borrow::Cow;
 
 #[cfg(feature = "axum")]
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{
         path::ErrorKind,
         rejection::{
@@ -25,12 +25,12 @@ use axum::{
         FromRequest, FromRequestParts, Path, Query, Request,
     },
     http::{
-        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
+        header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
         request::Parts,
         HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
-    Json,
+    BoxError, Json,
 };
 #[cfg(feature = "axum")]
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
@@ -254,12 +254,15 @@ fn deserialize_detail(message: &str) -> (Option<Cow<'_, str>>, &str) {
         Some((head, mut reason)) if is_path(head) => {
             // A reader that read a buffered value itself (an item's message,
             // a message's part) puts the path it tracked in front of the
-            // reason, under serde's: the two fold into one path.
+            // reason, under serde's: the two fold into one path, extended in
+            // place.
             let mut path = Cow::Borrowed(head);
             while !opens_a_reason(reason) {
                 match reason.split_once(": ") {
                     Some((inner, rest)) if is_path(inner) => {
-                        path = Cow::Owned(format!("{path}.{inner}"));
+                        let folded = path.to_mut();
+                        folded.push('.');
+                        folded.push_str(inner);
                         reason = rest;
                     }
                     _ => break,
@@ -660,13 +663,13 @@ fn is_mime_parameter(part: &str) -> bool {
     is_token(name) && (is_token(value) || quoted)
 }
 
-/// The `Content-Encoding` of a request whose body a JSON extractor cannot
-/// read: any but `identity`, in whichever field of a repeated header or
-/// position of a comma-separated list it stands (a list is read coding by
-/// coding, as a combined field is one; the first coding the gateway does
-/// not decode is the one named). The gateway decodes no content encoding,
-/// so a compressed body would be parsed as JSON and refused as one; the
-/// header is answered first, as 415, by both JSON extractors.
+/// The first `Content-Encoding` of a request that is not `identity`, in
+/// whichever field of a repeated header or position of a comma-separated
+/// list it stands (a list is read coding by coding, as a combined field is
+/// one). A JSON extractor reads a body under `gzip` alone through
+/// [`gunzipped`]; under any other coding, or more than one, the compressed
+/// bytes would be parsed as JSON and refused as one, so the header is
+/// answered first, as the 415 [`gunzipped`] words, by both JSON extractors.
 #[cfg(feature = "axum")]
 pub fn undecodable_content_encoding(req: &Request) -> Option<String> {
     req.headers()
@@ -719,9 +722,295 @@ pub fn with_accept_encoding_identity(mut response: Response) -> Response {
     response
 }
 
+/// Every coding a request's `Content-Encoding` names but `identity`, read
+/// as [`undecodable_content_encoding`] reads the first of them.
+#[cfg(feature = "axum")]
+fn content_codings(req: &Request) -> impl Iterator<Item = String> + '_ {
+    req.headers()
+        .get_all(CONTENT_ENCODING)
+        .iter()
+        .flat_map(|value| {
+            String::from_utf8_lossy(value.as_bytes())
+                .split(',')
+                .map(|coding| coding.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+}
+
+/// The message of the 415 for a `Content-Encoding` that names `gzip` more
+/// than once and no other coding: each name is a coding the gateway reads,
+/// a body under more than one is not.
+#[cfg(feature = "axum")]
+const MORE_THAN_ONE_CODING: &str =
+    "A body under more than one Content-Encoding is not decoded: send the JSON body unencoded";
+
+/// How many times a request's `Content-Encoding` names `gzip` (`x-gzip` is
+/// the same coding), or the message of the 415 for the first coding that is
+/// neither `identity` nor `gzip`.
+#[cfg(feature = "axum")]
+fn gzip_codings(req: &Request) -> Result<usize, String> {
+    let mut gzips = 0_usize;
+    for coding in content_codings(req) {
+        if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
+            return Err(content_encoding_message(&coding));
+        }
+        gzips += 1;
+    }
+    Ok(gzips)
+}
+
+/// Whether a request's body is one [`gunzipped`] decodes: its
+/// `Content-Encoding` names `gzip` once and no other coding but `identity`.
+/// It is `false` for `gzip` beside another coding and for `gzip` named more
+/// than once, the headers [`gunzipped`] refuses: a caller that passes a body
+/// on unread asks this before it hands a request to a JSON extractor.
+#[cfg(feature = "axum")]
+pub fn under_gzip_alone(req: &Request) -> bool {
+    matches!(gzip_codings(req), Ok(1))
+}
+
+/// A body that is not the gzip stream its header names: the decoder's reason.
+#[cfg(feature = "axum")]
+#[derive(Debug)]
+struct BrokenGzip(std::io::Error);
+
+#[cfg(feature = "axum")]
+impl std::fmt::Display for BrokenGzip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not a valid gzip stream: {}", self.0)
+    }
+}
+
+#[cfg(feature = "axum")]
+impl std::error::Error for BrokenGzip {}
+
+/// The most members one gzip body may hold. A gzip stream may be a run of
+/// members, and a member costs the gateway a decoder of its own however few
+/// bytes it holds: a run of members that hold next to nothing costs far more
+/// than a plain body of its size and is counted by no limit on the bytes. A
+/// body of more members is refused as a broken stream.
+#[cfg(feature = "axum")]
+const MOST_GZIP_MEMBERS: usize = 64;
+
+/// The most a gzip body may have decoded to for each byte of its wire read
+/// so far. Deflate makes about a thousand bytes of one, so the limit of the
+/// body, sized for bodies whose every byte is sent, would let a small upload
+/// be held as a large body; text compresses to a third or a tenth, far
+/// inside this.
+#[cfg(feature = "axum")]
+const MOST_INFLATE_RATIO: usize = 200;
+
+/// The decoded bytes a gzip body may hold above [`MOST_INFLATE_RATIO`] times
+/// the wire read so far: room for a small body of one repeated run.
+#[cfg(feature = "axum")]
+const INFLATE_SLACK: usize = 1024 * 1024;
+
+/// A gzip body decoded as its bytes arrive: each read of the wire is handed
+/// to the decoder a step at a time, and what the decoder gives back is the
+/// next frame of this body. Whoever reads the body under a limit therefore
+/// counts the decoded bytes while they are made: a body that decodes past
+/// the limit is stopped a step past it, and neither the bytes of the wire
+/// nor the whole decoded body is held here.
+///
+/// It is a body of its own, not a stream handed to [`Body::from_stream`]:
+/// the framework boxes the error of a body once and the error of a stream
+/// twice, and its extractors look for the payload limit's error at the
+/// depth of a body.
+#[cfg(feature = "axum")]
+struct Gunzipped {
+    wire: Body,
+    /// What is left of the last read of the wire.
+    read: Bytes,
+    /// The decoder of the member being read; `None` once the body ended
+    /// or failed.
+    decoder: Option<flate2::write::GzDecoder<Vec<u8>>>,
+    /// The members that ended with bytes behind them.
+    members: usize,
+    /// The bytes of the wire read so far.
+    sent: usize,
+    /// The decoded bytes handed on so far.
+    decoded: usize,
+}
+
+#[cfg(feature = "axum")]
+impl Gunzipped {
+    /// The frame that hands `chunk` on, or the failure of a body that has
+    /// decoded past [`MOST_INFLATE_RATIO`] times the wire read so far plus
+    /// [`INFLATE_SLACK`]: it is refused as a broken stream, whatever the
+    /// limit of the body would still read.
+    fn frame(&mut self, chunk: Vec<u8>) -> Result<http_body::Frame<Bytes>, BoxError> {
+        self.decoded = self.decoded.saturating_add(chunk.len());
+        let most = self
+            .sent
+            .saturating_mul(MOST_INFLATE_RATIO)
+            .saturating_add(INFLATE_SLACK);
+        if self.decoded > most {
+            self.decoder = None;
+            let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+            return Err(BrokenGzip(std::io::Error::other(bound)).into());
+        }
+        Ok(http_body::Frame::data(Bytes::from(chunk)))
+    }
+}
+
+#[cfg(feature = "axum")]
+impl http_body::Body for Gunzipped {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        use std::task::Poll;
+
+        let this = &mut *self;
+        loop {
+            let Some(decoder) = this.decoder.as_mut() else {
+                return Poll::Ready(None);
+            };
+            if this.read.is_empty() {
+                let wire = std::pin::Pin::new(&mut this.wire);
+                match std::task::ready!(http_body::Body::poll_frame(wire, cx)) {
+                    Some(Ok(frame)) => {
+                        // A frame of trailers holds no byte of the stream.
+                        if let Ok(read) = frame.into_data() {
+                            this.sent = this.sent.saturating_add(read.len());
+                            this.read = read;
+                        }
+                        continue;
+                    }
+                    // The wire's own failure, handed on as the wire gave it:
+                    // this body's error is boxed once, as the wire's was, so
+                    // a wire over the payload limit reads as a plain body
+                    // over it does.
+                    Some(Err(err)) => {
+                        this.decoder = None;
+                        return Poll::Ready(Some(Err(err.into_inner())));
+                    }
+                    // A wire of no byte is a body of no byte, whatever its
+                    // header names: a request with no body is not a broken
+                    // stream.
+                    None if this.sent == 0 => {
+                        this.decoder = None;
+                        return Poll::Ready(None);
+                    }
+                    None => {
+                        let ended = decoder.try_finish();
+                        let rest = std::mem::take(decoder.get_mut());
+                        this.decoder = None;
+                        return Poll::Ready(match ended {
+                            Err(err) => Some(Err(BrokenGzip(err).into())),
+                            Ok(()) if rest.is_empty() => None,
+                            Ok(()) => Some(this.frame(rest)),
+                        });
+                    }
+                }
+            }
+            match std::io::Write::write(decoder, &this.read) {
+                // The decoder takes no byte of a read that is not empty
+                // once its member has ended: the bytes left are a next
+                // member's, read by a decoder of its own (bytes that are no
+                // member fail as its head). A member costs that decoder
+                // however few bytes it holds, so the members of one body
+                // are counted and held to a bound.
+                Ok(0) => {
+                    let ended = decoder.try_finish();
+                    let chunk = std::mem::take(decoder.get_mut());
+                    this.members += 1;
+                    let ended = match ended {
+                        Ok(()) if this.members >= MOST_GZIP_MEMBERS => {
+                            let bound = format!("more than {MOST_GZIP_MEMBERS} members");
+                            Err(std::io::Error::other(bound))
+                        }
+                        ended => ended,
+                    };
+                    if let Err(err) = ended {
+                        this.decoder = None;
+                        return Poll::Ready(Some(Err(BrokenGzip(err).into())));
+                    }
+                    *decoder = flate2::write::GzDecoder::new(Vec::new());
+                    if !chunk.is_empty() {
+                        return Poll::Ready(Some(this.frame(chunk)));
+                    }
+                }
+                Ok(taken) => {
+                    bytes::Buf::advance(&mut this.read, taken);
+                    let chunk = std::mem::take(decoder.get_mut());
+                    if !chunk.is_empty() {
+                        return Poll::Ready(Some(this.frame(chunk)));
+                    }
+                }
+                Err(err) => {
+                    this.decoder = None;
+                    return Poll::Ready(Some(Err(BrokenGzip(err).into())));
+                }
+            }
+        }
+    }
+}
+
+/// The request a JSON extractor reads: `req` itself where it names no
+/// content encoding, and under `gzip` alone the same request with a body
+/// that decodes as it is read and without its `Content-Encoding` and
+/// `Content-Length` headers. The decoded bytes are counted by the limit
+/// the extractor reads a plain body under, so a body that decodes past it
+/// is refused as a plain body over it is, and so is one whose wire crosses
+/// the limit first; a wire of no byte is read as a body of no byte, so a
+/// request with no body reads what it reads without the header; a body of
+/// one byte or more that is not a gzip stream, one of more than
+/// 64 members, or one that at any point of the read has decoded to more
+/// than 200 times the wire read so far plus 1 MiB (a body within that as a
+/// whole too, where its first reads decode past it), fails that read, see
+/// [`broken_gzip_message`]. The error is the message of the 415 for a
+/// header the gateway does not decode: [`content_encoding_message`] of the
+/// first coding that is neither `identity` nor `gzip` (`x-gzip` is `gzip`),
+/// or, where `gzip` alone is named more than once, that a body under more
+/// than one coding is not decoded.
+#[cfg(feature = "axum")]
+pub fn gunzipped(req: Request) -> Result<Request, String> {
+    match gzip_codings(&req)? {
+        0 => return Ok(req),
+        1 => {}
+        _ => return Err(MORE_THAN_ONE_CODING.to_string()),
+    }
+    let (mut parts, body) = req.into_parts();
+    parts.headers.remove(CONTENT_ENCODING);
+    parts.headers.remove(CONTENT_LENGTH);
+    let decoded = Gunzipped {
+        wire: body,
+        read: Bytes::new(),
+        decoder: Some(flate2::write::GzDecoder::new(Vec::new())),
+        members: 0,
+        sent: 0,
+        decoded: 0,
+    };
+    Ok(Request::from_parts(parts, Body::new(decoded)))
+}
+
+/// The message of the 400 for a body that is not the gzip stream its
+/// `Content-Encoding` names, where `error` is the failed read of a body
+/// [`gunzipped`] decodes (an extractor's rejection, or the error of whoever
+/// else read that body): the decoder's reason is named.
+#[cfg(feature = "axum")]
+pub fn broken_gzip_message(mut error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    loop {
+        if let Some(BrokenGzip(reason)) = error.downcast_ref::<BrokenGzip>() {
+            return Some(format!(
+                "Content-Encoding `gzip`: the body is not a valid gzip stream ({reason})"
+            ));
+        }
+        error = error.source()?;
+    }
+}
+
 /// The gateway's answer to a body axum's extractor refused.
 #[cfg(feature = "axum")]
 fn json_rejection(err: JsonRejection) -> Response {
+    if let Some(message) = broken_gzip_message(&err) {
+        return rejection(StatusCode::BAD_REQUEST, "json_parse_error", None, message);
+    }
     // A body that crosses the payload limit is a size error,
     // not a client JSON error: a declared Content-Length over
     // the limit is already refused with 413 before the body,
@@ -767,14 +1056,20 @@ where
 {
     type Rejection = Response;
 
-    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
-        if let Some(encoding) = undecodable_content_encoding(&req) {
-            return Err(with_accept_encoding_identity(rejection(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "json_parse_error",
-                None,
-                content_encoding_message(&encoding),
-            )));
+    async fn from_request(mut req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // A body under `gzip` alone is decoded as it is read below, see
+        // [`gunzipped`]; any other coding, or more than one, is the 415.
+        // The request is bound anew only here: a request without the
+        // header is not moved.
+        if undecodable_content_encoding(&req).is_some() {
+            req = gunzipped(req).map_err(|message| {
+                with_accept_encoding_identity(rejection(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "json_parse_error",
+                    None,
+                    message,
+                ))
+            })?;
         }
         // A body under the plain `application/json` content type is read and
         // parsed once, directly; axum's extractor parses it a second time only
@@ -784,40 +1079,120 @@ where
         // request's 2,652 allocation calls, measured 2026-10-21.) Any other
         // content type goes to axum's extractor as a whole, which decides what
         // it accepts and how it refuses.
-        let Json(mut data) = if has_plain_json_content_type(&req) {
+        let data = if has_plain_json_content_type(&req) {
             let bytes = Bytes::from_request(req, state)
                 .await
                 .map_err(|err| json_rejection(JsonRejection::from(err)))?;
-            // The body is checked as text once, as a whole: a parse from bytes
-            // checks every key and every string on its own.
-            let direct = std::str::from_utf8(&bytes).ok().and_then(|text| {
-                crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok()
-            });
-            match direct {
-                Some(data) => Json(data),
-                None => Json::<T>::from_bytes(&bytes).map_err(json_rejection)?,
+            // A body long enough to hold this thread for milliseconds is
+            // read on the blocking pool; every other one here, as before.
+            if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+                return read_on_pool(bytes).await;
             }
+            typed(&bytes)?
         } else {
-            Json::<T>::from_request(req, state)
+            let Json(data) = Json::<T>::from_request(req, state)
                 .await
-                .map_err(json_rejection)?
+                .map_err(json_rejection)?;
+            data
         };
+        checked(data)
+    }
+}
 
-        // Normalize the request (apply defaults based on other fields)
-        data.normalize();
+/// The least body, in bytes, that is parsed on the blocking pool.
+///
+/// A parse holds the thread it runs on for the body's length: 0.24 ns per
+/// byte of plain text and 0.80 ns per byte where the text holds an escape
+/// every 20 bytes (a chat body of one long message, release build, measured
+/// 2026-12-01). A runtime thread that parses 16 MiB answers nothing else for
+/// 4 to 14 ms, and the body limit is far above that. The pool's round trip
+/// costs the request 15 us at 16 KiB (four times the parse), 31 to 34 us at
+/// 1 MiB (4 to 14 percent) and 84 to 273 us at 16 MiB (2 percent): a body
+/// under this bound holds its thread for 7 ms at most and never pays the
+/// trip; from the bound on the trip is a few percent of the parse it moves.
+#[cfg(feature = "axum")]
+const PARSE_OFFLOAD_MIN_BYTES: usize = 8 * 1024 * 1024;
 
-        // Then, automatically validate the data
-        data.validate().map_err(|validation_errors| {
-            let (param, code) = first_violation(&validation_errors);
-            rejection(
-                StatusCode::BAD_REQUEST,
-                &code,
-                param,
-                message_of(&validation_errors),
-            )
-        })?;
+/// Bounds how many bodies are parsed on the blocking pool at once, to the
+/// host's parallelism: the pool itself grows to hundreds of threads, and a
+/// burst of long bodies parsed all at once would take the CPU from the
+/// runtime threads the offload frees.
+#[cfg(feature = "axum")]
+fn parse_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let jobs = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        tokio::sync::Semaphore::new(jobs)
+    })
+}
 
-        Ok(ValidatedJson(data))
+/// A body under the plain JSON content type, parsed as `T`.
+#[cfg(feature = "axum")]
+fn typed<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, Response> {
+    // The body is checked as text once, as a whole: a parse from bytes
+    // checks every key and every string on its own.
+    let direct = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok());
+    match direct {
+        Some(data) => Ok(data),
+        None => Json::<T>::from_bytes(bytes)
+            .map(|Json(data)| data)
+            .map_err(json_rejection),
+    }
+}
+
+/// A parsed body, normalized and then validated.
+#[cfg(feature = "axum")]
+fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, Response> {
+    // Normalize the request (apply defaults based on other fields)
+    data.normalize();
+
+    // Then, automatically validate the data
+    data.validate().map_err(|validation_errors| {
+        let (param, code) = first_violation(&validation_errors);
+        rejection(
+            StatusCode::BAD_REQUEST,
+            &code,
+            param,
+            message_of(&validation_errors),
+        )
+    })?;
+
+    Ok(ValidatedJson(data))
+}
+
+/// [`typed`] and [`checked`] of a body of [`PARSE_OFFLOAD_MIN_BYTES`] or
+/// more, as one job on the blocking pool behind one of the [`parse_permits`]:
+/// the request's task waits for the job and the runtime thread serves other
+/// requests meanwhile. The job reads the body's own bytes, shared by count.
+/// The permit rides in the job, so a request dropped while it waits still
+/// counts its running parse against the bound. The job runs inside the span
+/// the request's task is in, so a line the read logs (a normalize that
+/// warns) names its request as a read in place does. A parse that panics
+/// goes on unwinding in the request's task, where a parse in place would
+/// have raised it; a job the pool ends before it ran (a runtime that shuts
+/// down) is read in place.
+#[cfg(feature = "axum")]
+async fn read_on_pool<T>(bytes: Bytes) -> Result<ValidatedJson<T>, Response>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    // The semaphore is never closed, so a permit is always handed.
+    let permit = parse_permits().acquire().await.ok();
+    let shared = bytes.clone();
+    let span = tracing::Span::current();
+    let job = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let _permit = permit;
+        typed::<T>(&shared).and_then(checked)
+    });
+    match job.await {
+        Ok(read) => read,
+        Err(failed) => match failed.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => typed::<T>(&bytes).and_then(checked),
+        },
     }
 }
 
@@ -1156,19 +1531,30 @@ mod tests {
     /// 415 in the envelope (`json_parse_error`, the header in the message,
     /// `Accept-Encoding: identity` on the answer) before the body is read, in
     /// whichever field of a repeated header or position of a comma-separated
-    /// list the encoding stands (the first undecoded coding is the one named);
-    /// `identity`, the one encoding that is none, alone or repeated in a list,
-    /// is read as the plain body it is.
+    /// list the encoding stands (the first coding that is neither `identity`
+    /// nor `gzip` is the one named, and `gzip` named more than once is told
+    /// that a body under more than one coding is not decoded); `identity`,
+    /// the one encoding that is none, alone or repeated in a list, is read as
+    /// the plain body it is.
     #[tokio::test]
     async fn a_content_encoding_the_gateway_does_not_decode_is_a_415_before_the_body_is_read() {
-        for (fields, accepted, named) in [
-            (&["gzip"][..], false, "gzip"),
-            (&["br, gzip"][..], false, "br"),
-            (&["identity", "gzip"][..], false, "gzip"),
-            (&["identity, gzip"][..], false, "gzip"),
-            (&["identity"][..], true, ""),
-            (&["identity, identity"][..], true, ""),
-            (&["Identity , identity"][..], true, ""),
+        let names = |coding: &str| {
+            format!("Content-Encoding `{coding}` is not decoded: send the JSON body unencoded")
+        };
+        let more_than_one =
+            "A body under more than one Content-Encoding is not decoded: send the JSON body unencoded";
+        for (fields, accepted, message) in [
+            (&["br"][..], false, names("br")),
+            (&["br, gzip"][..], false, names("br")),
+            (&["gzip, br"][..], false, names("br")),
+            (&["x-gzip", "deflate, br"][..], false, names("deflate")),
+            (&["gzip", "gzip"][..], false, more_than_one.to_string()),
+            (&["gzip, x-gzip"][..], false, more_than_one.to_string()),
+            (&["identity", "br"][..], false, names("br")),
+            (&["identity, br"][..], false, names("br")),
+            (&["identity"][..], true, String::new()),
+            (&["identity, identity"][..], true, String::new()),
+            (&["Identity , identity"][..], true, String::new()),
         ] {
             let encoding = fields.join(" + ");
             let mut request = Request::builder()
@@ -1213,14 +1599,350 @@ mod tests {
                 body["error"]["code"], "json_parse_error",
                 "{encoding}: {body}"
             );
+            assert_eq!(
+                body["error"]["message"].as_str().unwrap_or(""),
+                message,
+                "{encoding}: {body}"
+            );
+        }
+    }
+
+    /// `text` as the gzip stream a client sends under `Content-Encoding: gzip`.
+    fn gzip(text: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text).unwrap_or_default();
+        encoder.finish().unwrap_or_default()
+    }
+
+    /// The extractor's reading of `body` under the `Content-Encoding` fields `encodings`.
+    async fn extract_encoded(
+        encodings: &[&str],
+        body: Vec<u8>,
+    ) -> Result<BodyRequest, (StatusCode, Value)> {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json");
+        for encoding in encodings {
+            request = request.header("content-encoding", *encoding);
+        }
+        let request = request.body(Body::from(body)).unwrap_or_default();
+        extracted(request).await
+    }
+
+    /// The extractor's reading of `request`: the body it holds, or the
+    /// status and body of the answer that refuses it.
+    async fn extracted(request: Request) -> Result<BodyRequest, (StatusCode, Value)> {
+        match ValidatedJson::<BodyRequest>::from_request(request, &()).await {
+            Ok(ValidatedJson(body)) => Ok(body),
+            Err(response) => {
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                Err((
+                    status,
+                    serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                ))
+            }
+        }
+    }
+
+    /// [`under_gzip_alone`] is true for each header [`gunzipped`] decodes a
+    /// body under and for no other: not without a coding, not for a header
+    /// it refuses (`gzip` beside another coding, `gzip` named twice).
+    #[test]
+    fn under_gzip_alone_is_true_where_the_body_is_decoded_and_nowhere_else() {
+        for (encodings, decoded) in [
+            (&["gzip"][..], true),
+            (&["x-gzip"][..], true),
+            (&["identity", "gzip"][..], true),
+            (&["gzip, identity"][..], true),
+            (&[][..], false),
+            (&["identity"][..], false),
+            (&["br"][..], false),
+            (&["gzip, br"][..], false),
+            (&["br, gzip"][..], false),
+            (&["gzip", "gzip"][..], false),
+            (&["gzip, x-gzip"][..], false),
+        ] {
+            let mut request = Request::builder().uri("/");
+            for encoding in encodings {
+                request = request.header("content-encoding", *encoding);
+            }
+            let request = request.body(Body::empty()).unwrap_or_default();
+            assert_eq!(under_gzip_alone(&request), decoded, "{encodings:?}");
+            // As the decoder itself reads the header: a request it decodes
+            // has lost the header it named the coding in.
+            let read_decoded = gunzipped(request).is_ok_and(|read| {
+                !encodings.is_empty() && !read.headers().contains_key("content-encoding")
+            });
+            assert_eq!(
+                read_decoded, decoded,
+                "{encodings:?}: as gunzipped reads it"
+            );
+        }
+    }
+
+    /// A body under `gzip` alone (`x-gzip` is the same coding, `identity` is
+    /// none) is decoded and read as the JSON it holds, validated as a plain
+    /// body is; the members of one stream are one body.
+    #[tokio::test]
+    async fn a_gzip_body_is_read_as_the_json_it_holds() {
+        let good = br#"{"value":0.5,"name":"x"}"#;
+        for encodings in [
+            &["gzip"][..],
+            &["x-gzip"][..],
+            &["GZip"][..],
+            &["identity", "gzip"][..],
+            &["gzip, identity"][..],
+        ] {
+            let name = extract_encoded(encodings, gzip(good))
+                .await
+                .map(|body| body.name)
+                .map_err(|(status, body)| format!("{status}: {body}"));
+            assert_eq!(name, Ok("x".to_string()), "{encodings:?}");
+        }
+        let mut members = gzip(br#"{"value":0.5,"#);
+        members.extend(gzip(br#""name":"x"}"#));
+        assert!(extract_encoded(&["gzip"], members).await.is_ok());
+
+        let invalid = br#"{"value":2.0,"name":"x"}"#;
+        let decoded = extract_encoded(&["gzip"], gzip(invalid)).await.err();
+        assert_eq!(
+            decoded.as_ref().map(|(status, _)| *status),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(decoded, extract("application/json", invalid).await.err());
+    }
+
+    /// A body that is not the gzip stream its header names (plain text, a
+    /// stream cut short, a stream whose checksum does not match, a stream
+    /// with bytes behind its end) is a 400 that says so.
+    #[tokio::test]
+    async fn a_body_that_is_not_the_gzip_stream_its_header_names_is_a_400_that_says_so() {
+        let whole = gzip(br#"{"value":0.5,"name":"x"}"#);
+        let mut wrong_sum = whole.clone();
+        if let Some(byte) = wrong_sum.iter_mut().rev().nth(7) {
+            *byte ^= 0xff;
+        }
+        for (what, body) in [
+            ("cut in its trailer", whole[..whole.len() - 6].to_vec()),
+            ("cut in its data", whole[..whole.len() / 2].to_vec()),
+            ("plain text", br#"{"value":0.5,"name":"x"}"#.to_vec()),
+            ("a wrong checksum", wrong_sum),
+            ("a few bytes behind its end", [&whole[..], b"abc"].concat()),
+            (
+                "more bytes than a head behind its end",
+                [&whole[..], b"0123456789abcdef"].concat(),
+            ),
+        ] {
+            let (status, body) = extract_encoded(&["gzip"], body)
+                .await
+                .err()
+                .unwrap_or_default();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
+            assert_eq!(body["error"]["code"], "json_parse_error", "{what}: {body}");
             assert!(
                 body["error"]["message"]
                     .as_str()
                     .unwrap_or("")
-                    .contains(named),
-                "{encoding}: {body}"
+                    .starts_with("Content-Encoding `gzip`: the body is not a valid gzip stream ("),
+                "{what}: {body}"
             );
         }
+    }
+
+    /// A wire of no byte under `gzip` is a body of no byte, not a broken
+    /// stream: it reads the answer an empty plain body reads, the 400 of a
+    /// body that is no JSON, so a request that names the coding and sends
+    /// no body is refused for the body it lacks and for nothing else.
+    #[tokio::test]
+    async fn a_gzip_body_of_no_byte_reads_the_answer_of_an_empty_plain_body() {
+        let plain = extract("application/json", "").await.err();
+        let (status, body) = plain.clone().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_json", "{body}");
+        assert_eq!(extract_encoded(&["gzip"], Vec::new()).await.err(), plain);
+    }
+
+    /// A member of a gzip stream costs the gateway a decoder however few
+    /// bytes it holds, so the members of one body are held to
+    /// [`MOST_GZIP_MEMBERS`]: a body of that many is read, and one member
+    /// more is the 400 of a broken stream that names the bound.
+    #[tokio::test]
+    async fn a_gzip_body_of_more_members_than_the_bound_is_a_400_that_says_so() {
+        let empty = gzip(b"");
+        let mut members = gzip(br#"{"value":0.5,"name":"x"}"#);
+        members.extend(empty.repeat(MOST_GZIP_MEMBERS - 1));
+        assert!(extract_encoded(&["gzip"], members.clone()).await.is_ok());
+
+        members.extend(empty);
+        let (status, body) = extract_encoded(&["gzip"], members)
+            .await
+            .err()
+            .unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("more than {MOST_GZIP_MEMBERS} members");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
+    }
+
+    /// Deflate makes about a thousand bytes of one, so the decoded bytes of
+    /// a gzip body are held to [`MOST_INFLATE_RATIO`] times the wire read so
+    /// far plus [`INFLATE_SLACK`]: a body past it is the 400 of a broken
+    /// stream that names the bound, although it stays within the limit of
+    /// the body and its plain twin is read.
+    #[tokio::test]
+    async fn a_gzip_body_that_decodes_past_the_ratio_bound_is_a_400_that_says_so() {
+        let text = format!(
+            r#"{{"value":0.5,"name":"x","tags":["{}"]}}"#,
+            " ".repeat(3 * 512 * 1024)
+        );
+        let wire = gzip(text.as_bytes());
+        assert!(
+            wire.len() * MOST_INFLATE_RATIO + INFLATE_SLACK < text.len(),
+            "{} bytes on the wire",
+            wire.len()
+        );
+        assert!(extract("application/json", text.as_bytes()).await.is_ok());
+
+        let (status, body) = extract_encoded(&["gzip"], wire)
+            .await
+            .err()
+            .unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
+    }
+
+    /// A JSON body of numbered tags: text that compresses far less than
+    /// the ratio bound allows.
+    fn numbered_tags(tags: usize) -> (Vec<String>, String) {
+        let tags: Vec<String> = (0..tags).map(|tag| format!("tag-{tag:07}")).collect();
+        let text = serde_json::json!({"value": 0.5, "name": "x", "tags": tags}).to_string();
+        (tags, text)
+    }
+
+    /// The ratio bound leaves ordinary JSON alone: a body of text far larger
+    /// than [`INFLATE_SLACK`] is read under gzip as it was sent.
+    #[tokio::test]
+    async fn a_gzip_body_of_ordinary_json_far_over_the_slack_is_read() {
+        let (tags, text) = numbered_tags(400_000);
+        assert!(
+            text.len() > 5 * INFLATE_SLACK,
+            "{} bytes of text",
+            text.len()
+        );
+        let wire = gzip(text.as_bytes());
+        assert!(
+            wire.len() * 2 < text.len(),
+            "{} bytes on the wire",
+            wire.len()
+        );
+
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(Body::from(wire))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * text.len()).apply(&mut request);
+        let read = ValidatedJson::<BodyRequest>::from_request(request, &()).await;
+        assert_eq!(
+            read.ok().and_then(|ValidatedJson(body)| body.tags),
+            Some(tags)
+        );
+    }
+
+    /// A body whose wire comes in the reads it is given, a frame each, as
+    /// the body of a connection comes.
+    struct Reads(std::collections::VecDeque<Bytes>);
+
+    impl http_body::Body for Reads {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            let read = self.0.pop_front();
+            std::task::Poll::Ready(read.map(|read| Ok(http_body::Frame::data(read))))
+        }
+    }
+
+    /// The ratio bound is held at every point of the read, against the wire
+    /// read so far: a body whose first megabytes are one run has decoded
+    /// past it while those are read and is the 400 of the bound, although
+    /// the whole body is within [`MOST_INFLATE_RATIO`] times its whole wire
+    /// plus [`INFLATE_SLACK`] and the limit of the body would read all of it.
+    #[tokio::test]
+    async fn a_gzip_body_within_the_ratio_bound_is_a_400_where_its_first_reads_decode_past_it() {
+        let (mut tags, _) = numbered_tags(40_000);
+        tags.insert(0, " ".repeat(4 * INFLATE_SLACK));
+        let text = serde_json::json!({"value": 0.5, "name": "x", "tags": tags}).to_string();
+        let wire = gzip(text.as_bytes());
+        assert!(
+            text.len() <= wire.len() * MOST_INFLATE_RATIO + INFLATE_SLACK,
+            "{} bytes on the wire",
+            wire.len()
+        );
+
+        let reads = wire.chunks(1024).map(Bytes::copy_from_slice).collect();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .body(Body::new(Reads(reads)))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * text.len()).apply(&mut request);
+        let (status, body) = extracted(request).await.err().unwrap_or_default();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "json_parse_error", "{body}");
+        let bound = format!("it decodes to more than {MOST_INFLATE_RATIO} times its size");
+        assert_eq!(
+            body["error"]["message"],
+            format!("Content-Encoding `gzip`: the body is not a valid gzip stream ({bound})"),
+            "{body}"
+        );
+    }
+
+    /// The decoded bytes are held to the limit a plain body is held to (no
+    /// limit is set on these requests, so the framework's default of 2 MiB
+    /// is the limit): a body whose wire is within it and whose decoded bytes
+    /// are past it reads the 413 of a plain body of that size, and a body
+    /// within the limit, far larger decoded than on the wire, is read.
+    #[tokio::test]
+    async fn a_gzip_body_that_decodes_past_the_body_limit_is_the_413_of_a_plain_body() {
+        let (_, over) = numbered_tags(220_000);
+        let wire = gzip(over.as_bytes());
+        assert!(wire.len() < 1024 * 1024, "{} bytes on the wire", wire.len());
+        let plain = extract("application/json", over.as_bytes()).await.err();
+        assert_eq!(
+            plain.as_ref().map(|(status, _)| *status),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        assert_eq!(extract_encoded(&["gzip"], wire).await.err(), plain);
+
+        let within = format!(
+            r#"{{"value":0.5,"name":"x","tags":["{}"]}}"#,
+            " ".repeat(1024 * 1024)
+        );
+        let within = gzip(within.as_bytes());
+        assert!(extract_encoded(&["gzip"], within).await.is_ok());
     }
 
     /// The 415 message echoes at most the echo bound of a refused coding,
@@ -2860,5 +3582,420 @@ mod path_tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         assert!(content_type.starts_with("text/plain"), "{content_type}");
+    }
+}
+
+#[cfg(all(test, feature = "axum"))]
+mod pool_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde::Deserialize;
+
+    use super::*;
+
+    /// A body type that records the thread it was parsed on and the thread
+    /// it was normalized on.
+    #[derive(Debug, Deserialize, Validate)]
+    struct ReadOn {
+        #[serde(deserialize_with = "this_thread")]
+        parsed: Option<std::thread::ThreadId>,
+        #[serde(skip)]
+        normalized: Option<std::thread::ThreadId>,
+        #[validate(length(max = 3))]
+        tag: String,
+        pad: String,
+    }
+
+    fn this_thread<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<std::thread::ThreadId>, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Some(std::thread::current().id()))
+    }
+
+    impl Normalizable for ReadOn {
+        fn normalize(&mut self) {
+            self.normalized = Some(std::thread::current().id());
+        }
+    }
+
+    /// A JSON object of `len` bytes: the fields of `head`, then a pad that
+    /// fills the rest.
+    fn padded(head: &str, len: usize) -> String {
+        let open = format!(r#"{{{head},"pad":""#);
+        let pad = "a".repeat(len - open.len() - 2);
+        format!(r#"{open}{pad}"}}"#)
+    }
+
+    async fn read_on(body: String) -> Result<ReadOn, (StatusCode, Vec<u8>)> {
+        read_as(body).await
+    }
+
+    async fn read_as<T>(body: String) -> Result<T, (StatusCode, Vec<u8>)>
+    where
+        T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+    {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+        match ValidatedJson::<T>::from_request(request, &()).await {
+            Ok(ValidatedJson(read)) => Ok(read),
+            Err(response) => {
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                Err((status, bytes.to_vec()))
+            }
+        }
+    }
+
+    /// A body under [`PARSE_OFFLOAD_MIN_BYTES`] is parsed, normalized and
+    /// validated on the thread that runs the request; a body of that length
+    /// is read by one job on the blocking pool. Both answer the same: the
+    /// value, and the refusal of a wrong type and of a failed validation.
+    #[tokio::test]
+    async fn a_body_is_read_on_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
+        let here = std::thread::current().id();
+        let (under, at) = (PARSE_OFFLOAD_MIN_BYTES - 1, PARSE_OFFLOAD_MIN_BYTES);
+        let valid = r#""parsed":0,"tag":"ok""#;
+
+        let Ok(read) = read_on(padded(valid, under)).await else {
+            panic!("a body under the bound is read");
+        };
+        assert_eq!((read.parsed, read.normalized), (Some(here), Some(here)));
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", under - valid.len() - 11)
+        );
+
+        let Ok(read) = read_on(padded(valid, at)).await else {
+            panic!("a body at the bound is read");
+        };
+        assert!(read.parsed.is_some_and(|thread| thread != here));
+        assert_eq!(read.normalized, read.parsed, "one job reads the body");
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", at - valid.len() - 11)
+        );
+
+        for refused in [r#""parsed":0,"tag":7"#, r#""parsed":0,"tag":"long""#] {
+            let (Err(in_place), Err(pooled)) = (
+                read_on(padded(refused, under)).await,
+                read_on(padded(refused, at)).await,
+            ) else {
+                panic!("{refused} is refused on both sides of the bound");
+            };
+            assert_eq!(in_place.0, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(in_place, pooled, "{refused}");
+        }
+    }
+
+    /// A body type that reads, from inside its parse, how many of the
+    /// [`parse_permits`] are free.
+    #[derive(Debug, Deserialize, Validate)]
+    struct FreePermits {
+        #[serde(deserialize_with = "free_permits")]
+        free: usize,
+        pad: String,
+    }
+
+    fn free_permits<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(parse_permits().available_permits())
+    }
+
+    impl Normalizable for FreePermits {}
+
+    /// The cases that take permits of the one parse semaphore of the process
+    /// run one at a time: two that each took all permits but one would wait
+    /// for each other.
+    static PERMIT_CASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A read on the blocking pool holds one of the [`parse_permits`] for as
+    /// long as it runs: with all but one of them taken, the job reads none
+    /// free from inside its parse.
+    #[tokio::test]
+    async fn a_read_on_the_blocking_pool_holds_a_permit_while_it_runs() {
+        let _alone = PERMIT_CASES.lock().await;
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let Ok(others) = u32::try_from(all - 1) else {
+            panic!("the permits are counted in 32 bits");
+        };
+        let Ok(_others) = parse_permits().acquire_many(others).await else {
+            panic!("the permits are never closed");
+        };
+        let head = r#""free":7"#;
+        let Ok(read) = read_as::<FreePermits>(padded(head, PARSE_OFFLOAD_MIN_BYTES)).await else {
+            panic!("a body at the bound is read");
+        };
+        assert_eq!(read.free, 0, "the job holds the one permit left");
+        assert_eq!(read.pad.len(), PARSE_OFFLOAD_MIN_BYTES - head.len() - 11);
+    }
+
+    /// A body at the bound waits for a permit: with every permit taken no
+    /// job reads it. The pool of the case has one thread, so its empty job
+    /// ends behind every job handed to the pool before it.
+    #[test]
+    fn a_body_at_the_bound_waits_while_every_permit_is_taken() {
+        let _alone = PERMIT_CASES.blocking_lock();
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+        else {
+            panic!("a runtime is built");
+        };
+        runtime.block_on(async {
+            let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+            let Ok(all) = u32::try_from(all) else {
+                panic!("the permits are counted in 32 bits");
+            };
+            let Ok(taken) = parse_permits().acquire_many(all).await else {
+                panic!("the permits are never closed");
+            };
+            let head = r#""free":7"#;
+            let mut read = std::pin::pin!(read_as::<FreePermits>(padded(
+                head,
+                PARSE_OFFLOAD_MIN_BYTES
+            )));
+            for _ in 0..2 {
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(read.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "no job reads the body while every permit is taken");
+                assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
+            }
+            drop(taken);
+            let Ok(read) = read.await else {
+                panic!("a body at the bound is read once a permit is free");
+            };
+            assert_eq!(read.pad.len(), PARSE_OFFLOAD_MIN_BYTES - head.len() - 11);
+        });
+    }
+
+    /// Set by the parse of [`Parked`] when it begins, and by the case when it
+    /// lets that parse go.
+    static PARKED_BEGAN: AtomicBool = AtomicBool::new(false);
+    static PARKED_GOES: AtomicBool = AtomicBool::new(false);
+
+    /// Parks the parse that reads it until the case lets it go, ten seconds
+    /// at most.
+    fn parked<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        PARKED_BEGAN.store(true, Ordering::SeqCst);
+        let waits = std::time::Instant::now();
+        while !PARKED_GOES.load(Ordering::SeqCst)
+            && waits.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(true)
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    #[expect(dead_code, reason = "the case drops the read before it answers")]
+    struct Parked {
+        #[serde(deserialize_with = "parked")]
+        parked: bool,
+        pad: String,
+    }
+
+    impl Normalizable for Parked {}
+
+    /// The permit of a read rides in its job: a request dropped while the
+    /// pool parses its body counts that parse against the bound until the
+    /// parse ends. The bound is read behind the drop and judged once the
+    /// parse is let go, so a regression fails the case and parks no thread.
+    #[tokio::test]
+    async fn a_request_dropped_while_its_body_is_parsed_holds_its_permit_until_the_parse_ends() {
+        let _alone = PERMIT_CASES.lock().await;
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let Ok(others) = u32::try_from(all - 1) else {
+            panic!("the permits are counted in 32 bits");
+        };
+        let Ok(_others) = parse_permits().acquire_many(others).await else {
+            panic!("the permits are never closed");
+        };
+        let began = {
+            let mut read = std::pin::pin!(read_as::<Parked>(padded(
+                r#""parked":0"#,
+                PARSE_OFFLOAD_MIN_BYTES
+            )));
+            // The polls hand the body to the pool, where its parse parks at
+            // the first field.
+            let waits = std::time::Instant::now();
+            while !PARKED_BEGAN.load(Ordering::SeqCst)
+                && waits.elapsed() < std::time::Duration::from_secs(10)
+            {
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(read.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "the read waits for its parked parse");
+                tokio::task::yield_now().await;
+            }
+            PARKED_BEGAN.load(Ordering::SeqCst)
+        };
+        // The request is gone while its parse still runs.
+        let free_behind_the_drop = parse_permits().available_permits();
+        PARKED_GOES.store(true, Ordering::SeqCst);
+        assert!(began, "the parse began");
+        assert_eq!(
+            free_behind_the_drop, 0,
+            "the permit came back before the parse ended"
+        );
+    }
+
+    /// Set by the probe of the stall case when the runtime thread runs it.
+    static PROBE_ANSWERED: AtomicBool = AtomicBool::new(false);
+
+    /// Reads, from inside the parse, whether the probe is answered: the
+    /// parse waits for it up to two seconds.
+    fn probe_answered<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        let waits = std::time::Instant::now();
+        while !PROBE_ANSWERED.load(Ordering::SeqCst)
+            && waits.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(PROBE_ANSWERED.load(Ordering::SeqCst))
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    struct Stalls {
+        #[serde(deserialize_with = "probe_answered")]
+        answered: bool,
+        pad: String,
+    }
+
+    impl Normalizable for Stalls {}
+
+    /// On one runtime thread, a second future (the probe, where a served
+    /// gateway holds a second request) runs while a route parses a long
+    /// body: the parse does not hold the thread. The body goes through the
+    /// route's handler, as a served request does.
+    #[tokio::test]
+    async fn a_probe_is_answered_while_a_route_parses_a_long_body_on_one_runtime_thread() {
+        async fn route(ValidatedJson(body): ValidatedJson<Stalls>) -> String {
+            format!("{} {}", body.answered, body.pad.len())
+        }
+
+        let body = padded(r#""answered":0"#, PARSE_OFFLOAD_MIN_BYTES);
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+        let probe = async { PROBE_ANSWERED.store(true, Ordering::SeqCst) };
+        let (response, ()) = tokio::join!(axum::handler::Handler::call(route, request, ()), probe);
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        assert_eq!(
+            String::from_utf8_lossy(&answer),
+            format!("true {}", PARSE_OFFLOAD_MIN_BYTES - 23),
+            "the probe waited for the parse"
+        );
+    }
+
+    /// A body type whose normalize panics; the panic's message names the
+    /// thread it was raised on.
+    #[derive(Deserialize, Validate)]
+    struct Panics {
+        pad: String,
+    }
+
+    impl Normalizable for Panics {
+        fn normalize(&mut self) {
+            std::panic::resume_unwind(Box::new(format!(
+                "the read of {} bytes of pad panics on {:?}",
+                self.pad.len(),
+                std::thread::current().id()
+            )));
+        }
+    }
+
+    /// A read that panics ends the task that asked for it with its own panic
+    /// on both sides of [`PARSE_OFFLOAD_MIN_BYTES`]: raised on the blocking
+    /// pool, it goes on unwinding where a read in place raises it.
+    #[test]
+    fn a_read_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_bound() {
+        let here = std::thread::current().id();
+        for (len, pooled) in [
+            (PARSE_OFFLOAD_MIN_BYTES - 1, false),
+            (PARSE_OFFLOAD_MIN_BYTES, true),
+        ] {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                panic!("a runtime is built");
+            };
+            let pad = len - r#"{"pad":""}"#.len();
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"pad":"{}"}}"#, "a".repeat(pad))))
+                .unwrap_or_default();
+            axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+            let Err(raised) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime
+                    .block_on(ValidatedJson::<Panics>::from_request(request, &()))
+                    .is_ok()
+            })) else {
+                panic!("a read of {len} bytes that panics ends its task");
+            };
+            let message = raised.downcast_ref::<String>().map_or("", String::as_str);
+            let in_place = format!("the read of {pad} bytes of pad panics on {here:?}");
+            assert!(
+                message.starts_with(&format!("the read of {pad} bytes of pad panics on ")),
+                "{len} bytes: {message}"
+            );
+            assert_eq!(message != in_place, pooled, "{len} bytes: {message}");
+        }
+    }
+
+    /// A body whose job the blocking pool ends before it ran (a runtime that
+    /// shuts down) is read in place: parsed, normalized and validated on the
+    /// thread that runs the request, to the value of a body under the bound.
+    #[test]
+    fn a_body_the_pool_never_ran_is_read_in_place() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
+        let (Ok(ended), Ok(serves)) = (runtime(), runtime()) else {
+            panic!("two runtimes are built");
+        };
+        let pool_of_the_ended = ended.handle().clone();
+        drop(ended);
+        let here = std::thread::current().id();
+        let valid = r#""parsed":0,"tag":"ok""#;
+        let read = serves.block_on(async {
+            let _entered = pool_of_the_ended.enter();
+            read_on(padded(valid, PARSE_OFFLOAD_MIN_BYTES)).await
+        });
+        let Ok(read) = read else {
+            panic!("a body the pool never ran is read");
+        };
+        assert_eq!((read.parsed, read.normalized), (Some(here), Some(here)));
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", PARSE_OFFLOAD_MIN_BYTES - valid.len() - 11)
+        );
     }
 }

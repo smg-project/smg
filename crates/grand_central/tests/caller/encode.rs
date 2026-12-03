@@ -120,7 +120,7 @@ fn an_item_goes_to_its_encoder_ahead_of_its_pair() {
 /// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`). Where
 /// the gateway asks the engine, a request with no item is placed on the
 /// engine's pair and on no encoder. Its case there is
-/// `the_engine_places_an_encode_requests_pair_and_refuses_an_item_by_name`.
+/// `the_engine_places_an_encode_requests_pair_and_each_items_encoder`.
 #[test]
 fn a_request_with_no_item_is_placed_as_its_pair() {
     for encoders in [2, 0] {
@@ -769,8 +769,7 @@ fn an_item_for_a_model_with_no_worker_is_refused_as_a_request_with_none_is() {
 /// Where the item's encoder fails, the pair that was issued is given up at the
 /// request's end, a side at a time. The stages hear no more of the request.
 ///
-/// The classic router has no case of its own here: the gateway asks the engine
-/// for no item yet.
+/// The classic router has no case of its own here.
 #[tokio::test(start_paused = true)]
 async fn the_engine_hears_the_pair_of_an_encode_request_and_no_encoder() {
     let heard = Heard::default();
@@ -889,8 +888,8 @@ fn an_encode_request_is_placed_over_the_generation_that_stands() {
 /// prefill runs that decode takes three requests, and the second ask names the
 /// other one. The item is sent once.
 ///
-/// The classic router has no case of its own here: the gateway asks the engine
-/// for no item yet.
+/// The classic router has no case of its own here: it sends to the decode it
+/// picked with the prefill.
 #[test]
 fn an_encode_requests_decode_is_asked_again_behind_its_prefills_answer() {
     let fewest = PolicySettings::PowerOfTwo {

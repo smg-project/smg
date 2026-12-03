@@ -10,11 +10,16 @@ use crate::{
         PolicySpec, SpecError,
     },
     engine::{
-        Candidate, Constraints, Engine, Filter, Health, Picker, PoolFacts, RequestFacts, Scorer,
-        Scratch, Targets, TieBand, WorkerId,
+        decision::KEPT, Candidate, Constraints, Engine, Filter, Health, Picker, PoolFacts,
+        RequestFacts, Scorer, Scratch, Targets, TieBand, WorkerId, BINDING, TARGET_WORKER,
     },
     stages::{pickers::target_of, Lifecycle},
 };
+
+mod filter_parameters;
+mod kept_names;
+mod picker_parameters;
+mod scorer_parameters;
 
 /// Keeps the workers whose id is odd.
 #[derive(Debug)]
@@ -200,14 +205,6 @@ fn kept_catalog() -> StageRegistry {
     catalog
 }
 
-/// The refusal of a stage that needs the lifecycle's calls, by its field.
-fn lacks_lifecycle(path: &str) -> SpecError {
-    SpecError::NotInBuild {
-        path: path.to_string(),
-        what: "the lifecycle this stage needs",
-    }
-}
-
 /// A document of one profile, `p`, written as JSON.
 fn spec(profile: &str) -> PolicySpec {
     serde_json::from_str(&format!(
@@ -257,39 +254,34 @@ fn pick_of(profile: &str) -> Option<WorkerId> {
     pick(&engine)
 }
 
+/// A host whose leases are on file builds a stage that needs the
+/// lifecycle's calls, a scorer or a picker, as a host that holds its
+/// decisions does: it makes each of them.
 #[test]
-fn a_stage_that_needs_the_lifecycle_is_refused_where_the_host_makes_no_call() {
-    let unserved = kept_catalog().without_lifecycle();
-    for (profile, path) in [
-        (
-            r#"{"score":["kept"],"pick":"best"}"#,
-            "profiles.p.score[0].kept",
-        ),
-        (
-            r#"{"score":["high-id",{"kept":{"weight":2}}],"pick":"best"}"#,
-            "profiles.p.score[1].kept",
-        ),
-        (
-            r#"{"score":["high-id"],"pick":"kept-pick"}"#,
-            "profiles.p.pick",
-        ),
+fn a_stage_that_needs_the_lifecycle_is_built_where_the_hosts_leases_are_on_file() {
+    let on_file = kept_catalog();
+    for profile in [
+        r#"{"score":["kept"],"pick":"best"}"#,
+        r#"{"score":["high-id",{"kept":{"weight":2}}],"pick":"best"}"#,
+        r#"{"score":["high-id"],"pick":"kept-pick"}"#,
     ] {
-        let refused = spec(profile).validate_in(&unserved, &[]).err();
-        assert_eq!(refused, Some(lacks_lifecycle(path)), "{profile}");
+        let engine = spec(profile)
+            .validate_in(&on_file, &[])
+            .expect("that host makes the calls too");
+        assert!(engine.needs_lifecycle(), "{profile}");
     }
-    // A shape error the walk meets later outranks it, as it outranks
-    // any thing a build lacks.
+    // A shape error is refused there as in any build.
     let shape = spec(r#"{"score":["kept"],"pick":"manual"}"#)
-        .validate_in(&unserved, &[])
+        .validate_in(&on_file, &[])
         .err();
     assert!(
         matches!(&shape, Some(SpecError::PickerRunsNoScorer { .. })),
         "{shape:?}"
     );
-    // The host's word refuses no other stage, its own or a built-in.
+    // A document none of whose stages needs the calls says so.
     let engine =
         spec(r#"{"filter":["odd-ids"],"score":["high-id","least-requests"],"pick":"worst"}"#)
-            .validate_in(&unserved, &[])
+            .validate_in(&on_file, &[])
             .expect("no stage of the document needs the calls");
     assert!(!engine.needs_lifecycle());
 }
@@ -569,9 +561,9 @@ fn a_scorer_in_code_takes_its_weight_alone() {
     );
     // Two keys in one entry is the parser's refusal, as for a built-in.
     let two = serde_json::from_str::<PolicySpec>(
-            r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"high-id":{},"low-id":{}}],"pick":"best"}}}"#,
-        )
-        .expect_err("two keys");
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"high-id":{},"low-id":{}}],"pick":"best"}}}"#,
+    )
+    .expect_err("two keys");
     assert!(two.to_string().contains("single key"), "{two}");
     // A key written twice is the parser's refusal too, in both document
     // forms and in a built-in's words: the map read would keep the last.
@@ -585,8 +577,8 @@ fn a_scorer_in_code_takes_its_weight_alone() {
             "{twice}"
         );
         let yaml = format!(
-                "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    score:\n      - {name}: {{weight: 0, weight: 2}}\n    pick: best\n"
-            );
+            "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    score:\n      - {name}: {{weight: 0, weight: 2}}\n    pick: best\n"
+        );
         let twice = serde_yaml::from_str::<PolicySpec>(&yaml).expect_err("a key twice");
         assert!(
             twice.to_string().contains("duplicate field `weight`"),
@@ -656,15 +648,20 @@ fn an_entry_of_a_scorer_in_code_is_written_as_it_was_read() {
     );
 }
 
+/// Every plain factory of the stock table builds a stage that answers the
+/// name the table holds it under: each stock filter, and each stock picker
+/// but the one the validator builds. The lookup drops a stage that answers
+/// another name, so no document could name a stock stage held so.
 #[test]
 fn each_stock_stage_answers_the_name_it_is_held_under() {
     let stock = StageRegistry::builtin();
     for name in FILTERS {
-        // Every stock filter is built by its factory.
-        let Some(Found::Built(filter)) = stock.find_filter(name) else {
-            panic!("{name}: a stock filter takes no parameter");
-        };
-        assert_eq!(filter.name(), name);
+        match stock.find_filter(name).expect("a stock filter") {
+            // Every stock filter is built by its factory.
+            Found::Built(filter) => assert_eq!(filter.name(), name),
+            Found::Misnamed(answers) => panic!("{name}: its factory answers {answers}"),
+            _ => panic!("{name}: a stock filter takes no parameter"),
+        }
     }
     for name in PICKERS {
         match stock.find_picker(name).expect("a stock picker") {
@@ -672,6 +669,8 @@ fn each_stock_stage_answers_the_name_it_is_held_under() {
             // The one picker the validator builds from its parameters.
             Found::Typed => assert_eq!(name, "best-with-temperature"),
             Found::With(_) => panic!("{name}: no stock picker reads a map of its own"),
+            Found::Kept => panic!("{name}: no stock picker bears a name the engine keeps"),
+            Found::Misnamed(answers) => panic!("{name}: its factory answers {answers}"),
         }
     }
     // Every scorer is the validator's to build.
@@ -708,1065 +707,107 @@ fn the_stock_catalog_is_the_lists_the_spec_publishes() {
     }
 }
 
-const PRICE_PATH: &str = "profiles.default.score[0].queue-price";
-const PRICE_FIELD: &str = "profiles.default.score[0].queue-price.per_request";
-const BAD_PRICE: &str = "[{ queue-price: { per_request: -11 } }]";
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct QueuePrice {
-    per_request: i32,
-}
-
-impl Lifecycle for QueuePrice {}
-
-impl Scorer for QueuePrice {
-    fn name(&self) -> &'static str {
-        "queue-price"
-    }
-
-    fn score(
-        &self,
-        _: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        out: &mut [f32],
-    ) -> TieBand {
-        for (&row, score) in kept.iter().zip(out) {
-            let cost = candidates[row as usize].in_flight as f32 * self.per_request as f32;
-            *score = 1.0 / (1.0 + cost);
-        }
-        TieBand::NORMALIZED
-    }
-}
-
-fn price_catalog() -> StageRegistry {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .scorer_with("queue-price", |build| {
-            let price: QueuePrice = build.params()?;
-            if price.per_request <= 0 {
-                return Err(crate::stages::StageError::bad(
-                    "per_request",
-                    price.per_request,
-                    "above zero",
-                ));
-            }
-            Ok(Box::new(price))
-        })
-        .expect("a free name");
-    catalog
-}
-
-fn score_document(score: &str) -> PolicySpec {
-    let version = crate::document::API_VERSION;
-    serde_yaml::from_str(&format!(
-        "apiVersion: {version}\nprofiles:\n  default:\n    score: {score}\n    pick: best\n"
-    ))
-    .expect("a well-formed document")
-}
-
+/// The words the catalog of a host of the placing calls says
+/// ([`StageRegistry::asking_by_placing_calls`]): its sum, word by word, and
+/// no other. A word added to this list turns a feature on at that landing
+/// in every host that says the sum, an SMG gateway among them. So the
+/// change that adds one carries a case through the gateway too.
+///
+/// The validator takes over the sum what it takes over the sum's words,
+/// and the sum opens no other refusal.
+#[cfg(feature = "in-process")]
 #[test]
-fn a_scorer_keeps_its_typed_parameter_and_the_profile_keeps_its_weight() {
-    let engine = score_document("[{ queue-price: { weight: 3.5, per_request: 137 } }]")
-        .validate_in(&price_catalog(), &[])
-        .expect("the scorer reads its price");
-    let weighted = &engine.profiles()[0].scorers[0];
-    assert_eq!(weighted.weight, 3.5);
-    let row = Candidate {
-        in_flight: 1,
-        ..Candidate::default()
-    };
-    let mut out = [0.0];
-    weighted
-        .scorer
-        .score(&RequestFacts::default(), &[row], &[0], &mut out);
-    assert_eq!(out, [1.0 / 138.0]);
-}
-
-#[test]
-fn weight_is_absent_from_both_views_of_the_parameters() {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Price {
-        per_request: i32,
-        flat: u32,
-    }
-
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .scorer_with("queue-price", |build| {
-            let written = build.written();
-            assert!(written
-                .keys()
-                .map(String::as_str)
-                .eq(["flat", "per_request"]));
-            let price: Price = build.params()?;
-            assert_eq!((price.per_request, price.flat), (41, 13));
-            Ok(Box::new(QueuePrice {
-                per_request: price.per_request,
-            }))
-        })
-        .expect("a free name");
-    score_document("[{ queue-price: { weight: 6.25, per_request: 41, flat: 13 } }]")
-        .validate_in(&catalog, &[])
-        .expect("the weight is outside the parameters");
-}
-
-/// A factory reads its parameters in one order whatever order the
-/// document wrote their keys in, at every depth: the order of the
-/// canonical bytes, which the digest reads. Two files that are one
-/// document by their digest hand a factory the same map.
-#[test]
-fn a_factory_reads_its_parameters_in_key_order() {
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let heard = Arc::clone(&seen);
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .scorer_with("queue-price", move |build| {
-            let written = serde_json::to_string(build.written()).expect("serializes");
-            heard.lock().expect("no panic under the lock").push(written);
-            Ok(Box::new(QueuePrice { per_request: 0 }))
-        })
-        .expect("a free name");
-    let one = score_document(
-        "[{ queue-price: { weight: 2, per_request: 500, costs: [{ unit: 17, flat: 3 }] } }]",
+fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    // The sum's words, each by its own call.
+    let words = StageRegistry::builtin()
+        .keying_by_binding()
+        .following_first_decisions()
+        .reading_holders_by_profile();
+    // A catalog prints every word it holds, so a word that joins the sum
+    // or leaves it shows here.
+    assert_eq!(format!("{sum:?}"), format!("{words:?}"));
+    assert_ne!(
+        format!("{sum:?}"),
+        format!("{:?}", StageRegistry::builtin())
     );
-    let other = score_document(
-        "[{ queue-price: { costs: [{ flat: 3, unit: 17 }], per_request: 500, weight: 2 } }]",
-    );
-    assert_eq!(
-        one.digest().expect("digests"),
-        other.digest().expect("digests")
-    );
-    one.validate_in(&catalog, &[]).expect("validates");
-    other.validate_in(&catalog, &[]).expect("validates");
-    let seen = seen.lock().expect("no panic under the lock");
-    assert_eq!(seen[0], seen[1], "two orders of one map");
-    assert_eq!(
-        seen[0],
-        r#"{"costs":[{"flat":3,"unit":17}],"per_request":500}"#
-    );
-}
 
-#[test]
-fn a_bare_name_builds_from_an_empty_map_at_weight_one() {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .scorer_with("high-id", |build| {
-            assert!(build.written().is_empty());
-            let typed: serde_json::Map<String, serde_json::Value> = build.params()?;
-            assert!(typed.is_empty());
-            Ok(Box::new(HighId))
-        })
-        .expect("a free name");
-    for score in ["[high-id]", "[{ high-id: {} }]"] {
-        let engine = score_document(score)
-            .validate_in(&catalog, &[])
-            .expect("the scorer needs no parameters");
-        assert_eq!(engine.profiles()[0].scorers[0].weight, 1.0);
-    }
-}
-
-#[test]
-fn an_unknown_or_mistyped_parameter_is_refused_at_the_stage() {
-    let catalog = price_catalog();
-    for (score, message) in [
-        ("[{ queue-price: { spare: 17 } }]", "unknown field `spare`"),
-        ("[{ queue-price: { per_request: 'many' } }]", "invalid type"),
-    ] {
-        let error = score_document(score)
-            .validate_in(&catalog, &[])
-            .expect_err("the parameter is refused");
-        let SpecError::BadStage { path, reason } = error else {
-            panic!("{error}");
-        };
-        assert_eq!(path, PRICE_PATH);
-        assert!(reason.contains(message), "{reason}");
-    }
-}
-
-#[test]
-fn a_factory_can_refuse_a_value_at_its_field() {
-    let error = score_document(BAD_PRICE)
-        .validate_in(&price_catalog(), &[])
-        .expect_err("a negative price is refused");
-    assert_eq!(
-        error,
-        SpecError::BadField {
-            path: PRICE_FIELD.into(),
-            value: "-11".into(),
-            reason: "above zero",
-        }
-    );
-    assert_eq!(
-        error.to_string(),
-        format!("{PRICE_FIELD} = -11 is not above zero")
-    );
-}
-
-#[test]
-fn a_factory_refusal_names_the_field_to_edit() {
-    let catalog = price_catalog();
-    for (score, path) in [("[queue-price]", PRICE_PATH), (BAD_PRICE, PRICE_FIELD)] {
-        let error = score_document(score)
-            .validate_in(&catalog, &[])
-            .expect_err("the factory refuses the parameters");
-        assert_eq!(error.field_path(), path);
-    }
-}
-
-#[test]
-fn a_refusal_displays_without_the_stages_path() {
-    let field = crate::stages::StageError::bad("per_request", 0, "above zero");
-    assert_eq!(field.to_string(), "per_request = 0 is not above zero");
-    let other = crate::stages::StageError::other("no price list");
-    assert_eq!(other.to_string(), "no price list");
-    let error: &dyn std::error::Error = &other;
-    assert!(error.source().is_none());
-}
-
-#[test]
-fn a_held_name_is_refused_without_running_the_factory() {
-    let mut catalog = price_catalog();
-    let called = Arc::new(AtomicUsize::new(0));
-    for (name, held) in [
-        ("healthy", StageKind::Filter),
-        ("least-requests", StageKind::Scorer),
-        ("best", StageKind::Picker),
-        ("queue-price", StageKind::Scorer),
-    ] {
-        let calls = Arc::clone(&called);
-        assert_eq!(
-            catalog
-                .scorer_with(name, move |_| {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    Ok(Box::new(HighId))
-                })
-                .map(|_| ()),
-            Err(StageRegistryError::Held { name, held })
+    let document = |bindings: &str| -> PolicySpec {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},
+                "profiles":{{"p":{{"filter":["healthy"],"pick":"random"}}}},
+                "bindings":[{bindings}]}}"#
         );
-        assert_eq!(called.load(Ordering::Relaxed), 0);
-    }
-    assert_eq!(catalog.scorers().count(), SCORERS.len() + 1);
-}
-
-#[test]
-fn a_factory_runs_only_for_valid_entries_that_name_it() {
-    let mut catalog = StageRegistry::builtin();
-    let called = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::clone(&called);
-    catalog
-        .scorer_with("high-id", move |_| {
-            calls.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(HighId))
-        })
-        .expect("a free name");
-    assert_eq!(called.load(Ordering::Relaxed), 0);
-    assert!(catalog.find_scorer("high-id").is_some());
-    assert_eq!(called.load(Ordering::Relaxed), 0);
-    score_document("[least-requests]")
-        .validate_in(&catalog, &[])
-        .expect("the document names another scorer");
-    assert_eq!(called.load(Ordering::Relaxed), 0);
-
-    let refused = |score: &str| {
-        score_document(score)
-            .validate_in(&catalog, &[])
-            .expect_err("refused")
+        serde_json::from_str(&text).expect("a well-formed document")
     };
+    // A sessions rule beside a match on a fact of the request: the sum's
+    // word opens it, and the stock table refuses it by the rule's path.
+    let ruled = document(concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
+        r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"p"}"#
+    ));
+    assert!(ruled.validate_in(&sum, &[]).is_ok());
+    assert!(ruled.validate_in(&words, &[]).is_ok());
     assert_eq!(
-        refused("[{ absent: [17] }]"),
-        SpecError::UnknownScorer {
-            profile: "default".into(),
-            name: "absent".into(),
-        }
-    );
-    let path = "profiles.default.score[0].high-id";
-    for (score, value) in [
-        ("[{ high-id: [17] }]", "[17]"),
-        ("[{ high-id: null }]", "null"),
-    ] {
-        assert_eq!(
-            refused(score),
-            SpecError::BadField {
-                path: path.into(),
-                value: value.into(),
-                reason: "a map of the scorer's weight: { weight }",
-            }
-        );
-    }
-    for (weight, value) in [("-7", "-7"), ("9e70", "9e+70"), ("'many'", "\"many\"")] {
-        let error = refused(&format!("[{{ high-id: {{ weight: {weight} }} }}]"));
-        assert_eq!(
-            error,
-            SpecError::BadField {
-                path: format!("{path}.weight"),
-                value: value.into(),
-                reason: "a finite number above zero",
-            }
-        );
-    }
-    assert_eq!(called.load(Ordering::Relaxed), 0);
-
-    let named = score_document("[high-id, high-id, high-id]");
-    for expected in [3, 6] {
-        named.validate_in(&catalog, &[]).expect("validates again");
-        assert_eq!(called.load(Ordering::Relaxed), expected);
-    }
-}
-
-#[test]
-fn each_build_checks_the_scorers_name() {
-    let mut catalog = StageRegistry::builtin();
-    let called = AtomicUsize::new(0);
-    catalog
-        .scorer_with(
-            "high-id",
-            move |_| -> Result<Box<dyn Scorer>, crate::stages::StageError> {
-                if called.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Ok(Box::new(HighId))
-                } else {
-                    Ok(Box::new(LowId))
-                }
-            },
-        )
-        .expect("a free name");
-    let document = score_document("[high-id]");
-    document
-        .validate_in(&catalog, &[])
-        .expect("the name agrees");
-    let error = document
-        .validate_in(&catalog, &[])
-        .expect_err("the name disagrees");
-    let SpecError::BadStage { path, reason } = error else {
-        panic!("{error}");
-    };
-    assert_eq!(path, "profiles.default.score[0].high-id");
-    assert!(
-        reason.contains("high-id") && reason.contains("low-id"),
-        "{reason}"
-    );
-}
-
-#[test]
-fn a_refused_profile_drops_the_stages_built_for_the_document() {
-    #[derive(Debug)]
-    struct CountDrop(Arc<AtomicUsize>);
-
-    impl Lifecycle for CountDrop {}
-
-    impl Scorer for CountDrop {
-        fn name(&self) -> &'static str {
-            "count-drop"
-        }
-
-        fn score(
-            &self,
-            facts: &RequestFacts<'_>,
-            candidates: &[Candidate],
-            kept: &[u32],
-            out: &mut [f32],
-        ) -> TieBand {
-            HighId.score(facts, candidates, kept, out)
-        }
-    }
-
-    impl Drop for CountDrop {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    let mut catalog = StageRegistry::builtin();
-    let dropped = Arc::new(AtomicUsize::new(0));
-    let drops = Arc::clone(&dropped);
-    catalog
-        .scorer_with("count-drop", move |_| {
-            Ok(Box::new(CountDrop(Arc::clone(&drops))))
+        ruled.validate().err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].sessions".to_owned(),
+            what: "a sessions rule in a document that matches by a fact of the request",
         })
-        .and_then(|catalog| {
-            catalog.scorer_with("refused", |_| {
-                Err(crate::stages::StageError::other("no price"))
-            })
-        })
-        .expect("two free names");
-    let standing = score_document("[count-drop]")
-        .validate_in(&catalog, &[])
-        .expect("a valid document");
-    assert_eq!(dropped.load(Ordering::Relaxed), 0);
-    let version = crate::document::API_VERSION;
-    let invalid: PolicySpec = serde_yaml::from_str(&format!(
-        "apiVersion: {version}
-profiles:
-  before: {{ score: [count-drop], pick: best }}
-  later: {{ score: [refused], pick: best }}
-bindings: [{{ profile: before }}]
-"
+    );
+    // A canary on a pair's binding: the sum's word opens it, and the stock
+    // table refuses it by the canary's path.
+    let pair: PolicySpec = serde_json::from_str(concat!(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"#,
+        r#""p":{"filter":["healthy"],"pick":"random"},"#,
+        r#""q":{"filter":["healthy"],"pick":"random"}},"#,
+        r#""bindings":[{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"#,
+        r#""canary":{"profiles":{"decode":"q"},"percent":5}}]}"#
     ))
     .expect("a well-formed document");
+    assert!(pair.validate_in(&sum, &[]).is_ok());
+    assert!(pair.validate_in(&words, &[]).is_ok());
     assert_eq!(
-        invalid
-            .validate_in(&catalog, &[])
-            .expect_err("a later profile is refused"),
-        SpecError::BadStage {
-            path: "profiles.later.score[0].refused".into(),
-            reason: "no price".into(),
-        }
-    );
-    assert_eq!(dropped.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        standing.profiles()[0].scorers[0].scorer.name(),
-        "count-drop"
-    );
-    drop(standing);
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
-}
-
-#[test]
-fn a_plain_scorer_reports_that_it_takes_only_weight() {
-    let error = score_document("[{ high-id: { weight: 3.5, spread: 17 } }]")
-        .validate_in(&catalog(), &[])
-        .expect_err("the plain scorer accepts only weight");
-    assert!(matches!(&error, SpecError::BadField { .. }));
-    assert_eq!(
-            error.to_string(),
-            "profiles.default.score[0].high-id.spread = 17 is not a parameter of a scorer added in code, which takes its weight alone"
-        );
-}
-
-const FREE_PATH: &str = "profiles.default.filter[1].min-free";
-const FREE_FIELD: &str = "profiles.default.filter[1].min-free.slots";
-
-/// Keeps the workers with `slots` of their eight request slots free.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MinFree {
-    slots: u32,
-}
-
-impl Filter for MinFree {
-    fn name(&self) -> &'static str {
-        "min-free"
-    }
-
-    fn keep(&self, _: &RequestFacts<'_>, candidate: &Candidate, _: &Constraints<'_>) -> bool {
-        candidate.in_flight.saturating_add(self.slots) <= 8
-    }
-}
-
-fn free_catalog() -> StageRegistry {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .filter_with("min-free", |build| {
-            let rule: MinFree = build.params()?;
-            if rule.slots == 0 {
-                return Err(crate::stages::StageError::bad(
-                    "slots",
-                    rule.slots,
-                    "above zero",
-                ));
-            }
-            Ok(Box::new(rule))
-        })
-        .expect("a free name");
-    catalog
-}
-
-fn filter_document(filter: &str) -> PolicySpec {
-    let version = crate::document::API_VERSION;
-    serde_yaml::from_str(&format!(
-        "apiVersion: {version}\nprofiles:\n  default:\n    filter: {filter}\n    pick: random\n"
-    ))
-    .expect("a well-formed document")
-}
-
-#[test]
-fn a_filter_keeps_the_rows_its_typed_parameter_says() {
-    let catalog = free_catalog();
-    let busy = |in_flight| Candidate {
-        in_flight,
-        ..Candidate::default()
-    };
-    for (slots, kept, cut) in [(2, 6, 7), (5, 3, 4)] {
-        let filter = format!("[healthy, {{ min-free: {{ slots: {slots} }} }}]");
-        let engine = filter_document(&filter)
-            .validate_in(&catalog, &[])
-            .expect("the filter reads its slots");
-        let filters = &engine.profiles()[0].filters;
-        assert!(filters
-            .iter()
-            .map(|filter| filter.name())
-            .eq(["healthy", "min-free"]));
-        let keeps = |row: Candidate| {
-            filters[1].keep(&RequestFacts::default(), &row, &Constraints::default())
-        };
-        assert!(keeps(busy(kept)), "{slots} free at {kept} in flight");
-        assert!(!keeps(busy(cut)), "{slots} free at {cut} in flight");
-    }
-}
-
-#[test]
-fn a_bare_filter_name_builds_from_an_empty_map() {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .filter_with("odd-ids", |build| {
-            assert!(build.written().is_empty());
-            let typed: serde_json::Map<String, serde_json::Value> = build.params()?;
-            assert!(typed.is_empty());
-            Ok(Box::new(OddIds))
-        })
-        .expect("a free name");
-    for filter in ["[odd-ids]", "[{ odd-ids: {} }]"] {
-        let engine = filter_document(filter)
-            .validate_in(&catalog, &[])
-            .expect("the filter needs no parameters");
-        assert_eq!(engine.profiles()[0].filters[0].name(), "odd-ids");
-    }
-}
-
-/// A filter's factory reads its parameters in the one order a scorer's
-/// does, whatever order the document wrote their keys in, at every
-/// depth: two files that are one document by their digest hand the
-/// factory the same map. A filter has no weight, so the map is handed
-/// whole.
-#[test]
-fn a_filters_factory_reads_its_whole_map_in_key_order() {
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let heard = Arc::clone(&seen);
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .filter_with("odd-ids", move |build| {
-            let written = serde_json::to_string(build.written()).expect("serializes");
-            heard.lock().expect("no panic under the lock").push(written);
-            Ok(Box::new(OddIds))
-        })
-        .expect("a free name");
-    let one =
-        filter_document("[{ odd-ids: { weight: 2, slots: 500, zones: [{ unit: 17, flat: 3 }] } }]");
-    let other =
-        filter_document("[{ odd-ids: { zones: [{ flat: 3, unit: 17 }], slots: 500, weight: 2 } }]");
-    assert_eq!(
-        one.digest().expect("digests"),
-        other.digest().expect("digests")
-    );
-    one.validate_in(&catalog, &[]).expect("validates");
-    other.validate_in(&catalog, &[]).expect("validates");
-    let seen = seen.lock().expect("no panic under the lock");
-    assert_eq!(seen[0], seen[1], "two orders of one map");
-    assert_eq!(
-        seen[0],
-        r#"{"slots":500,"weight":2,"zones":[{"flat":3,"unit":17}]}"#
-    );
-}
-
-#[test]
-fn whatever_stands_under_a_filter_that_takes_no_parameter_is_refused_by_its_name() {
-    // `odd-ids` is registered with no parameter, and the stock's
-    // filters take none.
-    let catalog = catalog();
-    let refused = |filter: &str| {
-        filter_document(filter)
-            .validate_in(&catalog, &[])
-            .expect_err("refused")
-    };
-    for (filter, path, value) in [
-        (
-            "[{ odd-ids: { slots: 2 } }]",
-            "profiles.default.filter[0].odd-ids",
-            r#"{"slots":2}"#,
-        ),
-        (
-            "[healthy, { healthy: {} }]",
-            "profiles.default.filter[1].healthy",
-            "{}",
-        ),
-        (
-            "[healthy, odd-ids, { not-tried: null }]",
-            "profiles.default.filter[2].not-tried",
-            "null",
-        ),
-    ] {
-        let error = refused(filter);
-        assert_eq!(
-            error,
-            SpecError::BadField {
-                path: path.into(),
-                value: value.into(),
-                reason: "left out: this filter takes no parameter, write its bare name",
-            }
-        );
-        assert_eq!(error.field_path(), path);
-    }
-    assert_eq!(
-        refused("[{ odd-ids: { slots: 2 } }]").to_string(),
-        r#"profiles.default.filter[0].odd-ids = {"slots":2} is not left out: this filter takes no parameter, write its bare name"#
-    );
-    // A name no catalog holds is unknown, whatever stands under it.
-    assert_eq!(
-        refused("[{ absent: { slots: 2 } }]"),
-        SpecError::UnknownFilter {
-            profile: "default".into(),
-            name: "absent".into(),
-        }
-    );
-}
-
-/// A built-in's parameters are its struct's. An entry that carries
-/// `has-room` as a filter added in code, which only a document built in
-/// code can, is refused at the entry by what it is. The catalog holds
-/// the name for its bare form, and the refusal names no bare form.
-#[test]
-fn a_built_in_rules_name_under_an_added_entry_is_refused_by_what_it_is() {
-    let mut built_in_code = filter_document("[healthy]");
-    for profile in built_in_code.profiles.values_mut() {
-        profile.filter.push(spec::FilterSpec::Added {
-            name: "has-room".into(),
-            written: serde_json::json!({ "used": { "load.running": 1 }, "capacity": 10 }),
-        });
-    }
-    assert_eq!(
-        built_in_code.validate_in(&catalog(), &[]).map(|_| ()),
-        Err(SpecError::BadField {
-            path: "profiles.default.filter[1]".into(),
-            value: "has-room".into(),
-            reason: "a filter added in code: a built-in's parameters are typed",
+        pair.validate().err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary".to_owned(),
+            what: "a canary under the pd-pair plan",
         })
     );
-}
-
-#[test]
-fn a_filters_factory_refuses_a_value_at_its_field() {
-    let catalog = free_catalog();
-    let refused = |filter: &str| {
-        filter_document(filter)
-            .validate_in(&catalog, &[])
-            .expect_err("the factory refuses the parameters")
+    // Two profiles that read who holds a prompt by rows of their own for
+    // one model's requests: the sum's word opens them. A catalog that says
+    // the sum's other words alone keeps the refusal of the later binding,
+    // as the stock table does, by the field that names its profile.
+    let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let aware = aware.profiles.into_values().next().expect("its profile");
+    let mut apart = aware.clone();
+    apart.filter.truncate(1);
+    let mut rows = document(concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"held"},"#,
+        r#"{"profile":"apart"}"#
+    ));
+    rows.profiles
+        .extend([("held".to_owned(), aware), ("apart".to_owned(), apart)]);
+    let others = StageRegistry::builtin()
+        .keying_by_binding()
+        .following_first_decisions();
+    let second = || {
+        SpecError::NotInBuild {
+        path: "bindings[1].profile".to_owned(),
+        what: "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request",
+    }
     };
-    let error = refused("[healthy, { min-free: { slots: 0 } }]");
-    assert_eq!(
-        error,
-        SpecError::BadField {
-            path: FREE_FIELD.into(),
-            value: "0".into(),
-            reason: "above zero",
-        }
-    );
-    assert_eq!(
-        error.to_string(),
-        format!("{FREE_FIELD} = 0 is not above zero")
-    );
-    assert_eq!(error.field_path(), FREE_FIELD);
-    // What the factory's type does not read is refused at the entry in
-    // the type's own words. A bare name supplies an empty map.
-    for (filter, message) in [
-        (
-            "[healthy, { min-free: { slots: 2, spare: 17 } }]",
-            "unknown field `spare`",
-        ),
-        ("[healthy, { min-free: { slots: 'many' } }]", "invalid type"),
-        ("[healthy, min-free]", "missing field `slots`"),
-    ] {
-        let SpecError::BadStage { path, reason } = refused(filter) else {
-            panic!("{filter}");
-        };
-        assert_eq!(path, FREE_PATH);
-        assert!(reason.contains(message), "{reason}");
-    }
-    // What stands under the name is a map.
-    for (filter, value) in [
-        ("[healthy, { min-free: [17] }]", "[17]"),
-        ("[healthy, { min-free: null }]", "null"),
-    ] {
-        assert_eq!(
-            refused(filter),
-            SpecError::BadField {
-                path: FREE_PATH.into(),
-                value: value.into(),
-                reason: "a map of the filter's parameters",
-            }
-        );
-    }
-}
-
-#[test]
-fn a_filter_that_answers_another_name_is_refused_at_its_entry() {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .filter_with("min-free", |_| Ok(Box::new(OddIds)))
-        .expect("a free name");
-    assert_eq!(
-        filter_document("[healthy, min-free]")
-            .validate_in(&catalog, &[])
-            .expect_err("the name disagrees"),
-        SpecError::BadStage {
-            path: FREE_PATH.into(),
-            reason: r#"filter registered as "min-free" answers the name "odd-ids""#.into(),
-        }
-    );
-}
-
-#[test]
-fn a_filters_factory_runs_once_an_entry_and_never_under_a_held_name() {
-    let mut catalog = free_catalog();
-    let called = Arc::new(AtomicUsize::new(0));
-    let counted = |called: &Arc<AtomicUsize>| {
-        let calls = Arc::clone(called);
-        move |_: &mut crate::stages::StageBuild<'_>| -> Result<Box<dyn Filter>, crate::stages::StageError> {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(Box::new(OddIds))
-            }
+    assert!(rows.validate_in(&sum, &[]).is_ok());
+    assert!(rows.validate_in(&words, &[]).is_ok());
+    assert_eq!(rows.validate_in(&others, &[]).err(), Some(second()));
+    assert_eq!(rows.validate().err(), Some(second()));
+    // A match by a tenant asks a word of what a host states. The sum does
+    // not say it, and refuses the field as the stock table does.
+    let tenant = document(r#"{"match":{"tenant":"acme"},"profile":"p"},{"profile":"p"}"#);
+    let refused = || SpecError::NotInBuild {
+        path: "bindings[0].match.tenant".to_owned(),
+        what: "the tenant matcher",
     };
-    for (name, held) in [
-        ("healthy", StageKind::Filter),
-        ("least-requests", StageKind::Scorer),
-        ("best", StageKind::Picker),
-        ("min-free", StageKind::Filter),
-    ] {
-        assert_eq!(
-            catalog.filter_with(name, counted(&called)).map(|_| ()),
-            Err(StageRegistryError::Held { name, held })
-        );
-    }
-    assert_eq!(catalog.filters().count(), FILTERS.len() + 1);
-    catalog
-        .filter_with("odd-ids", counted(&called))
-        .expect("a free name");
-    assert_eq!(called.load(Ordering::Relaxed), 0);
-    let named = filter_document("[odd-ids, healthy, odd-ids]");
-    for expected in [2, 4] {
-        named.validate_in(&catalog, &[]).expect("validates");
-        assert_eq!(called.load(Ordering::Relaxed), expected);
-    }
-}
-
-const NTH_PATH: &str = "profiles.default.pick.nth";
-const NTH_FIELD: &str = "profiles.default.pick.nth.place";
-
-/// Picks the survivor at `place` among those the filters left, in the
-/// list's order.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Nth {
-    place: u32,
-}
-
-impl Lifecycle for Nth {}
-
-impl Picker for Nth {
-    fn name(&self) -> &'static str {
-        "nth"
-    }
-
-    fn pick(
-        &self,
-        _: &RequestFacts<'_>,
-        candidates: &[Candidate],
-        kept: &[u32],
-        _: &[f32],
-        _: TieBand,
-        out: &mut Targets,
-    ) {
-        if let Some(&row) = kept.get(self.place as usize) {
-            out.push(target_of(&candidates[row as usize]));
-        }
-    }
-}
-
-fn nth_catalog() -> StageRegistry {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .picker_with("nth", |build| {
-            let rule: Nth = build.params()?;
-            if rule.place > 3 {
-                return Err(crate::stages::StageError::bad(
-                    "place",
-                    rule.place,
-                    "at most 3",
-                ));
-            }
-            Ok(Box::new(rule))
-        })
-        .expect("a free name");
-    catalog
-}
-
-fn pick_document(pick: &str) -> PolicySpec {
-    let version = crate::document::API_VERSION;
-    serde_yaml::from_str(&format!(
-        "apiVersion: {version}\nprofiles:\n  default:\n    filter: [healthy]\n    pick: {pick}\n"
-    ))
-    .expect("a well-formed document")
-}
-
-#[test]
-fn a_picker_picks_by_its_typed_parameter() {
-    let catalog = nth_catalog();
-    for place in [0_u64, 2, 3] {
-        let engine = pick_document(&format!("{{ nth: {{ place: {place} }} }}"))
-            .validate_in(&catalog, &[])
-            .expect("the picker reads its place");
-        assert_eq!(engine.profiles()[0].picker.name(), "nth");
-        assert_eq!(pick(&engine), Some(WorkerId(place + 1)), "place {place}");
-    }
-}
-
-#[test]
-fn a_bare_picker_name_builds_from_an_empty_map() {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .picker_with("worst", |build| {
-            assert!(build.written().is_empty());
-            let typed: serde_json::Map<String, serde_json::Value> = build.params()?;
-            assert!(typed.is_empty());
-            Ok(Box::new(Worst))
-        })
-        .expect("a free name");
-    for pick in ["worst", "{ worst: {} }"] {
-        let engine = pick_document(pick)
-            .validate_in(&catalog, &[])
-            .expect("the picker needs no parameters");
-        assert_eq!(engine.profiles()[0].picker.name(), "worst");
-    }
-}
-
-/// A picker's factory reads its parameters in the one order a filter's
-/// does, whatever order the document wrote their keys in, at every
-/// depth: two files that are one document by their digest hand the
-/// factory the same map, whole.
-#[test]
-fn a_pickers_factory_reads_its_whole_map_in_key_order() {
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let heard = Arc::clone(&seen);
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .picker_with("worst", move |build| {
-            let written = serde_json::to_string(build.written()).expect("serializes");
-            heard.lock().expect("no panic under the lock").push(written);
-            Ok(Box::new(Worst))
-        })
-        .expect("a free name");
-    let one = pick_document("{ worst: { weight: 2, place: 500, zones: [{ unit: 17, flat: 3 }] } }");
-    let other =
-        pick_document("{ worst: { zones: [{ flat: 3, unit: 17 }], place: 500, weight: 2 } }");
-    assert_eq!(
-        one.digest().expect("digests"),
-        other.digest().expect("digests")
-    );
-    one.validate_in(&catalog, &[]).expect("validates");
-    other.validate_in(&catalog, &[]).expect("validates");
-    let seen = seen.lock().expect("no panic under the lock");
-    assert_eq!(seen[0], seen[1], "two orders of one map");
-    assert_eq!(
-        seen[0],
-        r#"{"place":500,"weight":2,"zones":[{"flat":3,"unit":17}]}"#
-    );
-}
-
-#[test]
-fn whatever_stands_under_a_picker_that_takes_no_parameter_is_refused_by_its_name() {
-    // `worst` is registered with no parameter, and the stock's pickers
-    // named here take none.
-    let catalog = catalog();
-    let refused = |pick: &str| {
-        pick_document(pick)
-            .validate_in(&catalog, &[])
-            .expect_err("refused")
-    };
-    for (pick, path, value) in [
-        (
-            "{ worst: { place: 2 } }",
-            "profiles.default.pick.worst",
-            r#"{"place":2}"#,
-        ),
-        ("{ random: {} }", "profiles.default.pick.random", "{}"),
-        (
-            "{ round-robin: null }",
-            "profiles.default.pick.round-robin",
-            "null",
-        ),
-    ] {
-        let error = refused(pick);
-        assert_eq!(
-            error,
-            SpecError::BadField {
-                path: path.into(),
-                value: value.into(),
-                reason: "left out: this picker takes no parameter, write its bare name",
-            }
-        );
-        assert_eq!(error.field_path(), path);
-    }
-    assert_eq!(
-        refused("{ worst: { place: 2 } }").to_string(),
-        r#"profiles.default.pick.worst = {"place":2} is not left out: this picker takes no parameter, write its bare name"#
-    );
-    // A name no catalog holds is unknown, whatever stands under it.
-    assert_eq!(
-        refused("{ absent: { place: 2 } }"),
-        SpecError::UnknownPicker {
-            profile: "default".into(),
-            name: "absent".into(),
-        }
-    );
-}
-
-#[test]
-fn a_pickers_factory_refuses_a_value_at_its_field() {
-    let catalog = nth_catalog();
-    let refused = |pick: &str| {
-        pick_document(pick)
-            .validate_in(&catalog, &[])
-            .expect_err("the factory refuses the parameters")
-    };
-    let error = refused("{ nth: { place: 9 } }");
-    assert_eq!(
-        error,
-        SpecError::BadField {
-            path: NTH_FIELD.into(),
-            value: "9".into(),
-            reason: "at most 3",
-        }
-    );
-    assert_eq!(
-        error.to_string(),
-        format!("{NTH_FIELD} = 9 is not at most 3")
-    );
-    assert_eq!(error.field_path(), NTH_FIELD);
-    // What the factory's type does not read is refused at the entry in
-    // the type's own words. A bare name supplies an empty map.
-    for (pick, message) in [
-        ("{ nth: { place: 2, spare: 17 } }", "unknown field `spare`"),
-        ("{ nth: { place: 'far' } }", "invalid type"),
-        ("nth", "missing field `place`"),
-    ] {
-        let SpecError::BadStage { path, reason } = refused(pick) else {
-            panic!("{pick}");
-        };
-        assert_eq!(path, NTH_PATH);
-        assert!(reason.contains(message), "{reason}");
-    }
-    // What stands under the name is a map.
-    for (pick, value) in [("{ nth: [17] }", "[17]"), ("{ nth: null }", "null")] {
-        assert_eq!(
-            refused(pick),
-            SpecError::BadField {
-                path: NTH_PATH.into(),
-                value: value.into(),
-                reason: "a map of the picker's parameters",
-            }
-        );
-    }
-}
-
-#[test]
-fn a_picker_that_answers_another_name_is_refused_at_its_entry() {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .picker_with("nth", |_| Ok(Box::new(Worst)))
-        .expect("a free name");
-    assert_eq!(
-        pick_document("nth")
-            .validate_in(&catalog, &[])
-            .expect_err("the name disagrees"),
-        SpecError::BadStage {
-            path: NTH_PATH.into(),
-            reason: r#"picker registered as "nth" answers the name "worst""#.into(),
-        }
-    );
-}
-
-#[test]
-fn a_pickers_factory_runs_once_a_profile_and_never_under_a_held_name() {
-    let mut catalog = nth_catalog();
-    let called = Arc::new(AtomicUsize::new(0));
-    let counted = |called: &Arc<AtomicUsize>| {
-        let calls = Arc::clone(called);
-        move |_: &mut crate::stages::StageBuild<'_>| -> Result<Box<dyn Picker>, crate::stages::StageError> {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok(Box::new(Worst))
-            }
-    };
-    for (name, held) in [
-        ("healthy", StageKind::Filter),
-        ("least-requests", StageKind::Scorer),
-        ("best", StageKind::Picker),
-        ("nth", StageKind::Picker),
-    ] {
-        assert_eq!(
-            catalog.picker_with(name, counted(&called)).map(|_| ()),
-            Err(StageRegistryError::Held { name, held })
-        );
-    }
-    assert_eq!(catalog.pickers().count(), PICKERS.len() + 1);
-    catalog
-        .picker_with("worst", counted(&called))
-        .expect("a free name");
-    assert_eq!(called.load(Ordering::Relaxed), 0);
-    let named = pick_document("worst");
-    for expected in [1, 2] {
-        named.validate_in(&catalog, &[]).expect("validates");
-        assert_eq!(called.load(Ordering::Relaxed), expected);
-    }
-}
-
-#[test]
-fn an_added_pick_entry_is_written_as_it_was_read() {
-    let read = pick_document("{ nth: { place: 2 } }");
-    let again = serde_json::to_value(&read).expect("serializes");
-    assert_eq!(
-        again["profiles"]["default"]["pick"].to_string(),
-        r#"{"nth":{"place":2}}"#
-    );
-    assert_eq!(
-        serde_json::from_value::<PolicySpec>(again).expect("parses again"),
-        read
-    );
-    // The typed built-ins and a bare name beside it, each through YAML.
-    for pick in [
-        "{ nth: { place: 2 } }",
-        "best",
-        "{ best: { sample: 2 } }",
-        "random",
-    ] {
-        let read = pick_document(pick);
-        let yaml = serde_yaml::to_string(&read).expect("writes YAML");
-        assert_eq!(
-            serde_yaml::from_str::<PolicySpec>(&yaml).expect("reads YAML"),
-            read,
-            "{pick}"
-        );
-    }
-}
-
-/// Only a document built in code holds a typed built-in's name under an
-/// added entry: the reader reads that key into its parameter struct.
-/// The refusal says what the entry is, as a scorer's does.
-#[test]
-fn a_typed_built_ins_name_under_an_added_entry_is_refused_by_what_it_is() {
-    for (name, written) in [
-        ("best", serde_json::json!({ "sample": 2 })),
-        (
-            "best-with-temperature",
-            serde_json::json!({ "temperature": 0.5 }),
-        ),
-    ] {
-        let mut document = pick_document("random");
-        let profile = document.profiles.get_mut("default").expect("the profile");
-        profile.pick = PickSpec::Added {
-            name: name.into(),
-            written,
-        };
-        assert_eq!(
-            document
-                .validate_in(&StageRegistry::builtin(), &[])
-                .expect_err("refused"),
-            SpecError::BadField {
-                path: format!("profiles.default.pick.{name}"),
-                value: name.into(),
-                reason: "a picker added in code: a built-in's parameters are typed",
-            },
-            "{name}"
-        );
-    }
+    assert_eq!(tenant.validate_in(&sum, &[]).err(), Some(refused()));
+    assert_eq!(tenant.validate().err(), Some(refused()));
 }

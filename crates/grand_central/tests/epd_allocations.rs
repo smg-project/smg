@@ -30,6 +30,7 @@ use smg_grand_central::{
         PairPools, Phase, PoolFacts, RequestFacts, Role, Scratch, WorkerId,
     },
     policies::consistent_hashing::LentRing,
+    store::EncodeHandoff,
 };
 
 #[global_allocator]
@@ -214,25 +215,32 @@ const TEXTS: [&str; 8] = ["a0", "b1", "c2", "d3", "e4", "f5", "g6", "h7"];
 /// classes that the prefills and the encoders take in turn. With rows left
 /// out, the second class's encoders are not ready and every other decode
 /// takes no image while the request asks one of its decode: the pair is
-/// picked over pools of admitted rows. The first decisions size the
-/// scratch, the admitted pools and the placed list, and let the ring learn
+/// picked over its lists whole, with the admitted rows as each side's
+/// places. The first decisions size the scratch, the sides' places and
+/// the placed list, and let the ring learn
 /// the encoders of both classes. They meet no mask: the measured decisions
 /// meet one on every side from the hundredth on, and allocate nothing for
-/// the lists it is numbered anew into. Under one more engine the encode
-/// profile holds no hard filter that reads the mask: the masked encoder is
+/// the list the encoders' is numbered anew into. Under one more engine
+/// the encode profile holds no hard filter that reads the mask: the masked
+/// encoder is
 /// offered, and the mask is numbered with the encoders offered. Under one
 /// more the items carry their text and the request's caller lends a ring
 /// for them: the ring is asked a key's place and walked for each item, and
-/// nothing is allocated for the place a key's run is stated.
+/// nothing is allocated for the place a key's run is stated. Under one
+/// more the encoders take a prepared input: the three items are spread a
+/// chunk an encoder, and nothing is allocated for the light encoders or
+/// for the ones under the load bound.
 #[test]
 fn an_encode_pair_decision_allocates_nothing_after_its_first_32() {
     let beside = Beside::start();
-    for (preset, unfiltered, lent) in [
-        ("consistent_hashing", false, false),
-        ("consistent_hashing", false, true),
-        ("least_load", false, false),
-        ("round_robin", false, false),
-        ("round_robin", true, false),
+    let (push, prepared) = (EncodeHandoff::Push, EncodeHandoff::PreparedInput);
+    for (preset, unfiltered, lent, handoff) in [
+        ("consistent_hashing", false, false, push),
+        ("consistent_hashing", false, true, push),
+        ("consistent_hashing", false, true, prepared),
+        ("least_load", false, false, push),
+        ("round_robin", false, false, push),
+        ("round_robin", true, false, push),
     ] {
         let mut spec =
             PolicySpec::epd_presets(preset, "round_robin", "round_robin").expect("an epd spec");
@@ -258,7 +266,7 @@ fn an_encode_pair_decision_allocates_nothing_after_its_first_32() {
                     .map(|i| {
                         let mut encoder = EncoderFacts::default();
                         encoder.class = 1 + i % 2;
-                        encoder.pushes = true;
+                        encoder.handoff = handoff;
                         encoder.references = false;
                         encoder
                     })
@@ -330,7 +338,7 @@ fn an_encode_pair_decision_allocates_nothing_after_its_first_32() {
                 assert_eq!(encoders_placed, 3 * 199);
                 assert_eq!(
                     allocated, 0,
-                    "{preset} over {n} of each side, rows left out: {left_out}, no hard filter on the mask: {unfiltered}, a ring lent for the items: {lent}: {allocated} allocations in 199 decisions"
+                    "{preset} over {n} of each side, rows left out: {left_out}, no hard filter on the mask: {unfiltered}, a ring lent for the items: {lent}, the handoff {handoff:?}: {allocated} allocations in 199 decisions"
                 );
             }
         }

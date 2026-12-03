@@ -81,8 +81,8 @@ async fn a_chat_answer_carries_the_rendered_prompt_only_when_the_request_asks() 
                 });
                 if stream {
                     // Usage on every chunk: the stream's first event carries
-                    // a usage object, and the re-sliced wire splits such an
-                    // event into an opening and a closing one.
+                    // a usage snapshot, which the re-sliced wire keeps on
+                    // that event and repeats on the slices of its text.
                     body["stream_options"] =
                         json!({"include_usage": true, "continuous_usage_stats": true});
                 }

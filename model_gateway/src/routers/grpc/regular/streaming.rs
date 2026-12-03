@@ -47,12 +47,12 @@ use super::{
 };
 use crate::{
     observability::metrics::{metrics_labels, LocalStopAbort, Metrics, StreamingMetricsParams},
-    rate_limit::{SharedReservationHandle, UsageSettlement},
+    rate_limit::SharedReservationHandle,
     routers::{
         common::{prefill_admission::PrefillLoadGuard, sse::SseSender, sse_rechunk},
         grpc::{
             common::{
-                response_collection::drain_prefill,
+                response_collection::{drain_prefill, StreamedAnswer},
                 response_formatting::{
                     chat_usage, effective_weight_version, known_spec_drafted,
                     CompletionTokenTracker, TokenCounts,
@@ -100,9 +100,14 @@ struct ChatStreamUsage {
     /// The gateway's reasoning parser runs for this request and counts the
     /// tokens it routes to reasoning (reported even when zero).
     reasoning_parsed: bool,
+    /// The choices' counts as a snapshot reports them, moved by every record
+    /// so that a snapshot walks no choice.
+    totals: TokenCounts,
+    /// The sum of the choices' parsed reasoning tokens.
+    reasoning_parsed_total: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct ChatStreamTokenCounts {
     prompt: u32,
     completion: u32,
@@ -119,67 +124,106 @@ impl ChatStreamUsage {
             choices: (0..expected_choices)
                 .map(|index| (index, ChatStreamTokenCounts::default()))
                 .collect(),
-            reasoning_parsed: false,
+            ..Self::default()
         }
     }
 
     fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) {
-        let counts = self.choices.entry(chunk.index()).or_default();
-        counts.prompt = chunk.prompt_tokens();
-        counts.cached = chunk.cached_tokens();
-        counts.reasoning = chunk.reasoning_tokens();
-        if chunk.chunk_semantics().is_delta() {
-            counts.completion += chunk.token_ids().len() as u32;
-        } else {
-            counts.completion = chunk.completion_tokens();
-        }
+        self.record(chunk.index(), |counts| {
+            counts.prompt = chunk.prompt_tokens();
+            counts.cached = chunk.cached_tokens();
+            counts.reasoning = chunk.reasoning_tokens();
+            if chunk.chunk_semantics().is_delta() {
+                counts.completion += chunk.token_ids().len() as u32;
+            } else {
+                counts.completion = chunk.completion_tokens();
+            }
+        });
     }
 
     fn record_complete(&mut self, complete: &ProtoGenerateComplete) {
-        let counts = self.choices.entry(complete.index()).or_default();
-        counts.prompt = complete.prompt_tokens();
-        counts.cached = complete.cached_tokens();
-        counts.reasoning = complete.reasoning_tokens();
-        counts.spec_accepted = complete.spec_accepted_tokens();
-        counts.spec_drafted = complete.spec_draft_tokens();
-        // Match CompletionTokenTracker: delta streams retain their observed
-        // token count, including when a local stop suppresses subsequent output.
-        if !complete.chunk_semantics().is_delta() {
-            counts.completion = complete.completion_tokens();
-        }
+        self.record(complete.index(), |counts| {
+            counts.prompt = complete.prompt_tokens();
+            counts.cached = complete.cached_tokens();
+            counts.reasoning = complete.reasoning_tokens();
+            counts.spec_accepted = complete.spec_accepted_tokens();
+            counts.spec_drafted = complete.spec_draft_tokens();
+            // Match CompletionTokenTracker: delta streams retain their observed
+            // token count, including when a local stop suppresses subsequent output.
+            if !complete.chunk_semantics().is_delta() {
+                counts.completion = complete.completion_tokens();
+            }
+        });
     }
 
     /// Tokens of a chunk the reasoning parser attributed to reasoning.
     fn record_reasoning(&mut self, index: u32, tokens: u32) {
-        self.choices.entry(index).or_default().reasoning_parsed += tokens;
+        self.record(index, |counts| counts.reasoning_parsed += tokens);
+    }
+
+    /// Applies `update` to the counts of choice `index` (a choice first seen
+    /// here starts at zero) and moves the totals by what it changed. Only two
+    /// changes walk the choices: a choice that held the greatest prompt or
+    /// cache hit reporting less, and a choice joining or changing its
+    /// speculative counts, which sets the proposal sum again.
+    fn record(&mut self, index: u32, update: impl FnOnce(&mut ChatStreamTokenCounts)) {
+        let known = self.choices.len();
+        let counts = self.choices.entry(index).or_default();
+        let old = *counts;
+        update(counts);
+        let new = *counts;
+        let joined = self.choices.len() > known;
+
+        let totals = &mut self.totals;
+        totals.completion = totals.completion - old.completion + new.completion;
+        totals.reasoning = totals.reasoning - old.reasoning + new.reasoning;
+        totals.spec_accepted = totals.spec_accepted - old.spec_accepted + new.spec_accepted;
+        self.reasoning_parsed_total =
+            self.reasoning_parsed_total - old.reasoning_parsed + new.reasoning_parsed;
+        // Choices share one prompt/cache but each generates its own output.
+        self.totals.prompt = if new.prompt < old.prompt && old.prompt == self.totals.prompt {
+            self.walk().map(|c| c.prompt).max().unwrap_or(0)
+        } else {
+            self.totals.prompt.max(new.prompt)
+        };
+        self.totals.cached = if new.cached < old.cached && old.cached == self.totals.cached {
+            self.walk().map(|c| c.cached).max().unwrap_or(0)
+        } else {
+            self.totals.cached.max(new.cached)
+        };
+        if joined || (old.spec_accepted, old.spec_drafted) != (new.spec_accepted, new.spec_drafted)
+        {
+            // Expected but unseen choices retain the proto's unknown zero
+            // sentinel: they invalidate a measured partial proposal sum while
+            // preserving legacy all-zero/no-speculation usage defaults.
+            self.totals.spec_drafted =
+                known_spec_drafted(self.walk().map(|c| (c.spec_accepted, c.spec_drafted)));
+        }
+    }
+
+    /// Every choice's counts, for a total that is walked again.
+    fn walk(&self) -> impl Iterator<Item = &ChatStreamTokenCounts> {
+        #[cfg(test)]
+        CHOICES_WALKED.set(CHOICES_WALKED.get() + self.choices.len());
+        self.choices.values()
     }
 
     /// The usage so far, in the shape of the request's final usage.
     fn snapshot(&self, unbilled_prompt_tokens: u32, image_tokens: Option<u32>) -> Usage {
-        // Choices share one prompt/cache but each generates its own output.
-        let counts = TokenCounts {
-            prompt: self.choices.values().map(|c| c.prompt).max().unwrap_or(0),
-            completion: self.choices.values().map(|c| c.completion).sum(),
-            cached: self.choices.values().map(|c| c.cached).max().unwrap_or(0),
-            reasoning: self.choices.values().map(|c| c.reasoning).sum(),
-            spec_accepted: self.choices.values().map(|c| c.spec_accepted).sum(),
-            // Expected but unseen choices retain the proto's unknown zero
-            // sentinel: they invalidate a measured partial proposal sum while
-            // preserving legacy all-zero/no-speculation usage defaults.
-            spec_drafted: known_spec_drafted(
-                self.choices
-                    .values()
-                    .map(|c| (c.spec_accepted, c.spec_drafted)),
-            ),
-        };
         chat_usage(
-            counts.usage(),
-            self.reasoning_parsed
-                .then(|| self.choices.values().map(|c| c.reasoning_parsed).sum()),
+            self.totals.usage(),
+            self.reasoning_parsed.then_some(self.reasoning_parsed_total),
             unbilled_prompt_tokens,
             image_tokens,
         )
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The choices the usage walks on this thread read. A test reads it to
+    /// pin which records walk the choices.
+    static CHOICES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The generate stream's usage, tallied the same way by its two loops (with
@@ -209,14 +253,19 @@ impl GenerateStreamUsage {
         *count
     }
 
-    /// Records an index's `Complete`; the index's completion count.
+    /// Records an index's `Complete`; the index's completion count. The
+    /// reasoning count is kept no higher than that count: the terminal frame
+    /// can count more tokens than the stream delivered for the index, and
+    /// the settlement sums what is kept here.
     fn record_complete(&mut self, complete: &ProtoGenerateComplete) -> u32 {
         let index = complete.index();
+        let delivered = self.completion.get(&index).copied().unwrap_or(0);
         self.prompt = complete.prompt_tokens();
         self.cached = self.cached.max(complete.cached_tokens());
-        self.reasoning.insert(index, complete.reasoning_tokens());
+        self.reasoning
+            .insert(index, complete.reasoning_tokens().min(delivered));
         self.completed.insert(index);
-        self.completion.get(&index).copied().unwrap_or(0)
+        delivered
     }
 
     /// The completion tokens counted so far across every index.
@@ -326,7 +375,9 @@ impl GenerateChoice {
         self.prompt_tokens = chunk.prompt_tokens();
         self.completion_tokens = completion_tokens;
         self.cached_tokens = chunk.cached_tokens();
-        self.reasoning_tokens = chunk.reasoning_tokens();
+        // No higher than the delivered count beside it: the event of the
+        // text held to a clean end shows the two as every other event does.
+        self.reasoning_tokens = chunk.reasoning_tokens().min(completion_tokens);
         if self.weight_version != weight_version {
             weight_version.clone_into(&mut self.weight_version);
         }
@@ -376,31 +427,34 @@ impl GenerateEvent<'_> {
 
 /// The `meta_info` of a generate event: the logprob fields on the stream that
 /// carries logprobs only (`null` there when it has none), `e2e_latency` on the
-/// finish event only, as the events always had them. The `Serialize` derive
-/// is the shape serde writes, the oracle of the frame test; an event writes
-/// it through [`Self::write_into`].
-#[derive(Serialize)]
+/// finish event only, as the events always had them. An event writes it
+/// through [`Self::write_into`]; the shape serde writes for it, the oracle of
+/// the frame test, stands beside that test.
 struct GenerateMetaInfo<'a> {
     id: &'a str,
     finish_reason: Option<GenerateFinishReason>,
     prompt_tokens: u32,
     weight_version: &'a str,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    /// Its two fields stand in the object itself; absent with no pair.
     logprobs: Option<GenerateLogprobs<'a>>,
     completion_tokens: u32,
     cached_tokens: u32,
+    /// No higher than `completion_tokens` beside it: the stream's own count
+    /// of the ids it delivered for the choice, where the engine's frame
+    /// counts its own.
     reasoning_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Absent on every event but the finish event.
     e2e_latency: Option<f64>,
 }
 
 impl GenerateMetaInfo<'_> {
     /// Append the object's JSON to `buffer`: the bytes serde writes for the
-    /// struct, its keys and brackets as literals and its values through the
+    /// shape, its keys and brackets as literals and its values through the
     /// calls serde makes for them (the two strings escaped, the counters in
-    /// decimal, the finish reason, the logprob lists and the latency as it
-    /// writes those values), the logprob pair and the latency present where
-    /// the derive writes them. Walked as a struct, the object cost an escape
+    /// decimal, the finish reason and the latency as it writes those values;
+    /// the logprob lists copied from the texts kept for them), the logprob
+    /// pair and the latency present where the stream has them. Walked as a
+    /// struct, the object cost an escape
     /// scan and three writes per key on every event (seven keys a token, nine
     /// with the logprob pair) and the flattened field's map dispatch: about a
     /// quarter of a generate stream request's user instructions. Pinned by
@@ -435,9 +489,9 @@ impl GenerateMetaInfo<'_> {
         }) = logprobs
         {
             buffer.extend_from_slice(b",\"input_token_logprobs\":");
-            push_json(FrameSink(buffer), input_token_logprobs);
+            buffer.extend_from_slice(input_token_logprobs);
             buffer.extend_from_slice(b",\"output_token_logprobs\":");
-            push_json(FrameSink(buffer), output_token_logprobs);
+            buffer.extend_from_slice(output_token_logprobs);
         }
         buffer.extend_from_slice(b",\"completion_tokens\":");
         push_json(FrameSink(buffer), completion_tokens);
@@ -454,11 +508,135 @@ impl GenerateMetaInfo<'_> {
     }
 }
 
-/// The logprob fields of a generate event on the stream that carries them.
-#[derive(Serialize)]
+/// The logprob fields of a generate event on the stream that carries them,
+/// each as the JSON text of its value, `null` where the stream has no rows.
+/// The prompt's rows are written once for the stream
+/// ([`prompt_logprobs_text`]) and a choice's output rows as its chunks bring
+/// them ([`LogprobRowsText`]), so an event copies the two texts: written from
+/// the rows, every event wrote all rows so far again, a count of row writes
+/// that grows with the square of the stream's length.
 struct GenerateLogprobs<'a> {
-    input_token_logprobs: Option<&'a [Vec<Option<f64>>]>,
-    output_token_logprobs: Option<&'a [Vec<Option<f64>>]>,
+    input_token_logprobs: &'a [u8],
+    output_token_logprobs: &'a [u8],
+}
+
+/// What an event writes for a logprob field its stream has no rows for.
+const NO_LOGPROB_ROWS: &[u8] = b"null";
+
+#[cfg(test)]
+thread_local! {
+    /// The logprob rows written to their JSON text on this thread: the count
+    /// a stream case reads.
+    static LOGPROB_ROWS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The JSON text of a stream's prompt logprob rows, `null` with none: the
+/// bytes an event wrote for them through the same call.
+fn prompt_logprobs_text(rows: Option<&[Vec<Option<f64>>]>) -> BytesMut {
+    #[cfg(test)]
+    LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.map_or(0, <[_]>::len)));
+    let mut text = BytesMut::new();
+    push_json(FrameSink(&mut text), &rows);
+    text
+}
+
+/// A choice's output logprob rows as the JSON text an event writes for them:
+/// the list serde writes for the rows, kept whole. A chunk's rows go in ahead
+/// of the closing bracket, each through the call an event made for it, so the
+/// text is extended in step and never rewritten, as [`EscapedText`] keeps the
+/// text of the same event. A cumulative chunk repeats the rows before its own:
+/// [`Self::replace`] reads them against the kept ones and writes the rest.
+struct LogprobRowsText {
+    text: BytesMut,
+    /// The rows of `text` as cumulative chunks brought them, each the bits of
+    /// its logprob and its token id: what the next such chunk is read
+    /// against, 8 bytes a row.
+    kept: Vec<(u32, u32)>,
+    /// The length of `text` when `kept` last held its rows: rows a delta
+    /// chunk appends since are not in `kept`.
+    kept_text_len: usize,
+}
+
+impl Default for LogprobRowsText {
+    fn default() -> Self {
+        let text = BytesMut::from(&b"[]"[..]);
+        Self {
+            kept_text_len: text.len(),
+            text,
+            kept: Vec::new(),
+        }
+    }
+}
+
+impl LogprobRowsText {
+    /// Append `rows` to the list.
+    fn extend(&mut self, rows: &[Vec<Option<f64>>]) {
+        #[cfg(test)]
+        LOGPROB_ROWS_WRITTEN.with(|written| written.set(written.get() + rows.len()));
+        // The text ends in the list's closing bracket: the rows take its place.
+        self.text.truncate(self.text.len().saturating_sub(1));
+        for row in rows {
+            if self.text.len() > 1 {
+                self.text.extend_from_slice(b",");
+            }
+            push_json(FrameSink(&mut self.text), row);
+        }
+        self.text.extend_from_slice(b"]");
+    }
+
+    /// Make the list the rows of `chunk`, a cumulative chunk: every row of
+    /// its choice so far. The rows the list holds are compared with the
+    /// chunk's first rows, which allocates nothing and writes no number, and
+    /// only the rows behind them are written, each in the shape
+    /// [`utils::convert_generate_output_logprobs`] gives a row. A chunk that
+    /// is shorter than the list or differs from it in a row starts the list
+    /// over, so the text is always the one a rewrite of every row gives.
+    fn replace(&mut self, chunk: ProtoOutputLogProbs<'_>) {
+        let mut rows = chunk.positions();
+        let repeated = self.text.len() == self.kept_text_len
+            && self.kept.iter().all(|kept| {
+                rows.next()
+                    .is_some_and(|row| (row.logprob.to_bits(), row.token_id) == *kept)
+            });
+        if !repeated {
+            self.clear();
+            rows = chunk.positions();
+        }
+        #[cfg(test)]
+        let kept_before = self.kept.len();
+        // The text ends in the list's closing bracket: the rows take its place.
+        self.text.truncate(self.text.len().saturating_sub(1));
+        for row in rows {
+            self.push_row(&[Some(f64::from(row.logprob)), Some(f64::from(row.token_id))]);
+            self.kept.push((row.logprob.to_bits(), row.token_id));
+        }
+        self.text.extend_from_slice(b"]");
+        self.kept_text_len = self.text.len();
+        #[cfg(test)]
+        LOGPROB_ROWS_WRITTEN
+            .with(|written| written.set(written.get() + self.kept.len() - kept_before));
+    }
+
+    /// Write `row` behind the rows of the open list, through the call an
+    /// event made for it.
+    fn push_row<R: Serialize + ?Sized>(&mut self, row: &R) {
+        if self.text.len() > 1 {
+            self.text.extend_from_slice(b",");
+        }
+        push_json(FrameSink(&mut self.text), row);
+    }
+
+    /// Start the list over, its room kept.
+    fn clear(&mut self) {
+        self.text.clear();
+        self.text.extend_from_slice(b"[]");
+        self.kept.clear();
+        self.kept_text_len = self.text.len();
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.text
+    }
 }
 
 /// Shared streaming processor for both single and prefill/decode dispatch modes
@@ -487,12 +665,17 @@ struct GenerateStreamContext {
     dispatch_wait: context::DispatchWait,
 }
 
-/// The Messages stream's event buffer: every event is split off it to the
-/// connection, and its block is reused in place once those frames are dropped
-/// or replaced by a new block of this size while they are still held. A 16 KiB
-/// block holds about 150 delta frames, so an answer of a few hundred tokens
-/// runs through a handful of blocks.
-const MESSAGES_FIRST_BLOCK: usize = 16 * 1024;
+/// The chat stream's frame buffer: the first size of the block its frames are
+/// written into, laid before the stream's first frame
+/// ([`ChatStream::lay_frame_block`]). The first size, not a bound: a burst's
+/// frame takes `CHAT_BURST_ROOM`.
+const CHAT_FIRST_BLOCK: usize = 4096;
+/// The Messages stream's event buffer: the first size of its block, the chat
+/// stream's. Every event is split off it to the connection, and a stream
+/// whose engine paces its messages keeps the one block, taken back in place
+/// once those frames are dropped. The first size, not a bound: a burst's
+/// frame takes `CHAT_BURST_ROOM` ([`StreamingProcessor::take_burst_room`]).
+const MESSAGES_FIRST_BLOCK: usize = CHAT_FIRST_BLOCK;
 /// The room reserved once per `content_block_delta` frame beyond its string:
 /// the event line, the keys and the delta's tag (138 bytes for the longest,
 /// `input_json_delta` with a wide index) and a margin for the escapes a JSON
@@ -536,7 +719,7 @@ impl StreamingProcessor {
     pub async fn process_streaming_response(
         self: Arc<Self>,
         execution_result: context::ExecutionResult,
-        chat_request: ChatResponseSpec,
+        mut chat_request: ChatResponseSpec,
         dispatch: context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
         skip_special_tokens: bool,
@@ -595,10 +778,10 @@ impl StreamingProcessor {
                         dispatch_start,
                         dispatch_wait,
                         stream,
-                        dispatch,
+                        &dispatch,
                         tokenizer_clone,
                         stop_params,
-                        chat_request,
+                        &mut chat_request,
                         &tx,
                         None,
                         reservation,
@@ -632,10 +815,10 @@ impl StreamingProcessor {
                     let result = isolated(processor.process_prefill_decode_streaming_chunks(
                         prefill,
                         *decode,
-                        dispatch,
+                        &dispatch,
                         tokenizer_clone,
                         stop_params,
-                        chat_request,
+                        &mut chat_request,
                         &tx,
                         pd_timing,
                         dispatch_wait,
@@ -698,7 +881,7 @@ impl StreamingProcessor {
         dispatch: context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
         stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
-        original_request: ChatResponseSpec,
+        mut original_request: ChatResponseSpec,
         tx: &SseSender,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
@@ -706,10 +889,10 @@ impl StreamingProcessor {
             Instant::now(),
             None,
             grpc_stream,
-            dispatch,
+            &dispatch,
             tokenizer,
             stop_params,
-            original_request,
+            &mut original_request,
             tx,
             None,
             reservation,
@@ -726,16 +909,21 @@ impl StreamingProcessor {
     /// The stream is a [`ChatStream`]: its set-up, the loop over the engine's
     /// messages, the parser flush, the finish chunks, the usage chunk and the
     /// settlement are its methods, run here in that order.
+    ///
+    /// The dispatch record and the spec are borrowed from the caller, whose
+    /// future holds each once: an argument an async fn takes by value and
+    /// keeps across an await lies in its future twice, as the argument and as
+    /// the local it is moved into.
     #[expect(clippy::too_many_arguments)]
     async fn process_streaming_chunks_inner(
         &self,
         start_time: Instant,
         dispatch_wait: context::DispatchWait,
         mut grpc_stream: ProtoStream,
-        dispatch: context::DispatchMetadata,
+        dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
         stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
-        mut original_request: ChatResponseSpec,
+        original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: Option<context::PdTiming>,
         reservation: Option<Arc<SharedReservationHandle>>,
@@ -745,10 +933,10 @@ impl StreamingProcessor {
         let prompt_text = original_request.prompt_text.take();
         let mut stream = ChatStream::open(
             self,
-            &dispatch,
+            dispatch,
             tokenizer,
             stop_params,
-            &original_request,
+            original_request,
             tx,
             pd_timing,
             start_time,
@@ -790,15 +978,18 @@ impl StreamingProcessor {
     }
 
     /// Process prefill/decode streaming chunks (prefill + decode) - PD mode
+    ///
+    /// The dispatch record and the spec are borrowed from the caller, as the
+    /// inner body borrows them: the stream's future holds each once.
     #[expect(clippy::too_many_arguments)]
     pub async fn process_prefill_decode_streaming_chunks(
         &self,
         mut prefill_stream: ProtoStream,
         decode_stream: ProtoStream,
-        dispatch: context::DispatchMetadata,
+        dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
         stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
-        original_request: ChatResponseSpec,
+        original_request: &mut ChatResponseSpec,
         tx: &SseSender,
         pd_timing: context::PdTiming,
         dispatch_wait: context::DispatchWait,
@@ -808,10 +999,15 @@ impl StreamingProcessor {
         // Phase 1.5: Drain prefill stream. Streaming chat does not emit prompt
         // logprobs, but the Prefill reservation must end with this phase, and
         // the client's prompt-side usage is the prefill side's.
-        let prefill_cached_tokens =
-            drain_prefill(&mut prefill_stream, prefill_guards, true, |_| {})
-                .await
-                .map_err(utils::StreamFailure::prefill)?;
+        let prefill_cached_tokens = drain_prefill(
+            &mut prefill_stream,
+            prefill_guards,
+            true,
+            StreamedAnswer,
+            |_| {},
+        )
+        .await
+        .map_err(utils::StreamFailure::prefill)?;
         let decode_stream = decode_stream.decode_side(prefill_cached_tokens);
 
         // Phase 2-5: Process decode stream (same as single mode). Pass pd_timing
@@ -1095,7 +1291,9 @@ impl StreamingProcessor {
                                 logprobs: None,
                                 completion_tokens: current_completion_tokens,
                                 cached_tokens: chunk.cached_tokens(),
-                                reasoning_tokens: chunk.reasoning_tokens(),
+                                reasoning_tokens: chunk
+                                    .reasoning_tokens()
+                                    .min(current_completion_tokens),
                                 e2e_latency: None,
                             },
                             index,
@@ -1144,7 +1342,9 @@ impl StreamingProcessor {
                                 logprobs: None,
                                 completion_tokens,
                                 cached_tokens: complete.cached_tokens(),
-                                reasoning_tokens: complete.reasoning_tokens(),
+                                reasoning_tokens: complete
+                                    .reasoning_tokens()
+                                    .min(completion_tokens),
                                 e2e_latency: Some(e2e_latency),
                             },
                             index,
@@ -1246,17 +1446,22 @@ impl StreamingProcessor {
         } else {
             None
         };
-        let prefill_cached_tokens =
-            drain_prefill(&mut prefill_stream, prefill_guards, true, |complete| {
+        let prefill_cached_tokens = drain_prefill(
+            &mut prefill_stream,
+            prefill_guards,
+            true,
+            StreamedAnswer,
+            |complete| {
                 if ctx.return_logprob && input_token_logprobs.is_none() {
                     input_token_logprobs = complete
                         .input_logprobs()
                         .as_ref()
                         .map(utils::convert_generate_input_logprobs);
                 }
-            })
-            .await
-            .map_err(utils::StreamFailure::prefill)?;
+            },
+        )
+        .await
+        .map_err(utils::StreamFailure::prefill)?;
         // The client's prompt-side usage is the prefill side's.
         let decode_stream = decode_stream.decode_side(prefill_cached_tokens);
 
@@ -1306,8 +1511,11 @@ impl StreamingProcessor {
 
         // Track state per index for n>1 case
         let mut choices: HashMap<u32, GenerateChoice> = HashMap::new();
-        let mut accumulated_output_logprobs: HashMap<u32, Option<Vec<Vec<Option<f64>>>>> =
-            HashMap::new();
+        // The prompt's rows as the JSON text every event carries, written
+        // once; the rows themselves are read no more.
+        let input_logprobs_text = prompt_logprobs_text(input_token_logprobs.as_deref());
+        drop(input_token_logprobs);
+        let mut accumulated_output_logprobs: HashMap<u32, LogprobRowsText> = HashMap::new();
         let mut usage = GenerateStreamUsage::default();
         // The frame being written: the events ready at one poll share it
         // (the packed read, as the chat, completion and Messages loops). It
@@ -1389,27 +1597,22 @@ impl StreamingProcessor {
                         // Handle output logprobs by the stream's chunk semantics:
                         // cumulative chunks replace, delta chunks accumulate.
                         if let Some(output_logprobs) = chunk.output_logprobs() {
-                            let converted =
-                                utils::convert_generate_output_logprobs(output_logprobs);
+                            let rows = accumulated_output_logprobs.entry(index).or_default();
                             if chunk.chunk_semantics().is_delta() {
                                 // Delta - extend existing logprobs
-                                if let Some(v) = accumulated_output_logprobs
-                                    .entry(index)
-                                    .or_insert_with(|| Some(Vec::new()))
-                                    .as_mut()
-                                {
-                                    v.extend(converted);
-                                }
+                                rows.extend(&utils::convert_generate_output_logprobs(
+                                    output_logprobs,
+                                ));
                             } else {
                                 // Cumulative - replace
-                                accumulated_output_logprobs.insert(index, Some(converted));
+                                rows.replace(output_logprobs);
                             }
                         }
 
                         // The streaming response chunk with the accumulated logprobs
                         let current_output_logprobs = accumulated_output_logprobs
                             .get(&index)
-                            .and_then(|o| o.as_deref());
+                            .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
 
                         let chunk_response = GenerateEvent {
                             text: &choice.text,
@@ -1420,12 +1623,14 @@ impl StreamingProcessor {
                                 prompt_tokens: chunk.prompt_tokens(),
                                 weight_version,
                                 logprobs: Some(GenerateLogprobs {
-                                    input_token_logprobs: input_token_logprobs.as_deref(),
+                                    input_token_logprobs: &input_logprobs_text,
                                     output_token_logprobs: current_output_logprobs,
                                 }),
                                 completion_tokens: current_completion_tokens,
                                 cached_tokens: chunk.cached_tokens(),
-                                reasoning_tokens: chunk.reasoning_tokens(),
+                                reasoning_tokens: chunk
+                                    .reasoning_tokens()
+                                    .min(current_completion_tokens),
                                 e2e_latency: None,
                             },
                             index,
@@ -1455,7 +1660,7 @@ impl StreamingProcessor {
                         choice.finish()?;
                         let final_output_logprobs = accumulated_output_logprobs
                             .get(&index)
-                            .and_then(|o| o.as_deref());
+                            .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
                         let e2e_latency = start_time.elapsed().as_secs_f64();
 
                         // Parse finish_reason
@@ -1478,12 +1683,14 @@ impl StreamingProcessor {
                                     Some(ctx.weight_version.as_str()),
                                 ),
                                 logprobs: Some(GenerateLogprobs {
-                                    input_token_logprobs: input_token_logprobs.as_deref(),
+                                    input_token_logprobs: &input_logprobs_text,
                                     output_token_logprobs: final_output_logprobs,
                                 }),
                                 completion_tokens,
                                 cached_tokens: complete.cached_tokens(),
-                                reasoning_tokens: complete.reasoning_tokens(),
+                                reasoning_tokens: complete
+                                    .reasoning_tokens()
+                                    .min(completion_tokens),
                                 e2e_latency: Some(e2e_latency),
                             },
                             index,
@@ -1517,14 +1724,14 @@ impl StreamingProcessor {
             for (&index, choice) in &mut choices {
                 let current_output_logprobs = accumulated_output_logprobs
                     .get(&index)
-                    .and_then(|output| output.as_deref());
+                    .map_or(NO_LOGPROB_ROWS, LogprobRowsText::as_bytes);
                 let wrote_tail = match Self::write_finished_generate_choice(
                     &mut sse_buffer,
                     &mut room_owed,
                     choice,
                     index,
                     Some(GenerateLogprobs {
-                        input_token_logprobs: input_token_logprobs.as_deref(),
+                        input_token_logprobs: &input_logprobs_text,
                         output_token_logprobs: current_output_logprobs,
                     }),
                 ) {
@@ -1587,7 +1794,8 @@ impl StreamingProcessor {
             model_id: &ctx.model,
             endpoint: metrics_labels::ENDPOINT_GENERATE,
             ttft: first_token_time.map(|t| t.duration_since(stream_base)),
-            dispatch_wait: ctx.dispatch_wait,
+            dispatch_wait: ctx.dispatch_wait.map(|waited| waited.since_entry),
+            dispatch_wait_after_body: ctx.dispatch_wait.map(|waited| waited.since_body),
             generation_duration: stream_base.elapsed(),
             input_tokens: Some(u64::from(counts.prompt)),
             cached_tokens: Some(u64::from(counts.cached)),
@@ -2171,6 +2379,22 @@ impl StreamingProcessor {
         Ok(next.await)
     }
 
+    /// The room of a burst's frame, taken in one step by the chat loop and
+    /// the Messages loop (`ChatStream::read_engine`,
+    /// `MessagesStream::read_engine`): a message ready with
+    /// [`CHAT_BURST_MARK`] unsent is a burst's and its frame is on the way to
+    /// the flush bound, so the buffer takes [`CHAT_BURST_ROOM`] at once;
+    /// doubled up from the stream's first block, the frame was copied at
+    /// every step. A paced engine's frame has left before its next message:
+    /// it stays under the mark and the stream keeps its first block.
+    #[inline]
+    fn take_burst_room(buffer: &mut BytesMut) {
+        let unsent = buffer.len();
+        if unsent >= CHAT_BURST_MARK {
+            buffer.reserve(CHAT_BURST_ROOM.saturating_sub(unsent));
+        }
+    }
+
     /// The flush of the frame being written from inside the poll that found
     /// the engine with nothing ready: the frame takes a free slot of the
     /// channel without a wait, so the reader parks on that one poll's wake.
@@ -2631,10 +2855,10 @@ impl StreamingProcessor {
                         dispatch_start,
                         dispatch_wait,
                         stream,
-                        dispatch,
+                        &dispatch,
                         tokenizer_clone,
                         stop_params,
-                        messages_request,
+                        &messages_request,
                         &tx,
                         None,
                         reservation,
@@ -2673,10 +2897,10 @@ impl StreamingProcessor {
                         isolated(processor.process_prefill_decode_messages_streaming_chunks(
                             prefill,
                             *decode,
-                            dispatch,
+                            &dispatch,
                             tokenizer_clone,
                             stop_params,
-                            messages_request,
+                            &messages_request,
                             &tx,
                             pd_timing,
                             dispatch_wait,
@@ -2754,10 +2978,10 @@ impl StreamingProcessor {
             Instant::now(),
             None,
             grpc_stream,
-            dispatch,
+            &dispatch,
             tokenizer,
             stop_params,
-            original_request,
+            &original_request,
             tx,
             None,
             reservation,
@@ -2777,20 +3001,20 @@ impl StreamingProcessor {
         start_time: Instant,
         dispatch_wait: context::DispatchWait,
         mut grpc_stream: ProtoStream,
-        dispatch: context::DispatchMetadata,
+        dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
         stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
-        original_request: MessagesResponseSpec,
+        original_request: &MessagesResponseSpec,
         tx: &SseSender,
         pd_timing: Option<context::PdTiming>,
         reservation: Option<Arc<SharedReservationHandle>>,
     ) -> Result<(), utils::StreamFailure> {
         let mut stream = MessagesStream::open(
             self,
-            &dispatch,
+            dispatch,
             tokenizer,
             stop_params,
-            &original_request,
+            original_request,
             tx,
             pd_timing,
             start_time,
@@ -2833,15 +3057,18 @@ impl StreamingProcessor {
     /// [`Self::process_messages_streaming_chunks_inner`] with the decode
     /// stream and `pd_timing`, so the first decode token yields honest PD
     /// TTFT.
+    ///
+    /// The dispatch record and the spec are borrowed from the caller, as the
+    /// inner body borrows them: the stream's future holds each once.
     #[expect(clippy::too_many_arguments)]
     pub async fn process_prefill_decode_messages_streaming_chunks(
         &self,
         mut prefill_stream: ProtoStream,
         decode_stream: ProtoStream,
-        dispatch: context::DispatchMetadata,
+        dispatch: &context::DispatchMetadata,
         tokenizer: Arc<dyn Tokenizer>,
         stop_params: (Option<StringOrArray>, Option<Vec<u32>>, bool, bool, bool),
-        original_request: MessagesResponseSpec,
+        original_request: &MessagesResponseSpec,
         tx: &SseSender,
         pd_timing: context::PdTiming,
         dispatch_wait: context::DispatchWait,
@@ -2850,10 +3077,15 @@ impl StreamingProcessor {
     ) -> Result<(), utils::StreamFailure> {
         // Consume prefill stream (Messages API does not expose prompt logprobs);
         // the client's prompt-side usage is the prefill side's.
-        let prefill_cached_tokens =
-            drain_prefill(&mut prefill_stream, prefill_guards, true, |_| {})
-                .await
-                .map_err(utils::StreamFailure::prefill)?;
+        let prefill_cached_tokens = drain_prefill(
+            &mut prefill_stream,
+            prefill_guards,
+            true,
+            StreamedAnswer,
+            |_| {},
+        )
+        .await
+        .map_err(utils::StreamFailure::prefill)?;
         let decode_stream = decode_stream.decode_side(prefill_cached_tokens);
 
         let result = self
@@ -3062,6 +3294,25 @@ impl StreamingProcessor {
                         };
                     }
 
+                    // The request's counts, read once: the settlement and the
+                    // usage chunk take the same reasoning count.
+                    let counts = TokenCounts {
+                        prompt: total_prompt,
+                        completion: total_completion,
+                        cached: total_cached,
+                        reasoning: total_reasoning,
+                        spec_accepted: total_spec_accepted,
+                        spec_drafted: if has_unknown_spec_draft_tokens
+                            && (total_spec_drafted > 0
+                                || total_spec_accepted > 0
+                                || has_unavailable_spec_draft_tokens)
+                        {
+                            None
+                        } else {
+                            Some(total_spec_drafted)
+                        },
+                    };
+
                     // All units succeeded (fail-fast `try_join_all` above), so
                     // this is the one settle point for every mode (Single/PD/Batch).
                     // But a unit that never saw a `Complete` message has no
@@ -3070,14 +3321,7 @@ impl StreamingProcessor {
                     // and incorrectly refund part of the reservation.
                     if let Some(handle) = &reservation {
                         if all_saw_complete {
-                            handle
-                                .settle_success(UsageSettlement {
-                                    actual_input_tokens: total_prompt,
-                                    completion_tokens: total_completion,
-                                    cached_input_tokens: total_cached,
-                                    reasoning_tokens: total_reasoning,
-                                })
-                                .await;
+                            handle.settle_success(counts.settlement()).await;
                         } else {
                             handle.close_reserved_only().await;
                         }
@@ -3092,25 +3336,7 @@ impl StreamingProcessor {
                             model: dispatch.model.clone(),
                             system_fingerprint: dispatch.weight_version.clone(),
                             // The usage object the non-streamed answer carries.
-                            usage: Some(
-                                TokenCounts {
-                                    prompt: total_prompt,
-                                    completion: total_completion,
-                                    cached: total_cached,
-                                    reasoning: total_reasoning,
-                                    spec_accepted: total_spec_accepted,
-                                    spec_drafted: if has_unknown_spec_draft_tokens
-                                        && (total_spec_drafted > 0
-                                            || total_spec_accepted > 0
-                                            || has_unavailable_spec_draft_tokens)
-                                    {
-                                        None
-                                    } else {
-                                        Some(total_spec_drafted)
-                                    },
-                                }
-                                .usage(),
-                            ),
+                            usage: Some(counts.usage()),
                         };
                         let mut sse_buffer = Vec::with_capacity(256);
                         Self::format_completion_sse_into(&mut sse_buffer, &usage_chunk);
@@ -3129,7 +3355,8 @@ impl StreamingProcessor {
                         model_id: &dispatch.model,
                         endpoint: metrics_labels::ENDPOINT_COMPLETIONS,
                         ttft: first_token_time.map(|t| t.duration_since(stream_base)),
-                        dispatch_wait,
+                        dispatch_wait: dispatch_wait.map(|waited| waited.since_entry),
+                        dispatch_wait_after_body: dispatch_wait.map(|waited| waited.since_body),
                         generation_duration: stream_base.elapsed(),
                         input_tokens: Some(total_prompt as u64),
                         cached_tokens: Some(u64::from(total_cached)),
@@ -3299,10 +3526,15 @@ impl StreamingProcessor {
         first_frame: Option<&AtomicBool>,
     ) -> Result<CompletionStreamOutcome, utils::StreamFailure> {
         // The client's prompt-side usage is the prefill side's.
-        let prefill_cached_tokens =
-            drain_prefill(&mut prefill_stream, prefill_guards, true, |_| {})
-                .await
-                .map_err(utils::StreamFailure::prefill)?;
+        let prefill_cached_tokens = drain_prefill(
+            &mut prefill_stream,
+            prefill_guards,
+            true,
+            StreamedAnswer,
+            |_| {},
+        )
+        .await
+        .map_err(utils::StreamFailure::prefill)?;
         let decode_stream = decode_stream.decode_side(prefill_cached_tokens);
 
         let result = self
@@ -3399,7 +3631,9 @@ impl StreamingProcessor {
     /// `cache_creation_input_tokens` stays zero, as the gateway writes no
     /// breakpoint-driven cache entries of its own. Cache counters follow the
     /// same integer-not-null contract as [`Self::initial_messages_usage`];
-    /// `thinking_tokens` is reported when the turn ran with thinking.
+    /// `thinking_tokens` is reported when the turn ran with thinking, no higher
+    /// than `output_tokens`: a part of the output, even when a count of
+    /// reasoning ran past the engine's count of its output.
     fn final_messages_delta_usage(
         output_tokens: u32,
         authoritative_prompt: Option<u32>,
@@ -3412,8 +3646,11 @@ impl StreamingProcessor {
             cache_creation_input_tokens: Some(0),
             cache_read_input_tokens: Some(cached_tokens),
             server_tool_use: None,
-            output_tokens_details: thinking_tokens
-                .map(|thinking_tokens| messages::OutputTokensDetails { thinking_tokens }),
+            output_tokens_details: thinking_tokens.map(|thinking_tokens| {
+                messages::OutputTokensDetails {
+                    thinking_tokens: thinking_tokens.min(output_tokens),
+                }
+            }),
         }
     }
 }
@@ -3585,6 +3822,7 @@ struct ChatStream<'a> {
     /// serialized into `sse_buffer`, whose written bytes are split off for
     /// the channel instead of being copied.
     chunk_frame: ChatChunkFrame,
+    /// Without a block until the first frame ([`Self::lay_frame_block`]).
     sse_buffer: BytesMut,
     /// The frame carrying the stream's first token has left. Until then the
     /// buffer leaves before the engine is polled again, so the first token
@@ -3729,7 +3967,7 @@ impl<'a> ChatStream<'a> {
             spare: Events::new(),
             final_indices: None,
             chunk_frame,
-            sse_buffer: BytesMut::with_capacity(4096),
+            sse_buffer: BytesMut::new(),
             first_token_out: false,
             prompt_text,
             prompt_frame_out: false,
@@ -3753,12 +3991,26 @@ impl<'a> ChatStream<'a> {
         }
     }
 
+    /// The frame buffer takes its block before the stream's first frame, not
+    /// at [`Self::open`]: a stream waiting for its engine's first message
+    /// holds none. The block is laid with its capacity, not grown into: a
+    /// block that replaces it while written frames are still held has this
+    /// first size. Every frame is written behind [`Self::open_choice`], but
+    /// the usage chunk that closes a stream no choice opened
+    /// ([`Self::write_usage_chunk`]).
+    fn lay_frame_block(&mut self) {
+        if self.sse_buffer.capacity() == 0 {
+            self.sse_buffer = BytesMut::with_capacity(CHAT_FIRST_BLOCK);
+        }
+    }
+
     /// A choice's first output opens it with the role chunk, as the engine's
     /// own server does, whether or not that output decodes to visible text (a
     /// special token the decoder skips, a partial UTF-8 sequence): a client
     /// timing its first chunk otherwise waits for the next step's text.
     async fn open_choice(&mut self, index: u32) -> Result<(), String> {
         debug_assert!(!self.is_open(index), "open_choice after the choice opened");
+        self.lay_frame_block();
         let usage = self.usage_snapshot();
         if let Some(prompt_text) = self.prompt_text.take() {
             self.send_prompt_chunk(index, usage.as_ref(), prompt_text)
@@ -3935,18 +4187,9 @@ impl<'a> ChatStream<'a> {
                         .await?;
                         match polled {
                             Some(item) => {
-                                // A message ready with this much unsent
-                                // (`CHAT_BURST_MARK`) is a burst's, and its
-                                // frame is on the way to the flush bound: the
-                                // buffer takes that frame's room in one step
-                                // (`CHAT_BURST_ROOM`). Doubled up from the
-                                // stream's first room, it was copied at every
-                                // step.
-                                let unsent = self.sse_buffer.len();
-                                if unsent >= CHAT_BURST_MARK {
-                                    self.sse_buffer
-                                        .reserve(CHAT_BURST_ROOM.saturating_sub(unsent));
-                                }
+                                // A message ready behind a burst's unsent
+                                // bytes: its frame takes its room in one step.
+                                StreamingProcessor::take_burst_room(&mut self.sse_buffer);
                                 item
                             }
                             None => {
@@ -4116,7 +4359,8 @@ impl<'a> ChatStream<'a> {
                             self.spec.tools.clone().unwrap_or_default(),
                             &mut events,
                         )?
-                        .first_call_only(self.spec.first_tool_call_only),
+                        .first_call_only(self.spec.first_tool_call_only)
+                        .starts_calls_at_name(),
                     ),
                 };
                 let stopped =
@@ -4372,7 +4616,8 @@ impl<'a> ChatStream<'a> {
                     self.spec.tools.clone().unwrap_or_default(),
                     &mut events,
                 )?
-                .first_call_only(self.spec.first_tool_call_only),
+                .first_call_only(self.spec.first_tool_call_only)
+                .starts_calls_at_name(),
             ),
         };
         if let Some(text) = flushed {
@@ -4800,6 +5045,10 @@ impl<'a> ChatStream<'a> {
             let Some(parser_guard) = &mut choice.tool_parser else {
                 continue;
             };
+            debug_assert!(
+                choice.opened,
+                "a tool parser for a choice that never opened"
+            );
             let index = index as u32;
             let leftover_text = parser_guard.take_unstreamed_normal_text();
             if !leftover_text.is_empty() {
@@ -4925,6 +5174,10 @@ impl<'a> ChatStream<'a> {
             let Some(finish_reason) = choice.finish_reason.as_deref() else {
                 continue;
             };
+            debug_assert!(
+                choice.opened,
+                "a finish chunk for a choice that never opened"
+            );
             let index = index as u32;
             position += 1;
             let final_finish_reason = if choice.has_tool_calls && finish_reason == "stop" {
@@ -4966,6 +5219,7 @@ impl<'a> ChatStream<'a> {
     fn write_usage_chunk(&mut self, final_usage: Option<&Usage>) {
         if self.shape.final_usage_on.sends_usage_chunk() {
             if let Some(final_usage) = final_usage {
+                self.lay_frame_block();
                 self.chunk_frame
                     .write_usage_chunk(&mut self.sse_buffer, final_usage);
             }
@@ -4973,7 +5227,7 @@ impl<'a> ChatStream<'a> {
     }
 
     /// The end: the reservation settled with what the stream used
-    /// ([`Self::counts`], the engine's counts as they are), and the
+    /// ([`Self::counts`] as [`TokenCounts::settlement`] takes them), and the
     /// streaming metrics recorded.
     /// `client_left` says the read ended with the client's leaving, not with the engine's end:
     /// the reservation is still settled, but no terminal router metric is recorded for it, as
@@ -5011,7 +5265,8 @@ impl<'a> ChatStream<'a> {
             model_id: model,
             endpoint: metrics_labels::ENDPOINT_CHAT,
             ttft: self.first_token_time.map(|t| t.duration_since(stream_base)),
-            dispatch_wait: self.dispatch_wait,
+            dispatch_wait: self.dispatch_wait.map(|waited| waited.since_entry),
+            dispatch_wait_after_body: self.dispatch_wait.map(|waited| waited.since_body),
             generation_duration: stream_base.elapsed(),
             input_tokens: Some(total_prompt as u64),
             cached_tokens: Some(u64::from(counts.cached)),
@@ -5504,8 +5759,11 @@ impl<'a> MessagesStream<'a> {
             .symphony
             .as_ref()
             .map(|assignment| {
-                Reader::new(assignment, Arc::clone(&spec.chat_tools), &mut spare)
-                    .map(|reader| reader.first_call_only(spec.first_tool_call_only))
+                Reader::new(assignment, Arc::clone(&spec.chat_tools), &mut spare).map(|reader| {
+                    reader
+                        .first_call_only(spec.first_tool_call_only)
+                        .starts_calls_at_name()
+                })
             })
             .transpose()?
             .map(|reader| {
@@ -5674,6 +5932,9 @@ impl<'a> MessagesStream<'a> {
                     false,
                 )
                 .await?;
+                if matches!(next, Some(Ok(_))) {
+                    StreamingProcessor::take_burst_room(&mut self.sse_buffer);
+                }
                 if next.is_none() && grpc_stream.client_left() {
                     // As on the chat path: the departure ends the read before
                     // held-back text is flushed to the closed sender.
@@ -6308,14 +6569,16 @@ impl<'a> MessagesStream<'a> {
             // The usage is settled by the engine's Complete, or by the
             // gateway's own stop with the counts of the chunk it matched in.
             if self.saw_complete || self.closed_by_stop {
-                handle
-                    .settle_success(UsageSettlement {
-                        actual_input_tokens: self.prompt_tokens,
-                        completion_tokens: self.completion_tokens.total(),
-                        cached_input_tokens: self.cached_tokens,
-                        reasoning_tokens: self.engine_thinking_tokens,
-                    })
-                    .await;
+                // Through the counts, as the collected message settles, so
+                // both take one read of the engine's thinking count.
+                let counts = TokenCounts {
+                    prompt: self.prompt_tokens,
+                    completion: self.completion_tokens.total(),
+                    cached: self.cached_tokens,
+                    reasoning: self.engine_thinking_tokens,
+                    ..TokenCounts::default()
+                };
+                handle.settle_success(counts.settlement()).await;
             } else {
                 handle.close_reserved_only().await;
             }
@@ -6334,7 +6597,8 @@ impl<'a> MessagesStream<'a> {
             model_id: &self.dispatch.model,
             endpoint: metrics_labels::ENDPOINT_MESSAGES,
             ttft: self.first_token_time.map(|t| t.duration_since(stream_base)),
-            dispatch_wait: self.dispatch_wait,
+            dispatch_wait: self.dispatch_wait.map(|waited| waited.since_entry),
+            dispatch_wait_after_body: self.dispatch_wait.map(|waited| waited.since_body),
             generation_duration: stream_base.elapsed(),
             input_tokens: Some(u64::from(self.prompt_tokens)),
             cached_tokens: Some(u64::from(self.cached_tokens)),
@@ -6349,6 +6613,7 @@ impl<'a> MessagesStream<'a> {
 use crate::routers::common::sse::sse_channel;
 
 #[cfg(test)]
+#[path = "../../../../tests/unit/routers/grpc/regular/streaming/tests/mod.rs"]
 pub(crate) mod tests;
 
 #[cfg(any(test, feature = "test-util"))]

@@ -795,6 +795,117 @@ fn a_key_whose_pins_are_all_down_is_claimed_at_its_decision_too() {
     assert_eq!(lead(&second), Some(2), "the claim is the pin");
 }
 
+/// A rule whose keys end, so that a key leaves a full table at a pass.
+const ENDING: SessionRule = SessionRule {
+    ttl_micros: Some(1_000),
+    sweep_micros: 100,
+    ..SESSIONS
+};
+
+/// The dispatch of `pick`, a decision of `key` issued at 20, behind a pass
+/// at 1 200 that takes out the one key read at 10, so that one room is
+/// back: the pick's verdict, the pins the dispatch leaves the key, and
+/// the keys the table holds behind it less those it held ahead of it.
+fn dispatched_behind_room(
+    engine: &Engine,
+    key: Session,
+    pick: &Pick,
+) -> (SessionVerdict, Option<[WorkerId; 2]>, usize) {
+    let table = engine.sessions();
+    let full = table.len();
+    table.sweep_due(1_200);
+    let held = table.len();
+    assert_eq!(full - held, 1, "the key read at 10 left: one room is back");
+    let lease = Lease {
+        session: key,
+        session_verdict: pick.session_verdict,
+        issued_micros: 20,
+        ..Lease::default()
+    };
+    let target = *pick.targets.first().expect("the key is placed");
+    engine.on_dispatched(&lease, &target, Side::Single, 0);
+    (pick.session_verdict, table.pins(key), table.len() - held)
+}
+
+/// A key that a full session table gave no room is placed as a new key
+/// is, and its pick says no verdict: the table holds nothing of the key.
+/// So its commit passes the table by, and a dispatch that comes behind
+/// room given back writes no pin. A gateway's sticky map writes nothing
+/// of a key it was full for either, at its selection or behind it.
+#[test]
+fn a_key_a_full_table_gave_no_room_says_no_verdict_and_its_dispatch_writes_nothing() {
+    let engine = session_engine(ENDING);
+    let pool = [candidate(0, 1), candidate(1, 2)];
+    // Key 40 takes the last room at its read, and is claimed.
+    engine.sessions().one_room_left();
+    let last = decide_keyed(&engine, &pool, 40, 10);
+    let last = last.pick().expect("a pick").session_verdict;
+    assert!(matches!(last, SessionVerdict::Claimed(_)), "{last:?}");
+    // Key 41 finds the table full, and is placed all the same.
+    let decision = decide_keyed(&engine, &pool, 41, 20);
+    let pick = decision.pick().expect("a key with no room is placed");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(0));
+    assert_eq!(engine.sessions().pins(session(41)), None);
+    // Key 40 ends at 1 100, its rule's first sweep at or after 1 010, and
+    // leaves at the pass: one room is back.
+    assert_eq!(
+        dispatched_behind_room(&engine, session(41), pick),
+        (SessionVerdict::None, None, 0)
+    );
+}
+
+/// The draw that claims answers a key that a full table gave no room as
+/// the whole decision does: the turn's worker with no verdict, and no pin
+/// from a dispatch behind room given back.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_draw_for_a_key_a_full_table_gave_no_room_says_no_verdict_and_writes_nothing() {
+    let engine = session_engine_of(round_robin_profile(), ENDING);
+    let fixed = pool_of(20, |_| false);
+    let word = AtomicU64::new(3);
+    let pool = PoolFacts {
+        word: Some(&word),
+        ..PoolFacts::default()
+    };
+    let draw = |key: u64, now: u64| {
+        let facts = RequestFacts {
+            session_key: Identity::hashed(key),
+            now_micros: now,
+            ..request(0)
+        };
+        let drawn = engine.drawn_for(&facts, &pool, fixed.len());
+        let mut rows = vec![Candidate::default(); fixed.len()];
+        let decision = engine.decide_claimed(
+            drawn.expect("a draw that claims"),
+            &facts,
+            &pool,
+            &fixed,
+            &mut rows,
+            &mut |head: &Candidate, row: &mut Candidate| *row = *head,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        let pick = decision.as_ref().and_then(Decision::pick);
+        (facts.session(), *pick.expect("the draw places the key"))
+    };
+    // Key 40 takes the last room at its read, and is claimed.
+    engine.sessions().one_room_left();
+    let (_, last) = draw(40, 10);
+    let last = last.session_verdict;
+    assert!(matches!(last, SessionVerdict::Claimed(_)), "{last:?}");
+    // Key 41 finds the table full, and the draw places it all the same.
+    let (key, pick) = draw(41, 20);
+    let turn = pick.targets.first().map(|target| target.position);
+    assert_eq!(turn, Some(4), "the turn behind key 40's");
+    assert_eq!(engine.sessions().pins(key), None);
+    // Key 40 ends at 1 100, its rule's first sweep at or after 1 010, and
+    // leaves at the pass: one room is back.
+    assert_eq!(
+        dispatched_behind_room(&engine, key, &pick),
+        (SessionVerdict::None, None, 0)
+    );
+}
+
 #[test]
 fn a_keyed_request_under_a_binding_without_a_sessions_rule_pins_nothing() {
     let engine = Engine::new(
@@ -1191,4 +1302,31 @@ fn a_lease_takes_the_requests_session_and_the_picks_verdict() {
     let target = *unruled.targets.first().expect("a target");
     bare.on_dispatched(&lease_of(&unruled), &target, Side::Single, 0);
     assert!(bare.sessions.is_empty(), "no rule, no row");
+}
+
+/// A keyed decision that names no worker keeps no row of its key under a
+/// rule without a TTL: the key's next request is placed as a new key's
+/// and pins it. Under a TTL the row stays to its end.
+#[test]
+fn a_keyed_decision_that_names_no_worker_gives_its_keys_room_back_under_no_ttl() {
+    let ttl = SessionRule {
+        ttl_micros: Some(1_000),
+        sweep_micros: 100,
+        ..SESSIONS
+    };
+    for (rule, rows, site) in [(SESSIONS, 0, "no TTL"), (ttl, 1, "a TTL")] {
+        // The picker declines a pool whose first survivor is of class 7.
+        let (engine, _) = probed(Box::new(RefusesClass(7)), Some(rule));
+        let mut pool = [candidate(0, 1), candidate(1, 2)];
+        pool[0].pair_class = 7;
+        let declined = decide_keyed(&engine, &pool, 41, 10);
+        assert!(declined.pick().is_none(), "{site}: the picker declined");
+        assert_eq!(engine.sessions().len(), rows, "{site}");
+        pool[0].pair_class = 0;
+        assert_eq!(place_keyed(&engine, &pool, 41, 20).position, 0, "{site}");
+        // The pin answers where the picker would decline again.
+        pool[0].pair_class = 7;
+        assert_eq!(place_keyed(&engine, &pool, 41, 30).position, 0, "{site}");
+        assert_eq!(engine.sessions().len(), 1, "{site}");
+    }
 }

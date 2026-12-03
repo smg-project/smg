@@ -68,7 +68,7 @@
 //! the turn applies: the hand itself, as at a file no decider was
 //! started for, and the gateways' sweep, which ends the file's leases
 //! past their dispatch deadline
-//! ([`LeasesStore::expire`](crate::store::LeasesStore::expire)). The
+//! ([`MemoryStore::expire`]). The
 //! sweep applies at a watched file too while its decider waits, and so
 //! do a stream's end ([`MemoryStore::hand_back`]) and a hand that finds
 //! the ring full. So a frame of a lease on file waits one period at
@@ -137,9 +137,8 @@
 //! restore, from its start until it has read the ids on file
 //! ([`MemoryStore::restore_from`]). Under a turn come the world's load
 //! (no lock), a stage's own lock, the engine's sessions table, the
-//! journal's word of a term, the table of the members no world lists yet,
-//! a leaf lock, and the entry of the worker objects a host's word to the
-//! engine asks, a leaf lock too. A standby's restore takes the
+//! journal's word of a term, and the entry of the worker objects a host's
+//! word to the engine asks, a leaf lock. A standby's restore takes the
 //! store's tables under its turns too: the workers', the health's and the
 //! loads', in that order. No path takes one of those and then a turn. A
 //! lifecycle call of a served controller therefore runs under a turn, or
@@ -379,8 +378,9 @@ impl File {
         self.next_due.reached(now) || self.shown.hands.waits()
     }
 
-    /// Takes the turn and applies nothing: for the term's read, which no
-    /// handed frame changes.
+    /// Takes the turn and applies nothing. Two readers do: the term's
+    /// read, which no handed frame changes, and an operator's snapshot of
+    /// the leases, which tells the file as its last holder left it.
     pub(super) fn take(&self) -> Turn<'_> {
         // A case's count of takes, made ahead of the wait for the turn.
         #[cfg(test)]
@@ -1172,13 +1172,26 @@ impl MemoryStore {
     /// at an index a chosen side's pick holds no target at moves nothing
     /// and is handed on all the same.
     ///
+    /// Two dispatches that moved no side here are told all the same
+    /// ([`Self::missed`]): the one that names a lease the file remembers
+    /// behind its deadline's end, and the one on a side that end took while
+    /// the pair's other side was in flight. The file is asked what it
+    /// remembers there alone: a word that found its lease reads none of it.
+    ///
     /// A side a decode call issued stands in the place of the chosen side
     /// the pair's first decision filed. A release that ends the issued
     /// side ends that chosen side too, and the engine hears it as the
     /// release of a decode still chosen that is named alone: the session
     /// table does, under the verdict the first decision stated, and no
     /// stage.
-    fn apply_frame(&self, at: usize, leases: &mut Leases, key: Key, said: Said, one: &mut OneLoad) {
+    pub(super) fn apply_frame(
+        &self,
+        at: usize,
+        leases: &mut Leases,
+        key: Key,
+        said: Said,
+        one: &mut OneLoad,
+    ) {
         // Read ahead of the door's change, for a release that can end the
         // decode: one that names it, or no side.
         #[cfg(feature = "controller")]
@@ -1188,7 +1201,7 @@ impl MemoryStore {
         };
         let found = match said {
             Said::Dispatched(dispatch, when) => leases
-                .dispatched(self.slots(), &key, dispatch, when)
+                .dispatched(self.counts(), &key, dispatch, when)
                 .filter(|found| takes_dispatch(found, dispatch.side)),
             Said::Completed(outcome) => leases.end_side(&key, outcome.side, LeaseState::Completed),
             Said::Released(side, reason) => leases.released(&key, side, reason),
@@ -1204,6 +1217,47 @@ impl MemoryStore {
                 let alone = Said::Released(Some(lease::Side::Decode), reason);
                 self.tell(at, one.world(self), &chosen, alone);
             }
+        } else {
+            self.missed(at, leases, key, said, one);
+        }
+    }
+
+    /// What a frame's word that found no lease to move asks of the leases
+    /// the file remembers behind their deadline's end, under `key` on the
+    /// file at `at`.
+    ///
+    /// - **A dispatch** files such a lease again
+    ///   ([`Leases::filed_again`]), and the engine is handed the lease as
+    ///   that end left it: its teller reads there that the dispatch filed
+    ///   it again.
+    /// - **A release or an end** says no send of it will come: the file
+    ///   remembers it no more ([`Leases::forgotten`]), and nothing is told.
+    ///
+    /// A word that moved no side of a lease on file comes here too: one on
+    /// a side the lease does not hold, or on a side that had ended. Its
+    /// dispatch files nothing over that lease and tells nothing, as before
+    /// the file remembered any, with one exception. A side the deadline's
+    /// pass ended while the pair's other side was in flight is taken up
+    /// again on file ([`Leases::taken_up`]), and the engine is handed the
+    /// lease as it stood, that side released as abandoned: its teller
+    /// tells the side's issue again ahead of the dispatch. What a pair's
+    /// lease keeps of a dispatch that names the encode side, its door
+    /// wrote already ([`Leases::dispatched_side`]).
+    ///
+    /// Cold and out of line: the frame's door reads what the file
+    /// remembers here alone, so a word that found its lease pays nothing
+    /// for it.
+    #[cold]
+    #[inline(never)]
+    fn missed(&self, at: usize, leases: &mut Leases, key: Key, said: Said, one: &mut OneLoad) {
+        match said {
+            Said::Dispatched(dispatch, when) => {
+                let filed = leases.filed_again(self.counts(), &key, dispatch, when);
+                if let Some(found) = filed {
+                    self.tell(at, one.world(self), &found, said);
+                }
+            }
+            Said::Completed(_) | Said::Released(..) => leases.forgotten(&key),
         }
     }
 }

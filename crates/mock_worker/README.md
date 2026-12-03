@@ -37,7 +37,8 @@ complete), `GetLoads`, `Abort`, and (realistic mode only) `SubscribeKvEvents`, a
 the admin fan-out's `FlushCache` (every rank's cache cleared at once,
 `success: true`), `StartProfile` and `StopProfile` (a run in progress refused
 with `success: false`, the trace file written at the stop), the same on each
-wire; the other RPCs (`GetTokenizer`, embeddings, LoRA) return `unimplemented`.
+wire; the other RPCs (`GetTokenizer`, embeddings, LoRA) return `unimplemented`
+(a replay answers `GetTokenizer` where its recording holds the fetch).
 `GetLoads` and the pushed load record count a rank's resident tokens
 (`num_resident_tokens`, the context tokens of the requests it runs) on the
 TokenSpeed wire, whose load report has the figure; the other two wires send
@@ -48,8 +49,17 @@ messages (a role is `disaggregation_mode` in the server args on the TokenSpeed
 and SGLang wires, with `disaggregation_transfer_backend` mooncake, and
 `kv_role` behind `kv_connector` MooncakeConnector on the vLLM one, whose info
 is a struct of named fields the admin API's info patch sets by name: the mock
-moves no KV cache and names Mooncake as its transport on every wire). The
-encode role (`--worker-type encode`) is the two wires' with an encoder. On the
+moves no KV cache and names Mooncake as its transport on every wire). On the
+TokenSpeed wire a `shm_namespace_id` or `cache_trace_epochs` the info patch
+states is answered in the scheduler map of the server info too, and a
+`constrained_decoding` text in the field of that name, spelled as the patch
+spells it (`requested` and `always` are the policies a gateway accepts),
+where the gateway reads the three; each stays in the server args. Epochs
+stated as a text (an entry of the library's `Config::server_args` is always
+one) enter the scheduler map as a list where the text is a JSON array of
+strings (`["epoch-a","epoch-b"]`), the kind the gateway reads; any other
+text stays a text there, and the gateway makes no label of it. The
+encode role (`--worker-type encode`) is the three gRPC wires'. On the
 vLLM wire the worker advertises `ec_role` ec_producer behind `ec_connector`
 ECCPUConnector (a prefill worker on that wire advertises the consumer side),
 reads as vision-capable with a worker-side media processor (`mm_processor`
@@ -73,7 +83,7 @@ tokenizer a chat request that carries an image is refused with
 `multimodal_not_supported`. A model directory of a vision family serves it:
 every worker is started with `--model mock-llava --tokenizer <dir>` and
 registered with `<dir>` as its tokenizer path, which the gateway reads itself
-(the mock serves no tokenizer: where the gateway cannot read `<dir>`, the
+(the mock serves no tokenizer of its own: where the gateway cannot read `<dir>`, the
 model's requests are answered with `tokenizer_load_failed` once the load has
 failed), and `<dir>` holds a `config.json` of the llava family (`model_type`,
 `image_token_index`, the vision tower's `patch_size` and `image_size`),
@@ -89,7 +99,53 @@ a prefill and a decode worker take the request. That holds with the gateway's
 Grand Central off and its media processing at `auto` or `router` (the
 defaults are off and `auto`); with `--mm-processing worker` the gateway does
 not process the media and refuses the request with `multimodal_not_supported`.
-The SGLang wire has no encode role. On the TokenSpeed and the SGLang wires a
+On the SGLang wire the encode worker serves the engine's encoder service on
+the scheduler's port: `Encode` takes the media references of one modality
+(`image` or `video` in any case; a part that names none is an image part) as
+one part of a request's parts, under an index below their count (the engine
+also holds that count to its bound of images; the mock holds no such bound),
+with the host of its prefill worker, and counts in `encodes`; a prefill
+worker handed
+a prepared control answers its layout before any frame, and a decode worker
+takes its prompt from that layout. A worker refuses the prepared request its
+engine refuses: a prefill worker one that its control does not name as the
+prefill side, that carries a layout, or whose control counts media and names
+no single endpoint or carries an encode plan that is not whole (the
+client crate's `validate_encode_plan`: per-encoder counts only beside an
+endpoint list; such a list comes with counted media, at most one encoder an
+item, no empty endpoint, a count list for each modality with items and no
+other, each naming every encoder and summing to the modality's count, and an
+item for every encoder); a decode worker one whose layout is missing,
+names another request, or carries another version or binding than its
+control; either one whose control or layout is larger than the byte bound of
+the client crate's `Limits` (`RESOURCE_EXHAUSTED`, as the engine answers),
+whose control carries no binding or a binding that is
+not whole (the client crate's `validate_binding`: both request names, a
+bootstrap with a host, a port and a room, the wire's layout contract, a
+processor contract and a model revision), is of another version than the
+wire's, or names a timeout of zero, one the client crate's
+`validate_prepared_request` refuses (raw media or extra media, input
+embeddings, a media identity, no sampling parameters or more than one
+sequence asked, a LoRA name, hidden states asked), or a
+layout with no control; a worker with no role every request with a prepared
+control. A worker reads the control ahead of the request's media batches, as
+the engine does: a request both refuse draws the refusal of its control. The
+engine also holds the binding's contract names, the timeout's upper bound
+and a bound on the media items to its own configuration: the mock has none
+and reads none of them. The engine holds a decode worker's layout to the
+client crate's `validate_manifest` (padded ids, the media items with their
+spans, the placeholder token ids); the mock's prefill worker answers a
+layout of the version, the binding and the prompt ids alone, and its decode
+worker reads the request name, the version, the binding and the prompt ids
+of a layout and no more. Ahead of the encode plan a prefill worker refuses a
+control that counts media and names no single endpoint, also where the
+control lists its encoders: the engine reads the single endpoint only where
+no list stands, so the mock refuses that one split plan the engine serves.
+What a gateway reads of such a worker at registration is set through the
+admin API's info patch: the capability (the `sglang_prepared` server arg) and,
+on the encode worker, the server args by which the engine's encoder says that
+it processes media references itself (`mm_processor`, `mm_media_ref_schemes`).
+On the TokenSpeed and the SGLang wires a
 request's media items are checked against the shape the engine's adapter
 requires before the canned answer: a known modality, the TokenSpeed item's
 content hash and, on the prefill and regular roles, its encoder input (or the
@@ -157,6 +213,28 @@ service the server hosts the standard `grpc.health.v1` service (`Check`,
 when `HealthCheck` answers healthy (`POST /admin/serving/{port}` flips both),
 any other name is unknown; the gateway detects a worker's runtime by the
 scheduler service that answers its health check, so a worker serves one.
+
+A request's adapter selector (`lora_id`) on the SGLang wire is held to the
+adapters the worker's server args state, by the two entries the engine reads
+from its own: where they hold a boolean `enable_lora` (the admin API's info
+patch, `/admin/info/{port}`, states one), `false` refuses every selector and
+`true` passes the `lora_name` or the `lora_id` of an entry of `lora_paths`
+and refuses every other, `INVALID_ARGUMENT` with the engine's text behind the
+mock's `mock-worker: ` prefix, ahead of the request's media batches. A worker
+that states no `enable_lora` serves every selector, where an engine with no
+adapters refuses them all; no answer differs by its adapter.
+
+A request that asks hidden states (`return_hidden_states`) on the SGLang wire
+is held to the cap the worker's server args state, by the two entries the
+engine reads from its own launch (the admin API's info patch,
+`/admin/info/{port}`, states them): a `return_hidden_states_mode` of `last`
+refuses the ask, `full` or a true `enable_return_hidden_states` passes it, and
+any other stated value refuses it, `INVALID_ARGUMENT` with the engine's text
+behind the mock's `mock-worker: ` prefix, ahead of the request's media
+batches. The flag is true as a boolean `true` and as the string `true` or `1`
+in any case; any other string is false. A worker that states neither entry
+passes the ask, as an engine without the cap does; no answer of the mock
+carries hidden states.
 
 **ZMQ** (`--zmq-handshake <ipc://…> --zmq-count N [--zmq-start-index I]`):
 mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
@@ -268,7 +346,10 @@ experiments against it transfer to engines:
   end-of-sequence ID; the other IDs stay as drawn. A tokenizer that decodes
   no ID of the range leaves the output as drawn, as does a worker with no
   local tokenizer: a benchmark must then separately verify those IDs against
-  its pinned tokenizer and special IDs.
+  its pinned tokenizer and special IDs. The worker logs a warning when local
+  tokenizer files give no such table (they do not load, or decode no ID of
+  the range); a `--tokenizer` that is no local path stays quiet. An HTTP
+  worker sends text and no IDs, so it loads no tokenizer for this.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -294,7 +375,7 @@ experiments against it transfer to engines:
 | `--reserve-full-isl` | true | admit a waiting prompt only when the free and evictable blocks could hold all of it beyond its cached blocks, stopping at the first that does not fit (vLLM's `scheduler_reserve_full_isl`: a gate, only the pass's chunk is allocated at admission); `false` skips the gate |
 | `--context-length` | 32768 | advertised context length |
 | `--output-prefix-ids` | none | the token ids every output starts with, before the synthetic ids: a stream shaped for a gateway that parses the engine's tokens (a channel header, say); the canned gRPC and ZMQ workers and the realistic engine shape their output with it (the canned HTTP worker does not read it) |
-| `--loads-like` | mock | `vllm`: report only what the vLLM servicer reports (running, waiting, `token_usage`, maxima), so the gateway's expected-wait routes as it does on a vLLM fleet |
+| `--loads-like` | mock | kept for starts that name it: `mock` and `vllm` report the same figures, since the vLLM servicer fills every figure the simulator knows (the queued token-work, the used-token count, the generation throughput and the cache hit rate beside running, waiting, `token_usage` and the maxima) |
 | `--supports-vision` | unset | what the gRPC workers' model info says of vision input from their start: the `supports_vision` entry of the info the admin API patches (`/admin/info/{port}`), seeded; unset, an encode worker on the vLLM wire says `true` and every other worker `false` |
 | `--admin-port` | off | process-wide admin API (below) |
 | `--drain-timeout-secs` | 5 | on SIGTERM or SIGINT: stop accepting, let the requests in flight finish for this long, then exit 0 either way |
@@ -502,7 +583,11 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   where a decode partner's engine would rendezvous for the KV handoff: it
   accepts and closes each connection (the gateway probes the port once the
   worker is registered) and advertises it as
-  `disaggregation_bootstrap_port`.
+  `disaggregation_bootstrap_port`. A test that serves a gRPC worker
+  in-process can bind that port itself and hand the listener over
+  (`grpc::serve_with_listeners_until`), so the number is never free between
+  the pick and the bind; a listener on another port than the worker numbers
+  stops the worker.
   With `--prefill-engine true` a realistic gRPC prefill worker first runs
   the prompt on its engine as a request of no output, as a regular worker
   prefills it: the prefix cache holds the prompt, `/admin/requests` records
@@ -585,21 +670,27 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   ```json
   {"input_ids": [151644, 872, 198], "output_ids": [9707, 11, 1879], "output_text": ["Hello", ",", " world"],
    "finish_reason": "stop", "matched_stop": 151645, "cached_tokens": 0, "prompt_tokens": 3,
-   "logprobs": [-0.1, -0.2, -0.3], "delay_ms": 0, "chunk_tokens": 1}
+   "logprobs": [-0.1, -0.2, -0.3], "stall_ms": 0, "delay_ms": 0, "chunk_tokens": 1}
   ```
 
   `key` may stand in for `input_ids`: `<len>:<fold>`, the prompt's length and
   the FNV-style fold of its ids (`h = (h * 1099511628211) ^ id` over a `u64`
   from 0, wrapping). Everything but one of `output_ids` / `output_text` is
-  optional: `finish_reason` defaults to `stop`; `matched_stop` is a token id
+  optional: `finish_reason` defaults to `stop` (to `error` on a line that
+  states a `status`, whose `code` is the number of a gRPC failure, 1 to 16:
+  a line whose call ends well states none); `matched_stop` is a token id
   or a string; `prompt_tokens` defaults to the request's own count;
   `logprobs` holds the sampled token's logprob per output token and is sent
   when the request asks for logprobs; `token_id_logprobs` holds the logprob
   of each token id a scoring request asks for (`token_ids_logprob` on the
   SGLang wire), in the request's order, on an answer of no tokens
   (`"output_text": ""`), for a request that asks for logprobs, as the engine
-  computes the row only then; `delay_ms` is the pause before every
-  frame but the first; `chunk_tokens` the tokens per frame (1 by default).
+  computes the row only then; `stall_ms` holds the call that long before
+  it is answered (its first frame comes behind the hold, with the head of
+  the response on the gRPC and HTTP wires, and so does the `status` of a
+  line that states one; a call of several choices is held for the longest
+  of its answers); `delay_ms` is the pause before every frame but the
+  first; `chunk_tokens` the tokens per frame (1 by default).
 - `POST /admin/script/{worker}` on the admin API, with one such answer or an
   array of them: the answers the worker's next requests get, in order
   (`all`: whichever worker gets the request). An answer with a `key` or
@@ -607,19 +698,26 @@ gRPC, ZMQ), ahead of either engine mode. Two sources feed one store:
   with a `prompt_contains` text is filed for the first request whose prompt
   holds the text, served once, whatever order the requests arrive in: what
   a test states when its requests run concurrently, or when the gateway
-  picks the worker. `GET /admin/script/{worker}` reads `queued`, `marked`
+  picks the worker. A post is one JSON body of at most 2 MiB (the HTTP
+  framework's default; this crate sets none): a larger one reads 413 and
+  queues nothing. `GET /admin/script/{worker}` reads `queued`, `marked`
   (the answers filed under a text), `hits`, `misses` and the `keyed` count;
   `DELETE` drops the queue and the answers filed under a text; a name no
-  worker of the process has is a 404. This is the form a test wants: it
-  states the model's answer right before it sends the request, no tokenizer
-  prediction needed.
+  worker of the process has is a 404 for a request that is otherwise
+  valid. This is the form a test wants: it states the model's answer right
+  before it sends the request, no tokenizer prediction needed.
 
 For a request a worker looks in this order: its own queue, the shared queue,
 the answers filed under a text its prompt holds (its own, then the shared
 ones), the keyed answers under its prompt's key. Nothing found is a miss,
 counted per worker, and the request goes to the canned or realistic engine as
-if no script existed. A scripted answer is served by the wire, not by the
-engine simulator: no load, no KV events, no request record. The prompt's text
+if no script existed (a gRPC worker fails it instead once a recording is
+loaded: [Recording an engine](#recording-an-engine)). A scripted answer is served by the wire, not by the
+engine simulator: no load, no KV events, no request record. A gRPC worker
+keeps what its newest eight scripted calls asked (the request id, the prompt
+ids, the choices as the request names them, the token limit, the stream flag,
+the top logprobs asked and the ids to score), and a test in the same process
+reads them with `mock_worker::script::asked`. The prompt's text
 is what an HTTP worker was sent (the Messages request's top-level `system`,
 a string or text blocks, read ahead of the messages; a message's string
 content or the `text` of its parts; a prompt string or the strings of a
@@ -630,9 +728,13 @@ worker always does. Either reads the prompt only while answers filed under a
 text wait for it, and a prompt it cannot read then fails the request with
 the reason, the filed answers left where they are.
 
-Per wire: a gRPC worker streams `chunk_tokens` ids per `Chunk` and ends with
-the `Complete` (`output_ids`, `finish_reason`, `matched_stop`,
-`cached_tokens`, `output_logprobs` when `return_logprob` is set); a ZMQ rank
+Per wire: a gRPC worker streams `chunk_tokens` ids per `Chunk` (the cuts of
+`chunks` where the answer states them; cuts that hold none of an output,
+an empty list among them, stream a `Chunk` of no ids each and leave the
+output to the `Complete`) and ends with the `Complete`
+(`output_ids`, `finish_reason`, `matched_stop`, `cached_tokens`,
+`output_logprobs` when `return_logprob` is set), or with the `status` of an
+answer that states one; a ZMQ rank
 pushes one `EngineCoreOutputs` batch per frame, the prompt's prefill stats
 on the first, the finish reason and `stop_reason` on the last; an HTTP worker
 answers `/v1/chat/completions`, `/v1/completions`, `/generate` and `/v1/messages` with the
@@ -655,12 +757,242 @@ answer it cannot encode (no such files, or per-piece `logprobs` that do not
 align with the encoded ids) fails the request with the reason instead of a
 canned answer; one without `output_text` has no frames on the HTTP wire.
 
+A worker that stalls is scripted with the same fields:
+
+| The worker | The answer states |
+|------------|-------------------|
+| answers late: nothing of the call for M ms, then the answer | `"stall_ms": M` |
+| holds a gRPC call M ms and fails it | `"stall_ms": M` and a `status` |
+| goes silent for M ms between two frames | `chunks` of two cuts and `"delay_ms": M` |
+| sends a long run of one token in one frame | `output_ids` of N copies and `"chunk_tokens": N` |
+
+A `stall_ms` longer than the caller waits is a worker that never answers.
+A prefill worker answers ahead of the script, so its line's `stall_ms` is not
+read: hold a gRPC or HTTP prefill side with the `fail` hook's `stall_ms`
+(realistic mode) or `--gen-ms` (canned mode); a ZMQ prefill rank takes
+neither and answers at once.
+
 ```bash
 cargo run --release -p mock-worker -- \
   --grpc-base-port 19000 --grpc-count 1 --http-base-port 9000 --http-count 1 \
   --admin-port 9100 --model m --script answers.jsonl
 curl -s -X POST localhost:9100/admin/script/grpc:19000 -H 'content-type: application/json' \
   -d '{"output_ids": [9707, 11, 1879], "finish_reason": "stop", "logprobs": [-0.1, -0.2, -0.3]}'
+```
+
+### Recording an engine
+
+A gRPC worker can stand between a gateway and a real engine and write down
+what the engine says; the file replays later with no engine behind it.
+
+- `--record-upstream URL --record PATH` (a pair): the gRPC workers of the
+  process run no engine of their own. Every call that reaches one, of any
+  service and method, goes to the engine at `URL` as the messages and the
+  metadata it came in, and the engine's answer comes back as the messages it
+  sent, with the trailers of a call that ended well behind the last. A
+  request message the recorder cannot read (one over
+  `--grpc-max-message-bytes`) ends the request it hands on (a call of these
+  wires holds one request message, so the engine is handed none), and the
+  caller reads the status of that message, as a worker answers it itself. A
+  call the transport ends with an error, ahead of the engine's headers or
+  behind them, keeps the code a caller of the engine reads (`UNAVAILABLE`
+  for an engine the recorder cannot reach, the code of its reason for a
+  stream the engine reset) and names `the recorder's upstream` ahead of the
+  reason; every other status passes as it is: one the engine sent, one the
+  client makes of an answer that ended with no gRPC status, and one it
+  makes of an answer it cannot read: a message over
+  `--grpc-max-message-bytes` (`OUT_OF_RANGE`), one cut short or with a
+  compressed flag it cannot follow (`INTERNAL`), an encoding it does not
+  take (`UNIMPLEMENTED`).
+  The recorder never fails a call for its own files: a write that fails
+  is logged and the call goes on, and one that fails part way leaves a part
+  of a line, which `--script` refuses with its line number. The recorder
+  holds the bytes of a request until its call is over and sets no bound of
+  its own on the size of its two files. A recorder that cannot start (an
+  address that does not parse or names no scheme, a file that cannot be
+  opened) ends the process at its start, as a capture file does: `URL` is
+  `http://HOST:PORT` or `grpc://HOST:PORT`, and a bare `HOST:PORT` is
+  refused before a file is made. Each `Generate`
+  exchange of a scheduler wire (vLLM, TokenSpeed, SGLang) is appended to
+  `PATH` when the call is over, one line for each choice the request asked
+  (a call that failed or was let go early keeps a line for each all the
+  same, so the calls of one key hold the same count of lines; a call whose
+  request the recorder did not hand on, the engine not reached or the
+  request message not read, writes none, as does one whose request does
+  not read as a request of its wire: a replay holds nothing of such a
+  call, and where its request reaches the script it finds what other
+  calls of its key left, or nothing), as lines
+  `--script` reads: `input_ids` (for a request of the SGLang wire's
+  prepared-input path that has its control and a layout bound to it, as
+  a decode worker reads them, the prompt ids of that layout), `output_ids`
+  (`"output_text": ""` for an answer of no tokens), `chunks` (the tokens of
+  each frame in turn, as the engine cut a streamed answer; a frame may hold
+  none, and where no frame held a token the output is the one of the
+  completion: its cuts hold none of it, an empty list for a streamed call
+  answered by its completion alone), `finish_reason`
+  (`error` where the call ended with a status ahead of the choice's
+  completion, `abort` when the caller let go ahead of it), `matched_stop`,
+  `prompt_tokens`, `cached_tokens` (where no completion came, the two the
+  choice's last frame stated), `completion_tokens` (the engine's
+  count: one more than the output where it took a matched stop token off),
+  `logprobs`, `token_id_logprobs` (on the SGLang wire, the one scores row
+  of a completion where it scores the token ids the request asked),
+  `status` (`{"code", "message", "trailers"}`, the gRPC status
+  the call ended with, on each of its lines, with the trailers named
+  `smg-...` by which a worker says what kind of failure it reports),
+  and under `recorded` the facts of the exchange: the `wire`, the choice's
+  `index`, what the request `asked` beyond its prompt, the fold of that
+  (`variant`) and the count of output ids its completion carried
+  (`complete_ids`, null where no completion came). The gRPC workers of the
+  process keep the answers of
+  `GetModelInfo` and `GetServerInfo` once each between them, as the bytes of
+  the message in hex, in the info file: `PATH` with its extension replaced by
+  `info.jsonl` (`session.jsonl` gives `session.info.jsonl`, and two records
+  that differ only in their extension share one info file); an info answer
+  whose line the file took nothing of is written by the next answer of its
+  kind. A `GetTokenizer` fetch that ends well is kept there too, once a
+  path, as one line: its chunks one behind the other, each behind its
+  length, two bytes of the file for a byte of the bundle (a fetch of 2 MiB
+  is a line of about 4 MiB). One fetch waits for the file at a time: a
+  fetch that a status ended is not kept, and neither is one that begins
+  while another waits, even where it alone ends well; the next fetch that
+  begins with none waiting is kept. A fetch whose chunks sum above 200 MiB,
+  what a gateway takes of a bundle at most, passes through and is not kept.
+  The gRPC workers of the process share the file: with `--grpc-count` above
+  one a path is kept once between them and one fetch waits at a time. A
+  replay reads the first line of a path. Of a
+  `GetServerInfo` answer the SGLang and TokenSpeed wires hand two free-form
+  maps, the arguments the engine was started with and its scheduler's
+  state, and a start argument may be a key: the info file keeps of each map
+  the entries the gateway reads as labels and no other. A `PATH` holds one
+  session: a later one appends to it, and a replay answers an info call
+  with the first answer the file holds. Both files hold what the session
+  carried (prompts, outputs, the engine's words in a status, the info
+  answers), so a file the recorder creates is readable by its owner
+  only, as a capture file is. A file that exists already keeps its mode and
+  its owner, and a link is followed, as with a capture file: whoever made
+  it chose who reads it, so a session that must stay private starts on a
+  new path. What a request asked keeps a media reference
+  as the fold of its modality and URL, never as the URL, a batch of the
+  vLLM wire that states no hash as one item with no hash at its place, and
+  pixels that
+  state no hash as the identity the SGLang wire gives their batch (a fold
+  of the tensor, eight bytes a step) under their modality; the
+  engine's words in a status are kept as they came.
+- `--script PATH` on such a file replays it. A recorded line is filed under
+  its prompt and what its request asked (`<len>:<fold>/<ask>`): whether it
+  streams, the limit, the count of choices, the sampling fields, the stops,
+  the logprobs, the constraint and the media, and where the request states
+  one, a further field that shapes the answer: `min_p`, the frequency,
+  presence and repetition penalties, `min_new_tokens`, `ignore_eos`,
+  `no_stop_trim`, `logit_bias` and the token ids it asks a score for. A
+  request that states none of these keeps the key it has on every wire. The
+  lines of one key are served in turn, in file order, and from the first
+  again; a frame carries the tokens of the recorded cut, and the completion
+  the count the line states. On another wire than the line's
+  `recorded.wire` that count is never below the output's ids: a wire whose
+  stream a gateway counts frame by frame may state the last frame's tokens
+  alone, where the completion of the other two carries the total. A
+  recorded `status` ends the call, its trailers
+  with it: the frames the call's lines hold go out first (a line whose
+  finish reason is `error` is a choice the engine left open, sent without a
+  completion, unless its `recorded.complete_ids` holds a count: that
+  completion came and stated `error` itself, and one with that reason is
+  sent), and a call that delivered nothing is answered with the
+  status alone. The status of a call the engine reset at the recording,
+  ahead of its headers or behind them, replays with the code and the words
+  its caller read then, `the recorder's upstream` ahead of the reason.
+  Once a recorded line is held, a gRPC worker of the process fails a request
+  that finds nothing with `INTERNAL` and the key it missed (and whether the
+  prompt is recorded, asked otherwise) instead of going on to its engine: a
+  recording is replayed whole, or the test learns what was not recorded. Where
+  the prompt is recorded, asked otherwise, the worker's error log line says
+  the status's words and then what the request asked, as a record file states
+  it under `recorded.asked`, so the two read side by side; the line holds up
+  to 2,048 bytes of the ask and, behind a longer one, the count of the bytes
+  it leaves out; the status says no ask. A
+  record file with no line beside its info file (what a session with no
+  `Generate` call leaves) is such a recording: every request fails so. The
+  HTTP and ZMQ workers do not read what a request asks, so no recorded line
+  serves them. Through the admin API a keyed answer replaces what its key
+  held, a recorded line too: a recording is loaded with `--script`.
+- With the info file beside `PATH` (read beside a file that holds a recorded
+  line or no line at all, never beside hand-written answers), a replay
+  answers `GetModelInfo` and
+  `GetServerInfo` with the recorded answers on the wire that recorded them,
+  as this crate's proto reads and writes them (a field the proto does not
+  know is not handed on; a
+  `--tokenizer` path other than the `--model` path in place of the engine's
+  own, while one equal to it reads as none stated), so
+  that a gateway shapes its requests as it did in front of the engine. On
+  another wire the worker's own model info carries the recorded fields that
+  shape a request (the context length, the vocabulary size, the vision flag,
+  the model type, the end tokens, the sampling defaults); the server info
+  there stays the worker's own. While an info file is loaded the recorded
+  answers stand: `supports_vision` set at the start (`--supports-vision`)
+  or through the admin API is not read on any wire, and neither are the
+  server arguments set there on the wire of the recording. A replay
+  answers `GetTokenizer` with the recorded chunks where the info file holds
+  a fetch of its wire, unless it was started with a `--tokenizer` path
+  other than the `--model` path: then, and with no fetch recorded, the call
+  is `unimplemented` as on any mock. The fetches a replay answers share the
+  one copy of the recorded bundle it keeps; each holds one chunk beside it
+  at a time.
+- One recording of text requests serves all three wires: the fields the
+  wires state differently for one client request are brought to one form
+  before the fold (a temperature left unstated reads 1.0, a `top_k` that is
+  off reads 0, the seed is left out). The price: requests that differ only in
+  their seed, or in stating a temperature of 1.0, share a key and are served
+  in turn; so do requests that differ only in the special-token settings
+  (the wires state them differently for one client request) or in a field
+  that stands in no key: `logprob_start_len` and `custom_params` (two wires
+  carry them), the adapter `lora_id` and `require_reasoning` (one wire
+  carries them), and every other field one wire alone carries. A media
+  item that states neither a hash nor a reference is one constant in the
+  key on the vLLM and TokenSpeed wires. A media item is keyed as its wire
+  names it (a reference, a hash),
+  so a request with media replays on the wire that recorded it; another
+  wire finds its line only where it names every item by the same text.
+- The limits of a recorded line. A status that arrives as the first item
+  of a stream is written like a refusal of the call and replays as one: a
+  line cannot tell the two apart. A completion whose own finish reason is
+  `error`, in a call that also ended with a status, replays as every
+  completion does: it holds every output id of its line, where the
+  engine's own held as many as the line counts (`recorded.complete_ids`);
+  the choices go out in the order of their index, each whole, so it may go
+  out ahead of a frame of a later choice that the engine sent first; and
+  where its line holds `token_id_logprobs`, the TokenSpeed wire, which
+  hands the replay no ids to score, ends the call in `FAILED_PRECONDITION`
+  as it does for every completed line with that row. A line whose
+  finish reason is `abort` (the caller of the recording let go ahead of the
+  completion) replays to a caller that stays as the frames the engine had
+  sent and a completion with that reason, which the engine never sent. A
+  line keeps the counts of its completion, not the ones each frame of a
+  stream stated: a replayed frame states as its completion count the tokens
+  sent so far, whatever the engine's frame stated.
+  `logit_bias`
+  is keyed by token id on the vLLM wire and by text on the other two; the
+  fold reads an id as its plain decimal, so a key a client wrote otherwise
+  (`007`) has another key on the vLLM wire than on the other two. The top
+  alternatives of a position are not kept: a request that asks for them
+  reads at a replay the ones the worker makes for any scripted answer. The
+  scores of a request that also generates (a row for each output token) are
+  not kept either: such a request replays without them.
+- A replay states the tokenizer a gateway reads from its worker:
+  `--tokenizer` names the model's tokenizer files. The info file keeps the
+  tokenizer path the engine stated, a folder of the engine's host where the
+  engine reads local files, and on the wire of the recording a replay
+  started without `--tokenizer`, or with one equal to `--model`, hands that
+  path to the gateway: a recording that leaves its host is replayed with a
+  `--tokenizer` other than `--model`.
+
+```bash
+# record: gateway -> this worker -> the engine
+cargo run --release -p mock-worker -- --grpc-base-port 19000 --grpc-count 1 \
+  --grpc-wire vllm --record-upstream grpc://engine-host:50051 --record session.jsonl
+# replay: gateway -> this worker, no engine
+cargo run --release -p mock-worker -- --grpc-base-port 19000 --grpc-count 1 \
+  --grpc-wire vllm --model m --tokenizer ./tokenizer-dir --script session.jsonl
 ```
 
 ## Capturing requests

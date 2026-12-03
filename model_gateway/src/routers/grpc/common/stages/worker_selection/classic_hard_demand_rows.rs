@@ -6,7 +6,11 @@
 //!   retained plan was built for.
 //! - `media_refs`: forwarded media references go to a worker that processes
 //!   them, on the side of the pipeline the plan pins, and pixel media to a
-//!   worker with a vision encoder.
+//!   worker with a vision encoder. References that carry per-item hints go
+//!   to a worker that applies hints. Preparation forwards a hinted plan
+//!   under `--mm-processing worker` alone, and only where the workers that
+//!   process references all apply hints. So the stage's test is the backstop
+//!   for a pool that changed behind that verdict, and the rows record it.
 //! - `context_window`: the input and the completion budget are each held
 //!   against the worker's context window, never their sum.
 //! - `constraint_decider`: a retry stays on the workers that decide the
@@ -21,7 +25,11 @@
 //!
 //! A row runs the two functions a first attempt and a retry of the gRPC
 //! pipeline both call for a single worker: the selection, and the refusal
-//! where it names nobody. The pool runs under `round_robin`, and a request is
+//! where it names nobody. A retry states the wire of its retained plan,
+//! or in the constraint sheet the worker its constraint was decided on:
+//! no row names a worker the request tried. What the preparation ahead of
+//! the selection refuses is no row's either. The pool runs under
+//! `round_robin`, and a request is
 //! placed sixteen times the pool's size: a rotation walks every worker the
 //! demands leave it, and a pool over on every such worker, steered by a draw
 //! among the fewest in flight, reaches each of them. So `placed` is the whole
@@ -47,18 +55,27 @@
 //!
 //! Every row is recorded twenty times, each time from a fresh pool and a
 //! fresh policy, and the recorder stops if two recordings differ.
+//!
+//! A row is answered by the gateway's own policy, which is what a sheet
+//! records. The same bed answers it with Grand Central on ([`Placer`]): the
+//! cases of the stage hold a hinted request's answers to that
+//! (`tests/hints.rs`), and no sheet is written from it.
 
 use std::{collections::BTreeSet, fs, path::PathBuf, sync::Arc};
 
 use axum::http::header::RETRY_AFTER;
 use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde_json::{json, Map, Value};
+use smg_grand_central::stages::StageRegistry;
 use smg_worker::test_support::no_health_check;
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
-    routers::grpc::{backend_client::BasicWorkerBuilder, utils::WorkerDecoding},
+    config::{types::PolicyConfig, RouterConfig},
+    routers::{
+        common::placement::tests::engine_on,
+        grpc::{backend_client::BasicWorkerBuilder, utils::WorkerDecoding},
+    },
 };
 
 const MODEL: &str = "m";
@@ -152,6 +169,8 @@ struct Member {
     processor: Option<&'static str>,
     /// It registers `supports_vision=false`.
     language_only: bool,
+    /// It registers `mm_item_hints=true`.
+    hints: bool,
     /// Its `constrained_decoding`, `constrained_decoding_start` and
     /// `structural_tag_vocabulary` labels.
     decoding: [Option<&'static str>; 3],
@@ -165,6 +184,7 @@ const fn on(runtime: RuntimeType) -> Member {
         window: None,
         processor: None,
         language_only: false,
+        hints: false,
         decoding: [None, None, None],
     }
 }
@@ -202,6 +222,13 @@ impl Member {
         }
     }
 
+    const fn hints(self) -> Self {
+        Self {
+            hints: true,
+            ..self
+        }
+    }
+
     const fn decoding(
         self,
         policy: Option<&'static str>,
@@ -219,6 +246,9 @@ impl Member {
         let mut labels = Vec::new();
         if let Some(processor) = self.processor {
             labels.push(("mm_processor", processor));
+        }
+        if self.hints {
+            labels.push(("mm_item_hints", "true"));
         }
         if self.language_only {
             labels.push(("supports_vision", "false"));
@@ -270,6 +300,8 @@ struct Request {
     wire: Option<(RuntimeType, Transport)>,
     /// The request forwards media references, under this pin.
     refs: Option<Pin>,
+    /// The references it forwards carry per-item hints ([`hinted`]).
+    hints: bool,
     /// The request carries pixel media.
     vision: bool,
     /// The input's token count, whether the request reads a scoring
@@ -282,6 +314,7 @@ struct Request {
 const ANY: Request = Request {
     wire: None,
     refs: None,
+    hints: false,
     vision: false,
     window: None,
     decided_on: None,
@@ -297,6 +330,17 @@ const fn wired(runtime: RuntimeType, transport: Transport) -> Request {
 const fn refs(pin: Pin) -> Request {
     Request {
         refs: Some(pin),
+        ..ANY
+    }
+}
+
+/// A request whose references carry per-item hints. A hint rides an image
+/// or a video reference and no other part, and either is pixel media.
+const fn hinted(pin: Pin) -> Request {
+    Request {
+        refs: Some(pin),
+        hints: true,
+        vision: true,
         ..ANY
     }
 }
@@ -362,6 +406,9 @@ impl Request {
         if let Some(pin) = self.refs {
             out.insert("references".into(), json!(pin.name()));
         }
+        if self.hints {
+            out.insert("hints".into(), json!(true));
+        }
         if self.vision {
             out.insert("pixels".into(), json!(true));
         }
@@ -382,7 +429,7 @@ impl Request {
 }
 
 /// One row as it is written down.
-struct Row {
+pub(super) struct Row {
     sheet: Sheet,
     name: &'static str,
     /// Whether an all-overloaded pool is shed (`--worker-overload-shed`).
@@ -405,6 +452,19 @@ impl Row {
     fn shedding(self) -> Self {
         Self { shed: true, ..self }
     }
+
+    pub(super) const fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+/// Who places a row's requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Placer {
+    /// The gateway's own policy: what a sheet records.
+    Classic,
+    /// Grand Central, under the document the row's routing settings mean.
+    Engine,
 }
 
 /// A fresh pool in the row's state, under a fresh policy.
@@ -414,7 +474,7 @@ struct Bed {
 }
 
 impl Bed {
-    fn of(row: &Row) -> Self {
+    fn of(row: &Row, placer: Placer) -> Self {
         let registry = Arc::new(WorkerRegistry::new());
         registry.set_overload_shed(row.shed);
         let mut workers = Vec::new();
@@ -449,9 +509,26 @@ impl Bed {
             registry.set_worker_overloaded(&worker, member.state == State::Over);
             workers.push(worker);
         }
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        if placer == Placer::Engine {
+            // The document the row's settings mean, validated by the
+            // function the gateway's start validates its own with.
+            let settings = RouterConfig {
+                policy: PolicyConfig::RoundRobin,
+                worker_overload_shed: row.shed,
+                ..RouterConfig::default()
+            };
+            let document = settings
+                .policy_document()
+                .expect("the settings mean a document");
+            let spec = settings
+                .hosted_policy(&document, &StageRegistry::builtin())
+                .expect("a document the gateway hosts");
+            engine_on(&policies, spec);
+        }
         let stage = WorkerSelectionStage::new(
             registry,
-            Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            Arc::new(policies),
             WorkerSelectionMode::Regular,
             None,
         );
@@ -472,6 +549,9 @@ impl Bed {
                 if let Some(processor) = member.processor {
                     out.insert("mm_processor".into(), json!(processor));
                 }
+                if member.hints {
+                    out.insert("mm_item_hints".into(), json!("true"));
+                }
                 if member.language_only {
                     out.insert("supports_vision".into(), json!("false"));
                 }
@@ -482,6 +562,10 @@ impl Bed {
                 out.insert(
                     "gateway_pipeline".into(),
                     json!(pipeline_admits(PipelinePin::Only, worker.as_ref())),
+                );
+                out.insert(
+                    "applies_hints".into(),
+                    json!(multimodal::worker_applies_hints(worker.as_ref())),
                 );
                 out.insert("vision".into(), json!(vision_capable(worker.as_ref())));
             }
@@ -522,11 +606,16 @@ impl Bed {
             connection: transport.mode(),
             requires_media_refs: request.refs.is_some(),
             pipeline: pin,
+            hints: request.hints,
         });
         let media = MediaDemands {
             media_refs: request.refs.is_some(),
             vision: request.vision,
             pipeline: pin,
+            refs_stripped_decode: false,
+            // Hints ride the references a request forwards: one builder
+            // states the two ([`hinted`]).
+            hints: request.hints,
         };
         let context = request
             .window
@@ -543,7 +632,7 @@ impl Bed {
         let admits: Option<CandidateFilter<'_>> = decided_on.is_some().then_some(&alike);
         let mut placed = BTreeSet::new();
         for _ in 0..ROUNDS * self.workers.len().max(1) {
-            let Some(worker) = self.stage.select_regular(
+            let worker = match self.stage.select_regular(
                 MODEL,
                 context,
                 media,
@@ -556,12 +645,23 @@ impl Bed {
                 None,
                 wire,
                 &[],
-            ) else {
-                assert!(placed.is_empty(), "a request placed once is placed again");
-                let refusal = self
-                    .stage
-                    .context_selection_failure(MODEL, wire, media, context);
-                return refused(refusal).await;
+                placement::Stated::nothing,
+                placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
+            ) {
+                Ok(worker) => worker,
+                Err(miss) => {
+                    assert!(placed.is_empty(), "a request placed once is placed again");
+                    let refusal = self.stage.context_selection_failure(
+                        MODEL,
+                        wire,
+                        media,
+                        CachePartitionDemand::default(),
+                        context,
+                        miss,
+                    );
+                    return refused(refusal).await;
+                }
             };
             let at = self
                 .workers
@@ -589,10 +689,16 @@ async fn refused(refusal: Response) -> Value {
     json!({"refused": {"status": status, "code": code, "retry_after": retry_after, "message": message}})
 }
 
-/// One recording of a row: its workers as the gateway reads them, and the
-/// answer to each request.
-async fn recorded(row: &Row) -> Value {
-    let bed = Bed::of(row);
+/// One recording of a row under `placer`: its workers as the gateway reads
+/// them, and the answer to each request.
+pub(super) async fn recorded(row: &Row, placer: Placer) -> Value {
+    let bed = Bed::of(row, placer);
+    assert_eq!(
+        bed.stage.policy_registry.engine().is_some(),
+        placer == Placer::Engine,
+        "{}: the stage holds an engine exactly where Grand Central places",
+        row.name
+    );
     let workers: Vec<Value> = row
         .workers
         .iter()
@@ -774,6 +880,51 @@ fn rows() -> Vec<Row> {
             &[],
             &[refs(Pin::Any), pixels()],
         ),
+        // Per-item hints on the references. A vLLM worker alone applies
+        // them, by its `mm_item_hints` label. Each row first asks a
+        // reference to pixel media with no hint: every worker of its pool
+        // takes one. The first row's two requests on the other runtime's
+        // wire state the stage's order of refusals, and are no retry a
+        // gateway keeps: a hinted request is first placed on a worker that
+        // applies hints, and its retries keep that worker's wire. The last
+        // of the two is refused by its pin, which the stage judges ahead of
+        // the hints: the one worker of its wire runs the gateway's pipeline.
+        row(
+            Sheet::Media,
+            "hinted-references-go-to-the-workers-that-apply-hints",
+            &[
+                on(Vllm).processor(OWN).hints(),
+                on(Vllm).processor(OWN),
+                on(Vllm).processor(ENGINE).hints(),
+                on(Vllm).processor(ENGINE),
+                on(Sglang).processor(OWN).hints(),
+            ],
+            &[
+                refs(Pin::Any).with_pixels(),
+                hinted(Pin::Any),
+                hinted(Pin::Only),
+                hinted(Pin::Never),
+                hinted(Pin::Any).on_wire(Vllm, Grpc),
+                hinted(Pin::Any).on_wire(Sglang, Grpc),
+                hinted(Pin::Never).on_wire(Sglang, Grpc),
+            ],
+        ),
+        row(
+            Sheet::Media,
+            "no-worker-that-processes-references-applies-hints",
+            &[
+                on(Vllm).processor(OWN),
+                on(Vllm).processor(ENGINE),
+                on(Sglang).processor(OWN).hints(),
+            ],
+            &[
+                refs(Pin::Any).with_pixels(),
+                hinted(Pin::Any),
+                hinted(Pin::Only),
+                hinted(Pin::Never),
+                hinted(Pin::Any).on_wire(Vllm, Grpc),
+            ],
+        ),
         // The context window.
         row(
             Sheet::Window,
@@ -927,6 +1078,39 @@ fn rows() -> Vec<Row> {
     rows
 }
 
+/// The rows of a request whose references carry per-item hints.
+pub(super) fn hinted_rows() -> Vec<Row> {
+    rows()
+        .into_iter()
+        .filter(|row| row.requests.iter().any(|request| request.hints))
+        .collect()
+}
+
+/// Every pool of the media sheet, asked a hinted request under each pin in
+/// place of its own requests: the pool as its row states it, then the same
+/// pool with the hints' label on every worker. The pools whose workers are
+/// down or over their thresholds are among them, and no row records a
+/// hinted request over one.
+pub(super) fn media_pools_asked_hinted() -> Vec<Row> {
+    let asked = [hinted(Pin::Any), hinted(Pin::Only), hinted(Pin::Never)];
+    let mut pools = Vec::new();
+    for row in rows().into_iter().filter(|row| row.sheet == Sheet::Media) {
+        let labelled = Row {
+            sheet: row.sheet,
+            name: row.name,
+            shed: row.shed,
+            workers: row.workers.iter().map(|worker| worker.hints()).collect(),
+            requests: asked.to_vec(),
+        };
+        pools.push(Row {
+            requests: asked.to_vec(),
+            ..row
+        });
+        pools.push(labelled);
+    }
+    pools
+}
+
 #[tokio::test]
 #[ignore = "records the classic rows into CLASSIC_ROWS_OUT"]
 async fn record_the_classic_hard_demand_rows() {
@@ -940,10 +1124,10 @@ async fn record_the_classic_hard_demand_rows() {
     for sheet in Sheet::ALL {
         let mut written = Vec::new();
         for row in rows.iter().filter(|row| row.sheet == sheet) {
-            let first = recorded(row).await;
+            let first = recorded(row, Placer::Classic).await;
             for _ in 1..20 {
                 assert_eq!(
-                    recorded(row).await,
+                    recorded(row, Placer::Classic).await,
                     first,
                     "{}: two recordings differ",
                     row.name

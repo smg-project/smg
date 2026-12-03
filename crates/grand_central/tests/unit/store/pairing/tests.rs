@@ -4,7 +4,7 @@
 
 use super::{
     key, mismatch, runtime_specific, wire_mismatch, Member, Mismatch, Numbering, PairClasses,
-    PairingDescriptor, Refusal, LAYOUT_FACTS,
+    PairingDescriptor, LAYOUT_FACTS,
 };
 use crate::{
     document::spec::Pairing,
@@ -134,10 +134,6 @@ fn first_of(classes: &PairClasses) -> Vec<Vec<u32>> {
     (1..=classes.classes())
         .map(|class| read.first().of(class).to_vec())
         .collect()
-}
-
-fn strings(words: &[&str]) -> Vec<String> {
-    words.iter().map(|word| (*word).to_string()).collect()
 }
 
 #[test]
@@ -336,6 +332,7 @@ fn a_mismatch_reads_as_the_component_it_names() {
     assert_eq!(read(Mismatch::Version), "version");
     assert_eq!(read(Mismatch::KvLayout("page_size")), "page_size");
     assert_eq!(read(Mismatch::Unknown("transport")), "unknown transport");
+    assert_eq!(read(Mismatch::Unknown("runtime")), "unknown runtime");
 }
 
 #[test]
@@ -395,6 +392,7 @@ fn a_normalized_descriptor_holds_no_blank_value() {
 
 /// A worker of a descriptor that names `transport` as it is written, with
 /// no door before the rule.
+#[cfg(debug_assertions)]
 fn as_written(transport: &str) -> PairingDescriptor {
     PairingDescriptor {
         transport: Some(transport.to_string()),
@@ -587,8 +585,6 @@ fn a_worker_nobody_pairs_with_is_class_zero_and_takes_no_number() {
     assert_eq!(classes.list(2), [1]);
     assert_eq!(decode_class_of(&classes), [0, 1, 2]);
     assert_eq!(table_of(&classes), [[2], [1]]);
-    // A pair is made on the side, so nothing is refused there.
-    assert_eq!(classes.refusal(WireModes::GRPC), None);
 }
 
 #[test]
@@ -749,7 +745,7 @@ fn where_every_pair_goes_first_or_none_does_no_first_partner_is_kept() {
 }
 
 #[test]
-fn a_refusal_names_each_pools_keys_and_what_the_two_disagree_on() {
+fn a_fleet_that_pairs_nobody_numbers_no_class() {
     let on = |runtime: &'static str, transport: &str| worker(runtime).transport(transport);
     let prefills = [on("rt-a", "tx-b"), on("rt-a", "tx-a"), on("rt-a", "tx-b")];
     let decodes = [on("rt-b", "tx-a"), on("rt-a", "tx-c").layout("page", "16")];
@@ -757,53 +753,67 @@ fn a_refusal_names_each_pools_keys_and_what_the_two_disagree_on() {
     assert_eq!(class_of(&classes), [0, 0, 0]);
     assert_eq!(classes.classes(), 0);
     assert_eq!(classes.pairs(), 0);
-    // Each list sorted, each entry once.
-    assert_eq!(
-        classes.refusal(WireModes::GRPC),
-        Some(&Refusal {
-            prefill: strings(&["rt-a/tx-a/?", "rt-a/tx-b/?"]),
-            decode: strings(&["rt-a/tx-c/page=16", "rt-b/tx-a/?"]),
-            mismatches: strings(&["runtime", "transport"]),
-        })
-    );
-    // The other side holds nobody: nothing is refused there.
-    assert_eq!(classes.refusal(WireModes::HTTP), None);
-
-    // Strict says what it does not know.
-    let strict = derived(&[worker("rt-a")], &[worker("")], Pairing::Strict);
-    assert_eq!(
-        strict.refusal(WireModes::GRPC),
-        Some(&Refusal {
-            prefill: strings(&["rt-a/?/?"]),
-            decode: strings(&["unspecified/?/?"]),
-            mismatches: strings(&["unknown runtime"]),
-        })
-    );
 }
 
 #[test]
-fn a_refusal_is_one_sides_of_the_wire_fact() {
+fn the_classes_of_two_fleets_that_pair_nobody_say_nothing_of_why() {
+    // One prefill beside one decode, refused once on the transport and once
+    // on the runtime: the two derivations are one value.
+    let prefill = [worker("rt-a").transport("tx-a")];
+    let on_transport = [worker("rt-a").transport("tx-b")];
+    let on_runtime = [worker("rt-b").transport("tx-a")];
+    let why = |decode: &Worker| wire_verdict(&prefill[0], decode, Pairing::Lenient);
+    assert_eq!(why(&on_transport[0]), Some(Mismatch::Transport));
+    assert_eq!(why(&on_runtime[0]), Some(Mismatch::Runtime));
+    let classes = derived(&prefill, &on_transport, Pairing::Lenient);
+    assert_eq!(class_of(&classes), [0]);
+    assert_eq!(decode_class_of(&classes), [0]);
+    assert_eq!(classes, derived(&prefill, &on_runtime, Pairing::Lenient));
+}
+
+/// Whether one side of the wire's fact holds workers of both pools and
+/// makes no pair, as the classes say it: every prefill there is class `0`.
+fn pairs_nobody(
+    side: bool,
+    classes: &PairClasses,
+    prefills: &[Member<'_>],
+    decodes: &[Member<'_>],
+) -> bool {
+    let on = |member: &Member<'_>| runtime_specific(member.wires) == side;
+    let classed = prefills.iter().zip(classes.prefills());
+    let mut there = classed.filter(|(prefill, _)| on(prefill)).peekable();
+    there.peek().is_some() && decodes.iter().any(on) && there.all(|(_, &(_, class))| class == 0)
+}
+
+#[test]
+fn a_side_of_the_wire_fact_that_makes_no_pair_stands_beside_one_that_does() {
     let plain = |transport: &str| worker("rt-a").transport(transport).wires(WireModes::HTTP);
     let on = |transport: &str| worker("rt-a").transport(transport);
-    let prefills = [plain("tx-a"), on("tx-a")];
-    let decodes = [plain("tx-b"), on("tx-a")];
-    let classes = derived(&prefills, &decodes, Pairing::Lenient);
-    assert_eq!(class_of(&classes), [0, 1]);
-    // The plain side makes no pair and says why; the other side made one.
-    assert_eq!(
-        classes.refusal(WireModes::HTTP),
-        Some(&Refusal {
-            prefill: strings(&["rt-a/tx-a/?"]),
-            decode: strings(&["rt-a/tx-b/?"]),
-            mismatches: strings(&["transport"]),
-        })
-    );
-    assert_eq!(classes.refusal(WireModes::GRPC), None);
-    // A side one of whose pools holds nobody refuses nothing: the plain
-    // prefill has no decode on its side at all.
-    let lone = derived(&prefills, &decodes[1..], Pairing::Lenient);
-    assert_eq!(class_of(&lone), [0, 1]);
-    assert_eq!(lone.refusal(WireModes::HTTP), None);
+    let prefills = [plain("tx-a"), on("tx-a"), plain("tx-b")];
+    let decodes = [plain("tx-b"), on("tx-a"), on("tx-b")];
+    let (prefills, decodes) = (pool(&prefills, 1), pool(&decodes, 101));
+    // Each prefill's class, and whether the plain side pairs nobody and
+    // whether the other side does.
+    let read = |prefills: &[Member<'_>], decodes: &[Member<'_>]| {
+        let classes = PairClasses::derive(prefills, decodes, Pairing::Lenient);
+        let nobody = |side| pairs_nobody(side, &classes, prefills, decodes);
+        (class_of(&classes), nobody(false), nobody(true))
+    };
+    // The plain side makes no pair; the other side made one.
+    assert_eq!(read(&prefills[..2], &decodes), (vec![0, 1], true, false));
+    // A side one of whose pools holds nobody is no such side: the plain
+    // prefill with no decode on its side at all, then the plain decode with
+    // no prefill.
+    let other = &decodes[1..];
+    assert_eq!(read(&prefills[..2], other), (vec![0, 1], false, false));
+    assert_eq!(read(&prefills[1..2], &decodes), (vec![1], false, false));
+    // Nor is a side that makes one pair, whoever else of it pairs with
+    // nobody: the second plain prefill pairs.
+    assert_eq!(read(&prefills, &decodes), (vec![0, 1, 2], false, false));
+    // The other side pairs nobody as the plain one does: its one prefill
+    // beside a decode of another transport.
+    let apart = &decodes[2..];
+    assert_eq!(read(&prefills[1..2], apart), (vec![0], false, true));
 }
 
 /// A fleet drawn from a few values of every fact, so that offers repeat
@@ -854,42 +864,18 @@ fn goes_first(prefill: &Member<'_>, decode: &Member<'_>) -> bool {
         || (!prefill.runtime.is_empty() && prefill.runtime == decode.runtime)
 }
 
-/// The workers of a pool on one side of the wire's fact.
-fn on_side<'a>(side: bool, pool: &[Member<'a>]) -> Vec<Member<'a>> {
-    let on = |member: &&Member<'a>| runtime_specific(member.wires) == side;
-    pool.iter().filter(on).copied().collect()
-}
-
-/// The refusal of one side of the wire's fact, worker by worker.
-fn refusal_of(
+/// Whether one side of the wire's fact holds workers of both pools and the
+/// rule, run worker by worker, makes no pair there.
+fn rule_pairs_nobody(
     side: bool,
     prefills: &[Member<'_>],
     decodes: &[Member<'_>],
     mode: Pairing,
-) -> Option<Refusal> {
-    let (prefills, decodes) = (on_side(side, prefills), on_side(side, decodes));
-    let paired = prefills
-        .iter()
-        .any(|prefill| decodes.iter().any(|decode| pairs(prefill, decode, mode)));
-    if paired || prefills.is_empty() || decodes.is_empty() {
-        return None;
-    }
-    let distinct = |mut words: Vec<String>| {
-        words.sort();
-        words.dedup();
-        words
-    };
-    let mut mismatches = Vec::new();
-    for prefill in &prefills {
-        for decode in &decodes {
-            mismatches.extend(wire_mismatch(prefill, decode, mode).map(|m| m.to_string()));
-        }
-    }
-    Some(Refusal {
-        prefill: distinct(prefills.iter().map(key).collect()),
-        decode: distinct(decodes.iter().map(key).collect()),
-        mismatches: distinct(mismatches),
-    })
+) -> bool {
+    let on = |member: &&Member<'_>| runtime_specific(member.wires) == side;
+    let made = |prefill: &Member<'_>| decodes.iter().any(|decode| pairs(prefill, decode, mode));
+    let mut there = prefills.iter().filter(on).peekable();
+    there.peek().is_some() && decodes.iter().any(|decode| on(&decode)) && !there.any(made)
 }
 
 /// The derivation of the two pools against the rule run worker by worker.
@@ -970,20 +956,14 @@ fn holds_worker_by_worker(prefills: &[Member<'_>], decodes: &[Member<'_>], mode:
             );
         }
     }
-    for (side, wires) in [(false, WireModes::HTTP), (true, WireModes::GRPC)] {
-        assert_eq!(
-            classes.refusal(wires),
-            refusal_of(side, prefills, decodes, mode).as_ref(),
-            "{mode:?}: side {side}"
-        );
-    }
     kept
 }
 
 #[test]
 fn the_classes_hold_exactly_the_pairs_the_rule_makes_worker_by_worker() {
-    // Small fleets refuse a side often; large ones repeat every offer.
-    let (mut refused, mut kept) = (0, 0);
+    // Small fleets leave a side with no pair often; large ones repeat every
+    // offer.
+    let (mut unpaired, mut by_rule, mut kept) = (0, 0, 0);
     for (prefills, decodes) in [(1, 1), (2, 3), (5, 4), (12, 17), (40, 60)] {
         for seed in 0..40 {
             let (prefills, decodes) = (fleet(seed, prefills), fleet(seed + 1_000, decodes));
@@ -991,14 +971,20 @@ fn the_classes_hold_exactly_the_pairs_the_rule_makes_worker_by_worker() {
             for mode in MODES {
                 kept += usize::from(holds_worker_by_worker(&prefills, &decodes, mode));
                 let classes = PairClasses::derive(&prefills, &decodes, mode);
-                refused += usize::from(classes.refusal(WireModes::HTTP).is_some())
-                    + usize::from(classes.refusal(WireModes::GRPC).is_some());
+                for side in [false, true] {
+                    let nobody = pairs_nobody(side, &classes, &prefills, &decodes);
+                    let ruled = rule_pairs_nobody(side, &prefills, &decodes, mode);
+                    assert_eq!(nobody, ruled, "{mode:?}: side {side}");
+                    unpaired += usize::from(nobody);
+                    by_rule += usize::from(ruled);
+                }
             }
         }
     }
-    // The fleets drawn do reach the refusal, and classes that keep a first
-    // partner.
-    assert!(refused > 20, "{refused} refusals over the fleets drawn");
+    // The fleets drawn do reach a side that pairs nobody, the same sides by
+    // the classes as by the rule, and classes that keep a first partner.
+    assert_eq!(unpaired, by_rule, "sides that pair nobody");
+    assert!(unpaired > 20, "{unpaired} sides drawn pair nobody");
     assert!(kept > 20, "{kept} fleets drawn keep a first partner");
 }
 

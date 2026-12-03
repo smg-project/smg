@@ -168,12 +168,14 @@ pub(crate) const TYPES: &[Item] = &[
         doc: &[
             " One candidate row: a worker, or one DP rank of one. Positions are the",
             " row's index in the list the decision was given; the stage results name",
-            " positions. `zone`, `engine-kind` and `connector` are one-based positions",
-            " into the spec's declared lists (0 is unzoned, unspecified or none;",
-            " `zone-capacity.zone` is never 0); `labels` are bits over the declared",
-            " label list (at most 64; validation refuses a longer list). `load` is",
-            " absent when the host has no report; `admitted-age-ms` saturates at the",
-            " u32 maximum, never wraps.",
+            " positions. `zone` and `engine-kind` are one-based positions into the",
+            " spec's declared lists (0 is unzoned or unspecified; `zone-capacity.zone`",
+            " is never 0). `connector` is the pairing descriptor's connector as a",
+            " number the host assigns (0 is none): the spec declares no list of",
+            " connectors, and the rows this crate builds read 0. `labels` are bits",
+            " over the declared label list (at most 64; validation refuses a longer",
+            " list). `load` is absent when the host has no report; `admitted-age-ms`",
+            " saturates at the u32 maximum, never wraps.",
         ],
         fields: &[
             Field {
@@ -317,11 +319,14 @@ pub(crate) const TYPES: &[Item] = &[
         doc: &[
             " One request as a decision sees it. `headers` pairs a zero-based position",
             " into the spec's `view.headers` list with the value (unlike the one-based",
-            " `zone`, `engine-kind` and `connector`); `budget-micros` is relative to",
+            " `zone` and `engine-kind`); `budget-micros` is relative to",
             " the host's receipt; `seed` is the only randomness (see `host`).",
             " `block-hashes` is empty unless the plugin's row declares `token_hashes` or",
             " `text_hashes` among its needs. `prompt-tokens` is zero unless the row",
             " declares `prompt_size`: a plugin that reads the request's size declares it.",
+            " `block-size` is zero for a request the engine's own placing call made,",
+            " where no stage of the document declares the hashes or the affinity: a",
+            " plugin that reads the size of a block declares the hashes.",
         ],
         fields: &[
             Field {
@@ -483,11 +488,15 @@ pub(crate) const TYPES: &[Item] = &[
         name: "lease",
         doc: &[
             " The record of one issued decision, or of one side of a pair decision. The",
-            " id is the host's and unique within its lifecycle stream: the controller",
-            " mints the ids a plugin sees (unique across gateways and terms: the",
-            " minting term in the high bits, under the bounds LeaseOrigin states in the",
-            " proto) and re-mints a gateway-minted fallback id before it reaches a",
-            " plugin.",
+            " id is the host's and unique within its lifecycle stream. Under a",
+            " controller, the controller mints the ids a plugin sees (unique across",
+            " gateways and terms: the minting term in the high bits, under the bounds",
+            " LeaseOrigin states in the proto) and re-mints a gateway-minted fallback",
+            " id before it reaches a plugin. Under an engine in a gateway's own process",
+            " the ids that engine mints are that gateway's own: bit 63 set over a count",
+            " from 1, so such an id is past the greatest signed 64-bit number. An id",
+            " that a gateway makes itself, under an engine in that gateway's own",
+            " process, stands in this record as made.",
         ],
         fields: &[
             Field {

@@ -16,6 +16,7 @@ mod grpc_pd_pairing_off_runtime_test;
 mod grpc_pd_prefill_addition_test;
 mod grpc_pd_prefill_removal_test;
 mod grpc_pd_prefill_silence_test;
+mod grpc_pd_prepared_input_test;
 
 /// A non-streaming completion of `words` prompt words for `model`, eight output tokens.
 #[expect(clippy::unwrap_used, reason = "test helper")]

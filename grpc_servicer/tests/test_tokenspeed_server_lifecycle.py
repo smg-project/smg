@@ -75,6 +75,12 @@ def server_mod(monkeypatch):
 
     EncoderServicer.instances.clear()
 
+    # The server module imports the Rust-path module, and with it the KV
+    # event modules, whose bodies read the real gRPC and proto packages.
+    # Import it before the stand-ins are laid, so that it binds the real
+    # packages whichever test runs first.
+    importlib.import_module("smg_grpc_servicer.tokenspeed.rust")
+
     stubs = {
         "grpc": _module("grpc", aio=SimpleNamespace(), insecure_channel=Mock()),
         "grpc_health": _module("grpc_health"),
@@ -93,9 +99,6 @@ def server_mod(monkeypatch):
                 add_TokenSpeedSchedulerServicer_to_server=Mock(),
                 TokenSpeedSchedulerStub=Mock(),
             ),
-            # The load-reply conversion the Rust-path module imports reads
-            # the scheduler protobuf through the package's lazy attribute.
-            tokenspeed_scheduler_pb2=_SCHEDULER_PB2,
         ),
         "smg_grpc_proto.generated": _module(
             "smg_grpc_proto.generated",

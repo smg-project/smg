@@ -175,7 +175,7 @@ jobs:
                # (measured on Qwen3.6-27B; cap carried over — same size/arch class).
                "run_timeout": "18000",
                "model_cache": "/models", "arm_mode": "concurrent", "max_model_len": "auto"},
-              # gpt-oss SMG arm passes NO tool parser (smg_tool empty) -> harmony auto-detect.
+              # gpt-oss SMG arm passes NO tool parser (smg_tool empty): the model card selects its table.
               {"name": "gpt-oss", "runner": "4-gpu-h100", "tp": 2,
                "gpu_a": "0,1", "gpu_b": "2,3",
                "model": "openai/gpt-oss-120b", "bfcl_model": "openai/gpt-oss-120b-FC",
@@ -434,6 +434,10 @@ jobs:
       - name: Setup vLLM env (provides vllm + grpc servicer + smg)
         if: matrix.vendor != 'amd'
         uses: ./.github/actions/setup-vllm
+        with:
+          carrier_base_image: ${{ vars.SMG_CI_GPU_CARRIER_BASE_IMAGE }}
+          cuda_driver_version: ${{ vars.SMG_CI_GPU_RUNNER_CUDA_DRIVER_VERSION }}
+          image_repository: ${{ vars.SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY }}
       - name: Setup vLLM env in its ROCm image (AMD legs)
         if: matrix.vendor == 'amd'
         run: bash scripts/ci_setup_vllm_rocm_image.sh

@@ -34,7 +34,9 @@
 //! stop. A tag the stop ends holds no repetition, which an engine cannot end on its own: a schema
 //! without properties takes at most one parameter there. Where no call is owed and more than one
 //! may come, such a call has no tag: the free text after a tag would be the call's own, and a
-//! parameter written there would count with nothing to constrain it.
+//! parameter written there would count with nothing to constrain it. Where a call is owed and
+//! more may come, the calls are written one after another the same way, each after its lead: free
+//! text after an owed call would be read as content beside it.
 //!
 //! With the prompt's thought open, a tag that owes a call follows the free prefix every syntax's
 //! tag takes; one that owes none takes no prefix, its own free text writing the thought: an engine
@@ -100,7 +102,7 @@ pub(super) fn calls(
     let state = (0..format.states()).find(|&state| format.emits(state) == Emits::Arguments)?;
     let terminals = rows(format, |from, to| from != state && to == state);
     let exits = rows(format, |from, to| from == state && to != state);
-    let writing = Writing::of(shape, layout, &exits)?;
+    let writing = Writing::of(format, shape, layout, &exits)?;
     let call = &layout.call;
     let tail = format!(
         "{}{}{}",
@@ -115,9 +117,10 @@ pub(super) fn calls(
     if call.close.is_none() && !one && !count.at_least_one {
         return None;
     }
-    // Where the stop closes the last call, the calls are written one after another, nothing after
-    // the last; otherwise each call is a tag of its own, free text after it outside its region.
-    let in_a_row = call.close.is_none() && !one;
+    // Where the stop closes the last call, or a call is owed, the calls are written one after
+    // another, nothing after the last; otherwise each call is a tag of its own, free text after it
+    // outside its region.
+    let in_a_row = (call.close.is_none() || count.at_least_one) && !one;
     let end = match (in_a_row, one) {
         (false, true) => format!("{tail}{}", layout.after_calls),
         _ => tail.clone(),
@@ -253,14 +256,16 @@ enum Writing<'l> {
         parameters: Parameters<'l>,
         values: Values,
     },
-    Json,
+    /// The texts no string or key of the value may hold: the exits, for a table that keeps them
+    /// out of its JSON ([`Format::json_holds_no_exit`]), and nothing for any other.
+    Json { excludes: Vec<String> },
 }
 
 impl<'l> Writing<'l> {
     /// How `shape`'s arguments are written as `layout` says, with the terminals that take the
     /// call out of its region (`exits`), which no text value may hold. `None` for arguments the
     /// layout has no places for, or a value's end that holds no text.
-    fn of(shape: &CallShape, layout: &'l Layout, exits: &[&str]) -> Option<Self> {
+    fn of(format: &Format, shape: &CallShape, layout: &'l Layout, exits: &[&str]) -> Option<Self> {
         match &shape.arguments {
             Arguments::Params { ends, .. } => Some(Self::Parameters {
                 parameters: Parameters::of(layout),
@@ -269,7 +274,13 @@ impl<'l> Writing<'l> {
                     spellings: layout.values,
                 },
             }),
-            Arguments::Json(_) => Some(Self::Json),
+            Arguments::Json(_) => Some(Self::Json {
+                excludes: if format.json_holds_no_exit() {
+                    exits.iter().map(|exit| (*exit).to_string()).collect()
+                } else {
+                    Vec::new()
+                },
+            }),
             Arguments::Envelope { .. } => None,
         }
     }
@@ -279,7 +290,7 @@ impl<'l> Writing<'l> {
     fn closing(&self) -> &str {
         match self {
             Self::Parameters { parameters, .. } => parameters.closing,
-            Self::Json => "",
+            Self::Json { .. } => "",
         }
     }
 
@@ -296,7 +307,7 @@ impl<'l> Writing<'l> {
             Self::Parameters { parameters, values } => {
                 parameters.of_tool(shape, layout, values, tool, limited)
             }
-            Self::Json => Some(json::arguments(tool)),
+            Self::Json { excludes } => Some(json::arguments_without(tool, excludes)),
         }
     }
 }
@@ -729,17 +740,24 @@ mod tests {
             "content": lookup_parameters(json_words()),
             "end": "</c>",
         });
-        // A call at once: the lead for the tool first, then the calls.
+        // A call at once that allows more: the calls one after another, each after the lead for
+        // its tool, with what the layout writes between them, then what it writes after them.
+        let led = value!({
+            "type": "tag",
+            "begin": "@lookup\n<c n=\"lookup\">\n",
+            "content": lookup_parameters(json_words()),
+            "end": "</c>",
+        });
         assert_eq!(
             payload(&format, &[lookup()], options(true, false)),
             Some(value!({"format": {"type": "sequence", "elements": [
-                {"type": "const_string", "value": "@lookup\n"},
                 {
-                    "type": "triggered_tags",
-                    "triggers": ["<c"],
-                    "tags": [tag],
+                    "type": "tags_with_separator",
+                    "tags": [led],
+                    "separator": "\n\n",
                     "at_least_one": true,
                 },
+                {"type": "const_string", "value": "\n"},
             ]}}))
         );
         // No call owed: the lead is free text before the terminal.
@@ -787,15 +805,20 @@ mod tests {
                 }),
             ),
         ];
-        let got = payload(&format, &tools, options(true, false)).expect("a tag");
+        // One call: the lead for whichever tool is called.
+        let one = payload(&format, &tools, options(true, true)).expect("a tag");
         assert_eq!(
-            got["format"]["elements"][0],
+            one["format"]["elements"][0],
             value!({"type": "or", "elements": [
                 {"type": "const_string", "value": "@lookup\n"},
                 {"type": "const_string", "value": "@other\n"},
             ]})
         );
-        let tags = &got["format"]["elements"][1]["tags"];
+        // More than one: each call after its own lead.
+        let got = payload(&format, &tools, options(true, false)).expect("a tag");
+        let tags = &got["format"]["elements"][0]["tags"];
+        assert_eq!(tags[0]["begin"], "@lookup\n<c n=\"lookup\">\n");
+        assert_eq!(tags[1]["begin"], "@other\n<c n=\"other\">\n");
         assert_eq!(
             tags[0]["content"],
             lookup_parameters(value!({"type": "or", "elements": [
@@ -913,13 +936,14 @@ mod tests {
                 "stop_after_first": true,
             }})
         );
-        // Any number of calls: one or more in the block.
+        // Any number of calls: one or more in the block, behind the close a way in begins with.
         let many = payload(&format, &[lookup()], options(true, false)).expect("a tag");
+        let blocks = &many["format"]["elements"][1];
         assert_eq!(
-            many["format"]["tags"][0]["content"],
+            blocks["tags"][0]["content"],
             value!({"type": "plus", "content": {"type": "or", "elements": [call(&lookup())]}})
         );
-        assert_eq!(many["format"]["stop_after_first"], Value::Null);
+        assert_eq!(blocks["stop_after_first"], Value::Null);
         // A template that writes one call in a turn holds one in every tag.
         let mut single = format.layout().cloned().expect("a layout");
         single.between_calls = None;
@@ -937,8 +961,9 @@ mod tests {
             options(true, false),
         )
         .expect("a tag");
-        assert_eq!(got["format"]["type"], "triggered_tags");
-        let calls = &got["format"]["tags"][0]["content"]["content"]["elements"];
+        let blocks = &got["format"]["elements"][1];
+        assert_eq!(blocks["type"], "tags_with_separator");
+        let calls = &blocks["tags"][0]["content"]["content"]["elements"];
         assert_eq!(calls[0]["elements"][0]["value"], "@lookup\n<cf.lookup:");
         assert_eq!(calls[1]["elements"][0]["value"], "@ping\n<cf.ping:");
         // A layout with a parameter does not fit JSON arguments, and gives no tag.
@@ -981,11 +1006,11 @@ mod tests {
         assert_eq!(payload(&format, &[keyed(true)], options(true, false)), None);
         let got = payload(&format, &[quoted, keyed(false)], options(true, false))
             .expect("the readable tool");
-        let tags = got["format"]["elements"][1]["tags"]
+        let tags = got["format"]["elements"][0]["tags"]
             .as_array()
             .expect("tags");
         assert_eq!(tags.len(), 1);
-        assert_eq!(tags[0]["begin"], "<c n=\"keyed\">\n");
+        assert_eq!(tags[0]["begin"], "@keyed\n<c n=\"keyed\">\n");
         assert!(!tags[0]["content"].to_string().contains("a>b"));
     }
 

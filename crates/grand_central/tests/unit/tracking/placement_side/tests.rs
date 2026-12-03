@@ -11,10 +11,9 @@ use crate::{
     document::spec::{AppliedSpec, DecodePick, PolicySpec},
     engine::{
         decision::{Decision, Target, Targets},
-        decision_engine::{DecisionEngine, Request, RequestMaker, WorkerLists},
+        decision_engine::{Decides, DecisionEngine, Request, RequestMaker},
         framework::{Picker, TieBand},
-        in_process::InProcess,
-        list_cell::PublishedList,
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         records::worker_id,
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
         PairAdmission, PairLists, PartnerClasses,
@@ -48,6 +47,57 @@ fn without_an_end(case: impl FnOnce()) {
     TAKES.set(NO_END);
     case();
     TAKES.set(EventSet::LEASE);
+}
+
+/// Whether the stage of this thread's hosts takes an end.
+fn takes_ends() -> bool {
+    TAKES.get().contains(EventKind::Completed)
+}
+
+/// What a stage hears of the words `said`: each of them where it takes
+/// every word, and each but the ends where it takes no end
+/// ([`without_an_end`]). The engine tells a stage no word it does not
+/// name.
+fn heard_of<'a, W: Copy + 'a>(
+    said: impl IntoIterator<Item = &'a W>,
+    word: impl Fn(&W) -> &'static str,
+) -> Vec<W> {
+    let hears = |said: &&W| takes_ends() || word(said) != "ended";
+    said.into_iter().filter(hears).copied().collect()
+}
+
+/// The words a stage heard since a read ([`Host::words`]), each with its
+/// side. A case sets them against the words its sides said: the two are
+/// equal where the stage heard what it hears of those ([`heard_of`]).
+#[derive(Debug)]
+struct Heard(Vec<(&'static str, Side)>);
+
+impl Heard {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl PartialEq<[(&'static str, Side)]> for Heard {
+    fn eq(&self, said: &[(&'static str, Side)]) -> bool {
+        self.0 == heard_of(said, |word| word.0)
+    }
+}
+
+impl<const N: usize> PartialEq<[(&'static str, Side); N]> for Heard {
+    fn eq(&self, said: &[(&'static str, Side); N]) -> bool {
+        *self == said[..]
+    }
+}
+
+impl PartialEq<Vec<(&'static str, Side)>> for Heard {
+    fn eq(&self, said: &Vec<(&'static str, Side)>) -> bool {
+        *self == said[..]
+    }
 }
 
 /// A picker that names the workers the filters keep in their list's
@@ -132,7 +182,9 @@ impl RequestMaker for Asks<'_> {
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         self.0
     }
+}
 
+impl LendsLists for Asks<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         self.1
     }
@@ -174,9 +226,18 @@ fn placed(
         .whole()
         .expect("a whole decision");
     assert_eq!(said_later, later);
-    Placement::taken(engine.loaded(), decided, later, now, 0, worker, decode)
-        .expect("a placement")
-        .kept()
+    Placement::taken(
+        engine.loaded(),
+        &decided,
+        later,
+        now,
+        0,
+        worker,
+        decode,
+        |_| Default::default(),
+    )
+    .expect("a placement")
+    .kept()
 }
 
 /// A ready worker of `worker_type` at an address of `name`.
@@ -322,19 +383,26 @@ impl Host {
     /// What the stage heard since the last call: each word and its
     /// side. No word went unheard, no decision faulted, and no end
     /// said an outcome its case did not read ([`Self::ends`]).
-    fn words(&self) -> Vec<(&'static str, Side)> {
+    fn words(&self) -> Heard {
         assert_eq!((self.engine.faults(), self.engine.unheard()), (0, 0));
         self.no_outcome();
         let heard = std::mem::take(&mut *self.heard.lock());
-        heard
-            .into_iter()
-            .map(|(word, side, _)| (word, side))
-            .collect()
+        let words = heard.into_iter().map(|(word, side, _)| (word, side));
+        Heard(words.collect())
     }
 
-    /// The span the prefill's end states, in microseconds: the last
-    /// word the stage heard since the last call, behind `ahead`.
-    fn prefills_end(&self, ahead: &[(&'static str, Side)]) -> u128 {
+    /// The prefill's end is the last word the stage heard since the last
+    /// call, behind `ahead`, and the span it states is `longest`
+    /// microseconds at most.
+    ///
+    /// A stage that takes no end hears none ([`without_an_end`]): the
+    /// words `ahead` are then the whole of what it heard, and no span is
+    /// compared.
+    fn prefills_end(&self, ahead: &[(&'static str, Side)], longest: u128) {
+        if !takes_ends() {
+            assert_eq!(self.words(), *ahead);
+            return;
+        }
         self.no_outcome();
         let heard = std::mem::take(&mut *self.heard.lock());
         let [before @ .., ("ended", P, span)] = heard.as_slice() else {
@@ -342,7 +410,7 @@ impl Host {
         };
         let before: Vec<_> = before.iter().map(|&(word, side, _)| (word, side)).collect();
         assert_eq!(before, ahead);
-        u128::from(*span)
+        assert!(u128::from(*span) <= longest, "{span} over {longest}");
     }
 }
 
@@ -461,9 +529,8 @@ fn a_prefill_side_dropped_first_holds_its_end_for_the_decodes_word() {
     assert_eq!(host.words(), told[..2], "the end waits");
     thread::sleep(Duration::from_millis(20));
     decode.sent();
-    let span = host.prefills_end(&told[2..]);
     let longest = dropped.duration_since(start).as_micros();
-    assert!(span <= longest, "{span} over {longest}");
+    host.prefills_end(&told[2..], longest);
     drop(decode);
     assert_eq!(host.words(), [("ended", D)]);
 }
@@ -486,9 +553,8 @@ fn a_decode_side_dropped_unsent_ends_the_pair_behind_a_held_prefill() {
     assert_eq!(host.words(), [("issued", P), ("sent", P)]);
     thread::sleep(Duration::from_millis(20));
     drop(decode);
-    let span = host.prefills_end(&[]);
     let longest = dropped.duration_since(start).as_micros();
-    assert!(span <= longest, "{span} over {longest}");
+    host.prefills_end(&[], longest);
 
     let (mut prefill, decode) = host.pair(true);
     prefill.sent();
@@ -573,9 +639,8 @@ fn a_decode_side_asks_its_decode_again_behind_its_prefills_send() {
     assert_eq!(host.words(), [("issued", P), ("sent", P)], "the end waits");
     thread::sleep(Duration::from_millis(20));
     decode.decode_again(&request).expect("a decode");
-    let span = host.prefills_end(&[("issued", D)]);
     let longest = dropped.duration_since(start).as_micros();
-    assert!(span <= longest, "{span} over {longest}");
+    host.prefills_end(&[("issued", D)], longest);
     decode.sent();
     drop(decode);
     assert_eq!(host.words(), [("sent", D), ("ended", D)]);
@@ -821,19 +886,48 @@ fn a_single_requests_placement_with_a_decode_written_in_stops_a_debug_build() {
     drop(placement.sides());
 }
 
-/// A placement that holds no lease is no pair's, whatever its host
-/// wrote into it: one with a decode worker stops a debug build under
-/// the same words. The engine makes no such placement: a pair always
-/// holds a lease.
+/// A pair of which nothing is owed holds no lease: its document takes no
+/// word of one and its request states no later decode. Its placement
+/// answers two sides all the same: a placement is a pair's where it
+/// names a decode worker. Each side answers the label of the profile
+/// that picked it, as a leased pair's does. Each side keeps
+/// a placement of its own worker alone, of which nothing is owed. Its
+/// send, a report through its handle and its drop tell the engine
+/// nothing, its handle is empty, and its second ask is refused as any
+/// decode's that does not stand chosen. Before, a pair always held a
+/// lease, and a debug build stopped on such a placement.
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "names a decode worker where it is a pair's, and nowhere else")]
-fn a_placement_that_holds_no_lease_with_a_decode_written_in_stops_a_debug_build() {
+fn a_pair_that_holds_no_lease_answers_two_sides_that_tell_nothing() {
+    TAKES.set(EventSet::NONE);
     let host = Host::of_pairs();
-    let [worker, decode] = &host.workers;
-    let mut placement = Placement::alone(Arc::clone(worker), "prefill");
-    placement.decode = Some(Arc::clone(decode));
-    drop(placement.sides());
+    TAKES.set(EventSet::LEASE);
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let placement = placed(host.engine, &host.workers, host.lists(&classes), false);
+    assert!(!placement.owes_events(), "no stage takes a word of it");
+    assert!(placement.decode.is_some(), "it names its decode worker");
+    let (mut prefill, decode) = placement.sides();
+    let mut decode = decode.expect("a pair's decode side");
+    for side in [&mut prefill, &mut decode] {
+        let alone = matches!(side.kept, Kept::Own(Of::Whole(_)));
+        assert!(alone, "nothing is shared, and no handle is told");
+        assert!(!owes(side) && !side.decode_chosen());
+        side.sent();
+        let end = side.side_end();
+        assert!(end.is_empty());
+        end.reported(read(200, TransportClass::Ok));
+    }
+    let request = later(host.lists(&classes));
+    let refused = Unplaced::Refused(DecisionRefused::Decode(DecodeRefused::NotChosen));
+    assert_eq!(decode.decode_again(&request).err(), Some(refused));
+    drop((prefill, decode));
+    let request = PlaceRequest::of(MODEL, host.lists(&classes));
+    let placement = host.engine.place(&request).expect("a placement");
+    assert!(!placement.owes_events());
+    let (prefill, decode) = placement.kept().sides();
+    let decode = decode.expect("a pair's decode side");
+    assert_eq!((prefill.profile(), decode.profile()), ("prefill", "decode"));
+    drop((prefill, decode));
+    assert!(host.words().is_empty(), "nobody is told");
 }
 
 /// A side travels with its send: to the task that reads the response,
@@ -853,10 +947,11 @@ fn a_pairs_two_sides_speak_from_two_threads() {
         first.join().expect("the prefill's thread");
         second.join().expect("the decode's thread");
         let words = host.words();
-        let of = |side| words.iter().filter(move |word| word.1 == side);
+        let of = |side| words.0.iter().filter(move |word| word.1 == side);
         for side in [P, D] {
             let told: Vec<_> = of(side).map(|word| word.0).collect();
-            assert_eq!(told, ["issued", "sent", "ended"], "{side:?}: {words:?}");
+            let said = heard_of(&["issued", "sent", "ended"], |word| *word);
+            assert_eq!(told, said, "{side:?}: {words:?}");
         }
     }
 }
@@ -865,8 +960,9 @@ fn a_pairs_two_sides_speak_from_two_threads() {
 /// of the document takes an end, and each side keeps the pair's
 /// placement by itself: every case of a pair's words above, run again
 /// under such a document, and the case of what a side says of its
-/// decode standing chosen. A pair's every word is told, so its stage
-/// still hears the ends it did not name.
+/// decode standing chosen. The engine tells a stage no word it does not
+/// name, of a pair's sides either: the stage of these runs hears the
+/// other words of each case in their order, and no end ([`heard_of`]).
 #[test]
 fn a_pairs_words_stand_where_no_stage_takes_an_end() {
     let cases: [fn(); 10] = [
@@ -1007,6 +1103,34 @@ fn the_last_report_of_a_sides_handles_stands() {
     assert_eq!(host.words(), [("ended", single)]);
 }
 
+/// A side that several readers tell keeps a failure against a good
+/// report behind it, whichever handle reports last. A later failure
+/// writes an earlier one over, and so does a good report a good one.
+#[test]
+fn a_reported_failure_stands_against_a_later_good_report() {
+    const GOOD: TransportClass = TransportClass::Ok;
+    const SERVER: TransportClass = TransportClass::ServerError;
+    let rows: [(&[(u16, TransportClass)], u16); 4] = [
+        (&[(503, SERVER), (200, GOOD)], 503),
+        (&[(200, GOOD), (503, SERVER), (200, GOOD)], 503),
+        (&[(503, SERVER), (504, TransportClass::Timeout)], 504),
+        (&[(200, GOOD), (204, GOOD)], 204),
+    ];
+    for (reports, stands) in rows {
+        let host = Host::of_singles();
+        let mut side = host.single();
+        side.sent();
+        let first = side.side_end();
+        let second = first.clone();
+        for (turn, &(status, class)) in reports.iter().enumerate() {
+            let end = if turn % 2 == 0 { &first } else { &second };
+            end.reported_unless_failed(read(status, class));
+        }
+        drop((side, first, second));
+        assert_eq!(one_end(&host).status, stands, "{reports:?}");
+    }
+}
+
 /// An outcome reported of a side whose send was never said says the
 /// send first, as a placement's own end does, and states a span of
 /// zero.
@@ -1086,9 +1210,8 @@ fn a_prefills_end_with_a_handle_left_keeps_the_pairs_order() {
     drop(end);
     assert_eq!(host.words(), told[..2], "the end waits");
     decode.sent();
-    let span = host.prefills_end(&told[2..]);
     let longest = dropped.duration_since(start).as_micros();
-    assert!(span <= longest, "{span} over {longest}");
+    host.prefills_end(&told[2..], longest);
     drop(decode);
     assert_eq!(host.words(), [("ended", D)]);
 
@@ -1356,4 +1479,201 @@ fn a_sides_handles_report_from_two_threads() {
         assert!([200 + round, 300 + round].contains(&status), "{status}");
         assert_eq!(host.words().len(), 3, "round {round}");
     }
+}
+
+/// A placement that tells its controller each side's end
+/// ([`Placement::tells`]) shares itself with the handles on its sides'
+/// ends under a document that takes no end, and under no lease: a pair of
+/// it shares its one placement. The outcome a handle reported is what the
+/// controller is told, once, and the stage hears what it hears of a host
+/// that reports nothing. The placement owes each end until its side ends,
+/// with an outcome or with none: a side dropped with nothing reported
+/// tells nothing, and is owed no more.
+#[cfg(feature = "follower")]
+#[tokio::test(start_paused = true)]
+async fn the_sides_of_a_placement_that_tells_report_and_owe_until_their_ends() {
+    use std::pin::pin;
+
+    use tokio::time::timeout;
+    use tokio_stream::StreamExt as _;
+
+    use crate::service::{
+        client::tests::{poll, Peer},
+        proto::gateway_frame::Frame,
+    };
+
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let rows = [Some(WorkerId(7)), Some(WorkerId(9))];
+    for leased in [true, false] {
+        let mut host = None;
+        without_an_end(|| host = Some(Host::of_pairs()));
+        let host = host.expect("a host whose stage takes no end");
+        let mut placement = if leased {
+            let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+            placed(host.engine, &host.workers, host.lists(&classes), false)
+        } else {
+            let [prefill, decode] = host.workers.each_ref().map(Arc::clone);
+            let mut alone = Placement::alone(prefill, "prefill");
+            alone.decode = Some(decode);
+            alone
+        };
+        assert_eq!(placement.owes_events(), leased);
+        placement.tells(&peer.link, host.engine, rows);
+        assert!(placement.owes_events(), "an end its controller is told");
+        let (mut prefill, decode) = placement.sides();
+        let mut decode = decode.expect("a pair's decode side");
+        // The pair's one placement, read here once both its sides are gone.
+        let pair = match &decode.kept {
+            Kept::Told(told) => match &told.lock().of {
+                Of::Shared(pair) => Arc::clone(pair),
+                Of::Whole(_) => panic!("a pair that tells shares its one placement"),
+            },
+            Kept::Own(_) => panic!("a side that tells shares it with its handles"),
+        };
+        host.words();
+        prefill.sent();
+        decode.sent();
+        let end = prefill.side_end();
+        end.reported(read(503, TransportClass::ServerError));
+        drop(prefill);
+        assert!(
+            poll(pin!(peer.reports.next())).is_pending(),
+            "a handle stands"
+        );
+        drop(end);
+        // A bounded wait: an end that is never told fails the case here.
+        let said = timeout(Duration::from_secs(5), peer.reports.next()).await;
+        let said = said.expect("the prefill's end is told in time");
+        let Some(Frame::Completed(first)) = said.and_then(|report| report.frame) else {
+            panic!("the prefill's end, told: leased {leased}");
+        };
+        assert_eq!((first.served, first.status), (7, 503));
+        assert!(owes(&decode), "the decode's end is owed");
+        drop(decode);
+        let none = poll(pin!(peer.reports.next())).is_pending();
+        assert!(none, "an end with no outcome tells nothing");
+        assert!(!pair.lock().placement.owes_events(), "every side ended");
+        let heard: &[(&'static str, Side)] = if leased {
+            &[("sent", P), ("sent", D)]
+        } else {
+            &[]
+        };
+        assert_eq!(host.words(), *heard);
+    }
+}
+
+/// The tokens a side's readers state through its handles ride the outcome
+/// the side ends with. Each call adds, so two readers' parts sum, and a
+/// part stated behind the report rides too. What a reporter wrote into its
+/// outcome itself is added to. Each sum saturates.
+#[test]
+fn the_tokens_a_sides_readers_state_ride_its_outcome() {
+    let host = Host::of_singles();
+    let good = Outcome::reported(200, TransportClass::Ok);
+
+    let mut side = host.single();
+    side.sent();
+    let (first, second) = (side.side_end(), side.side_end());
+    first.add_tokens(7, 5);
+    second.add_tokens(6, 4);
+    first.reported(good);
+    second.add_tokens(1, 1);
+    drop((side, first, second));
+    let heard = one_end(&host);
+    assert_eq!((heard.tokens_in, heard.tokens_out), (14, 10));
+    assert_eq!((heard.status, heard.class), (200, TransportClass::Ok));
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_tokens(7, 5);
+    end.reported(read(200, TransportClass::Ok));
+    drop((side, end));
+    let heard = one_end(&host);
+    let wrote = read(200, TransportClass::Ok);
+    let summed = (wrote.tokens_in + 7, wrote.tokens_out + 5);
+    assert_eq!((heard.tokens_in, heard.tokens_out), summed);
+
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_tokens(u32::MAX - 1, u32::MAX);
+    end.add_tokens(5, 5);
+    end.reported(good);
+    drop((side, end));
+    let heard = one_end(&host);
+    assert_eq!((heard.tokens_in, heard.tokens_out), (u32::MAX, u32::MAX));
+}
+
+/// A side that ends with no outcome states no tokens, whatever its readers
+/// stated: a client that left ends as class cancelled, with no measure.
+#[test]
+fn a_side_that_ends_with_no_outcome_states_no_tokens() {
+    let host = Host::of_singles();
+    let mut side = host.single();
+    side.sent();
+    let end = side.side_end();
+    end.add_tokens(7, 5);
+    drop((side, end));
+    let heard = one_end(&host);
+    assert_eq!((heard.class, heard.status), (TransportClass::Cancelled, 0));
+    assert_eq!((heard.tokens_in, heard.tokens_out), (0, 0));
+}
+
+/// Each side of a pair carries the tokens its own handle stated. A host
+/// states a pair's counts on its decode's end, and the prefill's end
+/// states none.
+#[test]
+fn each_side_of_a_pair_carries_the_tokens_its_own_handle_stated() {
+    let host = Host::of_pairs();
+    let good = Outcome::reported(200, TransportClass::Ok);
+    let (mut prefill, mut decode) = host.pair(false);
+    prefill.sent();
+    decode.sent();
+    let (of_prefill, of_decode) = (prefill.side_end(), decode.side_end());
+    drop((prefill, decode));
+    of_decode.add_tokens(7, 5);
+    of_decode.reported(good);
+    of_prefill.reported(good);
+    drop(of_decode);
+    drop(of_prefill);
+    let ends = host.ends();
+    let stated = ends
+        .iter()
+        .map(|end| (end.side, end.tokens_in, end.tokens_out));
+    assert_eq!(stated.collect::<Vec<_>>(), [(D, 7, 5), (P, 0, 0)]);
+}
+
+/// The readers of one request's answers each add their part through the
+/// end they share, ahead of their own end. The parts sum in the outcome the
+/// last reader's report ends the request with. A part stated behind the
+/// handle's taking is dropped.
+#[test]
+fn the_readers_of_a_shared_end_each_add_their_part() {
+    use smg_worker::identity::basic::WorkerLoadGuard;
+
+    use crate::tracking::{RequestEnd, SharedEnd};
+
+    let host = Host::of_singles();
+    let mut side = host.single();
+    side.sent();
+    let worker = Arc::clone(&host.workers[0]);
+    let guard = WorkerLoadGuard::with_key(worker, None).keeping(Box::new(side));
+    let shared = SharedEnd::among(RequestEnd::of(&guard));
+    let (first, second) = (shared.reader(), shared.reader());
+    first.add_tokens(6, 5);
+    assert!(
+        first.take(false).is_empty(),
+        "the good end is the last reader's"
+    );
+    second.add_tokens(7, 4);
+    let end = second.take(false);
+    assert!(!end.is_empty());
+    end.report(200, || true);
+    shared.add_tokens(9, 9);
+    drop((end, guard));
+    let heard = one_end(&host);
+    assert_eq!((heard.tokens_in, heard.tokens_out), (13, 9));
+    assert_eq!((heard.status, heard.class), (200, TransportClass::Ok));
 }

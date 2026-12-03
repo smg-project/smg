@@ -32,7 +32,7 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   `ChatCompletionStreamResponse.prompt_text` (an optional string each, absent unless set): a chat
   request asks for the prompt as rendered for the model, and the answer carries it. The gateway's
   gRPC path fills it for a request that sends the worker no media (not where media travels with
-  the prompt, and not for a model served through the Harmony pipeline), at the top level of a
+  the prompt), at the top level of a
   collected answer and on the first opening chunk of a stream.
   Breaking for a caller that writes one of the three types as a whole literal: the literal names
   the new field (a request literal that ends in `..Default::default()` does not).
@@ -124,15 +124,29 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   (`` missing field `content[1].image_url.url` ``, `` ..., in `content[1].image_url` ``) instead of
   the untagged read's generic words (`data did not match any variant of untagged enum
   MessageContent`), so `error.code` and `error.param` are the field's.
-- `ValidatedJson` refuses a body under a `Content-Encoding` the gateway does not decode (any but
-  `identity`, in whichever field of a repeated header or position of a comma-separated list it
-  stands) before it reads the body, as a `415` in the gateway's JSON error envelope (`error.code`
-  `json_parse_error`, the encoding named in the message, at most 64 characters of it, a longer
-  one cut and marked with `...`) with `Accept-Encoding: identity`; it parsed the compressed bytes
-  as JSON and refused them as a `400` with a syntax error. `undecodable_content_encoding`,
-  `content_encoding_message` and `with_accept_encoding_identity`, behind the `axum` feature, are
-  the header's reading, the message and the answer's header, shared with the gateway's
-  control-plane JSON extractor, which answers the same.
+- `ValidatedJson` reads a body under `Content-Encoding: gzip` (or `x-gzip`; `identity` beside it
+  is no coding): the body is decoded as it is read, the decoded bytes are held to the limit a
+  plain body is held to (a body that decodes past it is the `413` of a plain body over it), a body
+  of no byte is read as an empty body (the answer of an empty plain body), and a body of one byte
+  or more that is not a gzip stream is a `400` (`error.code` `json_parse_error`, the decoder's reason
+  in the message), as is a body of more than 64 gzip members (each costs a decoder however few
+  bytes it holds) and one that at any point of the read has decoded to more than 200 times the
+  wire read so far plus 1 MiB, a body within that as a whole too where its first reads decode
+  past it (the limit of the body, sized for bytes that are sent, does not bound what a small upload
+  decodes to). A body under any other coding, or under more than one (in whichever field of a
+  repeated header or position of a comma-separated list it stands), is refused before it is read,
+  as a `415` in the gateway's JSON error envelope (`error.code` `json_parse_error`, the first
+  coding that is neither `identity` nor `gzip` named in the message, at most 64 characters of it,
+  a longer one cut and marked with `...`; `gzip` named more than once is told that a body under
+  more than one `Content-Encoding` is not decoded) with `Accept-Encoding: identity`. It parsed the
+  compressed bytes as JSON and refused them as a `400` with a syntax error. `gunzipped`,
+  `broken_gzip_message`, `undecodable_content_encoding`, `content_encoding_message` and
+  `with_accept_encoding_identity`, behind the `axum` feature, are the decoded request (or the
+  message of its 415), the message of a broken stream, the header's reading, the message of a
+  named coding and the 415's header, shared with the gateway's control-plane JSON extractor,
+  which answers the same. `under_gzip_alone` is whether a request's body is one the extractor
+  decodes (`false` for `gzip` beside another coding or named more than once), for a caller that
+  passes a body on unread. The `axum` feature now depends on `flate2` and `http-body`.
 - Breaking: `ResponseFormat::JsonSchema` carries `Box<JsonSchemaFormat>` and
   `ResponseFormat::StructuralTag` carries `Box<serde_json::Map<String, Value>>`. A format had
   grown from 104 to 128 bytes when the schema kept its description and the structural tag
@@ -190,6 +204,13 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   was a string, an array, a number or a boolean. A member with an object, with `null` or with no
   `parameters` is accepted as before, and a self-hosted model's strict member is passed through as
   before.
+- A `root` message of a chat request keeps its `current_date` and `current_location`. The chat
+  templates that read a root message print one line for each behind its text; the crate dropped
+  both while reading the message, so the rendered prompt lost the two lines. A root without them
+  is written as before, a value that is no string is dropped as before, and roots merged into one
+  keep the first date and the first location a root names (an empty text names none). Breaking:
+  `ChatMessage::Root` gains the fields `current_date: Option<String>` and
+  `current_location: Option<String>`.
 - A tool the model calls by name is refused when that name is the empty string (`400`,
   `error.code` `empty_string`, in the public API's words: `Invalid 'tools[1].function.name': empty
   string. Expected a string with minimum length 1, but got an empty string instead.`). On Chat
@@ -231,9 +252,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   supported by this text-only backend`. The gateway's `400 unsupported_content_part` for a function
   output now names the part, as the same route's refusal of a message part does; the code and the
   status are unchanged.
-  The message reaches a client on both routes that read it: the chat-family Responses conversion
-  (`400 unsupported_content_part`) and the Harmony builder's tool message
-  (`400 harmony_build_failed`).
+  The message reaches a client on the route that reads it: the chat-family Responses conversion
+  (`400 unsupported_content_part`).
 - A Response linked to a conversation writes it as the public API does, `{"id": "conv_..."}`
   (`ResponseConversation`), where the crate wrote the bare id, and reads either shape: the crate
   refused a Response carrying the object with ``invalid type: map, expected a string``. The field

@@ -106,8 +106,12 @@ impl<K: Clone + Eq + Hash> Order<K> {
     /// workload leaves an entry behind per touch); an id the store does not
     /// hold is left alone.
     fn touch(&mut self, now: DateTime<Utc>, id: &K) {
-        if self.live.contains_key(id) {
-            self.push(now, id.clone());
+        // The sequence is rewritten in place: a push would copy the id a second time for a
+        // map that holds it already, and drop that copy again.
+        if let Some(sequence) = self.live.get_mut(id) {
+            self.next += 1;
+            *sequence = self.next;
+            self.queue.push_back((now, self.next, id.clone()));
             self.compact();
         }
     }
@@ -345,16 +349,24 @@ impl ConversationStorage for MemoryConversationStorage {
 /// SQL backends order by; they keep `added_at` at microsecond resolution).
 type LinkKey = (DateTime<Utc>, String);
 
+/// The links of one conversation. Both orders hold the same items and are kept under one
+/// key of the store, so a write that needs both looks its conversation up once.
+#[derive(Default)]
+struct ConversationLinks {
+    /// Sorted links: (added_at, item_id_str) -> ConversationItemId
+    by_key: BTreeMap<LinkKey, ConversationItemId>,
+    /// Reverse index: item_id_str -> (added_at, item_id_str)
+    by_item: HashMap<String, LinkKey>,
+}
+
 /// Internal store for conversation items, protected by a single lock to prevent
 /// lock ordering inversions between the maps.
 #[derive(Default)]
 struct ConversationItemInner {
-    /// All items indexed by ID
-    items: HashMap<ConversationItemId, ConversationItem>,
-    /// Per-conversation sorted links: (added_at, item_id_str) -> ConversationItemId
-    links: HashMap<ConversationId, BTreeMap<LinkKey, ConversationItemId>>,
-    /// Per-conversation reverse index: item_id_str -> (added_at, item_id_str)
-    rev_index: HashMap<ConversationId, HashMap<String, LinkKey>>,
+    /// All items indexed by ID; shared, so a read copies an item behind the lock
+    items: HashMap<ConversationItemId, Arc<ConversationItem>>,
+    /// Per-conversation links; a conversation without a link has no entry.
+    links: HashMap<ConversationId, ConversationLinks>,
     /// The conversations each item is linked into: an evicted item leaves all of them.
     item_conversations: HashMap<ConversationItemId, HashSet<ConversationId>>,
     /// The items in insertion order, for the bound.
@@ -377,12 +389,16 @@ impl ConversationItemInner {
             return;
         }
         let key: LinkKey = (added_at, item_id.0.clone());
-        let links = self.links.entry(conversation_id.clone()).or_default();
-        let rev = self.rev_index.entry(conversation_id.clone()).or_default();
-        if let Some(previous) = rev.insert(item_id.0.clone(), key.clone()) {
-            links.remove(&previous);
+        // Looked up first: an entry takes an owned key, a copy of the conversation id that is
+        // dropped again wherever the map holds the conversation (every link behind its first).
+        let links = match self.links.get_mut(conversation_id) {
+            Some(links) => links,
+            None => self.links.entry(conversation_id.clone()).or_default(),
+        };
+        if let Some(previous) = links.by_item.insert(item_id.0.clone(), key.clone()) {
+            links.by_key.remove(&previous);
         }
-        links.insert(key, item_id.clone());
+        links.by_key.insert(key, item_id.clone());
         self.item_conversations
             .entry(item_id.clone())
             .or_default()
@@ -392,16 +408,11 @@ impl ConversationItemInner {
     /// Removes the link of `item_id` in `conversation_id`; a conversation left
     /// without links drops its maps, an item linked nowhere its entry.
     fn unlink(&mut self, conversation_id: &ConversationId, item_id: &ConversationItemId) {
-        let key = self
-            .rev_index
-            .get_mut(conversation_id)
-            .and_then(|idx| idx.remove(&item_id.0));
-        if let Some(key) = key {
-            if let Some(links) = self.links.get_mut(conversation_id) {
-                links.remove(&key);
-                if links.is_empty() {
+        if let Some(links) = self.links.get_mut(conversation_id) {
+            if let Some(key) = links.by_item.remove(&item_id.0) {
+                links.by_key.remove(&key);
+                if links.by_key.is_empty() {
                     self.links.remove(conversation_id);
-                    self.rev_index.remove(conversation_id);
                 }
             }
         }
@@ -418,16 +429,11 @@ impl ConversationItemInner {
         let existed = self.items.remove(item_id).is_some();
         if let Some(conversations) = self.item_conversations.remove(item_id) {
             for conversation_id in conversations {
-                let key = self
-                    .rev_index
-                    .get_mut(&conversation_id)
-                    .and_then(|idx| idx.remove(&item_id.0));
-                if let Some(key) = key {
-                    if let Some(links) = self.links.get_mut(&conversation_id) {
-                        links.remove(&key);
-                        if links.is_empty() {
+                if let Some(links) = self.links.get_mut(&conversation_id) {
+                    if let Some(key) = links.by_item.remove(&item_id.0) {
+                        links.by_key.remove(&key);
+                        if links.by_key.is_empty() {
                             self.links.remove(&conversation_id);
-                            self.rev_index.remove(&conversation_id);
                         }
                     }
                 }
@@ -505,7 +511,7 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             .clone()
             .unwrap_or_else(|| make_item_id(&new_item.item_type));
         let created_at = Utc::now();
-        let item = ConversationItem {
+        let item = Arc::new(ConversationItem {
             id: id.clone(),
             response_id: new_item.response_id,
             item_type: new_item.item_type,
@@ -514,17 +520,26 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             status: new_item.status,
             created_at,
             tenant: new_item.tenant,
+        });
+        // The lock covers the lookup, the insert with the eviction pass of the
+        // bounds, and one reference count: the copy the caller gets is made
+        // behind it.
+        let stored = {
+            let mut store = self.inner.write();
+            // An id already stored answers its item, untouched (the contract of
+            // [`ConversationItemStorage::create_item`]); a replace rewrote it.
+            if let Some(stored) = store.items.get(&id) {
+                Arc::clone(stored)
+            } else {
+                store.items.insert(id.clone(), Arc::clone(&item));
+                store.order.push(created_at, id);
+                store.evict(&self.bounds, created_at);
+                item
+            }
         };
-        let mut store = self.inner.write();
-        // An id already stored answers its item, untouched (the contract of
-        // [`ConversationItemStorage::create_item`]); a replace rewrote it.
-        if let Some(stored) = store.items.get(&id) {
-            return Ok(stored.clone());
-        }
-        store.items.insert(id.clone(), item.clone());
-        store.order.push(created_at, id);
-        store.evict(&self.bounds, created_at);
-        Ok(item)
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        Ok(Arc::unwrap_or_clone(stored))
     }
 
     async fn link_item(
@@ -554,29 +569,35 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
         conversation_id: &ConversationId,
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>> {
+        // A count of 0 lists no item. The walk below tests the count behind each
+        // push, so it would never end on a count of 0 and would list every item.
+        if params.limit == 0 {
+            return Ok(Vec::new());
+        }
+
         let store = self.inner.read();
-        let Some(map) = store.links.get(conversation_id) else {
+        let Some(links) = store.links.get(conversation_id) else {
             return Ok(Vec::new());
         };
+        let map = &links.by_key;
 
         let after_key: Option<LinkKey> = if let Some(after_id) = &params.after {
-            store
-                .rev_index
-                .get(conversation_id)
-                .and_then(|idx| idx.get(after_id).cloned())
+            links.by_item.get(after_id).cloned()
         } else {
             None
         };
 
         let take = params.limit;
-        let mut results: Vec<ConversationItem> = Vec::new();
+        // The lock covers the walk and one reference count an item: the copies
+        // the caller gets are made behind it, so a write does not wait for them.
+        let mut shared: Vec<Arc<ConversationItem>> = Vec::with_capacity(take.min(map.len()));
 
         use std::ops::Bound::{Excluded, Unbounded};
 
         let mut push_item = |key: &ConversationItemId| -> bool {
             if let Some(it) = store.items.get(key) {
-                results.push(it.clone());
-                if results.len() == take {
+                shared.push(Arc::clone(it));
+                if shared.len() == take {
                     return true;
                 }
             }
@@ -614,14 +635,20 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
             }
         }
 
-        Ok(results)
+        drop(store);
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        Ok(shared.into_iter().map(Arc::unwrap_or_clone).collect())
     }
 
     async fn get_item(
         &self,
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<Option<ConversationItem>> {
-        Ok(self.inner.read().items.get(item_id).cloned())
+        let shared = self.inner.read().items.get(item_id).cloned();
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.inner.try_write().is_some())));
+        Ok(shared.map(Arc::unwrap_or_clone))
     }
 
     async fn is_item_linked(
@@ -631,9 +658,9 @@ impl ConversationItemStorage for MemoryConversationItemStorage {
     ) -> ConversationItemResult<bool> {
         let store = self.inner.read();
         Ok(store
-            .rev_index
+            .links
             .get(conversation_id)
-            .is_some_and(|idx| idx.contains_key(&item_id.0)))
+            .is_some_and(|links| links.by_item.contains_key(&item_id.0)))
     }
 
     async fn delete_item(
@@ -660,7 +687,8 @@ struct InnerStore {
     /// All stored responses indexed by ID, shared with the chains handed out:
     /// a reader of a chain of ten takes ten references, not ten copies.
     responses: HashMap<ResponseId, Arc<StoredResponse>>,
-    /// Index of response IDs by safety identifier
+    /// Index of response IDs by safety identifier: an id stands once in the
+    /// list of the identifier its record carries, and in no other list.
     identifier_index: HashMap<String, Vec<ResponseId>>,
     /// The responses in insertion order (a record replaced under its id keeps
     /// its place), for the bound.
@@ -688,30 +716,93 @@ impl InnerStore {
             return false;
         };
         self.order.forget(response_id);
-        if let Some(ref safety_identifier) = response.safety_identifier {
-            if let Some(user_responses) = self.identifier_index.get_mut(safety_identifier) {
-                user_responses.retain(|id| id != response_id);
-                if user_responses.is_empty() {
-                    self.identifier_index.remove(safety_identifier);
-                }
-            }
+        self.unlink_one(&response, false);
+        true
+    }
+
+    /// Takes one record that left the store, dropped or replaced, out of the
+    /// list of its safety identifier, a list left empty with it, and answers
+    /// whether it is out. With `short_only` a list above `SHORT_LIST` ids is
+    /// left as it stands, for `unlink` to walk once for all of its dropped
+    /// records.
+    fn unlink_one(&mut self, response: &StoredResponse, short_only: bool) -> bool {
+        let Some(identifier) = &response.safety_identifier else {
+            return true;
+        };
+        let Some(listed) = self.identifier_index.get_mut(identifier) else {
+            return true;
+        };
+        if short_only && listed.len() > SHORT_LIST {
+            return false;
+        }
+        listed.retain(|id| {
+            #[cfg(test)]
+            count_listed_id_read();
+            *id != response.id
+        });
+        if listed.is_empty() {
+            self.identifier_index.remove(identifier);
         }
         true
+    }
+
+    /// Takes `gone`, records dropped from the store, out of the lists of their
+    /// safety identifiers, a list left empty with them. Each list is walked
+    /// once, whatever the count of its records in `gone`.
+    fn unlink(&mut self, gone: &[Arc<StoredResponse>]) {
+        let mut by_identifier: HashMap<&str, HashSet<&ResponseId>> = HashMap::new();
+        for response in gone {
+            if let Some(identifier) = &response.safety_identifier {
+                by_identifier
+                    .entry(identifier.as_str())
+                    .or_default()
+                    .insert(&response.id);
+            }
+        }
+        for (identifier, ids) in by_identifier {
+            self.unlink_where(identifier, |id| ids.contains(id));
+        }
+    }
+
+    /// Drops the ids `went` names from the list of `identifier`, and the list
+    /// where that leaves it empty.
+    fn unlink_where(&mut self, identifier: &str, went: impl Fn(&ResponseId) -> bool) {
+        if let Some(listed) = self.identifier_index.get_mut(identifier) {
+            listed.retain(|id| {
+                #[cfg(test)]
+                count_listed_id_read();
+                !went(id)
+            });
+            if listed.is_empty() {
+                self.identifier_index.remove(identifier);
+            }
+        }
     }
 
     fn evict(&mut self, bounds: &Bounds, now: DateTime<Utc>) -> usize {
         let len = self.responses.len();
         let mut order = std::mem::take(&mut self.order);
+        // The first record a pass drops leaves the list of its identifier at
+        // once (a write over the count bound drops one), and so does every
+        // record of a short list; the others leave together behind the pass,
+        // one walk a list.
+        let mut first = true;
+        let mut later: Vec<Arc<StoredResponse>> = Vec::new();
         let evicted = order.evict(bounds, now, len, |id, why| {
             if why == Why::Over && self.running(id) {
                 Fate::Stays
-            } else if self.remove(id) {
+            } else if let Some(response) = self.responses.remove(id) {
+                if !self.unlink_one(&response, !first) {
+                    later.push(response);
+                }
+                first = false;
                 Fate::Removed
             } else {
                 Fate::Absent
             }
         });
         self.order = order;
+        self.unlink(&later);
         if evicted > 0 {
             tracing::debug!(
                 evicted,
@@ -721,6 +812,39 @@ impl InnerStore {
         }
         evicted
     }
+}
+
+/// A safety identifier list of at most this many ids is walked for each of
+/// its dropped records at once: that costs less than gathering them. A longer
+/// list is walked once for all the records a pass drops from it.
+const SHORT_LIST: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// The ids of safety identifier lists this thread read to take dropped
+    /// records out of them: the work a unit test counts, with the harness
+    /// running each test on a thread of its own.
+    static LISTED_IDS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one listed id read on this thread.
+#[cfg(test)]
+fn count_listed_id_read() {
+    LISTED_IDS_READ.with(|count| count.set(count.get() + 1));
+}
+
+/// The listed ids this thread read so far.
+#[cfg(test)]
+fn listed_ids_read() -> u64 {
+    LISTED_IDS_READ.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether a store's write lock was free when this thread last copied a
+    /// record or an item it looked up: what a unit test reads of the lock a
+    /// lookup holds.
+    static LOCK_FREE_AT_COPY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// In-memory implementation of response storage; bounded by the response
@@ -761,8 +885,14 @@ impl MemoryResponseStorage {
     /// `store_response`.
     pub fn replace_response(&self, response: StoredResponse) -> ResponseId {
         let now = Utc::now();
+        // Built before the lock: the shared record, the id the caller gets and the
+        // ids the store files the record under are no work of the store, so no
+        // writer or reader waits for them.
+        let response_id = response.id.clone();
+        let ids = [response.id.clone(), response.id.clone()];
+        let stored = Arc::new(response);
         let mut store = self.store.write();
-        let response_id = store.insert(response, now).id.clone();
+        store.insert_with_ids(stored, ids, now);
         store.evict(&self.bounds, now);
         response_id
     }
@@ -781,7 +911,7 @@ impl MemoryResponseStorage {
         if !store.holds(held) {
             return false;
         }
-        store.insert(response, now);
+        store.insert(Arc::new(response), now);
         store.evict(&self.bounds, now);
         true
     }
@@ -824,7 +954,7 @@ impl MemoryResponseStorage {
         if store.responses.contains_key(&response.id) {
             return Err(Box::new(response));
         }
-        let stored = store.insert(response, now);
+        let stored = store.insert(Arc::new(response), now);
         store.evict(&self.bounds, now);
         Ok(stored)
     }
@@ -870,27 +1000,46 @@ impl InnerStore {
             .is_some_and(|stored| Arc::ptr_eq(stored, held))
     }
 
-    /// Puts `response` under its id (the index keeps one entry per id); a
-    /// new id joins the order at `now`, a replaced record keeps its place.
-    /// Answers the record as stored.
-    fn insert(&mut self, response: StoredResponse, now: DateTime<Utc>) -> Arc<StoredResponse> {
-        let response_id = response.id.clone();
-        if let Some(ref safety_identifier) = response.safety_identifier {
-            let ids = self
-                .identifier_index
-                .entry(safety_identifier.clone())
-                .or_default();
-            if !ids.contains(&response_id) {
-                ids.push(response_id.clone());
+    /// Puts the record `stored` under its id (the index keeps one entry per
+    /// id); a new id joins the order at `now`, a replaced record keeps its
+    /// place. Answers the record as stored. It takes the shared record, so a
+    /// caller that always writes builds it before it takes the lock.
+    fn insert(&mut self, stored: Arc<StoredResponse>, now: DateTime<Utc>) -> Arc<StoredResponse> {
+        let ids = [stored.id.clone(), stored.id.clone()];
+        self.insert_with_ids(stored, ids, now)
+    }
+
+    /// [`Self::insert`] with the two copies of the record's id it files the
+    /// record under, the key of the index and the entry of the order, so that
+    /// a caller that always writes copies them before it takes the lock.
+    fn insert_with_ids(
+        &mut self,
+        stored: Arc<StoredResponse>,
+        [key, entry]: [ResponseId; 2],
+        now: DateTime<Utc>,
+    ) -> Arc<StoredResponse> {
+        let replaced = self.responses.insert(key, stored.clone());
+        // A record stored again with its identifier is listed already. One
+        // stored again with another identifier, or with none, leaves the list
+        // of the identifier it had (one walk of that list), and every drop
+        // takes an id out of the list of its record's identifier: so a new
+        // id stands in no list, and an id joins a list without a walk of it.
+        let same_identifier = replaced
+            .as_ref()
+            .is_some_and(|old| old.safety_identifier == stored.safety_identifier);
+        if !same_identifier {
+            if let Some(old) = &replaced {
+                self.unlink_one(old, false);
+            }
+            if let Some(safety_identifier) = &stored.safety_identifier {
+                self.identifier_index
+                    .entry(safety_identifier.clone())
+                    .or_default()
+                    .push(entry.clone());
             }
         }
-        let stored = Arc::new(response);
-        if self
-            .responses
-            .insert(response_id.clone(), stored.clone())
-            .is_none()
-        {
-            self.order.push(now, response_id);
+        if replaced.is_none() {
+            self.order.push(now, entry);
         }
         tracing::debug!(
             memory_store_size = self.responses.len(),
@@ -925,7 +1074,7 @@ impl ResponseStorage for MemoryResponseStorage {
             ))),
             Some(_) => {
                 let now = Utc::now();
-                store.insert(response, now);
+                store.insert(Arc::new(response), now);
                 store.evict(&self.bounds, now);
                 Ok(ConditionalStore::Stored)
             }
@@ -947,7 +1096,9 @@ impl ResponseStorage for MemoryResponseStorage {
             ))),
             Some(current) => {
                 // In place unless a chain handed out earlier still reads the
-                // record, which then keeps the object it was given.
+                // record, or a lookup is copying it behind the lock: the record
+                // is then copied here, and that reader keeps the object it was
+                // given.
                 Arc::make_mut(current).raw_response = raw_response;
                 Ok(ConditionalStore::Stored)
             }
@@ -958,11 +1109,13 @@ impl ResponseStorage for MemoryResponseStorage {
         &self,
         response_id: &ResponseId,
     ) -> ResponseResult<Option<StoredResponse>> {
-        let store = self.store.read();
-        let result = store
-            .responses
-            .get(response_id)
-            .map(|response| StoredResponse::clone(response));
+        // The lock covers the lookup and one reference count: the copy of the
+        // record, its input and its response object whole, runs behind it, so
+        // a store does not wait for the copies in flight.
+        let shared = self.store.read().responses.get(response_id).cloned();
+        #[cfg(test)]
+        LOCK_FREE_AT_COPY.with(|free| free.set(Some(self.store.try_write().is_some())));
+        let result = shared.map(Arc::unwrap_or_clone);
         tracing::debug!(response_id = %response_id.0, found = result.is_some(), "Memory response lookup");
         Ok(result)
     }
@@ -982,8 +1135,9 @@ impl ResponseStorage for MemoryResponseStorage {
 
         // Single lock acquisition: walk the chain and collect responses atomically
         // to prevent concurrent writers from causing silent data loss between reads.
+        // Each hop reads the next id in the record the lock holds: no id is copied.
         let store = self.store.read();
-        let mut current_id = Some(response_id.clone());
+        let mut current_id = Some(response_id);
         let mut depth = 0;
 
         while let Some(id) = current_id {
@@ -991,14 +1145,8 @@ impl ResponseStorage for MemoryResponseStorage {
                 break;
             }
 
-            if let Some(response) = store.responses.get(&id) {
-                #[expect(
-                    clippy::assigning_clones,
-                    reason = "false positive: while-let moves out of current_id, making clone_from invalid"
-                )]
-                {
-                    current_id = response.previous_response_id.clone();
-                }
+            if let Some(response) = store.responses.get(id) {
+                current_id = response.previous_response_id.as_ref();
                 chain.add_shared(Arc::clone(response));
                 depth += 1;
             } else {
@@ -1093,11 +1241,19 @@ impl ResponseStorage for MemoryResponseStorage {
             .filter(|(_, response)| unstored_terminal_before(response, cutoff))
             .map(|(id, _)| id.clone())
             .collect();
-        // Through the one remover: the order forgets the id and an emptied
-        // identifier index entry goes with the record.
+        // As the one remover does for each: the order forgets the id and an
+        // emptied identifier index entry goes with the record; the list of an
+        // identifier is walked once for all of its records that go.
+        let mut later: Vec<Arc<StoredResponse>> = Vec::new();
         for id in &expired {
-            store.remove(id);
+            if let Some(response) = store.responses.remove(id) {
+                store.order.forget(id);
+                if !store.unlink_one(&response, true) {
+                    later.push(response);
+                }
+            }
         }
+        store.unlink(&later);
         Ok(expired.len())
     }
 
@@ -1146,1676 +1302,5 @@ pub(super) struct MemoryStoreStats {
 }
 
 #[cfg(test)]
-mod tests {
-    use chrono::{TimeZone, Utc};
-    use serde_json::json;
-
-    use super::*;
-
-    // ========================================================================
-    // ConversationItem Tests
-    // ========================================================================
-
-    fn make_item(
-        item_type: &str,
-        role: Option<&str>,
-        content: serde_json::Value,
-    ) -> NewConversationItem {
-        NewConversationItem {
-            id: None,
-            response_id: None,
-            item_type: item_type.to_string(),
-            role: role.map(|r| r.to_string()),
-            content,
-            status: Some("completed".to_string()),
-            tenant: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn links_a_microsecond_apart_within_one_second_list_in_added_at_order() {
-        let store = MemoryConversationItemStorage::new();
-        let conv: ConversationId = "conv_same_second".into();
-
-        // Ids in the reverse of the link order: a store that keys its links by whole seconds
-        // ties the three and lists them by id, backwards.
-        let mut ids = Vec::new();
-        for id in ["msg_z", "msg_m", "msg_a"] {
-            let mut item = make_item("message", Some("user"), json!([]));
-            item.id = Some(ConversationItemId::from(id));
-            ids.push(store.create_item(item).await.unwrap().id);
-        }
-        let base = Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
-        for (i, id) in ids.iter().enumerate() {
-            let added_at = base + TimeDelta::microseconds(i as i64);
-            store.link_item(&conv, id, added_at).await.unwrap();
-        }
-
-        let list = |order: SortOrder, after: Option<&str>| {
-            let store = store.clone();
-            let conv = conv.clone();
-            let params = ListParams {
-                limit: 10,
-                order,
-                after: after.map(String::from),
-            };
-            async move {
-                store
-                    .list_items(&conv, params)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .map(|item| item.id.0)
-                    .collect::<Vec<_>>()
-            }
-        };
-
-        assert_eq!(
-            list(SortOrder::Asc, None).await,
-            ["msg_z", "msg_m", "msg_a"]
-        );
-        assert_eq!(
-            list(SortOrder::Desc, None).await,
-            ["msg_a", "msg_m", "msg_z"]
-        );
-        assert_eq!(
-            list(SortOrder::Asc, Some("msg_z")).await,
-            ["msg_m", "msg_a"]
-        );
-        assert_eq!(
-            list(SortOrder::Desc, Some("msg_a")).await,
-            ["msg_m", "msg_z"]
-        );
-    }
-
-    #[tokio::test]
-    async fn test_list_ordering_and_cursors() {
-        let store = MemoryConversationItemStorage::new();
-        let conv: ConversationId = "conv_test".into();
-
-        // Create 3 items and link them at controlled timestamps
-        let i1 = store
-            .create_item(make_item("message", Some("user"), json!([])))
-            .await
-            .unwrap();
-        let i2 = store
-            .create_item(make_item("message", Some("assistant"), json!([])))
-            .await
-            .unwrap();
-        let i3 = store
-            .create_item(make_item("reasoning", None, json!([])))
-            .await
-            .unwrap();
-
-        let t1 = Utc.timestamp_opt(1_700_000_001, 0).single().unwrap();
-        let t2 = Utc.timestamp_opt(1_700_000_002, 0).single().unwrap();
-        let t3 = Utc.timestamp_opt(1_700_000_003, 0).single().unwrap();
-
-        store.link_item(&conv, &i1.id, t1).await.unwrap();
-        store.link_item(&conv, &i2.id, t2).await.unwrap();
-        store.link_item(&conv, &i3.id, t3).await.unwrap();
-
-        // Desc order, no cursor
-        let desc = store
-            .list_items(
-                &conv,
-                ListParams {
-                    limit: 2,
-                    order: SortOrder::Desc,
-                    after: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(desc.len() >= 2);
-        assert_eq!(desc[0].id, i3.id);
-        assert_eq!(desc[1].id, i2.id);
-
-        // Desc with cursor = i2 -> expect i1 next
-        let desc_after = store
-            .list_items(
-                &conv,
-                ListParams {
-                    limit: 2,
-                    order: SortOrder::Desc,
-                    after: Some(i2.id.0.clone()),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(!desc_after.is_empty());
-        assert_eq!(desc_after[0].id, i1.id);
-
-        // Asc order, no cursor
-        let asc = store
-            .list_items(
-                &conv,
-                ListParams {
-                    limit: 2,
-                    order: SortOrder::Asc,
-                    after: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert!(asc.len() >= 2);
-        assert_eq!(asc[0].id, i1.id);
-        assert_eq!(asc[1].id, i2.id);
-
-        // Asc with cursor = i2 -> expect i3 next
-        let asc_after = store
-            .list_items(
-                &conv,
-                ListParams {
-                    limit: 2,
-                    order: SortOrder::Asc,
-                    after: Some(i2.id.0.clone()),
-                },
-            )
-            .await
-            .unwrap();
-        assert!(!asc_after.is_empty());
-        assert_eq!(asc_after[0].id, i3.id);
-    }
-
-    /// A conversation longer than a listing's limit: under `Desc` the listing
-    /// is the newest items, newest first (the window a request replays, put
-    /// back in stored order by its loader); under `Asc` the oldest, oldest
-    /// first (the public listing's default page). The same limit, the two
-    /// ends of the conversation.
-    #[tokio::test]
-    async fn a_conversation_longer_than_the_listing_lists_its_newest_items_under_desc_and_its_oldest_under_asc(
-    ) {
-        let store = MemoryConversationItemStorage::new();
-        let conv: ConversationId = "conv_long".into();
-        let mut stamps = AddedAtSequence::new();
-        let mut ids = Vec::new();
-        for _ in 0..150 {
-            let item = store
-                .create_item(make_item("message", Some("user"), json!([])))
-                .await
-                .unwrap();
-            store
-                .link_item(&conv, &item.id, stamps.next_added_at())
-                .await
-                .unwrap();
-            ids.push(item.id);
-        }
-        let list = |order: SortOrder| {
-            let store = store.clone();
-            let conv = conv.clone();
-            async move {
-                store
-                    .list_items(
-                        &conv,
-                        ListParams {
-                            limit: 101,
-                            order,
-                            after: None,
-                        },
-                    )
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .map(|item| item.id)
-                    .collect::<Vec<_>>()
-            }
-        };
-
-        let newest_first: Vec<ConversationItemId> = ids[49..].iter().rev().cloned().collect();
-        assert_eq!(list(SortOrder::Desc).await, newest_first);
-        assert_eq!(list(SortOrder::Asc).await, ids[..101].to_vec());
-    }
-
-    // ========================================================================
-    // Response Tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn unstored_terminal_records_past_the_cutoff_are_deleted_and_the_rest_kept() {
-        let store = MemoryResponseStorage::new();
-        let cutoff = Utc::now();
-        let past = cutoff.timestamp() - 60;
-        let later = cutoff.timestamp() + 60;
-        for (id, raw) in [
-            (
-                "resp_old_unstored",
-                json!({"status": "completed", "store": false, "completed_at": past}),
-            ),
-            (
-                "resp_fresh_unstored",
-                json!({"status": "failed", "store": false, "completed_at": later}),
-            ),
-            (
-                "resp_old_stored",
-                json!({"status": "completed", "store": true, "completed_at": past}),
-            ),
-            (
-                "resp_running_unstored",
-                json!({"status": "in_progress", "store": false}),
-            ),
-        ] {
-            let mut response = StoredResponse::new(None);
-            response.id = ResponseId::from(id);
-            response.safety_identifier = Some("user-1".to_string());
-            response.raw_response = raw;
-            store.store_response(response).await.unwrap();
-        }
-
-        assert_eq!(store.delete_unstored_older_than(cutoff).await.unwrap(), 1);
-
-        assert!(store
-            .get_response(&ResponseId::from("resp_old_unstored"))
-            .await
-            .unwrap()
-            .is_none());
-        for kept in [
-            "resp_fresh_unstored",
-            "resp_old_stored",
-            "resp_running_unstored",
-        ] {
-            assert!(
-                store
-                    .get_response(&ResponseId::from(kept))
-                    .await
-                    .unwrap()
-                    .is_some(),
-                "{kept}"
-            );
-        }
-        // The identifier index lost the one entry with the record.
-        let listed = store
-            .list_identifier_responses("user-1", None, None)
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 3);
-        // A second pass finds nothing left to do.
-        assert_eq!(store.delete_unstored_older_than(cutoff).await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_store_with_custom_id() {
-        let store = MemoryResponseStorage::new();
-        let mut response = StoredResponse::new(None);
-        response.id = ResponseId::from("resp_custom");
-        response.input = json!("Input");
-        response.raw_response = json!({"output": "Output"});
-        store.store_response(response.clone()).await.unwrap();
-        let retrieved = store
-            .get_response(&ResponseId::from("resp_custom"))
-            .await
-            .unwrap();
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().raw_response["output"], json!("Output"));
-    }
-
-    /// A record the count bound dropped, whose id another record took
-    /// since, is not written over and not removed by the writer that held
-    /// it: the held writes answer false and the newer record stays.
-    #[tokio::test]
-    async fn a_held_write_leaves_a_place_taken_again() {
-        let store = MemoryResponseStorage::with_config(&MemoryConfig {
-            max_responses: 1,
-            ..MemoryConfig::default()
-        });
-        let mut first = StoredResponse::new(None);
-        first.id = ResponseId::from("resp_held");
-        first.raw_response = json!({"output": "first"});
-        let held = store.store_response_if_absent(first).expect("an absent id");
-        let mut other = StoredResponse::new(None);
-        other.id = ResponseId::from("resp_other");
-        assert!(store.store_response_if_absent(other).is_ok());
-        let mut taker = StoredResponse::new(None);
-        taker.id = ResponseId::from("resp_held");
-        taker.raw_response = json!({"output": "taker"});
-        let taker = store
-            .store_response_if_absent(taker)
-            .expect("the bound dropped the held record, its id is free");
-        let mut late = StoredResponse::new(None);
-        late.id = ResponseId::from("resp_held");
-        late.raw_response = json!({"output": "late"});
-        assert!(!store.replace_response_if_held(&held, late));
-        assert!(!store.remove_response_if_held(&held));
-        let kept = store
-            .get_response(&ResponseId::from("resp_held"))
-            .await
-            .unwrap()
-            .expect("the taker's record");
-        assert_eq!(kept.raw_response["output"], json!("taker"));
-        let mut final_ = StoredResponse::new(None);
-        final_.id = ResponseId::from("resp_held");
-        final_.raw_response = json!({"output": "final"});
-        assert!(store.replace_response_if_held(&taker, final_));
-        let written = store
-            .get_response(&ResponseId::from("resp_held"))
-            .await
-            .unwrap()
-            .expect("the final record");
-        assert_eq!(written.raw_response["output"], json!("final"));
-        assert!(
-            !store.remove_response_if_held(&taker),
-            "the final record is a new record under the id, not the taker's"
-        );
-    }
-
-    /// A write under a taken id is refused, the record handed back, and the
-    /// first record stays.
-    #[tokio::test]
-    async fn a_write_under_a_taken_id_leaves_the_first_record() {
-        let store = MemoryResponseStorage::new();
-        let mut first = StoredResponse::new(None);
-        first.id = ResponseId::from("resp_taken");
-        first.raw_response = json!({"output": "first"});
-        assert!(store.store_response_if_absent(first).is_ok());
-        let mut second = StoredResponse::new(None);
-        second.id = ResponseId::from("resp_taken");
-        second.raw_response = json!({"output": "second"});
-        let refused = store
-            .store_response_if_absent(second)
-            .expect_err("the id is taken");
-        assert_eq!(refused.raw_response["output"], json!("second"));
-        let kept = store
-            .get_response(&ResponseId::from("resp_taken"))
-            .await
-            .unwrap()
-            .expect("the first record");
-        assert_eq!(kept.raw_response["output"], json!("first"));
-        assert_eq!(store.stats().response_count, 1);
-    }
-
-    /// A write through the conditional store drops what is over the count
-    /// bound, like any write.
-    #[tokio::test]
-    async fn a_store_if_absent_write_keeps_the_count_bound() {
-        let store = MemoryResponseStorage::with_config(&MemoryConfig {
-            max_responses: 2,
-            ..MemoryConfig::default()
-        });
-        for i in 1..=3 {
-            let mut response = StoredResponse::new(None);
-            response.id = ResponseId::from(format!("resp_{i}"));
-            assert!(store.store_response_if_absent(response).is_ok());
-        }
-        assert_eq!(store.stats().response_count, 2);
-        assert!(
-            store
-                .get_response(&ResponseId::from("resp_1"))
-                .await
-                .unwrap()
-                .is_none(),
-            "the first record went"
-        );
-    }
-
-    /// A record past the retention does not block a write under its id:
-    /// the eviction runs before the presence check.
-    #[tokio::test]
-    async fn an_expired_record_does_not_block_a_write_under_its_id() {
-        let store = MemoryResponseStorage::with_config(&MemoryConfig {
-            retention_secs: Some(60),
-            ..MemoryConfig::default()
-        });
-        let written = Utc::now();
-        let mut aged = StoredResponse::new(None);
-        aged.id = ResponseId::from("resp_aged");
-        aged.raw_response = json!({"output": "old"});
-        assert!(store.store_response_if_absent_at(aged, written).is_ok());
-        let mut fresh = StoredResponse::new(None);
-        fresh.id = ResponseId::from("resp_aged");
-        fresh.raw_response = json!({"output": "new"});
-        assert!(store
-            .store_response_if_absent_at(fresh, written + TimeDelta::seconds(61))
-            .is_ok());
-        let kept = store
-            .get_response(&ResponseId::from("resp_aged"))
-            .await
-            .unwrap()
-            .expect("the new record");
-        assert_eq!(kept.raw_response["output"], json!("new"));
-        assert_eq!(store.stats().response_count, 1);
-    }
-
-    #[tokio::test]
-    async fn storing_under_an_existing_id_replaces_the_record_and_keeps_one_index_entry() {
-        let store = MemoryResponseStorage::new();
-        let mut queued = StoredResponse::new(None);
-        queued.id = ResponseId::from("resp_bg");
-        queued.safety_identifier = Some("user-1".to_string());
-        queued.raw_response = json!({"id": "resp_bg", "status": "queued", "output": []});
-        store.store_response(queued.clone()).await.unwrap();
-
-        let mut done = queued;
-        done.raw_response =
-            json!({"id": "resp_bg", "status": "completed", "output": [{"id": "msg_1"}]});
-        store.store_response(done).await.unwrap();
-
-        let stored = store
-            .get_response(&ResponseId::from("resp_bg"))
-            .await
-            .unwrap()
-            .expect("the record stays under its id");
-        assert_eq!(stored.raw_response["status"], "completed");
-        let listed = store
-            .list_identifier_responses("user-1", None, None)
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 1, "one record, one index entry");
-        assert_eq!(store.stats().response_count, 1);
-    }
-
-    #[tokio::test]
-    async fn a_conditional_store_replaces_an_open_record_and_refuses_a_closed_or_missing_one() {
-        let store = MemoryResponseStorage::new();
-        let record = |status: &str| {
-            let mut response = StoredResponse::new(None);
-            response.id = ResponseId::from("resp_1");
-            response.safety_identifier = Some("user-1".to_string());
-            response.raw_response = json!({"id": "resp_1", "background": true, "status": status});
-            response
-        };
-        assert!(matches!(
-            store
-                .store_response_if_open(record("in_progress"))
-                .await
-                .unwrap(),
-            ConditionalStore::Missing
-        ));
-        assert!(store
-            .get_response(&ResponseId::from("resp_1"))
-            .await
-            .unwrap()
-            .is_none());
-
-        store.store_response(record("queued")).await.unwrap();
-        assert!(matches!(
-            store
-                .store_response_if_open(record("in_progress"))
-                .await
-                .unwrap(),
-            ConditionalStore::Stored
-        ));
-        let stored = store
-            .get_response(&ResponseId::from("resp_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.raw_response["status"], "in_progress");
-        assert!(matches!(
-            store
-                .store_response_if_open(record("cancelled"))
-                .await
-                .unwrap(),
-            ConditionalStore::Stored
-        ));
-
-        // Closed: the write is refused and the record handed back as it is.
-        let ConditionalStore::Closed(current) = store
-            .store_response_if_open(record("completed"))
-            .await
-            .unwrap()
-        else {
-            panic!("a cancelled record is closed");
-        };
-        assert_eq!(current.raw_response["status"], "cancelled");
-        let stored = store
-            .get_response(&ResponseId::from("resp_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.raw_response["status"], "cancelled");
-        assert_eq!(store.stats().response_count, 1);
-        assert_eq!(
-            store
-                .list_identifier_responses("user-1", None, None)
-                .await
-                .unwrap()
-                .len(),
-            1,
-            "one record, one index entry"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_transition_moves_the_stored_object_and_keeps_the_rest_of_the_record() {
-        let store = MemoryResponseStorage::new();
-        let mut response = StoredResponse::new(None);
-        response.id = ResponseId::from("resp_1");
-        response.safety_identifier = Some("user-1".to_string());
-        response.model = Some("m".to_string());
-        response.raw_response = json!({"id": "resp_1", "background": true, "status": "queued"});
-        assert!(matches!(
-            store
-                .update_response_object_if_open(
-                    &ResponseId::from("resp_1"),
-                    json!({"id": "resp_1", "status": "in_progress"})
-                )
-                .await
-                .unwrap(),
-            ConditionalStore::Missing
-        ));
-        store.store_response(response).await.unwrap();
-        assert!(matches!(
-            store
-                .update_response_object_if_open(
-                    &ResponseId::from("resp_1"),
-                    json!({"id": "resp_1", "background": true, "status": "cancelled"})
-                )
-                .await
-                .unwrap(),
-            ConditionalStore::Stored
-        ));
-        let stored = store
-            .get_response(&ResponseId::from("resp_1"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.raw_response["status"], "cancelled");
-        assert_eq!(stored.safety_identifier.as_deref(), Some("user-1"));
-        assert_eq!(stored.model.as_deref(), Some("m"));
-        let ConditionalStore::Closed(current) = store
-            .update_response_object_if_open(
-                &ResponseId::from("resp_1"),
-                json!({"id": "resp_1", "status": "completed"}),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("a cancelled record is closed");
-        };
-        assert_eq!(current.raw_response["status"], "cancelled");
-    }
-
-    #[tokio::test]
-    async fn find_response_by_output_item_matches_an_output_item_id() {
-        let store = MemoryResponseStorage::new();
-
-        let mut response = StoredResponse::new(None);
-        response.input = json!([{"type": "message", "role": "user", "content": "hi"}]);
-        response.raw_response = json!({
-            "id": "resp_1",
-            "output": [
-                {"type": "reasoning", "id": "rs_1", "summary": []},
-                {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
-                 "content": [{"type": "output_text", "text": "hello", "annotations": []}]}
-            ]
-        });
-        let response_id = store.store_response(response).await.unwrap();
-
-        let found = store.find_response_by_output_item("msg_1").await.unwrap();
-        assert_eq!(found.map(|r| r.id), Some(response_id.clone()));
-        let found = store.find_response_by_output_item("rs_1").await.unwrap();
-        assert_eq!(found.map(|r| r.id), Some(response_id));
-        assert!(store
-            .find_response_by_output_item("msg_unknown")
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn test_memory_store_basic() {
-        let store = MemoryResponseStorage::new();
-
-        // Store a response
-        let mut response = StoredResponse::new(None);
-        response.input = json!("Hello");
-        response.raw_response = json!({"output": "Hi there!"});
-        let response_id = store.store_response(response).await.unwrap();
-
-        // Retrieve it
-        let retrieved = store.get_response(&response_id).await.unwrap();
-        assert!(retrieved.is_some());
-        assert_eq!(retrieved.unwrap().input, json!("Hello"));
-
-        // Delete it
-        store.delete_response(&response_id).await.unwrap();
-        let deleted = store.get_response(&response_id).await.unwrap();
-        assert!(deleted.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_response_chain() {
-        let store = MemoryResponseStorage::new();
-
-        // Create a chain of responses
-        let mut response1 = StoredResponse::new(None);
-        response1.input = json!("First");
-        response1.raw_response = json!({"output": "First response"});
-        let id1 = store.store_response(response1).await.unwrap();
-
-        let mut response2 = StoredResponse::new(Some(id1.clone()));
-        response2.input = json!("Second");
-        response2.raw_response = json!({"output": "Second response"});
-        let id2 = store.store_response(response2).await.unwrap();
-
-        let mut response3 = StoredResponse::new(Some(id2.clone()));
-        response3.input = json!("Third");
-        response3.raw_response = json!({"output": "Third response"});
-        let id3 = store.store_response(response3).await.unwrap();
-
-        // Get the chain
-        let chain = store.get_response_chain(&id3, None).await.unwrap();
-        assert_eq!(chain.responses.len(), 3);
-        assert_eq!(chain.responses[0].input, json!("First"));
-        assert_eq!(chain.responses[1].input, json!("Second"));
-        assert_eq!(chain.responses[2].input, json!("Third"));
-
-        let limited_chain = store.get_response_chain(&id3, Some(2)).await.unwrap();
-        assert_eq!(limited_chain.responses.len(), 2);
-        assert_eq!(limited_chain.responses[0].input, json!("Second"));
-        assert_eq!(limited_chain.responses[1].input, json!("Third"));
-    }
-
-    #[tokio::test]
-    async fn a_chain_walk_shares_the_stored_records_and_a_status_write_leaves_them_as_read() {
-        let store = MemoryResponseStorage::new();
-        let mut first = StoredResponse::new(None);
-        first.input = json!("First");
-        first.raw_response = json!({"status": "completed", "output": []});
-        let id1 = store.store_response(first).await.unwrap();
-        let mut second = StoredResponse::new(Some(id1.clone()));
-        second.raw_response = json!({"status": "in_progress", "output": []});
-        let id2 = store.store_response(second).await.unwrap();
-
-        let chain = store.get_response_chain(&id2, None).await.unwrap();
-        assert_eq!(chain.responses.len(), 2);
-        // The chain holds the store's own records: a second reference each, no copy.
-        assert_eq!(Arc::strong_count(&chain.responses[0]), 2);
-        assert_eq!(Arc::strong_count(&chain.responses[1]), 2);
-
-        // A status write on a record the chain is reading: the store moves on, the chain keeps
-        // the object it was given, as it did when it held a copy.
-        let written = store
-            .update_response_object_if_open(
-                &id2,
-                json!({"status": "completed", "output": [{"id": "msg_1"}]}),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(written, ConditionalStore::Stored));
-        assert_eq!(chain.responses[1].raw_response["status"], "in_progress");
-        let stored = store.get_response(&id2).await.unwrap().unwrap();
-        assert_eq!(stored.raw_response["status"], "completed");
-        drop(chain);
-        let chain = store.get_response_chain(&id2, None).await.unwrap();
-        assert_eq!(chain.responses[1].raw_response["output"][0]["id"], "msg_1");
-        assert_eq!(Arc::strong_count(&chain.responses[1]), 2);
-    }
-
-    #[tokio::test]
-    async fn test_user_responses() {
-        let store = MemoryResponseStorage::new();
-
-        // Store responses for different users
-        let mut response1 = StoredResponse::new(None);
-        response1.input = json!("User1 message");
-        response1.safety_identifier = Some("user1".to_string());
-        store.store_response(response1).await.unwrap();
-
-        let mut response2 = StoredResponse::new(None);
-        response2.input = json!("Another user1 message");
-        response2.safety_identifier = Some("user1".to_string());
-        store.store_response(response2).await.unwrap();
-
-        let mut response3 = StoredResponse::new(None);
-        response3.input = json!("User2 message");
-        response3.safety_identifier = Some("user2".to_string());
-        store.store_response(response3).await.unwrap();
-
-        // List user1's responses
-        let user1_responses = store
-            .list_identifier_responses("user1", None, None)
-            .await
-            .unwrap();
-        assert_eq!(user1_responses.len(), 2);
-
-        // List user2's responses
-        let user2_responses = store
-            .list_identifier_responses("user2", None, None)
-            .await
-            .unwrap();
-        assert_eq!(user2_responses.len(), 1);
-
-        // Delete user1's responses
-        let deleted_count = store
-            .delete_identifier_responses("user1", None)
-            .await
-            .unwrap();
-        assert_eq!(deleted_count, 2);
-
-        let user1_responses_after = store
-            .list_identifier_responses("user1", None, None)
-            .await
-            .unwrap();
-        assert_eq!(user1_responses_after.len(), 0);
-
-        // User2's responses should still be there
-        let user2_responses_after = store
-            .list_identifier_responses("user2", None, None)
-            .await
-            .unwrap();
-        assert_eq!(user2_responses_after.len(), 1);
-    }
-
-    /// A record keeps the tenant it was stored under, and the listing and the
-    /// deletion by safety identifier see only the records of the caller's
-    /// tenant (plus those stored under none, as before).
-    #[tokio::test]
-    async fn the_identifier_listing_and_deletion_are_scoped_to_the_callers_tenant() {
-        let store = MemoryResponseStorage::new();
-        let mut of_a = StoredResponse::new(None);
-        of_a.safety_identifier = Some("user-1".to_string());
-        of_a.tenant = Some("header:a".to_string());
-        let id_a = store.store_response(of_a).await.unwrap();
-        let mut of_b = StoredResponse::new(None);
-        of_b.safety_identifier = Some("user-1".to_string());
-        of_b.tenant = Some("header:b".to_string());
-        store.store_response(of_b).await.unwrap();
-        let mut of_nobody = StoredResponse::new(None);
-        of_nobody.safety_identifier = Some("user-1".to_string());
-        let id_nobody = store.store_response(of_nobody).await.unwrap();
-
-        let stored = store.get_response(&id_a).await.unwrap().unwrap();
-        assert_eq!(stored.tenant.as_deref(), Some("header:a"));
-
-        let ids = |responses: Vec<StoredResponse>| {
-            responses.into_iter().map(|r| r.id).collect::<Vec<_>>()
-        };
-        let listed = store
-            .list_identifier_responses("user-1", Some("header:a"), None)
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 2, "a's record and the untenanted one");
-        assert!(ids(listed).iter().all(|id| *id == id_a || *id == id_nobody));
-        let listed = store
-            .list_identifier_responses("user-1", None, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            ids(listed),
-            vec![id_nobody.clone()],
-            "no tenant: the untenanted record only"
-        );
-
-        // a's deletion takes a's record and the untenanted one; b's stays listed for b.
-        let deleted = store
-            .delete_identifier_responses("user-1", Some("header:a"))
-            .await
-            .unwrap();
-        assert_eq!(deleted, 2);
-        assert!(store.get_response(&id_a).await.unwrap().is_none());
-        let left = store
-            .list_identifier_responses("user-1", Some("header:b"), None)
-            .await
-            .unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].tenant.as_deref(), Some("header:b"));
-        assert_eq!(
-            store.stats().identifier_count,
-            1,
-            "the index entry stays for b"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_memory_store_stats() {
-        let store = MemoryResponseStorage::new();
-
-        let mut response1 = StoredResponse::new(None);
-        response1.input = json!("Test1");
-        response1.safety_identifier = Some("user1".to_string());
-        store.store_response(response1).await.unwrap();
-
-        let mut response2 = StoredResponse::new(None);
-        response2.input = json!("Test2");
-        response2.safety_identifier = Some("user2".to_string());
-        store.store_response(response2).await.unwrap();
-
-        let stats = store.stats();
-        assert_eq!(stats.response_count, 2);
-        assert_eq!(stats.identifier_count, 2);
-    }
-
-    /// The default store keeps at most 10,000 responses: the oldest go.
-    #[tokio::test]
-    async fn the_default_store_keeps_at_most_ten_thousand_responses() {
-        let store = MemoryResponseStorage::new();
-        let mut first = None;
-        for i in 0..10_001 {
-            let mut response = StoredResponse::new(None);
-            response.input = json!(format!("request {i}"));
-            let id = store.store_response(response).await.unwrap();
-            first.get_or_insert(id);
-        }
-        assert_eq!(store.stats().response_count, 10_000);
-        assert!(
-            store.get_response(&first.unwrap()).await.unwrap().is_none(),
-            "the oldest record went"
-        );
-    }
-
-    /// The default store keeps at most 100,000 conversation items.
-    #[tokio::test]
-    async fn the_default_store_keeps_at_most_one_hundred_thousand_items() {
-        let store = MemoryConversationItemStorage::new();
-        let conv: ConversationId = "conv_bound".into();
-        let mut first = None;
-        for _ in 0..100_001 {
-            let item = store
-                .create_item(make_item("message", Some("user"), json!([])))
-                .await
-                .unwrap();
-            store.link_item(&conv, &item.id, Utc::now()).await.unwrap();
-            first.get_or_insert(item.id);
-        }
-        let first = first.unwrap();
-        assert!(
-            store.get_item(&first).await.unwrap().is_none(),
-            "the oldest item went"
-        );
-        assert!(
-            !store.is_item_linked(&conv, &first).await.unwrap(),
-            "and left the conversation"
-        );
-        let listed = store
-            .list_items(
-                &conv,
-                ListParams {
-                    limit: 1_000_000,
-                    order: SortOrder::Asc,
-                    after: None,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 100_000);
-    }
-
-    /// A configured count bound evicts the oldest records on every write; a
-    /// record deleted by a client is no longer counted.
-    #[tokio::test]
-    async fn the_response_bound_evicts_the_oldest_records_on_write() {
-        let config = MemoryConfig {
-            max_responses: 2,
-            max_items: 1,
-            retention_secs: None,
-        };
-        let store = MemoryResponseStorage::with_config(&config);
-        let mut ids = Vec::new();
-        for i in 0..3 {
-            let mut response = StoredResponse::new(None);
-            response.safety_identifier = Some("user-1".to_string());
-            response.input = json!(i);
-            ids.push(store.store_response(response).await.unwrap());
-        }
-        assert!(store.get_response(&ids[0]).await.unwrap().is_none());
-        assert!(store.get_response(&ids[1]).await.unwrap().is_some());
-        assert!(store.get_response(&ids[2]).await.unwrap().is_some());
-        assert_eq!(store.stored_record_count(), Some(2));
-        // The index follows: the evicted record is not listed.
-        let listed = store
-            .list_identifier_responses("user-1", None, None)
-            .await
-            .unwrap();
-        assert_eq!(listed.len(), 2);
-        // A record re-stored under its id keeps its place: it is not younger.
-        let mut again = StoredResponse::new(None);
-        again.id = ids[1].clone();
-        again.input = json!("again");
-        store.store_response(again).await.unwrap();
-        assert_eq!(store.stored_record_count(), Some(2));
-        let mut fourth = StoredResponse::new(None);
-        fourth.input = json!(4);
-        let fourth = store.store_response(fourth).await.unwrap();
-        assert!(
-            store.get_response(&ids[1]).await.unwrap().is_none(),
-            "the re-stored record was still the oldest"
-        );
-        assert!(store.get_response(&fourth).await.unwrap().is_some());
-        // A deleted record leaves room: its id in the order is skipped.
-        store.delete_response(&ids[2]).await.unwrap();
-        let mut fifth = StoredResponse::new(None);
-        fifth.input = json!(5);
-        let fifth = store.store_response(fifth).await.unwrap();
-        assert!(store.get_response(&fourth).await.unwrap().is_some());
-        assert!(store.get_response(&fifth).await.unwrap().is_some());
-        assert_eq!(store.stored_record_count(), Some(2));
-    }
-
-    /// The retention drops the records older than it, at the time it is
-    /// checked against; the newer ones stay.
-    #[tokio::test]
-    async fn the_retention_evicts_the_records_older_than_it() {
-        let config = MemoryConfig {
-            max_responses: 1_000,
-            max_items: 1_000,
-            retention_secs: Some(60),
-        };
-        let responses = MemoryResponseStorage::with_config(&config);
-        let old = responses
-            .store_response(StoredResponse::new(None))
-            .await
-            .unwrap();
-        let items = MemoryConversationItemStorage::with_config(&config);
-        let conv: ConversationId = "conv_retention".into();
-        let old_item = items
-            .create_item(make_item("message", Some("user"), json!([])))
-            .await
-            .unwrap();
-        items
-            .link_item(&conv, &old_item.id, Utc::now())
-            .await
-            .unwrap();
-        let conversations = MemoryConversationStorage::with_config(&config);
-        let old_conversation = conversations
-            .create_conversation(NewConversation::default())
-            .await
-            .unwrap();
-
-        // Fifty-nine seconds later nothing goes; sixty-one seconds later everything does.
-        let later = Utc::now() + TimeDelta::seconds(59);
-        assert_eq!(responses.evict_at(later), 0);
-        assert_eq!(items.evict_at(later), 0);
-        assert_eq!(conversations.evict_at(later), 0);
-        let later = Utc::now() + TimeDelta::seconds(61);
-        assert_eq!(responses.evict_at(later), 1);
-        assert_eq!(items.evict_at(later), 1);
-        assert_eq!(conversations.evict_at(later), 1);
-        assert!(responses.get_response(&old).await.unwrap().is_none());
-        assert!(items.get_item(&old_item.id).await.unwrap().is_none());
-        assert!(!items.is_item_linked(&conv, &old_item.id).await.unwrap());
-        assert!(conversations
-            .get_conversation(&old_conversation.id)
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(responses.stored_record_count(), Some(0));
-        assert_eq!(items.stored_record_count(), Some(0));
-        assert_eq!(conversations.stored_record_count(), Some(0));
-    }
-
-    /// An evicted item leaves every conversation that listed it; the counts
-    /// the gauges read follow the stores.
-    #[tokio::test]
-    async fn an_evicted_item_leaves_every_conversation_and_the_counts_follow() {
-        let config = MemoryConfig {
-            max_responses: 10,
-            max_items: 2,
-            retention_secs: None,
-        };
-        let store = MemoryConversationItemStorage::with_config(&config);
-        let a: ConversationId = "conv_a".into();
-        let b: ConversationId = "conv_b".into();
-        let shared = store
-            .create_item(make_item("message", Some("user"), json!([])))
-            .await
-            .unwrap();
-        store.link_item(&a, &shared.id, Utc::now()).await.unwrap();
-        store.link_item(&b, &shared.id, Utc::now()).await.unwrap();
-        assert_eq!(store.stored_record_count(), Some(1));
-        for _ in 0..2 {
-            let item = store
-                .create_item(make_item("message", Some("user"), json!([])))
-                .await
-                .unwrap();
-            store.link_item(&a, &item.id, Utc::now()).await.unwrap();
-        }
-        assert_eq!(store.stored_record_count(), Some(2));
-        assert!(store.get_item(&shared.id).await.unwrap().is_none());
-        assert!(!store.is_item_linked(&a, &shared.id).await.unwrap());
-        assert!(!store.is_item_linked(&b, &shared.id).await.unwrap());
-        let params = |order| ListParams {
-            limit: 10,
-            order,
-            after: None,
-        };
-        assert_eq!(
-            store
-                .list_items(&a, params(SortOrder::Asc))
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
-        assert!(store
-            .list_items(&b, params(SortOrder::Asc))
-            .await
-            .unwrap()
-            .is_empty());
-    }
-
-    /// A link is written only for an item the store holds: the bound may have
-    /// dropped the item since its create, and a link without its item would
-    /// never be removed.
-    #[tokio::test]
-    async fn a_link_is_written_only_for_an_item_the_store_holds() {
-        let config = MemoryConfig {
-            max_responses: 10,
-            max_items: 1,
-            retention_secs: None,
-        };
-        let store = MemoryConversationItemStorage::with_config(&config);
-        let conversation: ConversationId = "conv_a".into();
-        let first = store
-            .create_item(make_item("message", Some("user"), json!([])))
-            .await
-            .unwrap();
-        // The second create drops the first: the bound is one item.
-        let second = store
-            .create_item(make_item("message", Some("user"), json!([])))
-            .await
-            .unwrap();
-        let now = Utc::now();
-        store
-            .link_items(
-                &conversation,
-                &[
-                    (first.id.clone(), now),
-                    (second.id.clone(), now + TimeDelta::microseconds(1)),
-                ],
-            )
-            .await
-            .unwrap();
-        assert!(!store
-            .is_item_linked(&conversation, &first.id)
-            .await
-            .unwrap());
-        assert!(store
-            .is_item_linked(&conversation, &second.id)
-            .await
-            .unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_conversation_item_storage_clone_shares_state() {
-        let store = MemoryConversationItemStorage::new();
-        let clone = store.clone();
-
-        // Write through original
-        let item = store
-            .create_item(make_item("message", Some("user"), json!([])))
-            .await
-            .unwrap();
-
-        // Read through clone — should see the same item
-        let found = clone.get_item(&item.id).await.unwrap();
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().id, item.id);
-    }
-
-    // ========================================================================
-    // MemoryConversationStorage Tests
-    // ========================================================================
-
-    #[tokio::test]
-    async fn test_conversation_create_generates_id() {
-        let store = MemoryConversationStorage::new();
-        let conv = store
-            .create_conversation(NewConversation::default())
-            .await
-            .expect("create_conversation should succeed");
-        assert!(
-            conv.id.0.starts_with("conv_"),
-            "generated ID should have conv_ prefix"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_conversation_create_with_custom_id() {
-        let store = MemoryConversationStorage::new();
-        let input = NewConversation {
-            id: Some(ConversationId::from("conv_my_custom")),
-            metadata: None,
-            tenant: None,
-        };
-        let conv = store
-            .create_conversation(input)
-            .await
-            .expect("create_conversation should succeed");
-        assert_eq!(conv.id.0, "conv_my_custom");
-    }
-
-    #[tokio::test]
-    async fn test_conversation_create_preserves_metadata() {
-        let store = MemoryConversationStorage::new();
-        let mut metadata = serde_json::Map::new();
-        metadata.insert("key".to_string(), json!("value"));
-        metadata.insert("count".to_string(), json!(42));
-
-        let input = NewConversation {
-            id: None,
-            metadata: Some(metadata.clone()),
-            tenant: None,
-        };
-        let conv = store
-            .create_conversation(input)
-            .await
-            .expect("create_conversation should succeed");
-        let stored_metadata = conv.metadata.expect("metadata should be present");
-        assert_eq!(stored_metadata["key"], json!("value"));
-        assert_eq!(stored_metadata["count"], json!(42));
-    }
-
-    #[tokio::test]
-    async fn test_conversation_get_nonexistent_returns_none() {
-        let store = MemoryConversationStorage::new();
-        let result = store
-            .get_conversation(&ConversationId::from("conv_does_not_exist"))
-            .await
-            .expect("get_conversation should succeed");
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_conversation_get_returns_stored() {
-        let store = MemoryConversationStorage::new();
-        let conv = store
-            .create_conversation(NewConversation {
-                id: Some(ConversationId::from("conv_stored")),
-                metadata: None,
-                tenant: None,
-            })
-            .await
-            .expect("create_conversation should succeed");
-
-        let retrieved = store
-            .get_conversation(&conv.id)
-            .await
-            .expect("get_conversation should succeed")
-            .expect("conversation should exist");
-        assert_eq!(retrieved.id, conv.id);
-        assert_eq!(retrieved.created_at, conv.created_at);
-    }
-
-    #[tokio::test]
-    async fn test_conversation_update_metadata() {
-        let store = MemoryConversationStorage::new();
-        let conv = store
-            .create_conversation(NewConversation {
-                id: Some(ConversationId::from("conv_update")),
-                metadata: None,
-                tenant: None,
-            })
-            .await
-            .expect("create_conversation should succeed");
-
-        // Update with new metadata
-        let mut new_metadata = serde_json::Map::new();
-        new_metadata.insert("updated".to_string(), json!(true));
-
-        let updated = store
-            .update_conversation(&conv.id, Some(new_metadata))
-            .await
-            .expect("update_conversation should succeed")
-            .expect("conversation should exist for update");
-        let meta = updated
-            .metadata
-            .expect("metadata should be present after update");
-        assert_eq!(meta["updated"], json!(true));
-
-        // Verify the update persists on subsequent get
-        let fetched = store
-            .get_conversation(&conv.id)
-            .await
-            .expect("get_conversation should succeed")
-            .expect("conversation should still exist");
-        let fetched_meta = fetched.metadata.expect("metadata should persist");
-        assert_eq!(fetched_meta["updated"], json!(true));
-    }
-
-    #[tokio::test]
-    async fn test_conversation_update_nonexistent_returns_none() {
-        let store = MemoryConversationStorage::new();
-        let result = store
-            .update_conversation(&ConversationId::from("conv_ghost"), None)
-            .await
-            .expect("update_conversation should succeed");
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_conversation_delete_removes() {
-        let store = MemoryConversationStorage::new();
-        let conv = store
-            .create_conversation(NewConversation {
-                id: Some(ConversationId::from("conv_to_delete")),
-                metadata: None,
-                tenant: None,
-            })
-            .await
-            .expect("create_conversation should succeed");
-
-        let deleted = store
-            .delete_conversation(&conv.id)
-            .await
-            .expect("delete_conversation should succeed");
-        assert!(
-            deleted,
-            "delete should return true for existing conversation"
-        );
-
-        let after = store
-            .get_conversation(&conv.id)
-            .await
-            .expect("get_conversation should succeed");
-        assert!(after.is_none(), "conversation should be gone after delete");
-    }
-
-    #[tokio::test]
-    async fn test_conversation_delete_nonexistent_returns_false() {
-        let store = MemoryConversationStorage::new();
-        let deleted = store
-            .delete_conversation(&ConversationId::from("conv_never_existed"))
-            .await
-            .expect("delete_conversation should succeed");
-        assert!(
-            !deleted,
-            "delete should return false for non-existent conversation"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_multiple_conversations_coexist() {
-        let store = MemoryConversationStorage::new();
-
-        let conv1 = store
-            .create_conversation(NewConversation {
-                id: Some(ConversationId::from("conv_alpha")),
-                metadata: None,
-                tenant: None,
-            })
-            .await
-            .expect("create conv1 should succeed");
-
-        let conv2 = store
-            .create_conversation(NewConversation {
-                id: Some(ConversationId::from("conv_beta")),
-                metadata: None,
-                tenant: None,
-            })
-            .await
-            .expect("create conv2 should succeed");
-
-        // Both should be retrievable
-        let got1 = store
-            .get_conversation(&conv1.id)
-            .await
-            .expect("get conv1 should succeed")
-            .expect("conv1 should exist");
-        let got2 = store
-            .get_conversation(&conv2.id)
-            .await
-            .expect("get conv2 should succeed")
-            .expect("conv2 should exist");
-
-        assert_eq!(got1.id.0, "conv_alpha");
-        assert_eq!(got2.id.0, "conv_beta");
-
-        // Deleting one doesn't affect the other
-        store
-            .delete_conversation(&conv1.id)
-            .await
-            .expect("delete conv1 should succeed");
-
-        assert!(store
-            .get_conversation(&conv1.id)
-            .await
-            .expect("get should succeed")
-            .is_none());
-        assert!(store
-            .get_conversation(&conv2.id)
-            .await
-            .expect("get should succeed")
-            .is_some());
-    }
-
-    #[tokio::test]
-    async fn test_delete_item_unlinks_but_preserves_item() {
-        let store = MemoryConversationItemStorage::new();
-        let conv: ConversationId = "conv_del".into();
-
-        let item = store
-            .create_item(make_item("message", Some("user"), json!([])))
-            .await
-            .unwrap();
-        let t = Utc::now();
-        store.link_item(&conv, &item.id, t).await.unwrap();
-
-        // Item is linked
-        assert!(store.is_item_linked(&conv, &item.id).await.unwrap());
-
-        // Delete (unlink)
-        store.delete_item(&conv, &item.id).await.unwrap();
-
-        // No longer linked
-        assert!(!store.is_item_linked(&conv, &item.id).await.unwrap());
-
-        // But item data itself is still retrievable
-        assert!(store.get_item(&item.id).await.unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn relinking_an_item_keeps_one_link_so_it_lists_once_and_delete_removes_it() {
-        let store = MemoryConversationItemStorage::new();
-        let conv: ConversationId = "conv_relink".into();
-        let mut ids = Vec::new();
-        for id in ["msg_a", "msg_b"] {
-            let mut item = make_item("message", Some("user"), json!([]));
-            item.id = Some(ConversationItemId::from(id));
-            ids.push(store.create_item(item).await.unwrap().id);
-        }
-        let base = Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
-        let at = |seconds: i64| base + TimeDelta::seconds(seconds);
-        store.link_item(&conv, &ids[0], at(0)).await.unwrap();
-        store.link_item(&conv, &ids[1], at(1)).await.unwrap();
-
-        // The first item linked again, later, through both link paths: it moves to the new
-        // stamp instead of being listed under the old one as well.
-        store.link_item(&conv, &ids[0], at(2)).await.unwrap();
-        store
-            .link_items(&conv, &[(ids[0].clone(), at(3))])
-            .await
-            .unwrap();
-
-        let list = |order: SortOrder| {
-            let store = store.clone();
-            let conv = conv.clone();
-            let params = ListParams {
-                limit: 10,
-                order,
-                after: None,
-            };
-            async move {
-                store
-                    .list_items(&conv, params)
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .map(|item| item.id.0)
-                    .collect::<Vec<_>>()
-            }
-        };
-        assert_eq!(list(SortOrder::Asc).await, ["msg_b", "msg_a"]);
-        assert_eq!(list(SortOrder::Desc).await, ["msg_a", "msg_b"]);
-
-        // One link per item: the delete takes the item out of the conversation entirely.
-        store.delete_item(&conv, &ids[0]).await.unwrap();
-        assert!(!store.is_item_linked(&conv, &ids[0]).await.unwrap());
-        assert_eq!(list(SortOrder::Asc).await, ["msg_b"]);
-    }
-
-    /// An id stored again after a delete is a new record: the entry its
-    /// predecessor left in the order stands for nothing, so it drops no one.
-    #[tokio::test]
-    async fn a_reused_id_is_not_evicted_by_the_entry_its_predecessor_left() {
-        let config = MemoryConfig {
-            max_responses: 2,
-            max_items: 1,
-            retention_secs: None,
-        };
-        let store = MemoryResponseStorage::with_config(&config);
-        let a: ResponseId = "resp_a".into();
-        let b: ResponseId = "resp_b".into();
-        let mut first = StoredResponse::new(None);
-        first.id = a.clone();
-        store.store_response(first).await.unwrap();
-        let mut second = StoredResponse::new(None);
-        second.id = b.clone();
-        store.store_response(second).await.unwrap();
-        store.delete_response(&a).await.unwrap();
-        let mut again = StoredResponse::new(None);
-        again.id = a.clone();
-        again.input = json!("again");
-        store.store_response(again).await.unwrap();
-        // Over the bound: the oldest live record (b) goes, not the re-stored a
-        // behind the stale entry of its predecessor.
-        let third = store
-            .store_response(StoredResponse::new(None))
-            .await
-            .unwrap();
-        assert!(
-            store.get_response(&b).await.unwrap().is_none(),
-            "b was the oldest"
-        );
-        assert_eq!(
-            store.get_response(&a).await.unwrap().map(|r| r.input),
-            Some(json!("again"))
-        );
-        assert!(store.get_response(&third).await.unwrap().is_some());
-        assert_eq!(store.stored_record_count(), Some(2));
-    }
-
-    /// A background response still running is passed over by the count bound
-    /// (its client is still to read it); once terminal it goes like any other.
-    #[tokio::test]
-    async fn a_running_background_response_is_not_dropped_by_the_count_bound() {
-        let config = MemoryConfig {
-            max_responses: 2,
-            max_items: 1,
-            retention_secs: None,
-        };
-        let store = MemoryResponseStorage::with_config(&config);
-        let running: ResponseId = "resp_bg".into();
-        let mut queued = StoredResponse::new(None);
-        queued.id = running.clone();
-        queued.raw_response = json!({"id": "resp_bg", "status": "queued"});
-        store.store_response(queued).await.unwrap();
-        let mut done = Vec::new();
-        for i in 0..3 {
-            let mut response = StoredResponse::new(None);
-            response.raw_response = json!({"status": "completed", "n": i});
-            done.push(store.store_response(response).await.unwrap());
-        }
-        assert!(
-            store.get_response(&running).await.unwrap().is_some(),
-            "the queued record outlived three stores past the bound"
-        );
-        assert!(store.get_response(&done[0]).await.unwrap().is_none());
-        assert!(store.get_response(&done[1]).await.unwrap().is_none());
-        assert!(store.get_response(&done[2]).await.unwrap().is_some());
-        assert_eq!(store.stored_record_count(), Some(2));
-        // Terminal now: the next write past the bound drops it (it is the oldest).
-        let mut completed = StoredResponse::new(None);
-        completed.id = running.clone();
-        completed.raw_response = json!({"id": "resp_bg", "status": "completed"});
-        store.store_response(completed).await.unwrap();
-        store
-            .store_response(StoredResponse::new(None))
-            .await
-            .unwrap();
-        assert!(store.get_response(&running).await.unwrap().is_none());
-        assert_eq!(store.stored_record_count(), Some(2));
-        // A store of running responses only: the pass ends, the bound yields.
-        let store = MemoryResponseStorage::with_config(&config);
-        for i in 0..4 {
-            let mut response = StoredResponse::new(None);
-            response.raw_response = json!({"status": "in_progress", "n": i});
-            store.store_response(response).await.unwrap();
-        }
-        assert_eq!(store.stored_record_count(), Some(4));
-    }
-
-    /// Deletes leave entries behind in the order; they are compacted away, so
-    /// a store-then-delete workload under no retention does not grow it.
-    #[tokio::test]
-    async fn the_order_is_compacted_when_deletes_leave_entries_behind() {
-        let config = MemoryConfig {
-            max_responses: 10_000,
-            max_items: 1,
-            retention_secs: None,
-        };
-        let store = MemoryResponseStorage::with_config(&config);
-        for _ in 0..1_000 {
-            let id = store
-                .store_response(StoredResponse::new(None))
-                .await
-                .unwrap();
-            store.delete_response(&id).await.unwrap();
-        }
-        assert_eq!(store.stored_record_count(), Some(0));
-        assert!(
-            store.order_len() <= 128,
-            "{} entries left",
-            store.order_len()
-        );
-        let conversations = MemoryConversationStorage::with_config(&config);
-        for _ in 0..1_000 {
-            let conversation = conversations
-                .create_conversation(NewConversation::default())
-                .await
-                .unwrap();
-            conversations
-                .delete_conversation(&conversation.id)
-                .await
-                .unwrap();
-        }
-        assert_eq!(conversations.stored_record_count(), Some(0));
-        assert!(conversations.inner.read().order.queue.len() <= 128);
-    }
-
-    /// A conversation's retention counts from its last use: a read or an
-    /// update moves its stamp, so one in use outlives one created with it.
-    #[tokio::test]
-    async fn a_conversation_in_use_outlives_the_retention_counted_from_its_creation() {
-        let config = MemoryConfig {
-            max_responses: 10,
-            max_items: 10,
-            retention_secs: Some(3_600),
-        };
-        let conversations = MemoryConversationStorage::with_config(&config);
-        let idle = conversations
-            .create_conversation(NewConversation::default())
-            .await
-            .unwrap();
-        let used = conversations
-            .create_conversation(NewConversation::default())
-            .await
-            .unwrap();
-        let created = conversations.stamp_of(&used.id).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(conversations
-            .get_conversation(&used.id)
-            .await
-            .unwrap()
-            .is_some());
-        let read = conversations.stamp_of(&used.id).unwrap();
-        assert!(read > created, "the read moved the stamp");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        conversations
-            .update_conversation(&used.id, None)
-            .await
-            .unwrap();
-        let updated = conversations.stamp_of(&used.id).unwrap();
-        assert!(updated > read, "the update moved the stamp");
-        // An hour after the used one's creation the idle one (created before
-        // it) goes; the used one stays until an hour after its last use.
-        assert_eq!(
-            conversations.evict_at(created + TimeDelta::seconds(3_600)),
-            1
-        );
-        assert!(conversations
-            .get_conversation(&idle.id)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(conversations
-            .get_conversation(&used.id)
-            .await
-            .unwrap()
-            .is_some());
-        let last = conversations.stamp_of(&used.id).unwrap();
-        assert_eq!(conversations.evict_at(last + TimeDelta::seconds(3_600)), 1);
-        assert_eq!(conversations.stored_record_count(), Some(0));
-    }
-
-    /// A read or an update of a conversation moves its entry and leaves one
-    /// behind; those are compacted away too, so a read-heavy workload under
-    /// no retention does not grow the order.
-    #[tokio::test]
-    async fn the_order_is_compacted_when_touches_leave_entries_behind() {
-        let config = MemoryConfig {
-            max_responses: 10_000,
-            max_items: 1,
-            retention_secs: None,
-        };
-        let conversations = MemoryConversationStorage::with_config(&config);
-        let conversation = conversations
-            .create_conversation(NewConversation::default())
-            .await
-            .unwrap();
-        for _ in 0..1_000 {
-            assert!(conversations
-                .get_conversation(&conversation.id)
-                .await
-                .unwrap()
-                .is_some());
-        }
-        assert_eq!(conversations.stored_record_count(), Some(1));
-        assert!(
-            conversations.inner.read().order.queue.len() <= 128,
-            "{} entries left",
-            conversations.inner.read().order.queue.len()
-        );
-    }
-
-    /// A running background response the count bound passes over keeps the
-    /// stamp it was stored with, so the retention drops it when that passes,
-    /// not a retention after the last pass that kept it.
-    #[tokio::test]
-    async fn a_running_response_passed_over_keeps_its_stamp_for_the_retention() {
-        let config = MemoryConfig {
-            max_responses: 1,
-            max_items: 1,
-            retention_secs: Some(3_600),
-        };
-        let store = MemoryResponseStorage::with_config(&config);
-        let stored_at = Utc::now();
-        for id in ["resp_bg_1", "resp_bg_2"] {
-            let mut queued = StoredResponse::new(None);
-            queued.id = id.into();
-            queued.raw_response = json!({"id": id, "status": "queued"});
-            store.store_response(queued).await.unwrap();
-        }
-        // Over the bound and both running: a pass half-way through the
-        // retention keeps both.
-        assert_eq!(store.evict_at(stored_at + TimeDelta::seconds(1_800)), 0);
-        assert_eq!(store.stored_record_count(), Some(2));
-        // The retention counted from the store drops them, running or not.
-        assert_eq!(store.evict_at(stored_at + TimeDelta::seconds(3_601)), 2);
-        assert_eq!(store.stored_record_count(), Some(0));
-    }
-
-    /// The unstored-response sweep removes through the one remover: the order
-    /// holds no live entry for a swept record, the entries left behind are
-    /// compacted away, and an emptied identifier index entry goes with it.
-    #[tokio::test]
-    async fn the_unstored_sweep_leaves_no_order_entry_behind() {
-        let config = MemoryConfig {
-            max_responses: 10_000,
-            max_items: 1,
-            retention_secs: None,
-        };
-        let store = MemoryResponseStorage::with_config(&config);
-        let cutoff = Utc::now();
-        let past = cutoff.timestamp() - 60;
-        for i in 0..1_000 {
-            let mut response = StoredResponse::new(None);
-            response.safety_identifier = Some(format!("user-{}", i % 10));
-            response.raw_response =
-                json!({"status": "completed", "store": false, "completed_at": past});
-            store.store_response(response).await.unwrap();
-        }
-        assert_eq!(
-            store.delete_unstored_older_than(cutoff).await.unwrap(),
-            1_000
-        );
-        assert_eq!(store.stored_record_count(), Some(0));
-        assert_eq!(store.stats().identifier_count, 0);
-        assert!(store.store.read().order.live.is_empty());
-        assert!(
-            store.order_len() <= 128,
-            "{} entries left",
-            store.order_len()
-        );
-    }
-}
+#[path = "../tests/unit/memory/tests.rs"]
+mod tests;

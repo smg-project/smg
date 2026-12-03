@@ -1,5 +1,5 @@
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     collections::HashMap,
     fmt,
     sync::{
@@ -40,7 +40,7 @@ use crate::{
     identity::error::{WorkerError, WorkerResult},
     metrics::writers::{Metrics, WorkerHandles},
     model_card::ModelCard,
-    pd::pairing::PdPairing,
+    pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::{WorkerConnected, WorkerSignal},
     runtime::{
         routing_state_series, AVAILABLE_CODE, CIRCUIT_OPEN_CODE, ROUTING_STATE_SERIES, STALE_BIT,
@@ -159,9 +159,35 @@ pub fn merge_labels(
 /// Core worker abstraction that represents a backend service
 ///
 /// [`Any`] is a supertrait: a caller that must know the concrete type of a
-/// worker asks the object itself (`let object: &dyn Any = worker;`), where
-/// [`Worker::as_any`] is each implementation's own answer. Every `'static`
-/// type is [`Any`], so an implementation writes nothing for it.
+/// worker asks the object itself (`let object: &dyn Any = worker;` from a
+/// `&dyn Worker`), where [`Worker::as_any`] is each implementation's own
+/// answer. A handle (`Arc<dyn Worker>`) is [`Any`] too: from a reference to
+/// a handle (`&Arc<dyn Worker>`) the same line compiles and names the
+/// handle, never the worker, so deref down to the `dyn Worker` first:
+/// `&*worker` from a handle, `&**worker` from a reference to one. Every
+/// `'static` type is [`Any`], so an implementation writes nothing for it.
+///
+/// ```
+/// use std::{any::Any, sync::Arc};
+///
+/// use smg_worker::identity::{
+///     basic::{BasicWorker, Worker},
+///     builder::BasicWorkerBuilder,
+/// };
+///
+/// let builder: BasicWorkerBuilder = BasicWorkerBuilder::new("http://worker:8000");
+/// let worker: Arc<dyn Worker> = Arc::new(builder.build());
+///
+/// let object: &dyn Any = &*worker;
+/// assert!(object.is::<BasicWorker>());
+///
+/// let held: &Arc<dyn Worker> = &worker;
+/// let object: &dyn Any = &**held;
+/// assert!(object.is::<BasicWorker>());
+///
+/// let handle: &dyn Any = held;
+/// assert!(!handle.is::<BasicWorker>());
+/// ```
 #[async_trait]
 pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Downcast support for same-URL replace state sharing.
@@ -396,6 +422,12 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// decode.
     fn pd_pairing(&self) -> &PdPairing {
         &self.metadata().pd_pairing
+    }
+
+    /// The prepared-input capability the worker carries, parsed once when
+    /// the worker was built. A worker that holds none answers `None`.
+    fn prepared_input(&self) -> Option<&PreparedInputCapability> {
+        None
     }
 
     /// Worker-reported in-flight capacity, if available.
@@ -681,7 +713,15 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Get the resolved resilience config for this worker.
     fn resilience(&self) -> &ResolvedResilience;
 
-    /// Get the per-worker HTTP client.
+    /// Get the per-worker HTTP client. A [`BasicWorker`] built with none
+    /// builds its fallback client at the first ask: on a host with no root
+    /// certificate that client has no root store, and reaches plaintext
+    /// workers alone.
+    ///
+    /// # Panics
+    ///
+    /// A [`BasicWorker`]'s, where no fallback client builds at all
+    /// ([`LazyHttpClient::client`]).
     fn http_client(&self) -> &reqwest::Client;
 
     /// Strong handle to the worker's HTTP client, if one was materialized.
@@ -913,7 +953,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         match self.connection_mode() {
             ConnectionMode::Http => {
                 admin_http_post(
-                    self.http_client(),
+                    admin_http_client(self, "flush_cache")?,
                     self.endpoint_url("/flush_cache"),
                     self.api_key(),
                     None,
@@ -946,7 +986,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
                     )
                 })?;
                 admin_http_post(
-                    self.http_client(),
+                    admin_http_client(self, "start_profile")?,
                     self.endpoint_url("/start_profile"),
                     self.api_key(),
                     Some(body),
@@ -973,7 +1013,7 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         match self.connection_mode() {
             ConnectionMode::Http => {
                 admin_http_post(
-                    self.http_client(),
+                    admin_http_client(self, "stop_profile")?,
                     self.endpoint_url("/stop_profile"),
                     self.api_key(),
                     None,
@@ -993,6 +1033,38 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             }
         }
     }
+}
+
+/// A worker's HTTP client for an ask that can answer a failure: the client,
+/// or why the host built none for the worker. It is the slot's own ask
+/// ([`LazyHttpClient::try_client`], whose doc says who takes which) for a
+/// worker behind its trait, where [`Worker::http_client`] panics.
+///
+/// The slot is a [`BasicWorker`]'s. The object itself is asked for its
+/// type, as the trait's doc says, and its [`Worker::as_any`] only for the
+/// cast behind that test, so an ask pays at most two type tests: a wrapper
+/// may answer `as_any` with the worker it wraps and hand a client of its
+/// own.
+/// Any other implementation is asked by the trait, as before. One that
+/// forwards its accessor to a [`BasicWorker`] whose slot built no client
+/// still panics there.
+pub(crate) fn try_http_client<W: Worker + ?Sized>(worker: &W) -> Result<&reqwest::Client, &str> {
+    let own = (Any::type_id(worker) == TypeId::of::<BasicWorker>())
+        .then(|| worker.as_any().downcast_ref::<BasicWorker>())
+        .flatten();
+    match own {
+        Some(basic) => basic.http_client.try_client(),
+        None => Ok(worker.http_client()),
+    }
+}
+
+/// The client of an HTTP worker's admin post, or the post's failure where
+/// the host built no client for the worker.
+fn admin_http_client<'a, W: Worker + ?Sized>(
+    worker: &'a W,
+    operation: &str,
+) -> WorkerResult<&'a reqwest::Client> {
+    try_http_client(worker).map_err(|cause| failed(worker.url(), operation, cause.to_string()))
 }
 
 /// Extension trait for model_gateway-specific ConnectionMode methods.
@@ -1030,6 +1102,11 @@ pub trait RequestCompletionSink: Send + Sync + fmt::Debug {
 /// Basic worker implementation
 pub struct BasicWorker {
     pub metadata: WorkerMetadata,
+    /// The prepared-input capability among the worker's labels, parsed once
+    /// by the builder beside the pairing descriptor; `Worker::prepared_input`
+    /// reads it, so nothing on a request path parses the label. Labels
+    /// written into a built worker in place are not read again.
+    pub(crate) prepared_input: Option<Arc<PreparedInputCapability>>,
     pub runtime: ArcSwap<WorkerRuntime>,
     pub circuit_breaker: ArcSwap<CircuitBreaker>,
     /// Lazily initialized engine connection (gRPC or ZMQ) for local workers.
@@ -1095,6 +1172,7 @@ impl Clone for BasicWorker {
     fn clone(&self) -> Self {
         Self {
             metadata: self.metadata.clone(),
+            prepared_input: self.prepared_input.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             runtime: ArcSwap::from(self.runtime.load_full()),
@@ -1150,6 +1228,11 @@ impl BasicWorker {
 
     fn shared_runtime(&self) -> Arc<WorkerRuntime> {
         self.runtime.load_full()
+    }
+
+    #[cfg(feature = "workflow")]
+    pub(crate) fn drained_at(&self) -> u64 {
+        self.runtime.load().drained_at()
     }
 
     /// Start the one-shot background ZMQ handshake driver for `cell` unless one
@@ -1363,6 +1446,32 @@ impl BasicWorker {
         self.publish_state_under(&self.runtime.load(), false);
     }
 
+    /// [`Worker::record_circuit_breaker_outcome`] for a caller whose word
+    /// must move no circuit that is open or on trial: the outcome is
+    /// recorded where the circuit stands closed, and nowhere else
+    /// ([`CircuitBreaker::record_outcome_while_closed`]). Returns whether it
+    /// was recorded.
+    ///
+    /// `breaker` is the one its caller loaded from
+    /// [`Self::circuit_breaker`], and the record goes on that one: what the
+    /// caller read of it and what it records are of one breaker. A
+    /// replacement stands with a breaker of its own until it takes its
+    /// predecessor's over, and a record on the one that goes is let go with
+    /// it.
+    ///
+    /// A record that leaves the circuit open publishes the routing state,
+    /// as the worker's own record does. Any other publishes nothing, so
+    /// the steady path takes no lock.
+    pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
+        let recorded = breaker.record_outcome_while_closed(success);
+        // This call's trip, or another thread's across it: the publish
+        // returns early where the series says circuit_open already.
+        if recorded && breaker.peek_state() == CircuitState::Open {
+            self.publish_state();
+        }
+        recorded
+    }
+
     /// Say to the manager's loop that the liveness veto moved
     /// ([`WorkerSignal::LivenessMoved`]), where the worker holds its
     /// registry's signal sender. The running state is marked at the send,
@@ -1460,7 +1569,17 @@ impl BasicWorker {
 
         let health_url = format!("{}{}", self.base_url(), self.metadata.health_endpoint);
 
-        let mut req = self.http_client.client().get(&health_url).timeout(timeout);
+        // A host that built no client for the worker cannot ask it: the
+        // probe fails with why, as the check does for a worker with no
+        // connector, and its loop goes on to the next worker.
+        let client =
+            self.http_client
+                .try_client()
+                .map_err(|cause| WorkerError::ConnectionFailed {
+                    url: self.metadata.spec.url.clone(),
+                    reason: cause.to_string(),
+                })?;
+        let mut req = client.get(&health_url).timeout(timeout);
         if let Some(api_key) = &self.metadata.spec.api_key {
             req = req.bearer_auth(api_key);
         }
@@ -1527,6 +1646,10 @@ impl Worker for BasicWorker {
 
     fn metric_handles(&self) -> Option<&WorkerHandles> {
         Some(&self.metric_handles)
+    }
+
+    fn prepared_input(&self) -> Option<&PreparedInputCapability> {
+        self.prepared_input.as_deref()
     }
 
     fn url(&self) -> &str {

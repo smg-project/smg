@@ -157,7 +157,7 @@ fn the_served_benchs_settings_are_the_binarys() {
     ));
     let bench = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/benches/decide_stream/shipped.rs"
+        "/benches/service/decide_stream/shipped.rs"
     ));
     let ours = settings_after(binary, "const SETTINGS").expect("the binary's settings");
     let theirs = settings_after(bench, "pub static MALLOC_CONF").expect("the bench's copy");
@@ -169,6 +169,30 @@ fn the_served_benchs_settings_are_the_binarys() {
     ));
     let theirs = settings_after(in_process, "pub static MALLOC_CONF").expect("its copy");
     assert_eq!(theirs, ours, "the in-process bench's settings differ");
+}
+
+/// The served bench counts a decision as this binary's process decides it.
+/// The binary's start says the worker crate's word on the process's
+/// recorder, and a worker object keeps the handle of its gauge behind it.
+/// A row counted without the word builds a key at each lease. Both sources
+/// are read by path: the bench's server says the word where the start says
+/// it, or this case fails.
+#[test]
+fn the_served_bench_says_the_starts_word_on_the_recorder() {
+    const WORD: &str = "handles::recorder_installed();";
+    let start = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/service/controller/run.rs"
+    ));
+    let bench = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/benches/service/decide_stream/served.rs"
+    ));
+    assert!(start.contains(WORD), "the binary's start says no such word");
+    assert!(
+        bench.contains(WORD),
+        "the served bench does not say the start's word"
+    );
 }
 
 /// The byte string a source assigns after `name`, without its quotes.

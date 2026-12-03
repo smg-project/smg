@@ -1,9 +1,15 @@
+use std::{collections::BTreeSet, sync::Arc};
+
+use sha2::{Digest as _, Sha256};
+
 use super::*;
 use crate::{
     engine::{
-        view::HashKind, Candidate, Constraints, Filter, PoolFacts, RequestFacts, Targets, TieBand,
+        Binding, Candidate, Constraints, Engine, Filter, Picker, Plan, PoolFacts, RequestFacts,
+        Scorer, Targets, TieBand,
     },
     stages::Lifecycle,
+    tracking::dispatch_credit::DispatchCredit,
 };
 
 #[test]
@@ -54,9 +60,9 @@ fn a_parameter_key_written_twice_is_refused_inside_maps_and_lists() {
 fn the_order_of_a_scorers_parameter_keys_is_in_no_digest() {
     let document = |score: &str| -> PolicySpec {
         serde_yaml::from_str(&format!(
-                "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    score: {score}\n    pick: best\n"
-            ))
-            .expect("a well-formed document")
+            "apiVersion: {API_VERSION}\nprofiles:\n  default:\n    score: {score}\n    pick: best\n"
+        ))
+        .expect("a well-formed document")
     };
     let one = document(
         "[{ queue-price: { weight: 2, per_request: 500, costs: [{ unit: 17, flat: 3 }] } }]",
@@ -79,202 +85,6 @@ fn the_order_of_a_scorers_parameter_keys_is_in_no_digest() {
     assert_ne!(
         one.digest().expect("digests"),
         moved.digest().expect("digests")
-    );
-}
-
-#[test]
-fn an_applied_generation_reads_block_hashes_as_deep_as_its_stages_do() {
-    use HashKind::{Text, Token};
-
-    let preset = |name: &str| {
-        let mut document = PolicySpec::preset(name).expect("a preset of this build");
-        document.generation = 1;
-        document
-    };
-    let applied =
-        |document: &PolicySpec| AppliedSpec::validate(document).expect("the document validates");
-    // The source each prefix stage a document states with parameters
-    // reads, as the presets state theirs.
-    let read_from = |document: &mut PolicySpec, source: AffinitySource| {
-        let stages = document.profiles.values_mut();
-        for stage in stages.flat_map(|profile| &mut profile.score) {
-            if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
-                params.source = Some(source);
-            }
-        }
-    };
-    // No stage of the random preset reads the hashes, and the unbound
-    // start has no stage.
-    let random = applied(&preset("random"));
-    assert_eq!(random.block_hashes_read(Token, 0), 0);
-    assert_eq!(random.block_hashes_read(Text, 0), 0);
-    assert_eq!(AppliedSpec::unbound().block_hashes_read(Token, 0), 0);
-    assert_eq!(AppliedSpec::unbound().max_block_hashes(), 256);
-    // A prefix key 256 tokens deep, in the request's own blocks: 16 of
-    // the view's 16 tokens, 32 of a request counted by 8 and 8 of one
-    // counted by 32, and of a text its 1,024 characters in blocks of
-    // the size it was counted by. The cap stays the document's.
-    let mut keyed = preset("prefix_hash");
-    let ring = applied(&keyed);
-    assert_eq!(ring.block_hashes_read(Token, 0), 16);
-    assert_eq!(ring.block_hashes_read(Token, 8), 32);
-    assert_eq!(ring.block_hashes_read(Token, 32), 8);
-    assert_eq!(ring.block_hashes_read(Text, 0), 64);
-    assert_eq!(ring.block_hashes_read(Text, 64), 16);
-    assert_eq!(ring.max_block_hashes(), 256);
-    // A request that names no block size is counted by the view's, and
-    // no depth is past the view's cap.
-    keyed.view.block_size = Some(32);
-    keyed.view.max_block_hashes = 24;
-    let ring = applied(&keyed);
-    assert_eq!(ring.max_block_hashes(), 24);
-    assert_eq!(ring.block_hashes_read(Token, 0), 8);
-    assert_eq!(ring.block_hashes_read(Text, 0), 24);
-    // The controller's door builds a generation under a digest it took
-    // already: that builder keeps the depth too.
-    #[cfg(feature = "controller")]
-    {
-        let digest = keyed.digest().expect("the document digests");
-        let applied =
-            AppliedSpec::validate_digested(&keyed, digest, &StageRegistry::builtin(), &[])
-                .expect("the preset validates");
-        assert_eq!(applied.block_hashes_read(Token, 0), 8);
-    }
-    // A stage with no depth of its own reads to the view's cap.
-    let mut held = preset("cache_aware");
-    assert_eq!(applied(&held).block_hashes_read(Token, 0), 256);
-    held.view.max_block_hashes = 128;
-    // A kind no stage declares is read by none. The prefix stage
-    // declares text hashes where its source reads the record of sent
-    // prefixes, and none where it reads cache events alone.
-    read_from(&mut held, AffinitySource::Index);
-    assert_eq!(applied(&held).block_hashes_read(Token, 0), 128);
-    assert_eq!(applied(&held).block_hashes_read(Text, 4), 0);
-    read_from(&mut held, AffinitySource::Merged);
-    assert_eq!(applied(&held).block_hashes_read(Text, 4), 128);
-    // A generation reads as deep as the deepest of its profiles.
-    let two = doc(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":[{"consistent-hash":{"prefix_tokens":256}}],"pick":"best"},"q":{"score":[{"consistent-hash":{"prefix_tokens":512}}],"pick":"best"}},"bindings":[{"match":{"model":"a*"},"profiles":{"single":"p"}},{"match":{"model":"*"},"profiles":{"single":"q"}}]}"#,
-    );
-    assert_eq!(applied(&two).block_hashes_read(Token, 0), 32);
-    // Under a view's boundaries a prefix key is read at the deepest one
-    // a request reaches, so the generation reads as deep as that one,
-    // and no shallower than the key's own depth.
-    let mut levelled = preset("prefix_hash");
-    levelled.view.boundaries = vec![64, 1024];
-    assert_eq!(applied(&levelled).block_hashes_read(Token, 0), 64);
-    levelled.view.boundaries = vec![64];
-    assert_eq!(applied(&levelled).block_hashes_read(Token, 0), 16);
-}
-
-/// A guest stage of each kind, under the name it is registered by, that
-/// declares the request's token hashes and names no depth.
-#[derive(Debug)]
-struct ReadsHashes(&'static str);
-
-impl ReadsHashes {
-    fn declared() -> Needs {
-        Needs {
-            token_hashes: true,
-            ..Needs::default()
-        }
-    }
-}
-
-impl Lifecycle for ReadsHashes {}
-
-impl Filter for ReadsHashes {
-    fn name(&self) -> &'static str {
-        self.0
-    }
-
-    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
-        true
-    }
-
-    fn needs(&self) -> Needs {
-        Self::declared()
-    }
-}
-
-impl Scorer for ReadsHashes {
-    fn name(&self) -> &'static str {
-        self.0
-    }
-
-    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
-        out.fill(0.0);
-        TieBand::NORMALIZED
-    }
-
-    fn needs(&self) -> Needs {
-        Self::declared()
-    }
-}
-
-impl Picker for ReadsHashes {
-    fn name(&self) -> &'static str {
-        self.0
-    }
-
-    fn pick(
-        &self,
-        _: &RequestFacts<'_>,
-        _: &[Candidate],
-        _: &[u32],
-        _: &[f32],
-        _: TieBand,
-        _: &mut Targets,
-    ) {
-    }
-
-    fn needs(&self) -> Needs {
-        Self::declared()
-    }
-}
-
-#[test]
-fn a_stage_that_names_no_depth_reads_the_block_hashes_to_the_cap() {
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .filter("hashing-filter", || Box::new(ReadsHashes("hashing-filter")))
-        .and_then(|catalog| {
-            catalog.scorer("hashing-scorer", || Box::new(ReadsHashes("hashing-scorer")))
-        })
-        .and_then(|catalog| {
-            catalog.picker("hashing-picker", || Box::new(ReadsHashes("hashing-picker")))
-        })
-        .expect("three free names");
-    let depth = |profile: &str| {
-        let document = doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{profile}}}}}"#
-        ));
-        let (_, depth, _) = document
-            .built(&catalog, &[])
-            .expect("the document validates");
-        depth.read
-    };
-    assert_eq!(depth(r#"{"pick":"random"}"#), HashDepth::Unread);
-    // A guest of each kind declares the hashes and names no depth.
-    for profile in [
-        r#"{"filter":["hashing-filter"],"pick":"random"}"#,
-        r#"{"score":["hashing-scorer"],"pick":"best"}"#,
-        r#"{"pick":"hashing-picker"}"#,
-    ] {
-        assert_eq!(depth(profile), HashDepth::Whole, "{profile}");
-    }
-    // A prefix key reads to its own depth, and beside a stage that
-    // reads the list whole the generation reads it whole.
-    let key = r#"{"consistent-hash":{"prefix_tokens":256}}"#;
-    assert_eq!(
-        depth(&format!(r#"{{"score":[{key}],"pick":"best"}}"#)),
-        HashDepth::Tokens(256)
-    );
-    assert_eq!(
-        depth(&format!(
-            r#"{{"score":[{key},"hashing-scorer"],"pick":"best"}}"#
-        )),
-        HashDepth::Whole
     );
 }
 
@@ -335,8 +145,16 @@ fn a_profile_weighs_by_a_scorers_own_word_and_by_no_need() {
     }
 }
 
-fn doc(text: &str) -> PolicySpec {
+pub(in crate::document) fn doc(text: &str) -> PolicySpec {
     serde_json::from_str(text).expect("a well-formed document")
+}
+
+/// An admission that writes its required fields alone: one line, the
+/// longest wait, the cap and the retry range.
+pub(in crate::document) fn least_admission() -> Admission {
+    let written = r#"{"lines":[{"used":{"sent.requests":1},"capacity":4}],
+        "queue_timeout_ms":1000,"queue_size":8,"retry_after_s":{"min":1,"max":2}}"#;
+    serde_json::from_str(written).expect("a well-formed admission")
 }
 
 fn parse_error(text: &str) -> String {
@@ -345,7 +163,7 @@ fn parse_error(text: &str) -> String {
         .to_string()
 }
 
-fn spec_with_score(score: &str) -> PolicySpec {
+pub(in crate::document) fn spec_with_score(score: &str) -> PolicySpec {
     doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"filter":["healthy"],"score":[{score}],"pick":"best"}}}}}}"#
     ))
@@ -358,7 +176,7 @@ fn spec_with_pick(pick: &str) -> PolicySpec {
 }
 
 /// Two profiles and an allow-listed header, for the binding tests.
-fn spec_with_binding(binding: &str) -> PolicySpec {
+pub(super) fn spec_with_binding(binding: &str) -> PolicySpec {
     doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"p":{{"pick":"best"}},"q":{{"pick":"random"}}}},"bindings":[{binding}]}}"#
     ))
@@ -568,8 +386,11 @@ fn shadow_refuses_a_bad_value_by_its_key_or_its_form() {
     );
 }
 
+/// A shadow profile may hold a stage that opens a plugin's scope, at any
+/// of its three places: under a binding of one profile, and on either
+/// side of a pair.
 #[test]
-fn shadow_refuses_each_stage_that_opens_a_plugin_scope_by_name() {
+fn a_shadow_takes_a_stage_that_opens_a_plugin_scope_under_a_single_and_on_a_pairs_side() {
     #[derive(Debug)]
     struct Scoped;
 
@@ -635,34 +456,36 @@ fn shadow_refuses_each_stage_that_opens_a_plugin_scope_by_name() {
         .and_then(|catalog| catalog.scorer("scoped-scorer", || Box::new(Scoped)))
         .and_then(|catalog| catalog.picker("scoped-picker", || Box::new(Scoped)))
         .expect("the stage names are available");
-    for (profile, name) in [
-        (
-            r#"{"filter":["scoped-filter"],"pick":"best"}"#,
-            "scoped-filter",
-        ),
-        (
-            r#"{"score":["scoped-scorer"],"pick":"best"}"#,
-            "scoped-scorer",
-        ),
-        (r#"{"pick":"scoped-picker"}"#, "scoped-picker"),
+    let pair = r#"{"plan":"pd-pair","profiles":{"prefill":"p","decode":"p"},"shadow":"#;
+    for profile in [
+        r#"{"filter":["scoped-filter"],"pick":"best"}"#,
+        r#"{"score":["scoped-scorer"],"pick":"best"}"#,
+        r#"{"pick":"scoped-picker"}"#,
     ] {
-        let mut spec = spec_with_binding(r#"{"profile":"p","shadow":"q"}"#);
-        spec.profiles.insert(
-            "q".into(),
-            serde_json::from_str(profile).expect("a profile"),
-        );
-        assert_eq!(
+        let with = |binding: &str| {
+            let mut spec = spec_with_binding(binding);
+            let scoped = serde_json::from_str(profile).expect("a profile");
+            spec.profiles.insert("q".into(), scoped);
             spec.validate_in(&catalog, &[])
-                .expect_err("the stage needs a scope"),
-            SpecError::NotInBuild {
-                path: "bindings[0].shadow".into(),
-                what: name,
-            }
-        );
+        };
+        // Under a binding of one profile the engine opens the scope for
+        // the shadow's run.
+        let single = with(r#"{"profile":"p","shadow":"q"}"#);
+        let single = single.expect("a single's shadow may hold such a stage");
+        let binding = single.binding("m", Phase::Single);
+        assert_eq!(binding.expect("the binding").shadow, Some(1));
+        // A side of a pair takes one too: the engine opens the scope for
+        // that side's run.
+        for (side, shadows) in [("prefill", [Some(1), None]), ("decode", [None, Some(1)])] {
+            let pair = with(&format!(r#"{pair}{{"{side}":"q"}}}}"#));
+            let pair = pair.expect("a side's shadow may hold such a stage");
+            let binding = pair.binding("m", Phase::Prefill).expect("the binding");
+            assert_eq!([binding.shadow, binding.decode_shadow], shadows, "{side}");
+        }
     }
 }
 
-fn spec_with_view(view: &str) -> PolicySpec {
+pub(in crate::document) fn spec_with_view(view: &str) -> PolicySpec {
     doc(&format!(
         r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"p":{{"pick":"best"}}}}}}"#
     ))
@@ -1064,10 +887,10 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
     assert!(!serialized.contains("kind"), "{serialized}");
 
     let err = parse_error(
-        r#"{ "apiVersion": "smg.policy/v1", "plugins": [],
+        r#"{ "apiVersion": "smg.policy/v1", "stages": [],
           "profiles": { "p": { "pick": "random" } } }"#,
     );
-    assert!(err.contains("unknown field `plugins`"), "{err}");
+    assert!(err.contains("unknown field `stages`"), "{err}");
     let err = parse_error(
         r#"{ "apiVersion": "smg.policy/v1",
           "profiles": { "p": { "pick": "random" } },
@@ -1080,6 +903,20 @@ fn a_kind_line_is_refused_naming_the_decision_and_an_unknown_field_by_name() {
           "bindings": [ { "profile": "p", "sessions": { "ttl": 600 } } ] }"#,
     );
     assert!(err.contains("unknown field `ttl`"), "{err}");
+}
+
+/// A `kind` with no value reads as left out: the document is the one
+/// without the line, and it validates.
+#[test]
+fn a_kind_with_no_value_reads_as_left_out() {
+    let no_value = doc(r#"{ "apiVersion": "smg.policy/v1", "kind": null,
+          "profiles": { "p": { "pick": "random" } } }"#);
+    let left_out = doc(r#"{ "apiVersion": "smg.policy/v1",
+          "profiles": { "p": { "pick": "random" } } }"#);
+    assert_eq!(no_value, left_out);
+    no_value
+        .validate()
+        .expect("a kind with no value reads as left out");
 }
 
 /// A key written twice in one of the document's maps is refused by name
@@ -1123,19 +960,19 @@ fn a_map_key_written_twice_is_refused_by_name() {
 #[test]
 fn a_map_key_written_twice_in_yaml_is_refused_by_name() {
     let documents = [
-            (
-                "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\n  p: {pick: round-robin}\n",
-                "p",
-            ),
-            (
-                "apiVersion: smg.policy/v1\nindex:\n  \"a*\": {}\n  \"a*\": {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",
-                "a*",
-            ),
-            (
-                "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\nbindings:\n  - match: {model: \"*\"}\n    profiles: {single: p, single: p}\n",
-                "single",
-            ),
-        ];
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\n  p: {pick: round-robin}\n",
+            "p",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nindex:\n  \"a*\": {}\n  \"a*\": {ttl_s: 1}\nprofiles:\n  p: {pick: random}\n",
+            "a*",
+        ),
+        (
+            "apiVersion: smg.policy/v1\nprofiles:\n  p: {pick: random}\nbindings:\n  - match: {model: \"*\"}\n    profiles: {single: p, single: p}\n",
+            "single",
+        ),
+    ];
     for (document, key) in documents {
         let refused = serde_yaml::from_str::<PolicySpec>(document)
             .expect_err("a key written twice")
@@ -1473,22 +1310,37 @@ fn weights_whose_sum_gives_no_finite_share_are_refused_at_the_score_list() {
         .expect("a sum in the normal range");
 }
 
-/// A profile with a stage this build does not carry is judged by the
-/// weights the build does carry only where a part decides for the
-/// whole. A part with no finite reciprocal defers with the profile:
-/// the stage left out may bring the sum into range. An infinite part
-/// is refused: no weight left out can bring it back.
+/// The uncached credit validates beside a hash index, as it does beside a
+/// tree index and beside none: the validator refuses the word nowhere. A
+/// single request under a hash index may be decided inside a placement
+/// map its host lends, and its pick of a worker the request's head names
+/// states the head, which the profile's count of sends reads. The classic
+/// policy credits a holder of its map the boundary it holds
+/// (`select_worker_hash`, model_gateway/src/policies/cache_aware.rs). So
+/// beside each index the profile's count credits a send's remainder where
+/// the profile writes the word, and counts every send whole where it
+/// unsets the word or leaves it out.
 #[test]
-fn a_deferred_profile_is_refused_for_an_infinite_part_of_its_weights_alone() {
-    let deferred = r#"{"prefix-affinity":{"decay":0.9}}"#;
-    let small = format!(r#"{{"least-load":{{"weight":1e-40}}}},{deferred}"#);
-    let (path, what) = not_in_build(&spec_with_score(&small));
-    assert_eq!(path, "profiles.p.score[1].prefix-affinity");
-    assert!(what.contains("prefix-affinity"), "{what}");
-    let large = format!(
-        r#"{{"least-load":{{"weight":3e38}}}},{{"least-requests":{{"weight":3e38}}}},{deferred}"#
-    );
-    assert_eq!(bad_field(&spec_with_score(&large)), "profiles.p.score");
+fn the_uncached_credit_validates_beside_a_hash_index() {
+    let with = |index: &str, spill: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"boundaries":[512,2048]}},"index":{index},"profiles":{{"p":{{"score":["least-load",{{"prefix-affinity":{{"spill":{spill}}}}}],"pick":"best"}}}}}}"#
+        ))
+    };
+    let words = [
+        (r#"{"uncached_credit":true}"#, true),
+        (r#"{"uncached_credit":false}"#, false),
+        ("{}", false),
+    ];
+    for index in [r#"{"chat-*":{"kind":"hash"}}"#, r#"{"chat-*":{}}"#, "{}"] {
+        for (spill, credits) in words {
+            let engine = with(index, spill).validate();
+            let engine = engine.unwrap_or_else(|refusal| panic!("{index} {spill}: {refusal:?}"));
+            let counts = engine.sent_credits.iter();
+            let credited = counts.filter(|count| count.credits_remainder()).count();
+            assert_eq!(credited, usize::from(credits), "{index} {spill}");
+        }
+    }
 }
 
 #[test]
@@ -1598,33 +1450,6 @@ fn the_view_refuses_denied_duplicate_and_malformed_headers() {
 }
 
 #[test]
-fn a_generation_is_refused_for_a_header_the_host_denies() {
-    let tenant = spec_with_view(r#"{"headers":["x-smg-tenant-id"]}"#);
-    assert!(AppliedSpec::validate(&tenant).is_ok());
-    assert_eq!(
-        AppliedSpec::validate_with(&tenant, &["X-SMG-Tenant-Id"]).err(),
-        Some(SpecError::DeniedHeader {
-            path: "view.headers[0]".into(),
-            name: "x-smg-tenant-id".into()
-        })
-    );
-}
-
-#[test]
-fn a_generation_declares_the_needs_of_its_engine() {
-    for name in PRESETS {
-        let document = PolicySpec::preset(name).expect(name);
-        let applied = AppliedSpec::validate(&document).expect(name);
-        assert_eq!(applied.needs(), applied.engine().needs(), "{name}");
-    }
-    let cache_aware = PolicySpec::preset("cache_aware").expect("a preset of this build");
-    let needs = AppliedSpec::validate(&cache_aware)
-        .expect("a preset validates")
-        .needs();
-    assert!(needs.loads && needs.events && needs.affinity);
-}
-
-#[test]
 fn the_view_lists_at_most_256_headers() {
     let with_headers = |count: usize| {
         let names: Vec<String> = (0..count).map(|i| format!("\"x-h{i}\"")).collect();
@@ -1653,7 +1478,7 @@ fn the_view_checks_block_size_boundaries_and_the_hash_cap() {
         bad_field(&spec_with_view(r#"{"boundaries":[0,16]}"#)),
         "view.boundaries[0]"
     );
-    for boundaries in ["[256,128]", "[256,256]"] {
+    for boundaries in ["[256,128]", "[256,256]", "[16,0]"] {
         assert_eq!(
             bad_field(&spec_with_view(&format!(
                 r#"{{"boundaries":{boundaries}}}"#
@@ -1744,70 +1569,6 @@ fn a_view_that_declares_no_list_is_written_as_before() {
 }
 
 #[test]
-fn the_lists_read_a_worker_by_position_and_by_bit() {
-    let labels = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-        let owned = |(key, value): &(&str, &str)| ((*key).to_string(), (*value).to_string());
-        pairs.iter().map(owned).collect()
-    };
-    let spec = spec_with_view(
-        r#"{"labels":["tier","tier=gold","note=a=b"],"zones":["east","west"],"engines":["alpha","beta"]}"#,
-    );
-    let applied = AppliedSpec::validate(&spec).expect("the document validates");
-    let lists = applied.lists();
-    assert!(!lists.is_empty());
-    let held = labels(&[("tier", "gold"), ("note", "a=b")]);
-    let gold = lists.positions("beta", Some("west"), &held);
-    assert_eq!((gold.engine_kind, gold.zone, gold.labels), (2, 2, 0b111));
-    assert_eq!(lists.outside("beta", Some("west")), (false, false));
-    let held = labels(&[("tier", "silver"), ("note", "a")]);
-    let silver = lists.positions("alpha", Some("east"), &held);
-    assert_eq!(
-        (silver.engine_kind, silver.zone, silver.labels),
-        (1, 1, 0b001)
-    );
-    // Each position is read from its own list: this worker's family
-    // stands second among the families, and its zone first among the
-    // zones.
-    let apart = lists.positions("beta", Some("east"), &labels(&[]));
-    assert_eq!((apart.engine_kind, apart.zone), (2, 1));
-    // A bit is the selector's place in the list, whatever the keys'
-    // order: two selectors of one key stand apart here.
-    let mixed = spec_with_view(r#"{"labels":["z","b=1","m","b","a=2","q=x"]}"#);
-    let mixed = AppliedSpec::validate(&mixed).expect("the document validates");
-    let held = labels(&[("a", "2"), ("b", "1"), ("c", "9"), ("m", ""), ("q", "y")]);
-    assert_eq!(mixed.lists().positions("", None, &held).labels, 0b01_1110);
-    // A name the list does not hold reads 0, and the narrow reader says
-    // it stands outside. No name reads 0 and is not outside.
-    let stray = lists.positions("gamma", Some("north"), &labels(&[]));
-    assert_eq!((stray.engine_kind, stray.zone, stray.labels), (0, 0, 0));
-    assert_eq!(lists.outside("gamma", Some("north")), (true, true));
-    for zone in [None, Some("")] {
-        assert_eq!(
-            lists.positions("", zone, &labels(&[])),
-            ViewListPositions::default()
-        );
-        assert_eq!(lists.outside("", zone), (false, false));
-    }
-    // The narrow reader answers its two bits apart, the family's first.
-    assert_eq!(lists.outside("gamma", Some("west")), (true, false));
-    assert_eq!(lists.outside("beta", Some("north")), (false, true));
-    // No list: every worker reads 0 and none is outside.
-    let none = AppliedSpec::validate(&spec_with_view("{}")).expect("the document validates");
-    assert!(none.lists().is_empty() && AppliedSpec::unbound().lists().is_empty());
-    let read = none.lists().positions("beta", Some("west"), &held);
-    assert_eq!(read, ViewListPositions::default());
-    assert_eq!(none.lists().outside("beta", Some("west")), (false, false));
-    // Lists name a family or a zone, or neither: label selectors alone
-    // name neither, and so does no list.
-    assert!(lists.names_a_family_or_zone());
-    assert!(!mixed.lists().names_a_family_or_zone());
-    assert!(!none.lists().names_a_family_or_zone());
-    // A family's position and a zone's are read from their own lists.
-    let crossed = lists.positions("alpha", Some("west"), &labels(&[]));
-    assert_eq!((crossed.engine_kind, crossed.zone), (1, 2));
-}
-
-#[test]
 fn the_index_map_is_per_model_glob_and_a_hash_index_needs_boundaries() {
     let with_index = |index: &str, view: &str| {
         doc(&format!(
@@ -1874,45 +1635,6 @@ fn a_source_left_out_reads_cache_events_and_sent_prefixes() {
     assert!(left_out.events && left_out.sent_prefixes);
     let index = needs(r#"{"prefix-affinity":{"source":"index"}}"#);
     assert!(index.events && !index.sent_prefixes);
-}
-
-#[test]
-fn least_cost_reads_the_compared_rows_whole_behind_a_rank() {
-    let spec = spec_with_score(
-        r#"{"least-cost":{"terms":{"load.running":7},"unreported":"missing-as-zero"}}"#,
-    );
-    let catalog = StageRegistry::builtin();
-    let entry = &spec.profiles["p"].score[0];
-    let from = StageInputs {
-        catalog: &catalog,
-        reports: LoadReportReader::new(None),
-        signals: &[],
-    };
-    let Scored::Typed(stage) = scored(
-        entry,
-        "p",
-        &At::new("profiles.p.score[0]"),
-        from,
-        SentSettings::default(),
-        &mut SentSlot::default(),
-    )
-    .expect("a built-in scorer") else {
-        panic!("a typed scorer");
-    };
-    let Resolved::Built(scorer) = scorer_of(
-        &stage,
-        Gates::of(None, None, None),
-        &spec.view,
-        &[],
-        || panic!("no term reads sends"),
-        &At::new("profiles.p.score[0].least-cost"),
-    )
-    .expect("valid parameters") else {
-        panic!("least-cost is built");
-    };
-    assert_eq!(scorer.name(), "least-cost");
-    assert!(scorer.row_wise());
-    assert!(!scorer.front_wise());
 }
 
 /// Only a `sent.` term makes the profile's count of sends, and a time
@@ -2100,661 +1822,6 @@ fn a_later_count_keeps_the_sends_its_own_limit_still_counts() {
     assert_eq!(held, [1, 1], "under the limit `q` had and a longer one");
 }
 
-/// A later spec keeps the stage objects of each profile whose name and
-/// text did not change, and builds every other profile's anew. A count
-/// of sends stands where a profile that reads it is kept, whichever of
-/// its other readers changed, left or came. A spec that changes
-/// `signals` builds every profile anew, and so does one that changes
-/// the view's age limit of load reports.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_later_spec_keeps_the_stages_of_a_profile_whose_text_did_not_change() {
-    let standing = AppliedSpec::validate(&doc(KEPT)).expect("a valid document");
-    type Edit = fn(&mut PolicySpec);
-    let filter_of_q: Edit = |spec| {
-        let q = spec.profiles.get_mut("q").expect("the profile");
-        q.filter.push("healthy".into());
-    };
-    let pick_of_r: Edit = |spec| {
-        let r = spec.profiles.get_mut("r").expect("the profile");
-        r.pick = "round-robin".into();
-    };
-    // The same stages by name under another weight: the text alone moved.
-    let weight_of_q: Edit = |spec| {
-        let q = spec.profiles.get_mut("q").expect("the profile");
-        let score = serde_json::from_str(r#"[{"least-load":{"weight":2}}]"#);
-        q.score = score.expect("a score");
-    };
-    // The first reader of the count goes: `q` keeps the count.
-    let without_p: Edit = |spec| {
-        spec.profiles.remove("p");
-        spec.bindings.remove(0);
-    };
-    // A later reader of the count goes: `p` keeps the count.
-    let without_q: Edit = |spec| {
-        spec.profiles.remove("q");
-        spec.bindings.remove(1);
-    };
-    // A reader of the count comes: the others and the count stand.
-    let with_s: Edit = |spec| {
-        let s = serde_json::from_str(r#"{"score":["least-load"],"pick":"best"}"#);
-        spec.profiles.insert("s".into(), s.expect("a profile"));
-        let bound = serde_json::from_str(r#"{"match":{"model":"s"},"profile":"s"}"#);
-        spec.bindings.insert(0, bound.expect("a binding"));
-    };
-    let view: Edit = |spec| spec.view.max_report_age_ms = Some(900);
-    let signals: Edit = |spec| {
-        let signal = serde_json::from_str(r#"{"unit":"tokens"}"#);
-        spec.signals
-            .insert("free".into(), signal.expect("a signal"));
-    };
-    // The edit, the profiles kept and whether the count is.
-    let cases: [(Edit, [bool; 3], bool); 9] = [
-        (|_| {}, [true; 3], true),
-        (filter_of_q, [true, false, true], true),
-        (weight_of_q, [true, false, true], true),
-        (pick_of_r, [true, true, false], true),
-        (without_p, [false, true, true], true),
-        (without_q, [true, false, true], true),
-        (with_s, [true; 3], true),
-        (view, [false; 3], false),
-        (signals, [false; 3], false),
-    ];
-    for (at, (edit, profiles, count)) in cases.into_iter().enumerate() {
-        let mut later = doc(KEPT);
-        edit(&mut later);
-        let mut next = AppliedSpec::validate(&later).expect("a valid document");
-        next.keep_from(&standing);
-        assert_eq!(kept(&next, &standing), (profiles, count), "case {at}");
-    }
-}
-
-/// A later spec whose view differs in its header list alone keeps its
-/// profiles, however the list changed: it grew, it shrank, or it
-/// changed inside. Each other field of the view, changed alone, builds
-/// every profile anew, beside the same header list and beside another.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_view_that_differs_in_its_header_list_alone_keeps_every_profile() {
-    let listing = |headers: &[&str]| {
-        let mut spec = doc(KEPT);
-        spec.view.headers = headers.iter().map(|name| (*name).to_owned()).collect();
-        spec
-    };
-    let applied = |spec: &PolicySpec| AppliedSpec::validate(spec).expect("a valid document");
-    // The standing list and the later one.
-    let lists: [(&[&str], &[&str]); 9] = [
-        (&["x-a"], &["x-a"]),
-        (&["x-a"], &["x-a", "x-b"]),
-        (&["x-a", "x-b"], &["x-a"]),
-        (&[], &["x-a"]),
-        (&["x-a"], &[]),
-        (&["x-a", "x-b"], &["x-b", "x-a"]),
-        (&["x-a", "x-b"], &["x-b"]),
-        (&["x-b"], &["x-a", "x-b"]),
-        (&["x-a", "x-b"], &["x-a", "x-c"]),
-    ];
-    for (at, (stood, later)) in lists.into_iter().enumerate() {
-        let standing = applied(&listing(stood));
-        let mut next = applied(&listing(later));
-        next.keep_from(&standing);
-        assert_eq!(kept(&next, &standing), ([true; 3], true), "lists {at}");
-    }
-    // Each other field of the view, changed alone.
-    type Edit = fn(&mut ViewSpec);
-    let fields: [Edit; 7] = [
-        |view| view.block_size = Some(32),
-        |view| view.boundaries = vec![64],
-        |view| view.max_block_hashes = 512,
-        |view| view.max_report_age_ms = Some(900),
-        |view| view.labels = vec!["tier".to_owned()],
-        |view| view.zones = vec!["east".to_owned()],
-        |view| view.engines = vec!["alpha".to_owned()],
-    ];
-    let standing = applied(&listing(&["x-a"]));
-    for (at, edit) in fields.into_iter().enumerate() {
-        for later in [&["x-a"][..], &["x-b", "x-a"]] {
-            let mut other = listing(later);
-            edit(&mut other.view);
-            let mut next = applied(&other);
-            next.keep_from(&standing);
-            let none = ([false; 3], false);
-            assert_eq!(kept(&next, &standing), none, "field {at} beside {later:?}");
-        }
-    }
-    // A list that keeps its count and changes a name builds anew too: each
-    // of the four other lists is compared by what it holds.
-    let full = |edit: Edit| {
-        let mut spec = listing(&["x-a"]);
-        spec.view.boundaries = vec![64];
-        spec.view.labels = vec!["tier".to_owned()];
-        spec.view.zones = vec!["east".to_owned()];
-        spec.view.engines = vec!["alpha".to_owned()];
-        edit(&mut spec.view);
-        spec
-    };
-    let swaps: [Edit; 4] = [
-        |view| view.boundaries = vec![128],
-        |view| view.labels = vec!["rank".to_owned()],
-        |view| view.zones = vec!["west".to_owned()],
-        |view| view.engines = vec!["beta".to_owned()],
-    ];
-    let standing = applied(&full(|_| {}));
-    for (at, swap) in swaps.into_iter().enumerate() {
-        let mut next = applied(&full(swap));
-        next.keep_from(&standing);
-        assert_eq!(kept(&next, &standing), ([false; 3], false), "swap {at}");
-    }
-}
-
-/// Three profiles for a case of the keep: `p` and `q` read one count of
-/// sends, and `r` reads none.
-#[cfg(feature = "in-process")]
-const KEPT: &str = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["least-load"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"},"r":{"pick":"random"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"n"},"profile":"q"},{"match":{"model":"*"},"profile":"r"}]}"#;
-
-/// Which of [`KEPT`]'s three profiles `next` holds as `standing`'s own
-/// objects, each found by its name, and whether its first count of
-/// sends is `standing`'s.
-#[cfg(feature = "in-process")]
-fn kept(next: &AppliedSpec, standing: &AppliedSpec) -> ([bool; 3], bool) {
-    let (new, old) = (next.engine(), standing.engine());
-    let named = |engine: &Engine, name: &str| {
-        let mut profiles = engine.profiles().iter();
-        profiles.find(|profile| profile.name == name).cloned()
-    };
-    let same = |name| match (named(new, name), named(old, name)) {
-        (Some(new), Some(old)) => Arc::ptr_eq(&new, &old),
-        _ => false,
-    };
-    let count = Arc::ptr_eq(&new.sent_credits[0], &old.sent_credits[0]);
-    (["p", "q", "r"].map(same), count)
-}
-
-/// The keep stands between two specs validated over the stock table,
-/// or over one table of a host's own as it stood at both validations.
-/// Two tables of a host that hold the same names keep nothing, and
-/// neither does one table that took a stage between the two.
-#[cfg(feature = "in-process")]
-#[test]
-fn stages_are_kept_over_the_stock_table_or_one_table_as_it_stood() {
-    let own = || {
-        let mut own = StageRegistry::builtin();
-        let added = own.filter("guest", || Box::new(ReadsHashes("guest")));
-        added.expect("a free name");
-        own
-    };
-    let over = |stages: &StageRegistry| {
-        let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
-        spec.expect("a valid document")
-    };
-    let all = ([true; 3], true);
-    let none = ([false; 3], false);
-    let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
-        let mut next = over(stages);
-        next.keep_from(standing);
-        kept(&next, standing)
-    };
-    // Two stock tables, each built for its validation.
-    let stock = over(&StageRegistry::builtin());
-    assert_eq!(keeps(&stock, &StageRegistry::builtin()), all);
-    // One table of a host's own, at two validations.
-    let mut table = own();
-    let hosted = over(&table);
-    assert_eq!(keeps(&hosted, &table), all);
-    // The stock table behind a host's, and another table of the host's
-    // under the same names.
-    assert_eq!(keeps(&hosted, &StageRegistry::builtin()), none);
-    assert_eq!(keeps(&hosted, &own()), none);
-    // The one table again, behind a stage it took since.
-    let added = table.filter("late", || Box::new(ReadsHashes("late")));
-    added.expect("a free name");
-    assert_eq!(keeps(&hosted, &table), none);
-}
-
-/// Each of a table's six adders puts the table under a number of its
-/// own. So a table that took a stage by any of them keeps nothing
-/// behind the stock table, behind another table under the same names,
-/// or behind itself as it stood before a later stage.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_table_goes_under_a_number_of_its_own_by_each_of_its_six_adders() {
-    type Add = fn(&mut StageRegistry, &'static str);
-    let adders: [(&str, Add); 6] = [
-        ("filter", |table, name| {
-            let added = table.filter(name, move || Box::new(ReadsHashes(name)));
-            added.expect("a free name");
-        }),
-        ("filter_with", |table, name| {
-            let added = table.filter_with(name, move |_| Ok(Box::new(ReadsHashes(name))));
-            added.expect("a free name");
-        }),
-        ("scorer", |table, name| {
-            let added = table.scorer(name, move || Box::new(ReadsHashes(name)));
-            added.expect("a free name");
-        }),
-        ("scorer_with", |table, name| {
-            let added = table.scorer_with(name, move |_| Ok(Box::new(ReadsHashes(name))));
-            added.expect("a free name");
-        }),
-        ("picker", |table, name| {
-            let added = table.picker(name, move || Box::new(ReadsHashes(name)));
-            added.expect("a free name");
-        }),
-        ("picker_with", |table, name| {
-            let added = table.picker_with(name, move |_| Ok(Box::new(ReadsHashes(name))));
-            added.expect("a free name");
-        }),
-    ];
-    let over = |stages: &StageRegistry| {
-        let spec = AppliedSpec::validate_in(&doc(KEPT), stages, &[]);
-        spec.expect("a valid document")
-    };
-    let (all, none) = (([true; 3], true), ([false; 3], false));
-    let keeps = |standing: &AppliedSpec, stages: &StageRegistry| {
-        let mut next = over(stages);
-        next.keep_from(standing);
-        kept(&next, standing)
-    };
-    for (adder, add) in adders {
-        let own = || {
-            let mut own = StageRegistry::builtin();
-            add(&mut own, "guest");
-            own
-        };
-        let mut table = own();
-        let hosted = over(&table);
-        assert_eq!(keeps(&hosted, &table), all, "{adder}: the one table");
-        let stock = StageRegistry::builtin();
-        assert_eq!(keeps(&hosted, &stock), none, "{adder}: the stock table");
-        assert_eq!(keeps(&hosted, &own()), none, "{adder}: another table");
-        add(&mut table, "late");
-        assert_eq!(keeps(&hosted, &table), none, "{adder}: a stage since");
-    }
-}
-
-/// A profile is kept only where its stages bear the standing profile's
-/// names in their order: a factory that builds a stage of another name
-/// at a later call has its profile built new, and kept once the name
-/// stands again.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_profile_whose_factory_builds_a_stage_of_another_name_is_built_new() {
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-    let calls = AtomicUsize::new(0);
-    let mut own = StageRegistry::builtin();
-    // The registration asks the name once, then each validation builds.
-    let added = own.picker("turns", move || {
-        let call = calls.fetch_add(1, Relaxed);
-        Box::new(ReadsHashes(
-            ["turns", "turns", "another", "another"][call.min(3)],
-        ))
-    });
-    added.expect("a free name");
-    let document = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"turns"}}}"#);
-    let validated = || AppliedSpec::validate_in(&document, &own, &[]);
-    let same = |next: &AppliedSpec, standing: &AppliedSpec| {
-        let (new, old) = (next.engine(), standing.engine());
-        Arc::ptr_eq(&new.profiles()[0], &old.profiles()[0])
-    };
-    let standing = validated().expect("a valid document");
-    let mut next = validated().expect("a valid document");
-    next.keep_from(&standing);
-    assert!(!same(&next, &standing), "another name: built new");
-    let mut third = validated().expect("a valid document");
-    third.keep_from(&next);
-    assert!(same(&third, &next), "the same name again: kept");
-}
-
-/// A profile is kept only where its stages say of themselves what the
-/// standing ones said. A factory that builds, at a later call, a stage
-/// that answers otherwise one thing a validation or the engine reads
-/// of a stage has its profile built new: the words it takes, the load
-/// reports, a need, a mark, its ranks, the rule of its heads, its
-/// warm-up ruling, a filter of another type under one name, the
-/// lifecycle's calls, or no ask for the count of sends. The other
-/// reader of its count of sends is kept, and the count with it. The
-/// same stage again is kept.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
-    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-
-    use crate::{
-        engine::{ScoreSpread, WarmUpRule},
-        policies::prefix_hash::HeadRule,
-        stages::filters::Healthy,
-        tracking::{EventKind, EventSet},
-    };
-
-    /// A scorer that says of itself what its factory read at its build.
-    #[derive(Debug)]
-    struct Says(u8);
-    impl Lifecycle for Says {
-        fn keeps_loads(&self) -> bool {
-            self.0 == 2
-        }
-
-        fn needs_lifecycle(&self) -> bool {
-            self.0 == 9
-        }
-
-        fn hears(&self) -> EventSet {
-            let heard = [EventSet::NONE, EventSet::NONE.with(EventKind::Completed)];
-            heard[usize::from(self.0 == 1)]
-        }
-    }
-    impl Scorer for Says {
-        fn name(&self) -> &'static str {
-            "says"
-        }
-
-        fn score(
-            &self,
-            _: &RequestFacts<'_>,
-            _: &[Candidate],
-            _: &[u32],
-            out: &mut [f32],
-        ) -> TieBand {
-            out.fill(0.0);
-            TieBand::NORMALIZED
-        }
-
-        fn needs(&self) -> Needs {
-            Needs {
-                text: self.0 == 3,
-                ..Needs::default()
-            }
-        }
-
-        fn places_by_key_text(&self) -> bool {
-            self.0 == 4
-        }
-
-        fn spread(&self) -> ScoreSpread {
-            ScoreSpread::Levels(if self.0 == 5 { 0.25 } else { 0.5 })
-        }
-
-        fn places_by_heads(&self) -> Option<HeadRule<'_>> {
-            let rule = HeadRule {
-                depth: 1,
-                boundaries: &[],
-            };
-            (self.0 == 6).then_some(rule)
-        }
-
-        fn warm_up_rule(&self) -> Option<WarmUpRule> {
-            let rule = WarmUpRule {
-                window_micros: 1,
-                blocks: 1,
-                thin_ratio: 0.5,
-            };
-            (self.0 == 7).then_some(rule)
-        }
-    }
-    /// A guest filter that says what `healthy` says, and is no type of
-    /// the engine's own.
-    #[derive(Debug)]
-    struct Wraps(&'static str);
-    impl Filter for Wraps {
-        fn name(&self) -> &'static str {
-            self.0
-        }
-
-        fn keep(&self, facts: &RequestFacts<'_>, row: &Candidate, cx: &Constraints<'_>) -> bool {
-            Healthy.keep(facts, row, cx)
-        }
-
-        fn refuses_by_reports(&self) -> bool {
-            Healthy.refuses_by_reports()
-        }
-
-        fn row_wise(&self) -> bool {
-            Healthy.row_wise()
-        }
-    }
-
-    let says = Arc::new(AtomicU8::new(u8::MAX));
-    let (scorer, filter) = (Arc::clone(&says), Arc::clone(&says));
-    let mut own = StageRegistry::builtin();
-    // The guest asks its build for the profile's count of sends, but at
-    // the last turn.
-    let added = own.scorer_with("says", move |build| {
-        let said = scorer.load(Relaxed);
-        if said != 10 {
-            let _count = build.dispatch_credit();
-        }
-        Ok(Box::new(Says(said)))
-    });
-    added.expect("a free name");
-    // The registration asks the name once: `guest`. A validation then
-    // builds a filter that names itself `healthy`, the engine's own
-    // type at the last turn.
-    let added = own.filter("guest", move || match filter.load(Relaxed) {
-        u8::MAX => Box::new(Wraps("guest")),
-        8 => Box::new(Healthy),
-        _ => Box::new(Wraps("healthy")),
-    });
-    added.expect("a free name");
-    // `p` and `q` read one count of sends, and `p` holds the guests.
-    let document = doc(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["guest"],"score":["says"],"pick":"best"},"q":{"score":["least-load"],"pick":"best"}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"*"},"profile":"q"}]}"#,
-    );
-    let validated = || AppliedSpec::validate_in(&document, &own, &[]);
-    let worker = crate::engine::WorkerId(7);
-    let target = crate::engine::Target {
-        id: worker,
-        ..Default::default()
-    };
-    let all = ([true, true, false], true);
-    let beside = ([false, true, false], true);
-    let turns = [
-        (1, "other words"),
-        (2, "load reports"),
-        (3, "another need"),
-        (4, "another mark"),
-        (5, "other ranks"),
-        (6, "a rule of heads"),
-        (7, "a warm-up ruling"),
-        (8, "a filter of another type"),
-        (9, "the lifecycle's calls"),
-        (10, "no ask for the count"),
-    ];
-    for (other, what) in turns {
-        says.store(0, Relaxed);
-        let standing = validated().expect("a valid document");
-        let lease = crate::tracking::Lease::default();
-        let engine = standing.engine();
-        engine.on_dispatched(&lease, &target, crate::tracking::Side::Single, 0);
-        says.store(other, Relaxed);
-        let mut next = validated().expect("a valid document");
-        next.keep_from(&standing);
-        assert_eq!(kept(&next, &standing), beside, "{what}: `p` alone anew");
-        next.engine().succeed(standing.engine());
-        let held = next.engine().sent_credits[0].credits().held(worker);
-        assert_eq!(held, 1, "{what}: the count stands with its send");
-        let mut third = validated().expect("a valid document");
-        third.keep_from(&next);
-        assert_eq!(kept(&third, &next), all, "{what}: the same stage again");
-    }
-}
-
-/// A spec that keeps one count of sends and builds a second, under
-/// settings no standing count has, counts a send behind it once in
-/// each. The count kept is the standing object: it takes nothing over.
-/// The count built beside it takes a copy of the send the kept one
-/// holds and shares none of its entries.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_count_built_beside_a_count_kept_takes_a_copy_of_its_sends() {
-    let one =
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["least-load"],"pick":"best"}}}"#;
-    let two = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["least-load"],"pick":"best"},"q":{"score":["least-load"],"pick":"best","sent_ttl_ms":43}},"bindings":[{"match":{"model":"m"},"profile":"p"},{"match":{"model":"*"},"profile":"q"}]}"#;
-    let worker = crate::engine::WorkerId(7);
-    let target = crate::engine::Target {
-        id: worker,
-        ..Default::default()
-    };
-    let send = |spec: &AppliedSpec| {
-        let lease = crate::tracking::Lease::default();
-        spec.engine()
-            .on_dispatched(&lease, &target, crate::tracking::Side::Single, 0);
-    };
-    let standing = AppliedSpec::validate(&doc(one)).expect("a valid document");
-    send(&standing);
-    let mut next = AppliedSpec::validate(&doc(two)).expect("a valid document");
-    next.keep_from(&standing);
-    next.engine().succeed(standing.engine());
-    send(&next);
-    let counts = &next.engine().sent_credits;
-    let kept = Arc::ptr_eq(&counts[0], &standing.engine().sent_credits[0]);
-    assert!(kept, "the count of `p` is the standing one");
-    let held: Vec<_> = counts
-        .iter()
-        .map(|count| count.credits().held(worker))
-        .collect();
-    assert_eq!(held, [2, 2], "each send once in each count");
-}
-
-/// A count built beside a reader kept follows the standing one. The
-/// engine goes on with the standing count, a send behind the keep is
-/// counted once, and a worker first heard there stands once, for the
-/// reader kept and for the reader built new.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_count_built_beside_a_reader_kept_follows_the_standing_one() {
-    let send = |spec: &AppliedSpec, worker: u64| {
-        let target = crate::engine::Target {
-            id: crate::engine::WorkerId(worker),
-            ..Default::default()
-        };
-        let lease = crate::tracking::Lease::default();
-        spec.engine()
-            .on_dispatched(&lease, &target, crate::tracking::Side::Single, 0);
-    };
-    let standing = AppliedSpec::validate(&doc(KEPT)).expect("a valid document");
-    send(&standing, 7);
-    // The text of `q` moves: it is built new beside `p`, which is kept.
-    let mut later = doc(KEPT);
-    let q = later.profiles.get_mut("q").expect("the profile");
-    q.filter.push("healthy".into());
-    let mut next = AppliedSpec::validate(&later).expect("a valid document");
-    let built = Arc::clone(&next.engine().sent_credits[0]);
-    next.keep_from(&standing);
-    next.engine().succeed(standing.engine());
-    let own = &next.engine().sent_credits[0];
-    let stands = Arc::ptr_eq(own, &standing.engine().sent_credits[0]);
-    assert!(stands, "the engine goes on with the standing count");
-    assert!(!Arc::ptr_eq(own, &built), "the count built is in no list");
-    send(&next, 9);
-    let held = |count: &DispatchCredit| {
-        [7, 9].map(|worker| count.credits().held(crate::engine::WorkerId(worker)))
-    };
-    assert_eq!(held(&built), [1, 1], "read through the count built");
-    assert_eq!(held(own), [1, 1], "each send once");
-}
-
-/// Each later spec adds a reader of the one count. The count each
-/// build made follows the first spec's count, and no chain of them
-/// grows: every reader reads the first count's own entries, and a
-/// worker first heard behind the third spec stands once.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_count_followed_across_three_specs_is_one_set_of_entries() {
-    let with = |names: &str| {
-        let profile = r#"{"score":["least-load"],"pick":"best"}"#;
-        let named = |name: char| format!(r#""{name}":{profile}"#);
-        let bound = |name: char| format!(r#"{{"match":{{"model":"{name}"}},"profile":"{name}"}}"#);
-        let profiles: Vec<String> = names.chars().map(named).collect();
-        let bindings: Vec<String> = names.chars().map(bound).collect();
-        let (profiles, bindings) = (profiles.join(","), bindings.join(","));
-        let text = format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{{profiles}}},"bindings":[{bindings}]}}"#
-        );
-        AppliedSpec::validate(&doc(&text)).expect("a valid document")
-    };
-    let first = with("p");
-    let mut second = with("pq");
-    let built_second = Arc::clone(&second.engine().sent_credits[0]);
-    second.keep_from(&first);
-    second.engine().succeed(first.engine());
-    let mut third = with("pqs");
-    let built_third = Arc::clone(&third.engine().sent_credits[0]);
-    third.keep_from(&second);
-    third.engine().succeed(second.engine());
-    let worker = crate::engine::WorkerId(9);
-    let target = crate::engine::Target {
-        id: worker,
-        ..Default::default()
-    };
-    let lease = crate::tracking::Lease::default();
-    let engine = third.engine();
-    engine.on_dispatched(&lease, &target, crate::tracking::Side::Single, 0);
-    let leader = &first.engine().sent_credits[0];
-    assert!(
-        Arc::ptr_eq(leader, &engine.sent_credits[0]),
-        "the engine's own"
-    );
-    for count in [leader, &built_second, &built_third] {
-        let entries = std::ptr::eq(count.credits(), leader.credits());
-        assert!(entries, "the first count's own entries, by no chain");
-        assert_eq!(count.credits().held(worker), 1);
-    }
-}
-
-/// A count built new under settings no standing count has takes its
-/// copy from the counts that stand, kept from an earlier spec or built
-/// by the standing one, and shares the entries of none. A send said
-/// under the second spec is in each of its counts, and the third
-/// spec's new count holds it once.
-#[cfg(feature = "in-process")]
-#[test]
-fn a_count_built_new_takes_its_copy_among_counts_kept_and_counts_built() {
-    let spec = |profiles: &[(&str, u32)]| {
-        let block = |&(name, ttl): &(&str, u32)| {
-            let stages = r#""score":["least-load"],"pick":"best""#;
-            format!(r#""{name}":{{{stages},"sent_ttl_ms":{ttl}}}"#)
-        };
-        let bound = |&(name, _): &(&str, u32)| {
-            format!(r#"{{"match":{{"model":"{name}"}},"profile":"{name}"}}"#)
-        };
-        let blocks: Vec<String> = profiles.iter().map(block).collect();
-        let bindings: Vec<String> = profiles.iter().map(bound).collect();
-        let (blocks, bindings) = (blocks.join(","), bindings.join(","));
-        let text = format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{{blocks}}},"bindings":[{bindings}]}}"#
-        );
-        AppliedSpec::validate(&doc(&text)).expect("a valid document")
-    };
-    let first = spec(&[("a", 40), ("b", 41), ("x", 42)]);
-    // `c` reads the count kept for `x`, and `m` a count built new.
-    let mut second = spec(&[("a", 40), ("b", 41), ("c", 42), ("m", 43), ("x", 42)]);
-    second.keep_from(&first);
-    second.engine().succeed(first.engine());
-    let worker = crate::engine::WorkerId(7);
-    let target = crate::engine::Target {
-        id: worker,
-        ..Default::default()
-    };
-    let lease = crate::tracking::Lease::default();
-    let standing = second.engine();
-    standing.on_dispatched(&lease, &target, crate::tracking::Side::Single, 0);
-    // `b` goes, and `m` writes another limit: no standing count has
-    // its new count's settings.
-    let mut third = spec(&[("a", 40), ("c", 42), ("m", 44), ("x", 42)]);
-    third.keep_from(&second);
-    third.engine().succeed(standing);
-    let entries = |count: &Arc<DispatchCredit>| count.credits().tally.load_full();
-    let mut counts = third.engine().sent_credits.iter();
-    let new = counts.find(|count| count.settings.ttl_ms == Some(44));
-    let new = new.expect("the count under the new limit");
-    assert_eq!(new.credits().held(worker), 1, "a copy of the send");
-    let own = entries(new);
-    let stood = standing.sent_credits.iter().map(entries);
-    let shared = stood.filter(|stood| Arc::ptr_eq(stood, &own)).count();
-    assert_eq!(shared, 0, "the entries of no standing count");
-}
-
 #[test]
 fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name() {
     let in_build = [
@@ -2788,25 +1855,15 @@ fn every_catalog_scorer_parses_and_the_ones_this_build_lacks_are_refused_by_name
         r#"{"kv-pressure":{"spread":0.3,"ceiling":0.9}}"#,
         r#"{"warmup-slice":{"secs":0,"miss_share":0.5}}"#,
         r#"{"prefix-affinity":{"threshold":0.5,"source":"merged","spill":{"abs":8,"rel":2.0}}}"#,
+        r#"{"prefix-affinity":{"decay":0.9}}"#,
+        r#"{"prefix-affinity":{"decay":0.9,"temperature":0.05}}"#,
+        r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#,
+        r#"{"prefix-affinity":{"accounting_ttl_ms":200,"source":"predictor"}}"#,
+        r#"{"prefix-affinity":{"accounting_ttl_ms":200,"decay":0.9,"temperature":0.05}}"#,
+        r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#,
         r#"{"bucket":{"abs_threshold":32,"rel_threshold":1.0001,"adjust_interval_s":5}}"#,
     ] {
         assert!(spec_with_score(score).validate().is_ok(), "{score}");
-    }
-    let with_params = [
-        (r#"{"prefix-affinity":{"decay":0.9}}"#, "prefix-affinity"),
-        (
-            r#"{"prefix-affinity":{"accounting_ttl_ms":200}}"#,
-            "prefix-affinity",
-        ),
-        (
-            r#"{"prefix-affinity":{"spill":{"uncached_credit":true}}}"#,
-            "prefix-affinity",
-        ),
-    ];
-    for (score, name) in with_params {
-        let (path, what) = not_in_build(&spec_with_score(score));
-        assert_eq!(path, format!("profiles.p.score[0].{name}"), "{score}");
-        assert!(what.contains(name), "{what}");
     }
     // The resident-work scorer is in the build with its parameter, and
     // reads the load reports.
@@ -2894,16 +1951,157 @@ fn a_prefix_depth_the_view_cannot_carry_is_refused() {
         )
     );
     assert_eq!(
-            boundary("[64,4112]"),
-            (
-                "view.boundaries[1]".to_string(),
-                "at most view.max_block_hashes blocks of view.block_size under a consistent-hash prefix key"
-            )
-        );
+        boundary("[64,4112]"),
+        (
+            "view.boundaries[1]".to_string(),
+            "at most view.max_block_hashes blocks of view.block_size under a consistent-hash prefix key"
+        )
+    );
     // A view that no prefix key reads keeps such boundaries.
     assert!(spec_with_view(r#"{"boundaries":[8,4112]}"#)
         .validate()
         .is_ok());
+}
+
+/// A host that lends its ring to every request a ring places says so in
+/// its catalog (`StageRegistry::lending_rings`), and the prefix depths of
+/// a profile its ring places are held to none of those edges: a lent ring
+/// keys a prompt by its heads, cut in tokens, and reads no block. Each
+/// document the stock catalog refuses for a depth or a boundary is taken
+/// over that one. The stock catalog refuses each as it did, a ring of 256
+/// tokens under blocks of 512 in its own sentence. The word moves no other
+/// check.
+#[test]
+fn a_host_that_lends_its_ring_is_held_to_no_prefix_depth() {
+    let lending = StageRegistry::builtin().lending_rings();
+    let spec = |view: &str, tokens: u32| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{view},"profiles":{{"p":{{"score":[{{"consistent-hash":{{"prefix_tokens":{tokens}}}}}],"pick":"best"}}}}}}"#
+        ))
+    };
+    // A depth under one block and one past the blocks a request carries,
+    // a depth of 256 tokens under blocks of 512, and a boundary at each
+    // edge under a prefix key.
+    let rows = [
+        ("{}", 15),
+        ("{}", 4112),
+        (r#"{"block_size":512}"#, 256),
+        (r#"{"boundaries":[8,64]}"#, 256),
+        (r#"{"boundaries":[64,4112]}"#, 256),
+    ];
+    for (view, tokens) in rows {
+        let document = spec(view, tokens);
+        assert!(
+            matches!(document.validate(), Err(SpecError::BadField { .. })),
+            "{view} {tokens}: the stock catalog"
+        );
+        let taken = document.validate_in(&lending, &[]);
+        assert_eq!(taken.err(), None, "{view} {tokens}");
+    }
+    let refusal = spec(r#"{"block_size":512}"#, 256).validate();
+    assert_eq!(
+        refusal.err().map(|refusal| refusal.to_string()),
+        Some(
+            "profiles.p.score[0].consistent-hash.prefix_tokens = 256 is not at least one block of view.block_size"
+                .to_owned()
+        )
+    );
+    // A depth of no token is refused over either catalog.
+    assert!(spec("{}", 0).validate_in(&lending, &[]).is_err());
+}
+
+/// The lent ring places a profile whose scorers read a ring at one depth
+/// and which no binding names as a shadow. Any other profile keys by its
+/// own blocks. A profile of two depths is stated no place on the lent
+/// ring, and neither is one of a prefix ring beside the plain ring. A
+/// shadow is lent none beside a live profile of another depth, and the
+/// check asks no more of a shadow than its name. So over the catalog of a
+/// host that lends its ring the check holds each of them to the view's
+/// blocks, at the path and in the sentence of the stock check. Two rings
+/// of one depth in a profile are placed, and so are a pair's two sides of
+/// two depths, each by its own: those are held to no block.
+#[test]
+fn a_profile_the_lent_ring_does_not_place_is_held_to_the_blocks() {
+    let lending = StageRegistry::builtin().lending_rings();
+    let ring = |tokens: u32| format!(r#"{{"consistent-hash":{{"prefix_tokens":{tokens}}}}}"#);
+    let profile = |score: &[String]| format!(r#"{{"score":[{}],"pick":"best"}}"#, score.join(","));
+    let spec = |profiles: String, bindings: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"block_size":512}},"profiles":{{{profiles}}},"bindings":[{bindings}]}}"#
+        ))
+    };
+    let alone = |score: &[String]| spec(format!(r#""p":{}"#, profile(score)), "");
+    let two = |first: &str, second: &str, bindings: &str| {
+        let (first_ring, second_ring) = (profile(&[ring(256)]), profile(&[ring(128)]));
+        let profiles = format!(r#""{first}":{first_ring},"{second}":{second_ring}"#);
+        spec(profiles, bindings)
+    };
+    let plain = r#""consistent-hash""#.to_owned();
+    // Under blocks of 512 a depth of 128 or of 256 tokens holds no block.
+    let rows = [
+        (
+            "two rings of two depths in one profile",
+            alone(&[ring(128), ring(256)]),
+            Some("profiles.p.score[0].consistent-hash.prefix_tokens"),
+        ),
+        (
+            "a prefix ring beside the plain ring",
+            alone(&[plain, ring(256)]),
+            Some("profiles.p.score[1].consistent-hash.prefix_tokens"),
+        ),
+        (
+            "a shadow of another depth than its live profile's",
+            two("live", "trial", r#"{"profile":"live","shadow":"trial"}"#),
+            Some("profiles.trial.score[0].consistent-hash.prefix_tokens"),
+        ),
+        (
+            "a shadow of its live profile's own depth",
+            spec(
+                format!(
+                    r#""live":{},"trial":{}"#,
+                    profile(&[ring(256)]),
+                    profile(&[ring(256)])
+                ),
+                r#"{"profile":"live","shadow":"trial"}"#,
+            ),
+            Some("profiles.trial.score[0].consistent-hash.prefix_tokens"),
+        ),
+        (
+            "two rings of one depth in one profile",
+            alone(&[ring(256), ring(256)]),
+            None,
+        ),
+        (
+            "a pair's two sides of two depths",
+            two(
+                "decode",
+                "prefill",
+                r#"{"plan":"pd-pair","profiles":{"prefill":"prefill","decode":"decode"}}"#,
+            ),
+            None,
+        ),
+    ];
+    for (row, document, held) in rows {
+        let path = match document.validate_in(&lending, &[]) {
+            Ok(_) => None,
+            Err(SpecError::BadField { path, .. }) => Some(path),
+            Err(other) => panic!("{row}: refused as {other}"),
+        };
+        assert_eq!(path.as_deref(), held, "{row}");
+        assert!(
+            matches!(document.validate(), Err(SpecError::BadField { .. })),
+            "{row}: the stock catalog"
+        );
+    }
+    // The sentence is the stock check's own.
+    let refusal = alone(&[ring(128), ring(256)]).validate_in(&lending, &[]);
+    assert_eq!(
+        refusal.err().map(|refusal| refusal.to_string()),
+        Some(
+            "profiles.p.score[0].consistent-hash.prefix_tokens = 128 is not at least one block of view.block_size"
+                .to_owned()
+        )
+    );
 }
 
 #[test]
@@ -2938,6 +2136,37 @@ fn stage_parameters_are_range_checked_before_the_build_check() {
             format!("profiles.p.score[0].{path}"),
             "{score}"
         );
+    }
+}
+
+/// A `prefix-affinity` entry takes a temperature under the bound of its
+/// decay: a finite number at or above zero, refused at the entry's path in
+/// the decay's words. Within the bound the entry builds.
+#[test]
+fn a_prefix_affinity_temperature_is_bounded_as_its_decay_is() {
+    let entry = |name: &str, value: &str| {
+        spec_with_score(&format!(
+            r#"{{"prefix-affinity":{{"{name}":{value}}}}},"least-load""#
+        ))
+    };
+    let refusal = |name: &str, value: &str| match entry(name, value).validate() {
+        Err(SpecError::BadField { path, reason, .. }) => (path, reason),
+        other => panic!("{name} of {value} validated as {other:?}"),
+    };
+    // A number below zero, far from it and next to it. A number past the
+    // greatest finite one is held with every field of single precision.
+    for value in ["-0.5", "-1e-30"] {
+        let (path, reason) = refusal("temperature", value);
+        assert_eq!(path, "profiles.p.score[0].prefix-affinity.temperature");
+        assert_eq!(reason, "a finite number at or above zero", "{value}");
+        assert_eq!(reason, refusal("decay", value).1, "{value}");
+    }
+    for value in ["0", "0.05", "0.3", "3.4e38"] {
+        let written = entry("temperature", value);
+        assert!(written.validate().is_ok(), "{value}");
+        // The decay builds within the same bound.
+        let decayed = entry("decay", value);
+        assert!(decayed.validate().is_ok(), "a decay of {value}");
     }
 }
 
@@ -3010,6 +2239,7 @@ fn the_manual_preset_states_its_whole_rule() {
             issue_session_id: false,
             recovery: Recovery::Original,
             rule_placed: RulePlaced::Told,
+            sides: None,
         }
     );
     assert_eq!(spec.view.headers, ["x-smg-routing-key"]);
@@ -3065,18 +2295,134 @@ fn the_manual_picker_on_the_encode_side_of_epd_is_not_in_this_build() {
     assert!(single.validate().is_ok());
 }
 
-/// The manual picker runs on the prefill and the decode side of `epd`,
-/// as on the two sides of a pair: on both, and on either one beside a
-/// picker of its own. With no rule on its binding such a side is placed
-/// by its assignment, in the build of a host that makes the
-/// lifecycle's calls and in the build of one that makes some only.
-/// Under a rule it follows its key in the first build. The second
-/// refuses a rule under `epd` by the plan's name, whatever its sides'
-/// pickers.
+/// A sessions rule that says `issue_session_id` validates in the build of a
+/// host that issues session ids, as its catalog says
+/// (`StageRegistry::issuing_session_ids`). There a header of the
+/// binding's key takes an id's 32 bytes, or the rule is refused by name.
+/// The target's header takes none, where it is a source of the key too.
+/// A build without the engine over worker lists has no value that
+/// issues an id, and no catalog that says so.
 ///
-/// A gateway's own check takes any policy on the prefill and the
-/// decode side of its encode mode, `manual` among them
-/// (`model_gateway/src/config/validation.rs:1005-1010`).
+/// A host that issues none refuses the word at its path, in the words it
+/// was refused in before, whatever the binding's key reads. The stock
+/// catalog is such a host's.
+#[test]
+fn issue_session_id_runs_in_the_build_of_a_host_that_issues_ids() {
+    let ruled = |rules: &str| spec_with_binding(&format!(r#"{{"profile":"p",{rules}}}"#));
+    let own = r#""sessions":{"sticky_header":"x-session-id","issue_session_id":true}"#;
+    let block = |sources: &str| {
+        format!(r#""routing_key":{{"sources":[{sources}]}},"sessions":{{"issue_session_id":true}}"#)
+    };
+    let behind = block(r#"{"header":"x-conversation"},{"rid":true}"#);
+    let headless = [
+        r#"{"rid":true}"#,
+        r#"{"header":"x-conversation","max_bytes":31}"#,
+        r#"{"rid":true},{"header":"x-forwarded-for","client":true}"#,
+        r#"{"rid":true},{"header":"x-target","target":true}"#,
+        r#"{"header":"x-target"},{"header":"x-target","target":true}"#,
+    ];
+    let silent = r#""sessions":{"sticky_header":"x-session-id","issue_session_id":false}"#;
+    #[cfg(feature = "in-process")]
+    {
+        let issuing = StageRegistry::builtin().issuing_session_ids();
+        assert!(ruled(own).validate_in(&issuing, &[]).is_ok());
+        assert!(ruled(&behind).validate_in(&issuing, &[]).is_ok());
+        let wide = block(
+            r#"{"header":"x-short","max_bytes":16},{"header":"x-conversation","max_bytes":32}"#,
+        );
+        assert!(ruled(&wide).validate_in(&issuing, &[]).is_ok());
+        let beside = block(
+            r#"{"header":"x-target"},{"header":"x-target","target":true},{"header":"x-conversation"}"#,
+        );
+        assert!(ruled(&beside).validate_in(&issuing, &[]).is_ok());
+        for sources in headless {
+            assert_eq!(
+                ruled(&block(sources)).validate_in(&issuing, &[]).err(),
+                Some(SpecError::BadSessions {
+                    index: 0,
+                    name: "issue_session_id",
+                    reason: "left out while no header of the key takes an id's 32 bytes",
+                }),
+                "{sources}"
+            );
+        }
+        assert!(ruled(silent).validate_in(&issuing, &[]).is_ok());
+    }
+    // A host that issues none: the words of the build before.
+    let stock = StageRegistry::builtin();
+    let rules = [own.to_owned(), behind, block(headless[0])];
+    for rules in &rules {
+        let refused = match ruled(rules).validate_in(&stock, &[]) {
+            Err(SpecError::NotInBuild { path, what }) => (path, what),
+            other => panic!("{rules}: validated as {other:?}"),
+        };
+        let at = "bindings[0].sessions.issue_session_id".to_owned();
+        assert_eq!(refused, (at, "issuing a session id"), "{rules}");
+    }
+    assert!(ruled(silent).validate_in(&stock, &[]).is_ok());
+}
+
+/// A binding that says `override: allowed` validates under every plan in
+/// the build of a host that hands the engine the profile a request names,
+/// as its catalog says (`StageRegistry::naming_profiles`): one name speaks
+/// for both sides of a pair. A build without the engine over worker lists
+/// has no call that takes a name, and no catalog that says so.
+///
+/// A host that hands no name refuses the word under every plan, in the
+/// words it was refused in before. The stock catalog is such a host's.
+/// `locked`, the default, validates under it.
+#[test]
+fn override_allowed_runs_under_every_plan_of_a_host_in_process() {
+    let bound = |plan: &str, word: &str| {
+        let profiles = match plan {
+            "single" => r#""profile":"p""#,
+            "pd-pair" => r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"q"}"#,
+            _ => r#""plan":"epd","profiles":{"encode":"q","prefill":"p","decode":"q"}"#,
+        };
+        spec_with_binding(&format!(r#"{{{profiles},"override":"{word}"}}"#))
+    };
+    let lacks = |plan: &str, catalog: &StageRegistry| match bound(plan, "allowed")
+        .validate_in(catalog, &[])
+    {
+        Err(SpecError::NotInBuild { path, what }) => Some((path, what)),
+        Ok(_) => None,
+        Err(other) => panic!("{plan}: refused as {other:?}"),
+    };
+    let at = || "bindings[0].override".to_owned();
+    #[cfg(feature = "in-process")]
+    {
+        let naming = StageRegistry::builtin().naming_profiles();
+        for plan in ["single", "pd-pair", "epd"] {
+            assert_eq!(lacks(plan, &naming), None, "{plan}");
+            let locked = bound(plan, "locked").validate_in(&naming, &[]);
+            assert!(locked.is_ok(), "{plan}");
+        }
+    }
+    // A host that hands no name: the words of the build before, whatever
+    // the plan.
+    let unnamed = "the profile override header";
+    let stock = StageRegistry::builtin();
+    for plan in ["single", "pd-pair", "epd"] {
+        assert_eq!(lacks(plan, &stock), Some((at(), unnamed)), "{plan}");
+    }
+    let refused = bound("single", "allowed").validate().err();
+    let printed = refused.map(|refused| refused.to_string());
+    let said = format!("bindings[0].override: {unnamed} is not in this build");
+    assert_eq!(printed, Some(said));
+    for plan in ["single", "pd-pair", "epd"] {
+        let locked = bound(plan, "locked").validate_in(&stock, &[]);
+        assert!(locked.is_ok(), "{plan}");
+    }
+}
+
+/// The manual picker runs on the prefill and the decode side of `epd`, as
+/// on the two sides of a pair. It runs on both, and on either one beside a
+/// picker of its own. With no rule on its binding such a side is placed by
+/// its assignment. Under a rule that tells its stages it follows its key.
+///
+/// A gateway's own check takes any policy on the prefill and the decode
+/// side of its encode mode, the manual one among them: `validate_mode` in
+/// `model_gateway/src/config/validation.rs`.
 #[test]
 fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
     let rule = r#","sessions":{"sticky_header":"x-session-id","inflight_cap":65535}"#;
@@ -3085,171 +2431,26 @@ fn the_manual_picker_runs_on_the_pairs_two_sides_of_epd() {
             r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-session-id"]}},"profiles":{{"q":{{"pick":"random"}},"sticky":{{"pick":"manual"}}}},"bindings":[{{"plan":"epd","profiles":{{"encode":"q","prefill":"{prefill}","decode":"{decode}"}}{rule}}}]}}"#
         ))
     };
-    let some = StageRegistry::builtin().without_lifecycle();
     for (prefill, decode) in [("sticky", "sticky"), ("sticky", "q"), ("q", "sticky")] {
         let sides = format!("{prefill} and {decode}");
         let bare = epd(prefill, decode, "");
         assert!(bare.validate().is_ok(), "{sides}");
-        assert!(bare.validate_in(&some, &[]).is_ok(), "{sides}");
         let ruled = epd(prefill, decode, rule);
         assert!(ruled.validate().is_ok(), "{sides}");
-        let refused = ruled.validate_in(&some, &[]).err();
-        assert!(
-            matches!(
-                refused,
-                Some(SpecError::BadSessions {
-                    index: 0,
-                    name: "plan",
-                    ..
-                })
-            ),
-            "{sides}: {refused:?}"
-        );
     }
 }
 
-/// A sessions rule under the pair plan is in the build of a host that
-/// makes some lifecycle calls only, as of one that makes them all: a
-/// file of leases keeps each side's own session verdict.
+/// A sessions rule under the pair plan is in the stock build, which a host
+/// whose leases are on file validates by too: a file of leases keeps each
+/// side's own session verdict.
 #[test]
-fn a_pairs_sessions_rule_is_in_the_build_of_a_host_that_makes_some_lifecycle_calls() {
+fn a_pairs_sessions_rule_is_in_the_build_of_a_host_whose_leases_are_on_file() {
     let rule = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
     let pair = format!(
         r#"{{"plan":"pd-pair","profiles":{{"prefill":"q","decode":"q"}},"sessions":{rule}}}"#
     );
     let pair = spec_with_binding(&pair);
-    let some = StageRegistry::builtin().without_lifecycle();
-    for catalog in [StageRegistry::builtin(), some] {
-        assert!(pair.validate_in(&catalog, &[]).is_ok());
-    }
-}
-
-/// A sessions rule runs under the single plan, and on the two sides of
-/// a pair, under a cap or under none. A cap under the pair makes the
-/// document's engine read a worker's count of a key's requests, the
-/// schema's default cap as one that is written. A rule that keeps what
-/// it places from the profile runs under a pair in the build of a host
-/// that makes the lifecycle's calls, where each side of a pick states
-/// its own word. In the build of a host that makes some only it is
-/// refused by that field's name, and the refusal says why: that host
-/// tells a lease's words off a file, which keeps no word of a pair's
-/// side.
-///
-/// Under `epd` the rule runs on the pair's two sides in the build of a
-/// host that makes the lifecycle's calls, under either word, and a cap
-/// makes the document's engine read a key's count as under a pair. The
-/// build of a host that makes some only refuses the rule by the plan's
-/// name, whatever its word.
-///
-/// A gateway's sticky map places each role of a pair under that role's
-/// own key, and hands its policy no request it placed
-/// (`model_gateway/src/policies/registry.rs:762-769`, `:794-797`).
-#[test]
-fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
-    let built = |plan: &str, profiles: &str, sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"{plan}","profiles":{profiles},"sessions":{sessions}}}"#
-        ))
-        .validate()
-    };
-    let under = |plan: &str, profiles: &str, sessions: &str| built(plan, profiles, sessions).err();
-    let pair = r#"{"prefill":"q","decode":"q"}"#;
-    let uncapped = r#"{"sticky_header":"x-session-id","inflight_cap":65535}"#;
-    // Whether the pair's engine reads the count of a key's requests.
-    let counted = |sessions: &str| {
-        built("pd-pair", pair, sessions).map(|built| built.needs().session_in_flight)
-    };
-    assert_eq!(counted(uncapped), Ok(false));
-    for capped in [
-        r#"{"sticky_header":"x-session-id"}"#,
-        r#"{"sticky_header":"x-session-id","inflight_cap":4}"#,
-    ] {
-        assert_eq!(counted(capped), Ok(true), "{capped}");
-    }
-    let untold = r#"{"sticky_header":"x-session-id","inflight_cap":65535,"rule_placed":"untold"}"#;
-    assert_eq!(under("pd-pair", pair, untold), None);
-    let some = StageRegistry::builtin().without_lifecycle();
-    let on_file = |sessions: &str| {
-        spec_with_binding(&format!(
-            r#"{{"plan":"pd-pair","profiles":{pair},"sessions":{sessions}}}"#
-        ))
-        .validate_in(&some, &[])
-        .err()
-    };
-    assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
-    let refused = on_file(untold);
-    assert_eq!(
-        refused,
-        Some(SpecError::BadSessions {
-            index: 0,
-            name: "rule_placed",
-            reason: UNTOLD_ON_FILE,
-        })
-    );
-    assert_eq!(
-        refused.map(|err| err.to_string()),
-        Some(format!(
-            "binding 0: sessions rule_placed is not {UNTOLD_ON_FILE}"
-        ))
-    );
-    assert!(UNTOLD_ON_FILE.ends_with("a file of leases keeps no side's word"));
-    // The single plan takes each of the three, under either host.
-    for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
-        let single = spec_with_binding(&format!(r#"{{"profile":"q","sessions":{rule}}}"#));
-        assert_eq!(single.validate().err(), None, "{rule}");
-        assert_eq!(single.validate_in(&some, &[]).err(), None, "{rule}");
-    }
-    let epd = r#"{"encode":"q","prefill":"q","decode":"q"}"#;
-    let capped = r#"{"sticky_header":"x-session-id"}"#;
-    for rule in [uncapped, untold, capped] {
-        assert_eq!(under("epd", epd, rule), None, "{rule}");
-        let refused = spec_with_binding(&format!(
-            r#"{{"plan":"epd","profiles":{epd},"sessions":{rule}}}"#
-        ))
-        .validate_in(&some, &[])
-        .err();
-        assert_eq!(
-            refused,
-            Some(SpecError::BadSessions {
-                index: 0,
-                name: "plan",
-                reason: "`single` or `pd-pair`",
-            }),
-            "{rule}"
-        );
-        assert_eq!(
-            refused.map(|err| err.to_string()),
-            Some("binding 0: sessions plan is not `single` or `pd-pair`".to_string()),
-            "{rule}"
-        );
-    }
-    let counts =
-        |sessions: &str| built("epd", epd, sessions).map(|built| built.needs().session_in_flight);
-    assert_eq!((counts(uncapped), counts(capped)), (Ok(false), Ok(true)));
-    // The rule's needs are the pair's two sides': the encode phase
-    // takes none of them, by any of the engine's three answers.
-    let ruled = built("epd", epd, capped).expect("a rule under epd");
-    let bare = spec_with_binding(&format!(r#"{{"plan":"epd","profiles":{epd}}}"#))
-        .validate()
-        .expect("the plan alone");
-    for side in [Phase::Prefill, Phase::Decode] {
-        assert!(ruled.needs_for_phase(side).session_in_flight, "{side:?}");
-        assert!(!bare.needs_for_phase(side).session_in_flight, "{side:?}");
-    }
-    let of_encode = |engine: &Engine| {
-        let rows: Vec<Needs> = engine
-            .needs_rows()
-            .into_iter()
-            .filter(|row| row.1 == Phase::Encode)
-            .map(|row| row.2)
-            .collect();
-        (
-            engine.needs_for_phase(Phase::Encode),
-            engine.reads_for("m", Phase::Encode),
-            rows,
-        )
-    };
-    assert_eq!(of_encode(&ruled), of_encode(&bare));
+    assert!(pair.validate_in(&StageRegistry::builtin(), &[]).is_ok());
 }
 
 #[test]
@@ -3258,15 +2459,21 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
         bad_field(&spec_with_pick(r#""best-with-temperature""#)),
         "profiles.p.pick"
     );
-    assert_eq!(
-        not_in_build(&spec_with_pick(
-            r#"{"best-with-temperature":{"temperature":0.05}}"#
-        )),
-        (
-            "profiles.p.pick".to_string(),
-            "the best-with-temperature picker"
-        )
-    );
+    // A temperature within the bounds builds the picker: zero, a small
+    // one, and one near the greatest finite number.
+    for temperature in ["0", "0.05", "3.4e38"] {
+        let pick = format!(r#"{{"best-with-temperature":{{"temperature":{temperature}}}}}"#);
+        assert!(spec_with_pick(&pick).validate().is_ok(), "{temperature}");
+    }
+    // Beside a prefix-affinity entry the picker is built too, at zero and
+    // above it: there it draws by the combined score over every row. The
+    // draw among a prefix's holders is that entry's own `temperature`.
+    for temperature in ["0", "0.05"] {
+        let beside_affinity = doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":["least-load","prefix-affinity"],"pick":{{"best-with-temperature":{{"temperature":{temperature}}}}}}}}}}}"#
+        ));
+        assert!(beside_affinity.validate().is_ok(), "{temperature}");
+    }
     assert_eq!(
         bad_field(&spec_with_pick(
             r#"{"best-with-temperature":{"temperature":-1}}"#
@@ -3301,6 +2508,94 @@ fn the_pickers_of_v1_resolve_or_are_refused_by_name() {
     }
     let alone = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"manual"}}}"#);
     assert!(alone.validate().is_ok());
+}
+
+/// The tempered picker runs wherever `best` runs: under each plan and as
+/// a shadow. An engine under a temperature of zero
+/// hands out the targets of the engine under `best`, seed for seed, over
+/// a pool read whole and over one large enough to be decided by rank.
+/// Above zero a seed draws the same targets each time it is asked, and
+/// the rows that hold the fewest requests do not lead under every seed.
+#[test]
+fn the_tempered_picker_runs_where_best_runs_and_at_zero_decides_as_it_does() {
+    use crate::engine::{Health, Scratch, WorkerId};
+    let tempered = r#"{"best-with-temperature":{"temperature":0.5}}"#;
+    let bound = |bindings: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"t":{{"score":["least-requests"],"pick":{tempered}}},"q":{{"pick":"random"}}}},"bindings":[{bindings}]}}"#
+        ))
+    };
+    for binding in [
+        r#"{"profile":"t"}"#,
+        r#"{"profile":"q","shadow":"t"}"#,
+        r#"{"plan":"pd-pair","profiles":{"prefill":"t","decode":"t"}}"#,
+        r#"{"plan":"epd","profiles":{"encode":"t","prefill":"t","decode":"t"}}"#,
+    ] {
+        let built = bound(binding).validate_in(&StageRegistry::builtin(), &[]);
+        assert!(built.is_ok(), "{binding}: {:?}", built.err());
+    }
+
+    let engine = |score: &str, pick: &str| -> Engine {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"score":[{score}],"pick":{pick}}}}}}}"#
+        ))
+        .validate()
+        .expect("the document validates")
+    };
+    let row = |(position, in_flight): (u32, u32)| Candidate {
+        position,
+        id: WorkerId(100 + u64::from(position)),
+        in_flight,
+        health: Health {
+            healthy: true,
+            ..Health::default()
+        },
+        ..Candidate::default()
+    };
+    let targets = |engine: &Engine, rows: &[Candidate], seed: u64| -> Vec<WorkerId> {
+        let pool = PoolFacts {
+            pool_size: rows.len() as u32,
+            generation: 1,
+            ..PoolFacts::default()
+        };
+        let facts = RequestFacts {
+            model: "m",
+            seed,
+            ..RequestFacts::default()
+        };
+        let cx = Constraints::default();
+        let decision = engine.decide(&facts, &pool, rows, &cx, &mut Scratch::new());
+        let pick = decision.pick().expect("a pick");
+        pick.targets.as_slice().iter().map(|t| t.id).collect()
+    };
+    let zero = r#"{"best-with-temperature":{"temperature":0}}"#;
+    for rows in [8u32, 24] {
+        let rows: Vec<Candidate> = (0..rows).map(|at| row((at, (at * 7) % 5))).collect();
+        for score in [
+            r#""least-requests""#,
+            r#""least-requests","fewest-sessions""#,
+        ] {
+            let (best, cold) = (engine(score, r#""best""#), engine(score, zero));
+            let warm = engine(score, tempered);
+            let mut leaders = BTreeSet::new();
+            for seed in 0..64u64 {
+                assert_eq!(
+                    targets(&cold, &rows, seed),
+                    targets(&best, &rows, seed),
+                    "{} rows under {score}, seed {seed}",
+                    rows.len()
+                );
+                let drawn = targets(&warm, &rows, seed);
+                assert_eq!(drawn, targets(&warm, &rows, seed), "seed {seed} replays");
+                assert_eq!(drawn.len(), 4, "seed {seed}");
+                leaders.insert(rows[(drawn[0].0 - 100) as usize].in_flight);
+            }
+            assert!(
+                leaders.len() > 1,
+                "{score}: every seed led with {leaders:?}"
+            );
+        }
+    }
 }
 
 /// The start a binding is built from by hand ([`Binding::of`]) is the
@@ -3375,17 +2670,17 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
     );
     // A sweep for ever under a finite idle time would never forget a key.
     assert_eq!(
-            spec_with_binding(
-                r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}}"#
-            )
-            .validate()
-            .err(),
-            Some(SpecError::BadSessions {
-                index: 0,
-                name: "sweep_s",
-                reason: "finite while ttl_s is",
-            })
-        );
+        spec_with_binding(
+            r#"{"profile":"p","sessions":{"sticky_header":"x-session-id","ttl_s":600,"sweep_s":4294967295}}"#
+        )
+        .validate()
+        .err(),
+        Some(SpecError::BadSessions {
+            index: 0,
+            name: "sweep_s",
+            reason: "finite while ttl_s is",
+        })
+    );
     // An idle time for ever keeps every key and sweeps nothing, whatever
     // the sweep says; a finite pair maps to the rule in microseconds.
     let rule = |sessions: &str| {
@@ -3428,12 +2723,75 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         })
     );
 
+    // The canary of a binding of one profile is decided: by a share, by a
+    // header of the view, and by tenants under a host that states each
+    // request's tenant. Every other canary is refused by its own path.
+    let canary = r#""canary":{"profile":"q","percent":5}"#;
+    let taken = spec_with_binding(&format!(r#"{{"profile":"p",{canary}}}"#));
+    assert_eq!(taken.validate().err(), None);
+    let tenants =
+        spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme"]}}"#);
     assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","canary":{"profile":"q","percent":5}}"#
-        )),
-        ("bindings[0].canary".to_string(), "the canary binding")
+        not_in_build(&tenants),
+        (
+            "bindings[0].canary.tenants".to_string(),
+            "a canary by tenants"
+        )
     );
+    let stating = StageRegistry::builtin().stating_tenants();
+    assert_eq!(tenants.validate_in(&stating, &[]).err(), None);
+    // A tenant is named by an id, as a binding's `match.tenant` names it.
+    assert_eq!(
+        spec_with_binding(r#"{"profile":"p","canary":{"profile":"q","tenants":["acme",""]}}"#)
+            .validate_in(&stating, &[])
+            .err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].canary.tenants".into(),
+            value: "\"\"".into(),
+            reason: "a tenant id",
+        })
+    );
+    // One profile under a pair's plan is refused as it was before a canary
+    // named its sides: by the canary's path, as not in this build.
+    let pair =
+        format!(r#"{{"plan":"pd-pair","profiles":{{"prefill":"p","decode":"p"}},{canary}}}"#);
+    assert_eq!(
+        not_in_build(&spec_with_binding(&pair)),
+        (
+            "bindings[0].canary".to_string(),
+            "a canary of one profile under a pair plan"
+        )
+    );
+    // A binding names a shadow beside its canary: a third profile. The
+    // canary's own profile decides live, so no shadow names it. A canary
+    // of every request would leave the shadow none, and is refused at its
+    // share.
+    let mut both = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"r",{canary}}}"#));
+    let third = both.profiles["q"].clone();
+    both.profiles.insert("r".into(), third);
+    assert_eq!(both.validate().err(), None);
+    let same = spec_with_binding(&format!(r#"{{"profile":"p","shadow":"q",{canary}}}"#));
+    assert_eq!(
+        same.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].shadow".into(),
+            value: "q".into(),
+            reason: "a profile unused by live decisions",
+        })
+    );
+    let mut every = both.clone();
+    let share = every.bindings[0].canary.as_mut().expect("the canary");
+    share.percent = Some(100);
+    assert_eq!(
+        every.validate().err(),
+        Some(SpecError::BadField {
+            path: "bindings[0].canary.percent".into(),
+            value: "100".into(),
+            reason: "under 100 beside a shadow: the canary would decide every request and the shadow none",
+        })
+    );
+    let alone = r#"{"profile":"p","canary":{"profile":"q","percent":100}}"#;
+    assert_eq!(spec_with_binding(alone).validate().err(), None);
     assert_eq!(
         spec_with_binding(
             r#"{"profile":"p","canary":{"profile":"q","percent":5,"tenants":["acme"]}}"#
@@ -3466,33 +2824,31 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
         )),
         "bindings[0].canary.percent"
     );
+    // A canary by a header names a header of the view's list.
+    let header = |name: &str| {
+        spec_with_binding(&format!(
+            r#"{{"profile":"p","canary":{{"profile":"q","header":{{"name":"{name}","values":["beta"]}}}}}}"#
+        ))
+    };
+    assert_eq!(header("x-session-id").validate().err(), None);
     assert_eq!(
-            not_in_build(&spec_with_binding(
-                r#"{"profile":"p","canary":{"profile":"q","header":{"name":"x-session-id","values":["beta"]}}}"#
-            ))
-            .1,
-            "the canary binding"
-        );
-
-    assert_eq!(
-        not_in_build(&spec_with_binding(
-            r#"{"profile":"p","override":"allowed"}"#
-        )),
-        (
-            "bindings[0].override".to_string(),
-            "the profile override header"
-        )
+        header("x-unlisted").validate().err(),
+        Some(SpecError::HeaderNotAllowed {
+            path: "bindings[0].canary.header.name".into(),
+            name: "x-unlisted".into(),
+        })
     );
-    assert!(spec_with_binding(r#"{"profile":"p","override":"locked"}"#)
-        .validate()
-        .is_ok());
+
+    // A binding's `override` has a case of its own
+    // ([`override_allowed_runs_under_the_single_plan_of_a_host_in_process`]).
     assert_eq!(
         spec_with_binding(r#"{"profile":"p","admission":{"enabled":true}}"#)
             .validate()
             .err(),
         Some(SpecError::Reserved {
             path: "bindings[0].admission.enabled".into(),
-            reason: "admission is reserved in v1 and stays off"
+            reason:
+                "the block is reserved and stays off: name an admission of `admissions` instead"
         })
     );
     assert!(
@@ -3500,6 +2856,172 @@ fn the_binding_rules_are_checked_in_shape_then_by_the_build() {
             .validate()
             .is_ok()
     );
+}
+
+/// A canary names its profiles as its binding names its own: one `profile`
+/// or `profiles.single` under the `single` plan, and `profiles` by side
+/// under `pd-pair` and `epd`, where a side left out keeps the binding's
+/// profile. A
+/// form the plan does not take is refused in the sentence the binding's own
+/// profiles get for it, behind the canary's path. What is not in a build
+/// keeps "is not in this build": a canary profile of the `epd` plan's
+/// encode side, a catalog that does not
+/// say a later decode is handed its pair's first decision (the stock table
+/// among them), and a side's profile the engine cannot run in its live
+/// profile's place, by that side's path.
+///
+/// A canary that names no `profiles` keeps the kind of each refusal it
+/// read before the key stood: an unknown name where it names none, and
+/// "is not in this build" for one profile under a plan of several sides.
+#[test]
+fn a_canary_names_its_profiles_as_its_binding_does() {
+    let single =
+        |canary: &str| spec_with_binding(&format!(r#"{{"profile":"p","canary":{canary}}}"#));
+    let pair = |canary: &str| {
+        let sides = r#""plan":"pd-pair","profiles":{"prefill":"p","decode":"p"}"#;
+        spec_with_binding(&format!(r#"{{{sides},"canary":{canary}}}"#))
+    };
+    let said = |spec: &PolicySpec| {
+        let refused = spec.validate().expect_err("a form the plan does not take");
+        assert!(
+            matches!(refused, SpecError::CanaryProfiles { .. }),
+            "{refused:?}"
+        );
+        (refused.to_string(), refused.field_path())
+    };
+    let at = |field: &str| format!("bindings[0].canary{field}");
+    // Under `single`: one name, written one way.
+    let taken = single(r#"{"profiles":{"single":"q"},"percent":5}"#);
+    assert_eq!(taken.validate().err(), None);
+    let twice = single(r#"{"profile":"q","profiles":{"single":"q"},"percent":5}"#);
+    let sentence = "bindings[0].canary: names its profile twice, as profile and under profiles";
+    assert_eq!(said(&twice), (sentence.to_owned(), at(".profile")));
+    // No name at all reads as the empty name did before the key stood.
+    let unnamed = |spec: PolicySpec| {
+        let (path, name) = (at(".profile"), String::new());
+        let unknown = SpecError::UnknownProfileAt { path, name };
+        assert_eq!(spec.validate().err(), Some(unknown));
+    };
+    unnamed(single(r#"{"percent":5}"#));
+    unnamed(single(r#"{"profile":"","percent":5}"#));
+    let sided = single(r#"{"profiles":{"prefill":"q"},"percent":5}"#);
+    let sentence = r#"bindings[0].canary: the single plan has no "prefill" side"#;
+    assert_eq!(said(&sided), (sentence.to_owned(), at(".profiles.prefill")));
+    // Under `pd-pair`: by side, either side or both, over a catalog that
+    // says a later decode is handed its pair's first decision. The stock
+    // table does not say it, and refuses each by the canary's path.
+    let says = StageRegistry::builtin().following_first_decisions();
+    for sides in [
+        r#"{"prefill":"q"}"#,
+        r#"{"decode":"q"}"#,
+        r#"{"prefill":"q","decode":"q"}"#,
+    ] {
+        let taken = pair(&format!(r#"{{"profiles":{sides},"percent":5}}"#));
+        assert_eq!(taken.validate_in(&says, &[]).err(), None, "{sides}");
+        let lacks = "a canary under the pd-pair plan";
+        assert_eq!(not_in_build(&taken), (at(""), lacks), "{sides}");
+    }
+    // One profile under the plan keeps the kind of its refusal. Beside
+    // `profiles` it is a form of the key, refused in the binding's sentence.
+    let alone = r#"{"profile":"q","percent":5}"#;
+    assert_eq!(
+        not_in_build(&pair(alone)),
+        (at(""), "a canary of one profile under a pair plan")
+    );
+    // Its name is checked first, as before.
+    let stray = pair(r#"{"profile":"nope","percent":5}"#).validate().err();
+    let (path, name) = (at(".profile"), "nope".to_owned());
+    assert_eq!(stray, Some(SpecError::UnknownProfileAt { path, name }));
+    let both = pair(r#"{"profile":"q","profiles":{"decode":"q"},"percent":5}"#);
+    let sentence =
+        "bindings[0].canary: the pd-pair plan takes its profiles per side, not one profile";
+    assert_eq!(said(&both), (sentence.to_owned(), at(".profile")));
+    let unknown = pair(r#"{"profiles":{"left":"q"},"percent":5}"#);
+    let sentence = r#"bindings[0].canary: profiles names an unknown side "left""#;
+    assert_eq!(said(&unknown), (sentence.to_owned(), at(".profiles.left")));
+    let other = pair(r#"{"profiles":{"encode":"q"},"percent":5}"#);
+    let sentence = r#"bindings[0].canary: the pd-pair plan has no "encode" side"#;
+    assert_eq!(said(&other), (sentence.to_owned(), at(".profiles.encode")));
+    unnamed(pair(r#"{"percent":5}"#));
+    // A side's profile is found by its own path.
+    let lost = pair(r#"{"profiles":{"decode":"nope"},"percent":5}"#);
+    assert_eq!(
+        lost.validate().err(),
+        Some(SpecError::UnknownProfileAt {
+            path: at(".profiles.decode"),
+            name: "nope".into(),
+        })
+    );
+    // Under `epd` the canary is its pair's: by side, either side or both,
+    // over the same catalog. The stock table refuses each by the canary's
+    // path.
+    let sides = r#""plan":"epd","profiles":{"encode":"p","prefill":"p","decode":"p"}"#;
+    let epd = |canary: &str| spec_with_binding(&format!(r#"{{{sides},"canary":{canary}}}"#));
+    let lacks = "a canary under the epd plan";
+    for sides in [
+        r#"{"prefill":"q"}"#,
+        r#"{"decode":"q"}"#,
+        r#"{"prefill":"q","decode":"q"}"#,
+    ] {
+        let taken = epd(&format!(r#"{{"profiles":{sides},"percent":5}}"#));
+        assert_eq!(taken.validate_in(&says, &[]).err(), None, "{sides}");
+        assert_eq!(not_in_build(&taken), (at(""), lacks), "{sides}");
+    }
+    // It names no profile for the encode side: the key is refused by its
+    // own path where the canary is taken, and with the canary elsewhere.
+    let third = epd(r#"{"profiles":{"encode":"q","decode":"q"},"percent":5}"#);
+    let (path, what) = (
+        at(".profiles.encode"),
+        "a canary profile of the encode side",
+    );
+    let refused = third.validate_in(&says, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    assert_eq!(not_in_build(&third), (at(""), lacks));
+    // An encode request states no caller yet. So under `epd` a canary by
+    // tenants is refused by the list's own path, also over a catalog that
+    // states a request's tenant. A pair's is taken there.
+    let stated = StageRegistry::builtin().following_first_decisions();
+    let stated = stated.stating_tenants();
+    let listed = r#"{"profiles":{"decode":"q"},"tenants":["acme"]}"#;
+    let (path, what) = (
+        at(".tenants"),
+        "a canary by tenants on a binding of the epd plan",
+    );
+    let refused = epd(listed).validate_in(&stated, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    assert_eq!(pair(listed).validate_in(&stated, &[]).err(), None);
+    // The list is a lack the check notes: a fault of the document's shape
+    // answers ahead of it, as ahead of every `epd` canary before.
+    let stray = r#"{"profiles":{"decode":"nope"},"tenants":["acme"]}"#;
+    let (path, name) = (at(".profiles.decode"), "nope".to_owned());
+    let refused = epd(stray).validate_in(&stated, &[]).err();
+    assert_eq!(refused, Some(SpecError::UnknownProfileAt { path, name }));
+    // Not in this build under any catalog: one profile under a pair's
+    // plan, also where the catalog says the word.
+    assert_eq!(
+        not_in_build(&epd(alone)),
+        (at(""), "a canary of one profile under a pair plan")
+    );
+    let (path, what) = (at(""), "a canary of one profile under a pair plan");
+    let refused = pair(alone).validate_in(&says, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
+    // The stock table takes a canary of one profile on a `single` binding.
+    let share = single(r#"{"profile":"q","percent":5}"#);
+    assert_eq!(share.validate().err(), None);
+    // A side's profile that reads another column than its live side's pool
+    // carries is refused by that side's path.
+    let mut apart = pair(r#"{"profiles":{"decode":"c"},"percent":5}"#);
+    let preset = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let reads_rows = preset.profiles.into_values().next();
+    apart
+        .profiles
+        .insert("c".into(), reads_rows.expect("the preset's profile"));
+    let (path, what) = (
+        at(".profiles.decode"),
+        "a canary profile that reads affinity rows of its own",
+    );
+    let refused = apart.validate_in(&says, &[]).err();
+    assert_eq!(refused, Some(SpecError::NotInBuild { path, what }));
 }
 
 /// A binding's `routing_key` block names one to eight sources, each a
@@ -3514,9 +3036,9 @@ fn a_routing_key_block_is_checked_in_shape() {
     // Every form of a source, `cookie` among the headers: no value of
     // these enters a view, so none is held to `view.headers`.
     assert!(block(
-            r#"{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"x-forwarded-for","max_bytes":8192},{"header":"cookie"}],"strip_lineage":true}"#
-        )
-        .is_ok());
+        r#"{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"x-forwarded-for","max_bytes":8192},{"header":"cookie"}],"strip_lineage":true}"#
+    )
+    .is_ok());
     // A header named `rid` and the request's own id are two sources.
     assert!(block(r#"{"sources":[{"header":"rid"},{"rid":true}]}"#).is_ok());
     let refused = |text: &str| block(text).expect_err(text).to_string();
@@ -3533,53 +3055,53 @@ fn a_routing_key_block_is_checked_in_shape() {
     assert!(block(&beside_eight(4)).is_ok());
     let five = beside_eight(5);
     for (text, message) in [
-            (
-                r#"{"sources":[]}"#,
-                "bindings[0].routing_key.sources = 0 entries is not a list of one to eight sources",
-            ),
-            (
-                nine.as_str(),
-                "bindings[0].routing_key.sources = 9 entries is not a list of one to eight sources",
-            ),
-            (
-                five.as_str(),
-                "bindings[0].routing_key.sources = 5 client entries is not a list of four client sources at most",
-            ),
-            (
-                r#"{"sources":[{}]}"#,
-                "bindings[0].routing_key.sources[0] = neither is not one of header and rid",
-            ),
-            (
-                r#"{"sources":[{"header":"x-a","rid":true}]}"#,
-                "bindings[0].routing_key.sources[0] = both is not one of header and rid",
-            ),
-            (
-                r#"{"sources":[{"header":"X-A"}]}"#,
-                "bindings[0].routing_key.sources[0].header = X-A is not a lowercase header name",
-            ),
-            (
-                r#"{"sources":[{"header":"authorization"}]}"#,
-                "bindings[0].routing_key.sources[0].header: header \"authorization\" is on the deny-list",
-            ),
-            (
-                r#"{"sources":[{"header":"x-a"},{"header":"x-a"}]}"#,
-                "bindings[0].routing_key.sources[1]: \"x-a\" appears twice",
-            ),
-            (
-                r#"{"sources":[{"rid":true},{"rid":true}]}"#,
-                "bindings[0].routing_key.sources[1]: \"rid\" appears twice",
-            ),
-            (
-                r#"{"sources":[{"rid":true,"max_bytes":0}]}"#,
-                "bindings[0].routing_key.sources[0].max_bytes = 0 is not between 1 and 8192",
-            ),
-            (
-                r#"{"sources":[{"rid":true,"max_bytes":8193}]}"#,
-                "bindings[0].routing_key.sources[0].max_bytes = 8193 is not between 1 and 8192",
-            ),
-        ] {
-            assert_eq!(refused(text), message);
-        }
+        (
+            r#"{"sources":[]}"#,
+            "bindings[0].routing_key.sources = 0 entries is not a list of one to eight sources",
+        ),
+        (
+            nine.as_str(),
+            "bindings[0].routing_key.sources = 9 entries is not a list of one to eight sources",
+        ),
+        (
+            five.as_str(),
+            "bindings[0].routing_key.sources = 5 client entries is not a list of four client sources at most",
+        ),
+        (
+            r#"{"sources":[{}]}"#,
+            "bindings[0].routing_key.sources[0] = neither is not one of header and rid",
+        ),
+        (
+            r#"{"sources":[{"header":"x-a","rid":true}]}"#,
+            "bindings[0].routing_key.sources[0] = both is not one of header and rid",
+        ),
+        (
+            r#"{"sources":[{"header":"X-A"}]}"#,
+            "bindings[0].routing_key.sources[0].header = X-A is not a lowercase header name",
+        ),
+        (
+            r#"{"sources":[{"header":"authorization"}]}"#,
+            "bindings[0].routing_key.sources[0].header: header \"authorization\" is on the deny-list",
+        ),
+        (
+            r#"{"sources":[{"header":"x-a"},{"header":"x-a"}]}"#,
+            "bindings[0].routing_key.sources[1]: \"x-a\" appears twice",
+        ),
+        (
+            r#"{"sources":[{"rid":true},{"rid":true}]}"#,
+            "bindings[0].routing_key.sources[1]: \"rid\" appears twice",
+        ),
+        (
+            r#"{"sources":[{"rid":true,"max_bytes":0}]}"#,
+            "bindings[0].routing_key.sources[0].max_bytes = 0 is not between 1 and 8192",
+        ),
+        (
+            r#"{"sources":[{"rid":true,"max_bytes":8193}]}"#,
+            "bindings[0].routing_key.sources[0].max_bytes = 8193 is not between 1 and 8192",
+        ),
+    ] {
+        assert_eq!(refused(text), message);
+    }
     // A host's own denied name, its tenant header, is refused as a
     // credential is.
     let tenant = spec_with_binding(
@@ -3608,12 +3130,12 @@ fn a_routing_key_block_is_checked_in_shape() {
     // Client sources alone are no block: a sessions rule beside the
     // block would have no source of a session's key.
     assert_eq!(
-            client(r#"{"header":"cookie","client":true}"#).map(|refused| refused.to_string()),
-            Some(
-                "bindings[0].routing_key.sources = client entries alone is not a list of one to eight sources"
-                    .to_string()
-            )
-        );
+        client(r#"{"header":"cookie","client":true}"#).map(|refused| refused.to_string()),
+        Some(
+            "bindings[0].routing_key.sources = client entries alone is not a list of one to eight sources"
+                .to_string()
+        )
+    );
     // A header is named once each way.
     assert_eq!(
         client(r#"{"header":"x-forwarded-for"},{"header":"x-forwarded-for","client":true}"#),
@@ -3647,13 +3169,13 @@ fn a_routing_key_block_is_checked_in_shape() {
         r#"{"header":"cookie","client":true},{"header":"x-target","target":true}"#,
     ] {
         assert_eq!(
-                client(alone).map(|refused| refused.to_string()),
-                Some(
-                    "bindings[0].routing_key.sources = a target entry and no source of a key is not a list of one to eight sources"
-                        .to_string()
-                ),
-                "{alone}"
-            );
+            client(alone).map(|refused| refused.to_string()),
+            Some(
+                "bindings[0].routing_key.sources = a target entry and no source of a key is not a list of one to eight sources"
+                    .to_string()
+            ),
+            "{alone}"
+        );
     }
     // A header is named once as the target's too, and a block names
     // one target.
@@ -3662,13 +3184,13 @@ fn a_routing_key_block_is_checked_in_shape() {
         None
     );
     assert_eq!(
-            client(r#"{"header":"x-a","target":true},{"header":"x-b","target":true}"#)
-                .map(|refused| refused.to_string()),
-            Some(
-                "bindings[0].routing_key.sources = 2 target entries is not a list of one target source at most"
-                    .to_string()
-            )
-        );
+        client(r#"{"header":"x-a","target":true},{"header":"x-b","target":true}"#)
+            .map(|refused| refused.to_string()),
+        Some(
+            "bindings[0].routing_key.sources = 2 target entries is not a list of one target source at most"
+                .to_string()
+        )
+    );
     // A target source is a header alone.
     for refused in [
         r#"{"rid":true,"target":true}"#,
@@ -3686,10 +3208,10 @@ fn a_routing_key_block_is_checked_in_shape() {
     // One spelling or the other beside a sessions rule.
     let beside = |sessions: &str| {
         spec_with_binding(&format!(
-                r#"{{"profile":"p","routing_key":{{"sources":[{{"rid":true}}]}},"sessions":{sessions}}}"#
-            ))
-            .validate()
-            .err()
+            r#"{{"profile":"p","routing_key":{{"sources":[{{"rid":true}}]}},"sessions":{sessions}}}"#
+        ))
+        .validate()
+        .err()
     };
     assert_eq!(beside(r#"{"ttl_s":600}"#), None);
     for (sessions, name) in [
@@ -3705,179 +3227,6 @@ fn a_routing_key_block_is_checked_in_shape() {
             })
         );
     }
-}
-
-/// The applied document answers a request's key sources from whichever
-/// spelling its binding writes: the `routing_key` block, or a sessions
-/// rule's own headers. A binding with neither names none.
-#[test]
-fn the_applied_document_answers_a_bindings_key_sources() {
-    let applied = AppliedSpec::validate(&doc(
-            r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-                {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true},{"header":"cookie"}]}},
-                {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
-                {"profile":"p"}]}"#,
-        ))
-        .expect("the document validates");
-    let read = |model: &str| {
-        applied
-            .key_sources_for(model, Phase::Single)
-            .map(|sources| (sources.headers().collect::<Vec<_>>(), sources.reads_rid()))
-    };
-    assert_eq!(
-        read("chat/a"),
-        Some((vec!["x-smg-routing-key", "cookie"], true))
-    );
-    assert_eq!(
-        read("code/a"),
-        Some((vec!["x-tenant-session", "x-session-id"], false))
-    );
-    assert_eq!(read("other"), None, "a binding with no source");
-    // A rule's own header is on the view's allow-list: its key leaves in
-    // the clear.
-    let rule = applied
-        .key_sources_for("code/a", Phase::Single)
-        .expect("the rule's headers");
-    let derived = rule
-        .derive(|name| (name == "x-session-id").then_some(&b"s-1"[..]), None)
-        .expect("a key");
-    assert_eq!(derived.key, crate::engine::Identity::plain("s-1"));
-    assert!(AppliedSpec::unbound()
-        .key_sources_for("chat/a", Phase::Single)
-        .is_none());
-    // The first binding of the three keys by the request's own id, so
-    // the document does. So does one where the second binding does,
-    // behind a sessions rule's. That document less its one source does
-    // not, and neither does one that binds nothing.
-    assert!(applied.reads_request_id());
-    let second = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id","x-tenant-session"]},"profiles":{"p":{"pick":"best"}},"bindings":[
-            {"match":{"model":"code/*"},"profile":"p","sessions":{"sticky_header":"x-session-id","headers":["x-tenant-session","x-session-id"]}},
-            {"match":{"model":"chat/*"},"profile":"p","routing_key":{"sources":[{"header":"x-smg-routing-key"},{"rid":true}]}},
-            {"profile":"p"}]}"#;
-    let reads = |text: &str| {
-        let applied = AppliedSpec::validate(&doc(text));
-        applied.expect("the document validates").reads_request_id()
-    };
-    assert!(reads(second));
-    assert!(!reads(&second.replace(r#",{"rid":true}"#, "")));
-    assert!(!AppliedSpec::unbound().reads_request_id());
-}
-
-/// Whether a binding names a target source is decided when the document
-/// is applied. One binding of several is enough, and its sources alone
-/// say so. A document that names none says so, as the generation no
-/// document was applied to does.
-#[test]
-fn the_applied_document_says_whether_a_binding_names_a_target() {
-    let applied = |second: &str| {
-        AppliedSpec::validate(&doc(&format!(
-                r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[
-                {{"match":{{"model":"chat/*"}},"profile":"p","routing_key":{{"sources":[{{"header":"x-smg-routing-key"}}]}}}},
-                {{"profile":"p"{second}}}]}}"#
-            )))
-            .expect("the document validates")
-    };
-    assert!(!applied("").names_target());
-    let named = applied(
-        r#","routing_key":{"sources":[{"header":"x-b"},{"header":"x-smg-target-worker","target":true}]}"#,
-    );
-    assert!(named.names_target());
-    let sources = |model| named.key_sources_for(model, Phase::Single);
-    let first = sources("chat/a").expect("the first binding's sources");
-    assert!(!first.names_target());
-    let second = sources("other").expect("the second binding's sources");
-    assert!(second.names_target());
-    assert_eq!(
-        second.headers().collect::<Vec<_>>(),
-        ["x-b"],
-        "no key's source"
-    );
-    assert!(!AppliedSpec::unbound().names_target());
-}
-
-/// What the bindings say of the overload switch, taken together, is
-/// decided when the document is applied. A binding with no block, or a
-/// block that names no switch, says on. Every binding off says off, and
-/// one word against another says that they differ, whichever comes
-/// first. A document with no binding says on, as the generation no
-/// document was applied to does. The shed word is not the switch.
-#[test]
-fn the_applied_document_says_its_bindings_overload_switch_as_one_word() {
-    let said = |first: &str, second: &str| {
-        AppliedSpec::validate(&doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[
-                {{"match":{{"model":"chat/*"}},"profile":"p"{first}}},
-                {{"profile":"p"{second}}}]}}"#
-        )))
-        .expect("the document validates")
-        .overload_switch()
-    };
-    let off = r#","overload":{"enabled":false}"#;
-    let on = r#","overload":{"enabled":true}"#;
-    let sheds = r#","overload":{"shed_when_all_vetoed":true}"#;
-    let empty = r#","overload":{}"#;
-    for (first, second) in [("", ""), (on, ""), ("", empty), (sheds, on)] {
-        assert_eq!(said(first, second), OverloadSwitch::On, "{first} {second}");
-    }
-    assert_eq!(said(off, off), OverloadSwitch::Off);
-    let off_and_sheds = r#","overload":{"enabled":false,"shed_when_all_vetoed":true}"#;
-    assert_eq!(said(off, off_and_sheds), OverloadSwitch::Off);
-    for (first, second) in [(off, ""), ("", off), (off, on), (sheds, off)] {
-        assert_eq!(
-            said(first, second),
-            OverloadSwitch::Differ,
-            "{first} {second}"
-        );
-    }
-    let unbound = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
-    let no_binding = AppliedSpec::validate(&unbound).expect("the document validates");
-    assert_eq!(no_binding.overload_switch(), OverloadSwitch::On);
-    assert_eq!(AppliedSpec::unbound().overload_switch(), OverloadSwitch::On);
-}
-
-/// The first binding that says another word than the first one does is
-/// handed by its place and its word, and none where the bindings say
-/// one word. It is the one reading of the bindings' words: a document
-/// has a place to name exactly where its word is that they differ.
-#[test]
-fn the_first_binding_that_differs_on_the_overload_switch_is_handed_by_its_place() {
-    let heads = [
-        r#"{"match":{"model":"chat/*"},"profile":"p""#,
-        r#"{"match":{"model":"code/*"},"profile":"p""#,
-        r#"{"profile":"p""#,
-    ];
-    let document = |words: [Option<bool>; 3]| {
-        let bindings = heads.iter().zip(words).map(|(head, word)| {
-            let block = word.map_or_else(String::new, |enabled| {
-                format!(r#","overload":{{"enabled":{enabled}}}"#)
-            });
-            format!("{head}{block}}}")
-        });
-        let bindings: Vec<_> = bindings.collect();
-        doc(&format!(
-            r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"best"}}}},"bindings":[{}]}}"#,
-            bindings.join(",")
-        ))
-    };
-    let (on, off) = (Some(true), Some(false));
-    let cases = [
-        ([None, None, None], None),
-        ([off, off, off], None),
-        ([on, None, on], None),
-        ([None, off, off], Some((1, false))),
-        ([off, off, None], Some((2, true))),
-        ([off, on, None], Some((1, true))),
-        ([on, None, off], Some((2, false))),
-    ];
-    for (words, place) in cases {
-        let document = document(words);
-        let differs = OverloadSwitch::differs(&document.bindings);
-        assert_eq!(differs, place, "{words:?}");
-        let applied = AppliedSpec::validate(&document).expect("the document validates");
-        let differ = applied.overload_switch() == OverloadSwitch::Differ;
-        assert_eq!(differ, place.is_some(), "{words:?}");
-    }
-    assert_eq!(OverloadSwitch::differs(&[]), None, "no binding");
 }
 
 #[test]
@@ -3903,10 +3252,28 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
         not_in_build(&matching(r#"{"priority":{"max":-1}}"#)).1,
         "the priority matcher"
     );
+    // A header is honoured: its name is checked in shape and each of its
+    // values is named once, and a binding that states it validates, with
+    // values and with none.
     assert_eq!(
-        not_in_build(&matching(r#"{"header":{"name":"x-session-id"}}"#)).1,
-        "the header matcher"
+        bad_field(&matching(r#"{"header":{"name":"X-Session-Id"}}"#)),
+        "bindings[0].match.header.name"
     );
+    assert_eq!(
+        matching(r#"{"header":{"name":"x-session-id","values":["a","b","a"]}}"#)
+            .validate()
+            .err(),
+        Some(SpecError::Duplicate {
+            path: "bindings[0].match.header.values".into(),
+            name: "a".into()
+        })
+    );
+    for honoured in [
+        r#"{"header":{"name":"x-session-id"}}"#,
+        r#"{"header":{"name":"x-session-id","values":["a","b"]}}"#,
+    ] {
+        assert!(matching(honoured).validate().is_ok(), "{honoured}");
+    }
     assert_eq!(
         matching(r#"{"header":{"name":"x-other","values":["a"]}}"#)
             .validate()
@@ -3916,10 +3283,20 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
             name: "x-other".into()
         })
     );
+    // The prompt's size is honoured: its bounds are checked in shape, and
+    // a binding that states them validates.
     assert_eq!(
-        not_in_build(&matching(r#"{"prompt_tokens":{"min":1024}}"#)).1,
-        "the prompt-tokens matcher"
+        bad_field(&matching(r#"{"prompt_tokens":{}}"#)),
+        "bindings[0].match.prompt_tokens"
     );
+    assert_eq!(
+        bad_field(&matching(r#"{"prompt_tokens":{"min":2,"max":1}}"#)),
+        "bindings[0].match.prompt_tokens.min"
+    );
+    for bounds in [r#"{"min":1024}"#, r#"{"max":8}"#, r#"{"min":8,"max":8}"#] {
+        let sized = matching(&format!(r#"{{"prompt_tokens":{bounds}}}"#));
+        assert!(sized.validate().is_ok(), "{bounds}");
+    }
     assert_eq!(
         matching(r#"{"labels":["large","large"]}"#).validate().err(),
         Some(SpecError::Duplicate {
@@ -3931,6 +3308,161 @@ fn the_matchers_are_checked_in_shape_and_refused_as_not_in_this_build() {
         not_in_build(&matching(r#"{"labels":["large"]}"#)).1,
         "the label matcher"
     );
+}
+
+/// A binding matches by a tenant, or by a priority band, under a host that
+/// states that fact of each request, which its catalog says. Over any
+/// other catalog the field is refused by its own name, as it was before
+/// the engine could ask it: the stock catalog, the one the stock
+/// controller validates in, and one that says the other word alone. A
+/// field's shape is checked over each.
+#[test]
+fn a_tenant_and_a_priority_band_are_matched_under_a_host_that_states_them() {
+    type Says = fn(StageRegistry) -> StageRegistry;
+    let tenants: Says = StageRegistry::stating_tenants;
+    let priorities: Says = StageRegistry::stating_priorities;
+    for (matcher, path, what, says, other) in [
+        (
+            r#"{"tenant":"acme"}"#,
+            "bindings[0].match.tenant",
+            "the tenant matcher",
+            tenants,
+            priorities,
+        ),
+        (
+            r#"{"priority":{"min":3,"max":3}}"#,
+            "bindings[0].match.priority",
+            "the priority matcher",
+            priorities,
+            tenants,
+        ),
+    ] {
+        let document = spec_with_binding(&format!(r#"{{"match":{matcher},"profile":"p"}}"#));
+        let refused = Some(SpecError::NotInBuild {
+            path: path.to_owned(),
+            what,
+        });
+        for unsaid in [StageRegistry::builtin(), other(StageRegistry::builtin())] {
+            assert_eq!(document.validate_in(&unsaid, &[]).err(), refused, "{path}");
+        }
+        let said = says(StageRegistry::builtin());
+        assert!(document.validate_in(&said, &[]).is_ok(), "{path}");
+    }
+    // A host that states both takes a binding that states both, and a
+    // shape error stands over it as over any catalog.
+    let both = StageRegistry::builtin()
+        .stating_tenants()
+        .stating_priorities();
+    let stating = |m: &str| {
+        let binding = format!(r#"{{"match":{m},"profile":"p"}}"#);
+        spec_with_binding(&binding).validate_in(&both, &[])
+    };
+    assert!(stating(r#"{"tenant":"acme","priority":{"max":-1}}"#).is_ok());
+    for (matcher, path) in [
+        (r#"{"tenant":""}"#, "bindings[0].match.tenant"),
+        (r#"{"priority":{}}"#, "bindings[0].match.priority"),
+    ] {
+        match stating(matcher).err() {
+            Some(SpecError::BadField { path: at, .. }) => assert_eq!(at, path),
+            other => panic!("{matcher} validated as {other:?}"),
+        }
+    }
+}
+
+/// A catalog's judge is the validator's first question
+/// ([`StageRegistry::judged_by`]). Its refusal is answered in its own
+/// words, ahead of every check of the document's content: of a document
+/// the validator takes over the same table with no judge, and of that
+/// document under a version this build does not read. A document the
+/// judge takes is the validator's, to take or to refuse in its own words.
+/// The stock table judges nothing, and a later judge replaces the one
+/// before.
+#[test]
+fn a_hosts_judge_is_asked_ahead_of_every_check_of_the_content() {
+    fn refusal() -> SpecError {
+        SpecError::BadField {
+            path: "bindings[0].match.tenant".to_owned(),
+            value: "acme".to_owned(),
+            reason: "a tenant any request of this host has",
+        }
+    }
+    // A host that refuses every document that matches by a tenant.
+    let by_tenant = |document: &PolicySpec| {
+        let mut matchers = document.bindings.iter().map(|binding| &binding.matcher);
+        if matchers.any(|matcher| matcher.tenant.is_some()) {
+            return Err(refusal());
+        }
+        Ok(())
+    };
+    let stating = || StageRegistry::builtin().stating_tenants();
+    let unread = |document: &PolicySpec| {
+        let mut unread = document.clone();
+        unread.api_version = "smg.policy/v0".to_owned();
+        unread
+    };
+    let version = Some(SpecError::ApiVersion("smg.policy/v0".to_owned()));
+    let named = spec_with_binding(r#"{"match":{"tenant":"acme"},"profile":"p"}"#);
+    let plain = spec_with_binding(r#"{"match":{"model":"m"},"profile":"p"}"#);
+
+    let judged = stating().judged_by(by_tenant);
+    assert!(named.validate_in(&stating(), &[]).is_ok());
+    assert_eq!(named.validate_in(&judged, &[]).err(), Some(refusal()));
+    assert_eq!(
+        unread(&named).validate_in(&judged, &[]).err(),
+        Some(refusal())
+    );
+    assert!(plain.validate_in(&judged, &[]).is_ok());
+    assert_eq!(unread(&plain).validate_in(&judged, &[]).err(), version);
+    // No judge, and a judge handed behind another.
+    assert_eq!(unread(&named).validate_in(&stating(), &[]).err(), version);
+    let replaced = judged.judged_by(|_| Ok(()));
+    assert!(named.validate_in(&replaced, &[]).is_ok());
+}
+
+/// A judge handed beside another ([`StageRegistry::judged_also_by`]) keeps
+/// the one the catalog holds. That one is asked first and the new one
+/// behind it: a document both would refuse is refused in the first one's
+/// words, and one the first takes still meets the second. Over a catalog
+/// that holds no judge the new one alone is asked.
+#[test]
+fn a_judge_handed_beside_another_is_asked_behind_it() {
+    fn refusal(reason: &'static str) -> SpecError {
+        SpecError::BadField {
+            path: "generation".to_owned(),
+            value: "refused".to_owned(),
+            reason,
+        }
+    }
+    // A judge that refuses the documents numbered `numbers`, for `reason`.
+    fn refusing(
+        numbers: [u64; 2],
+        reason: &'static str,
+    ) -> impl Fn(&PolicySpec) -> Result<(), SpecError> + Send + Sync + 'static {
+        move |document| {
+            if numbers.contains(&document.generation) {
+                return Err(refusal(reason));
+            }
+            Ok(())
+        }
+    }
+    let answered = |catalog: &StageRegistry, generation: u64| {
+        let mut document = spec_with_binding(r#"{"match":{"model":"m"},"profile":"p"}"#);
+        document.generation = generation;
+        document.validate_in(catalog, &[]).err()
+    };
+    let (earlier, later) = ("the earlier judge's", "the later judge's");
+
+    let both = StageRegistry::builtin()
+        .judged_by(refusing([1, 2], earlier))
+        .judged_also_by(refusing([2, 3], later));
+    assert_eq!(answered(&both, 1), Some(refusal(earlier)));
+    assert_eq!(answered(&both, 2), Some(refusal(earlier)));
+    assert_eq!(answered(&both, 3), Some(refusal(later)));
+    assert_eq!(answered(&both, 4), None);
+
+    let alone = StageRegistry::builtin().judged_also_by(refusing([2, 3], later));
+    assert_eq!(answered(&alone, 1), None);
+    assert_eq!(answered(&alone, 3), Some(refusal(later)));
 }
 
 /// A binding's overload block names no number. Either one is refused by
@@ -4089,7 +3621,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
             "cache_aware": {
               "filter": ["healthy", "not-overloaded", "not-tried"],
               "score": [
-                { "prefix-affinity": { "weight": 0.7, "threshold": 0.3, "decay": 0.9, "source": "merged", "accounting_ttl_ms": 200, "spill": { "abs": 64, "rel": 1.5, "prefix_margin_tokens": 0, "uncached_credit": false } } },
+                { "prefix-affinity": { "weight": 0.7, "threshold": 0.3, "decay": 0.9, "source": "merged", "accounting_ttl_ms": 200, "spill": { "abs": 64, "rel": 1.5, "prefix_margin_tokens": 0, "uncached_credit": true } } },
                 { "kv-pressure": { "spread": 0.3, "ceiling": 0.9 } },
                 { "least-load": { "weight": 0.3, "kv_pressure_weight": 0.15 } },
                 { "warmup-slice": { "secs": 60, "share": 0.25, "blocks": 1024, "thin_ratio": 0.5, "divert_every": 8 } },
@@ -4129,11 +3661,12 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
     assert!(written.contains(r#""pick":{"best-with-temperature":{"temperature":0.05}}"#));
     assert!(written.contains(r#""override":"allowed""#));
     // The shape is whole; this build lacks the stages, in document order.
+    // The uncached credit beside the hash index is none of them.
     assert_eq!(
         not_in_build(&spec),
         (
-            "profiles.cache_aware.score[0].prefix-affinity".to_string(),
-            "the prefix-affinity decay"
+            "profiles.cache_aware".to_string(),
+            "a hash ring in a document that matches by a fact of the request"
         )
     );
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
@@ -4166,11 +3699,11 @@ fn a_filter_entry_round_trips_a_bare_name_as_a_string_and_a_map_as_a_map() {
     );
     let written = serde_json::to_string(&spec).expect("serializes");
     assert!(
-            written.contains(
-                r#""filter":["healthy",{"min-free":{"by":{"class":"a","zone":3},"slots":2}},"not-tried"]"#
-            ),
-            "{written}"
-        );
+        written.contains(
+            r#""filter":["healthy",{"min-free":{"by":{"class":"a","zone":3},"slots":2}},"not-tried"]"#
+        ),
+        "{written}"
+    );
     assert_eq!(doc(&written), spec);
     let yaml = serde_yaml::to_string(&spec).expect("yaml");
     let from_yaml: PolicySpec = serde_yaml::from_str(&yaml).expect("yaml round trip");
@@ -4259,95 +3792,6 @@ fn the_index_map_resolves_by_specificity_and_refuses_an_ambiguous_pair() {
             first: "*cd".into(),
             second: "ab*".into()
         })
-    );
-}
-
-/// An index key, with a count of the times it is read.
-struct Read<'a>(&'a str, &'a std::cell::Cell<usize>);
-
-impl AsRef<str> for Read<'_> {
-    fn as_ref(&self) -> &str {
-        self.1.set(self.1.get() + 1);
-        self.0
-    }
-}
-
-/// The overlap pass reads each index key once, whatever their number: a
-/// thousand keys are a thousand reads and eight thousand are eight
-/// thousand. A pass over every pair reads them by the square.
-#[test]
-fn the_overlap_pass_reads_each_index_key_once() {
-    for entries in [1_000, 8_000] {
-        // A prefix and a suffix by turns, of two literal lengths: no two
-        // overlap, so no pass ends early.
-        let keys: Vec<String> = (0..entries)
-            .map(|n| {
-                if n % 2 == 0 {
-                    format!("p{n:05}*")
-                } else {
-                    format!("*{n:05}ss")
-                }
-            })
-            .collect();
-        let reads = std::cell::Cell::new(0);
-        let found = overlap(keys.iter().map(|key| Read(key, &reads)));
-        assert!(found.is_none(), "{entries} keys of no overlap");
-        assert_eq!(reads.get(), entries, "{entries} keys");
-    }
-}
-
-/// The pass over every pair, as the check ran before: the measure of
-/// the pair the overlap pass names.
-fn pairwise<'a>(keys: &[&'a str]) -> Option<(&'a str, &'a str)> {
-    let ambiguous = |a: &str, b: &str| matches!((side(a), side(b)), (Some((sa, la)), Some((sb, lb))) if sa != sb && la == lb);
-    keys.iter().enumerate().find_map(|(place, first)| {
-        let second = keys[place + 1..]
-            .iter()
-            .find(|second| ambiguous(first, second))?;
-        Some((*first, *second))
-    })
-}
-
-/// The next of a draw's numbers, under `bound`.
-fn below(state: &mut u64, bound: u64) -> usize {
-    *state = state
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    usize::try_from((*state >> 33) % bound).expect("under the bound")
-}
-
-/// The pair refused is the pair a pass over every pair names: the first
-/// key with a later partner, and its first partner. Four thousand key
-/// sets by draw, of ids, prefixes, suffixes and `*`, in the map's order.
-#[test]
-fn the_overlap_named_is_the_pair_a_pass_over_every_pair_names() {
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let (mut overlapping, mut distinct) = (0, 0);
-    for _ in 0..4_000 {
-        let mut keys = BTreeSet::new();
-        for _ in 0..below(&mut state, 12) {
-            let literal: String = (0..below(&mut state, 4))
-                .map(|_| ["a", "b"][below(&mut state, 2)])
-                .collect();
-            keys.insert(match below(&mut state, 4) {
-                0 => format!("{literal}*"),
-                1 => format!("*{literal}"),
-                2 => "*".to_owned(),
-                _ => format!("{literal}x"),
-            });
-        }
-        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        let named = overlap(keys.iter().copied());
-        assert_eq!(named, pairwise(&keys), "{keys:?}");
-        if named.is_some() {
-            overlapping += 1;
-        } else {
-            distinct += 1;
-        }
-    }
-    assert!(
-        overlapping > 500 && distinct > 500,
-        "{overlapping} sets overlap, {distinct} do not"
     );
 }
 
@@ -4465,14 +3909,6 @@ fn every_refusal_names_its_field() {
                 model: word(),
             },
             "bindings[2].match.model",
-        ),
-        (
-            SpecError::BadSessions {
-                index: 2,
-                name: "plan",
-                reason: "so",
-            },
-            "bindings[2].plan",
         ),
         (
             SpecError::BadSessions {
@@ -4705,15 +4141,15 @@ fn a_warmup_slice_beside_two_spill_gates_is_refused() {
         assert_eq!(refused(&score), path, "{score}");
     }
     for loads in [
-            format!("{wide},{tight}"),
-            format!(r#"{wide},{wide},"warmup-slice""#),
-            r#"{"prefix-affinity":{"spill":{"rel":1.5,"abs":64}}},"prefix-affinity","warmup-slice""#
-                .to_owned(),
-            r#"{"prefix-affinity":{"spill":{"prefix_margin_tokens":512}}},"prefix-affinity","warmup-slice""#
-                .to_owned(),
-        ] {
-            assert!(spec_with_score(&loads).validate().is_ok(), "{loads}");
-        }
+        format!("{wide},{tight}"),
+        format!(r#"{wide},{wide},"warmup-slice""#),
+        r#"{"prefix-affinity":{"spill":{"rel":1.5,"abs":64}}},"prefix-affinity","warmup-slice""#
+            .to_owned(),
+        r#"{"prefix-affinity":{"spill":{"prefix_margin_tokens":512}}},"prefix-affinity","warmup-slice""#
+            .to_owned(),
+    ] {
+        assert!(spec_with_score(&loads).validate().is_ok(), "{loads}");
+    }
 }
 
 /// The spill parameters of a prefix-affinity entry reach the gates the
@@ -4802,9 +4238,9 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
     };
     assert_eq!(numbered.digest(), Ok(digest), "the line is not in it");
     let yaml: PolicySpec = serde_yaml::from_str(
-            "profiles:\n  p:\n    pick: best   # a comment\n    score: [least-load]\n    filter: [healthy]\ngeneration: 3\napiVersion: smg.policy/v1\n",
-        )
-        .expect("the same document in YAML, its keys in another order");
+        "profiles:\n  p:\n    pick: best   # a comment\n    score: [least-load]\n    filter: [healthy]\ngeneration: 3\napiVersion: smg.policy/v1\n",
+    )
+    .expect("the same document in YAML, its keys in another order");
     assert_eq!(yaml.digest(), Ok(digest), "the form is not in it");
 
     let mut moved = written.clone();
@@ -4819,9 +4255,9 @@ fn a_digest_holds_across_the_form_and_the_line_and_moves_with_any_other_field() 
     // The one line a document can write that no canonical form carries:
     // the validator refuses it, and the digest does not read it.
     let kinded: PolicySpec = serde_yaml::from_str(
-            "kind: PolicySpec\napiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [healthy]\n    score: [least-load]\n    pick: best\n",
-        )
-        .expect("a kind line parses");
+        "kind: PolicySpec\napiVersion: smg.policy/v1\nprofiles:\n  p:\n    filter: [healthy]\n    score: [least-load]\n    pick: best\n",
+    )
+    .expect("a kind line parses");
     assert_eq!(kinded.digest(), Ok(digest), "a kind line is not in it");
     assert_eq!(
         kinded.validate().err(),
@@ -4863,6 +4299,7 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
         across_ranks: AcrossRanks::default(),
     };
     let signals = BTreeMap::from([("held".to_owned(), held)]);
+    let plugins = BTreeMap::from([("named".to_owned(), NamedPlugin::default())]);
     let mut profiles = base.profiles.clone();
     let profile = profiles.values().next().expect("a profile").clone();
     profiles.insert("another".to_owned(), profile);
@@ -4876,7 +4313,15 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
         headers: vec!["x-team".to_owned()],
         ..base.view.clone()
     };
+    let admissions = BTreeMap::from([("held".to_owned(), least_admission())]);
     let changed = [
+        (
+            "admissions",
+            PolicySpec {
+                admissions,
+                ..base.clone()
+            },
+        ),
         (
             "apiVersion",
             PolicySpec {
@@ -4920,6 +4365,13 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
             },
         ),
         (
+            "plugins",
+            PolicySpec {
+                plugins,
+                ..base.clone()
+            },
+        ),
+        (
             "profiles",
             PolicySpec {
                 profiles,
@@ -4958,197 +4410,6 @@ fn a_digest_moves_with_every_field_the_schema_names_but_the_line() {
     }
 }
 
-/// The digest copies none of the document: what it hashes is, byte for
-/// byte, the JSON the document itself writes under a zeroed line. Held
-/// for every preset, under a line and under none, for a document that
-/// writes every field the schema names and for one that writes the
-/// least: a field left out where it is the default is left out of both.
-#[test]
-fn a_digest_hashes_what_the_document_itself_writes_under_a_zeroed_line() {
-    let base = PolicySpec::preset("least_load").expect("a preset");
-    let every_field = PolicySpec {
-        explain: ExplainSpec { sample: 2 },
-        view: ViewSpec {
-            headers: vec!["x-team".to_owned()],
-            ..base.view.clone()
-        },
-        index: BTreeMap::from([("another*".to_owned(), IndexSpec::default())]),
-        signals: BTreeMap::from([(
-            "held".to_owned(),
-            SignalSpec {
-                unit: "tokens".to_owned(),
-                max_age_ms: Some(4_000),
-                across_ranks: AcrossRanks::Max,
-            },
-        )]),
-        plans: PlansSpec {
-            pd_pair: PdPairPlanSpec {
-                pairing: Pairing::Off,
-                ..PdPairPlanSpec::default()
-            },
-        },
-        bindings: vec![BindingSpec::default()],
-        ..base
-    };
-    let written = serde_json::to_value(&every_field).expect("the document is JSON");
-    let schema = serde_json::to_value(PolicySpec::schema()).expect("the schema is JSON");
-    let fields = |of: &serde_json::Value| -> BTreeSet<String> {
-        let fields = of.as_object().expect("a map of fields");
-        fields.keys().cloned().collect()
-    };
-    assert_eq!(
-        fields(&written),
-        fields(&schema["properties"]),
-        "the document writes every field the schema names"
-    );
-    let least = doc(r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"best"}}}"#);
-    let mut documents = vec![every_field, least];
-    for name in PRESETS {
-        let preset = PolicySpec::preset(name).expect(name);
-        documents.push(PolicySpec {
-            generation: 7,
-            ..preset.clone()
-        });
-        documents.push(preset);
-    }
-    for document in documents {
-        let borrowed = serde_json::to_string(&document.lineless()).expect("serializes");
-        let owned = serde_json::to_string(&PolicySpec {
-            generation: 0,
-            ..document
-        })
-        .expect("serializes");
-        assert_eq!(borrowed, owned);
-    }
-}
-
-/// A validated generation carries its document's digest; the unbound
-/// start has no document and no digest.
-#[test]
-fn an_applied_generation_carries_its_documents_digest_and_the_unbound_start_none() {
-    let document = PolicySpec::preset("least_load").expect("a preset");
-    let applied = AppliedSpec::validate(&document).expect("a preset validates");
-    assert_eq!(applied.digest(), Some(document.digest().expect("a digest")));
-    assert_eq!(AppliedSpec::unbound().digest(), None);
-}
-
-#[test]
-fn validate_in_builds_the_registered_scorer_for_a_store_decision() {
-    use crate::{
-        engine::{Health, PoolFacts, Scratch, WorkerId},
-        store::MemoryStore,
-    };
-
-    const SCORER: &str = "prefer-idle";
-
-    #[derive(Debug)]
-    struct PreferIdle;
-
-    impl Lifecycle for PreferIdle {}
-
-    impl Scorer for PreferIdle {
-        fn name(&self) -> &'static str {
-            SCORER
-        }
-
-        fn score(
-            &self,
-            _: &RequestFacts<'_>,
-            candidates: &[Candidate],
-            kept: &[u32],
-            out: &mut [f32],
-        ) -> TieBand {
-            for (&index, score) in kept.iter().zip(out) {
-                *score = if candidates[index as usize].in_flight == 0 {
-                    1.0
-                } else {
-                    0.0
-                };
-            }
-            TieBand::NORMALIZED
-        }
-    }
-
-    let mut catalog = StageRegistry::builtin();
-    catalog
-        .scorer(SCORER, || Box::new(PreferIdle))
-        .expect("a free scorer name");
-    let mut document = spec_with_score(&format!(r#""{SCORER}""#));
-    document.generation = 43;
-    let applied = AppliedSpec::validate_in(&document, &catalog, &[])
-        .expect("the registered scorer validates");
-    let store = MemoryStore::new();
-    store.apply(applied).expect("a newer generation");
-
-    store.deciding(|world| {
-        let spec = world.spec();
-        let pool = PoolFacts {
-            pool_size: 2,
-            generation: spec.generation(),
-            ..PoolFacts::default()
-        };
-        let mut scratch = Scratch::new();
-        for idle in [0, 1] {
-            let row = |position| Candidate {
-                position,
-                id: WorkerId(137 + u64::from(position)),
-                health: Health {
-                    healthy: true,
-                    ..Health::default()
-                },
-                in_flight: u32::from(position != idle),
-                ..Candidate::default()
-            };
-            let decision = spec.engine().decide(
-                &RequestFacts::default(),
-                &pool,
-                &[row(0), row(1)],
-                &Constraints::default(),
-                &mut scratch,
-            );
-            let targets = &decision.pick().expect("a pick").targets;
-            assert_eq!(targets.first().expect("a target").position, idle);
-        }
-    });
-}
-
-#[test]
-fn validate_in_refuses_headers_the_host_denies() {
-    let document = spec_with_view(r#"{"headers":["x-private-context"]}"#);
-    let catalog = StageRegistry::builtin();
-    let denied = ["X-Private-Context"];
-    let expected = SpecError::DeniedHeader {
-        path: "view.headers[0]".into(),
-        name: "x-private-context".into(),
-    };
-    assert!(AppliedSpec::validate_in(&document, &catalog, &[]).is_ok());
-    assert_eq!(
-        AppliedSpec::validate_in(&document, &catalog, &denied).expect_err("a denied header"),
-        expected
-    );
-    assert_eq!(
-        AppliedSpec::validate_with(&document, &denied).expect_err("a denied header"),
-        expected
-    );
-}
-
-#[test]
-fn validate_in_preserves_the_stock_generation_digest_and_depth() {
-    let mut document = spec_with_score(r#"{"consistent-hash":{"prefix_tokens":143}}"#);
-    document.generation = 47;
-    let catalog = StageRegistry::builtin();
-    let applied = AppliedSpec::validate_in(&document, &catalog, &[])
-        .expect("a stock scorer validates in the stock catalog");
-    let stock = AppliedSpec::validate_with(&document, &[]).expect("a stock scorer validates");
-    let depth = |spec: &AppliedSpec| spec.block_hashes_read(HashKind::Token, 11);
-    assert_eq!(applied.generation(), 47);
-    assert_eq!(applied.generation(), stock.generation());
-    assert_eq!(applied.digest(), Some(document.digest().expect("a digest")));
-    assert_eq!(applied.digest(), stock.digest());
-    assert_eq!(depth(&applied), 13);
-    assert_eq!(depth(&applied), depth(&stock));
-}
-
 #[test]
 fn validate_in_leaves_an_unnumbered_document_at_generation_zero() {
     use crate::store::{MemoryStore, StaleGeneration};
@@ -5177,38 +4438,6 @@ fn validate_in_leaves_an_unnumbered_document_at_generation_zero() {
         })
     );
     assert_eq!(store.snapshot().spec().generation(), standing);
-}
-
-/// A digest handed on is the generation's, as given: the door's apply
-/// digests its document once.
-#[cfg(feature = "controller")]
-#[test]
-fn a_digest_handed_on_is_carried_as_given() {
-    let document = PolicySpec::preset("least_load").expect("a preset");
-    let handed = PolicySpec::preset("random")
-        .expect("a preset")
-        .digest()
-        .expect("a digest");
-    assert_ne!(document.digest(), Ok(handed));
-    let applied = AppliedSpec::validate_digested(&document, handed, &StageRegistry::builtin(), &[])
-        .expect("a preset validates");
-    assert_eq!(applied.digest(), Some(handed));
-}
-
-/// A digest handed on moves nothing else of the generation: its pairing
-/// mode is the document's, as where the generation digests the document
-/// itself.
-#[cfg(feature = "controller")]
-#[test]
-fn a_generation_under_a_handed_digest_takes_its_documents_pairing_mode() {
-    let mut document = PolicySpec::preset("least_load").expect("a preset");
-    document.plans.pd_pair.pairing = Pairing::Strict;
-    let digest = document.digest().expect("a digest");
-    let handed = AppliedSpec::validate_digested(&document, digest, &StageRegistry::builtin(), &[])
-        .expect("a preset validates");
-    assert_eq!(handed.pairing(), Pairing::Strict);
-    let own = AppliedSpec::validate(&document).expect("a preset validates");
-    assert_eq!(own.pairing(), Pairing::Strict);
 }
 
 /// `best` takes a sample in the parameter form and stays the unit by its

@@ -34,10 +34,9 @@ use crate::{
     document::spec::{AcrossRanks, AppliedSpec, Needs, PolicySpec, ShadowSpec, SignalSpec},
     engine::{
         decision::Decision,
-        decision_engine::{DecisionEngine, Request, RequestMaker, WorkerLists},
+        decision_engine::{Decides, Request, RequestMaker},
         framework::{Scorer, TieBand},
-        in_process::InProcess,
-        list_cell::PublishedList,
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, Identity, RequestFacts, WorkerId},
     },
@@ -173,7 +172,8 @@ fn built_of(document: &PolicySpec) -> Built {
     let (read, seen) = (Read::default(), Arc::new(Mutex::new(Vec::new())));
     let issued = Arc::new(Mutex::new(Vec::new()));
     let (kept, saw, heard) = (Arc::clone(&read), Arc::clone(&seen), Arc::clone(&issued));
-    let mut stages = StageRegistry::builtin();
+    // The engine over worker lists holds a binding's labels.
+    let mut stages = StageRegistry::builtin().holding_labels();
     let added = stages.scorer_with("reads-held", move |build| {
         Ok(Box::new(ReadsHeld {
             held: build.signal_column("held")?,
@@ -414,12 +414,14 @@ impl RequestMaker for Asks<'_> {
         self.request
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        WorkerLists::Single(self.members.lent())
-    }
-
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         self.loads.as_ref()
+    }
+}
+
+impl LendsLists for Asks<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Single(self.members.lent())
     }
 }
 
@@ -1256,4 +1258,35 @@ fn a_request_that_stands_alone_reads_the_signal_of_its_own_phases_binding() {
     let singles = PublishedList::new(Arc::clone(&list));
     let single = asks(7, &singles, Some(&loads));
     assert_eq!(read_at(&built, &single, now), []);
+}
+
+/// A request whose binding holds its workers to labels (`match.labels`),
+/// under a profile that reads a named signal, is decided with its list's
+/// cells among the workers that carry the labels. The stage is asked about
+/// those rows and no other, and reads each one's own value.
+#[test]
+fn a_labelled_bindings_request_reads_its_signal_of_the_workers_that_carry_the_labels() {
+    let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "signals":{"held":{"unit":"tokens"}},
+        "profiles":{"p":{"score":["reads-held"],"pick":"best"}},
+        "bindings":[{"match":{"model":"*","labels":["tier=gold"]},"profile":"p"}]}"#;
+    let built = built(document);
+    let gold = |at: usize| -> Arc<dyn Worker> {
+        let worker = <BasicWorkerBuilder>::new(url(at))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(MODEL))
+            .label("tier", "gold")
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+    let plain = |at: usize| ready_worker(&url(at), MODEL);
+    let list: Arc<[Arc<dyn Worker>]> = [plain(0), gold(1), plain(2), gold(3)].into();
+    let members = PublishedList::new(Arc::clone(&list));
+    let loads = stepped(4, 10.0);
+    let read = read_at(&built, &asks(7, &members, Some(&loads)), Instant::now());
+    assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
 }

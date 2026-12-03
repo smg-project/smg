@@ -1,0 +1,77 @@
+//! What both sides of the controller's protocol write by hand over the
+//! generated contract ([`proto`](super::proto)). That module is the contract
+//! as the build script writes it. This one holds the words a controller and
+//! its caller must hold alike: the versions a build speaks and the metadata
+//! entry a caller states its name in, the ranges of a `Decide` frame
+//! (`frame_ranges`), the reading of a worker's row (`told_rows`), the
+//! words a replaced session ends with and the store's key for a gateway's
+//! name (`gateway_id`).
+
+// The protocol's two sides read these two files, and nothing else does: a
+// build that names `protocol` and neither side holds neither.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) mod frame_ranges;
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) mod told_rows;
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+use crate::{engine::view, store::GatewayId};
+
+/// The newest protocol version this build speaks: the top of the range its
+/// `Hello` offers and its `Leader` answers, and the newest its `Welcome`
+/// picks (design 5.2). A change a peer must know its controller reads
+/// raises it, and every other additive change within the package keeps
+/// it. The rule binds from the first shipped release that carries the
+/// contract, as the contract's header says. Version 2 is the first whose
+/// frames state a request's hard demands (`DecideRequest.demands`).
+/// Version 3 is the first whose sessions take four words the contract
+/// declares: a request's named profile and its ticket, a ticket's turn and
+/// the pages of a `Hello`. The contract's comment on each says whether a
+/// build states, tells or reads it.
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// The oldest protocol version this build speaks, the bottom of the same
+/// two ranges: a controller speaks its own version and the one before it,
+/// and upgrades first.
+pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
+
+/// The metadata entry a caller states its name in, on a listener that takes
+/// identities as told.
+pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
+
+/// The message of the `ABORTED` status a controller ends a session with
+/// where a newer session of the same gateway took its place. A gateway's
+/// link keeper reads its session's end against it: a controller answers
+/// `ABORTED` for other ends too, in other words.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took this one's place";
+
+/// The first protocol version whose sessions take the pages behind a
+/// `Hello`: a gateway's link sends them to a controller that offers it,
+/// and a controller reads them on a session that speaks it.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const PAGED_FROM: u32 = 3;
+
+/// The first word of the status a controller refuses a page of a `Hello`
+/// by: the frame's own name. A gateway's link reads a refusal of its pages
+/// by it. A controller reads the pages whole and can refuse the `Hello`
+/// behind them for another cause, a term floor above its term or a
+/// presence table at its ceiling: such a status names no page, under any
+/// code.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const PAGE_NAMED: &str = "HelloPage";
+
+/// The store's key for the gateway whose session was authenticated as
+/// `subject`: the subject's fingerprint, never `0`, which is the embedded
+/// mode's own gateway. A controller keys a gateway's leases, vetoes and
+/// reports by it, and a row that one gateway alone reaches names it. A
+/// host that follows a controller reads its own key from the subject its
+/// session's welcome echoes.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) fn gateway_id(subject: &str) -> GatewayId {
+    GatewayId(view::fingerprint(subject.as_bytes()))
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/protocol/tests.rs"]
+mod tests;

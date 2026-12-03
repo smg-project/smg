@@ -242,6 +242,50 @@ fn a_misplaced_row_stops_a_debug_build_at_the_regular_entry() {
     panic!("a misplaced row answered {decision:?}");
 }
 
+/// A scorer asked through a run's buffers is handed scores that its caller
+/// sized to the rows kept: a debug build stops a call whose scores are not
+/// as many, here one row kept beside no score. A release build does not
+/// check, so the case is a debug build's alone.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a score for every row kept")]
+fn a_scorer_asked_over_scores_not_sized_to_the_rows_kept_stops_a_debug_build() {
+    let pool = [candidate(0, 0)];
+    let mut buf = Buffers::default();
+    buf.keep_rows([0]);
+    let band = buf.score_by(&LeastRequests, &RequestFacts::default(), &pool);
+    panic!("a scorer handed no score answered {band:?}");
+}
+
+/// `keep_rows`, `keep_among` and `open` write behind the rows that stand
+/// and empty nothing: a pass empties the list ahead of them. Each is asked
+/// here over a list that holds rows, which no pass hands it: over an empty
+/// list, an operation that emptied it again would answer the same. The
+/// last opening's places name the pool's end, which is no row of it.
+#[test]
+fn the_operations_that_write_kept_rows_write_behind_the_rows_that_stand() {
+    let mut buf = Buffers::default();
+    buf.keep_rows([7]);
+    buf.keep_rows([2]);
+    assert_eq!(buf.kept, [7, 2], "rows behind the row that stood");
+    buf.keep_among(&[5, 6, 9], |row| row != 6);
+    assert_eq!(buf.kept, [7, 2, 5, 9], "the rows kept among three");
+    buf.open(3, &Constraints::default());
+    assert_eq!(buf.kept, [7, 2, 5, 9, 0, 1, 2], "every row of a pool");
+    let held = Constraints {
+        places: Some(&[1, 3]),
+        ..Constraints::default()
+    };
+    buf.open(3, &held);
+    assert_eq!(
+        buf.kept,
+        [7, 2, 5, 9, 0, 1, 2, 1],
+        "the one place under the pool's end"
+    );
+    buf.keep_none();
+    assert!(buf.is_empty(), "the one operation of the four that empties");
+}
+
 /// The pair entry of the cases below: `prefills` and `decodes` beside the
 /// two columns as the call hands them.
 fn decide_pair_beside(
@@ -514,8 +558,15 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
 
     let engine_of =
         |profile| Engine::new(vec![profile], vec![single_binding()], 1, Needs::default());
+    // The lookup's last word. The word asked alone answers alike
+    // ([`Engine::refuses_by_reports`]): a served decision asks that one.
+    let word = |engine: &Engine, phase| {
+        let (_, _, word) = engine.reads_for("m", phase);
+        assert_eq!(engine.refuses_by_reports("m", phase), word, "{phase:?}");
+        word
+    };
     let plain = engine_of(least_requests_profile());
-    assert!(!plain.reads_for("m", Phase::Single).2);
+    assert!(!word(&plain, Phase::Single));
     // A filter that says nothing, and a scorer that says nothing: each
     // is taken as a stage that may refuse, and its word is the
     // profile's.
@@ -533,7 +584,7 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     let (_, shown, by_reports) = engine_of(filtered()).reads_for("m", Phase::Single);
     assert!(by_reports, "the filter's word is the profile's");
     assert!(!shown, "no plugin is shown its rows");
-    let scored = engine_of(scored).reads_for("m", Phase::Single).2;
+    let scored = word(&engine_of(scored), Phase::Single);
     assert!(scored, "the scorer's word is the profile's");
     // A decode binding with no pair carries its own profile's word.
     let decode = || Binding {
@@ -541,7 +592,7 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
         ..single_binding()
     };
     let alone = Engine::new(vec![filtered()], vec![decode()], 1, Needs::default());
-    assert!(alone.reads_for("m", Phase::Decode).2);
+    assert!(word(&alone, Phase::Decode));
     // A decode binding of a profile with no such stage stands ahead of
     // a pair binding whose decode side holds one: the decode decision
     // carries the pair's word, as it carries the pair's needs.
@@ -557,8 +608,8 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
         1,
         Needs::default(),
     );
-    assert!(!ahead.reads_for("m", Phase::Prefill).2);
-    assert!(ahead.reads_for("m", Phase::Decode).2);
+    assert!(!word(&ahead, Phase::Prefill));
+    assert!(word(&ahead, Phase::Decode));
     // An encode binding of a profile with no such stage stands ahead of
     // an `epd` binding whose encode side holds one: the encode decision
     // carries the pair's word the same way. A pair of two sides names
@@ -580,9 +631,34 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
         )
     };
     let three = behind(Plan::Epd { encode: 1 });
-    assert!(three.reads_for("m", Phase::Encode).2);
-    assert!(!three.reads_for("m", Phase::Decode).2);
-    assert!(!behind(Plan::PdPair).reads_for("m", Phase::Encode).2);
+    assert!(word(&three, Phase::Encode));
+    assert!(!word(&three, Phase::Decode));
+    assert!(!word(&behind(Plan::PdPair), Phase::Encode));
+    // A shadow's stage refuses no request: under a shadow of either word,
+    // a single's or a side's of a pair, the binding's word is its live
+    // profile's, asked either way.
+    let under = |live: Profile, shadow: Profile, binding: Binding| {
+        Engine::new(vec![live, shadow], vec![binding], 1, Needs::default())
+    };
+    let single = || Binding {
+        shadow: Some(1),
+        ..single_binding()
+    };
+    let sides = || Binding {
+        shadow: Some(1),
+        decode_shadow: Some(1),
+        ..pair_binding()
+    };
+    let quiet = under(least_requests_profile(), filtered(), single());
+    assert!(!word(&quiet, Phase::Single));
+    let refusing = under(filtered(), least_requests_profile(), single());
+    assert!(word(&refusing, Phase::Single));
+    for phase in [Phase::Prefill, Phase::Decode] {
+        let quiet = under(least_requests_profile(), filtered(), sides());
+        assert!(!word(&quiet, phase), "{phase:?}");
+        let refusing = under(filtered(), least_requests_profile(), sides());
+        assert!(word(&refusing, phase), "{phase:?}");
+    }
 }
 
 /// A profile that shows its rows to a plugin says so by the engine's one

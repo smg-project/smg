@@ -321,7 +321,7 @@ fn no_warming_row_named_slices_nothing_and_moves_no_counter() {
 /// order does, and the two divert to the same row.
 #[test]
 fn behind_a_draw_a_diverted_hit_searches_the_rows_named_and_keeps_no_cursor() {
-    use crate::engine::view::LOOKS_BEHIND;
+    use crate::engine::affinity_feed::LOOKS_BEHIND;
     // Rows 1 and 4 hold the request deep. Of the thin rows 3 and 0 are
     // busier than the holders, so the entry of each is read, and row 2
     // takes the hit.

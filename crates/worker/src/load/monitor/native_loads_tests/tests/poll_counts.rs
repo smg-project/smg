@@ -9,7 +9,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 use crate::{
     common_proto::KvEventBatch,
-    connection::engine::{AdminAnswer, HealthAnswer},
+    connection::{
+        engine::{AdminAnswer, HealthAnswer},
+        http_client::LazyHttpClient,
+    },
     load::counts::{FailureTotals, PollTotals},
     worker::ProfileOptions,
 };
@@ -201,6 +204,27 @@ fn no_table_worker(url: &str) -> Arc<dyn Worker> {
         RuntimeType::Unspecified,
         Arc::new(SourceConnector::default()),
     )
+}
+
+/// A worker over HTTP at `url` of `runtime`, one rank of an engine where
+/// `rank` says so, that its host built no client for and keeps no load
+/// source for: the one build of its slot fails.
+fn clientless(url: &str, runtime: RuntimeType, rank: Option<(usize, usize)>) -> Arc<dyn Worker> {
+    let mut builder = BasicWorkerBuilder::new(url)
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .runtime_type(runtime)
+        .model(ModelCard::new("a"))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        });
+    if let Some((rank, size)) = rank {
+        builder = builder.dp_config(rank, size);
+    }
+    let mut worker = builder.build();
+    worker.http_client = Arc::new(LazyHttpClient::unbuildable());
+    Arc::new(worker)
 }
 
 /// What a cutting engine does behind the headers and half the body of a
@@ -602,6 +626,88 @@ async fn a_read_over_http_that_a_timeout_ends_counts_a_deadline() {
         }
     );
     drop(listener);
+}
+
+/// A read over HTTP of a worker its host built no client for is the host's
+/// failure, whatever the worker is read by: the gauges of either family, a
+/// runtime with no gauge table, one rank of an engine, and the two ranks of
+/// one engine once. Nothing is sent, and the read is no panic. It says
+/// nothing of a route either: the second read of a worker with no gauge
+/// table, over the memo of its first, is the host's failure again, and the
+/// memo holds neither route as absent.
+#[tokio::test]
+async fn a_read_of_a_worker_with_no_client_counts_the_hosts_failure() {
+    let counts = PollCounts::default();
+    let url = "http://engine-a.invalid:8000";
+    fetch(&counts, &clientless(url, RuntimeType::Vllm, None)).await;
+    fetch(&counts, &clientless(url, RuntimeType::Sglang, None)).await;
+    fetch(&counts, &clientless(url, RuntimeType::Vllm, Some((1, 2)))).await;
+    let memo = DashMap::new();
+    let no_table = clientless(url, RuntimeType::Unspecified, None);
+    for _ in 0..2 {
+        let read = vec![Arc::clone(&no_table)];
+        WorkerMonitor::fetch_engine_loads(read, ConnectionMode::Http, &memo, &counts).await;
+    }
+    assert!(
+        memo.get(no_table.url())
+            .is_none_or(|file| file.memo == NativeLoadsMemo::default()),
+        "neither read files a route as absent"
+    );
+    let ranks = vec![
+        clientless(url, RuntimeType::Vllm, Some((0, 2))),
+        clientless(url, RuntimeType::Vllm, Some((1, 2))),
+    ];
+    let answers =
+        WorkerMonitor::fetch_engine_loads(ranks, ConnectionMode::Http, &DashMap::new(), &counts)
+            .await;
+    assert!(
+        matches!(answers.as_slice(), [(_, None), (_, None)]),
+        "each rank's report is missing"
+    );
+    assert_eq!(
+        counts.totals(),
+        PollTotals {
+            scrape_failures: FailureTotals {
+                client: 6,
+                ..FailureTotals::default()
+            },
+            ..PollTotals::default()
+        }
+    );
+}
+
+/// A group's tick reads the next worker behind one its host built no client
+/// for: the first is counted as the host's failure, and the second's engine
+/// is read once and its one row handed to the publish.
+#[tokio::test]
+async fn a_tick_reads_the_next_worker_behind_one_with_no_client() {
+    let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
+    let page = spawn_engine(StatusCode::OK, NATIVE_BODY).await;
+    let unasked = clientless("http://engine-a.invalid:8000", RuntimeType::Vllm, None);
+    let answering = gauge_worker(&page.url);
+    for worker in [&unasked, &answering] {
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(worker)).unwrap();
+    }
+    let key = WorkerGroupKey {
+        model_id: "a".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    poll_group_once(&monitor, &key, Duration::from_secs(10), Instant::now()).await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            scrapes: 1,
+            scrape_failures: FailureTotals {
+                client: 1,
+                ..FailureTotals::default()
+            },
+            rows: 1,
+            ..PollTotals::default()
+        }
+    );
+    assert_eq!(page.probes.load(Ordering::SeqCst), 1, "the engine's route");
 }
 
 /// A group's tick counts each worker's poll decision where the group is on

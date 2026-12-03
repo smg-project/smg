@@ -6,16 +6,16 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock, PoisonError, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, Weak,
+    },
     time::Duration,
 };
 
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
-use crate::{
-    connection::client_factory::{http_client, http_client_builder},
-    worker::HttpPoolConfig,
-};
+use crate::{connection::client_factory::http_client_builder, worker::HttpPoolConfig};
 
 /// Default pool settings for worker-directed HTTP clients.
 const DEFAULT_POOL_MAX_IDLE_PER_HOST: usize = 500;
@@ -136,6 +136,12 @@ impl WorkerHttpClientCache {
             settings,
             clients: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Whether the host built this cache for HTTP/2 upstreams
+    /// ([`WorkerHttpClientSettings::upstream_http2`]).
+    pub fn upstream_http2(&self) -> bool {
+        self.settings.upstream_http2
     }
 
     /// The shared client for a worker's effective pool config and HTTP
@@ -280,24 +286,39 @@ pub fn build_with<T, E: std::error::Error + 'static>(
     purpose: &str,
     build: impl Fn(reqwest::ClientBuilder) -> Result<T, E>,
 ) -> Result<T, String> {
+    let (client, without_roots) = two_tries(make_builder, tls_configured, purpose, build)?;
+    if let Some(error) = without_roots {
+        warn!(
+            "Failed to create {purpose} with the platform's root certificates ({}); no TLS \
+             client identity or CA bundle is configured, so it runs without a root store: \
+             plaintext upstreams work, HTTPS upstreams fail until the ca-certificates \
+             package is installed or SSL_CERT_FILE/SSL_CERT_DIR names a PEM bundle",
+            describe(&error)
+        );
+    }
+    Ok(client)
+}
+
+/// The two tries of [`build_with`], which the fallback client of a worker's
+/// slot takes too ([`fallback_client`]): `build` on the builder, then, with
+/// no TLS configured, on the builder without the platform store. A client of
+/// the second try comes with the first try's error. What such a client is to
+/// its host, and how often the warning is written, is its caller's to say.
+fn two_tries<T, E: std::error::Error + 'static>(
+    make_builder: impl Fn() -> reqwest::ClientBuilder,
+    tls_configured: bool,
+    purpose: &str,
+    build: impl Fn(reqwest::ClientBuilder) -> Result<T, E>,
+) -> Result<(T, Option<E>), String> {
     let error = match build(make_builder()) {
-        Ok(client) => return Ok(client),
+        Ok(client) => return Ok((client, None)),
         Err(error) => error,
     };
     if tls_configured {
         return Err(format!("Failed to create {purpose}: {}", describe(&error)));
     }
     match build(make_builder().tls_certs_only(std::iter::empty())) {
-        Ok(client) => {
-            warn!(
-                "Failed to create {purpose} with the platform's root certificates ({}); no TLS \
-                 client identity or CA bundle is configured, so it runs without a root store: \
-                 plaintext upstreams work, HTTPS upstreams fail until the ca-certificates \
-                 package is installed or SSL_CERT_FILE/SSL_CERT_DIR names a PEM bundle",
-                describe(&error)
-            );
-            Ok(client)
-        }
+        Ok(client) => Ok((client, Some(error))),
         Err(retry_error) => Err(format!(
             "Failed to create {purpose}: {}",
             describe(&retry_error)
@@ -325,6 +346,56 @@ fn describe(error: &(dyn std::error::Error + 'static)) -> String {
     text
 }
 
+/// What the fallback client is called in its log lines and in its failure.
+const FALLBACK: &str = "the fallback worker HTTP client";
+
+/// Why the slot of [`LazyHttpClient::unbuildable`] has no client.
+#[cfg(test)]
+pub(crate) const NO_CLIENT: &str = "no client builds in this case";
+
+/// The fallback client of a worker built with none: the factory's builder as
+/// it stands (the factory's headers, no total timeout, no TLS setting and
+/// nothing of the cache's host settings), finished by the two tries the
+/// cache's clients take ([`two_tries`]). So a host with no root certificate
+/// gets a client with no root store. Its warning is written once a process:
+/// every slot builds the same client, and a fleet of them on one host is one
+/// fact.
+fn fallback_client() -> Result<reqwest::Client, String> {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let (client, without_roots) = two_tries(
+        http_client_builder,
+        false,
+        FALLBACK,
+        reqwest::ClientBuilder::build,
+    )?;
+    if let Some(error) = without_roots {
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            warn!(
+                "Failed to create {FALLBACK} with the platform's root certificates ({}). It is \
+                 the client of a worker built with none and carries no TLS setting, so it runs \
+                 without a root store: the plaintext workers that use it are reached and the \
+                 HTTPS ones fail at the handshake. A worker keeps the client it built: give \
+                 the host root certificates and restart the process",
+                describe(&error)
+            );
+        }
+    }
+    Ok(client)
+}
+
+/// Says once a process that a fallback client did not build, with why. A
+/// fleet of slots on one host is one fact, and each worker's own state says
+/// the rest: its failed probes, its load reads that bring no report.
+fn say_unbuilt(cause: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        error!(
+            "{cause}; an HTTP worker built with no client is not reached without it, and a \
+             build that failed is not tried again: cure the cause and restart the process"
+        );
+    }
+}
+
 /// A worker's HTTP client handle, materialized on first use.
 ///
 /// Registration hands in a shared client from the worker client cache. A
@@ -332,24 +403,48 @@ fn describe(error: &(dyn std::error::Error + 'static)) -> String {
 /// local health check, admin ops rejected up front) would otherwise pay for a
 /// connector and idle pool it can never use, so the fallback client is built
 /// only when a caller actually asks for it.
+///
+/// The fallback client is built as the cache's clients are on a host with no
+/// TLS of its own ([`build_client`]): where the environment holds no root
+/// certificate it has no root store, and reaches plaintext workers alone. A
+/// slot builds once. Where no client builds at all the slot keeps the cause:
+/// its worker's health probe, load monitor reads and admin posts answer it
+/// as their failure, [`Self::client`] panics with it, and no ask builds
+/// again.
 pub struct LazyHttpClient {
     cell: OnceLock<Arc<reqwest::Client>>,
+    /// How the slot's one build of the fallback client ended: the client, or
+    /// why none built. It stands beside the cell, which holds a client alone,
+    /// so the read of a built slot is the cell's one test.
+    fallback: OnceLock<Result<Arc<reqwest::Client>, String>>,
 }
 
 impl LazyHttpClient {
     /// Wrap an already-built client (the registration paths hand one in).
     /// The strong handle is what keeps the client's cache entry alive.
     pub fn ready(client: Arc<reqwest::Client>) -> Self {
-        let cell = OnceLock::new();
-        let _ = cell.set(client);
-        Self { cell }
+        let slot = Self::deferred();
+        let _ = slot.cell.set(client);
+        slot
     }
 
-    /// Defer construction until [`Self::client`] is first called.
+    /// Defer construction until a caller first asks for the client.
     pub fn deferred() -> Self {
         Self {
             cell: OnceLock::new(),
+            fallback: OnceLock::new(),
         }
+    }
+
+    /// A deferred slot no client builds for: its one build has run and
+    /// failed with [`NO_CLIENT`], through the function every ask of a slot
+    /// builds through ([`Self::fallback`]). So an ask of it runs what an
+    /// ask behind a real failure runs, and reads the cause the slot kept.
+    #[cfg(test)]
+    pub(crate) fn unbuildable() -> Self {
+        let slot = Self::deferred();
+        let _ = slot.fallback(|| Err(NO_CLIENT.to_string()));
+        slot
     }
 
     /// Whether the client is still unbuilt (test-only observation of laziness).
@@ -358,11 +453,35 @@ impl LazyHttpClient {
         self.cell.get().is_none()
     }
 
-    /// The client, building the default one on first use. The fallback sets
+    /// The client, building the fallback one on first use. The fallback sets
     /// no total timeout: dispatch deadlines come from the host's settings via
-    /// the client cache, and every health/admin call site sets its own.
+    /// the client cache, and every health/admin call site sets its own. On a
+    /// host with no root certificate it is built with no root store.
+    ///
+    /// # Panics
+    ///
+    /// Where no fallback client builds at all: at every ask, with the cause
+    /// the slot kept from its one build.
     pub fn client(&self) -> &reqwest::Client {
-        self.init()
+        self.init(fallback_client)
+    }
+
+    /// [`Self::client`] for an ask that can answer a failure: the client, or
+    /// why the slot's one build ended with none.
+    ///
+    /// Who takes which ask: an ask inside a loop, and an ask whose answer
+    /// already names a failure, take this one, so a slot that cannot build
+    /// ends no loop and fails no call by a panic. They are the health probe,
+    /// the load monitor's HTTP reads and the admin posts of the worker that
+    /// holds the slot. An ask that hands the client back to its caller keeps
+    /// [`Self::client`]. So does the metrics fan-out, a request's own task
+    /// whose answer holds the HTTP library's error alone. The crate asks
+    /// another implementation of the trait by that implementation's own
+    /// accessor, never by this function. One that forwards its accessor to
+    /// a worker that holds this slot reaches [`Self::client`] there, and one
+    /// that holds a client of its own reaches neither.
+    pub(crate) fn try_client(&self) -> Result<&reqwest::Client, &str> {
+        self.try_init(fallback_client)
     }
 
     /// A strong handle to the client if one was materialized, for a
@@ -372,8 +491,57 @@ impl LazyHttpClient {
         self.cell.get().map(Arc::clone)
     }
 
-    fn init(&self) -> &Arc<reqwest::Client> {
-        self.cell.get_or_init(|| Arc::new(http_client()))
+    /// [`Self::client`] with `build` making the fallback client. The slot's
+    /// two accessors hand [`fallback_client`]. A case hands a build of its
+    /// own, and the slot keeps how that one ended as it keeps a real one's
+    /// end.
+    #[expect(
+        clippy::panic,
+        reason = "the accessor's form admits no error: where no client builds at all it panics, as its doc says"
+    )]
+    fn init(
+        &self,
+        build: impl FnOnce() -> Result<reqwest::Client, String>,
+    ) -> &Arc<reqwest::Client> {
+        self.cell.get_or_init(|| match self.fallback(build) {
+            Ok(client) => Arc::clone(client),
+            Err(cause) => panic!("{cause}"),
+        })
+    }
+
+    /// [`Self::try_client`] with `build` making the fallback client, as
+    /// [`Self::init`] takes it.
+    fn try_init(
+        &self,
+        build: impl FnOnce() -> Result<reqwest::Client, String>,
+    ) -> Result<&reqwest::Client, &str> {
+        if let Some(client) = self.cell.get() {
+            return Ok(client);
+        }
+        let client = self.fallback(build)?;
+        // The cell takes the client the build left, so every later ask and a
+        // replacement's adoption read the cell alone. The build's once is
+        // left by now: no ask waits on the cell while it holds the build.
+        Ok(self.cell.get_or_init(|| Arc::clone(client)))
+    }
+
+    /// The slot's one build of the fallback client by `build`, which the
+    /// first ask of either kind runs: an asker beside it waits in the once,
+    /// and every later one reads how the build ended, whatever it hands. A
+    /// build that fails is said once a process ([`say_unbuilt`]) and kept,
+    /// so no ask builds again.
+    fn fallback(
+        &self,
+        build: impl FnOnce() -> Result<reqwest::Client, String>,
+    ) -> Result<&Arc<reqwest::Client>, &str> {
+        self.fallback
+            .get_or_init(|| {
+                build()
+                    .map(Arc::new)
+                    .inspect_err(|cause| say_unbuilt(cause))
+            })
+            .as_ref()
+            .map_err(String::as_str)
     }
 }
 
@@ -491,14 +659,149 @@ mod tests {
         pem
     }
 
-    /// Child-process body of the two root-store tests below (see
-    /// `no_root_store`); a no-op unless the case variable is set.
+    /// The one line of this process's log that holds `text`, a line said
+    /// once a process, or how many lines hold it.
+    fn said_once(lines: &[&str], text: &str) -> Result<String, String> {
+        let said: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.contains(text))
+            .collect();
+        match said.as_slice() {
+            [line] => Ok((*line).to_string()),
+            _ => Err(format!("{} lines hold {text:?}: {said:#?}", said.len())),
+        }
+    }
+
+    /// Child-process body of the root-store tests below (see
+    /// `no_root_store`); a no-op unless the case variable is set. The child
+    /// is a process of its own, so a line written once a process is counted
+    /// here.
     #[test]
+    #[tracing_test::traced_test]
     fn child_builds_without_native_roots() {
         let Ok(case) = std::env::var(no_root_store::CASE) else {
             return;
         };
         match case.as_str() {
+            // Two slots, one asked by the crate's own ask and one by the
+            // public accessor: each builds a client with no root store, a
+            // plaintext listener answers it, and the two write one warning.
+            "fallback" => {
+                let asked = LazyHttpClient::deferred();
+                asked
+                    .try_client()
+                    .expect("the crate's own ask builds a client with no root store");
+                let handed = LazyHttpClient::deferred();
+                let client = handed.client();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                runtime.block_on(async {
+                    let url = spawn_echo_server().await;
+                    for client in [asked.client(), client] {
+                        let answer = client.get(&url).send().await.expect("a plaintext answer");
+                        assert_eq!(answer.text().await.expect("body"), "ok");
+                    }
+                });
+                logs_assert(|lines: &[&str]| {
+                    let warning = said_once(lines, "runs without a root store")?;
+                    for part in [
+                        "WARN",
+                        FALLBACK,
+                        "No CA certificates were loaded",
+                        "carries no TLS setting",
+                        "restart the process",
+                    ] {
+                        if !warning.contains(part) {
+                            return Err(format!("{part:?} missing: {warning}"));
+                        }
+                    }
+                    Ok(())
+                });
+            }
+            // A process whose TLS provider offers no cipher suite: the
+            // factory's builder builds no client there, by either try, which
+            // the arm asks of the builder first. Two slots nothing stands in
+            // for: the first is asked by the crate's own ask ahead of the
+            // public accessor, the second the other way. Each keeps the
+            // cause of its own build: the ask answers it and the accessor
+            // panics with it. The cause is the second try's error spelled
+            // whole, and the two slots write one error.
+            "unbuilt" => {
+                use rustls::crypto::{ring, CryptoProvider};
+
+                // The provider is the process's: the arm runs in a child
+                // that runs this one case, never beside the other cases.
+                assert!(
+                    std::env::args().any(|argument| argument == "--exact"),
+                    "this arm installs a TLS provider: it runs in a child of its own"
+                );
+                let no_suite = CryptoProvider {
+                    cipher_suites: Vec::new(),
+                    ..ring::default_provider()
+                };
+                assert!(
+                    no_suite.install_default().is_ok(),
+                    "the child's first provider"
+                );
+                http_client_builder()
+                    .build()
+                    .expect_err("the first try builds no client with no cipher suite");
+                let second = http_client_builder()
+                    .tls_certs_only(std::iter::empty())
+                    .build()
+                    .expect_err("the second try builds none either");
+                let expected = format!("Failed to create {FALLBACK}: {}", describe(&second));
+
+                let own_first = LazyHttpClient::deferred();
+                assert_eq!(own_first.try_client().err(), Some(expected.as_str()));
+                assert_eq!(own_first.try_client().err(), Some(expected.as_str()));
+                assert_eq!(panic_of(|| own_first.client()), expected);
+
+                let public_first = LazyHttpClient::deferred();
+                let panicked = panic_of(|| public_first.client());
+                assert!(panicked.contains(FALLBACK), "{panicked}");
+                assert_eq!(panic_of(|| public_first.client()), panicked);
+                assert_eq!(public_first.try_client().err(), Some(panicked.as_str()));
+
+                for slot in [&own_first, &public_first] {
+                    assert!(slot.cell_is_empty());
+                    assert!(slot.handle_if_initialized().is_none());
+                }
+                logs_assert(|lines: &[&str]| {
+                    let error = said_once(lines, "is not tried again")?;
+                    if ["ERROR", expected.as_str(), "restart the process"]
+                        .iter()
+                        .all(|part| error.contains(part))
+                    {
+                        Ok(())
+                    } else {
+                        Err(format!("no error with the cause: {error}"))
+                    }
+                });
+            }
+            // A slot handed a client, on a host with no root certificate:
+            // neither ask of it builds a fallback client, so the fallback
+            // client's warning is not written. The case's own client says
+            // that the host holds no root certificate: it took the second
+            // try, and its warning stands in the log.
+            "handed" => {
+                let client = build_client(http_client_builder, false, "the case's client")
+                    .expect("a client with no root store");
+                let slot = LazyHttpClient::ready(Arc::new(client));
+                let read = std::ptr::from_ref(slot.client());
+                let asked = slot.try_client().expect("the client it was handed");
+                assert!(std::ptr::eq(read, asked));
+                logs_assert(|lines: &[&str]| {
+                    said_once(lines, "the case's client")?;
+                    match lines.iter().find(|line| line.contains(FALLBACK)) {
+                        None => Ok(()),
+                        Some(line) => Err(format!("a fallback client was built: {line}")),
+                    }
+                });
+            }
             "plaintext" => {
                 cache(settings())
                     .get(&HttpPoolConfig::default(), false)
@@ -545,11 +848,232 @@ mod tests {
         );
     }
 
+    /// A worker built with no client reaches a plaintext worker on a host
+    /// with no root certificate, by the crate's own ask and by the public
+    /// accessor alike, and the process says so once.
+    #[test]
+    #[cfg_attr(
+        any(target_vendor = "apple", windows, target_os = "android"),
+        ignore = "the native verifier does not use SSL_CERT_FILE/SSL_CERT_DIR"
+    )]
+    fn a_fallback_client_builds_without_a_native_root_store_and_warns_once() {
+        no_root_store::run(
+            &no_root_store::test_name(module_path!(), "child_builds_without_native_roots"),
+            "fallback",
+        );
+    }
+
+    /// A process where the fallback client does not build: its TLS provider
+    /// offers no cipher suite, so both tries of the factory's builder fail,
+    /// and nothing stands in for a slot's build. A slot nothing asked yet
+    /// answers the cause to the crate's own ask, and the public accessor
+    /// panics with it, whichever asks first. The slots write one error a
+    /// process: the child is a process of its own, whatever its
+    /// certificates.
+    #[test]
+    fn slots_that_cannot_build_write_one_error_a_process() {
+        no_root_store::run(
+            &no_root_store::test_name(module_path!(), "child_builds_without_native_roots"),
+            "unbuilt",
+        );
+    }
+
+    /// A slot handed a client builds no fallback client, whichever ask
+    /// reads it: on a host with no root certificate the fallback client's
+    /// warning is not written.
+    #[test]
+    #[cfg_attr(
+        any(target_vendor = "apple", windows, target_os = "android"),
+        ignore = "the native verifier does not use SSL_CERT_FILE/SSL_CERT_DIR"
+    )]
+    fn a_slot_handed_a_client_builds_no_fallback_client() {
+        no_root_store::run(
+            &no_root_store::test_name(module_path!(), "child_builds_without_native_roots"),
+            "handed",
+        );
+    }
+
+    /// The text a panic of `ask` carries, where it was made with a format.
+    fn panic_of<T: std::fmt::Debug>(ask: impl FnOnce() -> T) -> String {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
+        let payload = caught.expect_err("the ask panics where no client builds");
+        payload
+            .downcast_ref::<String>()
+            .expect("a panic with a formatted text")
+            .clone()
+    }
+
+    /// A slot that cannot build is asked again and builds once: it keeps
+    /// the cause. The crate's own ask answers it, and the public accessor
+    /// panics with it, whichever asks first. The first asks of each slot
+    /// are the functions its accessors run, handed the case's build, which
+    /// fails and counts itself. The last ones are the accessors themselves:
+    /// they answer the case's cause, not one of their own builder's. The
+    /// slot stays empty, so a replacement adopts nothing.
+    #[test]
+    fn a_slot_that_cannot_build_keeps_the_cause_of_its_one_build() {
+        use std::sync::atomic::AtomicUsize;
+
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        fn counted() -> Result<reqwest::Client, String> {
+            BUILDS.fetch_add(1, Ordering::SeqCst);
+            Err(NO_CLIENT.to_string())
+        }
+
+        let asked_first = LazyHttpClient::deferred();
+        assert_eq!(asked_first.try_init(counted).err(), Some(NO_CLIENT));
+        assert_eq!(asked_first.try_init(counted).err(), Some(NO_CLIENT));
+        assert_eq!(panic_of(|| asked_first.init(counted)), NO_CLIENT);
+        assert_eq!(asked_first.try_client().err(), Some(NO_CLIENT));
+        assert_eq!(panic_of(|| asked_first.client()), NO_CLIENT);
+        assert_eq!(BUILDS.load(Ordering::SeqCst), 1, "five asks, one build");
+
+        let handed_first = LazyHttpClient::deferred();
+        assert_eq!(panic_of(|| handed_first.init(counted)), NO_CLIENT);
+        assert_eq!(panic_of(|| handed_first.init(counted)), NO_CLIENT);
+        assert_eq!(handed_first.try_init(counted).err(), Some(NO_CLIENT));
+        assert_eq!(panic_of(|| handed_first.client()), NO_CLIENT);
+        assert_eq!(handed_first.try_client().err(), Some(NO_CLIENT));
+        assert_eq!(
+            BUILDS.load(Ordering::SeqCst),
+            2,
+            "the second slot's one build"
+        );
+
+        for slot in [&asked_first, &handed_first] {
+            assert!(slot.cell_is_empty());
+            assert!(slot.handle_if_initialized().is_none());
+        }
+    }
+
+    /// A slot the crate's own ask built holds its client as one the public
+    /// accessor built does: both asks read the one client, and a
+    /// replacement adopts it. A slot handed a client answers that client to
+    /// the crate's own ask.
+    #[test]
+    fn a_slot_built_by_the_crates_own_ask_hands_its_client_on() {
+        let slot = LazyHttpClient::deferred();
+        assert!(slot.handle_if_initialized().is_none());
+        let asked = std::ptr::from_ref(slot.try_client().expect("a client"));
+        assert!(!slot.cell_is_empty());
+        let adopted = slot.handle_if_initialized().expect("the slot's client");
+        assert!(std::ptr::eq(asked, Arc::as_ptr(&adopted)));
+        assert!(std::ptr::eq(asked, slot.client()));
+
+        let handed = LazyHttpClient::ready(Arc::clone(&adopted));
+        let read = handed.try_client().expect("the client it was handed");
+        assert!(std::ptr::eq(read, Arc::as_ptr(&adopted)));
+    }
+
+    /// The fallback client is the factory's: it names `identity` as the one
+    /// content coding it accepts, as every client of the factory does.
+    #[tokio::test]
+    async fn the_fallback_client_sends_the_factorys_headers() {
+        let url = spawn_echo_server().await.replace("/probe", "/coding");
+        let slot = LazyHttpClient::deferred();
+        let answer = slot.client().get(&url).send().await.expect("an answer");
+        assert_eq!(answer.text().await.expect("body"), "identity");
+    }
+
+    /// First asks of one slot at once run one build. One ask is the function
+    /// the public accessor runs and two are the function the crate's own
+    /// ask runs, each handed the case's held build: so a request, the health
+    /// loop and the load monitor meet at a worker's first round. The build
+    /// is held until the three askers have started and for a tenth of a
+    /// second more, so one that reaches the slot meanwhile waits in the
+    /// once. Each reads the one client. The case does not pin where an
+    /// asker stood when the build ended: with the build outside the once,
+    /// an asker that reached the slot in time builds for itself.
+    #[test]
+    fn first_asks_at_once_run_one_build() {
+        use std::sync::atomic::AtomicUsize;
+
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        static RELEASED: AtomicBool = AtomicBool::new(false);
+        fn held() -> Result<reqwest::Client, String> {
+            BUILDS.fetch_add(1, Ordering::SeqCst);
+            while !RELEASED.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fallback_client()
+        }
+
+        let slot = LazyHttpClient::deferred();
+        let asking = AtomicUsize::new(0);
+        let clients: Vec<usize> = std::thread::scope(|scope| {
+            let asks = [true, false, false].map(|handed| {
+                let (slot, asking) = (&slot, &asking);
+                scope.spawn(move || {
+                    asking.fetch_add(1, Ordering::SeqCst);
+                    let client: &reqwest::Client = if handed {
+                        slot.init(held)
+                    } else {
+                        slot.try_init(held)
+                            .expect("the held build ends with a client")
+                    };
+                    std::ptr::from_ref(client) as usize
+                })
+            });
+            while asking.load(Ordering::SeqCst) < 3 || BUILDS.load(Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Every asker has started: the two beside the builder get the
+            // time to reach the once before the build ends.
+            std::thread::sleep(Duration::from_millis(100));
+            RELEASED.store(true, Ordering::SeqCst);
+            asks.map(|ask| ask.join().expect("an ask")).to_vec()
+        });
+        assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+        assert!(clients.iter().all(|client| *client == clients[0]));
+        let kept = slot.handle_if_initialized().expect("the slot holds it");
+        assert_eq!(Arc::as_ptr(&kept) as usize, clients[0]);
+    }
+
+    /// The two tries hand the caller of a second try the first try's error
+    /// as it stands: nothing spells it out but the caller. So a slot behind
+    /// the first of a process, which writes no warning, spells none.
+    #[test]
+    fn the_two_tries_hand_the_first_error_on_unspelled() {
+        use std::{fmt, sync::atomic::AtomicUsize};
+
+        static SPELLED: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Debug)]
+        struct NoRoots;
+        impl fmt::Display for NoRoots {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                SPELLED.fetch_add(1, Ordering::SeqCst);
+                f.write_str("no roots")
+            }
+        }
+        impl std::error::Error for NoRoots {}
+
+        let tries = AtomicUsize::new(0);
+        let build = |_: reqwest::ClientBuilder| match tries.fetch_add(1, Ordering::SeqCst) {
+            0 => Err(NoRoots),
+            second => Ok(second),
+        };
+        let (built, first) = two_tries(http_client_builder, false, "a client of the case", build)
+            .expect("the second try builds");
+        assert_eq!(built, 1, "the second try's answer");
+        assert!(first.is_some(), "the first try's error comes with it");
+        assert_eq!(SPELLED.load(Ordering::SeqCst), 0, "nobody spelled it out");
+    }
+
     /// Loopback echo server; axum::serve accepts HTTP/1.1 and prior-knowledge
-    /// h2c on the same listener, mirroring a dual-protocol engine.
+    /// h2c on the same listener, mirroring a dual-protocol engine. `/coding`
+    /// answers the content codings the request accepts.
     async fn spawn_echo_server() -> String {
         let app = axum::Router::new()
             .route("/probe", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/coding",
+                axum::routing::get(|headers: http::HeaderMap| async move {
+                    let accepted = headers.get(http::header::ACCEPT_ENCODING);
+                    accepted.map_or_else(String::new, |coding| {
+                        String::from_utf8_lossy(coding.as_bytes()).into_owned()
+                    })
+                }),
+            )
             .route(
                 "/hang",
                 axum::routing::get(|| async {

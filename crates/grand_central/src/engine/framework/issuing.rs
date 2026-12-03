@@ -1,0 +1,817 @@
+//! The words an engine hears, and how it tells them to its stages.
+//!
+//! The engine implements the lifecycle itself ([`Lifecycle`]): it hears a
+//! lease's issue, its dispatch, its end and its release, a change of
+//! membership and a signal. Its own entries tell a word whole. An issue
+//! and an end are told to the stages that take them ([`Takers`]), in the
+//! engine's order. A dispatch ([`Lifecycle::on_dispatched`]) is counted
+//! in the tallies of sends, then has the session table's part, then is
+//! told to the stages that take it. A release
+//! ([`Lifecycle::on_released`]) has the table's part, then the stages'.
+//! Each part is a function of its own, and a host may tell a word part
+//! by part. A change of membership ([`Lifecycle::on_membership`]) has
+//! the session table's part first as well, then the stages' part
+//! ([`Engine::membership_stages`]): the tallies of sends and each
+//! profile's scorers and its picker hear it, and a host may tell that
+//! part alone. A signal is told to each profile's scorers and its picker.
+//!
+//! Under `in-process`, the trait `Issuing` names what hears a lease's
+//! words at the engine that issued it: an engine whole, or what a later
+//! engine kept of the stages that stood by the lease's generation. An
+//! engine whole is named as the engine itself, or as a `Stood` under no
+//! generation's bound; what a later engine kept is a `Stood` too. An
+//! engine whole whose requests book their parts on an admission's lines
+//! is named as a `Holding`, which hears where a booking ends. A
+//! host's load reports are told under that feature too, to the stages
+//! that keep a number of them (`Engine::tell_loads`).
+//!
+//! This module is a child of the framework's because it reads private
+//! items of that module as they stand: the engine's fields `sessions`,
+//! `takers`, `profiles`, `keepers`, `hears` and `one_whole_count`, its
+//! method `with_sends`,
+//! [`StagePlace`] and its method `stage`, the method `of` of [`Takers`],
+//! and under `in-process` the engine's field `born`, its method
+//! `heard_on` and the method `profile` of [`StagePlace`].
+
+// `Takers` is named only by doc links of this module.
+#[cfg(doc)]
+use super::Takers;
+use super::{Engine, StagePlace};
+#[cfg(feature = "in-process")]
+use crate::engine::decision_engine::HeldDecision;
+#[cfg(feature = "in-process")]
+use crate::engine::lease_events::pool_of;
+#[cfg(feature = "in-process")]
+use crate::engine::view::Session;
+// `DispatchCredit` is named only by doc links of this module.
+#[cfg(doc)]
+use crate::tracking::dispatch_credit::DispatchCredit;
+#[cfg(feature = "in-process")]
+use crate::tracking::rank_credit::RankSend;
+// `Needs` and `SessionTable` are named only by doc links of this module,
+// on functions under `in-process`.
+#[cfg(all(doc, feature = "in-process"))]
+use crate::{document::spec::Needs, engine::sticky_sessions::SessionTable};
+use crate::{
+    engine::{
+        decision::{Decision, Target},
+        sticky_sessions::SessionVerdict,
+        view::WorkerId,
+    },
+    stages::lifecycle::Lifecycle,
+    tracking::lease::{
+        EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
+    },
+};
+
+impl Engine {
+    /// The session table's part of a dispatch ([`Lifecycle::on_dispatched`]): the
+    /// session pin follows the dispatched worker of the side, the decode
+    /// of a pair target on the decode side and the target itself
+    /// otherwise. A dispatch is told in parts: the counts of sends, this
+    /// table, then the stages ([`Self::dispatched_stages`]), so a stage's
+    /// call that unwinds leaves the table's entry written. Every teller of
+    /// a dispatch keeps that order, the trait's own entry among them.
+    ///
+    /// The table is handed the instant the lease was issued under
+    /// ([`Lease::issued_micros`]). A dispatch elsewhere withdraws the claim
+    /// that lease's decision made, and no later decision's claim on the
+    /// same worker.
+    pub(crate) fn dispatched_table(&self, lease: &Lease, target: &Target, side: Side) {
+        let dispatched = match (side, target.pair) {
+            (Side::Decode, Some(pair)) => pair.decode_id,
+            _ => target.id,
+        };
+        if lease.session_verdict != SessionVerdict::None {
+            let (verdict, at) = (lease.session_verdict, lease.issued_micros);
+            self.sessions
+                .dispatched(lease.session, verdict, dispatched, at);
+        }
+    }
+
+    /// The session table's part of a release ([`Lifecycle::on_released`]).
+    /// Two reasons take the decision's claim back, where no dispatch
+    /// confirmed it. A commit that refused every target leaves the claim
+    /// no worker to move to. A release that says a late decision says no
+    /// request went by the decision: its answer was cut before it left, or
+    /// its host could not use the answer it got. Under any other reason
+    /// this part writes nothing. A release is told in parts, as a dispatch
+    /// is: this table, then the stages ([`Self::released_stages`]). An
+    /// engine in its host's process tells the table each side a pair's
+    /// release ends ahead of any stage, a decode stated for later among
+    /// them: no stage hears that side's end, and the pair's first decision
+    /// made its claim.
+    ///
+    /// The table is handed the instant the lease was issued under
+    /// ([`Lease::issued_micros`]). The claim that goes is the one that
+    /// lease's decision made: a release told late leaves a later decision's
+    /// claim on the same worker, which bears a later date. The table keeps
+    /// the low 32 bits of a date, and two that read alike are one claim to
+    /// it. A lease issued at instant zero states no date: its release
+    /// reaches a claim by its worker alone.
+    pub(crate) fn released_table(&self, lease: &Lease, reason: ReleaseReason) {
+        if matches!(
+            reason,
+            ReleaseReason::CommitFailed | ReleaseReason::LateDecision
+        ) {
+            if let SessionVerdict::Claimed(claimed) = lease.session_verdict {
+                let at = lease.issued_micros;
+                self.sessions
+                    .move_claim(lease.session, claimed, WorkerId(0), at);
+            }
+        }
+    }
+
+    /// The session table's part of a decode call that states a verdict of
+    /// its key ([`SessionTable::told_under`]). The call read `key` at `at`,
+    /// its own instant, and tells its words under `issued`, the instant of
+    /// the lease its pair's first decision issued. A claim it made, of
+    /// `claimed`, takes that date. `first` is the worker that decision
+    /// claimed for `key`, `WorkerId(0)` where it claimed none. The pair's
+    /// decode entries ask here, so they read no table of the engine's.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn told_under(
+        &self,
+        key: Session,
+        claimed: Option<WorkerId>,
+        at: u64,
+        issued: u64,
+        first: WorkerId,
+    ) {
+        self.sessions.told_under(key, claimed, at, issued, first);
+    }
+
+    /// The stages' part of a release, behind the table's
+    /// ([`Self::released_table`]).
+    pub(crate) fn released_stages(&self, lease: &Lease, reason: ReleaseReason) {
+        let stages = self.stages(self.taking(EventKind::Released));
+        tell_released(stages, lease, reason);
+    }
+
+    /// The places of this engine's stages that take the word `kind`: its
+    /// list of them ([`Takers`]), in the engine's order.
+    #[inline(always)]
+    pub(super) fn taking(&self, kind: EventKind) -> &[StagePlace] {
+        self.takers.of(kind)
+    }
+
+    /// The stages of `takers`, one of this engine's lists of the stages
+    /// that take a word ([`Self::taking`]), in the list's order.
+    #[inline(always)]
+    fn stages<'a>(&'a self, takers: &'a [StagePlace]) -> impl Iterator<Item = &'a dyn Lifecycle> {
+        takers.iter().map(|place| place.stage(&self.profiles))
+    }
+
+    /// Records a dispatch in each profile tally that stages read. A tally
+    /// asks `present` only where the send would enter a rank it does not
+    /// know: a served controller asks its worker objects there, so a late
+    /// report enters no rank behind a removal. An engine whose profiles
+    /// read no sends asks nothing. The send states no holding of its
+    /// worker: every tally counts it whole ([`Self::dispatched_held`]).
+    #[inline]
+    pub(crate) fn dispatched_sent(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl Fn() -> bool,
+    ) {
+        self.dispatched_held(lease, target, side, since_decision_micros, present, || 0);
+    }
+
+    /// [`Self::dispatched_sent`] for a host that holds the send's
+    /// decision: `stated` answers the tokens of the prompt the send's
+    /// worker holds by that decision's statement, and none where it
+    /// states none ([`Stated::holding`]). A tally whose profile credits a
+    /// send's remainder counts the send less those
+    /// ([`DispatchCredit::dispatched_holding`]). The word is asked once,
+    /// and only by an engine that holds such a tally: under any other
+    /// document no instruction of it runs. So is the word of a part the
+    /// send's request booked on an admission's lines
+    /// ([`Stated::booked`]): a document that turns an admission on asks
+    /// it, and no other.
+    #[inline]
+    pub(crate) fn dispatched_held(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl Fn() -> bool,
+        stated: impl Stated,
+    ) {
+        let Some(first) = self.sent_credits.first() else {
+            return;
+        };
+        if self.one_whole_count {
+            // One count that counts every send whole is the common
+            // document: its record runs in line behind the caller's
+            // telling. The word may be stale to no and never to yes: a
+            // yes over another list would tell one count and skip the
+            // rest.
+            debug_assert!(
+                self.sent_credits.len() == 1 && !first.credits_remainder(),
+                "one count, and it counts every send whole"
+            );
+            first.dispatched(lease, target, side, since_decision_micros, present);
+        } else {
+            self.credit_dispatch(lease, target, side, since_decision_micros, present, stated);
+        }
+    }
+
+    /// The counts' part of a pair's decode, taken where the side's issue is
+    /// told: with its prefill at the pair's first decision, or at its decode
+    /// call. Each count of sends takes the decode's send there, dated at
+    /// the issue and whole, by the function a dispatch enters it by
+    /// ([`Self::dispatched_held`]). A host can make a decode's guard ahead
+    /// of its send, and sends the decode behind its prefill's answer. The
+    /// pairs decided in between read the decode in the count, as the
+    /// classic policy credits a pick where it is decided.
+    ///
+    /// The side's dispatch then tells the counts nothing
+    /// ([`lease_events::pair`](crate::engine::lease_events::pair)). A side
+    /// that stood chosen is issued by its dispatch and counted there, and
+    /// so is a decode sent to another target than the pick's first. A
+    /// served controller issues a pair again where a late dispatch files
+    /// its lease again, and counts the decode at that issue too. A
+    /// decode that is issued and never sent counts until its worker's next
+    /// report or the count's time limit: no word takes a send back.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) fn decode_issued(
+        &self,
+        decode: &Lease,
+        target: &Target,
+        present: impl Fn() -> bool,
+    ) {
+        self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
+    }
+
+    /// Out of line: a document of several counts is rare, and so is one
+    /// whose count credits a send's remainder. One count that counts every
+    /// send whole is told in line ([`Self::dispatched_held`]). Under a
+    /// document that turns an admission on, the send is counted to its
+    /// lines here too, behind the tallies ([`Admitted::sent`]): by its
+    /// worker as a tally names it, and by the size a tally counts. A part
+    /// the send's request booked on those lines ends there, on the pool
+    /// of the side that went ([`Admitted::unbook`]): the lines count the
+    /// send from here.
+    ///
+    /// [`Admitted::sent`]: super::admission::Admitted::sent
+    /// [`Admitted::unbook`]: super::admission::Admitted::unbook
+    #[inline(never)]
+    fn credit_dispatch(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: impl Fn() -> bool,
+        stated: impl Stated,
+    ) {
+        if self.credits_remainder {
+            // The holding is read once, for every count that credits by it.
+            let held = stated.holding();
+            for credit in &self.sent_credits {
+                let since = since_decision_micros;
+                credit.dispatched_holding(lease, target, side, since, &present, held);
+            }
+        } else {
+            for credit in &self.sent_credits {
+                credit.dispatched(lease, target, side, since_decision_micros, &present);
+            }
+        }
+        #[cfg(feature = "in-process")]
+        if let Some(admitted) = &self.admitted {
+            let (worker, rank) = match (side, target.pair) {
+                (Side::Decode, Some(pair)) => (pair.decode_id, pair.decode_dp_rank),
+                _ => (target.id, target.dp_rank),
+            };
+            let part = super::admission::Part {
+                requests: 1,
+                tokens: lease.prompt_size(),
+            };
+            admitted.sent(worker, rank, part);
+            if let Some(key) = stated.booked() {
+                admitted.unbook(key, pool_of(side));
+            }
+        }
+    }
+
+    /// Records a send that no lease states in each profile tally that
+    /// stages read: the send of a placement that owes it under no lease
+    /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a
+    /// lease's dispatch ([`Self::dispatched_held`]), by the same function
+    /// and under the same test of a rank it does not know. One tally that
+    /// counts every send whole is told in line, as that dispatch tells it.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
+        let Some(first) = self.sent_credits.first() else {
+            return;
+        };
+        if self.one_whole_count {
+            debug_assert!(
+                self.sent_credits.len() == 1 && !first.credits_remainder(),
+                "one count, and it counts every send whole"
+            );
+            first.sent(sent, present);
+        } else {
+            self.credit_sent(sent, present);
+        }
+    }
+
+    /// Out of line, as [`Self::credit_dispatch`] is: a document of several
+    /// counts is rare, and so is one whose count credits a send's
+    /// remainder. Such a count takes the send less the share it states of
+    /// what its worker holds ([`DispatchCredit::sent_holding`]), and every
+    /// other count takes it whole. Under a document that turns an
+    /// admission on, the send is counted to its lines here too, behind the
+    /// tallies, as a dispatch is ([`Self::credit_dispatch`]): a placement
+    /// made under the document before may state its send under this one.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn credit_sent(&self, sent: RankSend, present: impl Fn() -> bool) {
+        for credit in &self.sent_credits {
+            if credit.credits_remainder() {
+                credit.sent_holding(sent, &present);
+            } else {
+                credit.sent(sent, &present);
+            }
+        }
+        if let Some(admitted) = &self.admitted {
+            let ((worker, rank), tokens) = sent.counted();
+            let part = super::admission::Part {
+                requests: 1,
+                tokens,
+            };
+            admitted.sent(worker, rank, part);
+        }
+    }
+
+    /// The stages' part of a dispatch: the stages that take it hear it.
+    // In line at its callers: as a call it costs a pair's decision 41
+    // instructions, counted with Callgrind.
+    #[inline(always)]
+    pub(crate) fn dispatched_stages(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+    ) {
+        let stages = self.stages(self.taking(EventKind::Dispatched));
+        tell_dispatched(stages, lease, target, side, since_decision_micros);
+    }
+}
+
+/// A release told to `stages`, the ones that take it, in their order:
+/// the engine's, a profile's scorers ahead of its picker.
+#[inline(always)]
+fn tell_released<'p>(
+    stages: impl IntoIterator<Item = &'p dyn Lifecycle>,
+    lease: &Lease,
+    reason: ReleaseReason,
+) {
+    for stage in stages {
+        stage.on_released(lease, reason);
+    }
+}
+
+/// A dispatch told to `stages`, the ones that take it, in their order.
+#[inline(always)]
+fn tell_dispatched<'p>(
+    stages: impl IntoIterator<Item = &'p dyn Lifecycle>,
+    lease: &Lease,
+    target: &Target,
+    side: Side,
+    since_decision_micros: u32,
+) {
+    for stage in stages {
+        stage.on_dispatched(lease, target, side, since_decision_micros);
+    }
+}
+
+/// A lease's issue told to `stages`, the ones that take it, in their
+/// order.
+#[inline(always)]
+fn tell_issued<'p>(
+    stages: impl IntoIterator<Item = &'p dyn Lifecycle>,
+    lease: &Lease,
+    decision: &Decision,
+) {
+    for stage in stages {
+        stage.on_decision_issued(lease, decision);
+    }
+}
+
+/// An end told to `stages`, the ones that take it, in their order.
+#[inline(always)]
+fn tell_completed<'p>(
+    stages: impl IntoIterator<Item = &'p dyn Lifecycle>,
+    lease: &Lease,
+    outcome: &Outcome,
+) {
+    for stage in stages {
+        stage.on_completed(lease, outcome);
+    }
+}
+
+/// What an engine kept of the stages that stood by an earlier generation
+/// ([`Engine::stood_by`]): the engine's session table, and each of its
+/// profiles whose object was made below a generation. It hears the words
+/// of a lease issued under that earlier generation.
+///
+/// It holds nothing of its own. A word told to the stages walks the
+/// engine's list of the stages that take it ([`Takers`]), beside the
+/// generations their profiles were made under, and tells the ones whose
+/// profile stood. Of a stage built since it tells one part at most: the
+/// part that hears for something that outlived a stage that stood, as a
+/// plugin outlives its stage ([`Lifecycle::lasting_part`]), where the engine
+/// carried that hearing ([`Engine::keep_from`]): one entry for each such
+/// stage of its own. So an engine keeps no list for an earlier generation,
+/// whatever the number of generations its profiles were made under: a
+/// document that gained one profile at each of a thousand applies holds a
+/// thousand profiles once.
+///
+/// A host that tells leases off a file of its own names the engine whole
+/// as one too (`Engine::stands`): every profile stood, under no
+/// generation's bound, so a profile made under the last generation a
+/// document can bear hears as any other.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stood<'a> {
+    pub(super) engine: &'a Engine,
+    /// A profile made under a generation below this one stood. With
+    /// none, every profile stood: the engine whole.
+    pub(super) below: Option<u64>,
+}
+
+#[cfg(feature = "in-process")]
+impl<'a> Stood<'a> {
+    /// The stages of `takers`, one of the engine's lists of the stages
+    /// that take a word ([`Engine::taking`]), whose profile stood: in the
+    /// list's order. A stage built since stands in that order by one part
+    /// at most: the part that hears on in the place of a stage that stood
+    /// ([`Lifecycle::lasting_part`]), where the engine carried that hearing
+    /// from a generation below the bound ([`Engine::keep_from`]).
+    #[inline]
+    fn stages(self, takers: &'a [StagePlace]) -> impl Iterator<Item = &'a dyn Lifecycle> {
+        let Self { engine, below } = self;
+        takers.iter().filter_map(move |place| {
+            if below.is_none_or(|below| engine.born[place.profile()] < below) {
+                return Some(place.stage(&engine.profiles));
+            }
+            engine.heard_on(*place, below?)
+        })
+    }
+}
+
+/// What the teller of a dispatch states of the send's request
+/// ([`Engine::dispatched_held`]). Each word is asked once, and only by an
+/// engine that reads it: a count that credits a send's remainder asks what
+/// the send's worker holds, and an admission's lines ask for the part the
+/// request booked. A closure states the first word alone: its request
+/// booked none.
+pub(crate) trait Stated {
+    /// The tokens of the prompt the send's worker holds, by the statement
+    /// of the send's decision: none where it states none.
+    fn holding(&self) -> u32;
+
+    /// The key the send's request booked its part under on an admission's
+    /// lines, where its pick bears that word
+    /// ([`Targets::book`](crate::engine::decision::Targets::book)).
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn booked(&self) -> Option<u64> {
+        None
+    }
+}
+
+impl<F: Fn() -> u32> Stated for F {
+    #[inline(always)]
+    fn holding(&self) -> u32 {
+        self()
+    }
+}
+
+/// What hears a lease's words at the engine that issued it: that engine's
+/// session table, and its stages. An engine whole is one: the engine in
+/// force hears the leases of its own generation. A host that holds its
+/// decisions names it as the engine itself, and a host with a file of
+/// leases as a [`Stood`] under no bound (`Engine::stands`). What a later
+/// engine kept of the stages that stood by the lease's generation is the
+/// other (a [`Stood`] by [`Engine::stood_by`]): the same table, and of a
+/// stage built since no more than the part that hears on
+/// ([`Lifecycle::lasting_part`]). The rule of a lease's words tells either in
+/// its one order ([`lease_events`](crate::engine::lease_events)).
+///
+/// One hearer more is an engine whole whose requests book their parts on
+/// an admission's lines ([`Holding`]). It says so by a constant
+/// ([`Self::BOOKS`]), and the rule tells it where a booking ends
+/// ([`Self::unbooked`]). The rule's test is of that constant: as every
+/// other hearer runs it, the rule holds no instruction of a booking.
+#[cfg(feature = "in-process")]
+pub(crate) trait Issuing: Copy {
+    /// Whether the requests of this hearer's engine book their parts on
+    /// an admission's lines: the rule of a lease's words then tells it
+    /// where a booking ends ([`Self::unbooked`]), and a dispatch told
+    /// under it states the word of its request's part
+    /// ([`Stated::booked`]).
+    const BOOKS: bool = false;
+
+    /// Ends, on the pools `pools`, the booking an admission's lines keep
+    /// for the request `held` lends: a side of it was given up, or left
+    /// with its prefill. Told to a hearer that says [`Self::BOOKS`], and
+    /// to no other: none of the others keeps a booking.
+    #[inline(always)]
+    fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
+        let _ = (held, pools);
+    }
+
+    /// The session table's part of a dispatch
+    /// ([`Engine::dispatched_table`]).
+    fn dispatched_table(self, lease: &Lease, target: &Target, side: Side);
+
+    /// The stages' part of a dispatch ([`Engine::dispatched_stages`]).
+    fn dispatched_stages(self, lease: &Lease, target: &Target, side: Side, since_micros: u32);
+
+    /// The session table's part of a release ([`Engine::released_table`]).
+    fn released_table(self, lease: &Lease, reason: ReleaseReason);
+
+    /// The stages' part of a release ([`Engine::released_stages`]).
+    fn released_stages(self, lease: &Lease, reason: ReleaseReason);
+
+    /// A lease's issue, told to the stages
+    /// ([`Lifecycle::on_decision_issued`]).
+    fn decision_issued(self, lease: &Lease, decision: &Decision);
+
+    /// A lease's end, told to the stages ([`Lifecycle::on_completed`]).
+    fn completed(self, lease: &Lease, outcome: &Outcome);
+
+    /// A release whole, as [`Lifecycle::on_released`] tells it: the
+    /// session table, then the stages.
+    #[inline(always)]
+    fn released(self, lease: &Lease, reason: ReleaseReason) {
+        self.released_table(lease, reason);
+        self.released_stages(lease, reason);
+    }
+}
+
+#[cfg(feature = "in-process")]
+impl Issuing for &Engine {
+    #[inline(always)]
+    fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
+        Engine::dispatched_table(self, lease, target, side);
+    }
+
+    #[inline(always)]
+    fn dispatched_stages(self, lease: &Lease, target: &Target, side: Side, since_micros: u32) {
+        Engine::dispatched_stages(self, lease, target, side, since_micros);
+    }
+
+    #[inline(always)]
+    fn released_table(self, lease: &Lease, reason: ReleaseReason) {
+        Engine::released_table(self, lease, reason);
+    }
+
+    #[inline(always)]
+    fn released_stages(self, lease: &Lease, reason: ReleaseReason) {
+        Engine::released_stages(self, lease, reason);
+    }
+
+    #[inline(always)]
+    fn decision_issued(self, lease: &Lease, decision: &Decision) {
+        self.on_decision_issued(lease, decision);
+    }
+
+    #[inline(always)]
+    fn completed(self, lease: &Lease, outcome: &Outcome) {
+        self.on_completed(lease, outcome);
+    }
+}
+
+/// The engine whole of a document one of whose admissions holds requests
+/// (`mode: enforce`), as it hears the words of its own leases: what the
+/// engine itself hears, and where the booking a request keeps on an
+/// admission's lines ends ([`Issuing::BOOKS`]). The engine over worker
+/// lists names it for every lease of such a document, on a road of its
+/// own. So the rule that a document which holds no request runs is
+/// compiled with no instruction of a booking.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Holding<'a>(pub(crate) &'a Engine);
+
+#[cfg(feature = "in-process")]
+impl Issuing for Holding<'_> {
+    const BOOKS: bool = true;
+
+    fn unbooked(self, held: &HeldDecision<'_>, pools: u8) {
+        if let Some(admitted) = self.0.admitted() {
+            admitted.ended(held, pools);
+        }
+    }
+
+    fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
+        self.0.dispatched_table(lease, target, side);
+    }
+
+    fn dispatched_stages(self, lease: &Lease, target: &Target, side: Side, since_micros: u32) {
+        self.0.dispatched_stages(lease, target, side, since_micros);
+    }
+
+    fn released_table(self, lease: &Lease, reason: ReleaseReason) {
+        self.0.released_table(lease, reason);
+    }
+
+    fn released_stages(self, lease: &Lease, reason: ReleaseReason) {
+        self.0.released_stages(lease, reason);
+    }
+
+    fn decision_issued(self, lease: &Lease, decision: &Decision) {
+        self.0.on_decision_issued(lease, decision);
+    }
+
+    fn completed(self, lease: &Lease, outcome: &Outcome) {
+        self.0.on_completed(lease, outcome);
+    }
+}
+
+// The session table is the engine's own, whatever generation a lease is
+// of. A word's stages are the ones that take it and whose profile stood.
+#[cfg(feature = "in-process")]
+impl Issuing for Stood<'_> {
+    #[inline]
+    fn dispatched_table(self, lease: &Lease, target: &Target, side: Side) {
+        self.engine.dispatched_table(lease, target, side);
+    }
+
+    fn dispatched_stages(self, lease: &Lease, target: &Target, side: Side, since_micros: u32) {
+        let stages = self.stages(self.engine.taking(EventKind::Dispatched));
+        tell_dispatched(stages, lease, target, side, since_micros);
+    }
+
+    #[inline]
+    fn released_table(self, lease: &Lease, reason: ReleaseReason) {
+        self.engine.released_table(lease, reason);
+    }
+
+    fn released_stages(self, lease: &Lease, reason: ReleaseReason) {
+        let stages = self.stages(self.engine.taking(EventKind::Released));
+        tell_released(stages, lease, reason);
+    }
+
+    fn decision_issued(self, lease: &Lease, decision: &Decision) {
+        let stages = self.stages(self.engine.taking(EventKind::Issued));
+        tell_issued(stages, lease, decision);
+    }
+
+    fn completed(self, lease: &Lease, outcome: &Outcome) {
+        let stages = self.stages(self.engine.taking(EventKind::Completed));
+        tell_completed(stages, lease, outcome);
+    }
+}
+
+impl Engine {
+    /// Tells a host's reports, each as the host shows it to decisions, to
+    /// every stage that keeps a number of the reports
+    /// ([`Lifecycle::keeps_loads`]), and to no other stage. `reports` is
+    /// run once for each such stage and hands every report to the call it
+    /// is given. An engine with no such stage never runs it: a load
+    /// snapshot that tells nobody walks no row. A plugin that watches
+    /// signals hears of a snapshot's reports no more than it did before a
+    /// stage kept any. The engine over worker lists is the one host that
+    /// tells reports.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn tell_loads(&self, reports: impl Fn(&mut dyn FnMut(&Signal<'_>))) {
+        for keeper in &self.keepers {
+            let stage = keeper.stage(&self.profiles);
+            reports(&mut |report| stage.on_signal(report));
+        }
+    }
+
+    /// Whether a stage that keeps the reports ([`Lifecycle::keeps_loads`])
+    /// keeps a signal's column too ([`Needs::signal_cells`]). Such a stage
+    /// reads a told report's named values by its column. A host states the
+    /// values of a report it tells under this word: every stage that keeps
+    /// reports is told them, or none is. It converts none under an engine
+    /// that answers no. It asks once, where it makes its value of the
+    /// document.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn keepers_read_signals(&self) -> bool {
+        self.keepers.iter().any(|keeper| match *keeper {
+            StagePlace::Scorer { profile, stage } => {
+                let scorer = &self.profiles[profile].scorers[stage];
+                scorer.scorer.needs().signal_cells
+            }
+            StagePlace::Picker { profile } => {
+                let picker = &self.profiles[profile].picker;
+                picker.needs().signal_cells
+            }
+        })
+    }
+
+    /// The stages' part of a change of membership
+    /// ([`Lifecycle::on_membership`]): the tallies of sends and each
+    /// profile's scorers and its picker hear it, and the session table does
+    /// not. The engine over a host's worker lists tells this part alone: a
+    /// leave there takes no pin away. A session's pin stands on a worker
+    /// that is gone until the session's idle time or two other workers end
+    /// it, and is a routable pin again once a worker stands under its id.
+    pub(crate) fn membership_stages(&self, change: &Membership<'_>) {
+        for credit in &self.sent_credits {
+            credit.membership(change);
+        }
+        for profile in &self.profiles {
+            for w in &profile.scorers {
+                w.scorer.on_membership(change);
+            }
+            profile.picker.on_membership(change);
+        }
+    }
+}
+
+impl Lifecycle for Engine {
+    fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+        let stages = self.stages(self.taking(EventKind::Issued));
+        tell_issued(stages, lease, decision);
+    }
+
+    /// A host that tells the engine a dispatch itself states no holding
+    /// of the send's worker: every count of sends counts the send whole,
+    /// and a profile's `spill.uncached_credit` does nothing for it.
+    #[inline(always)]
+    fn on_dispatched(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+    ) {
+        self.dispatched_sent(lease, target, side, since_decision_micros, || true);
+        self.dispatched_table(lease, target, side);
+        self.dispatched_stages(lease, target, side, since_decision_micros);
+    }
+
+    fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
+        let stages = self.stages(self.taking(EventKind::Completed));
+        tell_completed(stages, lease, outcome);
+    }
+
+    fn on_released(&self, lease: &Lease, reason: ReleaseReason) {
+        // The session table, then the stages. What hears a lease's words
+        // spells the same two steps once more, under `in-process`
+        // (`Issuing::released`): this entry stands without that feature.
+        self.released_table(lease, reason);
+        self.released_stages(lease, reason);
+    }
+
+    fn on_membership(&self, change: &Membership<'_>) {
+        match change {
+            // The pins of a worker that left stand for the absence's
+            // time: its key may be registered again, and a host that
+            // knows says which way ([`Engine::pins_follow`],
+            // [`Engine::pins_forget`]).
+            Membership::Removed(worker) => self.sessions.left(*worker),
+            Membership::Replaced { old, new } => {
+                self.sessions.left(*old);
+                self.sessions.returned(*new);
+            }
+            // A join under an id that left ends its absence, whoever tells
+            // it: the worker is back as it was, and its pins stand.
+            Membership::Added(worker) => self.sessions.returned(*worker),
+            Membership::Snapshot(workers) => self.sessions.returned_all(workers),
+            _ => {}
+        }
+        self.membership_stages(change);
+    }
+
+    fn on_signal(&self, signal: &Signal<'_>) {
+        for profile in &self.profiles {
+            for w in &profile.scorers {
+                w.scorer.on_signal(signal);
+            }
+            profile.picker.on_signal(signal);
+        }
+    }
+
+    fn keeps_loads(&self) -> bool {
+        !self.keepers.is_empty()
+    }
+
+    fn needs_lifecycle(&self) -> bool {
+        self.profiles.iter().any(|profile| {
+            profile.picker.needs_lifecycle()
+                || profile.scorers.iter().any(|w| w.scorer.needs_lifecycle())
+        })
+    }
+
+    /// The words the document takes: a stage's, the session table's at a
+    /// dispatch and at a release under a sessions rule, the record of
+    /// dispatched prefixes at an issue, and a count of sends at a
+    /// dispatch. Folded at the build: one read here.
+    fn hears(&self) -> EventSet {
+        self.with_sends(self.hears)
+    }
+}

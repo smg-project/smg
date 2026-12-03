@@ -214,6 +214,10 @@ impl LoadBalancingPolicy for BucketPolicy {
         }
     }
 
+    fn hears_request_complete(&self) -> bool {
+        false
+    }
+
     fn name(&self) -> &'static str {
         "bucket"
     }
@@ -665,7 +669,6 @@ mod classic_bucket_rows;
 #[cfg(test)]
 mod tests {
     use smg_worker::identity::basic::WorkerType;
-    use tracing_test::traced_test;
 
     use super::*;
     use crate::routers::common::snapshot::test_support::worker_of;
@@ -674,8 +677,9 @@ mod tests {
     /// written whole at info, when the prefill workers are listed and around
     /// every adjustment, and an address may carry a credential.
     #[test]
-    #[traced_test]
     fn the_boundary_lines_name_each_address_masked() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let mut bucket = Bucket::new(1000);
         let credentialed = "http://user:s3cret@10.0.0.7:8000".to_string();
         bucket.init_prefill_worker_urls(vec![
@@ -685,7 +689,7 @@ mod tests {
         bucket.post_process_request(64, credentialed);
         bucket.adjust_boundary();
 
-        logs_assert(|lines: &[&str]| {
+        logs.assert(|lines: &[&str]| {
             for line in [
                 "Init boundary",
                 "Before adjusting boundary",
@@ -1312,8 +1316,9 @@ mod tests {
     /// removal will hand it to: the previous range's owner, the next one when
     /// it was first. Every request of the range goes there, none at random.
     #[test]
-    #[traced_test]
     fn an_unoffered_workers_range_goes_to_the_neighbour_the_removal_would_pick() {
+        use crate::observability::logging::test_support::every_line;
+        let logs = every_line();
         let policy = boundary_only_policy();
         let workers = prefill_workers(&["http://w1:8000", "http://w2:8000", "http://w3:8000"]);
         policy.init_prefill_worker_urls(&workers);
@@ -1335,7 +1340,7 @@ mod tests {
             assert_eq!(select(&policy, &only_w3, size), Some(0), "size {size}");
         }
         // A normal drain is not worth a warning per request.
-        assert!(!logs_contain("randomly selecting"));
+        assert!(!logs.contain("randomly selecting"));
     }
 
     /// The adjustment walks the size histogram and every bound it writes is

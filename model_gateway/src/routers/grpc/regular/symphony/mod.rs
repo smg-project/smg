@@ -7,7 +7,9 @@
 //! `symphony` on, one precedence decides what reads a model ([`reads`](names::reads)), among the parser names
 //! set for it (`ParserResolver::names`: the `tool_parser` and `reasoning_parser` of the model's
 //! card, its workers' labels, apart from the gateway's `--tool-call-parser` and
-//! `--reasoning-parser` flags) and the registry: the labels, when they select anything; else the
+//! `--reasoning-parser` flags) and the registry: the table the facts of the model's cards mark
+//! (`symphony::formats::table_for_card`), when they mark one; else the labels, when they select
+//! anything; else the
 //! flags, when they select anything; else the registry's table for a model it knows
 //! (`symphony::formats::for_model`); else the legacy parsers with their own detection. A reasoning
 //! name alone in the flags does not come before the registry
@@ -21,7 +23,8 @@
 //! deciding, and the table then reads every request for the model; [`TEMPLATE_PARSER`](crate::config::TEMPLATE_PARSER) selects
 //! the table the model's tokenizer's `response_template` compiles into ([`template`]), which
 //! refuses the request when the model has none; any other legacy tool-call parser's name selects
-//! the legacy parsers, which is the labels' way back for one model when its table misbehaves,
+//! the legacy parsers, which is the labels' way back for one model when its table misbehaves
+//! (not for a model whose cards mark a table, which that table reads ahead of every name),
 //! `passthrough` among them (the legacy parsers then take the labels' names, and from the flags
 //! only names they read: a table's name or [`TEMPLATE_PARSER`](crate::config::TEMPLATE_PARSER) there is nothing to them,
 //! `ParserResolver::new`), the rule being that every legacy name whose format a table reads is
@@ -34,13 +37,14 @@
 //! ([`set_aside_by_the_registry`]).
 //! Every request read with `legacy` keeps the older parsers. The response names
 //! the parser that read it in `x-smg-parser`, legacy when the choice was Symphony but no table
-//! took the request, so a client comparing the two can tell which one read each answer, and the
+//! took the request, so a client comparing the two can tell which one read each answer (the
+//! gateway sends that header only under `--debug-headers`; the edge removes it otherwise), and the
 //! gateway counts such a request once by the reason (`smg_symphony_fallback_total`,
 //! [`telemetry`]), so an operator can tell how often, and why, before and after the default
 //! changes. What a
 //! request asks of the channels takes a variant of the table rather than another reader: where the
-//! legacy path would run no tool parser (no tools declared, for a provider that reads calls only
-//! with them), the table without its calls; with `separate_reasoning: false`, the table without
+//! legacy path would run no tool parser (no tools declared, for a provider and a table that read
+//! calls only with them), the table without its calls; with `separate_reasoning: false`, the table without
 //! its thought ([`assign_for`]). A `tool_choice` of `none` over declared tools keeps the table's
 //! calls: the prompt declares the tools as under `auto`, as the engine's own server renders it,
 //! and the reader drops every call the model writes anyway, counted per table
@@ -72,6 +76,7 @@ mod reader;
 pub(crate) mod telemetry;
 pub(crate) mod template;
 #[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/regular/symphony/testing.rs"]
 pub(crate) mod testing;
 
 use axum::http::HeaderMap;
@@ -155,9 +160,10 @@ pub(crate) use self::{
         ToolConstraint,
     },
     names::{
-        check_names, keeps_special_tokens_for, labels_select_nothing, named_table, names_template,
+        check_names, keeps_special_tokens_for, labels_select_nothing, legacy_choice_reads,
+        marked_by_the_model, named_table, names_template, read_by_alias, read_over_by_the_mark,
         reading, reasoning_open, reasoning_open_for, set_aside_by_the_registry, table_label_read,
-        PromptReplay, Reading,
+        tables_by_alias, ByAlias, PromptReplay, Reading,
     },
-    reader::{assign_for, engine_finish, finished, Assignment, Delta, Reader},
+    reader::{asked, assign_for, engine_finish, finished, handing_on, Assignment, Delta, Reader},
 };

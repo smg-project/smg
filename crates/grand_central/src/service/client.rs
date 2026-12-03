@@ -1,4 +1,4 @@
-//! Clients for the controller's gateway protocol, behind the `client`
+//! Clients for the controller's gateway protocol, behind the `follower`
 //! feature.
 //!
 //! Both clients dial a gateway listener, ask who leads and send a `Hello`
@@ -13,12 +13,17 @@
 //! [`DecisionGuard::asked`](crate::tracking::decision_guard::DecisionGuard::asked)
 //! holds a linked decision and sends its reports on the session that stands
 //! when it reports ([`Link::redial`]). A document the controller pushes reaches
-//! the link's holder ([`Link::spec_pushes`]).
+//! the link's holder ([`Link::spec_pushes`]), and [`apply_pushes`] has each
+//! put in force on a host's own engine.
 //!
 //! A watch of the controller's workers opens on either client's channel
 //! ([`Client::watch_workers`], [`Link::watch_workers`]). Once open it has
 //! its own stream, so the session and asks can proceed while the watch
 //! waits.
+//!
+//! A host's vetoes of workers go through a [`Link`] ([`Link::veto`]). The
+//! link keeps the ones that stand and lists them in every hello.
+//! [`Client`] says none: its hello lists no veto.
 //!
 //! The client takes its channel and makes no credential:
 //! [`Client::connect`] dials an address in the clear, and
@@ -65,19 +70,25 @@ use tonic::{
 };
 
 use crate::service::{
-    controller::{MAX_FRAME, MAX_REQUEST_ID, PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION},
     proto::{
         controller_frame, decide_answer, gateway_frame, grand_central_client::GrandCentralClient,
         Busy, Completed, ControllerFrame, DecideAnswer, DecideRequest, Decision, Dispatched,
-        EncodePlaced, GatewayFrame, Hello, LeaderInfo, LeaderRequest, Released,
+        EncodePlaced, GatewayFrame, Hello, LeaderInfo, LeaderRequest, Released, VetoAssertion,
         WatchWorkersRequest, Welcome, WorkerEvent,
+    },
+    protocol::{
+        frame_ranges::{MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
+        PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION,
     },
 };
 
 mod link;
+mod pushes;
 pub(crate) mod wire;
 
 pub use link::{DecisionUnavailable, Link, SpecPushes};
+pub use pushes::apply_pushes;
+pub(crate) use pushes::PushReader;
 
 /// Frames the client may queue toward the controller.
 const SESSION_QUEUE: usize = 16;
@@ -196,7 +207,9 @@ pub enum Error {
     OutOfRange(&'static str),
     /// A link's report queue was full: its session took no report for as
     /// long as the queue covers. The session ended, and the reports its
-    /// queue held are lost with it ([`Link::queue_frame`]).
+    /// queue held are lost with it ([`Link::queue_frame`]). A dial answers
+    /// it too, where a veto said ahead of its session's welcome found no
+    /// room to spare in that session's queue ([`Link::veto`]).
     #[error("the link's report queue was full")]
     FrameQueueFull,
     /// A watch was asked of a link with no session standing.
@@ -226,6 +239,22 @@ impl From<Status> for Error {
     fn from(status: Status) -> Self {
         Self::Status(Box::new(status))
     }
+}
+
+/// Why [`Link::veto`] took no veto. Nothing changed, and nothing was sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum VetoRefused {
+    /// The veto names the kind that is none.
+    #[error("a veto names its kind: KIND_UNSPECIFIED is none")]
+    NoKind,
+    /// The link holds as many vetoes as a controller keeps for one gateway,
+    /// and the veto would stand one more.
+    #[error(
+        "the link holds {} vetoes, the most a controller keeps for one gateway",
+        VETOES_MAX
+    )]
+    Full,
 }
 
 /// States the gateway on every call: its one entry replaces any the request
@@ -286,10 +315,10 @@ impl Session {
         wait: Duration,
     ) -> Result<(Self, u64), Error> {
         let (frames, queued) = mpsc::channel(SESSION_QUEUE);
-        // This client takes no pushed document: its hello states no
-        // generation.
+        // This client takes no pushed document and says no veto: its hello
+        // states no generation and lists none.
         frames
-            .send(hello(gateway_id, floor, 0))
+            .send(hello(gateway_id, floor, 0, Vec::new()))
             .await
             .map_err(|_| Error::NoWelcome("the session's queue is closed".to_owned()))?;
         let (answers, welcome, term) =
@@ -409,10 +438,16 @@ fn numbered(seq: u64, floor: u64, frame: gateway_frame::Frame) -> GatewayFrame {
 /// The session's first frame: the hello of `gateway_id`, numbered 1, which
 /// states `floor` as the term it saw and as its term floor. `generation`
 /// is the controller's generation whose document the gateway's own engine
-/// runs, and 0 where it runs none of the controller's. It offers every
-/// protocol version this build speaks, so a controller a version behind
-/// welcomes the session on its own.
-fn hello(gateway_id: &str, floor: u64, generation: u64) -> GatewayFrame {
+/// runs, and 0 where it runs none of the controller's. `vetoes` is the
+/// gateway's standing vetoes, whole: the controller lifts one the list
+/// leaves out. It offers every protocol version this build speaks, so a
+/// controller a version behind welcomes the session on its own.
+fn hello(
+    gateway_id: &str,
+    floor: u64,
+    generation: u64,
+    vetoes: Vec<VetoAssertion>,
+) -> GatewayFrame {
     GatewayFrame {
         seq: 1,
         term_floor: floor,
@@ -422,6 +457,8 @@ fn hello(gateway_id: &str, floor: u64, generation: u64) -> GatewayFrame {
             protocol_max: PROTOCOL_VERSION,
             term_seen: floor,
             generation,
+            veto_count: u32::try_from(vetoes.len()).unwrap_or(u32::MAX),
+            vetoes,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             ..Hello::default()
         })),
@@ -450,19 +487,20 @@ async fn ask_leader(stub: &mut Stub, wait: Duration) -> Result<LeaderInfo, Error
         .into_inner())
 }
 
-/// Dials as `gateway_id` and takes the floor from the peer's leader answer.
+/// Dials as `gateway_id` and takes the floor from the peer's leader answer,
+/// and the newest protocol version that answer offers.
 async fn dial_leader(
     dial: impl Future<Output = Result<Channel, tonic::transport::Error>>,
     gateway_id: &str,
     wait: Duration,
-) -> Result<(Stub, u64), Error> {
+) -> Result<(Stub, u64, u32), Error> {
     let principal = Principal::of(gateway_id)?;
     let channel = answered("the dial", wait, dial)
         .await?
         .map_err(Error::Connect)?;
     let mut stub = GrandCentralClient::with_interceptor(channel, principal);
-    let floor = ask_leader(&mut stub, wait).await?.term;
-    Ok((stub, floor))
+    let leader = ask_leader(&mut stub, wait).await?;
+    Ok((stub, leader.term, leader.protocol_max))
 }
 
 /// What the controller answered one ask.
@@ -654,6 +692,20 @@ impl Decide {
     }
 }
 
+/// A plain endpoint of `uri`, such as `http://127.0.0.1:30100`.
+pub(crate) fn plain(uri: String) -> Result<Endpoint, Error> {
+    Endpoint::from_shared(uri).map_err(|error| Error::Address(error.to_string()))
+}
+
+/// `endpoint` under the client's keepalive: a ping every [`KEEPALIVE`],
+/// idle or not, and [`ANSWER_WAIT`] for its answer.
+fn kept_alive(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .http2_keep_alive_interval(KEEPALIVE)
+        .keep_alive_timeout(ANSWER_WAIT)
+        .keep_alive_while_idle(true)
+}
+
 /// A decide stream's clean end, as the status an ask is told.
 fn clean_end() -> Error {
     Status::ok("the decide stream ended").into()
@@ -712,10 +764,15 @@ impl Watch {
     }
 
     /// The watch's next event, or none where the controller ended the
-    /// stream with no error: it ends a stream whose watcher took nothing
+    /// stream with no error. It ends a stream whose watcher took nothing
     /// for a while after an event, and the watcher opens the watch again
-    /// after the last event it took. A stream ended with a status tells it
-    /// ([`Error::Status`]): `ABORTED` where its replica stopped leading.
+    /// after the last event it took.
+    ///
+    /// A stream ended with a status tells it ([`Error::Status`]): `ABORTED`
+    /// where its replica stopped leading, and `UNAVAILABLE` where a standby
+    /// it watched is no longer synced with its leader. The watcher opens
+    /// the watch again after the last event it took there too.
+    ///
     /// This wait holds no bound of the client's: a fleet that does not
     /// change tells nothing. A peer gone silent ends it through the
     /// channel's keepalive ([`KEEPALIVE`]). A caller that brings its own
@@ -750,11 +807,7 @@ impl Client {
     /// clear, as the gateway `gateway_id`: [`Client::connect_with`] over a
     /// plain endpoint.
     pub async fn connect(address: &str, gateway_id: &str) -> Result<Self, Error> {
-        let endpoint = Endpoint::from_shared(address.to_owned())
-            .map_err(|error| Error::Address(error.to_string()))?
-            .http2_keep_alive_interval(KEEPALIVE)
-            .keep_alive_timeout(ANSWER_WAIT)
-            .keep_alive_while_idle(true);
+        let endpoint = kept_alive(plain(address.to_owned())?);
         Self::connect_with(endpoint, gateway_id).await
     }
 
@@ -789,7 +842,7 @@ impl Client {
         gateway_id: &str,
         wait: Duration,
     ) -> Result<Self, Error> {
-        let (mut stub, floor) = dial_leader(dial, gateway_id, wait).await?;
+        let (mut stub, floor, _) = dial_leader(dial, gateway_id, wait).await?;
         let (session, term) = Session::open(&mut stub, gateway_id, floor, wait).await?;
         Ok(Self {
             gateway_id: gateway_id.to_owned(),
@@ -865,9 +918,9 @@ impl Client {
     ///
     /// The client holds no frame to what its session's controller reads. A
     /// host states a hard demand (`DecideRequest.demands`) only where
-    /// [`Client::welcome`] chose protocol 2 or later. A controller of
-    /// protocol 1 reads none, and would decide the request among the
-    /// workers its demand rules out.
+    /// [`Client::welcome`] chose protocol 2 or later. A controller older
+    /// than that version reads none, and would decide the request among
+    /// the workers its demand rules out.
     ///
     /// An answer under a term below the floor is [`Error::BelowFloor`];
     /// one that is no answer to the ask is [`Error::NoDecision`]; a stream

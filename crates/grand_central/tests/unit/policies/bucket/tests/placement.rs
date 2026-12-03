@@ -1,6 +1,6 @@
 //! Where a prefill request goes: to its size's owner, or to the least
 //! booked survivor where the most booked stands too far ahead of it.
-//! The preset and a host that makes no lifecycle call stand here too.
+//! The preset and a host whose leases are on file stand here too.
 
 use super::*;
 
@@ -109,11 +109,20 @@ fn an_owner_that_is_no_survivor_hands_its_size_down_then_up() {
     );
 }
 
+/// The stage orders a prefill's rows and says so of no other phase
+/// ([`Scorer::orders_at`]). At each phase it says no for, both halves of that
+/// word hold. Every row is given one value. And the stage is left as it
+/// stood: a fresh one lists nobody and starts no cadence, and one that
+/// lists workers, holds bookings and owes a cut keeps its ranges, its
+/// bookings and the cut's instant.
 #[test]
 fn only_a_prefill_decision_is_placed() {
     let scorer = scorer(NEVER, 1.5, 5);
     let pool = pool(4);
-    for phase in [Phase::Single, Phase::Decode, Phase::Encode] {
+    assert!(scorer.orders_at(Phase::Prefill));
+    let others = [Phase::Single, Phase::Decode, Phase::Encode];
+    for phase in others {
+        assert!(!scorer.orders_at(phase), "{phase:?}");
         let facts = RequestFacts {
             phase,
             ..prefill("m", 1_500, SECOND)
@@ -136,6 +145,30 @@ fn only_a_prefill_decision_is_placed() {
         scorer.partitions.load().is_empty(),
         "a decision with no survivor"
     );
+
+    // Three workers listed at ten seconds and booked at eleven: the cut
+    // falls due at fifteen. A request of another phase a minute in makes
+    // no cut and moves no booking. The same request as a prefill does.
+    let (scorer, pool) = three_classes();
+    let state = |scorer: &Bucket| {
+        let next_cut = of(scorer, "m").lock().next_cut_micros;
+        (ranges(scorer), loads(scorer), next_cut)
+    };
+    let standing = state(&scorer);
+    for phase in others {
+        let facts = RequestFacts {
+            phase,
+            ..prefill("m", 1_500, 60 * SECOND)
+        };
+        assert_eq!(
+            led_by(&scorer, &facts, &pool, &all(&pool)),
+            None,
+            "{phase:?}"
+        );
+        assert_eq!(state(&scorer), standing, "{phase:?}");
+    }
+    led(&scorer, &pool, 1_500, 60 * SECOND);
+    assert_ne!(state(&scorer), standing, "a prefill makes the cut");
 }
 
 #[test]
@@ -331,30 +364,97 @@ fn the_preset_places_a_prefill_request_by_its_size_and_books_what_is_issued() {
     assert_eq!(placed, [2, 0, 1]);
 }
 
+/// The stage and its preset are built by the stock catalog, the one a
+/// host that holds its decisions and one whose leases are on file, the
+/// standalone controller, both validate by: each makes the calls the stage
+/// needs.
 #[test]
-fn a_host_that_makes_no_lifecycle_call_refuses_the_stage_and_the_preset() {
-    let served = StageRegistry::builtin();
-    let unserved = StageRegistry::builtin().without_lifecycle();
+fn every_host_builds_the_stage_and_the_preset() {
+    let stock = StageRegistry::builtin();
     let named: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"score":["bucket"],"pick":"best"}}}"#,
     )
     .expect("a well-formed document");
     let preset = PolicySpec::preset("bucket").expect("the preset's form");
-    for (spec, path) in [
-        (&named, "profiles.p.score[0].bucket"),
-        (&preset, "profiles.bucket.score[0].bucket"),
-    ] {
+    for spec in [&named, &preset] {
         let engine = spec
-            .validate_in(&served, &[])
-            .expect("the host makes the calls");
-        assert!(engine.needs_lifecycle(), "{path}");
-        assert_eq!(
-            spec.validate_in(&unserved, &[]).err(),
-            Some(SpecError::NotInBuild {
-                path: path.to_string(),
-                what: "the lifecycle this stage needs",
-            }),
-            "{path}"
-        );
+            .validate_in(&stock, &[])
+            .expect("every host makes the calls");
+        assert!(engine.needs_lifecycle());
     }
+}
+
+/// The engine writes a decision's rows with no read of a worker object
+/// under this scorer, by its name
+/// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)), and
+/// such rows state no count. The scorer reads none: over rows that state
+/// their requests in flight, a load report and a session's requests it
+/// scores each row as it scores a row that states none, through a spill
+/// and a cut, and at a phase it orders nothing at.
+#[test]
+fn rows_that_state_counts_are_scored_as_rows_that_state_none() {
+    let bare = pool(3);
+    let counted: Vec<Candidate> = bare
+        .iter()
+        .map(|row| Candidate {
+            in_flight: 7 + row.position,
+            load: Some(view::LoadRow {
+                running: 5,
+                queued: 3 + row.position,
+                waiting_uncached_tokens: 900,
+                ..view::LoadRow::default()
+            }),
+            load_sampled_at_micros: SECOND,
+            session_hit: row.position == 1,
+            session_in_flight: 2,
+            ..*row
+        })
+        .collect();
+    // A balance rule that spills only toward a worker with no booking.
+    let scorers = [scorer(64, 1_000.0, 5), scorer(64, 1_000.0, 5)];
+    let pools = [&bare, &counted];
+    // What each scorer says of one request over its pool, with the
+    // request's tokens booked on the worker it leads with.
+    let said = |phase: Phase, tokens: u32, at: u64| {
+        [0, 1].map(|side| {
+            let (scorer, pool) = (&scorers[side], pools[side]);
+            let facts = RequestFacts {
+                phase,
+                ..prefill("m", tokens, at)
+            };
+            let mut out = vec![0.5; pool.len()];
+            let band = scorer.score(&facts, pool, &all(pool), &mut out);
+            let led = out.iter().position(|&score| score > 0.5);
+            if let Some(led) = led {
+                book(scorer, pool, led as u32, tokens, at);
+            }
+            (out, band, led)
+        })
+    };
+    let mut leaders = Vec::new();
+    let asked = [
+        (400, 10 * SECOND),
+        (400, 10 * SECOND),
+        (400, 10 * SECOND),
+        (100, 11 * SECOND),
+        (3_000, 12 * SECOND),
+        (400, 15 * SECOND),
+        (100, 15 * SECOND),
+        (3_000, 15 * SECOND),
+    ];
+    for (tokens, at) in asked {
+        let [bare, counted] = said(Phase::Prefill, tokens, at);
+        assert_eq!(bare, counted, "{tokens} tokens at {at}");
+        leaders.push(bare.2);
+    }
+    // The owner of 400 tokens in an even split of three, two spills to
+    // the idle workers, two sizes led by their owners, and the ranges cut
+    // at fifteen seconds: 400 tokens are another worker's.
+    let leaders: Vec<usize> = leaders.into_iter().flatten().collect();
+    assert_eq!(leaders, [0, 1, 2, 0, 2, 1, 0, 2], "a spill and a cut");
+    let cut = [(0, 0, 100), (1, 101, 400), (2, 401, u32::MAX)];
+    assert_eq!(scorers.each_ref().map(ranges), [cut.to_vec(), cut.to_vec()]);
+    let [bare, counted] = said(Phase::Decode, 400, 16 * SECOND);
+    assert_eq!(bare, counted, "a phase the scorer orders nothing at");
+    assert_eq!(bare.2, None);
 }

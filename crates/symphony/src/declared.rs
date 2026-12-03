@@ -15,6 +15,13 @@ use serde_json::Value;
 
 use crate::tagged::value::{below, Kind};
 
+#[cfg(test)]
+thread_local! {
+    /// How many paths [`Declared::kind_at`] was asked about: what reading the kinds a call's
+    /// values declare costs, for a test to count.
+    pub(crate) static KINDS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a request declares about its calls: the parameter types its tools declare, by function
 /// name and then parameter name, and the function its `tool_choice` forces, when it names one.
 /// The tools are read in place, shared with whoever else holds them ([`Declared::shared`]), and
@@ -30,6 +37,10 @@ pub struct Declared {
     /// The function the request forces, whose arguments alone the output is under the gateway's
     /// JSON-schema constraint ([`formats::forced`](crate::formats::forced())).
     forced: Option<String>,
+    /// Whether the engine that reads under this record starts a JSON call at its name
+    /// ([`Engine::starts_calls_at_name`](crate::Engine::starts_calls_at_name)): the engine's
+    /// choice, kept here because this record is what every call assembler is fed with.
+    calls_start_at_name: bool,
 }
 
 impl Declared {
@@ -54,6 +65,7 @@ impl Declared {
         Self {
             tools,
             forced: None,
+            calls_start_at_name: false,
         }
     }
 
@@ -67,6 +79,17 @@ impl Declared {
     /// The function the request forces, if it names one.
     pub fn forced(&self) -> Option<&str> {
         self.forced.as_deref()
+    }
+
+    /// The engine starts a JSON call at its name
+    /// ([`Engine::starts_calls_at_name`](crate::Engine::starts_calls_at_name)).
+    pub(crate) fn start_calls_at_name(&mut self) {
+        self.calls_start_at_name = true;
+    }
+
+    /// Whether a JSON call starts at its name ([`Self::start_calls_at_name`]).
+    pub(crate) fn calls_start_at_name(&self) -> bool {
+        self.calls_start_at_name
     }
 
     /// `function`'s whole `parameters` schema, as the first tool of that name declares it.
@@ -94,14 +117,29 @@ impl Declared {
     /// below an object a segment selects that property's schema, below an array any segment
     /// selects the items' schema (MiniMax writes a list's elements as `<item>` elements, and a
     /// property may be named `item` too, so the schema's shape decides, not the segment). Nothing
-    /// when the path leads nowhere in the schema.
-    pub(crate) fn kind_at(&self, function: &str, path: &[&str]) -> Option<Kind> {
+    /// when the path leads nowhere in the schema. A segment is anything that reads as a key, so a
+    /// caller hands over the path it holds without copying it.
+    pub(crate) fn kind_at(&self, function: &str, path: &[impl AsRef<str>]) -> Option<Kind> {
+        #[cfg(test)]
+        KINDS_ASKED.with(|asked| asked.set(asked.get() + 1));
         let root = self.schema(function)?;
         let mut schema = root;
         for segment in path {
-            schema = below(root, schema, segment)?;
+            schema = below(root, schema, segment.as_ref())?;
         }
         Kind::of(root, schema)
+    }
+
+    /// Whether `function` declares a value at `path` below its parameters, whatever its kind,
+    /// read as [`Self::kind_at`] reads a path: a parameter, or a property of an object inside
+    /// one. It folds the walk itself, so `kind_at`, asked at every element, keeps no helper on
+    /// its path.
+    pub(crate) fn declares_at(&self, function: &str, path: &[&str]) -> bool {
+        self.schema(function).is_some_and(|root| {
+            path.iter()
+                .try_fold(root, |schema, segment| below(root, schema, segment))
+                .is_some()
+        })
     }
 }
 
@@ -140,6 +178,26 @@ mod tests {
         assert_eq!(declared.kind("count", "query"), Some(Kind::Integer));
         assert_eq!(declared.kind("count", "limit"), None);
         assert_eq!(declared.kind("missing", "query"), None);
+    }
+
+    #[test]
+    fn a_declared_value_is_found_at_its_path_whatever_its_kind() {
+        let declared = Declared::of(&[tool(
+            "f",
+            value!({
+                "flag": {"type": "boolean"},
+                "o": {"type": "object", "properties": {"k": {"type": "number"}}},
+            }),
+        )]);
+        assert!(
+            declared.declares_at("f", &["flag"]),
+            "a boolean declares no kind"
+        );
+        assert_eq!(declared.kind_at("f", &["flag"]), None);
+        assert!(declared.declares_at("f", &["o", "k"]));
+        assert!(!declared.declares_at("f", &["o", "missing"]));
+        assert!(!declared.declares_at("f", &["missing"]));
+        assert!(!declared.declares_at("g", &["flag"]));
     }
 
     #[test]
@@ -301,7 +359,7 @@ mod tests {
         assert_eq!(declared.kind_at("f", &["cart", "item"]), Some(Kind::String));
         assert_eq!(declared.kind_at("f", &["cart", "item", "x"]), None);
         assert_eq!(declared.kind_at("g", &["recipients"]), None);
-        assert_eq!(declared.kind_at("f", &[]), Some(Kind::Object));
+        assert_eq!(declared.kind_at("f", &[] as &[&str]), Some(Kind::Object));
     }
 
     #[test]

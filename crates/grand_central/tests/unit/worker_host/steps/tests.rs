@@ -28,16 +28,13 @@ use wfaas::{
 
 use super::*;
 use crate::{
-    store::{
-        MemoryStore, Overload, ProviderKeyError, Registrant, WorkerFacts, WorkerStatus,
-        WorkersStore,
-    },
+    store::{MemoryStore, Overload, ProviderKeyError, Registrant, WorkerFacts, WorkerStatus},
     worker_host::{
-        facts,
+        facts, found,
         membership_writer::tests::{HolderDoor, StoreDoor},
         objects::tests::lay_standing,
-        Credentials, Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
-        Objects, Over, Precondition, Remover, RowRevision,
+        Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Objects, Over,
+        Precondition, Remover, RowRevision,
     },
 };
 
@@ -190,7 +187,7 @@ impl Fixture {
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.door
             .found(maker, Precondition::Any, worker.url(), &|old| {
-                facts(worker, old)
+                found::stated(worker, old, None)
             })
     }
 
@@ -214,31 +211,6 @@ impl Fixture {
         WriteWorkersToStore {
             door: Arc::clone(&self.door),
             objects: Arc::clone(&self.objects),
-            keeping: None,
-        }
-    }
-
-    /// The fixture with a keeper that its holder reads, and a door that
-    /// writes through that holder: the line that keeps follows no
-    /// store, so a row's object stands when its door answers.
-    fn keeping() -> (Self, Arc<Credentials>) {
-        let mut fixture = Self::new();
-        let credentials = Arc::new(Credentials::new());
-        let registry = Arc::clone(&fixture.host.registry);
-        fixture.objects =
-            Arc::new(Objects::new(registry).with_credentials(Arc::clone(&credentials)));
-        let (store, objects) = (Arc::clone(&fixture.store), Arc::clone(&fixture.objects));
-        fixture.door = Arc::new(HolderDoor::new(store, objects));
-        (fixture, credentials)
-    }
-
-    /// The write that keeps: its holder keeps, in the keeper
-    /// [`Self::keeping`] built that holder with.
-    fn write_keeping(&self) -> WriteWorkersToStore<Members> {
-        let store: Arc<dyn WorkersStore> = self.store.clone();
-        WriteWorkersToStore {
-            keeping: Some(store),
-            ..self.write()
         }
     }
 
@@ -266,22 +238,6 @@ fn worker(url: &str, model: &str) -> Arc<dyn Worker> {
         ..WorkerSpec::new(url.to_owned())
     };
     Arc::new(<BasicWorkerBuilder>::from_spec(spec).build())
-}
-
-/// A worker that states `key` for its engine.
-fn keyed(url: &str, key: &str) -> Arc<dyn Worker> {
-    let spec = WorkerSpec {
-        models: vec![ModelCard::new("model")].into(),
-        api_key: Some(key.to_owned()),
-        ..WorkerSpec::new(url.to_owned())
-    };
-    Arc::new(<BasicWorkerBuilder>::from_spec(spec).build())
-}
-
-/// The credential the row's object at `url` holds.
-fn held_key(f: &Fixture, url: &str) -> Option<String> {
-    let object = f.host.registry.get_by_url(url).expect("the row's object");
-    object.api_key().cloned()
 }
 
 fn ranked_workers(width: usize) -> Vec<Arc<dyn Worker>> {
@@ -348,9 +304,9 @@ async fn a_worker_that_states_a_width_and_no_rank_stands_as_one_row() {
     assert_eq!((built.dp_rank(), built.dp_size()), (None, Some(4)));
     let mut cx = f.registration(WorkerJobAsker::Discovery, vec![built]);
     f.write().execute(&mut cx).await.expect("written");
-    let row = f.store.by_key(URL).expect("the worker's one row");
+    let row = f.objects.read_row_under(URL).expect("the worker's one row");
     assert_eq!((row.facts.dp_rank, row.facts.dp_size), (0, 4));
-    assert_eq!(f.store.all_rows().1.len(), 1);
+    assert_eq!(f.objects.all_rows(&f.store).1.len(), 1);
     let held = f
         .host
         .registry
@@ -370,14 +326,14 @@ async fn a_worker_registered_with_a_trailing_slash_is_laid_under_its_address_as_
     assert_eq!(plain.base_url(), URL);
     let mut cx = f.registration(WorkerJobAsker::Discovery, vec![plain]);
     f.write().execute(&mut cx).await.expect("a plain worker");
-    let row = f.store.by_key(SLASHED).expect("the plain row");
+    let row = f.objects.read_row_under(SLASHED).expect("the plain row");
     assert_eq!(row.facts.engine, SLASHED);
 
     let f = Fixture::new();
     let mut cx = f.registration(WorkerJobAsker::Discovery, ranked_at(SLASHED, 2));
     f.write().execute(&mut cx).await.expect("a ranked worker");
     for rank in 0..2 {
-        let row = f.store.by_key(&rank_url(SLASHED, rank));
+        let row = f.objects.read_row_under(&rank_url(SLASHED, rank));
         assert_eq!(row.expect("the rank's row").facts.engine, SLASHED);
     }
 }
@@ -436,10 +392,13 @@ async fn a_registration_writes_one_row_a_worker_under_its_askers_maker() {
 
     let maker = Registrant::provider("discovery", URL).expect("the spec's address is the key");
     for (url, worker) in urls.into_iter().zip(workers) {
-        let row = f.store.by_key(url).expect("the row for this worker");
+        let row = f
+            .objects
+            .read_row_under(url)
+            .expect("the row for this worker");
         let expected = WorkerFacts {
             incarnation: row.facts.incarnation,
-            ..facts(worker.as_ref(), None)
+            ..found::stated(worker.as_ref(), None, None)
         };
         assert_eq!(row.facts, expected);
         assert_eq!(row.maker, maker);
@@ -479,7 +438,7 @@ async fn a_registration_of_equal_facts_writes_nothing_and_succeeds() {
     let worker = worker(URL, "model");
     f.seed(&Registrant::Control, worker.as_ref())
         .expect("registered");
-    let standing = f.store.by_key(URL);
+    let standing = f.objects.read_row_under(URL);
     let epoch = f.store.epoch();
 
     let mut cx = f.registration(WorkerJobAsker::Startup, vec![worker]);
@@ -487,7 +446,7 @@ async fn a_registration_of_equal_facts_writes_nothing_and_succeeds() {
         f.write().execute(&mut cx).await.expect("unchanged"),
         StepResult::Success
     );
-    assert_eq!(f.store.by_key(URL), standing);
+    assert_eq!(f.objects.read_row_under(URL), standing);
     assert_eq!(f.store.epoch(), epoch);
     assert_eq!(
         cx.data.workers.expect("the written URLs").worker_urls,
@@ -513,8 +472,9 @@ async fn a_row_already_draining_counts_as_drained_once_and_is_taken() {
     assert_eq!(removal.data.drained_workers.len(), 1);
     assert!(Arc::ptr_eq(&removal.data.drained_workers[0], &live));
     assert_eq!(f.store.epoch(), epoch);
+    assert!(f.objects.read_row_under(URL).is_some());
     f.remove().execute(&mut removal).await.expect("removed");
-    assert!(f.store.by_key(URL).is_none());
+    assert!(f.objects.read_row_under(URL).is_none());
 }
 
 /// A source that says gone and then found inside the settle window: the
@@ -528,7 +488,10 @@ async fn a_worker_found_again_while_its_removal_settles_is_registered_anew_and_s
     let live = f.host.registry.get_by_url(URL).expect("the held worker");
     let mut removal = f.removal(WorkerJobAsker::Api, vec![live]);
     f.drain().execute(&mut removal).await.expect("drained");
-    let draining = f.store.by_key(URL).expect("the draining row");
+    let draining = f
+        .objects
+        .told_row_under(&f.store, URL)
+        .expect("the draining row");
     assert_eq!(draining.status, WorkerStatus::Draining);
 
     // Equal facts, found again: the URL's next life, out of the drain.
@@ -537,7 +500,10 @@ async fn a_worker_found_again_while_its_removal_settles_is_registered_anew_and_s
         f.write().execute(&mut cx).await.expect("registered anew"),
         StepResult::Success
     );
-    let anew = f.store.by_key(URL).expect("the new row");
+    let anew = f
+        .objects
+        .told_row_under(&f.store, URL)
+        .expect("the new row");
     assert_ne!(anew.id, draining.id);
     assert_ne!(anew.status, WorkerStatus::Draining);
     assert_eq!(
@@ -549,7 +515,7 @@ async fn a_worker_found_again_while_its_removal_settles_is_registered_anew_and_s
     f.remove().execute(&mut removal).await.expect("skipped");
     assert!(removal.data.removed_workers.is_empty());
     assert!(removal.data.worker_urls.is_empty());
-    assert_eq!(f.store.by_key(URL), Some(anew));
+    assert_eq!(f.objects.told_row_under(&f.store, URL), Some(anew));
 }
 
 /// The door answers that the row left, under an object the holder has
@@ -590,17 +556,17 @@ async fn another_makers_row_fails_a_registration_with_the_stores_sentence() {
     let available = workers[0].url().to_owned();
     let occupied = workers[1].url().to_owned();
     f.laid(facts(workers[1].as_ref(), None));
-    let before = f.store.by_key(&occupied);
+    let before = f.objects.read_row_under(&occupied);
     let mut cx = f.registration(WorkerJobAsker::Discovery, workers);
     let write = f.write();
     let error = write.execute(&mut cx).await.expect_err("another maker");
     assert_eq!(
-            error.to_string(),
-            "Step failed: write_workers_at_door - the row was made by a control call: its maker alone changes it"
-        );
+        error.to_string(),
+        "Step failed: write_workers_at_door - the row was made by a control call: its maker alone changes it"
+    );
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
-    assert_eq!(f.store.by_key(&occupied), before);
-    assert!(f.store.by_key(&available).is_none());
+    assert_eq!(f.objects.read_row_under(&occupied), before);
+    assert!(f.objects.read_row_under(&available).is_none());
     assert!(cx.data.workers.is_none());
 }
 
@@ -615,7 +581,7 @@ async fn a_fact_past_its_bound_fails_a_registration_by_its_name() {
         .expect_err("model id is too long");
     assert!(
         matches!(&error, WorkflowError::StepFailed { step_id, message }
-            if step_id == &StepId::new("write_workers_at_door") && message.starts_with("models"))
+        if step_id == &StepId::new("write_workers_at_door") && message.starts_with("models"))
     );
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     assert_eq!(f.store.epoch(), 0);
@@ -658,15 +624,6 @@ impl MembershipWriter for Shut {
         _: Remover<'_>,
         _: &str,
         _: RowRevision,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        Err(self.0.clone())
-    }
-
-    fn refreshed(
-        &self,
-        _: RowRevision,
-        _: &Arc<dyn Worker>,
-        _: &Arc<dyn Worker>,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         Err(self.0.clone())
     }
@@ -718,355 +675,12 @@ async fn a_registration_retries_only_when_the_door_or_row_moved() {
         };
         let error = write.execute(&mut cx).await.expect_err("refused");
         assert!(matches!(&error, WorkflowError::StepFailed { step_id, .. }
-                if step_id == &StepId::new("write_workers_at_door")));
+            if step_id == &StepId::new("write_workers_at_door")));
         assert_eq!(
             StepExecutor::<Registration>::is_retryable(&write, &error),
             retryable
         );
     }
-}
-
-/// A row holds no credential. A write that keeps hands what each worker
-/// states to the host's keeper, and the holder builds the row's object
-/// with it. A worker that states none is built with none.
-#[tokio::test]
-async fn a_keeping_write_builds_each_rows_object_with_what_its_worker_states() {
-    let (f, _) = Fixture::keeping();
-    let plain = "http://plain:8000";
-    let write = f.write_keeping();
-    // A job's workers are one engine's, so each engine is its own job.
-    for workers in [vec![keyed(URL, "key-a")], vec![worker(plain, "model")]] {
-        let mut cx = f.registration(WorkerJobAsker::Startup, workers);
-        assert_eq!(
-            write.execute(&mut cx).await.expect("written"),
-            StepResult::Success
-        );
-    }
-    assert_eq!(held_key(&f, URL).as_deref(), Some("key-a"));
-    assert_eq!(held_key(&f, plain), None);
-}
-
-/// The ranks of one engine dial one address. A keeping write of three
-/// ranks keeps once for the registration, and the keeper binds every
-/// rank's row: each rank's object holds what the registration stated.
-#[tokio::test]
-async fn a_keeping_write_of_several_ranks_binds_every_ranks_row() {
-    let (f, credentials) = Fixture::keeping();
-    let ranks: Vec<Arc<dyn Worker>> = (0..3)
-        .map(|rank| {
-            let spec = WorkerSpec {
-                models: vec![ModelCard::new("model")].into(),
-                api_key: Some("key-a".to_owned()),
-                ..WorkerSpec::new(URL.to_owned())
-            };
-            let ranked = <BasicWorkerBuilder>::from_spec(spec).dp_config(rank, 3);
-            Arc::new(ranked.build()) as Arc<dyn Worker>
-        })
-        .collect();
-    let mut cx = f.registration(WorkerJobAsker::Startup, ranks);
-    let write = f.write_keeping();
-    write.execute(&mut cx).await.expect("written");
-    assert_eq!(credentials.len(), 1);
-    for rank in 0..3 {
-        let key = held_key(&f, &rank_url(URL, rank));
-        assert_eq!(key.as_deref(), Some("key-a"), "rank {rank}");
-    }
-}
-
-/// A worker registered again with another credential moves no row, so
-/// no change tells the holder. The write has the holder lay the
-/// address's object again, and that object holds the new credential.
-#[tokio::test]
-async fn a_keeping_write_of_another_credential_lays_the_object_again() {
-    let (f, _) = Fixture::keeping();
-    let write = f.write_keeping();
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-a")]);
-    write.execute(&mut cx).await.expect("written");
-    assert_eq!(held_key(&f, URL).as_deref(), Some("key-a"));
-    let epoch = f.store.epoch();
-
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-b")]);
-    write.execute(&mut cx).await.expect("unchanged");
-    assert_eq!(f.store.epoch(), epoch, "the row did not move");
-    let object = f.host.registry.get_by_url(URL).expect("the row's object");
-    assert_eq!(object.api_key().map(String::as_str), Some("key-b"));
-}
-
-/// A write the door refuses puts its credential back: nothing is kept
-/// for a row that was not written.
-#[tokio::test]
-async fn a_keeping_write_the_door_refuses_keeps_nothing() {
-    let (f, credentials) = Fixture::keeping();
-    let discovered = Registrant::provider(DISCOVERY, URL).expect("a provider");
-    f.seed(&discovered, worker(URL, "model").as_ref())
-        .expect("registered");
-
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-a")]);
-    let write = f.write_keeping();
-    write
-        .execute(&mut cx)
-        .await
-        .expect_err("another maker's row");
-    assert!(credentials.is_empty());
-    assert_eq!(held_key(&f, URL), None);
-}
-
-/// One registration is in flight at an address. A second write there
-/// fails before the door, and is tried again.
-#[tokio::test]
-async fn a_keeping_write_at_an_address_in_flight_fails_and_is_tried_again() {
-    let (f, credentials) = Fixture::keeping();
-    let first = keyed(URL, "key-a");
-    let token = credentials
-        .keep(&facts(first.as_ref(), None), first.api_key().cloned())
-        .expect("no registration in flight");
-
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-b")]);
-    let write = f.write_keeping();
-    let error = write.execute(&mut cx).await.expect_err("in flight");
-    assert!(StepExecutor::<Registration>::is_retryable(&write, &error));
-    assert!(f.store.by_key(URL).is_none(), "the door was not asked");
-    assert!(!token.put_back());
-}
-
-/// The line that keeps asks its holder, where the line is built, whether
-/// it holds a keeper. A holder built with none is refused.
-#[test]
-fn the_line_that_keeps_is_not_built_over_a_holder_with_no_keeper() {
-    let f = Fixture::new();
-    let store: Arc<dyn WorkersStore> = f.store.clone();
-    let line = |objects: Objects<Members>| {
-        registration_into_store_keeping_credentials::<Host>(
-            f.host.registration_settings(),
-            RegistrationGates::default(),
-            Arc::clone(&f.door),
-            Arc::new(objects),
-            Arc::clone(&store),
-            &[],
-        )
-    };
-    let registry = || Arc::clone(&f.host.registry);
-    let keeper = Arc::new(Credentials::new());
-    assert!(matches!(line(Objects::new(registry())), Err(NoCredentials)));
-
-    let keeping = Objects::new(registry()).with_credentials(keeper);
-    assert!(keeping.credentials().is_some());
-    assert!(line(keeping).is_ok());
-}
-
-/// A door another writer moved the row under: it writes the row another
-/// way and then refuses. So the holder builds the row's object while
-/// the registration is in flight.
-struct MovedUnder {
-    door: Arc<dyn MembershipWriter>,
-}
-
-impl MembershipWriter for MovedUnder {
-    fn found(
-        &self,
-        _: &Registrant,
-        _: Precondition,
-        _: &str,
-        _: &dyn Fn(Option<&WorkerFacts>) -> WorkerFacts,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        Err(MembershipWriteRefused::Moved)
-    }
-
-    fn found_rows(
-        &self,
-        maker: &Registrant,
-        _: Precondition,
-        built: &[Arc<dyn Worker>],
-        _: Option<Over<'_>>,
-    ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
-        for built in built {
-            self.door
-                .found(maker, Precondition::Any, built.url(), &|standing| {
-                    let mut moved = standing.cloned().expect("the row stands");
-                    moved.labels.insert("moved".to_owned(), "under".to_owned());
-                    moved
-                })?;
-        }
-        Err(MembershipWriteRefused::Moved)
-    }
-
-    fn drained(
-        &self,
-        _: Remover<'_>,
-        _: &str,
-        _: RowRevision,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        Err(MembershipWriteRefused::Moved)
-    }
-
-    fn gone(
-        &self,
-        _: Remover<'_>,
-        _: &str,
-        _: RowRevision,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        Err(MembershipWriteRefused::Moved)
-    }
-
-    fn refreshed(
-        &self,
-        _: RowRevision,
-        _: &Arc<dyn Worker>,
-        _: &Arc<dyn Worker>,
-    ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
-        Err(MembershipWriteRefused::Moved)
-    }
-}
-
-/// A refused write puts back what stood. Where the holder built the
-/// row's object while the registration was in flight, that object holds
-/// what the registration stated. The write has the holder lay it again,
-/// with the credential that stands.
-#[tokio::test]
-async fn a_refused_keeping_write_lays_again_an_object_built_in_its_flight() {
-    let (f, _) = Fixture::keeping();
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-a")]);
-    f.write_keeping().execute(&mut cx).await.expect("written");
-    assert_eq!(held_key(&f, URL).as_deref(), Some("key-a"));
-
-    let write = WriteWorkersToStore {
-        door: Arc::new(MovedUnder {
-            door: Arc::clone(&f.door),
-        }),
-        ..f.write_keeping()
-    };
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-b")]);
-    let error = write.execute(&mut cx).await.expect_err("moved");
-    assert!(StepExecutor::<Registration>::is_retryable(&write, &error));
-    let object = f.host.registry.get_by_url(URL).expect("the row's object");
-    assert_eq!(object.api_key().map(String::as_str), Some("key-a"));
-}
-
-/// A registration that states other models takes the row's place with a
-/// new row, and the keeper is answered with that new row. So an object
-/// built from it later, at its next revision, still holds what the
-/// registration stated.
-#[tokio::test]
-async fn a_keeping_write_that_replaces_a_row_binds_the_new_row() {
-    let (f, _) = Fixture::keeping();
-    let write = f.write_keeping();
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-a")]);
-    write.execute(&mut cx).await.expect("written");
-    let old = f.store.by_key(URL).expect("the row").id;
-
-    let replacing = |tier: &str, key: Option<&str>| -> Arc<dyn Worker> {
-        let spec = WorkerSpec {
-            models: vec![ModelCard::new("model"), ModelCard::new("model-b")].into(),
-            labels: [("tier".to_owned(), tier.to_owned())].into(),
-            api_key: key.map(str::to_owned),
-            ..WorkerSpec::new(URL.to_owned())
-        };
-        Arc::new(<BasicWorkerBuilder>::from_spec(spec).build())
-    };
-    let mut cx = f.registration(
-        WorkerJobAsker::Startup,
-        vec![replacing("gold", Some("key-b"))],
-    );
-    write.execute(&mut cx).await.expect("replaced");
-    let new = f.store.by_key(URL).expect("the new row").id;
-    assert_ne!(new, old, "another row stands under the URL");
-    assert_eq!(held_key(&f, URL).as_deref(), Some("key-b"));
-
-    // The row moves in place through the line that keeps nothing: its
-    // object is built anew, with what the keeper binds to the new row.
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![replacing("silver", None)]);
-    f.write().execute(&mut cx).await.expect("relabelled");
-    assert_eq!(f.store.by_key(URL).expect("the row").id, new);
-    assert_eq!(held_key(&f, URL).as_deref(), Some("key-b"));
-}
-
-/// A credential is no fact of a row. A registration that states another
-/// credential alone moves no row, and the holder lays another object
-/// while the row's revision stands. A replacement by id that read its
-/// worker ahead of that registration is refused as moved in the
-/// holder's turn, ahead of its keep: the door is not asked, and the
-/// object holds what the later registration stated. Tried again, the
-/// replacement is dropped: the object laid again is at another
-/// revision.
-#[tokio::test]
-async fn a_guarded_keeping_write_is_refused_once_another_object_stands() {
-    let (f, _) = Fixture::keeping();
-    let write = f.write_keeping();
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-a")]);
-    write.execute(&mut cx).await.expect("written");
-    let id = f.host.registry.get_id_by_url(URL).expect("the worker's id");
-    let revision = f.host.registry.get(&id).expect("the worker").revision();
-
-    // The replacement reads the worker it replaces: the step's first
-    // read.
-    let stale = vec![keyed(URL, "key-old")];
-    let (seen, over) = replaced(&f.host.registry, &f.objects, &stale, id.as_str(), revision)
-        .expect("the worker stands at the job's revision");
-
-    // A registration of another credential alone runs whole meanwhile.
-    let mut cx = f.registration(WorkerJobAsker::Startup, vec![keyed(URL, "key-b")]);
-    write.execute(&mut cx).await.expect("unchanged");
-    let epoch = f.store.epoch();
-    let row = f.store.by_key(URL).expect("the row");
-    assert_eq!((row.id, row.revision), (seen.row, seen.revision));
-
-    let error = write
-        .write_at_door(
-            &Registrant::Control,
-            Precondition::AtRevision(seen),
-            &stale[..1],
-            Some(Over::Replaced(&over)),
-        )
-        .expect_err("another object stands under the URL");
-    assert!(StepExecutor::<Registration>::is_retryable(&write, &error));
-    assert_eq!(f.store.epoch(), epoch, "the door was not asked");
-    assert_eq!(held_key(&f, URL).as_deref(), Some("key-b"));
-    let kept = facts(stale[0].as_ref(), None);
-    assert_eq!(f.objects.lay_again(&*f.store, &kept), 0);
-
-    let mut cx = f.registration(WorkerJobAsker::Api, stale);
-    cx.data.registration_mode = WorkerRegistrationMode::ReplaceById {
-        worker_id: id.as_str().to_owned(),
-        expected_revision: revision,
-    };
-    let error = write.execute(&mut cx).await.expect_err("dropped");
-    assert!(
-        error.to_string().contains("is no longer at revision"),
-        "{error}"
-    );
-    assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
-    assert_eq!(held_key(&f, URL).as_deref(), Some("key-b"));
-}
-
-/// The line that keeps is the plain line, step for step. The write is
-/// the one step that differs, in what it holds.
-#[test]
-fn the_line_that_keeps_orders_its_steps_as_the_plain_line() {
-    let (f, _) = Fixture::keeping();
-    let store: Arc<dyn WorkersStore> = f.store.clone();
-    let plain = registration_into_store::<Host>(
-        f.host.registration_settings(),
-        RegistrationGates::default(),
-        Arc::clone(&f.door),
-        Arc::clone(&f.objects),
-        &[],
-    );
-    let keeping = registration_into_store_keeping_credentials::<Host>(
-        f.host.registration_settings(),
-        RegistrationGates::default(),
-        Arc::clone(&f.door),
-        Arc::clone(&f.objects),
-        store,
-        &[],
-    )
-    .expect("a holder with a keeper");
-    let order = |line: &WorkflowDefinition<Registration>| {
-        line.steps
-            .iter()
-            .map(|step| (step.id.clone(), step.depends_on.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(order(&plain), order(&keeping));
 }
 
 #[tokio::test]
@@ -1079,7 +693,7 @@ async fn a_create_only_job_adds_a_row_and_fails_where_one_stands() {
         write.execute(&mut cx).await.expect("added"),
         StepResult::Success
     );
-    let row = f.store.by_key(URL).expect("the added row");
+    let row = f.objects.read_row_under(URL).expect("the added row");
     assert_eq!(row.maker, Registrant::Control);
 
     let epoch = f.store.epoch();
@@ -1114,21 +728,52 @@ async fn a_create_only_job_adds_a_row_and_fails_where_one_stands() {
     // tried again, and it lays the first rank.
     let f = Fixture::new();
     let ranks = ranked_workers(2);
-    f.laid(facts(ranks[1].as_ref(), None));
+    f.laid(found::stated(ranks[1].as_ref(), None, None));
     let mut cx = f.registration(WorkerJobAsker::Api, ranks);
     cx.data.registration_mode = WorkerRegistrationMode::CreateOnly;
     f.write()
         .execute(&mut cx)
         .await
         .expect("the first rank laid");
-    assert_eq!(f.store.all_rows().1.len(), 2);
+    assert_eq!(f.objects.all_rows(&f.store).1.len(), 2);
 
     // Two free ranks are added whole.
     let f = Fixture::new();
     let mut cx = f.registration(WorkerJobAsker::Api, ranked_workers(2));
     cx.data.registration_mode = WorkerRegistrationMode::CreateOnly;
     f.write().execute(&mut cx).await.expect("two ranks added");
-    assert_eq!(f.store.all_rows().1.len(), 2);
+    assert_eq!(f.objects.all_rows(&f.store).1.len(), 2);
+}
+
+/// The registration step's write of an add, tried again, reads each rank
+/// that stands as an upsert reads it. So a standing rank that states the
+/// default window's own number is the job's own rank: the write lays the
+/// rank that is left, and the rank that stood keeps its number.
+#[tokio::test]
+async fn an_add_tried_again_reads_a_standing_rank_as_an_upsert_does() {
+    let number = u32::try_from(HealthCheckConfig::default().drain_settle_secs)
+        .expect("the default window in a row's width");
+    let f = Fixture::new();
+    let ranks = ranked_workers(2);
+    let own = found::stated(ranks[1].as_ref(), None, None);
+    assert_eq!(own.drain_settle_secs, None);
+    let standing = WorkerFacts {
+        drain_settle_secs: Some(number),
+        ..own
+    };
+    f.laid(standing.clone());
+    let mut cx = f.registration(WorkerJobAsker::Api, ranks);
+    cx.data.registration_mode = WorkerRegistrationMode::CreateOnly;
+    f.write()
+        .execute(&mut cx)
+        .await
+        .expect("the first rank laid");
+    assert_eq!(f.objects.all_rows(&f.store).1.len(), 2);
+    let kept = f
+        .objects
+        .read_row_under(&standing.key)
+        .expect("the rank that stood");
+    assert_eq!(kept.facts.drain_settle_secs, Some(number));
 }
 
 #[tokio::test]
@@ -1138,7 +783,7 @@ async fn a_replacement_by_id_is_laid_over_the_row_behind_that_worker() {
         .expect("registered");
     let id = f.host.registry.get_id_by_url(URL).expect("the worker's id");
     let revision = f.host.registry.get(&id).expect("the worker").revision();
-    let before = f.store.by_key(URL).expect("the row");
+    let before = f.objects.read_row_under(URL).expect("the row");
     let by_id = |worker_id: &str, expected_revision| WorkerRegistrationMode::ReplaceById {
         worker_id: worker_id.to_owned(),
         expected_revision,
@@ -1184,7 +829,7 @@ async fn a_replacement_by_id_is_laid_over_the_row_behind_that_worker() {
         assert!(error.to_string().contains(said), "{error}");
         assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     }
-    assert_eq!(f.store.by_key(URL).as_ref(), Some(&before));
+    assert_eq!(f.objects.read_row_under(URL).as_ref(), Some(&before));
 
     // The worker of that id at that revision: its row takes the new
     // labels in place, and the worker keeps its id in the registry.
@@ -1194,7 +839,7 @@ async fn a_replacement_by_id_is_laid_over_the_row_behind_that_worker() {
         write.execute(&mut cx).await.expect("replaced"),
         StepResult::Success
     );
-    let row = f.store.by_key(URL).expect("the row");
+    let row = f.objects.read_row_under(URL).expect("the row");
     assert_eq!(row.id, before.id);
     assert_eq!(
         row.facts.labels.get("tier").map(String::as_str),
@@ -1233,7 +878,13 @@ async fn a_replacement_by_id_clears_a_threshold_it_leaves_out_and_the_other_verb
         spec.overload.waiting_requests = waiting;
         Arc::new(<BasicWorkerBuilder>::from_spec(spec).build())
     };
-    let pair = || f.store.by_key(URL).expect("the row").facts.overload;
+    let pair = || {
+        f.objects
+            .read_row_under(URL)
+            .expect("the row")
+            .facts
+            .overload
+    };
     let eight = Overload {
         waiting_requests: Some(8),
         ..Overload::default()
@@ -1290,6 +941,96 @@ async fn a_replacement_by_id_clears_a_threshold_it_leaves_out_and_the_other_verb
     assert_eq!(pair().waiting_requests, Some(3));
 }
 
+/// A row may state the drain window at the default's own number, as a
+/// control call's registration does, and a built worker that waits the
+/// default states no window of its own. An upsert and an update in place
+/// keep the row's number. A replacement by id reads with no word of the
+/// row: the row states the window the replacement's worker waits, as wide
+/// as a row holds, or none at the default, whatever stood.
+#[tokio::test]
+async fn a_replacement_by_id_clears_a_window_at_the_default_and_the_other_verbs_keep_it() {
+    let f = Fixture::new();
+    let default = HealthCheckConfig::default().drain_settle_secs;
+    let number = u32::try_from(default).expect("the default window in a row's width");
+    let waiting = |window: u64| -> Arc<dyn Worker> {
+        let spec = WorkerSpec {
+            models: vec![ModelCard::new("model")].into(),
+            ..WorkerSpec::new(URL.to_owned())
+        };
+        let checks = HealthCheckConfig {
+            drain_settle_secs: window,
+            ..HealthCheckConfig::default()
+        };
+        let built = <BasicWorkerBuilder>::from_spec(spec).health_config(checks);
+        Arc::new(built.build())
+    };
+    let row = || f.objects.read_row_under(URL).expect("the row").facts;
+    let standing = || {
+        let id = f.host.registry.get_id_by_url(URL).expect("the worker's id");
+        let live = f.host.registry.get(&id).expect("the worker");
+        (id, live)
+    };
+    let write = f.write();
+
+    // The row states the default's own number.
+    f.laid(WorkerFacts {
+        drain_settle_secs: Some(number),
+        ..facts(waiting(default).as_ref(), None)
+    });
+    assert_eq!(row().drain_settle_secs, Some(number));
+
+    // An upsert of a worker that waits the default keeps the row's.
+    let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default)]);
+    cx.data.registration_mode = WorkerRegistrationMode::Upsert;
+    write.execute(&mut cx).await.expect("upserted");
+    assert_eq!(row().drain_settle_secs, Some(number));
+
+    // So does an update in place.
+    let (id, live) = standing();
+    let seen = f.objects.standing_of(&id, &live).expect("its row");
+    let over = Some(Over::Updated(&live));
+    f.door
+        .found_built(
+            &Registrant::Control,
+            Precondition::AtRevision(seen),
+            &waiting(default),
+            over,
+        )
+        .expect("updated");
+    assert_eq!(row().drain_settle_secs, Some(number));
+
+    // A replacement by id that waits another window states it over the
+    // row's number.
+    let (id, live) = standing();
+    let by_id = |live: &Arc<dyn Worker>| WorkerRegistrationMode::ReplaceById {
+        worker_id: id.as_str().to_owned(),
+        expected_revision: live.revision(),
+    };
+    let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default + 40)]);
+    cx.data.registration_mode = by_id(&live);
+    write.execute(&mut cx).await.expect("replaced");
+    assert_eq!(row().drain_settle_secs, Some(number + 40));
+
+    // One that waits the default states no window, whatever stood.
+    f.laid(WorkerFacts {
+        drain_settle_secs: Some(number),
+        ..row()
+    });
+    assert_eq!(row().drain_settle_secs, Some(number));
+    let (_, live) = standing();
+    let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default)]);
+    cx.data.registration_mode = by_id(&live);
+    write.execute(&mut cx).await.expect("replaced again");
+    assert_eq!(row().drain_settle_secs, None);
+
+    // Over a row that states none, one that waits another window sets it.
+    let (_, live) = standing();
+    let mut cx = f.registration(WorkerJobAsker::Api, vec![waiting(default + 40)]);
+    cx.data.registration_mode = by_id(&live);
+    write.execute(&mut cx).await.expect("replaced a third time");
+    assert_eq!(row().drain_settle_secs, Some(number + 40));
+}
+
 /// At a step's second read a worker registered anew under the URL is
 /// told from one that left.
 #[tokio::test]
@@ -1325,7 +1066,7 @@ async fn a_registration_needs_created_workers_and_an_asker_that_registers() {
         .await
         .expect_err("health cannot register");
     assert!(matches!(&error, WorkflowError::StepFailed { step_id, .. }
-            if step_id == &StepId::new("write_workers_at_door")));
+        if step_id == &StepId::new("write_workers_at_door")));
     assert!(!StepExecutor::<Registration>::is_retryable(&write, &error));
     cx.data.actual_workers = None;
     let error = write
@@ -1366,7 +1107,10 @@ async fn a_removal_marks_its_rows_draining_and_takes_them_behind_the_workers_own
         .expect("started");
     time::sleep(Duration::from_secs(29)).await;
     assert_eq!(
-        f.store.by_key(URL).expect("drain is settling").status,
+        f.objects
+            .told_row_under(&f.store, URL)
+            .expect("drain is settling")
+            .status,
         WorkerStatus::Draining
     );
     let timeout = Duration::from_secs(4);
@@ -1384,7 +1128,7 @@ async fn a_removal_marks_its_rows_draining_and_takes_them_behind_the_workers_own
         assert_eq!(workers.len(), 1);
         assert!(Arc::ptr_eq(&workers[0], &live));
     }
-    assert!(f.store.by_key(URL).is_none());
+    assert!(f.objects.read_row_under(URL).is_none());
     assert!(
         f.host.registry.get_by_url(URL).is_none(),
         "gone with its row"
@@ -1397,7 +1141,7 @@ async fn a_removal_leaves_a_worker_its_pins_do_not_name() {
     f.seed(&Registrant::Control, worker(URL, "model").as_ref())
         .expect("registered");
     let live = f.host.registry.get_by_url(URL).expect("the held worker");
-    let row = f.store.by_key(URL);
+    let row = f.objects.read_row_under(URL);
     let mut cx = f.removal(WorkerJobAsker::Api, vec![live]);
     cx.data.config.expected_revisions = Some(HashMap::new());
     assert_eq!(
@@ -1406,7 +1150,7 @@ async fn a_removal_leaves_a_worker_its_pins_do_not_name() {
     );
     assert!(cx.data.drained_workers.is_empty());
     assert!(cx.data.worker_urls.is_empty());
-    assert_eq!(f.store.by_key(URL), row);
+    assert_eq!(f.objects.read_row_under(URL), row);
 }
 
 #[tokio::test]
@@ -1417,7 +1161,7 @@ async fn a_removal_pinned_at_another_revision_of_the_object_leaves_the_row() {
     let id = f.host.registry.get_id_by_url(URL).expect("the object id");
     let live = f.host.registry.get(&id).expect("the held worker");
     let old_pin = Some(live.revision() + 1);
-    let row = f.store.by_key(URL);
+    let row = f.objects.read_row_under(URL);
     let mut cx = f.removal(WorkerJobAsker::Api, vec![live]);
     cx.data.config.expected_revisions = Some([(id.as_str().to_owned(), old_pin)].into());
     assert_eq!(
@@ -1426,7 +1170,7 @@ async fn a_removal_pinned_at_another_revision_of_the_object_leaves_the_row() {
     );
     assert!(cx.data.drained_workers.is_empty());
     assert!(cx.data.worker_urls.is_empty());
-    assert_eq!(f.store.by_key(URL), row);
+    assert_eq!(f.objects.read_row_under(URL), row);
 }
 
 #[tokio::test]
@@ -1589,7 +1333,7 @@ async fn a_removal_the_door_refuses_its_asker_fails_with_the_doors_sentence() {
         f.seed(&maker, worker(URL, "model").as_ref())
             .expect("registered");
         let live = f.host.registry.get_by_url(URL).expect("the held worker");
-        let row = f.store.by_key(URL);
+        let row = f.objects.read_row_under(URL);
         let mut removal = f.removal(asker, vec![live]);
         let drain = f.drain();
         let error = drain.execute(&mut removal).await.expect_err("refused");
@@ -1598,7 +1342,7 @@ async fn a_removal_the_door_refuses_its_asker_fails_with_the_doors_sentence() {
             format!("Step failed: drain_workers_at_door - {said}")
         );
         assert!(!StepExecutor::<Removal>::is_retryable(&drain, &error));
-        assert_eq!(f.store.by_key(URL), row);
+        assert_eq!(f.objects.read_row_under(URL), row);
     }
 
     let f = Fixture::new();
@@ -1639,14 +1383,14 @@ async fn a_worker_registered_again_while_it_drains_is_not_taken() {
         .get_by_url(URL)
         .expect("the replacement at the URL");
     assert!(!Arc::ptr_eq(&replacement, &removal.data.drained_workers[0]));
-    let row = f.store.by_key(URL);
+    let row = f.objects.told_row_under(&f.store, URL);
     assert_eq!(
         f.remove().execute(&mut removal).await.expect("skipped"),
         StepResult::Success
     );
     assert!(removal.data.removed_workers.is_empty());
     assert!(removal.data.worker_urls.is_empty());
-    assert_eq!(f.store.by_key(URL), row);
+    assert_eq!(f.objects.told_row_under(&f.store, URL), row);
     // Other facts, found again: the row is out of the drain as well.
     let status = row.map(|row| row.status);
     assert_ne!(status, Some(WorkerStatus::Draining));
@@ -1691,7 +1435,7 @@ fn the_lines_at_the_door_order_their_steps() {
         assert_eq!(detection.timeout, Some(Duration::from_secs(67)));
         assert!(
             matches!(&detection.retry_policy, Some(policy) if policy.max_attempts == 9
-                && matches!(policy.backoff, BackoffStrategy::Fixed(value) if value == Duration::from_secs(7)))
+            && matches!(policy.backoff, BackoffStrategy::Fixed(value) if value == Duration::from_secs(7)))
         );
         let write = workflow.steps.last().expect("the write step");
         assert_eq!(write.id, StepId::new("write_workers_at_door"));
@@ -1710,7 +1454,7 @@ fn the_lines_at_the_door_order_their_steps() {
         assert_eq!(retry.max_attempts, 3);
         assert!(
             matches!(retry.backoff, BackoffStrategy::Exponential { base, max }
-                if base == Duration::from_secs(1) && max == Duration::from_secs(30))
+            if base == Duration::from_secs(1) && max == Duration::from_secs(30))
         );
     }
 

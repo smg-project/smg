@@ -25,7 +25,8 @@
 //! summary's `conversations` says how many sampled turns went to the worker
 //! of the turn before, by the answers' `x-smg-routed-worker-id` header (a
 //! turn that failed behind its headers counts where they name one), and at
-//! which turn a conversation moved.
+//! which turn a conversation moved. The gateway sends that header only when
+//! started with `--debug-headers`, so start it so for this count.
 //!
 //! Modes (`--mode`): `chat` (chat completions; `--stream` for SSE), `tools`
 //! (a tool-heavy conversation: `--turns` tool-call rounds over `--tools`
@@ -694,8 +695,10 @@ struct Conversations {
     followed: u64,
     /// The followed turns that went to the worker of the turn before.
     returned: u64,
-    /// `returned` over `followed`.
-    return_share: f64,
+    /// `returned` over `followed`; `null` when no turn was followed, as when
+    /// the gateway names no worker (it sends `x-smg-routed-worker-id` only
+    /// under `--debug-headers`): not measured, rather than a share of 0.
+    return_share: Option<f64>,
     /// The turn (2 is a conversation's second) at which conversations left
     /// the worker of the turn before, and how many did.
     moves_by_turn: BTreeMap<usize, u64>,
@@ -1185,9 +1188,17 @@ fn summarize(shared: &Shared, wall: Duration, unfinished: u64) -> Summary {
                 .conversations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if counts.followed == 0 && turns.get() > 1 {
+                eprintln!(
+                    "conversations: no answer named its worker (x-smg-routed-worker-id), so \
+                     the return share is not measured; the gateway sends that header only \
+                     when started with --debug-headers"
+                );
+            }
             Conversations {
                 turns: turns.get(),
-                return_share: counts.returned as f64 / counts.followed.max(1) as f64,
+                return_share: (counts.followed > 0)
+                    .then(|| counts.returned as f64 / counts.followed as f64),
                 ..counts.clone()
             }
         }),
@@ -2005,5 +2016,48 @@ mod tests {
         };
         let summary = run(thinker).await.unwrap();
         assert_eq!((summary.sent, summary.ok, summary.unfinished), (1, 1, 0));
+    }
+
+    /// A gateway that names no worker (one started without
+    /// `--debug-headers`) leaves the conversations' return share unmeasured:
+    /// `null`, not a share of 0.
+    #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the server ends with the test's runtime"
+    )]
+    async fn a_gateway_that_names_no_worker_leaves_the_return_share_unmeasured() {
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|| async { "{}" }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let args = Args::try_parse_from([
+            "stress_load",
+            "--gateway",
+            &gateway,
+            "--closed-loop",
+            "1",
+            "--conversation-turns",
+            "3",
+            "--think-ms",
+            "2",
+            "--warmup",
+            "0",
+            "--duration",
+            "1",
+            "--interim",
+            "0",
+        ])
+        .expect("a conversation is a flag of a closed loop");
+        let summary = run(args).await.unwrap();
+
+        let read = serde_json::to_value(&summary).unwrap();
+        let counts = summary.conversations.expect("the summary counts the turns");
+        assert!(summary.ok > 1, "the turns were answered");
+        assert_eq!((counts.followed, counts.return_share), (0, None));
+        assert!(read["conversations"]["return_share"].is_null(), "{read}");
     }
 }

@@ -12,8 +12,8 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    a_frame_under_the_second_files_watch, file, holder, pairs_of, shed_of, staged, stock_pair_plan,
-    taken_at, ByReports, Checked, FrameBuffers, Part, GATEWAY, OTHER,
+    a_frame_under_the_second_files_watch, file, holder, leaving::inside_removal, pairs_of, shed_of,
+    staged, stock_pair_plan, taken_at, ByReports, Checked, FrameBuffers, Part, GATEWAY, OTHER,
 };
 use crate::{
     document::spec::PolicySpec,
@@ -36,12 +36,12 @@ use crate::{
         proto,
     },
     stages::{lifecycle::Lifecycle, pickers::target_of, registry::StageRegistry},
-    store::{
-        GatewayId, HealthSink, LeaseState, LeasesStore, LookOutcome, MemoryStore, WorkersStore,
-    },
+    store::{GatewayId, LeaseState, LookOutcome, MemoryStore},
     tracking::lease::Side,
     worker_host::{Members, Objects},
 };
+
+mod sessions;
 
 /// [`member_of`] for [`ENCODED`].
 fn member(
@@ -84,8 +84,8 @@ fn decided_on(
     let loads = Arc::new(LoadSnapshot::default());
     let decision = {
         let taken = taken_at(&request, gateway, (now, now), None);
-        let decided =
-            store.deciding(|world| decide_encode(world, objects, &taken, frames, &loads, &own));
+        let decided = store
+            .deciding(|world| decide_encode(store, world, objects, &taken, frames, &loads, &own));
         decided.expect("the engine decides").0
     };
     let (id, placed) = frames.answered(request, &decision);
@@ -166,7 +166,7 @@ fn an_encode_request_is_decided_for_its_pair_and_for_each_items_encoder() {
 /// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2680-2693`
 /// on main cb9aca544), and its push plan refuses a second encoder
 /// (`model_gateway/src/routers/grpc/common/stages/encode.rs:328-333`).
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[test]
 fn a_one_key_with_no_form_crosses_a_link_as_one_placement() {
     use crate::{
@@ -380,7 +380,7 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
     let d = member(&store, &objects, "d0", Role::Decode, PUSHING);
     let e = member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     let leased = |n: u8, later: bool| {
         let mut frame = encode_frame(n, 1);
@@ -391,7 +391,8 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
         let (decision, filed) = {
             let taken = taken_at(&request, GATEWAY, (now, now), None);
             store.deciding(|world| {
-                let decided = decide_encode(world, &objects, &taken, &mut frames, &loads, &own);
+                let decided =
+                    decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own);
                 let (decision, booked) = decided.expect("the engine decides");
                 let filed = issue_pair(&store, world, &taken, 1, &decision, booked);
                 (decision, filed.expect("the store's own term"))
@@ -405,7 +406,7 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     // What the leases on file book on each worker, as its object counts it.
     let booked = || {
         [p, d, e].map(|id| {
-            let row = WorkersStore::get(&*store, id).expect("the row");
+            let row = objects.read_row(id).expect("the row");
             let object = objects.registry().get_by_url(&row.facts.key);
             object.expect("its object").load()
         })
@@ -420,7 +421,7 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
 
     let (prefill, decode) = leased(2, true);
     assert_eq!(decode, None, "the decode comes later");
-    let sides = LeasesStore::sides(&*store, GATEWAY, prefill.id).expect("on file");
+    let sides = MemoryStore::sides(&store, GATEWAY, prefill.id).expect("on file");
     let chosen = sides.decode.map(|side| (side.state, side.target));
     assert_eq!(chosen, Some((LeaseState::Chosen, d)));
     assert_eq!(booked(), [2, 1, 0], "a chosen side books nothing");
@@ -456,11 +457,11 @@ fn a_frame_with_items_under_a_plan_with_no_encode_side_is_declined_by_its_bindin
 
 /// A picker that leaves the placement to an assignment runs on the pair's
 /// two sides of the encode plan, where the binding names no sessions rule.
-/// It does so in a controller whose catalog holds no stage that needs the
-/// lifecycle's calls. Each side then takes the worker that holds the fewest
-/// requests, by the leases on file, and an item goes to its encoder beside
-/// the pair. A sessions rule under that plan stays refused in such a build,
-/// by the document's check.
+/// It does so in a controller, whose catalog says its leases are on file.
+/// Each side then takes the worker that holds the fewest requests, by those
+/// leases, and an item goes to its encoder beside the pair. A sessions rule
+/// that tells its stages runs under that plan in such a build too, each
+/// side by its own session.
 ///
 /// The gateway's manual policy always keeps its table, so it has no twin of
 /// a binding with no rule. Its nearest answer is for a request that states
@@ -470,7 +471,7 @@ fn a_frame_with_items_under_a_plan_with_no_encode_side_is_declined_by_its_bindin
 /// mode's default, it is a random one.
 #[test]
 fn a_picker_by_assignment_places_an_encode_requests_pair_under_no_rule() {
-    let catalog = StageRegistry::builtin().without_lifecycle();
+    let catalog = StageRegistry::builtin();
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let plan = encode_plan_in(&catalog, 1, ["random", "manual", "manual"]);
@@ -481,7 +482,7 @@ fn a_picker_by_assignment_places_an_encode_requests_pair_under_no_rule() {
     let prefills = members(Role::Prefill, ["p0", "p1", "p2"]);
     let decodes = members(Role::Decode, ["d0", "d1", "d2"]);
     let e = member(&store, &objects, "e0", Role::Encode, PUSHING);
-    LeasesStore::set_term(&*store, 1);
+    MemoryStore::set_term(&store, 1);
     let now = Instant::now();
     // The second prefill and the third decode hold no lease.
     let held = [prefills[0], prefills[0], prefills[2]];
@@ -628,7 +629,7 @@ fn an_encode_request_any_of_whose_sides_may_refuse_by_reports_applies_what_waits
         let p = member(&store, &objects, "p0", Role::Prefill, PUSHING);
         member(&store, &objects, "d0", Role::Decode, PUSHING);
         member(&store, &objects, "e0", Role::Encode, PUSHING);
-        LeasesStore::set_term(&*store, 1);
+        MemoryStore::set_term(&store, 1);
         let mut watch = a_frame_under_the_second_files_watch(&store, p);
         // The first file's decision, its place lent.
         let _acting = DecisionSlot::new(0).enter();
@@ -638,8 +639,9 @@ fn an_encode_request_any_of_whose_sides_may_refuse_by_reports_applies_what_waits
         let taken = taken_at(&request, GATEWAY, (now, now), Some(&place));
         let (mut frames, own) = (FrameBuffers::default(), Part::default());
         let loads = Arc::new(LoadSnapshot::default());
-        let decided = store
-            .deciding(|world| decide_encode(world, &objects, &taken, &mut frames, &loads, &own));
+        let decided = store.deciding(|world| {
+            decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own)
+        });
         let (decision, _) = decided.expect("the engine decides");
         assert!(
             matches!(decision, Decision::Pick(_)),
@@ -675,7 +677,7 @@ fn the_encoders_a_gateways_wires_take_are_counted_for_a_request_with_a_key() {
         let decision = {
             let taken = taken_at(&request, GATEWAY, (now, now), None);
             let decided = store.deciding(|world| {
-                decide_encode(world, &objects, &taken, &mut frames, &loads, &own)
+                decide_encode(&store, world, &objects, &taken, &mut frames, &loads, &own)
             });
             decided.expect("the engine decides").0
         };
@@ -764,4 +766,142 @@ fn an_encode_request_is_decided_over_rows_that_state_demand_facts_as_over_rows_t
         "a pair, a key an item"
     );
     assert_eq!((pairs, encoders), answers(DemandFacts::default()));
+}
+
+/// An encode request's frame that states a hard demand is held to it a
+/// list at a time, as the engine's entry holds it in a host's own process.
+/// Two workers stand in each role, one on the runtime 7 and one on the
+/// runtime 8. A frame that stays on a runtime is answered the pair and the
+/// encoder on it.
+///
+/// A frame's references and its vision are its encoders' to meet. No
+/// encoder here processes media by reference or takes images, so a frame
+/// that demands either is shed under the encode pass's own word for it.
+/// The way a constraint was decided is the decode's alone: a way no decode
+/// states sheds the frame under `decoding`.
+///
+/// A frame that states the later decode is declined where its demand names
+/// its media: its decode call states no items, and would hold the decode
+/// to the whole demand. One that stays on a runtime is picked.
+///
+/// The one call:
+/// `an_encode_request_that_states_a_demand_is_held_to_it_a_list_at_a_time`
+/// and
+/// `a_list_the_demand_leaves_nobody_sheds_an_encode_request_under_that_demands_stage`
+/// of `engine/in_process/encode/tests/mod.rs`.
+#[test]
+fn an_encode_requests_frame_that_states_a_demand_is_held_to_it_a_list_at_a_time() {
+    use super::{demanding, together};
+
+    let store = encode_store();
+    let objects = holder(&store);
+    let on = |name: &str, role, runtime| {
+        let stated = DemandFacts {
+            runtime,
+            ..DemandFacts::default()
+        };
+        member_stating(&store, &objects, ENCODED, (name, role), PUSHING, stated)
+    };
+    let (prefill, decode, encode) = (Role::Prefill, Role::Decode, Role::Encode);
+    let seven = [
+        on("p0", prefill, 7),
+        on("d0", decode, 7),
+        on("e0", encode, 7),
+    ];
+    let eight = [
+        on("p1", prefill, 8),
+        on("d1", decode, 8),
+        on("e1", encode, 8),
+    ];
+    let now = Instant::now();
+    // The pairs and the encoders sixteen frames are answered, or the one
+    // shed each of them was. Each pick names its one item's encoder.
+    let answered = |demands: proto::Demands| {
+        let picks = together((1..=16).map(|n| {
+            let frame = demanding(encode_frame(n, 1), demands);
+            let (answer, placed) = served_encode(&store, &objects, frame, GATEWAY, now);
+            match answer.pick() {
+                Some(_) => Ok((pairs_of(&answer), encoders_of(placed.as_ref()))),
+                None => Err(shed_of(&answer)),
+            }
+        }))?;
+        let mut named = (BTreeSet::new(), BTreeSet::new());
+        for (pairs, encoders) in picks {
+            assert_eq!(encoders.len(), 1, "an item, an encoder");
+            named.0.extend(pairs);
+            named.1.extend(encoders);
+        }
+        Ok(named)
+    };
+    let none = proto::Demands::default();
+    for (runtime, [p, d, e]) in [(7, seven), (8, eight)] {
+        let stays = proto::Demands { runtime, ..none };
+        let held = (BTreeSet::from([(p, d)]), BTreeSet::from([e]));
+        assert_eq!(answered(stays), Ok(held), "the runtime {runtime}");
+    }
+    let (pairs, encoders) = answered(none).expect("a frame that states no demand is picked");
+    assert!(!pairs.is_empty() && !encoders.is_empty());
+
+    let references = proto::Demands {
+        references: proto::demands::References::Any.into(),
+        ..none
+    };
+    let media = Some((ShedReason::NoEndpoints, "encode-media"));
+    assert_eq!(answered(references), Err(media), "no encoder's to meet");
+    let vision = proto::Demands {
+        vision: true,
+        ..none
+    };
+    let images = Some((ShedReason::NoEndpoints, "encode-vision"));
+    assert_eq!(answered(vision), Err(images), "no encoder takes images");
+    let decided = proto::Demands {
+        decoding: 5,
+        ..none
+    };
+    let way = Some((ShedReason::NoEndpoints, "decoding"));
+    assert_eq!(answered(decided), Err(way), "no decode states the way");
+
+    let later = |demands| {
+        let mut frame = demanding(encode_frame(17, 1), demands);
+        frame.decode_later = true;
+        served_encode(&store, &objects, frame, GATEWAY, now).0
+    };
+    let declined = Some((ShedReason::PolicyDeclined, "decode-later"));
+    assert_eq!(shed_of(&later(references)), declined, "the encoders' part");
+    assert_eq!(shed_of(&later(vision)), declined, "vision: the encoders'");
+    // A runtime is no part of the media: its later decode is not declined,
+    // and the pair on it is picked.
+    let stays = proto::Demands { runtime: 7, ..none };
+    let [p, d, _] = seven;
+    assert_eq!(pairs_of(&later(stays)), [(p, d)], "the pair on runtime 7");
+}
+
+/// An encode request's decision inside the removal of an encoder places no
+/// item on that encoder. An encoder gets no lease, so no issuer tests it:
+/// the hold at the encoders' taking alone keeps it back. Ahead of the
+/// removal the items go to either encoder.
+#[test]
+fn an_encode_decision_inside_a_removal_places_no_item_on_the_leaving_encoder() {
+    use std::rc::Rc;
+
+    use crate::worker_host::tests::JournaledReplica;
+
+    let replica = Rc::new(JournaledReplica::new());
+    let (store, objects) = (&replica.store, &replica.objects);
+    store.apply(encode_plan()).expect("above the unbound start");
+    member(store, objects, "p0", Role::Prefill, PUSHING);
+    member(store, objects, "d0", Role::Decode, PUSHING);
+    let stays = member(store, objects, "e0", Role::Encode, PUSHING);
+    let leaves = member(store, objects, "e1", Role::Encode, PUSHING);
+    let now = Instant::now();
+    // The encoders the items of eight requests are placed on.
+    let asked = move |store: &MemoryStore, objects: &Objects<Members>| {
+        let placed = |n| served_encode(store, objects, encode_frame(n, 2), GATEWAY, now).1;
+        let encoders = (1..=8).flat_map(|n| encoders_of(placed(n).as_ref()));
+        encoders.collect::<BTreeSet<_>>()
+    };
+    let either = BTreeSet::from([stays, leaves]);
+    assert_eq!(asked(store, objects), either, "ahead of the removal");
+    let inside = inside_removal(&replica, leaves, asked);
+    assert_eq!(inside, BTreeSet::from([stays]), "the leaving encoder");
 }

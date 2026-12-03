@@ -2,9 +2,10 @@
 //! until the stage says its word of the pick.
 //!
 //! The `prefix-affinity` stage of the `cache_aware` policy keeps it and takes
-//! it through the calls of this file, and nothing else reads or writes it.
-//! No entry of the engine asks the stage's word now, so the slot is written
-//! and not read outside the stage's own cases.
+//! it through the calls of this file, and no other product code reads or
+//! writes it. A pass reads which stage holds the slot before it writes. No
+//! entry of the engine asks the stage's word now, so the numbers that a pass
+//! keeps are read back in cases alone.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -33,9 +34,9 @@ impl PrefixStageId {
 /// that runs on one thread from its priced pass to its end, which holds
 /// while the engine's decision never waits.
 ///
-/// The slot and this type are private to the file. A stage reaches the slot
-/// by three calls ([`keep_prefix_pass`], [`withdraw_prefix_pass`],
-/// [`take_prefix_pass`]). A
+/// The slot and this type are private to the module: beside this file, its
+/// cases alone name them. A stage reaches the slot by three calls
+/// ([`keep_prefix_pass`], [`withdraw_prefix_pass`], [`take_prefix_pass`]). A
 /// pass keeps its numbers only where it prices the held prefix, and one that
 /// orders nothing under the fleet's KV gate withdraws them, so what the slot
 /// holds is of the stage's last pass.
@@ -64,13 +65,6 @@ impl PrefixPass {
 
 thread_local! {
     static LAST_PASS: std::cell::Cell<PrefixPass> = const { std::cell::Cell::new(PrefixPass::NONE) };
-}
-
-/// Forgets what a pass on this thread measured: a case's way to a slot no
-/// earlier case wrote.
-#[cfg(test)]
-pub(crate) fn forget_prefix_pass() {
-    LAST_PASS.set(PrefixPass::NONE);
 }
 
 /// Keeps what a pass of `stage` measured: the deepest match of its rows, in
@@ -110,4 +104,4 @@ pub(crate) fn take_prefix_pass(stage: PrefixStageId) -> Option<(u32, f32)> {
 
 #[cfg(test)]
 #[path = "../../tests/unit/engine/prefix_pass/tests.rs"]
-mod tests;
+pub(crate) mod tests;

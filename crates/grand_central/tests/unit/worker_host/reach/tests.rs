@@ -12,7 +12,7 @@ use smg_worker::{
 use super::{ListReach, Reach};
 use crate::{
     engine::{view::WireModes, Role},
-    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts, WorkersStore as _},
+    store::{GatewayId, MemoryStore, Reachability, Registrant, WorkerFacts},
     worker_host::{remainder::RowRemainder, Members, Objects},
 };
 
@@ -79,7 +79,7 @@ impl Replica {
 
     /// Remove the row at `url` through the holder.
     fn remove(&self, url: &str) {
-        let row = self.store.by_key(url).expect("a row");
+        let row = self.objects.read_row_under(url).expect("a row");
         let removed = self.objects.remove(&self.store, row.id, row.revision);
         assert!(removed.is_some());
     }
@@ -115,7 +115,7 @@ fn a_workers_reach_is_what_its_row_states() {
     let replica = Replica::new();
     let both = HTTP.union(GRPC);
     replica.write(SINGLE_0, Role::Single, local(7, both));
-    let row = replica.store.by_key(SINGLE_0).expect("a row");
+    let row = replica.objects.read_row_under(SINGLE_0).expect("a row");
     assert_eq!(Reach::of(&RowRemainder::of(&row)), local(7, both));
 }
 
@@ -249,14 +249,14 @@ fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
 fn a_built_holders_next_generation_states_a_reach_that_moved() {
     let replica = Replica::new();
     replica.write(SINGLE_0, Role::Single, local(3, HTTP));
-    let row = replica.store.by_key(SINGLE_0).expect("a row").id;
+    let row = replica.objects.read_row_under(SINGLE_0).expect("a row").id;
     let before = replica.generation();
     let stood = [(SINGLE_0, local(3, HTTP))];
     assert_eq!(replica.lent(&before, Role::Single), stood);
 
     // The same life, dialed by another gateway alone from here on.
     replica.write(SINGLE_0, Role::Single, local(9, HTTP));
-    let moved = replica.store.by_key(SINGLE_0).expect("a row");
+    let moved = replica.objects.read_row_under(SINGLE_0).expect("a row");
     assert_eq!(moved.id, row, "the row moves in place");
     let after = replica.generation();
     assert!(!Arc::ptr_eq(&before, &after), "another generation");

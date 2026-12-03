@@ -21,21 +21,23 @@ use std::{
 
 use bytes::Bytes;
 use engine_servicer::{
-    sglang::encoder::{EncoderMediaItem, EncoderModality, EncoderServer},
+    sglang::encoder::{
+        EncoderConfig, EncoderMediaItem, EncoderMemory, EncoderModality, EncoderServer,
+    },
     BoxFuture, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
     EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, MediaError,
-    MediaFeatures, MediaProcessor, MediaRequest, ProcessedMedia, ServicerConfig, ServicerError,
-    SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo, SglangServicerConfig,
-    SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig, TokenSpeedServicerServer,
-    TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer, VllmModelInfo, VllmServicerConfig,
-    VllmServicerServer, ALL_MODALITIES, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC,
-    DEFAULT_ENGINE_SILENCE_TIMEOUT, DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT,
-    PIXEL_MODALITIES,
+    MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, ProcessedMedia, ServicerConfig,
+    ServicerError, SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo,
+    SglangServicerConfig, SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig,
+    TokenSpeedServicerServer, TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer,
+    VllmModelInfo, VllmServicerConfig, VllmServicerServer, ALL_MODALITIES,
+    DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
+    DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT, PIXEL_MODALITIES,
 };
 use llm_multimodal::{jpeg_turbo::TurboJpegPolicy, MediaErrorCode, Modality};
 use prost::Message;
 use pyo3::{
-    exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
+    exceptions::{PyMemoryError, PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
     types::{PyBytes, PyDict},
 };
@@ -147,6 +149,12 @@ struct PythonMediaProcessor {
 }
 
 impl PythonMediaProcessor {
+    /// The bridge hands over a reference's modality and URL alone, and the
+    /// engine's own processors behind it (`inprocess`, `redis`) take no
+    /// per-item hints: a worker running them never advertises
+    /// `mm_item_hints`.
+    const APPLIES_ITEM_HINTS: bool = false;
+
     fn new(bridge: &Bound<'_, PyAny>) -> PyResult<Self> {
         Ok(Self {
             name: bridge.getattr("name")?.extract()?,
@@ -195,6 +203,10 @@ impl MediaProcessor for PythonMediaProcessor {
     /// item over under the same modality name.
     fn modalities(&self) -> &'static [&'static str] {
         ALL_MODALITIES
+    }
+
+    fn applies_item_hints(&self) -> bool {
+        Self::APPLIES_ITEM_HINTS
     }
 
     fn probe(&self) -> BoxFuture<bool> {
@@ -486,6 +498,12 @@ struct SmgMediaProcessor {
     max_inflight: usize,
 }
 
+impl SmgMediaProcessor {
+    /// The pipeline applies a reference's long-side cap and sampling rate as
+    /// the Router's does ([`smg_worker_media_items`] hands them over).
+    const APPLIES_ITEM_HINTS: bool = true;
+}
+
 impl MediaProcessor for SmgMediaProcessor {
     fn name(&self) -> &str {
         "smg"
@@ -509,6 +527,10 @@ impl MediaProcessor for SmgMediaProcessor {
         PIXEL_MODALITIES
     }
 
+    fn applies_item_hints(&self) -> bool {
+        Self::APPLIES_ITEM_HINTS
+    }
+
     fn probe(&self) -> BoxFuture<bool> {
         // In-process and stateless between requests: serving whenever up.
         Box::pin(async { true })
@@ -517,23 +539,7 @@ impl MediaProcessor for SmgMediaProcessor {
     fn process(&self, request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
         let pipeline = Arc::clone(&self.pipeline);
         Box::pin(async move {
-            let items = request
-                .items
-                .into_iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    let modality = match item.modality.as_str() {
-                        "image" => Modality::Image,
-                        "video" => Modality::Video,
-                        other => {
-                            return Err(MediaError::Invalid(format!(
-                                "media_refs[{index}]: unsupported modality {other}"
-                            )))
-                        }
-                    };
-                    Ok(WorkerMediaItem::new(modality, item.url))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let items = smg_worker_media_items(request.items)?;
             let output = pipeline
                 .process(request.prompt_token_ids, items, request.want_identity)
                 .await
@@ -548,7 +554,8 @@ impl MediaProcessor for SmgMediaProcessor {
                         code: code.as_str(),
                         message,
                     },
-                    WorkerMediaError::Internal(message) => MediaError::Internal(message),
+                    WorkerMediaError::ResourceExhausted(message)
+                    | WorkerMediaError::Internal(message) => MediaError::Internal(message),
                 })?;
             Ok(ProcessedMedia {
                 prompt_token_ids: output.prompt_token_ids,
@@ -559,11 +566,36 @@ impl MediaProcessor for SmgMediaProcessor {
     }
 }
 
+/// A request's references as smg's pipeline takes them: image and video
+/// items, each with the per-item hints it carried.
+fn smg_worker_media_items(items: Vec<MediaRefItem>) -> Result<Vec<WorkerMediaItem>, MediaError> {
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let modality = match item.modality.as_str() {
+                "image" => Modality::Image,
+                "video" => Modality::Video,
+                other => {
+                    return Err(MediaError::Invalid(format!(
+                        "media_refs[{index}]: unsupported modality {other}"
+                    )))
+                }
+            };
+            Ok(WorkerMediaItem {
+                hints: item.hints,
+                ..WorkerMediaItem::new(modality, item.url)
+            })
+        })
+        .collect()
+}
+
 /// Convert a worker-side media pipeline error into a typed tonic status.
 fn worker_media_error_to_status(error: WorkerMediaError) -> tonic::Status {
     match error {
         WorkerMediaError::Invalid(message) => tonic::Status::invalid_argument(message),
         WorkerMediaError::Internal(message) => tonic::Status::internal(message),
+        WorkerMediaError::ResourceExhausted(message) => tonic::Status::resource_exhausted(message),
         WorkerMediaError::Media {
             fault,
             code,
@@ -705,7 +737,8 @@ fn native_media_options(
     // reported them; the pipeline refuses the entries that reach the family
     // (every rule the default loader reads for a family on that loader, the
     // flag rules for a family whose loader the engine registers for its
-    // processor class, none for a sampler that never followed a loader).
+    // processor class, none for a sampler that never followed a loader) and
+    // takes a `video.fps` entry as the rate of the interval walk.
     let video_frame_budget = count("video_frame_budget")?;
     // The engine's encoder budget, the most feature tokens one item may
     // carry; absent when the launcher could not tell, which leaves an item's
@@ -2064,12 +2097,17 @@ fn encoder_items_to_worker_items(
         .map(|item| {
             let detail = parse_image_detail(item.detail.as_deref())?;
             Ok(WorkerMediaItem {
-                modality: target_modality,
-                url: item.url,
                 detail,
+                ..WorkerMediaItem::new(target_modality, item.url)
             })
         })
         .collect()
+}
+
+/// Keeps a native CPU buffer charged until its Python owners drop the reservation.
+#[pyclass(name = "EncoderCpuMemory")]
+struct PyEncoderMemory {
+    _memory: Arc<EncoderMemory>,
 }
 
 /// Native encoder control shares the existing servicer runtime and Rust media pipeline.
@@ -2089,8 +2127,12 @@ impl PyManagedEncoderServer {
         tokenizer_dir: String,
         max_artifact_bytes: usize,
     ) -> PyResult<Self> {
-        use engine_servicer::sglang::encoder::{EncoderArtifact, EncoderProcessor};
+        use engine_servicer::sglang::encoder::{
+            EncoderArtifact, EncoderPayload, EncoderProcessor, NativeBatchMeta, ShmGuard,
+        };
         let native = native_media_options(&options, "managed-encoder")?;
+        let mut config: EncoderConfig = serde_json::from_str(&config_json)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         if max_artifact_bytes == 0
             || native.max_inflight == 0
             || native.max_inflight > tokio::sync::Semaphore::MAX_PERMITS
@@ -2116,39 +2158,82 @@ impl PyManagedEncoderServer {
                     .map_err(|error| PyValueError::new_err(format!("{error:#}")))?,
             );
             drop(runtime);
+            if let Some(bytes) = &mut config.max_cpu_work_bytes {
+                *bytes = bytes
+                    .checked_sub(pipeline.host_cache_capacity_bytes())
+                    .filter(|&available| available > 0)
+                    .ok_or_else(|| {
+                        PyValueError::new_err(
+                            "managed E CPU budget cannot fit its host caches and work",
+                        )
+                    })?;
+            }
+            let tp_size = config.capabilities.tp_size as usize;
             let process: EncoderProcessor = Arc::new(
-                move |modality: EncoderModality, encoder_items: Vec<EncoderMediaItem>| {
+                move |modality: EncoderModality,
+                      encoder_items: Vec<EncoderMediaItem>,
+                      memory: Arc<EncoderMemory>| {
                     let pipeline = pipeline.clone();
                     Box::pin(async move {
                         let items = encoder_items_to_worker_items(modality, encoder_items)?;
-                        let (_, inputs, extras) = pipeline
-                            .process_sglang_encoder_items(items)
+                        let preproc_memory = memory.clone();
+                        let (compact, live_bytes) = pipeline
+                            .process_sglang_encoder_compact(
+                                items,
+                                max_artifact_bytes,
+                                tp_size,
+                                move |bytes| {
+                                    preproc_memory
+                                        .reserve(bytes)
+                                        .map_err(|status| status.message().to_owned())
+                                },
+                            )
                             .await
                             .map_err(worker_media_error_to_status)?;
-                        let embedding_tokens = std::iter::once(&inputs)
-                            .chain(extras.iter())
-                            .flat_map(|batch| batch.mm_placeholders.iter())
-                            .map(|item| u64::from(item.length))
-                            .sum();
-                        let artifact = smg_grpc_client::sglang_proto::GenerateRequest {
-                            mm_inputs: Some(Box::new(inputs)),
-                            extra_mm_inputs: extras,
-                            ..Default::default()
+                        memory.reserve_handoff(live_bytes)?;
+                        let (shm_name, shm_nbytes, shm_guard) = match compact.shm_guard {
+                            Some(guard) => {
+                                let (name, path, nbytes) = guard.into_parts();
+                                (Some(name), nbytes, Some(ShmGuard::new(path)))
+                            }
+                            None => (None, 0, None),
                         };
-                        let encoded_len = artifact.encoded_len();
-                        if encoded_len > max_artifact_bytes {
-                            return Err(tonic::Status::invalid_argument(format!(
-                                "managed CPU artifact exceeds byte budget ({encoded_len} > {max_artifact_bytes} bytes)"
-                            )));
-                        }
+                        let batches = compact
+                            .batches
+                            .into_iter()
+                            .map(|batch| {
+                                let (second_per_grid_ts, second_per_grid_shape) =
+                                    match batch.second_per_grid_ts {
+                                        Some((data, shape)) => (Some(data), shape),
+                                        None => (None, Vec::new()),
+                                    };
+                                NativeBatchMeta {
+                                    pixel_dtype: batch.pixel_dtype,
+                                    pixel_shape: batch.pixel_shape,
+                                    pixel_offset: batch.pixel_offset,
+                                    pixel_nbytes: batch.pixel_nbytes,
+                                    grid_thw: batch.grid_thw,
+                                    placeholder_lengths: batch.placeholder_lengths,
+                                    second_per_grid_ts,
+                                    second_per_grid_shape,
+                                    item_hashes: batch.item_hashes,
+                                }
+                            })
+                            .collect();
                         Ok(EncoderArtifact {
-                            bytes: artifact.encode_to_vec().into(),
-                            embedding_tokens,
+                            payload: EncoderPayload::Compact {
+                                batches,
+                                shm_name,
+                                shm_nbytes,
+                                shm_guard,
+                                inline_pixels: compact.inline_pixels,
+                            },
+                            embedding_tokens: compact.embedding_tokens,
                         })
                     })
                 },
             );
-            EncoderServer::start(&config_json, process)
+            EncoderServer::start(config, process)
                 .map(|server| Self { server })
                 .map_err(to_py_err)
         })
@@ -2158,6 +2243,14 @@ impl PyManagedEncoderServer {
     fn drain(&self) {
         self.server.drain();
     }
+    /// Charge native host bytes against the same work budget as Rust preprocessing.
+    fn reserve_cpu_bytes(&self, bytes: usize) -> PyResult<PyEncoderMemory> {
+        self.server
+            .reserve_cpu_bytes(bytes)
+            .map(|memory| PyEncoderMemory { _memory: memory })
+            .map_err(|status| PyMemoryError::new_err(status.message().to_owned()))
+    }
+
     /// Count encoder owners that still lack a native release receipt.
     fn active(&self) -> usize {
         self.server.active()
@@ -2175,6 +2268,67 @@ impl PyManagedEncoderServer {
         let duration = Duration::try_from_secs_f64(timeout)
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         py.detach(|| self.server.stop(duration).map_err(to_py_err))
+    }
+}
+
+#[cfg(test)]
+mod media_processor_tests {
+    use smg_grpc_client::MediaItemHints;
+
+    use super::*;
+
+    /// Only smg's own pipeline applies per-item hints: the bridge to the
+    /// engine's processors (`inprocess`, `redis`) says it does not, so a
+    /// worker running them never advertises `mm_item_hints` and refuses a
+    /// hinted reference.
+    #[test]
+    fn only_the_smg_processor_applies_item_hints() {
+        const {
+            assert!(SmgMediaProcessor::APPLIES_ITEM_HINTS);
+            assert!(!PythonMediaProcessor::APPLIES_ITEM_HINTS);
+        }
+    }
+
+    /// smg's pipeline gets each reference with the per-item hints it
+    /// carried, and a plain one with none.
+    #[test]
+    fn the_smg_processor_hands_each_items_hints_to_the_pipeline() {
+        let item = |modality: &str, max_long_side_pixel, fps| MediaRefItem {
+            modality: modality.to_string(),
+            url: format!("https://example.test/{modality}"),
+            hints: MediaItemHints {
+                max_long_side_pixel,
+                fps,
+            },
+        };
+        let items = smg_worker_media_items(vec![
+            item("image", Some(504), None),
+            item("video", Some(1008), Some(2.0)),
+            item("image", None, None),
+        ])
+        .unwrap();
+        let hints: Vec<_> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.modality,
+                    item.hints.max_long_side_pixel,
+                    item.hints.fps,
+                )
+            })
+            .collect();
+        assert_eq!(
+            hints,
+            [
+                (Modality::Image, Some(504), None),
+                (Modality::Video, Some(1008), Some(2.0)),
+                (Modality::Image, None, None),
+            ]
+        );
+        assert!(matches!(
+            smg_worker_media_items(vec![item("audio", None, None)]),
+            Err(MediaError::Invalid(message)) if message.contains("unsupported modality audio")
+        ));
     }
 }
 

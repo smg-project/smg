@@ -7,9 +7,10 @@
 //!
 //! One module a subject holds the cases, each a file under
 //! `controller_cases/`: `listeners.rs`, `sessions.rs`, `decisions.rs`,
-//! `readiness.rs`, `loads.rs` and `measurement.rs`. This file holds what
-//! two of them read: a listener and a start's configuration, the health
-//! calls, a call that states a name, and a worker made ready.
+//! `outcomes.rs`, `readiness.rs`, `loads.rs` and `measurement.rs`. This
+//! file holds what two of them read: a listener and a start's
+//! configuration, the health calls, a call that states a name, and a
+//! worker made ready.
 
 #[expect(
     dead_code,
@@ -25,8 +26,8 @@ use std::{net::SocketAddr, time::Duration};
 use net::loopback;
 use smg_grand_central::{
     engine::WorkerId,
-    service::controller::{Config, ElectionConfig, Listener, Scope},
-    store::{MemoryStore, Registrant, WorkerFacts, WorkersStore},
+    service::controller::{Config, Listener, Scope},
+    store::{MemoryStore, Registrant, WorkerFacts},
     worker_host::{Members, Objects},
 };
 use tonic::{metadata::AsciiMetadataValue, transport::Channel, Request};
@@ -42,39 +43,33 @@ mod listeners;
 mod loads;
 #[path = "controller_cases/measurement.rs"]
 mod measurement;
+#[path = "controller_cases/outcomes.rs"]
+mod outcomes;
 #[path = "controller_cases/readiness.rs"]
 mod readiness;
 #[path = "controller_cases/sessions.rs"]
 mod sessions;
 
 fn listener(name: &str, scopes: &[Scope]) -> Listener {
-    Listener {
-        name: name.to_owned(),
-        addr: loopback(),
-        scopes: scopes.to_vec(),
-        tls: None,
-    }
+    Listener::of(name.to_owned(), loopback(), scopes.to_vec(), None)
 }
 
 /// The binary's default shape on ephemeral loopback ports, with short
 /// shutdown bounds.
 fn config() -> Config {
-    Config {
-        controller_id: "test-controller".to_owned(),
-        listeners: vec![
+    let mut config = Config::of(
+        "test-controller".to_owned(),
+        vec![
             listener("gateway", &[Scope::Gateway]),
             listener("control", &[Scope::Control]),
             listener("replication", &[Scope::Replication]),
         ],
-        admin: loopback(),
-        shutdown_settle: Duration::from_millis(100),
-        shutdown_grace: Duration::from_secs(5),
-        load_poll_interval: Config::DEFAULT_LOAD_POLL_INTERVAL,
-        worker_overload: Config::DEFAULT_WORKER_OVERLOAD,
-        decide_shards: 2,
-        election: ElectionConfig::default(),
-        discovery: None,
-    }
+        loopback(),
+    );
+    config.shutdown_settle = Duration::from_millis(100);
+    config.shutdown_grace = Duration::from_secs(5);
+    config.decide_shards = 2;
+    config
 }
 
 /// A plaintext health check of `service` on the listener at `addr`.
@@ -119,7 +114,7 @@ fn stating<T>(name: Option<&'static str>, message: T) -> Request<T> {
 /// [`Controller::workers`]: smg_grand_central::service::controller::Controller::workers
 fn ready(holder: &Objects<Members>, store: &MemoryStore, stated: WorkerFacts) -> Option<WorkerId> {
     let id = holder.upsert(store, stated, Registrant::Control)?.id();
-    let revision = WorkersStore::get(store, id)?.revision;
+    let revision = holder.read_row(id)?.revision;
     holder.connect_row(store, id, revision);
     Some(id)
 }

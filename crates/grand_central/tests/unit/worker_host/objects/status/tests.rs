@@ -1,7 +1,12 @@
-use std::cell::Cell;
+use std::{
+    cell::Cell,
+    thread,
+    time::{Duration, Instant},
+};
 
 use smg_worker::{
     health::port::{HealthSink, ProbeAnswer},
+    identity::builder::BasicWorkerBuilder,
     registry::WorkerRegistry,
 };
 
@@ -16,7 +21,7 @@ use crate::{
     service::replication::{Event, Log},
     store::{
         identity, HealthPolicy, Journal, LeadWord, MembershipChange, Registrant, WorkerFacts,
-        WorkerStatus, WorkersStore,
+        WorkerStatus,
     },
     worker_host::Members,
 };
@@ -83,7 +88,10 @@ impl Leader {
     /// The tell behind a probe that moved the object: the table still
     /// holds the status the object left.
     fn tell(&self, leads: bool) -> HealthWrite {
-        let table = self.store.by_key(A).expect("the row stands");
+        let table = self
+            .objects
+            .told_row_under(&self.store, A)
+            .expect("the row stands");
         let object = self.objects.registry().get(&self.id).expect("it stands");
         let moved = (status(table.status), object.status());
         self.objects
@@ -92,7 +100,10 @@ impl Leader {
 
     /// The status the table holds under the key, then its object's.
     fn statuses(&self) -> (Option<WorkerStatus>, Option<ObjectStatus>) {
-        let table = self.store.by_key(A).map(|row| row.status);
+        let table = self
+            .objects
+            .told_row_under(&self.store, A)
+            .map(|row| row.status);
         let object = self.objects.registry().get_by_url(A);
         (table, object.map(|object| object.status()))
     }
@@ -252,8 +263,9 @@ fn a_refused_tell_behind_a_second_move_takes_nothing_back() {
     assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
     let first = (ObjectStatus::Pending, ObjectStatus::Ready);
     assert!(matches!(leader.probe(false), ProbeAnswer::Moved { .. }));
-    // The store's own removal: the holder's object stands a while yet.
-    leader.store.remove(leader.row, 1).expect("removed");
+    // A removal around the holder: its object stands a while yet.
+    let before = leader.objects.read_row(leader.row).expect("the row");
+    leader.store.remove_handed(before).expect("removed");
     let (store, objects) = (&leader.store, &leader.objects);
     let told = objects.tell_status(store, &leader.id, leader.revision, first, &|| true);
     assert_eq!(told, HealthWrite::NoRow);
@@ -296,6 +308,9 @@ fn a_row_laid_in_place_tells_the_status_its_object_took() {
         .into_iter()
         .filter_map(|entry| match entry.event {
             Event::Member { change, .. } => Some(change),
+            Event::Status { id, from, to, .. } => {
+                Some(MembershipChange::StatusChanged { id, from, to })
+            }
             Event::Term | Event::Generation { .. } => None,
         })
         .collect();
@@ -324,4 +339,130 @@ fn a_keys_next_life_starts_in_the_status_its_object_stood_in() {
     };
     assert_eq!(change, Some(replaced));
     assert_eq!(leader.statuses(), both(WorkerStatus::Ready));
+}
+
+/// Since when the status of [`Leader`]'s object has stood, as a
+/// controller's snapshot is handed it. None where the object stands in
+/// another status than the one the holder dated last.
+fn since(leader: &Leader) -> Option<Instant> {
+    let read = leader.objects.read_object(leader.row, |_, dated| dated);
+    read.expect("the row's object").map(|(_, since)| since)
+}
+
+/// The status [`Leader`]'s object stands in is dated, no earlier than
+/// `from` and no later than this read: its instant.
+fn dated_from(leader: &Leader, from: Instant) -> Instant {
+    let at = since(leader).expect("the status the object stands in is dated");
+    assert!(from <= at && at <= Instant::now(), "{at:?} from {from:?}");
+    at
+}
+
+/// A row's first lay dates the status its object was built in.
+#[test]
+fn a_rows_first_lay_dates_the_status_its_object_was_built_in() {
+    let before = Instant::now();
+    let leader = Leader::new();
+    assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
+    dated_from(&leader, before);
+}
+
+/// An object laid over one that another writer left under the URL takes
+/// that object's status at the registry's write. No tell follows a new
+/// row's lay, so the lay itself dates the status behind that write.
+#[test]
+fn an_object_laid_over_another_writers_is_dated_behind_the_registrys_write() {
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let registry = objects.registry();
+    let left: Arc<dyn Worker> = Arc::new(<BasicWorkerBuilder>::new(A).build());
+    let id = registry.register(Arc::clone(&left)).expect("a free URL");
+    let readied = |_: &Arc<dyn Worker>| ((), Some(ObjectStatus::Ready));
+    let stood = registry.apply_if_revision(&id, left.revision(), readied);
+    assert!(stood.is_some(), "the other writer's object stands");
+    let lays = Instant::now();
+    let store = MemoryStore::default();
+    let change = objects.upsert(&store, stated(1, "gold", 1, 1), Registrant::Control);
+    let row = change.expect("registered").id();
+    let read = objects.read_object(row, |object, dated| (object.status(), dated));
+    let (status, dated) = read.expect("the row's object");
+    assert_eq!(status, ObjectStatus::Ready, "handed on by the registry");
+    let (of, since) = dated.expect("the status the object stands in is dated");
+    assert!(of == status && lays <= since, "{of:?} since {since:?}");
+}
+
+/// A probe's verdict moves the object in the registry's own state
+/// machine, and the tell behind it dates the status. Between the two the
+/// object stands in a status the holder has not dated: a reader is told
+/// no time, never the time of the status it left.
+#[test]
+fn a_probes_verdict_is_dated_by_the_tell_behind_it() {
+    let leader = Leader::new();
+    let moves = Instant::now();
+    assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
+    assert_eq!(since(&leader), None, "a move under way");
+    assert!(leader.tell(true).moved().is_some());
+    dated_from(&leader, moves);
+}
+
+/// A door's connect signal and its drain each date the status they move
+/// the object to, behind the move.
+#[test]
+fn a_connect_signal_and_a_drain_each_date_the_status_they_move_to() {
+    let leader = Leader::new();
+    let (store, objects, row) = (&leader.store, &leader.objects, leader.row);
+    let connects = Instant::now();
+    objects.connect_row(store, row, 1);
+    let ready = dated_from(&leader, connects);
+    let drains = Instant::now();
+    assert!(objects.drain_row(store, row, 1));
+    let draining = dated_from(&leader, drains);
+    assert!(ready <= draining);
+}
+
+/// A told status laid on the object is dated at the lay: the road of a
+/// replica that follows its leader's log.
+#[test]
+fn a_told_status_laid_on_the_object_is_dated_at_its_lay() {
+    let leader = Leader::new();
+    let (store, objects, row) = (&leader.store, &leader.objects, leader.row);
+    // The leader's word, as the table holds it ahead of the copy.
+    assert!(store.set_status(row, WorkerStatus::Ready, 1).is_some());
+    let lays = Instant::now();
+    objects.copy_status(store, row);
+    assert_eq!(leader.statuses(), both(WorkerStatus::Ready));
+    dated_from(&leader, lays);
+}
+
+/// A move that is taken back dates nothing. The store took no word of a
+/// verdict, the object goes back to the status its row holds, and the
+/// time that status stood stands on.
+#[test]
+fn a_move_that_is_taken_back_leaves_the_time_that_stood() {
+    let before = Instant::now();
+    let leader = Leader::new();
+    let laid = dated_from(&leader, before);
+    assert!(matches!(leader.probe(true), ProbeAnswer::Moved { .. }));
+    assert_eq!(since(&leader), None, "a move under way");
+    assert_eq!(leader.tell(false), HealthWrite::Stale);
+    assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
+    assert_eq!(since(&leader), Some(laid));
+}
+
+/// A status write that leaves the status as it stood moves no time.
+/// Here: a connect signal on a ready object, a tell of the status that
+/// stands, a copy of the table's status and a probe that moves nothing.
+/// Each passes the holder's status write, and none dates anew.
+#[test]
+fn a_status_write_that_leaves_the_status_as_it_stood_moves_no_time() {
+    let leader = Leader::with(2, 2);
+    let (store, objects, row) = (&leader.store, &leader.objects, leader.row);
+    objects.connect_row(store, row, 1);
+    let ready = since(&leader).expect("dated at the connect signal");
+    // A write that dated anew would read an instant behind this wait.
+    thread::sleep(Duration::from_millis(2));
+    objects.connect_row(store, row, 1);
+    assert_eq!(leader.tell(true), HealthWrite::Stood(WorkerStatus::Ready));
+    objects.copy_status(store, row);
+    let stood = ProbeAnswer::Stood(ObjectStatus::Ready);
+    assert_eq!(leader.probe(false), stood, "one failure of two");
+    assert_eq!(since(&leader), Some(ready));
 }

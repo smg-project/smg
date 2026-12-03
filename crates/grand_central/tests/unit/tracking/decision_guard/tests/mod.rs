@@ -8,16 +8,15 @@ use parking_lot::Mutex;
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
 use super::DecisionGuard;
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 use crate::engine::decision_engine::{DecisionRefused, DecodeRefused};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{Decision, Target, Targets},
-        decision_engine::{Request, RequestMaker, WorkerLists},
+        decision_engine::{Request, RequestMaker},
         framework::{Picker, TieBand},
-        in_process::InProcess,
-        list_cell::PublishedList,
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         view::{Candidate, Constraints, RequestFacts, WorkerId},
     },
     policies::random::Random,
@@ -31,7 +30,7 @@ const MODEL: &str = "model-a";
 
 /// How long a case waits for an answer it expects back. The cases of the
 /// client's link alone read it, so it stands under their feature.
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a stage heard of a lease.
@@ -161,7 +160,9 @@ impl RequestMaker for Listed<'_> {
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         self.0
     }
+}
 
+impl LendsLists for Listed<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         self.1
             .map_or(WorkerLists::None, |list| WorkerLists::Single(list.lent()))
@@ -207,16 +208,17 @@ fn a_handle_is_the_size_it_has_in_a_build_with_no_link() {
     const HELD: usize = 504;
     assert_eq!(size_of::<DecisionGuard<Arc<InProcess>>>(), HELD);
     assert_eq!(size_of::<DecisionGuard<&InProcess>>(), HELD);
-    // A placement is the handle and what its host reads of the answer:
-    // two worker pointers, the routing key, the profile's label, the
-    // label of a pair's decode side, one pointer to an encode request's
-    // encoders, and what its pick states of the worker taken: six
-    // bytes, in a word of their own.
-    assert_eq!(size_of::<crate::tracking::Placement<'_>>(), HELD + 96);
+    // A placement is one pointer to the handle and what its host reads
+    // of the answer: two worker pointers, the routing key, the profile's
+    // label, the label of a pair's decode side, one pointer to an encode
+    // request's encoders, and what its pick states of the worker taken:
+    // six bytes, in a word of their own. A placement goes on by value,
+    // and the handle behind the pointer is not copied with it.
+    assert_eq!(size_of::<crate::tracking::Placement<'_>>(), 8 + 96);
     // A host boxes a single request's side once, and that side is its
     // placement with three words of its own: the box stays within the
-    // 640 bytes of the allocation class it had.
-    assert!(size_of::<crate::tracking::PlacementSide>() <= 640);
+    // 128 bytes of its allocation class.
+    assert!(size_of::<crate::tracking::PlacementSide>() <= 128);
     // The lease the handle keeps states its request's text's two
     // lengths beside its token count: eight bytes more, the handle's
     // too. The second length sits in the padding the first left. The
@@ -567,7 +569,7 @@ fn a_single_handle_ends_under_a_decode_outcome_and_says_nothing_else_of_a_decode
     assert_eq!(*host.heard.lock(), told, "the drop says nothing more");
 }
 
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 mod linked {
     use std::pin::pin;
 
@@ -601,6 +603,8 @@ mod linked {
         },
         tracking::ReleaseReason,
     };
+
+    mod later;
 
     fn picked() -> proto::Decision {
         proto::Decision {
@@ -1045,15 +1049,16 @@ mod linked {
         .await;
     }
 
-    /// No link asks a decode later: the link's request drops the word,
-    /// so its controller issues both sides, and the handle owes the
-    /// decode its dispatch or its release. A decode call on such a
-    /// handle is refused as not chosen, and nothing crosses the link
-    /// for it.
+    /// A handle asked over a session of protocol 1 asks no decode later:
+    /// such a controller may predate the word, so the link's request drops
+    /// it. Its controller issues both sides, and the handle owes the
+    /// decode its dispatch or its release. The engine's own decode call on
+    /// such a handle is refused as not chosen, and nothing crosses the
+    /// link for it.
     #[tokio::test(start_paused = true)]
-    async fn a_linked_pair_asked_with_its_decode_later_is_held_as_issued_and_takes_no_call() {
+    async fn a_linked_pair_asked_with_its_decode_later_over_protocol_1_takes_no_call() {
         let now = Instant::now();
-        let mut peer = Peer::new(1);
+        let mut peer = Peer::speaking(1, 1);
         let mut ask = stated(&[1]);
         ask.facts.budget_micros = 200_000;
         ask.constraints.decode_later = true;
@@ -1292,20 +1297,18 @@ mod linked {
 
     /// An answer whose encoders do not fit its request is one the
     /// handle cannot read: a pick that names no encoder for its keys,
-    /// a count that is not one a key, an encoder that names a pair.
+    /// more encoders than keys, an encoder that names a pair.
     /// Its pair's lease is released late, whole, as any unreadable
     /// pair's is, and the room is left empty.
     #[tokio::test(start_paused = true)]
     async fn an_encode_answer_the_handle_cannot_read_is_released_late() {
-        let short = proto::EncodePlaced {
-            encoders: two_encoders().encoders[..1].to_vec(),
-            ..two_encoders()
-        };
+        let mut long = two_encoders();
+        long.encoders.push(long.encoders[0]);
         let mut paired_encoder = two_encoders();
         paired_encoder.encoders[1].pair = Some(proto::Pair::default());
         for (beside, path) in [
             (None, "encode:"),
-            (Some(short), "encode.encoders:"),
+            (Some(long), "encode.encoders:"),
             (Some(paired_encoder), "encode.encoders.pair:"),
         ] {
             let mut peer = Peer::new(1);
@@ -1373,7 +1376,7 @@ mod linked {
     /// time passes.
     #[tokio::test(start_paused = true)]
     async fn a_request_that_states_a_demand_is_refused_before_anything_is_sent() {
-        use crate::service::controller::PROTOCOL_VERSION;
+        use crate::service::protocol::PROTOCOL_VERSION;
 
         for protocol in [0, 1, PROTOCOL_VERSION + 1] {
             let mut peer = Peer::speaking(1, protocol);
@@ -1414,16 +1417,17 @@ mod linked {
 
     /// Over a session whose welcome chose protocol 2, a request states
     /// its hard demands on its frame. The kinds are a single request,
-    /// a request at a side's phase and one that names its worker, by a
-    /// number or by a text that is none. Each part goes as the request
-    /// states it, a demand for vision among them, the number beside it,
-    /// and the ask is answered as any ask is.
+    /// a request at a side's phase or at the encode phase, and one that
+    /// names its worker. Its name is a number or a text that is none.
+    /// Each part goes as the request states it, a demand for vision among
+    /// them, the number beside it, and the ask is answered as any ask is.
     #[tokio::test(start_paused = true)]
     async fn a_requests_demands_go_out_on_its_frame_over_a_session_on_protocol_two() {
         let kinds = [
             (Phase::Single, None),
             (Phase::Prefill, None),
             (Phase::Decode, None),
+            (Phase::Encode, None),
             (Phase::Single, Some(Some(3))),
             (Phase::Single, Some(None)),
             (Phase::Prefill, Some(Some(3))),
@@ -1478,78 +1482,63 @@ mod linked {
         }
     }
 
-    /// Over a session on protocol 2 the handle still refuses one demand
-    /// before anything is sent: an encode request's, which a controller
-    /// holds on no frame yet. It is refused by its own ask, and by a
-    /// request that states the encode phase. A demand for vision is
-    /// refused there as any other part is.
+    /// Over a session on protocol 2 an encode request states its hard
+    /// demands on its frame, beside its items. Each part goes as the
+    /// request states it, a demand for vision among them, and the ask is
+    /// answered as any encode ask is.
     #[tokio::test(start_paused = true)]
-    async fn an_encode_requests_demand_is_refused_before_anything_is_sent() {
+    async fn a_linked_encode_requests_demands_go_out_on_its_frame() {
         let mut peer = Peer::speaking(1, 2);
-        let demand = Demands {
-            runtime: 7,
-            ..Demands::default()
+        let keys = [Identity::hashed(11), Identity::NONE];
+        let items = EncodeItems {
+            keys: &keys,
+            references: true,
+            ..EncodeItems::default()
         };
-        let vision = Demands {
-            vision: true,
-            ..Demands::default()
-        };
-        let field = |answer: &Result<DecisionGuard<&InProcess>, DecisionUnavailable>| match answer {
-            Err(DecisionUnavailable::Unsent(Error::OutOfRange(field))) => Some(*field),
-            _ => None,
-        };
-        let before = tokio::time::Instant::now();
-        let asks = [
-            (Phase::Encode, None, demand, "constraints.demands"),
-            (Phase::Encode, Some(Some(0)), demand, "constraints.demands"),
-            (Phase::Encode, None, vision, "constraints.demands"),
-        ];
-        for (phase, named, demands, refused) in asks {
-            let mut ask = stated(&[1]);
-            ask.facts.budget_micros = 200_000;
-            ask.facts.phase = phase;
-            ask.constraints.demands = demands;
-            let answer = timeout(
-                PATIENCE,
-                pin!(DecisionGuard::<&InProcess>::asked_naming(
-                    &peer.link,
-                    &ask,
-                    named,
-                    Instant::now(),
-                    PATIENCE
-                )),
-            )
-            .await
-            .expect("the ask returns");
-            assert_eq!(field(&answer), Some(refused), "{phase:?} {named:?}");
-        }
+        let mut placed = EncodePlaced::new();
         let mut ask = stated(&[1]);
         ask.facts.budget_micros = 200_000;
         ask.facts.phase = Phase::Prefill;
-        ask.constraints.demands = demand;
-        let mut placed = EncodePlaced::new();
-        let answer = timeout(
-            PATIENCE,
-            pin!(DecisionGuard::<&InProcess>::asked_encode(
-                &peer.link,
+        ask.constraints.demands = Demands {
+            runtime: 7,
+            vision: true,
+            references: References::Caller,
+            input_window: 4_096,
+            ..Demands::default()
+        };
+        peer.read_hello().await;
+        let link = peer.link.clone();
+        let exchange = async {
+            let sent = peer.requests.next().await.expect("an ask went out");
+            let beside = Some(two_encoders());
+            peer.answer_beside(1, link.term_floor(), Answer::Decision(paired()), beside);
+            sent
+        };
+        let both = async {
+            let now = Instant::now();
+            let held = pin!(DecisionGuard::<&InProcess>::asked_encode(
+                &link,
                 &ask,
-                EncodeItems::default(),
+                items,
                 &mut placed,
-                Instant::now(),
+                now,
                 PATIENCE
-            )),
-        )
-        .await
-        .expect("the ask returns");
+            ));
+            tokio::join!(exchange, held)
+        };
+        let (sent, handle) = timeout(PATIENCE, both).await.expect("an answer came back");
+        assert!(handle.is_ok(), "the ask is answered: {:?}", handle.err());
+        assert!(sent.encode.is_some(), "the frame states its items");
         assert_eq!(
-            field(&answer),
-            Some("constraints.demands"),
-            "an encode request"
-        );
-        assert_eq!(tokio::time::Instant::now(), before);
-        assert!(
-            poll(pin!(peer.requests.next())).is_pending(),
-            "nothing went out"
+            sent.demands,
+            Some(proto::Demands {
+                runtime: 7,
+                vision: true,
+                references: proto::demands::References::Caller.into(),
+                input_window: 4_096,
+                output_window: 0,
+                decoding: 0,
+            })
         );
     }
 }

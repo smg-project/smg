@@ -17,7 +17,7 @@ use crate::{
     policies::standard_filters,
     stages::{
         lifecycle::Lifecycle,
-        pickers::{push_drawn, target_of},
+        pickers::{push_drawn, push_turn},
     },
     Draw,
 };
@@ -115,14 +115,47 @@ impl RoundRobin {
     /// that differ by which ranks of a worker survive keep separate rotations.
     /// The rank rides the id's top bits, so a row costs one multiply as before
     /// (a second multiply per row cost the 512-row decision 7 %).
-    fn set_key(candidates: &[Candidate], kept: &[u32]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &i in kept {
-            let c = &candidates[i as usize];
-            h ^= c.id.0 ^ (u64::from(c.dp_rank) << 48);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
+    pub(crate) fn set_key(candidates: &[Candidate], kept: &[u32]) -> u64 {
+        Self::key_of(kept.iter().map(|&i| &candidates[i as usize]))
+    }
+
+    /// [`Self::set_key`] of every row of `rows` in their order: the key of
+    /// a whole list. The list makes it once, and a whole pass that kept
+    /// every row of the list turns the set's rotation by it with no row
+    /// read ([`Picker::pick_among`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn whole_key(rows: &[Candidate]) -> u64 {
+        Self::key_of(rows.iter())
+    }
+
+    /// The key of a set of no row: where the fold of a set's identity
+    /// starts ([`Self::key_with`]).
+    pub(crate) const KEY_OF_NONE: u64 = 0xcbf2_9ce4_8422_2325;
+
+    /// The word a row is named by in a set's key: its id, with its DP rank
+    /// on the id's top bits.
+    #[inline(always)]
+    pub(crate) fn name_of(row: &Candidate) -> u64 {
+        row.id.0 ^ (u64::from(row.dp_rank) << 48)
+    }
+
+    /// `key` with one member more behind those folded into it, by the word
+    /// that names the member: the one fold of a set's identity. A whole
+    /// decision folds the rows it kept ([`Self::set_key`]). An engine in a
+    /// host's own process folds a list's every row once, and its pass over
+    /// a list the rows of the workers that pass. Each folds its rows' names
+    /// ([`Self::name_of`]) in the list's order, so one set of rows turns
+    /// one rotation, whichever of them names it.
+    #[inline(always)]
+    pub(crate) fn key_with(key: u64, name: u64) -> u64 {
+        (key ^ name).wrapping_mul(0x0000_0100_0000_01b3)
+    }
+
+    #[inline(always)]
+    fn key_of<'a>(rows: impl Iterator<Item = &'a Candidate>) -> u64 {
+        rows.fold(Self::KEY_OF_NONE, |key, row| {
+            Self::key_with(key, Self::name_of(row))
+        })
     }
 
     /// The key's bucket and its tag in place: the mixed key's top bits and
@@ -246,7 +279,11 @@ impl Picker for RoundRobin {
     /// take turns by their own rotation ([`Picker::pick_among`]). The turn
     /// is not handed to the next worker of the list: a whole decision's
     /// turn is not either ([`Self::draw_first`]), so a list's requests take
-    /// their workers by one rule. No table is looked up: the caller keeps
+    /// their workers by one rule. Where no worker of the pool passes, a
+    /// caller whose whole decision draws the pool's turn steps the word
+    /// back first. A request the draw then steps the word for takes one
+    /// turn: a first attempt. A retry, which the draw leaves, takes none
+    /// ([`Self::draw_first`]). No table is looked up: the caller keeps
     /// the pool's rotation beside the pool.
     fn pick_alone(
         &self,
@@ -350,12 +387,8 @@ impl Picker for RoundRobin {
         if kept.is_empty() {
             return;
         }
-        let position = self.advance(Self::set_key(candidates, kept)) as usize;
-        for k in 0..MAX_TARGETS.min(kept.len()) {
-            out.push(target_of(
-                &candidates[kept[(position + k) % kept.len()] as usize],
-            ));
-        }
+        let turn = self.advance(Self::set_key(candidates, kept)) as usize;
+        push_turn(candidates, kept, turn, out);
     }
 }
 

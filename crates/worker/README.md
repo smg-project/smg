@@ -370,10 +370,15 @@ that generates tokens, on a runtime whose request carries a constraint. It
 says nothing where the read of a gRPC engine found nothing (its connection or
 its model info failed): the engine has named nothing yet, and the label
 refresh of the worker's first transition into service reads it again. A read
-whose server info alone failed keeps the model info and still warns. A ZMQ
+whose server info alone failed keeps the model info and still warns. A label
+refresh says the same, once, of a worker it leaves without a start: the
+engine named one before and names none now, or the worker was registered on
+a read that found nothing and its first refresh names none either. A ZMQ
 engine names no start at its handshake: its host writes what it knows ahead
-of the handshake, and a gateway writes `first_token`. To set the label by
-hand, put it among the labels of the worker's spec:
+of the handshake, and a gateway writes `first_token`. In the worker list a
+worker that names no start is an entry whose `labels` hold neither value of
+`constrained_decoding_start`. To set the label by hand, put it among the
+labels of the worker's spec:
 
 ```json
 {"url": "grpc://worker:9000", "labels": {"constrained_decoding_start": "first_token"}}
@@ -415,7 +420,7 @@ is always there.
 | `connection` | `runtime` | The engine handle a host implements, the HTTP client factory and the cache of worker-directed clients. |
 | `jobs` | `runtime` | The worker jobs port, the jobs it submits, and the queue that dispatches and tracks a host's jobs. |
 | `load` | `runtime` | A worker's requests in flight, the load monitor, the snapshots it publishes, the fleet's capacity and the merge of scraped metrics. |
-| `pd` | `runtime` | What a prefill or decode worker says of its side of a pair. |
+| `pd` | | The prepared-input capability a worker reports and its pair rule. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
 | `periodic_task` | `runtime` | A task on a thread of its own. |
 | `registry` | `runtime` | The registry and its events. |
 | `runtime` | `runtime` | A worker's shared runtime state: what a replacement at the same address inherits. |

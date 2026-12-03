@@ -13,6 +13,7 @@ use crate::{
     engine::{Candidate, Constraints, Filter, RequestFacts},
 };
 
+mod audited;
 mod on_file;
 #[cfg(target_os = "linux")]
 mod search;
@@ -86,171 +87,19 @@ fn generations() -> (Arc<MemoryStore>, DocumentManager) {
     )
 }
 
-/// The door builds a generation with its document's lists: a document
-/// of engine families alone, applied through it, lists the member that
-/// joins after.
+/// The door builds a generation with its document's lists: under a
+/// document of engine families alone, applied through it, the standing
+/// world's lists hold the family named and leave another outside. They
+/// name no zone, so no zone is outside them.
 #[test]
-fn a_document_applied_through_the_door_lists_the_member_that_joins() {
-    use crate::store::{OutsideLists, WorkerFacts};
-
+fn a_document_applied_through_the_door_stands_with_its_lists() {
     let (store, generations) = generations();
     let document = format!("{RANDOM}view:\n  engines: [alpha]\n");
     yaml(&generations, document).expect("a valid document");
-    let join = |key: &str, engine: &str| {
-        store.upsert(WorkerFacts {
-            key: key.to_owned(),
-            engine: key.to_owned(),
-            incarnation: 1,
-            engine_kind: engine.to_owned(),
-            models: vec!["m".to_owned()],
-            dp_size: 1,
-            ..WorkerFacts::default()
-        });
-        // The members are read under the lists at the build the join
-        // owes.
-        store.publish_now();
-    };
-    join("http://a:8000", "alpha");
-    assert_eq!(store.outside_lists(), OutsideLists::default());
-    join("http://b:8000", "beta");
-    let outside = OutsideLists {
-        engines: 1,
-        zones: 0,
-    };
-    assert_eq!(store.outside_lists(), outside);
-}
-
-/// A generation whose lists differ from the standing one's has the standing
-/// members read again under them at its apply. The count of members outside
-/// the lists is the new generation's at once: no membership write and no
-/// build come between the apply and the read.
-#[test]
-fn an_apply_of_other_lists_counts_the_standing_members_under_them() {
-    use crate::store::{OutsideLists, WorkerFacts};
-
-    let (store, generations) = generations();
-    let listing = |engines: &str| {
-        let document = format!("{RANDOM}view:\n  engines: [{engines}]\n");
-        yaml(&generations, document).expect("a valid document");
-        store.outside_lists().engines
-    };
-    assert_eq!(listing("alpha"), 0, "no member stands yet");
-    for (key, engine) in [("http://a:8000", "alpha"), ("http://b:8000", "beta")] {
-        store.upsert(WorkerFacts {
-            key: key.to_owned(),
-            engine: key.to_owned(),
-            incarnation: 1,
-            engine_kind: engine.to_owned(),
-            models: vec!["m".to_owned()],
-            dp_size: 1,
-            ..WorkerFacts::default()
-        });
-    }
-    store.publish_now();
-    let one = OutsideLists {
-        engines: 1,
-        zones: 0,
-    };
-    assert_eq!(store.outside_lists(), one);
-    // The next list takes the second member in, and the one after leaves
-    // both out.
-    assert_eq!(listing("alpha, beta"), 0);
-    assert_eq!(listing("gamma"), 2);
-}
-
-/// A member's reading under the lists is carried while its record stands
-/// at the revision it was read at, and made again once a write moved it. A
-/// member that registers again under a family and a zone the lists do not
-/// name is counted outside both at the next build, and inside again under
-/// listed ones.
-#[test]
-fn a_member_written_again_is_read_again_under_the_lists() {
-    use crate::store::{OutsideLists, WorkerFacts};
-
-    let (store, generations) = generations();
-    let document = format!("{RANDOM}view:\n  engines: [alpha]\n  zones: [east]\n");
-    yaml(&generations, document).expect("a valid document");
-    let written_under = |family: &str, zone: &str| {
-        store.upsert(WorkerFacts {
-            key: "http://a:8000".to_owned(),
-            engine: "http://a:8000".to_owned(),
-            incarnation: 1,
-            engine_kind: family.to_owned(),
-            zone: Some(zone.to_owned()),
-            models: vec!["m".to_owned()],
-            dp_size: 1,
-            ..WorkerFacts::default()
-        });
-        store.publish_now();
-        store.outside_lists()
-    };
-    let (inside, outside) = (
-        OutsideLists::default(),
-        OutsideLists {
-            engines: 1,
-            zones: 1,
-        },
-    );
-    assert_eq!(written_under("alpha", "east"), inside);
-    assert_eq!(written_under("beta", "west"), outside);
-    assert_eq!(written_under("alpha", "east"), inside);
-}
-
-/// Lists of label selectors alone leave no member outside them, and the
-/// store reads no member under them. The lists that follow count every
-/// standing member all the same, at their apply and at the build behind a
-/// join: a list of families counts by family, a list of zones by zone.
-#[test]
-fn lists_of_labels_alone_leave_no_member_outside_and_the_next_lists_count_every_member() {
-    use crate::store::{OutsideLists, WorkerFacts};
-
-    let (store, generations) = generations();
-    let view = |lists: &str| {
-        let document = format!("{RANDOM}view:\n  {lists}\n");
-        yaml(&generations, document).expect("a valid document");
-        store.outside_lists()
-    };
-    let join = |key: &str| {
-        store.upsert(WorkerFacts {
-            key: key.to_owned(),
-            engine: key.to_owned(),
-            incarnation: 1,
-            engine_kind: "beta".to_owned(),
-            zone: Some("west".to_owned()),
-            models: vec!["m".to_owned()],
-            dp_size: 1,
-            ..WorkerFacts::default()
-        });
-        store.publish_now();
-        store.outside_lists()
-    };
-    let outside = |engines: u32, zones: u32| OutsideLists { engines, zones };
-    assert_eq!(view("labels: [tier]"), outside(0, 0));
-    assert_eq!(join("http://a:8000"), outside(0, 0));
-    assert_eq!(join("http://b:8000"), outside(0, 0));
-    // The store keeps no member's read under the selectors alone: the
-    // lists pass ran at neither build.
-    assert_eq!(store.listed_members(), 0);
-    // A list of families counts both members at its apply, and the member
-    // that joins behind it at its build.
-    assert_eq!(view("engines: [alpha]"), outside(2, 0));
-    // Under such a list the store keeps a read for each member: the
-    // apply's two, then the build's third.
-    assert_eq!(store.listed_members(), 2);
-    assert_eq!(join("http://c:8000"), outside(3, 0));
-    assert_eq!(store.listed_members(), 3);
-    // The selectors alone again: none is outside, at the apply and at a
-    // build.
-    assert_eq!(view("labels: [tier]"), outside(0, 0));
-    // The apply let go of the three reads and read no member.
-    assert_eq!(store.listed_members(), 0);
-    assert_eq!(join("http://d:8000"), outside(0, 0));
-    // The build behind the join kept none either.
-    assert_eq!(store.listed_members(), 0);
-    // A list of zones counts the four at its apply and the fifth at its
-    // build.
-    assert_eq!(view("zones: [east]"), outside(0, 4));
-    assert_eq!(join("http://e:8000"), outside(0, 5));
+    let outside =
+        |family: &str| store.deciding(|world| world.spec().lists().outside(family, Some("west")));
+    assert_eq!(outside("alpha"), (false, false));
+    assert_eq!(outside("beta"), (true, false));
 }
 
 /// The writer that applies mints the number: a document with no line
@@ -693,9 +542,9 @@ fn the_stores_entry_is_called_under_the_documents_lock() {
 }
 
 /// The validator's word comes before the digest's. A `kind` line is in
-/// no digest and the validator refuses it: the standing document with
-/// one added is refused by name, under no line and under the standing
-/// one, and where no bytes are held yet these are not kept.
+/// no digest and one with a value is refused: the standing document with
+/// `kind: PolicySpec` added is refused by name, under no line and under
+/// the standing one, and where no bytes are held yet these are not kept.
 #[test]
 fn a_document_the_validator_refuses_is_refused_though_its_digest_stands() {
     let kind = || SpecRejected::Invalid(SpecError::Kind("PolicySpec".to_owned()));
@@ -958,34 +807,85 @@ impl crate::engine::Scorer for Kept {
     }
 }
 
-/// A dry run answers a stage in need of the lifecycle's calls as an
-/// apply does: refused by the stage's field, as not in this build.
+/// A dry run answers by the host's own catalog, as an apply does. In the
+/// build of a host that states no request's tenant both refuse a canary
+/// by tenants, by its path. Both take a stage in need of the lifecycle's
+/// calls, under one number.
 #[test]
-fn a_dry_run_refuses_a_stage_in_need_of_the_lifecycle_as_an_apply_does() {
+fn a_dry_run_answers_by_the_hosts_catalog_as_an_apply_does() {
     let mut stages = StageRegistry::builtin();
     stages
         .scorer("kept", || Box::new(Kept))
         .expect("a free name");
     let store = Arc::new(MemoryStore::new());
-    let generations = DocumentManager::new(store, Arc::new(stages.without_lifecycle()), Vec::new());
-    let document =
-        b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n"
-            .to_vec();
+    let on_file = Arc::new(stages);
+    let generations = DocumentManager::new(store, on_file, Vec::new());
+    let canary: &[u8] = b"apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n  - profile: p\n    canary:\n      profile: q\n      tenants: [acme]\n";
     let refused = generations
-        .dry_run("", &document, Format::Yaml)
+        .dry_run("", canary, Format::Yaml)
         .expect("no guard")
         .would_run
         .expect_err("refused");
     assert_eq!(
         refused.field_path(),
-        "profiles.default.score[0].kept",
+        "bindings[0].canary.tenants",
         "{refused}"
     );
-    assert!(
-        refused.to_string().contains("is not in this build"),
-        "{refused}"
+    assert_eq!(yaml(&generations, canary), Err(refused));
+    let kept: &[u8] =
+        b"apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [kept]\n    pick: best\n";
+    let would = generations
+        .dry_run("", kept, Format::Yaml)
+        .expect("no guard")
+        .would_run;
+    let number = would
+        .map(|(number, _)| number)
+        .expect("every host makes the calls");
+    assert_eq!(
+        yaml(&generations, kept),
+        Ok(ApplyOutcome::Generation(number))
     );
-    assert_eq!(yaml(&generations, document), Err(refused));
+}
+
+/// A host's judge on the door's catalog ([`StageRegistry::judged_by`]) is
+/// asked ahead of the validator by an apply and by a dry run: each
+/// refuses a document the judge refuses, in the judge's words. The apply
+/// counts its refusal once, the dry run counts nothing, and the running
+/// generation stays. A document the judge takes runs.
+#[test]
+fn a_hosts_judge_refuses_at_an_apply_and_at_a_dry_run_in_its_words() {
+    fn refusal() -> SpecError {
+        SpecError::BadField {
+            path: "profiles.default.pick".to_owned(),
+            value: "random".to_owned(),
+            reason: "a picker this host runs",
+        }
+    }
+    // A host that runs no picker at random.
+    let judge = |document: &PolicySpec| {
+        let mut profiles = document.profiles.values();
+        if profiles.any(|profile| profile.pick == "random".into()) {
+            return Err(refusal());
+        }
+        Ok(())
+    };
+    let store = Arc::new(MemoryStore::new());
+    let judged = Arc::new(StageRegistry::builtin().judged_by(judge));
+    let generations = DocumentManager::new(Arc::clone(&store), judged, Vec::new());
+    assert_eq!(
+        yaml(&generations, LEAST_LOAD),
+        Ok(ApplyOutcome::Generation(1))
+    );
+    let running = standing(&store);
+
+    let refused = SpecRejected::Invalid(refusal());
+    assert_eq!(yaml(&generations, RANDOM), Err(refused));
+    assert_eq!(generations.apply_counts(), applied(1, 1));
+    let dry = generations.dry_run("", RANDOM.as_bytes(), Format::Yaml);
+    let refused = Some(SpecRejected::Invalid(refusal()));
+    assert_eq!(dry.expect("no guard").would_run.err(), refused);
+    assert_eq!(generations.apply_counts(), applied(1, 1));
+    assert_eq!(standing(&store), running);
 }
 
 /// A dry run refuses what an apply would, by the same name: a changed
@@ -1165,6 +1065,133 @@ fn a_publication_that_waits_keeps_the_document_counts_and_log_as_they_were() {
     assert_eq!(door.document(0), Ok(stood));
     assert_eq!(door.apply_counts(), applied(1, 0));
     assert!(lines.0.lock().is_empty());
+}
+
+/// What the door promises of an apply's two notices. The pass is told
+/// behind the first admission check and ahead of the second, before the
+/// apply publishes: the apply holds the apply lock then, and not the
+/// document lock. The standing number is told behind the second check
+/// and behind the publication, while the apply holds both locks: the
+/// notice is handed the published number and the document's digest. The
+/// standing document applied again publishes nothing, and is told the
+/// same way with the number the apply read at its start. A document that
+/// does not pass is told as no pass and has no standing number. A
+/// publication that does not land has none either. An admission check
+/// that answers ends the apply where it stands: the first ahead of both
+/// notices, the second behind the pass's alone.
+#[test]
+fn an_applys_two_notices_run_under_the_doors_locks_in_their_order() {
+    use std::cell::{Cell, RefCell};
+
+    let (store, door) = generations();
+    let admissions = Cell::new(0);
+    let lands = Cell::new(true);
+    let told = RefCell::new(Vec::new());
+    // What a notice finds where it runs: whether the apply lock and the
+    // document lock are held, the admission checks asked so far, and the
+    // store's number. A standing notice adds the number it was handed,
+    // and whether the digest it was handed is the store's.
+    let found = |notice, handed: Option<(u64, Digest)>| {
+        let locks = (
+            door.applying.try_lock().is_none(),
+            door.held.try_lock().is_none(),
+        );
+        let (number, stands) = standing(&store);
+        let handed = handed.map(|(handed, digest)| (handed, Some(digest) == stands));
+        told.borrow_mut()
+            .push((notice, locks, admissions.get(), number, handed));
+    };
+    // An apply whose admission check answers at its `waits`-th asking,
+    // and admits at every asking where that is 0. Its publication lands
+    // where `lands` says so.
+    let apply = |document: &str, waits: u32| {
+        admissions.set(0);
+        door.apply_notifying(
+            document.into(),
+            Format::Yaml,
+            |number| {
+                admissions.set(admissions.get() + 1);
+                (admissions.get() == waits).then_some(ApplyOutcome::Waits(number))
+            },
+            |published, spec| {
+                if lands.get() {
+                    publish_local(published, spec)
+                } else {
+                    Ok(false)
+                }
+            },
+            |passed| found(if passed.is_some() { "pass" } else { "no pass" }, None),
+            |number, digest| found("standing", Some((number, digest))),
+        )
+    };
+
+    assert_eq!(apply(LEAST_LOAD, 0), Ok(ApplyOutcome::Generation(1)));
+    let first = [
+        ("pass", (true, false), 1, 0, None),
+        ("standing", (true, true), 2, 1, Some((1, true))),
+    ];
+    assert_eq!(told.take(), first);
+    assert_eq!(apply(LEAST_LOAD, 0), Ok(ApplyOutcome::Unchanged(1)));
+    let again = [
+        ("pass", (true, false), 1, 1, None),
+        ("standing", (true, true), 2, 1, Some((1, true))),
+    ];
+    assert_eq!(told.take(), again);
+
+    assert!(apply("{ no policy", 0).is_err());
+    assert_eq!(told.take(), [("no pass", (true, false), 1, 1, None)]);
+    assert_eq!(apply(RANDOM, 1), Ok(ApplyOutcome::Waits(1)));
+    assert!(told.take().is_empty(), "the first check answered");
+    assert_eq!(apply(RANDOM, 2), Ok(ApplyOutcome::Waits(1)));
+    assert_eq!(told.take(), [("pass", (true, false), 1, 1, None)]);
+    lands.set(false);
+    assert_eq!(apply(RANDOM, 0), Ok(ApplyOutcome::Waits(1)));
+    assert_eq!(told.take(), [("pass", (true, false), 1, 1, None)]);
+    assert_eq!(
+        standing(&store).0,
+        1,
+        "none of the last three applies entered"
+    );
+    assert!(
+        door.applying.try_lock().is_some(),
+        "the apply lock is let go"
+    );
+}
+
+/// A followed generation enters through the turn that holds the apply
+/// lock from ahead of its pass. Its entry publishes the generation and
+/// then tells its number once, while the turn holds the apply lock and
+/// the entry the document lock. The turn's end lets the apply lock go.
+#[cfg(feature = "controller")]
+#[test]
+fn a_followed_generations_entry_tells_its_number_under_both_locks() {
+    use std::cell::RefCell;
+
+    let (store, door) = generations();
+    let turn = door.follower_turn();
+    let checked = door.pass((0, None), RANDOM.as_bytes(), Format::Yaml, Line::Record(3));
+    let Checked { digest, next, .. } = checked.expect("the document passes");
+    let kept = Held {
+        generation: 3,
+        digest,
+        document: RANDOM.into(),
+        format: Format::Yaml,
+        applied: SystemTime::now(),
+        audit: None,
+    };
+    let told = RefCell::new(Vec::new());
+    let entered = turn.enter(None, next.expect("above none"), kept, |number, stands| {
+        let locks = (
+            door.applying.try_lock().is_none(),
+            door.held.try_lock().is_none(),
+        );
+        let seen = (number, stands == digest, locks, standing(&store).0);
+        told.borrow_mut().push(seen);
+    });
+    entered.expect("a number above the standing one enters");
+    assert_eq!(told.take(), [(3, true, (true, true), 3)]);
+    assert!(door.applying.try_lock().is_some(), "the turn is over");
+    assert_eq!(door.document(0).expect("held").document, RANDOM.as_bytes());
 }
 
 #[test]

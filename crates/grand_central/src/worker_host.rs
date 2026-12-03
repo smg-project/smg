@@ -25,18 +25,42 @@
 //! | `role` | `worker_type`, one to one |
 //! | `wire_modes` | `connection_mode`: gRPC where the set holds it, else HTTP, else the host-local wire; an empty set is HTTP |
 //! | `engine_kind` | `runtime_type`, as the worker crate parses the name; unspecified where it knows none |
-//! | `models` | `models`, one card an id; no id is the wildcard |
+//! | `models` | `models`, one card an id, completed from `labels` as a registration completes one: a `num_labels` count makes at most 4,096 class labels over a row's cards, and a card carries the host's aliases for its model where the host handed them ([`Objects::with_model_aliases`]); no id is the wildcard |
 //! | `dp_rank`, `dp_size` | `dp_size` where the width is above one, and `dp_rank` with it unless the row is the engine whole: under its engine's own address at rank 0; else neither |
-//! | `labels` | `labels` |
+//! | `labels` | `labels`, less a `kv_connector` label that names a KV connector and a `kv_engine_id` label that names a KV transfer engine id: each is the object's field of the name, as a registration takes it, and [`facts()`] writes the label back. An empty one stays a label. [`facts()`] lays the spec's `pairing_protocol` and its `constrained_decoding` under the labels of those names too, each over a label of the name |
 //! | `kv_block_size` | `kv_block_size` |
 //! | `bootstrap_port` | `bootstrap_port` |
 //! | `health` | the health checks: the two thresholds, the interval and the timeout in whole seconds, the checks off where the policy's probes are |
 //! | `drain_settle_secs` | the checks' drain window, where the row states one; else the object's default |
+//! | `http_version` | the object's HTTP client and its `http2` word, under a holder whose host handed it clients built for HTTP/2 upstreams ([`Objects::with_http_clients`]): the prior-knowledge client where the row states HTTP/2 on a clear-text URL, else the client of HTTP/1.1. [`facts()`] keeps the standing row's: the object holds the version its own host dials by. A controller's own door states what its registration's probes found |
 //! | `signals`, `reachable_from` | not carried: the object has no field for them, and a collector reads them of the row by the id the holder keeps. A host that is no gateway has the object of a row one gateway alone reaches built with its checks off ([`Objects::with_host_local_unchecked`]) |
 //! | `zone`, `encode`, `max_running`, `priority` | not carried: a decision's facts, read of the store's rows and never of an object |
-//! | `vision`, `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`) |
+//! | `vision`, `demand_facts` | not carried to the object: a decision's facts, which the holder keeps beside the object and lends with each list (`Objects::lent`). [`facts()`] keeps the standing row's, the block's context window apart. A worker on the gRPC wire whose cards each state a window above zero states the widest over the standing row's, and a replacement by id states the worker's alone ([`Over::Replaced`]). The cards of the object a holder builds of a row state the window its labels name, where they name one: that window is not the row's, which the row keeps |
 //! | `pairing` | not carried to the object: a decision's fact, read of the store's rows. The object derives its own at its build ([`pairing_descriptor`] reads it). [`facts()`] keeps the standing row's, and so does the controller's door, whose log carries none. A row that states none pairs by its object's own, so [`facts()`] lays the pairing facts a worker's spec holds among the row's labels |
 //! | `overload` | not carried to the object by a holder built with no thresholds: nothing judges its workers. Under a host whose own load monitor judges it ([`Objects::with_overload_thresholds`]), the object's thresholds: the row's own, each over the host's default for its signal, the usage as a ratio. A row of the external runtime takes no default, and no row takes one while the host's document switches it off ([`Objects::state_overload_switch`]). [`facts()`] states the thresholds of the object's own registration over the standing row's. A replacement by id states them whole: one it leaves out is cleared ([`Over::Replaced`]) |
+//!
+//! No fact of a row lands in the other fields of a worker's spec, and a
+//! row's object holds each at the worker crate's default: `provider`,
+//! `priority`, `cost`, `kv_role`, `pairing_protocol`,
+//! `constrained_decoding`, `max_connection_attempts`,
+//! `load_monitor_interval_secs`, `multimodal_tensor_transport`,
+//! `multimodal_shm_min_bytes`, `zmq_handshake_address`, and the spec's own
+//! partial overrides `health`, `http_pool` and `resilience`. A value a row
+//! states as a label of such a field's name stays a label, for what reads
+//! the label. `bootstrap_host` is no fact of a row either: the worker crate
+//! derives it at the object's build, from its address where its wire
+//! carries a host.
+//!
+//! One of these facts can move behind an object's build: the KV transfer
+//! engine id in force on it, which a host's health loop reads again of an
+//! engine that came back. [`facts()`] reads the id in force. On a replica
+//! that leads, [`HealthAdapter`] has the row written again where the id
+//! left the one the object was built with, ahead of the status the same
+//! probe gives, and the object laid in its place is built with it. The
+//! engine's own word stands over a label an operator wrote. A registration
+//! that stays in the row's life and states no such label keeps the row's.
+//! Each door states it, as it states a row's stream and its life: the
+//! host's own, and a served controller's registration call.
 //!
 //! A new object starts at its row's status. A replacement takes the
 //! standing object's running state, including its status. From there an
@@ -49,14 +73,15 @@
 //! holder ([`RowRevision`]), with every fact of the row the object does not
 //! hold as stated: inside the crate the two together state the row
 //! (`Objects::row_of`). No credential and no connector is a row's fact. A
-//! host hands the holder its connector ([`Objects::with_connector`]). It
-//! keeps its workers' credentials in [`Credentials`] and hands the keeper
-//! to the holder ([`Objects::with_credentials`]). A credential is bound to
-//! the rows its registrations wrote: a row no registration of this host
-//! stated takes none. Where a registration's answer says so, the host has
-//! the holder lay the address's objects again ([`Objects::lay_again`]).
-//! [`registration_into_store_keeping_credentials`] has the holder make these
-//! calls, with the keeper the holder was built with.
+//! host hands the holder its connector ([`Objects::with_connector`]). An
+//! object takes one key alone: the worker key a controller is started
+//! with, on the rows its own discovery made. A host can hand the holder
+//! its own HTTP clients too ([`Objects::with_http_clients`]): each object
+//! that dials over HTTP takes its client there, and a client certificate
+//! the host built them with reaches every such worker. A host can hand the
+//! holder its own breaker settings as well
+//! ([`Objects::with_circuit_breaker`]): each object is built with them, and
+//! on the worker crate's default where the host hands none.
 //!
 //! # The adapters
 //!
@@ -101,10 +126,6 @@
 //! workers to settle and removes their rows. The steps write the store
 //! through the door. [`Objects`] remains the registry's one writer.
 //!
-//! The health loop's refresh of a worker's engine has an entry of its own
-//! ([`MembershipWriter::refreshed`]). It asks no maker, and writes the row's
-//! labels and no other fact.
-//!
 //! # What the module does not hold
 //!
 //! It builds no registry and no engine. The host builds the registry and
@@ -113,7 +134,6 @@
 //! drives. The collector under it starts a task for each worker it streams
 //! and ends them at the stop. It names nothing of the controller.
 
-mod credentials;
 mod found;
 mod health;
 mod kv;
@@ -133,12 +153,11 @@ pub(crate) mod reach;
 mod remainder;
 pub(crate) mod steps;
 
-pub use credentials::{Credentials, KeptCredential, RegistrationInFlight};
 #[cfg(feature = "controller")]
 pub(crate) use found::stated;
 pub use found::{facts, pairing_descriptor};
 pub use health::HealthAdapter;
-pub use kv::{KvAdapter, KvHost, SkipReason, SkippedSubscriptions};
+pub use kv::{KvAdapter, KvHost, SkipReason};
 pub use kv_feed::KvFeed;
 #[cfg(feature = "controller")]
 pub(crate) use kv_read::EventIndexes;
@@ -150,20 +169,21 @@ pub use members::Members;
 pub use members::{EncodeColumns, OpenAdmission};
 #[cfg(feature = "controller")]
 pub(crate) use membership_writer::{
-    awaits_connect, drain, lay, lay_one, lay_ready, refresh, stating, take, Ready, Stated, Turn,
+    asks_events_under, awaits_connect, drain, keep_engine_id, lay, lay_one, lay_ready, stating,
+    take, Ready, Stated, Turn,
 };
 pub use membership_writer::{
     MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Over, Precondition, Remover,
+    RowRevision,
 };
-#[cfg(feature = "controller")]
-pub(crate) use object::dial_address;
 pub use object::object;
-pub use objects::{Objects, RowRevision};
+#[cfg(feature = "controller")]
+pub(crate) use object::{dial_address, runtime};
+pub use objects::Objects;
 pub use steps::{
-    registrant_of, registration_into_store, registration_into_store_keeping_credentials,
-    removal_from_store, remover_of, DrainWorkersInStore, NoCredentials, RegistrantError,
-    RemoveWorkersFromStore, WriteWorkersToStore, DISCOVERY, DRAIN_WORKERS_IN_STORE_STEP,
-    REMOVE_WORKERS_FROM_STORE_STEP, WRITE_WORKERS_TO_STORE_STEP,
+    registrant_of, registration_into_store, removal_from_store, remover_of, DrainWorkersInStore,
+    RegistrantError, RemoveWorkersFromStore, WriteWorkersToStore, DISCOVERY,
+    DRAIN_WORKERS_IN_STORE_STEP, REMOVE_WORKERS_FROM_STORE_STEP, WRITE_WORKERS_TO_STORE_STEP,
 };
 
 #[cfg(all(test, feature = "controller"))]

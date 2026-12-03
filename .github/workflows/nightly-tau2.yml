@@ -151,7 +151,7 @@ jobs:
                "vllm_extra": "", "gpu_mem": "0.85", "startup_timeout": "600",
                "model_cache": "/models", "arm_mode": "concurrent",
                "max_model_len": "auto", "num_tasks": 30, "run_timeout": "5400"},  # cap like Blackwell legs — dense 27B is slow; bounds runtime + skips the airline task-44 straggler
-              # gpt-oss SMG arm passes NO tool parser (smg_tool empty) -> harmony auto-detect.
+              # gpt-oss SMG arm passes NO tool parser (smg_tool empty): the model card selects its table.
               {"name": "gpt-oss", "runner": "4-gpu-h100", "tp": 2,
                "gpu_a": "0,1", "gpu_b": "2,3",
                "model": "openai/gpt-oss-120b",
@@ -273,6 +273,10 @@ jobs:
           path: wheel
       - name: Setup vLLM env (provides vllm + grpc servicer + smg)
         uses: ./.github/actions/setup-vllm
+        with:
+          carrier_base_image: ${{ vars.SMG_CI_GPU_CARRIER_BASE_IMAGE }}
+          cuda_driver_version: ${{ vars.SMG_CI_GPU_RUNNER_CUDA_DRIVER_VERSION }}
+          image_repository: ${{ vars.SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY }}
       - name: Override vLLM with a per-commit main wheel (legs newer than the CI pin)
         # See nightly-bfcl.yml: legs the pinned vLLM release cannot serve set
         # vllm_commit + vllm_version. Skipped (matrix key absent) otherwise.

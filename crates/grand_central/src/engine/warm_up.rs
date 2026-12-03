@@ -5,7 +5,10 @@
 //! ruling ([`WarmUpRule::list_warming_rows`]), so the two never differ
 //! where the host asks it. The in-process engine does not ask it for a
 //! single request while the model's index of cache events holds no block:
-//! it names no warming row there.
+//! it names no warming row there. Nor does it ask under a tree index for a
+//! profile that is named its rows and reads its holders in a tree alone:
+//! a scorer of it reads sent prefixes, and no stage of it reads a
+//! request's holders from the cache events.
 
 /// How a host reads the rows a ruling named ([`WarmUpRule::list_warming_rows`])
 /// at an instant of the ruling's clock.

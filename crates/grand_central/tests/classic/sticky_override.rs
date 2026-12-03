@@ -91,6 +91,37 @@ impl Row {
         self.document(false, 14_400, 60)
     }
 
+    /// A round robin row's picks, turned to the start its sheet recorded.
+    /// A rotation starts where its policy first sights its list: at the
+    /// list's first worker in a registry made for the row, and here at a
+    /// row the engine's own claim draws. No engine repeats a start, so
+    /// such a row is held to the gateway's turns from the row's own first
+    /// pick: every pick moves by the rows between the two first picks. A
+    /// key's pin moves with them, since its first request took a turn.
+    /// Such a row moves no count and no worker's state, so its workers
+    /// stand alike and the turn changes nothing else. A row of any other
+    /// policy is answered as it ran.
+    fn turned_to(&self, picked: Vec<usize>, recorded: &[usize]) -> Vec<usize> {
+        if self.policy != "round_robin" {
+            return picked;
+        }
+        let picks_alone = |step: &Step| matches!(step, Step::Pick { .. });
+        assert!(
+            self.steps.iter().all(picks_alone),
+            "{}: a round robin row holds requests alone",
+            self.name
+        );
+        let rows = self.workers.len();
+        let (Some(&mine), Some(&theirs)) = (picked.first(), recorded.first()) else {
+            return picked;
+        };
+        let turn = (theirs + rows - mine % rows) % rows;
+        picked
+            .into_iter()
+            .map(|place| (place + turn) % rows)
+            .collect()
+    }
+
     /// The settings' document for the row's policy, with every setting of
     /// the policy at its flag's default.
     fn document(
@@ -284,8 +315,8 @@ fn run(row: &Row, draw: u64) -> Result<Vec<usize>, String> {
 /// its refusal of the row's form.
 fn replay(row: &Row) -> Replayed {
     match &row.outcome {
-        Outcome::Sequence(_) => match run(row, 0) {
-            Ok(picked) => Replayed::Ran(Outcome::Sequence(picked)),
+        Outcome::Sequence(recorded) => match run(row, 0) {
+            Ok(picked) => Replayed::Ran(Outcome::Sequence(row.turned_to(picked, recorded))),
             Err(why) => Replayed::Refused(why),
         },
         Outcome::Counts { draws, .. } => {
@@ -516,9 +547,10 @@ fn bucket_draws_for_a_key_and_then_follows_its_pin() {
 /// models, a key seen first under three assignments, each pin order after a
 /// failover, and at the cap a pin that follows, a pick on the pinned worker
 /// again, a pick on a worker at the cap, every worker at the cap and the
-/// policy's draw.
+/// policy's draw. Then a request with no key beside a pinned key under
+/// `delegate`, over round robin, random, a pick of two and cache-aware.
 pub const INLINE: &str = r#"{
-  "recorded_from": "26f90083091e4dd791420febd88beda3bef3faac",
+  "recorded_from": "c75b44dee16c6b1d7c1f070be1494e96923ec12b",
   "policy": "sticky_override",
   "rows": [
     {
@@ -574,7 +606,7 @@ pub const INLINE: &str = r#"{
       "steps": [
         {"pick": {"key": "k1", "model": "m"}}
       ],
-      "outcome": {"counts": {"draws": 6000, "counts": [2020, 1989, 1991]}}
+      "outcome": {"counts": {"draws": 6000, "counts": [1992, 1995, 2013]}}
     },
     {
       "name": "sticky-min-load-a-key-moves-off-a-worker-that-is-down-and-the-first-owner-leads-again",
@@ -698,7 +730,66 @@ pub const INLINE: &str = r#"{
         {"held": {"key": "k1", "on": [2, 0, 0]}},
         {"pick": {"key": "k1", "model": "m"}}
       ],
-      "outcome": {"counts": {"draws": 6000, "counts": [1959, 2013, 2028]}}
+      "outcome": {"counts": {"draws": 6000, "counts": [2081, 1935, 1984]}}
+    },
+    {
+      "name": "sticky-delegate-round-robin-turns-one-rotation-for-no-key-and-for-a-new-key",
+      "policy": "round_robin",
+      "assignment": "delegate",
+      "workers": [{"in_flight": 0, "keys": 0}, {"in_flight": 0, "keys": 0}, {"in_flight": 0, "keys": 0}],
+      "steps": [
+        {"pick": {"key": null, "model": "m"}},
+        {"pick": {"key": "k1", "model": "m"}},
+        {"pick": {"key": null, "model": "m"}},
+        {"pick": {"key": "k2", "model": "m"}},
+        {"pick": {"key": null, "model": "m"}},
+        {"pick": {"key": "k3", "model": "m"}},
+        {"pick": {"key": null, "model": "m"}},
+        {"pick": {"key": "k1", "model": "m"}},
+        {"pick": {"key": null, "model": "m"}}
+      ],
+      "outcome": {"sequence": [0, 1, 2, 0, 1, 2, 0, 1, 1]}
+    },
+    {
+      "name": "sticky-delegate-a-request-with-no-key-is-the-policy-s-draw-beside-a-pinned-key",
+      "policy": "random",
+      "assignment": "delegate",
+      "workers": [{"in_flight": 9, "keys": 0}, {"in_flight": 0, "keys": 0}, {"in_flight": 3, "keys": 0}],
+      "steps": [
+        {"pick": {"key": "k1", "model": "m"}},
+        {"pick": {"key": null, "model": "m"}}
+      ],
+      "outcome": {"counts": {"draws": 6000, "counts": [2003, 2029, 1968]}}
+    },
+    {
+      "name": "sticky-delegate-a-request-with-no-key-is-the-policy-s-pick-beside-a-pinned-key",
+      "policy": "power_of_two",
+      "assignment": "delegate",
+      "workers": [{"in_flight": 5, "keys": 0}, {"in_flight": 0, "keys": 0}],
+      "steps": [
+        {"pick": {"key": "k1", "model": "m"}},
+        {"loads": [0, 5]},
+        {"pick": {"key": null, "model": "m"}},
+        {"pick": {"key": "k1", "model": "m"}},
+        {"pick": {"key": null, "model": "m"}},
+        {"loads": [5, 0]},
+        {"pick": {"key": null, "model": "m"}}
+      ],
+      "outcome": {"sequence": [1, 0, 1, 0, 1]}
+    },
+    {
+      "name": "sticky-delegate-cache-aware-places-a-request-with-no-key-beside-a-pinned-key",
+      "policy": "cache_aware",
+      "assignment": "delegate",
+      "workers": [{"in_flight": 5, "keys": 0}, {"in_flight": 0, "keys": 0}, {"in_flight": 3, "keys": 0}],
+      "steps": [
+        {"pick": {"key": "k1", "model": "m"}},
+        {"loads": [0, 5, 3]},
+        {"pick": {"key": null, "model": "m"}},
+        {"pick": {"key": "k1", "model": "m"}},
+        {"pick": {"key": null, "model": "m"}}
+      ],
+      "outcome": {"sequence": [1, 0, 1, 0]}
     }
   ]
 }"#;
@@ -711,17 +802,19 @@ pub const INLINE: &str = r#"{
 /// whole.
 mod sends {
     use std::{
+        borrow::Cow,
         collections::{HashMap, VecDeque},
         sync::Arc,
         time::{Duration, Instant},
     };
 
+    use kv_index::TokenTree;
     use smg_grand_central::{
         document::{AppliedSpec, Assignment},
         engine::{
-            Constraints, DecisionEngine, HashSeeds, Identity, InProcess, LentList, ListCell,
-            PlacedBy, PromptHashes, Request, RequestFacts, RequestMaker, SessionVerdict,
-            WorkerLists,
+            CacheIndex, CacheIndexes, DecisionEngine, HashSeeds, Identity, InProcess, LendsLists,
+            LentList, ListCell, Phase, PlacedBy, PromptHashes, Request, RequestFacts, RequestMaker,
+            SessionVerdict, TokenKey, WorkerLists,
         },
         store::GatewayId,
         tracking::{self, DecisionGuard, TransportClass},
@@ -753,12 +846,41 @@ mod sends {
         InProcess::new(AppliedSpec::validate(&document).expect("the document validates"))
     }
 
-    /// A request stated ahead, with the list its host lends and the reports
-    /// it hands.
+    /// A gateway's token tree of the prompts it sent its workers, lent to
+    /// its engine. The host keeps no index of cache events.
+    struct Lends(Arc<TokenTree>);
+
+    impl CacheIndexes for Lends {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+
+        fn token_tree(&self, _: &str, _: Phase) -> Option<Arc<TokenTree>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
+    /// [`engine`] under a host that lends it a token tree of its own, a
+    /// page of sixteen tokens: the block of the settings' document.
+    fn lending(policy: &str, overridden: bool) -> InProcess {
+        let engine = engine(policy, overridden);
+        let tree = Arc::new(TokenTree::with_config(16, Default::default()));
+        engine.affinity().set_indexes(Arc::new(Lends(tree)));
+        engine
+    }
+
+    /// A request stated ahead, with the list its host lends, the reports
+    /// it hands, and the token ids its host names as the prompt's entry in
+    /// the token tree it lends, where the request has one.
     struct Asks<'a> {
         request: Request<'a>,
         members: LentList<'a>,
         loads: &'a Arc<LoadSnapshot>,
+        entry: Option<&'a [u32]>,
     }
 
     impl RequestMaker for Asks<'_> {
@@ -770,12 +892,18 @@ mod sends {
             self.request
         }
 
-        fn workers(&self) -> WorkerLists<'_> {
-            WorkerLists::Single(self.members)
-        }
-
         fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
             Some(self.loads)
+        }
+
+        fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+            Some(TokenKey::of(Cow::Borrowed(self.entry?), 0))
+        }
+    }
+
+    impl LendsLists for Asks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.members)
         }
     }
 
@@ -790,11 +918,7 @@ mod sends {
     /// `list` lent with `cell`, the cell its host keeps beside it: the host
     /// states nothing of its workers.
     fn lent<'a>(list: &'a Arc<[Arc<dyn Worker>]>, cell: &'a ListCell) -> LentList<'a> {
-        LentList {
-            workers: list,
-            cell,
-            facts: None,
-        }
+        LentList::of(list, cell)
     }
 
     /// A gateway's side of its engines: one list of worker objects, the
@@ -874,8 +998,34 @@ mod sends {
             &self,
             engine: &'e InProcess,
             members: LentList<'_>,
-            (key, tokens, nth): (&'static str, u32, u32),
+            asked: (&'static str, u32, u32),
             prompt: Option<&PromptHashes>,
+            by_id: bool,
+        ) -> Decided<'e> {
+            self.decide_stated(engine, members, asked, (prompt, None), by_id)
+        }
+
+        /// [`Self::decide`] for a request whose host names its prompt's
+        /// entry in the token tree it lends `engine`: the prompt's token
+        /// ids, `entry`. A header handed its key.
+        fn decide_entry(
+            &self,
+            engine: &'e InProcess,
+            members: LentList<'_>,
+            asked: (&'static str, u32, u32),
+            entry: &[u32],
+        ) -> Decided<'e> {
+            self.decide_stated(engine, members, asked, (None, Some(entry)), false)
+        }
+
+        /// A request that states its prompt by its blocks' hashes, by its
+        /// entry in a lent token tree, or not at all.
+        fn decide_stated(
+            &self,
+            engine: &'e InProcess,
+            members: LentList<'_>,
+            (key, tokens, nth): (&'static str, u32, u32),
+            (prompt, entry): (Option<&PromptHashes>, Option<&[u32]>),
             by_id: bool,
         ) -> Decided<'e> {
             let session_key = match key {
@@ -893,13 +1043,10 @@ mod sends {
                 prompt.write_to(&mut facts);
             }
             let asks = Asks {
-                request: Request {
-                    id: b"request",
-                    facts,
-                    constraints: Constraints::default(),
-                },
+                request: Request::of(b"request", facts),
                 members,
                 loads: &self.loads,
+                entry,
             };
             let decided =
                 DecisionGuard::decide_under(engine, GatewayId::LOCAL, &asks, self.at(nth));
@@ -1354,8 +1501,14 @@ mod sends {
     /// worker it placed the request on, and it is not asked at a pinned
     /// request (`:736-739`). So the twin is asked, and writes a prompt,
     /// wherever the engine under the override does: no pinned request's
-    /// prompt is in either record, and each request the policy places goes
+    /// prompt is in either tree, and each request the policy places goes
     /// to one worker under both.
+    ///
+    /// Each engine's host lends it a token tree of its own, as a gateway
+    /// lends its policy's ([`lending`]), and names each prompt's token ids
+    /// as its entry there. Under a tree index a decision of this policy
+    /// reads no record of its own: under a host that lends no tree it is
+    /// named no holder.
     ///
     /// Under its cap, and at it on even rounds, a key's request states a
     /// prompt of its own. At the cap on odd rounds it grows the key's first
@@ -1364,9 +1517,9 @@ mod sends {
     /// pinned request's on even rounds and one the policy placed on odd
     /// rounds:
     ///
-    /// - A pinned request's prompt is in no record, so the policy places
+    /// - A pinned request's prompt is in no tree, so the policy places
     ///   its repeat as a prompt nobody was sent, and on another worker than
-    ///   the pin's more often than not. An engine that recorded the pinned
+    ///   the pin's more often than not. An engine that stored the pinned
     ///   request would send the repeat to the pin's worker, and its twin
     ///   would not.
     /// - A prompt the policy placed goes back to its worker.
@@ -1381,20 +1534,19 @@ mod sends {
     #[test]
     fn cache_aware_places_under_the_override_as_the_policy_alone_places() {
         for workers in [3, 16] {
-            let (keyed, alone) = (engine("cache_aware", true), engine("cache_aware", false));
+            let (keyed, alone) = (lending("cache_aware", true), lending("cache_aware", false));
             let queued: Vec<i32> = (0..workers).map(|at| at * 700).collect();
             let mut host = Host::new(&queued);
             let (list, cell) = (Arc::clone(&host.list), ListCell::default());
             let members = lent(&list, &cell);
             // A prompt of its own: 1,024 tokens no other prompt holds. A
             // prompt that grows a key's first one: that prompt whole, then
-            // 256 tokens of its own. Hashed as each engine's document reads
-            // a prompt.
-            let prompt = |engine: &InProcess, (first, of): Stated| {
+            // 256 tokens of its own. Its token ids are its entry in each
+            // engine's lent tree.
+            let prompt = |(first, of): Stated| -> Vec<u32> {
                 let own = if first.is_some() { 256 } else { 1_024 };
                 let head = first.map_or(0..0, |first| first * 100_000..first * 100_000 + 1_024);
-                let tokens: Vec<u32> = head.chain(of * 100_000..of * 100_000 + own).collect();
-                engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN)
+                head.chain(of * 100_000..of * 100_000 + own).collect()
             };
             let mut pins = Pins::default();
             // Each key's first request, by its number.
@@ -1436,9 +1588,9 @@ mod sends {
                     None => (grows.then_some(first), nth),
                 };
                 let tokens = if stated.0.is_some() { 1_280 } else { 1_024 };
-                let hashes = prompt(&keyed, stated);
+                let entry = prompt(stated);
                 let asked = (key, tokens, nth);
-                let (guard, place, by) = host.decide_prompt(&keyed, members, asked, Some(&hashes));
+                let (guard, place, by) = host.decide_entry(&keyed, members, asked, &entry);
                 pins.rule(&host, key, (place, by));
                 pins.sent(&host, key, place, verdict(&guard));
                 let mut guards = vec![guard];
@@ -1446,10 +1598,8 @@ mod sends {
                     pinned += 1;
                     kept.push_back((stated, place));
                 } else {
-                    let hashes = prompt(&alone, stated);
                     let asked = ("", tokens, nth);
-                    let (twin, twin_place, _) =
-                        host.decide_prompt(&alone, members, asked, Some(&hashes));
+                    let (twin, twin_place, _) = host.decide_entry(&alone, members, asked, &entry);
                     assert_eq!(
                         place, twin_place,
                         "{workers} workers: request {nth}, {key:?}"
@@ -1753,5 +1903,201 @@ mod sends {
             );
             assert_eq!(places, [first, first, moved, moved], "{key:?}");
         }
+    }
+}
+
+/// The rows that hold a request with no key, played through the one call
+/// a gateway asks for a request, over worker objects
+/// ([`InProcess::place`](smg_grand_central::engine::InProcess::place)).
+/// The call reads a request's key off the header the document names, as a
+/// gateway's does, so the engine says itself whether the request states
+/// one. Under a policy that one pick decides, a request with no key is
+/// then answered by that pick ahead of its making. Each request must go
+/// where the gateway sent it. A request with no key comes back with no
+/// key derived, and under such a policy with no event owed: the policy's
+/// own pick, as with the override off.
+#[cfg(feature = "in-process")]
+pub mod through_the_one_call {
+    use std::sync::Arc;
+
+    use serde::Deserialize;
+    use smg_grand_central::{
+        document::AppliedSpec,
+        engine::{HeaderRead, InProcess, LentList, ListCell, PlaceRequest, WorkerLists},
+        tracking::{self, Side, TransportClass},
+    };
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker, worker::WorkerStatus};
+
+    use super::{Row, Step, WorkerState, HEADER};
+    use crate::{same_outcome, Outcome};
+
+    /// The model every such row asks for.
+    const MODEL: &str = "m";
+
+    /// A sheet's rows, read past its head.
+    #[derive(Deserialize)]
+    struct Sheet {
+        rows: Vec<Row>,
+    }
+
+    /// The row's workers as a gateway holds them: worker objects, each
+    /// with the requests and the routing keys the row states on it.
+    fn fleet(workers: &[WorkerState]) -> Arc<[Arc<dyn Worker>]> {
+        let object = |(i, state): (usize, &WorkerState)| {
+            let worker = ready_worker(&format!("http://worker-{i}:8000"), MODEL);
+            (0..state.in_flight).for_each(|_| worker.increment_load());
+            for k in 0..state.keys {
+                worker.increment_routing_key_load(&format!("held-{i}-{k}"));
+            }
+            worker
+        };
+        workers.iter().enumerate().map(object).collect()
+    }
+
+    /// A step that moves a count or a worker's state, as the recorder
+    /// moved it on the gateway's worker objects. A request moves none.
+    fn moved(list: &[Arc<dyn Worker>], step: &Step) {
+        match step {
+            Step::Pick { .. } => {}
+            Step::Down(i) => list[*i].set_status(WorkerStatus::NotReady),
+            Step::Up(i) => list[*i].set_status(WorkerStatus::Ready),
+            Step::Loads(loads) => {
+                for (worker, &want) in list.iter().zip(loads) {
+                    while worker.load() < want as usize {
+                        worker.increment_load();
+                    }
+                    while worker.load() > want as usize {
+                        worker.decrement_load();
+                    }
+                }
+            }
+            Step::Held { key, on } => {
+                for (worker, &want) in list.iter().zip(on) {
+                    while worker.routing_key_inflight(key) < usize::from(want) {
+                        worker.increment_routing_key_load(key);
+                    }
+                    while worker.routing_key_inflight(key) > usize::from(want) {
+                        worker.decrement_routing_key_load(key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A row's engine over its fleet, as a gateway holds both.
+    struct Host {
+        engine: &'static InProcess,
+        list: Arc<[Arc<dyn Worker>]>,
+        /// Whether one pick of the row's policy decides a request.
+        one_pick: bool,
+    }
+
+    impl Host {
+        /// One request through the one call, with `key` under the
+        /// document's header: the worker it went to. Its dispatch and its
+        /// end are said at once where the placement owes them, so no
+        /// request stands in flight but by the row's own steps. A request
+        /// with no key that comes back with a key, or under a policy one
+        /// pick decides with an event owed, is no pick of the policy's.
+        fn placed(&self, members: LentList<'_>, key: Option<&str>) -> Result<usize, String> {
+            let keyed = key.map(|key| [(HEADER, key)]);
+            let headers: &dyn HeaderRead = keyed.as_ref().map_or(&(), |keyed| keyed);
+            let mut asked = PlaceRequest::of(MODEL, WorkerLists::Single(members));
+            asked.headers = headers;
+            let mut placement = self
+                .engine
+                .place(&asked)
+                .map_err(|why| format!("{why:?}"))?;
+            let went = |held: &Arc<dyn Worker>| Arc::ptr_eq(held, &placement.worker);
+            let at = self
+                .list
+                .iter()
+                .position(went)
+                .expect("a worker of the row");
+            let owes = placement.owes_events();
+            if key.is_none() && (placement.routing_key.is_some() || (self.one_pick && owes)) {
+                return Err(format!(
+                    "a request with no key came back with the key {:?}, events owed: {owes}",
+                    placement.routing_key
+                ));
+            }
+            if owes {
+                placement.sent(Side::Single);
+                let end = tracking::Outcome::reported(200, TransportClass::Ok)
+                    .with_served(Side::Single, placement.id());
+                placement.ended(Side::Single, end);
+            }
+            Ok(at)
+        }
+    }
+
+    impl Row {
+        /// Whether a request of the row carries no key.
+        fn asks_with_no_key(&self) -> bool {
+            let keyless = |step: &Step| matches!(step, Step::Pick { key: None, .. });
+            self.steps.iter().any(keyless)
+        }
+
+        /// The row through the one call, from a fresh engine over a fresh
+        /// fleet: its outcome in the recorded shape. A drawn row's last
+        /// request is asked of that one engine for every draw, behind the
+        /// steps ahead of it: it carries no key, so each ask is the
+        /// policy's own draw, whatever a key ahead of it pinned.
+        fn through(&self) -> Result<Outcome, String> {
+            let spec = AppliedSpec::validate(&self.spec()?).map_err(|err| err.to_string())?;
+            let host = Host {
+                // An engine as its host holds it: for the life of the process.
+                engine: Box::leak(Box::new(InProcess::new(spec))),
+                list: fleet(&self.workers),
+                one_pick: matches!(&*self.policy, "round_robin" | "random" | "passthrough"),
+            };
+            // The list as its host lends it: with the cell it keeps beside it.
+            let cell = ListCell::default();
+            let members = LentList::of(&host.list, &cell);
+            let mut picks = Vec::new();
+            for step in &self.steps {
+                match step {
+                    Step::Pick { key, model } => {
+                        assert_eq!(model, MODEL, "{}: the row's one model", self.name);
+                        picks.push(host.placed(members, key.as_deref())?);
+                    }
+                    step => moved(&host.list, step),
+                }
+            }
+            let (draws, last) = match &self.outcome {
+                Outcome::Sequence(recorded) => {
+                    return Ok(Outcome::Sequence(self.turned_to(picks, recorded)));
+                }
+                Outcome::Counts { draws, .. } => (*draws, picks.last()),
+            };
+            let keyless = matches!(self.steps.last(), Some(Step::Pick { key: None, .. }));
+            let Some(&first) = last.filter(|_| keyless) else {
+                return Err("a drawn row here ends with a request that carries no key".into());
+            };
+            let mut counts = vec![0_u32; host.list.len()];
+            counts[first] += 1;
+            for _ in 1..draws {
+                counts[host.placed(members, None)?] += 1;
+            }
+            Ok(Outcome::Counts { draws, counts })
+        }
+    }
+
+    /// The rows of a sheet that hold a request with no key, each played
+    /// through the one call: how many they are, and each one whose answer
+    /// is not the recorded one.
+    pub fn replay(text: &str) -> (usize, Vec<String>) {
+        let sheet: Sheet = serde_json::from_str(text).expect("a sheet of these rows");
+        let keyless = |row: &&Row| row.asks_with_no_key();
+        let rows: Vec<&Row> = sheet.rows.iter().filter(keyless).collect();
+        let defect = |row: &&Row| match row.through() {
+            Ok(here) if same_outcome(&row.outcome, &here) => None,
+            Ok(here) => Some(format!(
+                "{}: recorded {:?}, through the one call {here:?}",
+                row.name, row.outcome
+            )),
+            Err(why) => Some(format!("{}: {why}", row.name)),
+        };
+        (rows.len(), rows.iter().filter_map(defect).collect())
     }
 }

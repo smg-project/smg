@@ -10,7 +10,10 @@ use std::{
 };
 
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
-use smg_grand_central::engine::{LentList, PublishedList};
+use smg_grand_central::{
+    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList},
+    store::{EncodeHandoff, EncodeOffer},
+};
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     load,
@@ -158,6 +161,9 @@ pub(crate) struct ModelLabels {
     pub(crate) grammar_start: GrammarStart,
     /// The structural-tag vocabulary every worker's compiler takes.
     pub(crate) vocabulary: TagVocabulary,
+    /// The table the facts of the model's cards mark, when they mark one
+    /// (`symphony::formats::table_for_card`).
+    pub(crate) table: Option<symphony::formats::Table>,
 }
 
 /// What the regular HTTP workers of a generation say together to the
@@ -172,6 +178,25 @@ pub(crate) struct BodyFacts {
     pub(crate) aliased: bool,
     /// A worker rewrites the body it is sent.
     pub(crate) mutates: bool,
+}
+
+/// What an encode request's decision reads of a generation's encoders and
+/// prefills beside their lists, as Grand Central's class rule derives it
+/// ([`EncodeClasses`]): which encoders hand an item to which prefills. A
+/// snapshot keeps up to two ([`ModelWorkerSnapshot::encode_columns`]): one
+/// for the requests whose references carry per-item hints, and one for
+/// every other encode request. Each is made by the first request that
+/// reads it.
+#[derive(Debug)]
+pub(crate) struct EncodeColumns {
+    /// One entry an encoder of the gRPC encode pool, in the pool's order.
+    pub(crate) facts: Box<[EncoderFacts]>,
+    /// The encode class of each prefill of the gRPC prefill pool, in the
+    /// pool's order.
+    pub(crate) prefill_classes: Box<[u32]>,
+    /// Whether an encoder's end in this set is of the pushing form: only
+    /// such a fleet places a request's items as one.
+    pub(crate) pushes: bool,
 }
 
 /// Immutable membership snapshot. Route-specific projections are populated
@@ -201,9 +226,6 @@ pub struct ModelWorkerSnapshot {
     /// The compatible prefill/decode pairs per wire and pairing mode, built
     /// once from the pools above (see [`PdPairIndex`]).
     pd_pairs: [[OnceLock<Arc<PdPairIndex>>; PdPairingMode::COUNT]; PdWire::COUNT],
-    /// Whether a worker of this generation serves a Harmony model, kept from
-    /// the first request's reading (see [`Self::harmony`]).
-    harmony: OnceLock<bool>,
     /// The pools' window floors, each kept with the model id it was read
     /// for (see [`Self::window_floor`]).
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
@@ -214,6 +236,10 @@ pub struct ModelWorkerSnapshot {
     /// together (see [`Self::media`]). `MediaFacts` stays with the gates in
     /// `routers::grpc::multimodal`, so this module depends on that one.
     media: OnceLock<MediaFacts>,
+    /// What an encode request's decision reads of the encoders and the
+    /// prefills beside their lists (see [`Self::encode_columns`]): the
+    /// plain set, and the set of a request whose references carry hints.
+    encode_columns: [OnceLock<EncodeColumns>; 2],
     /// The consistent-hash ring over the URLs of this generation's members
     /// (see [`Self::hash_ring`]).
     hash_ring: OnceLock<Arc<HashRing>>,
@@ -229,33 +255,22 @@ impl ModelWorkerSnapshot {
             pools: std::array::from_fn(|_| OnceLock::new()),
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
-            harmony: OnceLock::new(),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: OnceLock::new(),
             media: OnceLock::new(),
+            encode_columns: [OnceLock::new(), OnceLock::new()],
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
         }
     }
 
-    /// Whether a worker of this membership generation serves a Harmony
-    /// model: `decide` reads the snapshot's workers on the first request
-    /// after the membership change, every request after it reads the kept
-    /// answer. A registration, a removal and a property rebuild each publish
-    /// a new snapshot, and so does a model refresh that changes a worker's
-    /// cards in place ([`WorkerRegistry::refresh_models`]), so the
-    /// per-worker card scans run once, not per request. The rule itself
-    /// stays with the router's detector.
-    pub(crate) fn harmony(&self, decide: impl FnOnce(&[Arc<dyn Worker>]) -> bool) -> bool {
-        *self.harmony.get_or_init(|| decide(&self.all))
-    }
-
     /// The window floor of `pool` for `model_id`: `read` reads the pool's
     /// workers on the first request after the membership change, every
     /// request after it reads the kept figure. Whatever changes a card
-    /// publishes a new snapshot (see [`Self::harmony`]). The rule that reads
-    /// a worker's window stays with the pipeline's context check, as
-    /// `harmony`'s stays with the router's detector.
+    /// publishes a new snapshot: a registration, a removal and a property
+    /// rebuild each do, and so does a model refresh that changes a worker's
+    /// cards in place ([`WorkerRegistry::refresh_models`]). The rule that
+    /// reads a worker's window stays with the pipeline's context check.
     ///
     /// The figure is kept with the model id it was read for, as spelled: a
     /// worker answers an id by the card that matches it and, with none, by
@@ -285,10 +300,9 @@ impl ModelWorkerSnapshot {
     /// them on the first request after the membership change, every request
     /// after it reads the kept answers, so preparing a request walks no
     /// worker, whatever the size of the fleet. Whatever changes a card
-    /// publishes a new snapshot (see [`Self::harmony`]), and a worker's
+    /// publishes a new snapshot (see [`Self::window_floor`]), and a worker's
     /// labels are read once, at its construction. The rules stay with the
-    /// stage that prepares a request's reading, as `harmony`'s stays with
-    /// the router's detector.
+    /// stage that prepares a request's reading.
     ///
     /// The answers are kept with the model id they were read for, as
     /// spelled, like a window floor ([`Self::window_floor`]). `None` for
@@ -327,7 +341,7 @@ impl ModelWorkerSnapshot {
     /// there are. The HTTP router asks the snapshot of the whole membership
     /// alone. A built-in worker holds what the answers hang on from its
     /// construction (the cards and the rank of its spec), so whatever
-    /// changes one publishes a new snapshot (see [`Self::harmony`]). A
+    /// changes one publishes a new snapshot (see [`Self::window_floor`]). A
     /// worker of another type may change an answer on the handle this
     /// snapshot holds: `read` says `None` for a pool with one, and a caller
     /// that is told `None` reads that pool itself at every decision. The
@@ -339,6 +353,49 @@ impl ModelWorkerSnapshot {
         *self
             .body_facts
             .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
+    }
+
+    /// What an encode request's decision reads of the gRPC encode pool and
+    /// the gRPC prefill pool beside their lists ([`EncodeColumns`]). A
+    /// generation keeps two sets: the plain one, and with `hinted` the one
+    /// of the requests whose references carry per-item hints, which the
+    /// stage reads by a rule of its own for them.
+    ///
+    /// `offer` reads each worker's end of the encode handoff for a set on
+    /// the first encode request that reads that set after the membership
+    /// change, placed or refused, and every request of the set after it
+    /// reads the kept columns. A worker states its end by its runtime, its labels
+    /// and its role, which it holds from its construction (see
+    /// [`Self::labels`]). The rule that reads an end stays with the encode
+    /// stage, and the rule that reads ends into classes is the engine's. A
+    /// gateway that starts no engine derives none.
+    pub(crate) fn encode_columns(
+        &self,
+        hinted: bool,
+        offer: impl Fn(&dyn Worker) -> EncodeOffer,
+    ) -> &EncodeColumns {
+        self.encode_columns[usize::from(hinted)].get_or_init(|| {
+            let encoders = self.pool(RoutingPool::GrpcEncode);
+            let prefills = self.pool(RoutingPool::GrpcPrefill);
+            let offers = |pool: &WorkerSnapshot| -> Vec<EncodeOffer> {
+                pool.iter().map(|worker| offer(worker.as_ref())).collect()
+            };
+            let (of_encoders, of_prefills) = (offers(encoders), offers(prefills));
+            let classes = EncodeClasses::derive(
+                members(encoders, &of_encoders),
+                members(prefills, &of_prefills),
+            );
+            EncodeColumns {
+                facts: classes.encoder_facts(&of_encoders),
+                // One entry a prefill, whether or not a class stands.
+                prefill_classes: (0..prefills.len())
+                    .map(|at| classes.prefill_class(at))
+                    .collect(),
+                pushes: of_encoders
+                    .iter()
+                    .any(|offer| offer.handoff == EncodeHandoff::Push),
+            }
+        })
     }
 
     /// The consistent-hash ring over the URLs of this generation's members,
@@ -460,6 +517,17 @@ impl ModelWorkerSnapshot {
     }
 }
 
+/// Each worker of `pool` as the encode class rule reads it: its runtime by
+/// name, and its end of the handoff at its place in `offers`.
+fn members<'a>(
+    pool: &'a [Arc<dyn Worker>],
+    offers: &'a [EncodeOffer],
+) -> impl Iterator<Item = EncodeMember<'a>> {
+    pool.iter().zip(offers).map(|(worker, offer)| {
+        EncodeMember::of(worker.metadata().spec.runtime_type.as_str(), offer)
+    })
+}
+
 impl Deref for ModelWorkerSnapshot {
     type Target = [Arc<dyn Worker>];
 
@@ -562,4 +630,5 @@ impl WorkerRegistryExt for WorkerRegistry {
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 #[cfg(test)]
+#[path = "../../../tests/unit/routers/common/snapshot/tests.rs"]
 mod tests;

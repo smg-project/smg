@@ -13,14 +13,14 @@ use std::{
 
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
+use super::holding;
 use crate::{
     document::spec::{AppliedSpec, Assignment, PolicySpec, RulePlaced},
     engine::{
-        decision::{Decision, PlacedBy, Target, Targets},
-        decision_engine::{Request, RequestMaker, WorkerLists},
+        decision::{Decision, Overlap, OverlapSource, Pick, PlacedBy, Target, Targets},
+        decision_engine::{Request, RequestMaker},
         framework::{Picker, TieBand},
-        in_process::InProcess,
-        list_cell::PublishedList,
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
         view::{Candidate, Constraints, Identity, RequestFacts},
     },
     policies::{power_of_two::PowerOfTwoMetric, random::Random},
@@ -133,7 +133,9 @@ impl RequestMaker for Asks<'_> {
     fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
         self.request
     }
+}
 
+impl LendsLists for Asks<'_> {
     fn workers(&self) -> WorkerLists<'_> {
         WorkerLists::Single(self.members.lent())
     }
@@ -353,4 +355,47 @@ fn the_end_of_a_request_kept_from_the_profile_moves_no_count_of_a_stock_stage() 
             assert_eq!(counts(), standing, "{name}: end {nth}");
         }
     }
+}
+
+/// A decision whose pick states that its first target holds `blocks` of
+/// the request's `of`.
+fn stating(blocks: u16, of: u16) -> Decision {
+    let mut targets = Targets::new();
+    targets.push(Target::default());
+    targets.state(Overlap {
+        blocks,
+        of,
+        source: OverlapSource::Index,
+        margin_held: false,
+    });
+    Decision::Pick(Pick {
+        targets,
+        ..Pick::default()
+    })
+}
+
+/// What a dispatch's worker holds of its prompt is the share its decision
+/// states, of the tokens its lease states, and never more than those. A
+/// decision that states no share states no holding. Neither does a lease
+/// of no stated tokens, nor a dispatch that took a target behind the
+/// first: the statement is of the pick's first target alone.
+#[test]
+fn a_dispatchs_holding_is_its_decisions_share_of_the_tokens_its_lease_states() {
+    let lease = |tokens: u32, target_index: u8| Lease {
+        target_index,
+        tokens,
+        ..Lease::default()
+    };
+    assert_eq!(holding(&stating(128, 256), &lease(4_096, 0)), 2_048);
+    assert_eq!(holding(&stating(256, 256), &lease(4_096, 0)), 4_096);
+    assert_eq!(holding(&stating(1, 3), &lease(1_000, 0)), 333);
+    assert_eq!(holding(&stating(300, 256), &lease(4_096, 0)), 4_096);
+    assert_eq!(holding(&stating(0, 256), &lease(4_096, 0)), 0);
+    assert_eq!(holding(&stating(128, 0), &lease(4_096, 0)), 0);
+    assert_eq!(holding(&stating(128, 256), &lease(0, 0)), 0);
+    assert_eq!(holding(&stating(128, 256), &lease(4_096, 1)), 0);
+    assert_eq!(
+        holding(&Decision::Pick(Pick::default()), &lease(4_096, 0)),
+        0
+    );
 }

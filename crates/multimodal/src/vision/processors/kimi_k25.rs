@@ -49,8 +49,8 @@ impl KimiK25Processor {
                 merge_size: DEFAULT_MERGE_SIZE,
                 in_patch_limit: DEFAULT_IN_PATCH_LIMIT,
                 patch_limit_on_one_side: DEFAULT_PATCH_LIMIT_ON_ONE_SIDE,
-                mean: PreProcessorConfig::CLIP_MEAN,
-                std: PreProcessorConfig::CLIP_STD,
+                mean: KIMI_K25_MEAN,
+                std: KIMI_K25_STD,
             },
         }
     }
@@ -365,5 +365,34 @@ mod tests {
             "raising in_patch_limit should raise the token count \
              ({raised_tokens} vs {default_tokens})"
         );
+    }
+
+    /// A config that names no mean and no std is normalized by the family's
+    /// own constants, 0.5 three times each, as the reference class is by its
+    /// defaults; the generic constants stood in for them. Four values of the
+    /// reference's tensor for a seeded 70x100 image, the last one a cell of
+    /// the padding. The two sides round the last bit differently, so each is
+    /// held to one part in a million.
+    #[test]
+    fn a_config_with_no_mean_and_std_normalizes_by_the_family_constants_as_the_reference() {
+        let image = crate::test_support::lcg_rgb_image(70, 100, 31);
+        let p = KimiK25Processor::from_preprocessor_config(&PreProcessorConfig::default());
+        let result = p.preprocess(&[&image]).unwrap();
+        assert_eq!(result.encoder_input.shape(), &[48, 3, 14, 14]);
+
+        let flat = result.encoder_input_flat();
+        assert_eq!(flat.len(), 28224);
+        for (index, reference) in [
+            (0, -0.976_470_6_f32),
+            (9408, 0.976_470_6),
+            (18817, 0.764_705_9),
+            (28223, -1.0),
+        ] {
+            assert!(
+                (flat[index] - reference).abs() < 1e-6,
+                "value {index}: {} against the reference's {reference}",
+                flat[index]
+            );
+        }
     }
 }

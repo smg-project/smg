@@ -2,7 +2,7 @@ use std::sync::mpsc;
 
 use super::*;
 use crate::{
-    document::{PolicySpec, SpecError},
+    document::PolicySpec,
     engine::{
         decision::{Pair, Pick, Target, Targets},
         view::{self, Health},

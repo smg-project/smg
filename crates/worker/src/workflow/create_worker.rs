@@ -382,7 +382,10 @@ pub fn validate_constrained_decoding_label(
 /// engine has named nothing yet. The label refresh of the worker's first
 /// transition into service reads it again, and a label set by hand on this
 /// line's advice would stand over the start the engine names then.
-fn unnamed_grammar_start_warning(
+///
+/// A label refresh says the same of a worker it leaves without a start: its
+/// step calls this with the report it read and the labels it wrote.
+pub fn unnamed_grammar_start_warning(
     url: &str,
     connection_mode: ConnectionMode,
     runtime_type: RuntimeType,
@@ -466,9 +469,12 @@ pub fn build_model_card(
 ) -> ModelCard {
     let mut card = card_from_labels(config.models.find(model_id), model_id, labels);
 
-    // Keep the card's own aliases and attach each new alias once.
+    // Keep the card's own aliases and attach each new alias once. The map
+    // names an alias once, so it can only repeat one the card came with:
+    // those alone are searched.
+    let own = card.aliases.len();
     for (alias, canonical) in model_aliases {
-        if canonical == &card.id && alias != &card.id && !card.aliases.contains(alias) {
+        if canonical == &card.id && alias != &card.id && !card.aliases[..own].contains(alias) {
             card.aliases.push(alias.clone());
         }
     }

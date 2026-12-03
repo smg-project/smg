@@ -50,17 +50,18 @@
 //!    under a millisecond of its dispatch span left at that read: the span
 //!    counts from the first read, and the answer's lease carries what is
 //!    left of it. The lease of an answer that does not leave is given up
-//!    at once: the store's release door first, then the engine told, as
-//!    abandoned under a closed fence and as a late decision past the
-//!    budget or the span.
+//!    at once, by the store's own door, which tells the engine
+//!    ([`MemoryStore::give_up`]): as abandoned under a closed fence and as
+//!    a late decision past the budget or the span. A decode call's answer
+//!    that does not leave takes back its one issue instead ([`take_back`]).
 //!
 //! A pick or shed past the last read can be sampled for Explain. Each
 //! decider counts its own answers and takes its ring's lock only to keep
 //! a sample. A reader takes the lock for one scan.
 //!
-//! A lease is what the next decisions read. The store counts the leases on
-//! file by the worker each books, and steps the count of the worker's
-//! object with each booking and freeing ([`crate::tracking::HostCount`]):
+//! A lease is what the next decisions read. The store steps the count of
+//! a worker's object where a lease books the worker and where it frees it
+//! ([`crate::tracking::HostCount`]):
 //! a decision over worker lists reads a worker's requests in flight there.
 //! A decision is made over what the decisions before it
 //! left on file. Each decider issues into a file of leases of its own,
@@ -128,14 +129,13 @@
 //! stream that ended: an answer that waits in an open stream's queue is
 //! not held back, and it leaves with the lease the word ended.
 //!
-//! What a lease does not do yet. A stage hears a lease's issue here, its
-//! release where its decider's last read or its stream's send stops its
-//! answer, where its stream's queue refuses it and where that stream ends
-//! with it still in the queue, its dispatch, completion and release at its
-//! gateway's word and its end at the dispatch deadline or where its
-//! request is asked again, and not the end of a lease whose gateway was
-//! let go: a document that names a stage in need of the calls stays
-//! refused.
+//! What a stage hears of a lease. Its issue here, its release where its
+//! decider's last read or its stream's send stops its answer, where its
+//! stream's queue refuses it and where that stream ends with it still in
+//! the queue, its dispatch, completion and release at its gateway's word,
+//! and its end at the dispatch deadline, where its request is asked again
+//! and where its gateway is let go. So a document may name a stage in
+//! need of the calls.
 //!
 //! A term mints 2^32 - 1 ids, and under every term but the last a leader
 //! leaves before they end. The first answer a term hands over with an id at
@@ -156,13 +156,17 @@
 //!
 //! What this build has no decision for is answered `Busy` with no reason,
 //! and its gateway decides it locally at once: a shed is a policy's word
-//! and reaches the client, and no policy spoke. Four arms, each counted
-//! by its cause ([`DecideStats`]): a decision that panics, an encode
-//! request or a decode frame that names no lease under a plan that pairs
-//! it, a request that carries its prompt as text
+//! and reaches the client, and no policy's word leaves here. Six arms,
+//! each counted by its cause ([`DecideStats`]): a decision that panics, a
+//! frame of the encode phase that states no `DecideRequest.encode` or a
+//! decode frame that names no lease under a plan that pairs it, a request
+//! that carries its prompt as text
 //! (the controller is to hash it, and a decision made as if the request
-//! carried no prefix would be another request's), and a pick the store
-//! mints no lease for, its term's ids being spent. A text is said
+//! carried no prefix would be another request's), a request that gets no
+//! pick while a replica's start document waits for its first lead, a pick
+//! the store mints no lease for, its term's ids being spent, and a pick
+//! that is no member of the store: its lookup does not list the
+//! worker. A pick with no lease is no answer. A text is said
 //! right after the fence and before the budget is read, so the count
 //! holds every text a leader took.
 //!
@@ -205,8 +209,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use super::{
-    election::ElectionObservation,
-    frame_decision::{self, FrameBuffers},
+    election::Leadership,
+    frame_decision::{self, DecodeUnissued, FrameBuffers},
     frame_loads::FrameLoads,
     lease_words::issuing,
     lifecycle,
@@ -218,14 +222,13 @@ use crate::{
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
-        framework::{release, Engine},
+        framework::{release, Engine, Issuing},
         view::{fingerprint, Phase},
     },
     service::{
-        elector::{term_said, Fence},
+        elector::term_said,
         proto::{self, busy::Reason},
     },
-    stages::lifecycle::Lifecycle,
     store::{
         AtWork, DecodeIssue, GatewayId, Hand, LeaseRefused, LookOutcome, MemoryStore, StoreSnapshot,
     },
@@ -343,9 +346,17 @@ pub(crate) struct DecideStats {
     /// the term past the width an id carries. Each leaves as `Busy` with
     /// no reason: a pick with no lease is no answer.
     pub(crate) unleased: AtomicU64,
-    /// Requests no pick was made of while the start's document of a
-    /// replica under a shared lease waited for its first lead. Each leaves
-    /// as `Busy` with no reason: no decision is made under no document.
+    /// Picks of a worker that is no member of the store, whose lookup
+    /// does not list the worker ([`LeaseRefused::NoMember`]):
+    /// a single's, a pair's side that is issued, a decode call's. Each
+    /// gets no lease and leaves as `Busy` with no reason. One whose
+    /// decision lost its term or its request's budget by its decider's
+    /// last read leaves under that reason, and is not counted here.
+    pub(crate) no_member: AtomicU64,
+    /// Requests no pick was made of under the unbound start: the
+    /// controller held no document, or its start's document waited for
+    /// its replica's first lead. Each leaves as `Busy` with no reason: no
+    /// decision is made under no document.
     pub(crate) awaited: AtomicU64,
     /// Requests their gateway said it asked again, holding no answer to
     /// the first ask: at 0 those that found no lease of the request
@@ -463,11 +474,17 @@ impl Shared {
             let mut samples = seats[index].lock();
             // The record names the binding its decision ran under, as the
             // in-process door's does: a decode call's is its pair's,
-            // whatever phase its frame states.
+            // whatever phase its frame states. Any other is the one its
+            // request resolved to, by the facts its frame states: they are
+            // read again here, where the decision's own stand no more.
             let request = &taken.request;
             let binding = match request.decode_of() {
                 Some(_) => engine.pair_position(request.model()),
-                None => engine.binding_position(request.model(), request.phase()),
+                None => {
+                    let mut lists = wire::Lists::default();
+                    let read = lists.of(request);
+                    engine.binding_position_of(&request.facts(&read, 0, 0), request.phase())
+                }
             };
             let asked = (taken.now, taken.gateway, request.id());
             samples.push(answer.0, binding, asked, &answer.1, None, [None; 2]);
@@ -486,30 +503,22 @@ pub(crate) struct Reads {
     /// The channel of the replica's load monitor: a decision reads the
     /// reports of the snapshot that stands on it.
     pub(crate) loads: LoadReceiver,
-    /// The controller's one fence.
-    pub(crate) fence: Arc<Fence>,
-    /// The election's last sight of the lease, for the term a `Busy`
-    /// carries.
-    pub(crate) standing: watch::Receiver<ElectionObservation>,
+    /// A copy of the replica's reader of who leads: a decision reads the
+    /// fence through it twice, and a `Busy` and a `Credit` carry the
+    /// highest term it knows.
+    pub(crate) lead: Leadership,
     pub(crate) clock: Clock,
     pub(crate) counts: Arc<DecideStats>,
 }
 
 impl Reads {
-    /// The highest term this replica knows, which a `Busy` and a `Credit`
-    /// carry: no answer of a replica falls in term, leading or not.
-    pub(crate) fn known_term(&self) -> u64 {
-        let seen = self.standing.borrow().term;
-        seen.max(self.fence.term())
-    }
-
     /// The `Busy` that answers the request `id` for `reason`, under the
     /// highest term this replica knows, counted at its reason.
     pub(crate) fn busy(&self, id: Vec<u8>, reason: Reason) -> proto::DecideAnswer {
         if let Some(count) = self.counts.busy.get(reason as usize) {
             count.fetch_add(1, Ordering::Relaxed);
         }
-        wire::busy(id, self.known_term(), reason)
+        wire::busy(id, self.lead.known_term(), reason)
     }
 }
 
@@ -650,9 +659,10 @@ impl DecisionSlots {
         (self.reads.clock)()
     }
 
-    /// The highest term this replica knows ([`Reads::known_term`]).
+    /// The highest term this replica knows ([`Leadership::known_term`]),
+    /// which a `Credit` carries.
     pub(crate) fn known_term(&self) -> u64 {
-        self.reads.known_term()
+        self.reads.lead.known_term()
     }
 
     /// A `Busy` of a stream's reader ([`Reads::busy`]).
@@ -1021,6 +1031,14 @@ impl Deciding {
     /// asked again ends its earlier lease there too, whatever becomes of
     /// its own decision. The two are words few requests say, behind one
     /// test.
+    ///
+    /// A leader that holds a watch for an unproven list decides nothing
+    /// ([`MemoryStore::decides_nothing`]): the watcher's host keeps the
+    /// list of the run before, and this replica's rows name none of it. The
+    /// request is answered `Busy` with no reason, as under no document,
+    /// and its host decides over the list it kept. It is said behind the
+    /// two words above, so their counts hold every request a leader took,
+    /// and ahead of the budget.
     fn judged<'a>(
         &self,
         request: &'a Checked,
@@ -1028,8 +1046,13 @@ impl Deciding {
         received: Instant,
         now: Instant,
     ) -> Result<(u64, DecisionCall<'a, Checked>), Reason> {
-        let Reads { fence, counts, .. } = &self.reads;
-        let term = fence.leader_term(now).ok_or(Reason::NotLeader)?;
+        let Reads {
+            store,
+            lead,
+            counts,
+            ..
+        } = &self.reads;
+        let term = lead.leading(now).ok_or(Reason::NotLeader)?;
         if request.says_more() {
             if request.has_text() {
                 counts.texts.fetch_add(1, Ordering::Relaxed);
@@ -1044,6 +1067,9 @@ impl Deciding {
                     None => self.asked_again(request, gateway),
                 }
             }
+        }
+        if store.decides_nothing(now) {
+            return Err(Reason::Unspecified);
         }
         let taken = DecisionCall::at(request, gateway, received, now);
         Ok((term, taken.ok_or(Reason::BudgetGoneOnArrival)?))
@@ -1084,7 +1110,7 @@ impl Deciding {
         let Reads {
             store,
             objects,
-            fence,
+            lead,
             clock,
             counts,
             ..
@@ -1141,7 +1167,7 @@ impl Deciding {
             let (decision, filed, beside) = match entry {
                 Entry::Single => {
                     let decided =
-                        frame_decision::decide(world, objects, &taken, frames, loads, own);
+                        frame_decision::decide(store, world, objects, &taken, frames, loads, own);
                     let (decision, booked) = made(decided, caught)?;
                     let filed =
                         frame_decision::issue(store, world, &taken, term, &decision, booked);
@@ -1160,12 +1186,15 @@ impl Deciding {
                     decode_alone(store, world, objects, &taken, term, theirs, caught)?
                 }
             };
-            // No pick, while the start's document of a replica under a
-            // shared lease waits for its first lead: a shed would say that
-            // a document refuses the request, and no document has landed.
-            // That is no decision. The mark is read behind a decision that
-            // booked nothing, and there alone: a pick pays nothing for it.
-            if matches!(filed, Ok(None)) && world.spec().awaits_document() {
+            // No pick under the unbound start, the generation of a store
+            // that holds no document: the controller was given no source,
+            // its spec store is empty, or its start's document waits for
+            // the replica's first lead. A shed would say that a document
+            // refuses the request, and none has read it. That is no
+            // decision, and the request is its gateway's to decide. The
+            // generation is read behind a decision that booked nothing,
+            // and there alone: a pick pays nothing for it.
+            if matches!(filed, Ok(None)) && world.spec().digest().is_none() {
                 counts.awaited.fetch_add(1, Ordering::Relaxed);
                 return Err(Reason::Unspecified);
             }
@@ -1186,7 +1215,7 @@ impl Deciding {
             let since = taken.since(handed);
             let left = DISPATCH_TTL.saturating_sub(since);
             let spent = matches!(filed, Ok(Some(_))) && left < wire::Leased::LEAST;
-            let failed = if fence.leader_term(handed) != Some(term) {
+            let failed = if lead.leading(handed) != Some(term) {
                 Some((Reason::NotLeader, ReleaseReason::Abandoned))
             } else if taken.outlasted(since) || spent {
                 counts.outlasted.fetch_add(1, Ordering::Relaxed);
@@ -1219,6 +1248,14 @@ impl Deciding {
                         counts.unleased.fetch_add(1, Ordering::Relaxed);
                         Err(Reason::Unspecified)
                     }
+                    // The pick is no member of the store, and its issuer
+                    // filed nothing for it: a single's, a pair's or a
+                    // decode call's. No answer either: its gateway decides
+                    // it locally.
+                    Err(LeaseRefused::NoMember) => {
+                        counts.no_member.fetch_add(1, Ordering::Relaxed);
+                        Err(Reason::Unspecified)
+                    }
                     // The store stands under another term than the fence
                     // showed: a take or a loss this decision straddled.
                     Err(_) => Err(Reason::NotLeader),
@@ -1229,9 +1266,10 @@ impl Deciding {
             if let Ok(Some(lease)) = filed {
                 let gateway = taken.gateway;
                 match beside {
-                    FiledBeside::Alone => give_up(store, world, gateway, &lease, None, ended),
-                    FiledBeside::Decode(decode) => {
-                        give_up(store, world, gateway, &lease, Some(&decode), ended);
+                    // The file tells of the sides it held: a decode filed
+                    // chosen leaves with its prefill.
+                    FiledBeside::Alone | FiledBeside::Decode(_) => {
+                        store.give_up(world, gateway, lease.id, ended);
                     }
                     FiledBeside::Issue(issue) => {
                         take_back(store, world, gateway, &lease, issue, ended);
@@ -1349,8 +1387,8 @@ enum Entry {
 type Filed = Result<Option<Lease>, LeaseRefused>;
 
 /// What a decision's lease was filed with, beside it: the thread's form of
-/// [`wire::Beside`], with a pair's decode side's whole lease, which a
-/// give-up tells of.
+/// [`wire::Beside`], with a pair's decode side's whole lease. A give-up
+/// reads none of it: the leases' file tells of the sides it held.
 #[derive(Clone, Copy)]
 enum FiledBeside {
     /// A single's lease, a pair's prefill side's whose decode comes later,
@@ -1410,9 +1448,9 @@ fn prefill(
         );
     }
     let decided = if encode {
-        frame_decision::decide_encode(world, objects, taken, frames, loads, own)
+        frame_decision::decide_encode(store, world, objects, taken, frames, loads, own)
     } else {
-        frame_decision::decide_pair(world, objects, taken, frames, loads, own)
+        frame_decision::decide_pair(store, world, objects, taken, frames, loads, own)
     };
     let (decision, booked) = made(decided, caught)?;
     let (filed, beside) =
@@ -1440,7 +1478,7 @@ fn stands_alone(
     (frames, loads, own): (&mut FrameBuffers, &Arc<LoadSnapshot>, &Part),
     caught: &mut bool,
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
-    let decided = frame_decision::decide_alone(world, objects, taken, frames, loads, own);
+    let decided = frame_decision::decide_alone(store, world, objects, taken, frames, loads, own);
     let (decision, booked) = made(decided, caught)?;
     let filed = frame_decision::issue(store, world, taken, term, &decision, booked);
     Ok((decision, filed, FiledBeside::Alone))
@@ -1498,6 +1536,11 @@ fn decode_alone(
 /// lease again: one that moved under the decision is refused there, behind
 /// the stages.
 ///
+/// A pick that is no member of the store is issued nothing
+/// ([`frame_decision::issue_decode`]). That is no refusal of the call: the
+/// pick goes on with no lease, and the last read judges it as a single's,
+/// behind the fence and the budget.
+///
 /// Out of line: no other request carries a part of it.
 ///
 /// # Errors
@@ -1519,12 +1562,18 @@ fn decode_call(
     if frame_decision::names_decode(world.spec(), taken.request) {
         return Err(busy_of(DecodeRefused::NotChosen));
     }
-    let decided = frame_decision::decide_decode(world, objects, taken, held, frames, loads, own);
+    let decided =
+        frame_decision::decide_decode(store, world, objects, taken, held, frames, loads, own);
     let (decision, booked) = made(decided, caught)?;
     let issued = frame_decision::issue_decode(store, world, taken, lease, &decision, booked);
-    Ok(match issued.map_err(busy_of)? {
-        Some((side, issue)) => (decision, Ok(Some(side)), FiledBeside::Issue(issue)),
-        None => (decision, Ok(None), FiledBeside::Alone),
+    Ok(match issued {
+        Ok(Some((side, issue))) => (decision, Ok(Some(side)), FiledBeside::Issue(issue)),
+        Ok(None) => (decision, Ok(None), FiledBeside::Alone),
+        Err(DecodeUnissued::Lease(refused)) => return Err(busy_of(refused)),
+        // A pick of no member, with no lease: judged where a single's is.
+        Err(DecodeUnissued::NoMember) => {
+            (decision, Err(LeaseRefused::NoMember), FiledBeside::Alone)
+        }
     })
 }
 
@@ -1560,32 +1609,7 @@ fn take_back(
 ) {
     if store.unissue_decode(gateway, lease.id, issue) {
         if let Some(engine) = issuing(world, lease) {
-            engine.on_released(lease, reason);
-        }
-    }
-}
-
-/// Gives up the lease of a decision whose answer does not leave: the
-/// store's release door first ([`crate::store::LeasesStore::released`],
-/// which applies what is handed ahead of it), then the engine that heard
-/// the issue, told once where the store held the lease: once a side of a
-/// pair's that was issued, which is given up whole. A lease the store no
-/// longer holds was ended by another hand, and nothing is told of it here.
-/// A pair's lease that hand ended one side of still stands, and each of
-/// its issued sides is told here: no gateway names a lease ahead of its
-/// answer.
-fn give_up(
-    store: &MemoryStore,
-    world: &StoreSnapshot,
-    gateway: GatewayId,
-    lease: &Lease,
-    decode: Option<&Lease>,
-    reason: ReleaseReason,
-) {
-    if crate::store::LeasesStore::released(store, gateway, lease.id, None, reason) {
-        let engine = world.spec().engine();
-        for side in std::iter::once(lease).chain(decode) {
-            engine.on_released(side, reason);
+            engine.released(lease, reason);
         }
     }
 }

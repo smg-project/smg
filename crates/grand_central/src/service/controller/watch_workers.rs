@@ -17,6 +17,45 @@
 //! role's word and the fence are read before the cut is taken and before
 //! each page and each entry is handed over.
 //!
+//! A standby serves the watch too, while it is synced with its leader's
+//! log. Its stream stands under no term and reads the standby's own log:
+//! the leader's events as the standby's applier lands them, each at the
+//! leader's place and term. A standby that is restored from a snapshot
+//! tells such a stream to start again: its log dropped the stream's
+//! place.
+//!
+//! A watcher that resumes from a place its standby has not applied yet is
+//! held until the applier lands it ([`Log::behind`]). It is told to start
+//! again where the log cannot come to that place.
+//!
+//! A leader holds a watcher too, in one case: its replica took its first
+//! lead over a store with no row, and the list it leads is unproven
+//! ([`MemoryStore::lead_taken`]). A watcher that resumes there from a place
+//! of another history followed another run. It holds a list that was
+//! proven, and keeps it while its stream stands open and silent. It is told
+//! to start again once this list is proven: a row stands, none reads
+//! pending, and no row and no status was written for [`SETTLE`]. The word's
+//! bound ends the hold whatever the rows read. From the first watch held so
+//! until then the leader decides nothing ([`MemoryStore::decides_nothing`]),
+//! so the watcher's host decides over the list it kept. A watch that asks
+//! for a snapshot is never held: its watcher may hold nothing. Nor is one
+//! that resumes from a place this log's own line passed and let go
+//! ([`Log::passed`]): its watcher follows this run, and is told to start
+//! again at once.
+//!
+//! Such a stream stands while its standby is synced. Each step asks what
+//! the open asked ([`Follows::at`]), behind the role's word and the fence.
+//! Where the standby is not synced the stream ends as a refused open is
+//! answered: `UNAVAILABLE`, by the leader that replica knows. So a change
+//! of leader ends it, at the step that reads no frame of the new leader.
+//! A parked stream is woken for that step by the role's word, which the
+//! serve tells at the sync's lapse and at each turn of the lag.
+//!
+//! A step that finds its own replica's fence leading stands under that
+//! term from there, and ends as a watch opened there does. A step between
+//! that replica's take and the opening of its fence ends the watch: the
+//! standby's loop forgets its frame once the replica holds the lease.
+//!
 //! No write wakes a watcher either. A stream the log holds nothing for
 //! parks its waker with the feed. A watched write wakes one task of the
 //! feed, once its store has let its locks go, and that task wakes the
@@ -26,12 +65,16 @@
 //! watch's runtime, and ended with the last feed; the serve does not tell
 //! it the stop and the drain does not join it, since it holds nothing a
 //! drain waits on. A write on a feed whose watches have all left still
-//! wakes it once, outside the locks.
+//! wakes it once, outside the locks. While its replica's list is unproven
+//! the task also wakes once a [`LOOK`] and reads the proof: the one timer
+//! here, for the word's time alone, and no watcher's.
 //!
 //! A watch of some models is told a write when a row it names serves one of
 //! them: the row the write left in the table, or the row it took out. A
 //! row's models change with its incarnation at the door, so a row leaves a
-//! watcher's models by a replacement, which names both rows.
+//! watcher's models by a replacement, which names both rows. A status
+//! entry names no row. It holds the models its row served at the write,
+//! and the same rule reads them.
 //!
 //! A membership entry the wire has no form for is told to no watch. The
 //! store writes none; one that lands is logged once a replica.
@@ -44,8 +87,6 @@
 //! with it, so the ceiling of watches bounds what a principal leaves
 //! unread.
 
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     pin::Pin,
     sync::Arc,
@@ -64,10 +105,13 @@ use tokio::{
 use tonic::{codegen::tokio_stream::Stream, Status};
 use tracing::{info, warn};
 
-use super::{principal::Principal, worker_wire};
+use super::{principal::Principal, service::Follows, worker_wire};
 pub(super) use crate::document::operator::snapshot::PAGE_BYTES;
 use crate::{
-    document::operator::{snapshot::serves, SerialTurn},
+    document::operator::{
+        snapshot::{serves, serves_models},
+        SerialTurn,
+    },
     service::{
         elector::Fence,
         proto,
@@ -89,6 +133,21 @@ const HELD: usize = 64;
 /// ends there, and the watcher resumes by the place of the last event it
 /// took.
 const STALL: Duration = Duration::from_secs(30);
+
+/// How long the rows must read proven at one epoch before a leader's
+/// unproven list is proven ([`Looks::settled`]).
+///
+/// The leader has no word of the registrations still to come: a
+/// discovery's provider tells no end of its first pass, and a fleet of
+/// control calls is registered by a caller outside. So the list is read as
+/// whole once no row and no status was written for this long. Too short,
+/// and the list is short by the workers whose registration outlasts it:
+/// each comes as an event. Too long, and a held watcher waits that much
+/// longer. No option sets it.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// How often the feed's task looks at an unproven list.
+const LOOK: Duration = Duration::from_secs(1);
 
 /// The watches one principal holds open at a replica. A gateway follows a
 /// replica with one watch and holds one more across a reconnect: twice
@@ -116,9 +175,6 @@ pub(crate) struct Feed {
     /// watch leaves, and by the last snapshot call out with no watch open:
     /// a copy of every row is held only while a reader can share it.
     rows: Arc<Mutex<Option<Arc<StoreCheckpoint>>>>,
-    /// The cuts of every row this feed took, for a case.
-    #[cfg(test)]
-    cuts: Arc<AtomicUsize>,
 }
 
 impl Feed {
@@ -136,8 +192,6 @@ impl Feed {
             teller: Arc::default(),
             unwired: Arc::default(),
             rows: Arc::default(),
-            #[cfg(test)]
-            cuts: Arc::default(),
         }
     }
 
@@ -150,10 +204,23 @@ impl Feed {
     /// store: of the feed a write wakes this task alone, however many
     /// watch.
     ///
-    /// The task takes nothing of a watch. `role` is the replica's word, one
-    /// for every watch: the watch that starts the task hands it a handle of
-    /// its own.
-    fn start(&self, mut role: watch::Receiver<Option<u64>>) {
+    /// While the list of `store`'s replica is unproven, the task wakes once
+    /// a [`LOOK`] too. It reads the proof there and turns the word where
+    /// the rows are settled ([`Looks::look`]). A write or a word that wakes
+    /// the task first puts the look off by one [`LOOK`]: a list that is
+    /// written still is not settled. The word's bound is read at every
+    /// turn, whatever woke the task ([`Looks::bound`]): a list written more
+    /// often than a look still ends at its bound. A turn that turns the
+    /// word wakes the parked streams as any wake does: a held one then
+    /// reads the word and is told to start again. The task looks until one
+    /// of its turns turned the word ([`MemoryStore::list_owes_a_look`]):
+    /// the bound's passing alone ends no look, so no stream held ahead of
+    /// the bound waits behind it for a write.
+    ///
+    /// The task takes nothing of a watch. `role` is the replica's word and
+    /// `store` its store, one of each for every watch: the watch that
+    /// starts the task hands it handles of its own.
+    fn start(&self, mut role: watch::Receiver<Option<u64>>, store: Arc<MemoryStore>) {
         let mut teller = self.teller.lock();
         // A live task alone counts. The set keeps one that ended until it
         // is joined: those are taken out first.
@@ -165,10 +232,27 @@ impl Feed {
         teller.spawn(async move {
             // The wakers of one turn, and whether the role is told still.
             let (mut woken, mut told) = (Vec::new(), true);
+            let mut looks = Looks::default();
+            // The clock a stream's step reads, and the timer below.
+            let now = || time::Instant::now().into_std();
             loop {
+                // Read at each turn: the word starts at a take, which the
+                // role's word tells, and a look of this task ends it for
+                // good. The clock is not asked here. A turn that starts
+                // behind the bound still owes the look that says so: a
+                // stream that read the hold ahead of the bound and parked
+                // behind this task's last wake is woken by it.
+                let unproven = store.list_owes_a_look();
                 tokio::select! {
                     () = landed.notified() => {}
                     word = role.changed(), if told => told = word.is_ok(),
+                    () = time::sleep(LOOK), if unproven => looks.look(&store, now()),
+                }
+                // The bound is read at every turn, whatever woke the task:
+                // a list written more often than a look puts every look
+                // off, and its word turns at the bound all the same.
+                if unproven {
+                    Looks::bound(&store, now());
                 }
                 // Taken out under the list's lock and woken outside it: a
                 // stream that parks meanwhile stands behind no wake.
@@ -239,8 +323,6 @@ impl Feed {
             return Arc::clone(cut);
         }
         let cut = Arc::new(objects.checkpoint(store));
-        #[cfg(test)]
-        self.cuts.fetch_add(1, Ordering::Relaxed);
         *kept = Some(Arc::clone(&cut));
         cut
     }
@@ -280,6 +362,61 @@ impl Feed {
             term = at.term,
             ?change,
             "a membership entry has no wire form: no watch is told it"
+        );
+    }
+}
+
+/// What the feed's task keeps of its looks at an unproven list: the epoch
+/// a look found the rows proven at, and when a look first found it.
+#[derive(Debug, Default)]
+struct Looks(Option<(u64, Instant)>);
+
+impl Looks {
+    /// Whether the rows have read proven at one epoch for [`SETTLE`], with
+    /// this look at `now`. `proof` is the epoch they read proven at, and
+    /// none where no row stands or one reads pending
+    /// ([`MemoryStore::list_proof`]). An epoch that moved starts the time
+    /// again, and so does a look that finds no proof.
+    fn settled(&mut self, proof: Option<u64>, now: Instant) -> bool {
+        match (proof, self.0) {
+            (Some(epoch), Some((seen, since))) if epoch == seen => {
+                now.saturating_duration_since(since) >= SETTLE
+            }
+            (Some(epoch), _) => {
+                self.0 = Some((epoch, now));
+                false
+            }
+            (None, _) => {
+                self.0 = None;
+                false
+            }
+        }
+    }
+
+    /// One look at the list of `store` at `now`: the word turns to proven
+    /// where the rows are settled.
+    fn look(&mut self, store: &MemoryStore, now: Instant) {
+        if self.settled(store.list_proof(), now) {
+            Self::turn(store, true);
+        }
+    }
+
+    /// The bound's read at `now`, which every turn of the feed's task
+    /// makes whatever woke it: an unproven word whose bound has passed
+    /// turns to proven.
+    fn bound(store: &MemoryStore, now: Instant) {
+        if store.list_owes_a_look() && !store.list_unproven(now) {
+            Self::turn(store, false);
+        }
+    }
+
+    /// Turns the word of `store` to proven. One line says the turn, and
+    /// which of the two made it: the rows settled, or the bound passed.
+    fn turn(store: &MemoryStore, settled: bool) {
+        store.list_proven();
+        info!(
+            settled,
+            "the list of workers is proven: a held watch is told to start again"
         );
     }
 }
@@ -326,21 +463,51 @@ pub(crate) struct Source {
     /// The term this replica leads, if it leads one. A term is told at its
     /// start; that the replica leads none is told again at every move of
     /// the serve, since the word a stream found at its start may be the one
-    /// before the lead it was admitted under. A stream ends at the word
-    /// that this replica does not lead, whatever the word before it was.
+    /// before the lead it was admitted under. A stream under a term ends at
+    /// the word that this replica does not lead, whatever the word before
+    /// it was, and every stream where the word's teller is gone.
     pub(crate) role: watch::Receiver<Option<u64>>,
-    /// The term the watch was admitted under.
-    pub(crate) term: u64,
+    /// The term the watch stands under: the one it was admitted under on a
+    /// replica that led, or the first its stream found this replica to
+    /// lead. `None` for a watch a standby admitted, until then.
+    pub(crate) term: Option<u64>,
+    /// Whether this replica follows its leader in sync: what a watch under
+    /// no term asks at each step, as its open asked it ([`Follows::at`]).
+    pub(crate) follows: Arc<Follows>,
 }
 
 impl Source {
-    /// Whether this replica leads under the watch's term at this instant:
-    /// the fence alone. The open was admitted where the store's log led
-    /// that term. The log itself would follow a later term's event or a
-    /// snapshot's place; while the fence holds the term no other replica
-    /// leads a later one, so there is no leader to send either.
-    fn leads(&self) -> bool {
-        self.fence.leader_term(Instant::now()) == Some(self.term)
+    /// Whether the watch stands at this instant, by the fence alone. Under
+    /// a term it stands while this replica leads that term. The open was
+    /// admitted where the store's log led that term. The log itself would
+    /// follow a later term's event or a snapshot's place. While the fence
+    /// holds the term no other replica leads a later one, so there is no
+    /// leader to send either.
+    ///
+    /// Under no term the watch is a standby's, and no fence ends it: its
+    /// sync does ([`Self::unsynced`]). It takes the term this read finds
+    /// its replica leading: the log it reads goes on under that term. From
+    /// here the watch ends as one opened under it does.
+    fn stands(&mut self) -> bool {
+        let led = self.fence.leader_term(Instant::now());
+        match self.term {
+            Some(_) => led == self.term,
+            None => {
+                self.term = led;
+                true
+            }
+        }
+    }
+
+    /// The refusal that ends a watch still under no term at this instant:
+    /// none while its replica follows its leader in sync. It is the open's
+    /// own test and the open's own refusal ([`Follows::at`]), asked behind
+    /// the fence ([`Self::stands`]). A watch under a term reads no lag.
+    fn unsynced(&self) -> Option<Status> {
+        match self.term {
+            Some(_) => None,
+            None => self.follows.at(Instant::now()).err(),
+        }
     }
 
     /// The rows a watch starts from: the feed's cut at the log's last
@@ -458,10 +625,15 @@ impl Watching {
     /// Whether the word was told, since the watch's open or the stream's
     /// last poll, that this replica does not lead; or nobody is left to
     /// tell it. The word ends the stream whatever the word before it was.
+    /// A watch that stands under no term is a standby's: the word tells
+    /// it nothing new, and it ends where nobody is left to tell it. The
+    /// word wakes it all the same, and the step it wakes reads the sync.
     fn left(&mut self) -> bool {
         match self.source.role.has_changed() {
             Ok(false) => false,
-            Ok(true) => self.source.role.borrow_and_update().is_none(),
+            Ok(true) => {
+                self.source.role.borrow_and_update().is_none() && self.source.term.is_some()
+            }
             Err(_) => true,
         }
     }
@@ -650,10 +822,13 @@ pub(crate) fn open(
         "a watch's source reads the feed its readers were built over"
     );
     let seat = readers.seat(by)?;
-    // The role's word is the replica's, one for every watch: the feed's
-    // task wakes the parked streams by it, and takes nothing else of this
-    // watch.
-    source.feed.start(source.role.clone());
+    // The role's word is the replica's and so is the store, one of each
+    // for every watch: the feed's task wakes the parked streams by the
+    // word and reads the list's proof in the store, and takes nothing
+    // else of this watch.
+    source
+        .feed
+        .start(source.role.clone(), Arc::clone(&source.store));
     info!(
         by = %by.subject,
         ?start,
@@ -687,7 +862,9 @@ impl Asked {
 
     /// Whether a watch comes to the write: a row it names serves an asked
     /// model. A membership entry that names no row has no wire form, and
-    /// every watch comes to it: the first logs it ([`Feed::untold`]).
+    /// every watch comes to it: the first logs it ([`Feed::untold`]). A
+    /// status entry is read by its kind: it holds the models its row
+    /// serves, which is all the rule reads of a row.
     fn tells(&self, entry: &Entry) -> bool {
         match &entry.event {
             Event::Member { row, left, .. } => {
@@ -697,6 +874,7 @@ impl Asked {
                         .flatten()
                         .any(|row| self.serves(row))
             }
+            Event::Status { models, .. } => serves_models(&self.models, models),
             Event::Term | Event::Generation { .. } => false,
         }
     }
@@ -764,10 +942,13 @@ pub(super) fn fill_within<'a>(
 }
 
 impl Watching {
-    /// Steps at `now` until the stream has something for its watcher: each
+    /// Steps at `now` until the stream has something for its watcher. Each
     /// step reads the watcher's bound, the role's word and the fence, then
-    /// the stream's place. `Pending` where the log holds nothing for the
-    /// stream: no waker is parked here ([`Watching::park`]).
+    /// a standby's sync, then the stream's place. `Pending` where the log
+    /// holds nothing for the stream, where a standby's log has not come to
+    /// the place its watcher resumes from, and where a leader holds a
+    /// watcher of another run for its unproven list: no waker is parked
+    /// here ([`Watching::park`]).
     fn step(&mut self, now: time::Instant) -> Poll<Option<Told>> {
         loop {
             if matches!(self.at, At::Ended) {
@@ -787,16 +968,61 @@ impl Watching {
             // whatever the fence reads at this instant: a leader that
             // leaves says so before its fence closes. The fence is read
             // before the cut is taken and before each page and each entry
-            // is handed over.
-            if self.left() || !self.source.leads() {
-                let status = Status::aborted("this replica no longer leads under the watch's term");
-                return self.last(Err(status));
+            // is handed over. A standby's watch stands under no term, and
+            // ends here where nobody is left to tell its replica's role:
+            // the serve is over.
+            if self.left() || !self.source.stands() {
+                let why = match self.source.term {
+                    Some(_) => "this replica no longer leads under the watch's term",
+                    None => "this replica is stopping",
+                };
+                return self.last(Err(Status::aborted(why)));
+            }
+            // A watch still under no term stands while its replica follows
+            // its leader in sync. The sync is read behind the fence, and as
+            // the fence is: before the cut is taken and before each page
+            // and each entry is handed over. Where it is gone the stream
+            // ends as a refused open is answered.
+            if let Some(refused) = self.source.unsynced() {
+                return self.last(Err(refused));
             }
             match &mut self.at {
                 At::Ended => return Poll::Ready(None),
                 At::Start(Start::After(place)) => {
                     let place = *place;
-                    if !self.source.feed.log.holds(place) {
+                    let log = &self.source.feed.log;
+                    // A standby's log is its leader's as far as its applier
+                    // landed it. A place it may yet come to holds the
+                    // stream here until it does. A replica that leads reads
+                    // its own history: a place past its head is another's.
+                    if self.source.term.is_none() && log.behind(place) {
+                        return Poll::Pending;
+                    }
+                    if !log.holds(place) {
+                        // A leader whose list is unproven holds the stream
+                        // here, as a standby does above, where the place
+                        // is another history's: its watcher followed
+                        // another run and holds that run's list, a proven
+                        // one. A place this log's own line passed names a
+                        // watcher of this run that fell behind the ring:
+                        // it holds this run's list, an older copy, and
+                        // starts again as ever. The feed's task wakes a
+                        // held stream where the word turns, and it is
+                        // told to start again there. No bound of the
+                        // watcher runs meanwhile: it was handed nothing.
+                        // One line says the first watch held so, which is
+                        // where the leader stops deciding.
+                        let another = self.source.term.is_some() && !log.passed(place);
+                        let (store, now) = (&self.source.store, now.into_std());
+                        let first = !store.decides_nothing(now);
+                        if another && store.holds_watch(now) {
+                            if first {
+                                info!(
+                                    "a watch that resumed from another run's place is held: the list of workers is unproven, and this leader decides nothing until it is proven"
+                                );
+                            }
+                            return Poll::Pending;
+                        }
                         return self.start_again();
                     }
                     self.at = At::Tail(place, ReadStamp::default());

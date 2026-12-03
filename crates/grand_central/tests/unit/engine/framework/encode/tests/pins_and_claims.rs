@@ -1,4 +1,10 @@
+use std::sync::Mutex;
+
 use super::*;
+use crate::engine::{
+    sticky_sessions::{Claim, SessionRule, SessionTable},
+    view::Session,
+};
 
 /// [`engine`] under a sessions rule with no cap, which leaves a new key to
 /// the profile and says `word` of a request it places alone.
@@ -59,15 +65,14 @@ fn keyed(bed: &Bed, key: u64) -> RequestFacts<'static> {
     }
 }
 
-/// A pick keeps each side's word of who placed it beside a list this side
-/// numbered anew, as beside the host's own: the prefills cut to the classes
-/// an encoder serves, the decodes cut to the ones that take images, and
-/// both. A new key's pair is the stages' on both sides. The key's next
-/// request follows both pins, by the host's rows and past the loads: its
-/// pair is the rule's on both sides, and under the rule's word `untold`
-/// each side is kept from its profile. A list built anew for the host's
-/// rows said the stages of the prefill side, and a profile then heard of a
-/// request its rule keeps from it.
+/// A pick keeps each side's word of who placed it beside a side the pass
+/// holds to a part of its rows, as beside one it admits whole: the
+/// prefills held to the classes an encoder serves, the decodes held to
+/// the ones that take images, and both. A new key's pair is the stages'
+/// on both sides. The key's next request follows both pins, each inside
+/// its side's places and past the loads: its pair is the rule's on both
+/// sides, and under the rule's word `untold` each side is kept from its
+/// profile.
 ///
 /// A gateway's sticky map follows a pin under its cap among the workers
 /// its three-sided selection holds eligible, and asks the role's policy
@@ -76,16 +81,17 @@ fn keyed(bed: &Bed, key: u64) -> RequestFacts<'static> {
 /// `model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2651-2654`).
 /// The lines are main's at `9b72a221d`.
 #[test]
-fn a_rules_pick_states_who_placed_it_beside_a_pool_that_was_cut() {
+fn a_rules_pick_states_who_placed_it_beside_a_side_held_to_places() {
     let stages = (PlacedBy::Stages, false);
     for word in [spec::RulePlaced::Told, spec::RulePlaced::Untold] {
         let rule = (PlacedBy::Rule, word == spec::RulePlaced::Untold);
-        // Which lists are cut: none, the prefills, the decodes, both.
+        // Which sides are held to places: none, the prefills, the decodes,
+        // both.
         for (prefills, decodes) in [(false, false), (true, false), (false, true), (true, true)] {
-            let case = format!("{word:?}: prefills cut {prefills}, decodes cut {decodes}");
+            let case = format!("{word:?}: prefills held {prefills}, decodes held {decodes}");
             let engine = ruled(word);
             // Three rows a side, the second the emptiest. A side that is
-            // cut leaves its first row out: the first prefill's class has
+            // held leaves its first row out: the first prefill's class has
             // no encoder, and the first decode takes no image.
             let loaded = |role| {
                 let rows = [5, 0, 9].into_iter().zip(0..);
@@ -136,6 +142,7 @@ fn an_item_turned_away_behind_its_pair_takes_back_the_pairs_claims() {
     for profile in engine.profiles.iter_mut().map(own) {
         profile.filters.push(Box::new(RefusesTheKey));
     }
+    refold(&mut engine);
     // Two rows a side, the first the emptier. A request of two items: the
     // first is placed, and the second's stage turns the request away.
     let both = vec![Identity::hashed(11), Identity::hashed(12)];
@@ -228,6 +235,7 @@ fn an_item_turned_away_takes_back_the_claims_the_rules_assignment_made() {
     for profile in engine.profiles.iter_mut().map(own) {
         profile.filters.push(Box::new(RefusesTheKey));
     }
+    refold(&mut engine);
     // Two rows a side, the first the emptier. A request of two items: the
     // first is placed, and the second's stage turns the request away.
     let both = vec![Identity::hashed(11), Identity::hashed(12)];
@@ -267,4 +275,105 @@ fn an_item_turned_away_takes_back_the_claims_the_rules_assignment_made() {
     let (next, _) = bed.decide_asked(&engine, &served, &pool);
     assert_eq!(pair_of(&next), (1, 1), "a served key's pins");
     assert_eq!(verdicts(&next), [SessionVerdict::Pinned; 2]);
+}
+
+/// A later decision's claims, which [`ClaimsLater`] makes inside the encode
+/// pass: the table, the rule, each side's session with the worker the
+/// pair's decision claimed for it, and the later instant.
+type LaterClaims = (
+    Arc<SessionTable>,
+    SessionRule,
+    [(Session, WorkerId); 2],
+    u64,
+);
+
+/// [`RefusesTheKey`], with a later decision of the request's key made
+/// inside the encode pass. Where the filter first refuses the second item,
+/// behind the pair's pick and ahead of the pass's withdrawal, the key has
+/// idled out and the staged decision claims each side's worker at its own
+/// instant. It is staged once, whichever profile's filter runs first.
+#[derive(Debug)]
+struct ClaimsLater(Arc<Mutex<Option<LaterClaims>>>);
+
+impl framework::Filter for ClaimsLater {
+    fn name(&self) -> &'static str {
+        "claims-later"
+    }
+
+    fn keep(&self, facts: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        if facts.session_key != Identity::hashed(12) {
+            return true;
+        }
+        let staged = self.0.lock().expect("the staged decision").take();
+        if let Some((table, rule, sides, later)) = staged {
+            for (session, worker) in sides {
+                let seen = table.lookup(session, later, &rule);
+                assert_eq!(seen, [WorkerId(0); 2], "the key idled out");
+                assert_eq!(
+                    table.claim(session, seen, worker, later),
+                    Claim::Made(worker)
+                );
+            }
+        }
+        false
+    }
+}
+
+/// The withdrawal is dated by the request's instant on each side, so it
+/// takes back this decision's claims alone. The pair's decision claims a
+/// new key's prefill and its decode at the instant 10. A later decision of
+/// the key then claims the same two workers inside the pass, behind the
+/// key's idle end, and the second item's stage turns the request away. The
+/// pass's withdrawal leaves both later claims: each side's pin stands for
+/// that decision. A withdrawal that stated no instant is known by its
+/// worker alone, and took the later claim back with its own.
+///
+/// The two cases above state the instant 0, as every other request of this
+/// bed does, so they hold no instant. A pair's own withdrawal is held so by
+/// `a_pair_that_sheds_leaves_a_later_decisions_claim_on_its_prefill`.
+#[test]
+fn an_item_turned_away_leaves_a_later_decisions_claims_on_both_sides() {
+    let mut engine = manual_pairs();
+    let rule = engine
+        .bindings
+        .iter()
+        .find_map(|entry| entry.binding.sessions);
+    let rule = rule.expect("the settings' sessions rule");
+    let staged = Arc::new(Mutex::new(None));
+    for profile in engine.profiles.iter_mut().map(own) {
+        profile
+            .filters
+            .push(Box::new(ClaimsLater(Arc::clone(&staged))));
+    }
+    refold(&mut engine);
+    // Two rows a side, the first the emptier: the rule claims it on each
+    // side. A request of two items: the first is placed, and the second's
+    // stage turns the request away.
+    let mut bed = Bed::new();
+    bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 5)];
+    bed.prefill_classes = vec![1, 1];
+    bed.decodes = vec![row(0, Role::Decode, 1, 0), row(1, Role::Decode, 1, 5)];
+    bed.keys = vec![Identity::hashed(11), Identity::hashed(12)];
+    let pool = bed.asked().1;
+    let new = RequestFacts {
+        now_micros: 10,
+        ..keyed(&bed, 7)
+    };
+    let session = |phase| RequestFacts { phase, ..new }.session();
+    let sides = [
+        (session(Phase::Prefill), WorkerId(1_000)),
+        (session(Phase::Decode), WorkerId(2_000)),
+    ];
+    let idle_end = rule.ttl_micros.expect("a rule whose keys idle out");
+    let later = new.now_micros + idle_end + 2 * rule.sweep_micros;
+    let table = Arc::clone(&engine.sessions);
+    *staged.lock().expect("the staged decision") = Some((table, rule, sides, later));
+    let (turned, _) = bed.decide_asked(&engine, &new, &pool);
+    assert_eq!(shed_of(&turned).1, "claims-later");
+    let ran = staged.lock().expect("the staged decision").is_none();
+    assert!(ran, "the later decision claimed inside the pass");
+    for (session, worker) in sides {
+        let pins = engine.sessions.pins(session);
+        assert_eq!(pins, Some([worker, WorkerId(0)]), "the later claim");
+    }
 }

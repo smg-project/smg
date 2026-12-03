@@ -17,6 +17,14 @@
 //! which leaves such a lookup slower than the scalar loop; the arithmetic is
 //! a handful of lane-wise operations per 16 pixels.
 //!
+//! A patch layout cuts a channel into rows shorter than a vector step, read
+//! from pixels that interleave the three channels. On x86-64
+//! [`WireWriter::write_patches`] walks a whole [`PatchGrid`] with the formula:
+//! it gathers one channel of sixteen interleaved pixels with byte shuffles and
+//! runs the same arithmetic. A writer without the formula writes nothing and
+//! says so, and its processor walks the patches through the tables in a loop
+//! written for its own layout, which is cheaper there than a shared walk.
+//!
 //! The AArch64 path is the crate's only use of `core::arch` vector loads and
 //! stores, hence the local override of the workspace-wide
 //! `unsafe_code = "deny"`; every pointer it forms comes from an exact-size
@@ -152,7 +160,7 @@ impl WireWriter {
 
     /// The writer of `table` narrowed to `dtype`, through the tables alone:
     /// for values no [`PixelNorm`] describes.
-    fn of_table(table: &[[f32; 256]; 3], dtype: EncoderDtype) -> Option<Self> {
+    pub(crate) fn of_table(table: &[[f32; 256]; 3], dtype: EncoderDtype) -> Option<Self> {
         let half = |convert: fn(f32) -> u16| Self::Half {
             tables: Box::new(table.map(|channel| channel.map(convert))),
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -217,8 +225,8 @@ impl WireWriter {
     }
 
     /// [`Self::write_run`] for one channel of interleaved RGB pixels: the
-    /// `channel` byte of every pixel as `dst`, through the tables (a strided
-    /// source has no vector formula).
+    /// `channel` byte of every pixel as `dst`, through the tables (the vector
+    /// formula for a strided source is [`Self::write_patches`]).
     pub(crate) fn write_channel(&self, dst: &mut [u8], pixels: &[[u8; 3]], channel: usize) {
         debug_assert_eq!(dst.len(), pixels.len() * self.element_size());
         match self {
@@ -232,6 +240,144 @@ impl WireWriter {
                 let table = &tables[channel];
                 for (d, pixel) in dst.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
                     *d = table[usize::from(pixel[channel])].to_le_bytes();
+                }
+            }
+        }
+    }
+
+    /// [`Self::new`] for a caller that wants [`Self::write_patches`] alone:
+    /// `None` where that would write nothing, said before a table is built
+    /// where the dtype, the target or the core decides it.
+    pub(crate) fn for_patches(norm: &PixelNorm, dtype: EncoderDtype) -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        if dtype == EncoderDtype::BFloat16 && vector::detected() {
+            return Self::new(norm, dtype).filter(|writer| {
+                matches!(
+                    writer,
+                    Self::Half {
+                        formula: Some(_),
+                        ..
+                    }
+                )
+            });
+        }
+        let _ = (norm, dtype);
+        None
+    }
+
+    /// Writes the patches of `layout` over `rgb`, the image's interleaved RGB
+    /// bytes, as `dst` (two bytes per cell, in the order [`PatchGrid`] names)
+    /// with the vector formula, and says whether it did: a byte takes its
+    /// channel's word, a cell beyond the image the word of a zero byte.
+    /// `false`, with `dst` as it was, where this writer holds no formula for
+    /// a patch layout; its caller then walks the patches through the tables.
+    pub(crate) fn write_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool {
+        debug_assert_eq!(rgb.len(), layout.image.0 * layout.image.1 * 3);
+        debug_assert_eq!(dst.len(), layout.cells() * self.element_size());
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Half {
+            tables,
+            formula: Some(formula),
+        } = self
+        {
+            let pad = [0, 1, 2].map(|channel: usize| tables[channel][0].to_le_bytes());
+            formula.write_patches(dst, rgb, layout, pad);
+            return true;
+        }
+        false
+    }
+}
+
+/// A grid of `[3, patch, patch]` patches laid over an image of interleaved
+/// RGB bytes. On the wire the patches run row by row of the grid, each as its
+/// three channels, each channel as its `patch` rows of `patch` cells; a cell
+/// beyond the image is padding.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PatchGrid {
+    /// Width and height of the image, in pixels.
+    pub(crate) image: (usize, usize),
+    /// Patches across and down.
+    pub(crate) grid: (usize, usize),
+    /// Side of a patch, in pixels.
+    pub(crate) patch: usize,
+}
+
+impl PatchGrid {
+    /// The cells of the grid: three channels of `patch` by `patch` cells per
+    /// patch.
+    fn cells(&self) -> usize {
+        self.grid.0 * self.grid.1 * 3 * self.patch * self.patch
+    }
+
+    /// Walks the patch rows in wire order over `dst`, two bytes per cell.
+    /// `block(channel)` is called once per channel of a patch, and
+    /// `run(&state, cells, pixels)` with its answer for every row of that
+    /// block that lies on the image: `cells` are the row's cells on the
+    /// image and `pixels` the image from the row's first pixel on, at most
+    /// one image row of bytes, so it runs past the cells wherever the image
+    /// does. The cells beyond the image take `pad[channel]`.
+    ///
+    /// The rows and their pixels come from chunk iterators, not from an
+    /// index computed per row: a patch row is a dozen cells, and its bounds
+    /// checks would cost what its cells cost.
+    ///
+    /// # Panics
+    ///
+    /// Where `rgb` is not the image's bytes or `dst` not the grid's cells.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn rows<S>(
+        &self,
+        dst: &mut [u8],
+        rgb: &[u8],
+        pad: [[u8; 2]; 3],
+        mut block: impl FnMut(usize) -> S,
+        mut run: impl FnMut(&S, &mut [u8], &[u8]),
+    ) {
+        let (image_w, image_h) = self.image;
+        let (grid_w, grid_h) = self.grid;
+        let patch = self.patch;
+        // The walk's one length check, once an image: over other lengths the
+        // chunk iterators below would end early and leave cells of `dst` as
+        // they were, where an index per row would stop the request.
+        assert!(
+            rgb.len() == image_w * image_h * 3 && dst.len() == self.cells() * 2,
+            "a patch grid over slices of other lengths than its layout's"
+        );
+        if patch == 0 {
+            return;
+        }
+        let stride = (image_w * 3).max(1);
+        let row_bytes = patch * 2;
+        let mut patches = dst.chunks_exact_mut(3 * patch * row_bytes);
+        for top in (0..grid_h).map(|row| row * patch) {
+            for left in (0..grid_w).map(|column| column * patch) {
+                let Some(cells) = patches.next() else {
+                    return;
+                };
+                let inside = image_w.saturating_sub(left).min(patch);
+                let rows_inside = if inside > 0 {
+                    image_h.saturating_sub(top).min(patch)
+                } else {
+                    0
+                };
+                // The image from the patch's first pixel on: a row of the
+                // patch starts every `stride` bytes of it.
+                let pixels = if rows_inside > 0 {
+                    &rgb[(top * image_w + left) * 3..]
+                } else {
+                    &[]
+                };
+                let blocks = cells.chunks_exact_mut(patch * row_bytes);
+                for ((channel, cells), pad) in blocks.enumerate().zip(&pad) {
+                    let state = block(channel);
+                    let (rows, below) = cells.split_at_mut(rows_inside * row_bytes);
+                    for (row, line) in rows.chunks_exact_mut(row_bytes).zip(pixels.chunks(stride)) {
+                        let (cells, beyond) = row.split_at_mut(inside * 2);
+                        run(&state, cells, line);
+                        beyond.as_chunks_mut::<2>().0.fill(*pad);
+                    }
+                    below.as_chunks_mut::<2>().0.fill(*pad);
                 }
             }
         }
@@ -426,6 +572,8 @@ fn channel_blocks<'a>(
 /// `vector` module runs the arithmetic.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod formula {
+    #[cfg(target_arch = "x86_64")]
+    use super::PatchGrid;
     use super::{vector, PixelNorm};
 
     /// The bytes 0..=255 in order: the input that produces a whole table.
@@ -490,6 +638,29 @@ mod formula {
                 self.scale,
                 self.offset[channel],
                 self.reciprocal[channel],
+            );
+        }
+
+        /// Writes the patches of `layout` over `rgb` into `dst`, the cells
+        /// beyond the image as `pad`: the arithmetic of [`Self::write`], which
+        /// [`Self::reproducing`] checked, over each channel's bytes gathered
+        /// from the interleaved pixels.
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn write_patches(
+            &self,
+            dst: &mut [u8],
+            rgb: &[u8],
+            layout: &PatchGrid,
+            pad: [[u8; 2]; 3],
+        ) {
+            vector::write_bf16_patches(
+                dst,
+                rgb,
+                layout,
+                pad,
+                self.scale,
+                self.offset,
+                self.reciprocal,
             );
         }
     }
@@ -685,17 +856,30 @@ mod neon {
 /// a time, reached only through a formula built without the detection, which
 /// none is. No `unsafe`: the words move through `bytemuck` casts of
 /// exact-size arrays.
+///
+/// A build with AVX2 on for all of its code runs that one-value arithmetic
+/// and calls no kernel: `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
 mod avx2 {
     use core::arch::x86_64::{
         __m128i, __m256, __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256,
         _mm256_blend_epi16, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_cvtepi32_ps,
         _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi32, _mm256_div_ps, _mm256_mul_ps,
         _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_set1_epi32, _mm256_set1_ps,
-        _mm256_srli_epi32, _mm256_sub_ps, _mm_srli_si128,
+        _mm256_srli_epi32, _mm256_sub_ps, _mm_or_si128, _mm_shuffle_epi8, _mm_srli_si128,
     };
 
-    use multiversion::{multiversion, target::match_target};
+    use multiversion::multiversion;
+
+    use super::PatchGrid;
+    use crate::vision::rgb_runs::avx2::kernel_or_plain;
 
     /// Whether this core has the vector unit the formula runs on.
     pub(super) fn detected() -> bool {
@@ -706,20 +890,39 @@ mod avx2 {
     /// `src` into `dst`.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_bf16(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, reciprocal: f32) {
-        match_target! {
-            "x86_64+avx2" => write_bf16_avx2(dst, src, scale, offset, reciprocal),
-            _ => write_bf16_scalar(dst, src, scale, offset, reciprocal),
-        }
+        kernel_or_plain!(
+            write_bf16_avx2(dst, src, scale, offset, reciprocal),
+            write_bf16_scalar(dst, src, scale, offset, reciprocal)
+        );
     }
 
     /// `channel`'s `f32` words (four bytes each) for the pixel bytes of `src`
     /// into `dst`.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_f32(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, divisor: f32) {
-        match_target! {
-            "x86_64+avx2" => write_f32_avx2(dst, src, scale, offset, divisor),
-            _ => write_f32_scalar(dst, src, scale, offset, divisor),
-        }
+        kernel_or_plain!(
+            write_f32_avx2(dst, src, scale, offset, divisor),
+            write_f32_scalar(dst, src, scale, offset, divisor)
+        );
+    }
+
+    /// The `bfloat16` words of the patches of `layout` over `rgb`, the image's
+    /// interleaved RGB bytes, into `dst`; a cell beyond the image takes its
+    /// channel's `pad`.
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_patches(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        scale: f32,
+        offset: [f32; 3],
+        reciprocal: [f32; 3],
+    ) {
+        kernel_or_plain!(
+            write_bf16_patches_avx2(dst, rgb, layout, pad, scale, offset, reciprocal),
+            write_bf16_patches_scalar(dst, rgb, layout, pad, scale, offset, reciprocal)
+        );
     }
 
     /// 16 bytes as two vectors of eight `f32`s.
@@ -834,13 +1037,178 @@ mod avx2 {
         }
     }
 
-    /// The formula one value at a time, in the same `f32` operations and the
-    /// same rounding: the clone for a core without AVX2.
+    /// The byte shuffles that gather one channel of sixteen interleaved RGB
+    /// pixels. `GATHER[channel][third]` moves the channel's bytes of the
+    /// `third` sixteen of the forty-eight bytes to the lanes of their pixels
+    /// and zeroes the other lanes, so the three shuffled thirds OR into the
+    /// channel's sixteen bytes.
+    const GATHER: [[[u8; 16]; 3]; 3] = {
+        let mut masks = [[[0x80; 16]; 3]; 3];
+        let mut channel = 0;
+        while channel < 3 {
+            let mut pixel = 0;
+            while pixel < 16 {
+                let byte = pixel * 3 + channel;
+                masks[channel][byte / 16][pixel] = (byte % 16) as u8;
+                pixel += 1;
+            }
+            channel += 1;
+        }
+        masks
+    };
+
+    /// One channel's bytes of sixteen interleaved RGB pixels, by the channel's
+    /// row of [`GATHER`].
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn gathered(pixels: [u8; 48], masks: [__m128i; 3]) -> [u8; 16] {
+        let thirds: [__m128i; 3] = bytemuck::must_cast(pixels);
+        bytemuck::must_cast(_mm_or_si128(
+            _mm_or_si128(
+                _mm_shuffle_epi8(thirds[0], masks[0]),
+                _mm_shuffle_epi8(thirds[1], masks[1]),
+            ),
+            _mm_shuffle_epi8(thirds[2], masks[2]),
+        ))
+    }
+
+    /// The first `dst.len()` bytes of `words`, for a `dst` shorter than
+    /// `words`. From sixteen bytes up they go as two overlapping moves of
+    /// sixteen, which compile inline; a copy of a length the compiler cannot
+    /// see would be a call for every patch row.
+    #[inline]
+    fn store_head(dst: &mut [u8], words: &[u8; 32]) {
+        let len = dst.len();
+        match len.checked_sub(16) {
+            Some(start) if len <= words.len() => {
+                dst[..16].copy_from_slice(&words[..16]);
+                dst[start..].copy_from_slice(&words[start..len]);
+            }
+            _ => {
+                for (out, word) in dst.iter_mut().zip(words) {
+                    *out = *word;
+                }
+            }
+        }
+    }
+
+    /// One channel's `bfloat16` words for the first `cells.len() / 2` pixels
+    /// of `pixels`, interleaved RGB bytes that may run past them. A step reads
+    /// sixteen whole pixels where the slice holds them and a zero-padded copy
+    /// of what is left otherwise, and stores the words of the run alone.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn write_bf16_gathered(
+        cells: &mut [u8],
+        pixels: &[u8],
+        masks: [__m128i; 3],
+        scale: __m256,
+        offset: __m256,
+        reciprocal: __m256,
+        bias: __m256i,
+    ) {
+        debug_assert!(pixels.len() >= cells.len() / 2 * 3);
+        let (steps, tail) = cells.as_chunks_mut::<32>();
+        let mut rest = pixels;
+        for out in steps {
+            // A whole step of cells has its sixteen pixels.
+            let Some((window, after)) = rest.split_first_chunk::<48>() else {
+                return;
+            };
+            *out = bf16_words(gathered(*window, masks), scale, offset, reciprocal, bias);
+            rest = after;
+        }
+        if tail.is_empty() {
+            return;
+        }
+        let window = match rest.first_chunk::<48>() {
+            Some(window) => *window,
+            None => {
+                let mut window = [0u8; 48];
+                window[..rest.len()].copy_from_slice(rest);
+                window
+            }
+        };
+        let words = bf16_words(gathered(window, masks), scale, offset, reciprocal, bias);
+        store_head(tail, &words);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn write_bf16_patches_avx2(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        scale: f32,
+        offset: [f32; 3],
+        reciprocal: [f32; 3],
+    ) {
+        let masks: [[__m128i; 3]; 3] = bytemuck::must_cast(GATHER);
+        let scale = _mm256_set1_ps(scale);
+        let [red, green, blue] = offset;
+        let offset = [
+            _mm256_set1_ps(red),
+            _mm256_set1_ps(green),
+            _mm256_set1_ps(blue),
+        ];
+        let [red, green, blue] = reciprocal;
+        let reciprocal = [
+            _mm256_set1_ps(red),
+            _mm256_set1_ps(green),
+            _mm256_set1_ps(blue),
+        ];
+        let bias = _mm256_set1_epi32(0x8000);
+        let block = |channel: usize| (masks[channel], offset[channel], reciprocal[channel]);
+        layout.rows(
+            dst,
+            rgb,
+            pad,
+            block,
+            |&(masks, offset, reciprocal), cells, pixels| {
+                write_bf16_gathered(cells, pixels, masks, scale, offset, reciprocal, bias);
+            },
+        );
+    }
+
+    /// One byte through the formula, in the same `f32` operations and the
+    /// same rounding as the vector step.
+    #[inline]
+    fn bf16_scalar(value: u8, scale: f32, offset: f32, reciprocal: f32) -> [u8; 2] {
+        let bits = ((f32::from(value) * scale - offset) * reciprocal).to_bits();
+        ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes()
+    }
+
+    /// The formula one value at a time: the clone for a core without AVX2.
     fn write_bf16_scalar(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, reciprocal: f32) {
         for (out, &value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-            let bits = ((f32::from(value) * scale - offset) * reciprocal).to_bits();
-            *out = ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes();
+            *out = bf16_scalar(value, scale, offset, reciprocal);
         }
+    }
+
+    /// [`write_bf16_patches`] one value at a time: the clone for a core
+    /// without AVX2.
+    pub(super) fn write_bf16_patches_scalar(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        scale: f32,
+        offset: [f32; 3],
+        reciprocal: [f32; 3],
+    ) {
+        let block = |channel: usize| (channel, offset[channel], reciprocal[channel]);
+        layout.rows(
+            dst,
+            rgb,
+            pad,
+            block,
+            |&(channel, offset, reciprocal), cells, pixels| {
+                let pixels = pixels.as_chunks::<3>().0;
+                for (out, pixel) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                    *out = bf16_scalar(pixel[channel], scale, offset, reciprocal);
+                }
+            },
+        );
     }
 
     fn write_f32_scalar(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, divisor: f32) {
@@ -854,20 +1222,20 @@ mod avx2 {
     /// mean comes off.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_bf16_steps(dst: &mut [u8], src: &[u8], factor: f32, mean: f32) {
-        match_target! {
-            "x86_64+avx2" => write_bf16_steps_avx2(dst, src, factor, mean),
-            _ => write_bf16_steps_scalar(dst, src, factor, mean),
-        }
+        kernel_or_plain!(
+            write_bf16_steps_avx2(dst, src, factor, mean),
+            write_bf16_steps_scalar(dst, src, factor, mean)
+        );
     }
 
     /// [`write_bf16_steps`] with each word widened to its `f32` (four bytes
     /// each).
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_f32_steps(dst: &mut [u8], src: &[u8], factor: f32, mean: f32) {
-        match_target! {
-            "x86_64+avx2" => write_f32_steps_avx2(dst, src, factor, mean),
-            _ => write_f32_steps_scalar(dst, src, factor, mean),
-        }
+        kernel_or_plain!(
+            write_f32_steps_avx2(dst, src, factor, mean),
+            write_f32_steps_scalar(dst, src, factor, mean)
+        );
     }
 
     /// The bits of `value * factor - mean` for eight `f32`s with the
@@ -1053,6 +1421,210 @@ mod tests {
                 assert_eq!(written, expected, "{dtype}, channel {channel}");
             }
         }
+    }
+
+    /// A normalization with three distinct channels whose tables the vector
+    /// formula reproduces.
+    fn three_channel_norm() -> PixelNorm {
+        let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
+        PixelNorm {
+            scale: 1.0,
+            offset: [
+                0.481_454_66_f64 as f32 * into_bytes,
+                0.457_827_5_f64 as f32 * into_bytes,
+                0.408_210_73_f64 as f32 * into_bytes,
+            ],
+            divisor: [
+                0.268_629_54_f64 as f32 * into_bytes,
+                0.261_302_58_f64 as f32 * into_bytes,
+                0.275_777_11_f64 as f32 * into_bytes,
+            ],
+            channel_block: 1,
+        }
+    }
+
+    /// The bytes of an image whose channels differ and that holds every byte
+    /// value.
+    fn image_bytes(layout: &PatchGrid) -> Vec<u8> {
+        (0..layout.image.0 * layout.image.1 * 3)
+            .map(|index| (index * 131 + index / 3 * 17 + 5) as u8)
+            .collect()
+    }
+
+    /// The patches of `layout` cell by cell, each cell looked up on its own:
+    /// `word(channel, byte)` for a cell on the image, the word of a zero byte
+    /// beyond it.
+    fn patches_by_cell(
+        rgb: &[u8],
+        layout: &PatchGrid,
+        word: impl Fn(usize, u8) -> Vec<u8>,
+    ) -> Vec<u8> {
+        let (image_w, image_h) = layout.image;
+        let patch = layout.patch;
+        let mut cells = Vec::new();
+        for grid_y in 0..layout.grid.1 {
+            for grid_x in 0..layout.grid.0 {
+                for channel in 0..3 {
+                    for y in grid_y * patch..(grid_y + 1) * patch {
+                        for x in grid_x * patch..(grid_x + 1) * patch {
+                            let byte = if x < image_w && y < image_h {
+                                rgb[(y * image_w + x) * 3 + channel]
+                            } else {
+                                0
+                            };
+                            cells.extend(word(channel, byte));
+                        }
+                    }
+                }
+            }
+        }
+        cells
+    }
+
+    /// Grids that cover their image exactly, that run past its right and
+    /// bottom edges inside a patch, and that hold a column and a row wholly
+    /// beyond it, for patch sides below, at and above a vector step.
+    fn patch_layouts() -> Vec<PatchGrid> {
+        [1usize, 2, 5, 7, 8, 14, 15, 16, 17, 31, 32, 33, 40]
+            .into_iter()
+            .flat_map(|patch| {
+                [
+                    PatchGrid {
+                        image: (2 * patch, 2 * patch),
+                        grid: (2, 2),
+                        patch,
+                    },
+                    PatchGrid {
+                        image: ((2 * patch).max(2) - 1, (2 * patch).max(2) - 1),
+                        grid: (2, 2),
+                        patch,
+                    },
+                    PatchGrid {
+                        image: (patch + 1, 1),
+                        grid: (3, 2),
+                        patch,
+                    },
+                ]
+            })
+            .collect()
+    }
+
+    /// A grid of patches over interleaved pixels takes the tables' words on
+    /// the formula's path: every cell of every layout, into a buffer that held
+    /// other bytes, where the writer has a formula (`bfloat16` on a core with
+    /// the vector unit). A writer without one says so and leaves the buffer as
+    /// it was.
+    #[test]
+    fn a_grid_of_patches_takes_the_tables_words_in_every_layout() {
+        let norm = three_channel_norm();
+        let table = norm.table_f32();
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            let writer = WireWriter::new(&norm, dtype).unwrap();
+            #[cfg(target_arch = "x86_64")]
+            let by_formula = matches!(dtype, EncoderDtype::BFloat16) && vector::detected();
+            #[cfg(not(target_arch = "x86_64"))]
+            let by_formula = false;
+            assert_eq!(
+                WireWriter::for_patches(&norm, dtype).is_some(),
+                by_formula,
+                "{dtype}"
+            );
+            let word = |channel: usize, byte: u8| {
+                let value = table[channel][usize::from(byte)];
+                match dtype {
+                    EncoderDtype::BFloat16 => f32_to_bf16_bits(value).to_le_bytes().to_vec(),
+                    EncoderDtype::Float16 => f32_to_f16_bits(value).to_le_bytes().to_vec(),
+                    _ => value.to_le_bytes().to_vec(),
+                }
+            };
+            for layout in patch_layouts() {
+                let rgb = image_bytes(&layout);
+                let untouched = vec![0xAAu8; layout.cells() * writer.element_size()];
+                let expected = if by_formula {
+                    patches_by_cell(&rgb, &layout, word)
+                } else {
+                    untouched.clone()
+                };
+                let mut written = untouched;
+                let wrote = writer.write_patches(&mut written, &rgb, &layout);
+                assert_eq!(wrote, by_formula, "{dtype}, {layout:?}");
+                assert!(written == expected, "{dtype}, {layout:?}");
+            }
+        }
+    }
+
+    /// The clone of the patch formula for a core without the vector unit
+    /// writes the words the vector clone writes: the tables'.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_patch_formula_one_value_at_a_time_writes_the_tables_words() {
+        let norm = three_channel_norm();
+        let table = norm.table_f32();
+        let word = |channel: usize, byte: u8| {
+            f32_to_bf16_bits(table[channel][usize::from(byte)])
+                .to_le_bytes()
+                .to_vec()
+        };
+        let pad = [0, 1, 2].map(|channel: usize| f32_to_bf16_bits(table[channel][0]).to_le_bytes());
+        for layout in patch_layouts() {
+            let rgb = image_bytes(&layout);
+            let expected = patches_by_cell(&rgb, &layout, word);
+            let mut written = vec![0xAAu8; expected.len()];
+            vector::write_bf16_patches_scalar(
+                &mut written,
+                &rgb,
+                &layout,
+                pad,
+                norm.scale,
+                norm.offset,
+                norm.divisor.map(|divisor| 1.0 / divisor),
+            );
+            assert!(written == expected, "{layout:?}");
+        }
+    }
+
+    /// The patch formula over a wire buffer `wire_short` bytes and an image
+    /// `image_short` bytes shorter than the layout's.
+    #[cfg(target_arch = "x86_64")]
+    fn walk_short_slices(wire_short: usize, image_short: usize) {
+        let norm = three_channel_norm();
+        let layout = PatchGrid {
+            image: (5, 3),
+            grid: (2, 1),
+            patch: 4,
+        };
+        let rgb = image_bytes(&layout);
+        let mut wire = vec![0xAAu8; layout.cells() * 2 - wire_short];
+        vector::write_bf16_patches_scalar(
+            &mut wire,
+            &rgb[..rgb.len() - image_short],
+            &layout,
+            [[0; 2]; 3],
+            norm.scale,
+            norm.offset,
+            norm.divisor.map(|divisor| 1.0 / divisor),
+        );
+    }
+
+    /// A wire buffer shorter than the grid's cells stops the walk at its
+    /// length check; the chunk iterators alone would end in silence.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "a patch grid over slices of other lengths")]
+    fn a_patch_walk_over_a_short_wire_buffer_stops_at_its_length_check() {
+        walk_short_slices(2, 0);
+    }
+
+    /// An image shorter than its size stops the walk the same way.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[should_panic(expected = "a patch grid over slices of other lengths")]
+    fn a_patch_walk_over_a_short_image_stops_at_its_length_check() {
+        walk_short_slices(0, 3);
     }
 
     /// Tables no formula reproduces (arbitrary words) still come out as the

@@ -32,7 +32,7 @@ use openai_protocol::{
 use smg_grpc_client::{
     common_proto, connect_channel_with_timeout,
     engine_labels::{ModelInfo, ServerInfo},
-    sglang_proto,
+    sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
     tokenspeed_encoder::{tokenspeed_encoder_proto as tokenspeed_encoder, TokenSpeedEncoderClient},
     tokenspeed_proto, vllm_proto, OutputConstraint, SglangGenerateRequestOptions,
@@ -983,7 +983,8 @@ pub(crate) fn connected_backend_client(worker: &dyn Worker) -> Option<Arc<Backen
 
 // The encode-worker wires of a rendezvous handoff (the EPD encode stage's
 // dispatch): the encoder RPC of a gRPC encode worker and the encode frame of
-// a TokenSpeed encode server on the direct ZMQ lane.
+// a TokenSpeed encode server on the direct ZMQ lane. Behind them, the encoder
+// RPCs of a prepared-input handoff.
 
 /// Hand an encode request to a TokenSpeed encode server over its worker's
 /// ZMQ connection. Nothing answers it: the server ships the embedding to the
@@ -1035,6 +1036,55 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
         ));
     }
     Ok(())
+}
+
+/// Why an EPD encode dispatch failed.
+///
+/// `Status` preserves the gRPC error returned by an encoder worker (code,
+/// message, and metadata trailers such as `smg-media-fault` / `smg-media-code`)
+/// so the gateway can surface client and media errors accurately instead of
+/// collapsing them into a generic 502. `Transport` covers connection, protocol,
+/// and rendezvous-dispatch failures without a worker gRPC status.
+#[derive(Clone, Debug)]
+pub(crate) enum EncodeDispatchFailure {
+    Status(Box<tonic::Status>),
+    Transport(String),
+}
+
+impl std::fmt::Display for EncodeDispatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status) => std::fmt::Display::fmt(status, f),
+            Self::Transport(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Hand one encode request of a prepared request to an SGLang gRPC encode
+/// worker over its worker's own connection, under `timeout`. A worker
+/// without a connection, or on another wire, fails the send before the
+/// request leaves; a request the worker refuses preserves its `tonic::Status`
+/// (including media trailers) for the gateway to classify.
+pub(crate) async fn send_sglang_encode_rpc(
+    worker: &dyn Worker,
+    request: sglang_encoder::EncodeRequest,
+    timeout: Duration,
+) -> Result<(), EncodeDispatchFailure> {
+    let backend = get_backend_client(worker)
+        .await
+        .map_err(|e| EncodeDispatchFailure::Transport(e.to_string()))?
+        .ok_or_else(|| {
+            EncodeDispatchFailure::Transport("encoder connection unavailable".to_string())
+        })?;
+    let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
+        return Err(EncodeDispatchFailure::Transport(
+            "encoder requires SGLang gRPC".into(),
+        ));
+    };
+    client
+        .encode_native(request, timeout)
+        .await
+        .map_err(|status| EncodeDispatchFailure::Status(Box::new(status)))
 }
 
 /// Build a multimodal-carrying request (chat, messages) for a ZMQ backend: one

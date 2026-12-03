@@ -1,6 +1,12 @@
-//! What the Responses id generator and the strict schema walk allocate, pinned
-//! at today's counts, so the next change that formats an id or a path piece by
-//! piece fails a test rather than moving a number inside a benchmark's noise.
+//! What the Responses id generator, the read of a rerank answer, the strict
+//! schema walk, the cleanup of a replayed history, the merge of the root
+//! messages of a chat request, the read of the text of message evidence and
+//! the path a refused body is answered with allocate, pinned at today's
+//! counts, so the next change that formats an id or a path piece by piece,
+//! copies the keys of an answer or the call ids of a history, builds a new
+//! text for every merged message, or lets the text of the evidence grow push
+//! by push, fails a test rather than moving a number inside a benchmark's
+//! noise.
 //! A separate executable, so it can declare the counting allocator the pins
 //! need.
 
@@ -16,12 +22,18 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    collections::HashSet,
 };
 
 use openai_protocol::{
-    common::strict_schema_missing_additional_properties, responses::generate_id,
+    chat::{ChatCompletionRequest, ChatMessage, MessageContent},
+    common::strict_schema_missing_additional_properties,
+    decisions::DecisionsRequest,
+    rerank::RerankWorkerResponse,
+    responses::{generate_id, without_outputs_of_missing_calls, ResponseInputOutputItem},
+    validated::Normalizable,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 thread_local! {
     /// Allocation and reallocation calls this thread made.
@@ -78,6 +90,59 @@ fn generating_an_id_allocates_once() {
     assert_eq!(calls, 1, "one allocation per id");
 }
 
+/// An engine's rerank answer is read with its keys compared in place: the
+/// read allocates for the results, the document texts, the id and the
+/// usage, and makes no owned copy of a key. The id and the usage are
+/// buffered as a `Value` first, so a dependency that stores a `Value` in
+/// another way moves this figure; the case below holds the same claim on
+/// answers that buffer nothing.
+#[test]
+fn reading_a_rerank_answer_copies_no_key() {
+    let answer = r#"{"id":"rerank-1","results":[{"index":0,"relevance_score":0.9,"document":{"text":"alpha"}},{"index":1,"relevance_score":0.1,"document":{"text":"beta"}}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#;
+    let (response, calls) =
+        allocations_during(|| serde_json::from_str::<RerankWorkerResponse>(answer));
+    let response = response.expect("the answer reads");
+    eprintln!("allocation calls per rerank answer of two documents: {calls}");
+    assert_eq!(response.results.len(), 2);
+    assert_eq!(response.results[1].document.as_deref(), Some("beta"));
+    assert_eq!(calls, 9, "no allocation for a key: 14 with owned keys");
+}
+
+/// A key the visitors ignore costs no allocation either, on answers that
+/// buffer nothing, so neither figure rests on how a dependency stores a
+/// map: an answer of ignored keys around an empty list reads without one
+/// allocation, and a `{text}` object beside an ignored key costs what the
+/// same text costs as a plain string.
+#[test]
+fn an_ignored_key_of_a_rerank_answer_costs_nothing() {
+    let read = |answer: &str| {
+        let (response, calls) =
+            allocations_during(|| serde_json::from_str::<RerankWorkerResponse>(answer));
+        (response.expect("the answer reads"), calls)
+    };
+    let (empty, empty_calls) = read(r#"{"model":"m","object":"list","results":[]}"#);
+    let (plain, plain_calls) =
+        read(r#"{"results":[{"index":0,"relevance_score":0.9,"document":"alpha"}]}"#);
+    let (object, object_calls) = read(
+        r#"{"results":[{"index":0,"relevance_score":0.9,"document":{"title":"a","text":"alpha"}}]}"#,
+    );
+    eprintln!(
+        "allocation calls per rerank answer: {empty_calls} for ignored keys alone, \
+         {plain_calls} with a plain document, {object_calls} with a text object"
+    );
+    assert!(empty.results.is_empty());
+    assert_eq!(plain.results[0].document.as_deref(), Some("alpha"));
+    assert_eq!(object.results[0].document.as_deref(), Some("alpha"));
+    assert_eq!(
+        empty_calls, 0,
+        "no allocation for an ignored key: 3 with owned keys"
+    );
+    assert_eq!(
+        object_calls, plain_calls,
+        "a text object costs what the plain text costs: 2 more with owned keys"
+    );
+}
+
 /// A strict schema that pins every object node is the common request: the
 /// walk that looks for an unpinned node allocates nothing on it.
 #[test]
@@ -104,4 +169,252 @@ fn walking_a_pinned_strict_schema_allocates_nothing() {
         calls, 0,
         "a schema that holds the rule is walked without an allocation"
     );
+}
+
+/// The path a refused body is answered with is one text extended in place, so
+/// what a refusal allocates grows with the doublings of its buffers.
+#[cfg(feature = "axum")]
+#[test]
+fn refusing_a_body_allocates_by_the_doublings_of_its_path() {
+    use axum::{
+        body::{to_bytes, Body},
+        extract::FromRequest,
+        http::{Request, StatusCode},
+    };
+    use openai_protocol::validated::ValidatedJson;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime of one thread");
+    // The heads differ from one to the next, so the path shows their order.
+    let heads_of = |heads: usize| {
+        ["a", "b", "c"]
+            .into_iter()
+            .cycle()
+            .take(heads)
+            .collect::<Vec<_>>()
+    };
+    let posted = |heads: usize| {
+        let key = heads_of(heads).join(": ");
+        Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(format!("{{\"metadata\":{{\"{key}\":5}}}}")))
+            .expect("the request builds")
+    };
+    let read = |request: Request<Body>| {
+        runtime.block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            request,
+            &(),
+        ))
+    };
+    // Warm: what the first read of a thread sets up is not the pin's.
+    assert!(read(posted(2)).is_err(), "a number is no text of metadata");
+    let calls_of = |heads: usize| {
+        let request = posted(heads);
+        let (refused, calls) = allocations_during(|| read(request));
+        let response = refused.err().expect("a number is no text of metadata");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = runtime
+            .block_on(to_bytes(response.into_body(), usize::MAX))
+            .expect("the answer is read");
+        let answer: Value = serde_json::from_slice(&body).expect("the answer is JSON");
+        let path = format!("metadata.{}", heads_of(heads).join("."));
+        assert_eq!(
+            answer.pointer("/error/param").and_then(Value::as_str),
+            Some(path.as_str()),
+            "the path of {heads} heads holds them in order, a dot between two"
+        );
+        calls
+    };
+    let two = calls_of(2);
+    let (small, large) = (calls_of(1_000), calls_of(8_000));
+    eprintln!("allocation calls per refusal: {two}, {small} and {large}");
+    assert!(
+        small <= two + 32,
+        "a longer path costs the doublings of its buffers: {small} against {two}"
+    );
+    assert!(
+        large <= small + 8,
+        "eight times the path costs three more doublings of each buffer: {large} against {small}"
+    );
+    assert!(
+        large > small,
+        "the count sees the path grow: {large} against {small}"
+    );
+}
+
+/// The call id of the `index`th call of [`history`].
+fn call_id(index: usize) -> String {
+    format!("call_{index:024}")
+}
+
+/// A user message and `calls` function calls behind it, each followed by its
+/// output where `answered`: the JSON a stored history is read from.
+fn history(calls: usize, answered: bool) -> Value {
+    let mut items = vec![json!({"type": "message", "id": "msg_1", "role": "user",
+        "content": [{"type": "input_text", "text": "hi"}]})];
+    for index in 0..calls {
+        let call = json!({"type": "function_call", "call_id": call_id(index), "name": "calc",
+            "arguments": "{}", "status": "completed"});
+        items.push(call);
+        if answered {
+            let output = json!({"type": "function_call_output", "call_id": call_id(index),
+                "output": "1"});
+            items.push(output);
+        }
+    }
+    Value::Array(items)
+}
+
+/// A history that holds no tool output has nothing the cleanup could remove:
+/// it comes back as it came, without an allocation.
+#[test]
+fn cleaning_a_history_with_no_tool_output_allocates_nothing() {
+    let items: Vec<ResponseInputOutputItem> =
+        serde_json::from_value(history(64, false)).expect("the items deserialize");
+    let before = serde_json::to_value(&items).expect("the items serialize");
+    let (kept, calls) = allocations_during(|| without_outputs_of_missing_calls(items));
+    eprintln!("allocation calls per cleanup of 64 calls with no output: {calls}");
+    assert_eq!(
+        serde_json::to_value(&kept).expect("the items serialize"),
+        before
+    );
+    assert_eq!(
+        calls, 0,
+        "a history with no tool output is handed back as it came"
+    );
+}
+
+/// A history whose outputs all have their calls keeps every item: the cleanup
+/// allocates the set of the borrowed call ids and nothing else: it builds no
+/// mask and copies no id.
+#[test]
+fn cleaning_a_history_with_nothing_to_remove_copies_no_call_id() {
+    let items: Vec<ResponseInputOutputItem> =
+        serde_json::from_value(history(64, true)).expect("the items deserialize");
+    let before = serde_json::to_value(&items).expect("the items serialize");
+    // What a set of 64 borrowed ids allocates as it grows, read here so that
+    // the pin does not rest on the growth rule of the hash table. The filter
+    // removes nothing: it keeps the lower size hint of the iterator at zero,
+    // as the `filter_map` of the cleanup does, so that this set grows step by
+    // step like the set of the cleanup. Without it the set would reserve its
+    // room in one allocation and the two counts would differ.
+    let ids: Vec<String> = (0..64).map(call_id).collect();
+    let (set, set_calls) = allocations_during(|| {
+        ids.iter()
+            .filter(|id| !id.is_empty())
+            .map(String::as_str)
+            .collect::<HashSet<&str>>()
+    });
+    assert_eq!(set.len(), 64);
+    let (kept, calls) = allocations_during(|| without_outputs_of_missing_calls(items));
+    eprintln!(
+        "allocation calls per cleanup of 64 answered calls: {calls} (the set of borrowed ids alone: {set_calls})"
+    );
+    assert_eq!(
+        serde_json::to_value(&kept).expect("the items serialize"),
+        before
+    );
+    assert_eq!(
+        calls, set_calls,
+        "the set of the borrowed ids alone: no mask is built and no id is copied"
+    );
+}
+
+/// The root messages of a chat request are merged into one by appending each
+/// text to the first, so what a normalize allocates grows with the doublings
+/// of two buffers (the list of the roots and the joined text) and not with
+/// the count of the roots. A join that builds a new text for every root
+/// allocates for each of them and copies the text gathered so far every time:
+/// the bytes copied then grow with the square of the count.
+#[test]
+fn merging_root_messages_allocates_by_the_doublings_not_by_the_root() {
+    let text = "r".repeat(100);
+    let request = |roots: usize| -> ChatCompletionRequest {
+        let mut messages = vec![json!({"role": "user", "content": "hi"})];
+        messages.extend((0..roots).map(|_| json!({"role": "root", "content": text})));
+        serde_json::from_value(json!({"model": "MiniMax-M3", "messages": messages}))
+            .expect("the request deserializes")
+    };
+    // Warm: what the first normalize of a thread sets up is not the pin's.
+    request(2).normalize();
+    let calls_of = |roots: usize| {
+        let mut req = request(roots);
+        let expected = vec![text.as_str(); roots].join("\n\n");
+        let ((), calls) = allocations_during(|| req.normalize());
+        assert_eq!(req.messages.len(), 2, "one root and the user message");
+        assert!(
+            matches!(
+                req.messages.first(),
+                Some(ChatMessage::Root { content: MessageContent::Text(joined), .. })
+                    if *joined == expected
+            ),
+            "the texts of {roots} roots in order, a blank line between two"
+        );
+        calls
+    };
+    let two = calls_of(2);
+    let (small, large) = (calls_of(1_000), calls_of(8_000));
+    eprintln!(
+        "allocation calls per normalize of 2, of 1,000 and of 8,000 root messages: {two}, {small} and {large}"
+    );
+    assert!(
+        small <= two + 32,
+        "1,000 roots cost the doublings of two buffers over two roots: {small} against {two}"
+    );
+    assert!(
+        large <= small + 8,
+        "eight times the roots cost three more doublings of each buffer: {large} against {small}"
+    );
+}
+
+/// The text of message evidence is every text of the messages in order, one
+/// space between two, and its length is known before a byte is copied: a read
+/// that gives a text allocates once, a buffer of the size of that text, and a
+/// read that gives none allocates nothing. A buffer that grows push by push
+/// allocates again at every doubling and copies what it gathered so far.
+#[test]
+fn reading_the_text_of_message_evidence_allocates_once() {
+    let read = |input: Value| {
+        let req: DecisionsRequest = serde_json::from_value(json!({
+            "model": "decision-model",
+            "input": input,
+            "questions": [{"type": "predicate", "instructions": "Is this positive?"}]
+        }))
+        .expect("the request deserializes");
+        allocations_during(|| req.input.text())
+    };
+    let image = json!({"type": "input_image", "image_url": "data:image/png;base64,AA=="});
+    let empty = json!({"type": "input_text", "text": ""});
+
+    // A plain text, then parts: an image and a part with no text take no room.
+    let (joined, calls) = read(json!([
+        {"role": "user", "content": "text 0"},
+        {"role": "user", "content": [
+            {"type": "input_text", "text": "part 1"},
+            image,
+            empty,
+            {"type": "input_text", "text": "tail"}
+        ]}
+    ]));
+    assert_eq!(joined, "text 0 part 1 tail");
+    assert_eq!(
+        (calls, joined.capacity()),
+        (1, joined.len()),
+        "the text of two messages is one buffer of its size"
+    );
+
+    let (alone, calls) = read(json!([
+        {"role": "user", "content": [empty, {"type": "input_text", "text": "only"}, image]}
+    ]));
+    assert_eq!(alone, "only");
+    assert_eq!(
+        (calls, alone.capacity()),
+        (1, alone.len()),
+        "a text that stands alone is one buffer of its size"
+    );
+
+    let (none, calls) = read(json!([{"role": "user", "content": [image, empty]}]));
+    assert_eq!((none.as_str(), calls), ("", 0), "no text, no buffer");
 }

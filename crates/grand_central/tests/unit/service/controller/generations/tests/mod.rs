@@ -1,3 +1,4 @@
+mod audit;
 mod dry_run;
 mod enforce;
 mod follow;
@@ -8,7 +9,6 @@ mod rollback;
 mod start;
 
 use std::{
-    cell::Cell,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -61,22 +61,18 @@ impl Generations {
     pub(in crate::service::controller) fn source_writes(&self) -> bool {
         self.lead().is_some()
     }
-}
 
-thread_local! {
-    static REPLICA_NOTICES: Cell<Option<u32>> = const { Cell::new(None) };
-}
-
-pub(super) fn count_replica_notice(door: &Generations, holds_document: bool) {
-    REPLICA_NOTICES.with(|notices| {
-        let Some(count) = notices.get() else {
-            return;
-        };
-        assert!(door.applying_lock().try_lock().is_none());
-        assert_eq!(door.held_lock().try_lock().is_none(), holds_document);
-        assert_eq!(door.generation(), u64::from(holds_document));
-        notices.set(Some(count + 1));
-    });
+    /// What an audit of `document` with no guard, as YAML, ran, on a door
+    /// that leads and holds a standing document: the audit of a call
+    /// whose turn it is ([`Generations::audit_in_turn`]).
+    pub(in crate::service::controller) fn audit_now(
+        &self,
+        document: impl Into<Vec<u8>>,
+    ) -> Result<(u64, Digest), SpecRejected> {
+        self.audited("", document.into(), Format::Yaml)
+            .expect("no guard, a lead and a standing document")
+            .ran
+    }
 }
 
 fn generations() -> (Arc<MemoryStore>, Generations) {

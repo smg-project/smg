@@ -9,6 +9,7 @@ fn a_files_form_is_read_off_its_name() {
         ("policy.yaml", Format::Yaml),
         ("policy.yml", Format::Yaml),
         ("policy", Format::Yaml),
+        (".json", Format::Yaml),
         ("policy.json", Format::Json),
         ("POLICY.JSON", Format::Json),
         ("..data/policy.json", Format::Json),
@@ -405,69 +406,69 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
         )
     };
     for (document, refused) in [
-            (
-                binding("123"),
-                format!("bindings[0].match.model: invalid type: integer `123`, expected a string: {QUOTES}"),
-            ),
-            (
-                binding("true"),
-                format!("bindings[0].match.model: invalid type: boolean `true`, expected a string: {QUOTES}"),
-            ),
-            (
-                binding("~"),
-                format!("bindings[0].match.model: invalid type: null, expected a string: {NO_TEXT}"),
-            ),
-            (
-                document("{pick: random, score: }", ""),
-                format!("profiles.default.score: invalid type: null, expected a sequence: {EMPTY}"),
-            ),
-            (
-                document("{pick: random}", "signals:\n"),
-                format!("signals: invalid type: null, expected a map: {EMPTY}"),
-            ),
-            (
-                document("{pick: random}", "view:\n  headers: [~]\n"),
-                format!("view.headers[0]: invalid type: null, expected a string: {NO_TEXT_ITEM}"),
-            ),
-            (
-                document("{pick: random}", "view:\n  headers:\n  - x-tenant\n  -\n"),
-                format!("view.headers[1]: invalid type: null, expected a string: {NO_TEXT_ITEM}"),
-            ),
-            (
-                document("{pick: random}", "bindings:\n-\n"),
-                format!("bindings[0]: invalid type: null, expected struct BindingSpec: {EMPTY_ITEM}"),
-            ),
-            // A key with nothing under it inside a list's item is a key's.
-            (
-                document("{pick: random}", "bindings:\n- profiles:\n"),
-                format!("bindings[0].profiles: invalid type: null, expected a map: {EMPTY}"),
-            ),
-            // No cure where neither text, a list nor a map stands.
-            (
-                document("{pick: random}", "view:\n  boundaries: [~]\n"),
-                "view.boundaries[0]: invalid type: null, expected u32".to_owned(),
-            ),
-            (
-                binding("!mine batch"),
-                "bindings[0].match.model: the tag `!mine` is none JSON writes: take the tag out at line 5 column 18".to_owned(),
-            ),
-            // A key's local tag is refused under its map's name, at the place
-            // where the map begins. The root has neither: the tag is named.
-            (
-                document("{!mine pick: random}", ""),
-                "profiles.default: the tag `!mine` is none JSON writes: take the tag out at line 3 column 12".to_owned(),
-            ),
-            (
-                document("{pick: random}", "!mine generation: 1\n"),
-                "the tag `!mine` is none JSON writes: take the tag out".to_owned(),
-            ),
-        ] {
-            assert_eq!(
-                refusal(Format::Yaml, document.as_bytes()),
-                format!("not a policy spec in yaml: {refused}"),
-                "{document}"
-            );
-        }
+        (
+            binding("123"),
+            format!("bindings[0].match.model: invalid type: integer `123`, expected a string: {QUOTES}"),
+        ),
+        (
+            binding("true"),
+            format!("bindings[0].match.model: invalid type: boolean `true`, expected a string: {QUOTES}"),
+        ),
+        (
+            binding("~"),
+            format!("bindings[0].match.model: invalid type: null, expected a string: {NO_TEXT}"),
+        ),
+        (
+            document("{pick: random, score: }", ""),
+            format!("profiles.default.score: invalid type: null, expected a sequence: {EMPTY}"),
+        ),
+        (
+            document("{pick: random}", "signals:\n"),
+            format!("signals: invalid type: null, expected a map: {EMPTY}"),
+        ),
+        (
+            document("{pick: random}", "view:\n  headers: [~]\n"),
+            format!("view.headers[0]: invalid type: null, expected a string: {NO_TEXT_ITEM}"),
+        ),
+        (
+            document("{pick: random}", "view:\n  headers:\n  - x-tenant\n  -\n"),
+            format!("view.headers[1]: invalid type: null, expected a string: {NO_TEXT_ITEM}"),
+        ),
+        (
+            document("{pick: random}", "bindings:\n-\n"),
+            format!("bindings[0]: invalid type: null, expected struct BindingSpec: {EMPTY_ITEM}"),
+        ),
+        // A key with nothing under it inside a list's item is a key's.
+        (
+            document("{pick: random}", "bindings:\n- profiles:\n"),
+            format!("bindings[0].profiles: invalid type: null, expected a map: {EMPTY}"),
+        ),
+        // No cure where neither text, a list nor a map stands.
+        (
+            document("{pick: random}", "view:\n  boundaries: [~]\n"),
+            "view.boundaries[0]: invalid type: null, expected u32".to_owned(),
+        ),
+        (
+            binding("!mine batch"),
+            "bindings[0].match.model: the tag `!mine` is none JSON writes: take the tag out at line 5 column 18".to_owned(),
+        ),
+        // A key's local tag is refused under its map's name, at the place
+        // where the map begins. The root has neither: the tag is named.
+        (
+            document("{!mine pick: random}", ""),
+            "profiles.default: the tag `!mine` is none JSON writes: take the tag out at line 3 column 12".to_owned(),
+        ),
+        (
+            document("{pick: random}", "!mine generation: 1\n"),
+            "the tag `!mine` is none JSON writes: take the tag out".to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            refusal(Format::Yaml, document.as_bytes()),
+            format!("not a policy spec in yaml: {refused}"),
+            "{document}"
+        );
+    }
     // A refusal that is no plain word's keeps the reader's own words.
     let unknown = refusal(
         Format::Yaml,
@@ -479,9 +480,40 @@ fn a_refusal_names_its_place_and_what_a_writer_does() {
     // cures are a YAML writer's.
     let json = br#"{"apiVersion":"smg.policy/v1","profiles":{"default":{"pick":"random"}},"bindings":[{"match":{"model":123},"profile":"default"}]}"#;
     assert_eq!(
-            refusal(Format::Json, json),
-            "not a policy spec in json: bindings[0].match.model: invalid type: integer `123`, expected a string"
+        refusal(Format::Json, json),
+        "not a policy spec in json: bindings[0].match.model: invalid type: integer `123`, expected a string"
+    );
+}
+
+/// An admission that writes `key`, a name the read does not know, beside
+/// its required fields. The read refuses it by its path, in the words
+/// any such key gets. The admission is off: an old name is refused in
+/// one that does nothing too.
+fn an_admissions_key_is_unknown(key: &str) {
+    let refusal_of = |key: &str| {
+        let document = format!(
+            "apiVersion: smg.policy/v1\nprofiles:\n  default: {{pick: random}}\nadmissions:\n  batch:\n    lines:\n    - used: {{sent.requests: 1}}\n      capacity: 4\n    queue_timeout_ms: 60000\n    queue_size: 500\n    retry_after_s: {{min: 10, max: 30}}\n    {key}: 1\n"
         );
+        refusal(Format::Yaml, document.as_bytes())
+    };
+    let refused = refusal_of(key);
+    let named = format!("not a policy spec in yaml: admissions.batch.{key}: unknown field `{key}`");
+    assert!(refused.starts_with(&named), "{refused}");
+    assert_eq!(refused, refusal_of("another").replace("another", key));
+}
+
+/// `queue_size` was written `max_held`. The read keeps no second name
+/// for it: the old key is one it does not know.
+#[test]
+fn an_admission_that_writes_max_held_is_refused_as_an_unknown_key() {
+    an_admissions_key_is_unknown("max_held");
+}
+
+/// `queue_timeout_ms` was written `max_wait_ms`, and that key is
+/// refused alike.
+#[test]
+fn an_admission_that_writes_max_wait_ms_is_refused_as_an_unknown_key() {
+    an_admissions_key_is_unknown("max_wait_ms");
 }
 
 /// A binding's six blocks are optional, and the key of one with nothing
@@ -508,9 +540,9 @@ fn a_bindings_block_with_nothing_under_it_reads_as_the_key_left_out() {
     };
     let json = |more: &str| {
         format!(
-                "{{\"apiVersion\":\"smg.policy/v1\",\"profiles\":{{\"default\":{{\"pick\":\"random\"}}}},\
+            "{{\"apiVersion\":\"smg.policy/v1\",\"profiles\":{{\"default\":{{\"pick\":\"random\"}}}},\
                  \"bindings\":[{{\"match\":{{\"model\":\"m\"}},\"profile\":\"default\"{more}}}]}}"
-            )
+        )
     };
     // What a document reads as, once its check passed.
     let checked = |format: Format, document: String| {
@@ -667,6 +699,7 @@ fn every_field_of_single_precision_refuses_a_number_past_it_in_both_forms() {
         ("prefix-affinity", "weight", ABOVE),
         ("prefix-affinity", "threshold", UNIT),
         ("prefix-affinity", "decay", FROM),
+        ("prefix-affinity", "temperature", FROM),
         ("prefix-affinity", "spill.rel", ONE),
         ("kv-pressure", "weight", ABOVE),
         ("kv-pressure", "spread", ABOVE),

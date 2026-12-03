@@ -24,6 +24,7 @@ use openai_protocol::{
 };
 use serde_json::json;
 use smg::{
+    config::RouterConfig,
     routers::{
         grpc::backend_client::BasicWorkerBuilder, pd_router::PDRouter,
         router::Router as HttpRouter, RouterTrait,
@@ -34,7 +35,7 @@ use smg_worker::identity::basic::{Worker, WorkerType};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 
 use super::streaming_chat_request;
-use crate::common::test_app::create_test_app_context;
+use crate::common::test_app::{create_test_app_context, create_test_app_context_with_config};
 
 /// Sends on drop, so the test observes the moment the upstream response body
 /// is dropped — i.e. the gateway actually closed the worker connection.
@@ -127,13 +128,18 @@ fn port_of(url: &str) -> u16 {
 }
 
 /// Build a disaggregated router over one prefill worker and one decode
-/// worker, each the given upstream.
+/// worker, each the given upstream. The context states the pair mode: a
+/// gateway of one router builds this router under no other, and a run with
+/// Grand Central on plans a pair for that mode and none for the regular one.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
 )]
 async fn pd_router_for(prefill_url: &str, decode_url: &str) -> PDRouter {
-    let ctx = create_test_app_context().await;
+    let config = RouterConfig::builder()
+        .prefill_decode_mode(vec![], vec![])
+        .build_unchecked();
+    let ctx = create_test_app_context_with_config(&config).await;
     let health = openai_protocol::worker::HealthCheckConfig {
         disable_health_check: true,
         ..Default::default()

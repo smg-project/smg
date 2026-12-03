@@ -95,6 +95,21 @@ pub enum SpecRejected {
     /// build that the document reaches, held at the door.
     #[error("the document's own pass faulted: {0}")]
     Faulted(String),
+    /// It is an audit's, and it cannot run beside the standing document:
+    /// by the path of the first field that keeps it from doing so, in the
+    /// standing document where the reason names that one.
+    #[error("{path}: {reason}")]
+    Audit {
+        /// The field the refusal is about.
+        path: String,
+        /// Why an audit does not run with it.
+        reason: &'static str,
+    },
+    /// It is an audit's, and the document its audit writes is over the
+    /// bound a source hands over: the standing document and the audit's
+    /// profiles are one document.
+    #[error("the audit's composed document is {0} bytes; at most {MAX_DOCUMENT_BYTES}")]
+    AuditTooLarge(u64),
 }
 
 /// Why a generation has no document to read.
@@ -187,12 +202,22 @@ impl SpecRejected {
             | Self::TooLarge(_)
             | Self::Faulted(_)
             | Self::Unpersisted(_)
-            | Self::SecondSource => String::new(),
-            Self::Unparsed { path, .. } => path.clone(),
+            | Self::SecondSource
+            | Self::AuditTooLarge(_) => String::new(),
+            Self::Unparsed { path, .. } | Self::Audit { path, .. } => path.clone(),
             Self::Invalid(invalid) => invalid.field_path(),
             Self::ChangedUnderItsLine { .. } | Self::Stale(_) | Self::NotTheNext { .. } => {
                 "generation".to_owned()
             }
+        }
+    }
+
+    /// The plugin the refusal is about, as a `SpecIssue` writes it
+    /// ([`SpecError::plugin`]); empty where it is about none.
+    pub fn plugin(&self) -> &str {
+        match self {
+            Self::Invalid(invalid) => invalid.plugin().unwrap_or_default(),
+            _ => "",
         }
     }
 }
@@ -231,6 +256,9 @@ pub struct Status {
     pub retained: Vec<u64>,
     /// Whether a spec store is bound and takes writes.
     pub writable: bool,
+    /// Whether the running document is an audit's: the one an apply in
+    /// audit mode composed, where this door holds it.
+    pub audit: bool,
 }
 
 /// A generation's document as its source wrote it.
@@ -247,6 +275,10 @@ pub struct Document {
     pub format: Format,
     /// When it was applied.
     pub applied: SystemTime,
+    /// Whether it is an audit's: the document an apply in audit mode
+    /// composed, the standing one of its time with the audited profiles
+    /// beside its bindings as shadows.
+    pub audit: bool,
 }
 
 /// What a host must feed for a model and phase under one generation.

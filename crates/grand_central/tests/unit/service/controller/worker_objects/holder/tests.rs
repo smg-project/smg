@@ -6,19 +6,17 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
 
 use super::*;
 use crate::{
-    document::spec::{OVERLOAD_TOKEN_USAGE, OVERLOAD_WAITING_REQUESTS},
+    document::spec::OVERLOAD_WAITING_REQUESTS,
     engine::view::WireModes,
     service::controller::Config,
-    store::{
-        HealthPolicy, HealthWrite, Overload, Registrant, WorkerFacts, WorkerStatus, WorkersStore,
-    },
+    store::{HealthPolicy, HealthWrite, Overload, Registrant, WorkerFacts, WorkerStatus},
 };
 
 impl WorkerObjects {
     /// [`Self::stating`] the default thresholds of a start, for a case that
     /// sets no others.
     pub(in crate::service::controller) fn new(store: Arc<MemoryStore>) -> Self {
-        Self::stating(store, Config::DEFAULT_WORKER_OVERLOAD)
+        Self::stating(store, Config::DEFAULT_WORKER_OVERLOAD, FoundDial::default())
     }
 
     /// The holder, for a case that reads what stands.
@@ -55,9 +53,8 @@ fn register(store: &MemoryStore, workers: &WorkerObjects, facts: WorkerFacts) {
 
 /// A replica's object states its row's overload thresholds, each over
 /// the program's default, which its start states. The start's own
-/// default is the worker crate's two numbers, which are the document's.
-/// Its usage is the 64-bit 0.8 an engine reports: the document's 32-bit
-/// constant is the same number, and widened it reads above it. A start
+/// default is the worker crate's two numbers, and the count is the
+/// document's. Its usage is the 64-bit 0.8 an engine reports. A start
 /// that states its own two has them stated by the object of a row that
 /// names none, and a row's own count stands over the start's as over
 /// the default. A signal a start states none for has no default: the
@@ -71,8 +68,6 @@ fn an_object_states_its_rows_thresholds_over_the_programs_default() {
     };
     assert_eq!(Config::DEFAULT_WORKER_OVERLOAD, defaults);
     assert_eq!(OVERLOAD_WAITING_REQUESTS, 8);
-    assert_eq!(0.8_f64 as f32, OVERLOAD_TOKEN_USAGE);
-    assert!(f64::from(OVERLOAD_TOKEN_USAGE) > 0.8, "widened, it is over");
 
     let started = OverloadThresholds {
         waiting_requests: Some(4),
@@ -93,7 +88,7 @@ fn an_object_states_its_rows_thresholds_over_the_programs_default() {
     );
     for start in [defaults, started, count_alone, usage_alone, neither] {
         let store = Arc::new(MemoryStore::default());
-        let workers = WorkerObjects::stating(Arc::clone(&store), start);
+        let workers = WorkerObjects::stating(Arc::clone(&store), start, FoundDial::default());
         register(&store, &workers, facts(1, 1));
         let strict = WorkerFacts {
             key: STRICT.to_string(),
@@ -154,7 +149,7 @@ fn two_moves_in_a_row_end_with_the_table_at_the_objects_newest_status() {
         };
         holder.tell_status(&store, &id, revision, (old, new), &|| true)
     };
-    let table = || WorkersStore::get(&*store, row).map(|row| row.status);
+    let table = || holder.told_row(&store, row).map(|row| row.status);
     let statuses = || (table(), object().status());
     // The first move, told.
     assert!(tell(probe(true)).moved().is_some());

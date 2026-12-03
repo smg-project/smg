@@ -183,7 +183,10 @@ use http::{header::AUTHORIZATION, HeaderMap};
 
 use super::*;
 use crate::{
-    connection::engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::{
+        engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+        http_client::LazyHttpClient,
+    },
     health::circuit_breaker::CircuitState,
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
@@ -1453,6 +1456,54 @@ async fn a_timeout_past_the_clock_leaves_the_other_workers_probed() {
     manager.shutdown().await;
 }
 
+/// A worker its host built no client for does not stop the loop: its probe
+/// fails with the cause, which demotes it at its threshold as any failed
+/// probe does, and a worker registered after it is probed on its own
+/// interval.
+#[tokio::test]
+async fn a_worker_with_no_client_leaves_the_other_workers_probed() {
+    let serving = Arc::new(AtomicBool::new(true));
+    let near_hits = Arc::new(AtomicUsize::new(0));
+    let near_url = start_health_stub(serving.clone(), near_hits.clone()).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut manager = manager_over(&registry);
+    let start = tokio::time::Instant::now();
+
+    let mut unasked = BasicWorkerBuilder::new("http://engine-a.invalid:8000")
+        .worker_type(WorkerType::Regular)
+        .health_config(HealthCheckConfig {
+            success_threshold: 1,
+            failure_threshold: 1,
+            timeout_secs: 1,
+            check_interval_secs: 1,
+            disable_health_check: false,
+            drain_settle_secs: 0,
+        })
+        .build();
+    unasked.http_client = Arc::new(LazyHttpClient::unbuildable());
+    let unasked: Arc<dyn Worker> = Arc::new(unasked);
+    unasked.set_status(WorkerStatus::Ready);
+    registry.register(unasked.clone()).unwrap();
+    wait_until(
+        start + Duration::from_secs(5),
+        "the failed probe of the worker with no client did not demote it",
+        || unasked.status() == WorkerStatus::NotReady,
+    )
+    .await;
+    registry
+        .register(probed_worker_with(&near_url, ConnectionMode::Http, 1, 1))
+        .unwrap();
+
+    wait_until(
+        start + Duration::from_secs(10),
+        "the worker registered after it was not probed on its interval",
+        || near_hits.load(Ordering::SeqCst) >= 2,
+    )
+    .await;
+
+    manager.shutdown().await;
+}
+
 /// A deadline whose sum the clock cannot hold is put thirty years out: the
 /// worker keeps its slot, and the slot is never due.
 #[test]
@@ -1511,6 +1562,35 @@ fn apply_connect_signal_reschedules_a_promoted_worker() {
         next_check.contains_key(&worker_id),
         "a promoted worker must be probed again"
     );
+}
+
+/// A replacement inherits the status of the worker it replaces, so the
+/// replacement of a draining worker is off the schedule. A transition out of
+/// `Draining` is the only notice the loop gets that the worker serves again.
+#[test]
+fn a_worker_activated_over_a_draining_registration_is_probed_at_once() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let config = test_config();
+    let mut events = registry.subscribe_events();
+    let mut apply_events = |next_check: &mut HashMap<WorkerId, tokio::time::Instant>| {
+        while let Ok(event) = events.try_recv() {
+            assert!(apply_registry_event(Ok(event), &registry, next_check, &config).is_continue());
+        }
+    };
+    let mut next_check = HashMap::new();
+    let url = "http://relisted:8000";
+    let worker_id = registry
+        .register(probed_worker(url, ConnectionMode::Http))
+        .unwrap();
+    registry.transition_status(&worker_id, WorkerStatus::Draining);
+    assert!(registry.replace(&worker_id, probed_worker(url, ConnectionMode::Http)));
+    apply_events(&mut next_check);
+    assert!(!next_check.contains_key(&worker_id));
+
+    registry.transition_status(&worker_id, WorkerStatus::Ready);
+    apply_events(&mut next_check);
+    let due = next_check.get(&worker_id).copied();
+    assert!(due.is_some_and(|due| due <= tokio::time::Instant::now()));
 }
 
 /// The signal's promotion is reported for what follows a transition into
@@ -2534,6 +2614,61 @@ async fn test_removal_candidate_strips_dp_rank_suffix() {
     assert_eq!(removals[0].url, "http://10.130.99.80:30000");
 }
 
+/// With more workers due than probe slots are free, the slots go to the
+/// workers that have been due longest, so a worker a full round left out
+/// goes ahead of every worker that round probed. Taken in map order, the
+/// same workers filled every round and the rest were never probed.
+#[tokio::test]
+async fn a_worker_left_out_of_a_full_probe_round_is_probed_in_the_next() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let start = tokio::time::Instant::now();
+    let left_out = 16;
+    let mut next_check = HashMap::new();
+    for i in 0..MAX_CONCURRENT_HEALTH_PROBES + left_out {
+        let worker_id = registry
+            .register(make_worker(&format!("http://worker-{i}:1"), 2, 3))
+            .unwrap();
+        next_check.insert(worker_id, start);
+    }
+    let config = test_config();
+    let mut in_flight = HashSet::new();
+    let mut probes: ProbeFutures = FuturesUnordered::new();
+
+    let first_round = start + Duration::from_secs(1);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        first_round,
+    );
+    assert!(removals.is_empty());
+    assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
+
+    // Every probe of the first round has ended and every worker is due
+    // again: the workers of that round since their interval passed, the
+    // workers it left out since the start.
+    let probed_first = std::mem::take(&mut in_flight);
+    let second_round = first_round + Duration::from_secs(60);
+    let removals = queue_due_probes(
+        &registry,
+        &config,
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        second_round,
+    );
+    assert!(removals.is_empty());
+    assert_eq!(in_flight.len(), MAX_CONCURRENT_HEALTH_PROBES);
+
+    let never_probed = next_check
+        .keys()
+        .filter(|worker_id| !probed_first.contains(*worker_id) && !in_flight.contains(*worker_id))
+        .count();
+    assert_eq!(never_probed, 0, "workers that no round has probed");
+}
+
 /// Under the discovery default, a failed static or API-added worker is
 /// not removed: nothing would register it again, so it keeps its probe
 /// and rejoins when its engine answers. A failed discovered worker beside
@@ -2723,6 +2858,252 @@ async fn a_ready_worker_registered_before_the_manager_starts_keeps_its_interval(
         hits.load(Ordering::SeqCst),
         0,
         "a worker that carries a verdict is read an interval after the start, not at once"
+    );
+
+    manager.shutdown().await;
+}
+
+/// A probed worker registered at `status`. A `check_interval_secs` of 0
+/// leaves its interval to the manager's default.
+fn registered_at(
+    registry: &WorkerRegistry,
+    url: &str,
+    status: WorkerStatus,
+    check_interval_secs: u64,
+) -> WorkerId {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .health_config(HealthCheckConfig {
+                check_interval_secs,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(status);
+    registry.register(worker).unwrap()
+}
+
+/// A worker that carries a verdict, probed every minute over a scripted
+/// connection that answers `healthy` and opens no socket: under a paused
+/// clock its probe ends at the instant the schedule launches it. One failed
+/// probe demotes it.
+fn ready_scripted_worker(url: &str, healthy: bool) -> Arc<dyn Worker> {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
+            .engine_connection(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                healthy,
+                message: String::new(),
+            })))
+            .health_config(HealthCheckConfig {
+                failure_threshold: 1,
+                check_interval_secs: 60,
+                ..HealthCheckConfig::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    worker
+}
+
+/// The seed of the standing starts, to the instant: what `start` and
+/// `start_with_sink` wrote before a start that takes a host's first due
+/// times stood beside them, and what the rebuild behind a lagged
+/// subscription writes. A host that states no time of any worker seeds the
+/// same schedule.
+#[tokio::test(start_paused = true)]
+async fn the_standing_seed_arms_every_worker_at_the_instant_it_did() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let pending = registered_at(&registry, "http://pending:1", WorkerStatus::Pending, 7);
+    let ready = registered_at(&registry, "http://ready:1", WorkerStatus::Ready, 7);
+    let demoted = registered_at(&registry, "http://demoted:1", WorkerStatus::NotReady, 0);
+    let failed = registered_at(&registry, "http://failed:1", WorkerStatus::Failed, 9);
+    let draining = registered_at(&registry, "http://draining:1", WorkerStatus::Ready, 7);
+    registry.transition_status(&draining, WorkerStatus::Draining);
+    registry
+        .register(unprobed_worker("http://unprobed:1"))
+        .unwrap();
+
+    let now = tokio::time::Instant::now();
+    let after = |secs| now + Duration::from_secs(secs);
+    let mut standing = HashMap::from([
+        (pending, now),
+        (ready, after(7)),
+        (demoted, after(5)),
+        (failed.clone(), after(9)),
+    ]);
+
+    let mut seeded = HashMap::new();
+    reconcile_from_registry(&registry, &mut seeded, &test_config());
+    assert_eq!(seeded, standing, "the standing seed moved");
+    let mut unstated = HashMap::new();
+    reconcile_with_first_due(&registry, &mut unstated, &test_config(), |_| None);
+    assert_eq!(
+        unstated, standing,
+        "a host that states no time must seed as the standing starts do"
+    );
+
+    standing.remove(&failed);
+    let mut removing = HashMap::new();
+    reconcile_from_registry(
+        &registry,
+        &mut removing,
+        &config_removing(UnhealthyRemovalScope::AllLocal),
+    );
+    assert_eq!(removing, standing, "the standing seed under removal moved");
+}
+
+/// Through the running loop, both standing starts: a worker that carries a
+/// verdict is first probed one interval behind the start, to the second.
+/// Under `start` the registry judges, so a failing engine's first probe
+/// shows as the worker's demotion. Under `start_with_sink` the sink is told.
+#[tokio::test(start_paused = true)]
+async fn the_standing_starts_first_probe_a_worker_with_a_verdict_one_interval_out() {
+    let judged = Arc::new(WorkerRegistry::new());
+    let failing = ready_scripted_worker("grpc://failing:1", false);
+    judged.register(failing.clone()).unwrap();
+    let mut plain = WorkerManager::start(judged, test_config(), None);
+
+    let told = Arc::new(WorkerRegistry::new());
+    told.register(ready_scripted_worker("grpc://passing:1", true))
+        .unwrap();
+    let sink = Arc::new(RecordingSink::answering(ProbeAnswer::Stood(
+        WorkerStatus::Ready,
+    )));
+    let mut over_a_sink = WorkerManager::start_with_sink(told, sink.clone(), test_config(), None);
+
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert_eq!(
+        failing.status(),
+        WorkerStatus::Ready,
+        "`start` probed a worker with a verdict ahead of its interval"
+    );
+    assert!(
+        sink.probes.lock().is_empty(),
+        "`start_with_sink` probed a worker with a verdict ahead of its interval"
+    );
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        failing.status(),
+        WorkerStatus::NotReady,
+        "`start` did not probe the worker at its interval"
+    );
+    assert_eq!(
+        sink.probes.lock().len(),
+        1,
+        "`start_with_sink` did not probe the worker at its interval"
+    );
+
+    plain.shutdown().await;
+    over_a_sink.shutdown().await;
+}
+
+/// The seed of the start that takes a host's first due times. A worker that
+/// carries a verdict is armed at the host's wait from now: at once where the
+/// wait is nothing, at its own interval where the wait is longer or the host
+/// states none. The host is asked of no other worker: one with no verdict is
+/// due at once, and one that is not probed holds no time.
+#[tokio::test(start_paused = true)]
+async fn a_hosts_first_due_time_arms_a_worker_that_carries_a_verdict() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let at = |url: &str, status| registered_at(&registry, url, status, 60);
+    let waits = at("http://waits:1", WorkerStatus::Ready);
+    let due = at("http://due:1", WorkerStatus::NotReady);
+    let far = at("http://far:1", WorkerStatus::Ready);
+    let unstated = at("http://unstated:1", WorkerStatus::Ready);
+    let failed = at("http://failed:1", WorkerStatus::Failed);
+    let pending = at("http://pending:1", WorkerStatus::Pending);
+    let draining = at("http://draining:1", WorkerStatus::Ready);
+    registry.transition_status(&draining, WorkerStatus::Draining);
+    registry
+        .register(unprobed_worker("http://unprobed:1"))
+        .unwrap();
+
+    let stated = HashMap::from([
+        (waits.clone(), Duration::from_secs(20)),
+        (due.clone(), Duration::ZERO),
+        (far.clone(), Duration::from_secs(90)),
+        (failed.clone(), Duration::from_secs(5)),
+    ]);
+    let asked = parking_lot::Mutex::new(HashSet::new());
+    let now = tokio::time::Instant::now();
+    let after = |secs| now + Duration::from_secs(secs);
+    let mut seeded = HashMap::new();
+    reconcile_with_first_due(&registry, &mut seeded, &test_config(), |id| {
+        asked.lock().insert(id.clone());
+        stated.get(id).copied()
+    });
+
+    let armed = HashMap::from([
+        (waits.clone(), after(20)),
+        (due.clone(), now),
+        (far.clone(), after(60)),
+        (unstated.clone(), after(60)),
+        (failed.clone(), after(5)),
+        (pending, now),
+    ]);
+    assert_eq!(seeded, armed);
+    assert_eq!(
+        asked.into_inner(),
+        HashSet::from([waits, due, far, unstated, failed]),
+        "the host is asked of each probed worker that carries a verdict, and of no other"
+    );
+}
+
+/// Through the running loop under the start that takes first due times: a
+/// worker its host says is due is probed at once, one its host gives a wait
+/// at that wait, and one its host states no time of an interval out. From
+/// its first probe on each is armed from the launch, as under every start:
+/// the second probe comes one interval behind the first.
+#[tokio::test(start_paused = true)]
+async fn the_loop_first_probes_each_worker_at_its_hosts_time_and_then_at_its_interval() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let ready = |url: &str| registry.register(ready_scripted_worker(url, true)).unwrap();
+    let due = ready("grpc://due:1");
+    let waits = ready("grpc://waits:1");
+    let unstated = ready("grpc://unstated:1");
+    let stated = HashMap::from([
+        (due.clone(), Duration::ZERO),
+        (waits.clone(), Duration::from_secs(20)),
+    ]);
+    let sink = Arc::new(RecordingSink::answering(ProbeAnswer::Stood(
+        WorkerStatus::Ready,
+    )));
+    let mut manager = WorkerManager::start_with_sink_due(
+        registry.clone(),
+        sink.clone(),
+        test_config(),
+        None,
+        |id| stated.get(id).copied(),
+    );
+    let probes_of = |id: &WorkerId| {
+        let seen = sink.probes.lock();
+        seen.iter().filter(|(probed, ..)| probed == id).count()
+    };
+    let probes = || [probes_of(&due), probes_of(&waits), probes_of(&unstated)];
+    let pass = |secs| tokio::time::sleep(Duration::from_secs(secs));
+
+    pass(1).await;
+    assert_eq!(probes(), [1, 0, 0], "1 s in: the due worker alone");
+    pass(18).await;
+    assert_eq!(probes(), [1, 0, 0], "19 s in: a wait of 20 s is not over");
+    pass(2).await;
+    assert_eq!(probes(), [1, 1, 0], "21 s in: the wait of 20 s is over");
+    pass(38).await;
+    assert_eq!(probes(), [1, 1, 0], "59 s in: no interval is over");
+    pass(2).await;
+    assert_eq!(
+        probes(),
+        [2, 1, 1],
+        "61 s in: the due worker's second probe and the unstated worker's first"
+    );
+    pass(20).await;
+    assert_eq!(
+        probes(),
+        [2, 2, 1],
+        "81 s in: the second probe one interval behind the first launch"
     );
 
     manager.shutdown().await;
@@ -3645,4 +4026,410 @@ async fn the_collector_tells_its_sink_each_move_of_a_workers_liveness() {
         .expect("the channel has its receiver");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(told(&sink, 5));
+}
+
+/// Counts the wakes of a future polled by hand.
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl std::task::Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A health loop over `workers` workers whose probes are never answered,
+/// the first `gone` of which left the registry before the loop began, and
+/// the listeners that hold the probes.
+async fn a_loop_with_held_probes(
+    workers: usize,
+    gone: usize,
+    check_interval_secs: u64,
+) -> (
+    Pin<Box<impl Future<Output = ()>>>,
+    Vec<tokio::net::TcpListener>,
+) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut next_check = HashMap::new();
+    // Nothing accepts or answers: the host takes each connection, and the
+    // probe waits for its answer until its own timeout.
+    let mut listeners = Vec::new();
+    for index in 0..workers {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback listener");
+        let url = format!("http://{}", listener.local_addr().expect("its address"));
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .health_config(HealthCheckConfig {
+                    timeout_secs: 60,
+                    check_interval_secs,
+                    ..HealthCheckConfig::default()
+                })
+                .build(),
+        );
+        let worker_id = registry.register(worker).expect("a worker");
+        next_check.insert(worker_id.clone(), tokio::time::Instant::now());
+        // A worker that left keeps its deadline: the loop hears of no event
+        // from before it began.
+        if index < gone {
+            registry.remove(&worker_id);
+        }
+        listeners.push(listener);
+    }
+    let sink: Arc<dyn HealthSink> = Arc::new(RecordingSink::answering(ProbeAnswer::Stood(
+        WorkerStatus::Pending,
+    )));
+    let health_loop = Box::pin(run_health_loop(
+        registry.clone(),
+        sink,
+        registry.subscribe_events(),
+        HeldSignals::take(&registry),
+        next_check,
+        test_config(),
+        None,
+        Arc::new(Notify::new()),
+    ));
+    (health_loop, listeners)
+}
+
+/// Whether a health loop comes to rest while the probes of its `workers`
+/// workers are held. A little over a second in, the loop is polled by hand
+/// until one poll leaves it unwoken. A loop with nothing to wait for turns
+/// until its task's budget is spent and is woken once the task yields, by
+/// every poll; a loop that waits is left unwoken once its probes have
+/// settled.
+async fn a_loop_with_held_probes_rests(workers: usize, check_interval_secs: u64) -> bool {
+    let (mut health_loop, _listeners) =
+        a_loop_with_held_probes(workers, 0, check_interval_secs).await;
+    // The probes start, and an interval of one second passes while they
+    // are held.
+    tokio::select! {
+        () = &mut health_loop => panic!("the loop ended"),
+        () = tokio::time::sleep(Duration::from_millis(1100)) => {}
+    }
+
+    let wakes = Arc::new(WakeCount::default());
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    let bound = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < bound {
+        let before = wakes.0.load(Ordering::Relaxed);
+        let polled = Future::poll(
+            health_loop.as_mut(),
+            &mut std::task::Context::from_waker(&waker),
+        );
+        assert!(polled.is_pending());
+        // A poll that spent its task's budget is woken once the task yields.
+        tokio::task::yield_now().await;
+        if wakes.0.load(Ordering::Relaxed) == before {
+            return true;
+        }
+    }
+    false
+}
+
+/// While a probe outlasts its worker's interval the loop waits for the
+/// probe to end: the worker's deadline lies behind the clock, and a sleep
+/// until it returns at once. A loop that slept until it turned without a
+/// wait for as long as the probe ran.
+#[tokio::test]
+async fn the_loop_waits_while_a_probe_outlasts_its_interval() {
+    assert!(a_loop_with_held_probes_rests(1, 1).await);
+}
+
+/// While every probe slot is taken the loop waits for a probe to end: the
+/// worker left out is due, and no pass can probe it before.
+#[tokio::test]
+async fn the_loop_waits_while_every_probe_slot_is_taken() {
+    let workers = MAX_CONCURRENT_HEALTH_PROBES + 1;
+    assert!(a_loop_with_held_probes_rests(workers, 3600).await);
+}
+
+/// A due worker a pass left out while a slot stayed free is probed by the
+/// next pass at once: the worker picked ahead of it had left the registry
+/// and took no slot. A loop that waited for a probe to end left it
+/// unprobed for as long as the probes ran.
+#[tokio::test]
+async fn the_loop_turns_at_once_for_a_due_worker_beside_a_free_slot() {
+    let workers = MAX_CONCURRENT_HEALTH_PROBES + 1;
+    let (mut health_loop, listeners) = a_loop_with_held_probes(workers, 1, 3600).await;
+    // The first pass picks the worker that left ahead of the one registered
+    // last, and leaves that one out.
+    let left_out = listeners.last().expect("a listener");
+    let probed = tokio::select! {
+        () = &mut health_loop => panic!("the loop ended"),
+        probed = tokio::time::timeout(Duration::from_secs(30), left_out.accept()) => probed,
+    };
+    assert!(probed.is_ok(), "the worker left out was not probed");
+}
+
+/// A `WorkerJobs` with a line as the job queue's: a removal waits there for
+/// a slot, first come first served, and is recorded once it has one; so does
+/// a label refresh where `refresh_waits` is set. It starts with no slot.
+struct GatedJobs {
+    slots: tokio::sync::Semaphore,
+    refresh_waits: AtomicBool,
+    asked: AtomicUsize,
+    removed: parking_lot::Mutex<Vec<String>>,
+    refreshed: parking_lot::Mutex<Vec<String>>,
+}
+
+impl Default for GatedJobs {
+    fn default() -> Self {
+        Self {
+            slots: tokio::sync::Semaphore::new(0),
+            refresh_waits: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
+            removed: parking_lot::Mutex::new(Vec::new()),
+            refreshed: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl GatedJobs {
+    /// Waits in the line for a slot and keeps it.
+    async fn slot(&self) {
+        self.slots
+            .acquire()
+            .await
+            .expect("the line is never closed")
+            .forget();
+    }
+
+    /// Gives every hand-over a slot from now on.
+    fn open(&self) {
+        self.slots.add_permits(1 << 16);
+    }
+}
+
+#[async_trait]
+impl WorkerJobs for GatedJobs {
+    async fn refresh_worker_labels(
+        &self,
+        url: String,
+        _asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        if self.refresh_waits.load(Ordering::SeqCst) {
+            self.slot().await;
+        }
+        self.refreshed.lock().push(url);
+        Ok(true)
+    }
+
+    async fn add_worker(
+        &self,
+        _spec: WorkerSpec,
+        _mode: WorkerRegistrationMode,
+        _asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn remove_workers_at(
+        &self,
+        url: String,
+        _guards: Vec<(WorkerId, u64)>,
+        _asker: WorkerJobAsker,
+    ) -> Result<(), String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.slot().await;
+        self.removed.lock().push(url);
+        Ok(())
+    }
+
+    fn job_in_flight(&self, _url: &str) -> bool {
+        false
+    }
+}
+
+/// A job queue with no free slot does not hold the loop: a worker registered
+/// behind a removal the queue did not take is probed, the removal waits its turn
+/// and is handed over once the queue takes it, and the shutdown ends.
+#[tokio::test]
+async fn a_removal_the_queue_has_no_slot_for_waits_its_turn_and_holds_no_probe() {
+    let failing = Arc::new(AtomicBool::new(false));
+    let serving = Arc::new(AtomicBool::new(true));
+    let failing_hits = Arc::new(AtomicUsize::new(0));
+    let late_hits = Arc::new(AtomicUsize::new(0));
+    let failing_url = start_health_stub(failing, failing_hits).await;
+    let late_url = start_health_stub(serving, late_hits.clone()).await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let jobs = Arc::new(GatedJobs::default());
+    let mut manager = WorkerManager::maybe_start(
+        registry.clone(),
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone() as Arc<dyn WorkerJobs>),
+        true,
+        false,
+    )
+    .expect("health checks on: the manager runs");
+
+    let failed = probed_worker_with(&failing_url, ConnectionMode::Http, 1, 1);
+    failed.set_status(WorkerStatus::Ready);
+    registry.register(failed.clone()).unwrap();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        "the failing worker's removal was not asked of the queue",
+        || jobs.asked.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+
+    registry
+        .register(probed_worker_with(&late_url, ConnectionMode::Http, 1, 1))
+        .unwrap();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        "a worker registered behind a removal without a slot was not probed",
+        || late_hits.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+    assert!(
+        jobs.removed.lock().is_empty(),
+        "the queue took no removal yet"
+    );
+
+    jobs.open();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        "the waiting removal was not handed over once the queue took it",
+        || !jobs.removed.lock().is_empty(),
+    )
+    .await;
+    assert!(
+        jobs.removed
+            .lock()
+            .iter()
+            .all(|url| url == failed.base_url()),
+        "every removal names the failed worker's address"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+        .await
+        .expect("the shutdown ends while nothing waits");
+}
+
+/// The shutdown ends while the queue has no slot for a removal: the loop
+/// that owes it hears the shutdown. The removal that waited is not lost: the
+/// queue takes it once it has a slot.
+#[tokio::test]
+async fn the_shutdown_ends_while_the_queue_has_no_slot_for_a_removal() {
+    let failing_url = start_health_stub(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let registry = Arc::new(WorkerRegistry::new());
+    let jobs = Arc::new(GatedJobs::default());
+    let mut manager = WorkerManager::maybe_start(
+        registry.clone(),
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone() as Arc<dyn WorkerJobs>),
+        true,
+        false,
+    )
+    .expect("health checks on: the manager runs");
+
+    let failed = probed_worker_with(&failing_url, ConnectionMode::Http, 1, 1);
+    failed.set_status(WorkerStatus::Ready);
+    let failed_url = failed.base_url().to_string();
+    registry.register(failed).unwrap();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        "the failing worker's removal was not asked of the queue",
+        || jobs.asked.load(Ordering::SeqCst) > 0,
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+        .await
+        .expect("the shutdown ends while the queue has no slot");
+    assert!(jobs.removed.lock().is_empty(), "the queue took no removal");
+
+    jobs.open();
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(10),
+        "the removal that waited at the end of the loop was not handed over",
+        || !jobs.removed.lock().is_empty(),
+    )
+    .await;
+    assert_eq!(
+        *jobs.removed.lock(),
+        [failed_url],
+        "one removal, of the failed worker"
+    );
+}
+
+/// A hand-over that finds no slot keeps its place in the line: the wrapper
+/// answers its caller at once, the queue is asked each once, and as slots
+/// free it takes the removal and the label refresh in the order they came.
+/// One that still waits when the loop ends is waited out.
+#[tokio::test]
+async fn a_hand_over_without_a_slot_keeps_its_place_in_the_line() {
+    let jobs = Arc::new(GatedJobs::default());
+    jobs.refresh_waits.store(true, Ordering::SeqCst);
+    let wrapper = LoopJobs::new(jobs.clone() as Arc<dyn WorkerJobs>);
+
+    wrapper
+        .remove_workers_at(
+            "http://first:8000".to_string(),
+            Vec::new(),
+            WorkerJobAsker::Health,
+        )
+        .await
+        .expect("a removal that waits is no error");
+    assert_eq!(
+        wrapper
+            .refresh_worker_labels("http://second:8000".to_string(), WorkerJobAsker::Health)
+            .await,
+        Ok(true)
+    );
+    wrapper
+        .remove_workers_at(
+            "http://third:8000".to_string(),
+            Vec::new(),
+            WorkerJobAsker::Health,
+        )
+        .await
+        .expect("a removal that waits is no error");
+    assert_eq!(jobs.asked.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        wrapper.waiting.lock().len(),
+        3,
+        "all three wait in the line"
+    );
+    assert!(jobs.removed.lock().is_empty());
+    assert!(jobs.refreshed.lock().is_empty());
+
+    jobs.slots.add_permits(1);
+    wrapper.next_handed().await;
+    assert_eq!(*jobs.removed.lock(), ["http://first:8000"]);
+    assert!(jobs.refreshed.lock().is_empty(), "the refresh came second");
+
+    jobs.slots.add_permits(1);
+    wrapper.next_handed().await;
+    assert_eq!(*jobs.refreshed.lock(), ["http://second:8000"]);
+    assert_eq!(jobs.removed.lock().len(), 1, "the third still waits");
+
+    wrapper.wait_out();
+    assert!(
+        wrapper.waiting.lock().is_empty(),
+        "the task took what waited"
+    );
+    jobs.slots.add_permits(1);
+    for _ in 0..64 {
+        if jobs.removed.lock().len() == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *jobs.removed.lock(),
+        ["http://first:8000", "http://third:8000"]
+    );
+    assert_eq!(
+        jobs.asked.load(Ordering::SeqCst),
+        2,
+        "each removal was asked once"
+    );
 }

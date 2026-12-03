@@ -1,12 +1,7 @@
-//! What a plugin row resolves to before the host loads it. The spec's
-//! `plugins` section (its names, its memory budget over every row, its
-//! `max_candidates`) deserializes into these; until that row lands a host
-//! builds them directly.
-
-#![expect(
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
+//! What a host states of a plugin before it loads it. A host builds these
+//! directly. A policy spec names a loaded plugin by its row's name
+//! ([`PluginSpec::name`]) and states nothing of the row: no source, no
+//! memory cap and no budget.
 
 use std::fmt;
 
@@ -23,7 +18,12 @@ pub(crate) use crate::{
 /// carries the world a shape changes in place under the next minor, and the
 /// floor rises with it: a module built against the older shape is another
 /// type to the host, so it is refused by its version.
+///
+/// The record gains fields: code outside this crate makes one by
+/// [`Abi::of`] or names a constant of it, and a pattern of it ends with
+/// `..`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub struct Abi {
     pub major: u32,
     pub minor: u32,
@@ -41,6 +41,17 @@ impl Abi {
     pub const V1_1: Self = Self { major: 1, minor: 1 };
     /// The one committed version today.
     pub const V1_2: Self = Self { major: 1, minor: 2 };
+
+    /// The version `major.minor`. It takes both fields: a version is its
+    /// two numbers, and neither has a neutral value. It checks nothing:
+    /// [`Self::accepted`] says whether this host runs a module of it. Code
+    /// outside this crate starts here: the record gains fields, so no
+    /// literal of it builds there.
+    #[inline]
+    #[must_use]
+    pub const fn of(major: u32, minor: u32) -> Self {
+        Self { major, minor }
+    }
 
     /// Whether a module of this version runs on this host: the major must
     /// match and the minor lie within the supported range.
@@ -99,9 +110,8 @@ impl Default for LogLimit {
 pub struct PluginSpec {
     /// The name the trace and the shed carry as the stage.
     pub name: String,
-    /// The component's bytes. Sourcing (a file or an image reference pulled
-    /// at validation and cached by digest) hands them over; the host reads
-    /// no path itself.
+    /// The component's bytes. Whoever starts the process hands them over:
+    /// the host reads no path itself, and no document names a source.
     pub component: Vec<u8>,
     /// The spec's `abi` pin; `None` accepts any version in the host's range.
     pub abi: Option<Abi>,

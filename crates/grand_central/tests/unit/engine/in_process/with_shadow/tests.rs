@@ -7,7 +7,8 @@
 //! decision takes its list's own turn, the one a pick alone takes.
 //!
 //! The classic router asks the one policy of a request's model
-//! (`placement.rs:502`) and runs no second one beside it. So a shadow's
+//! (`select_pass`, model_gateway/src/routers/common/placement.rs) and
+//! runs no second one beside it. So a shadow's
 //! count is the engine's own answer in every case here, and what the
 //! request is served is not changed by it.
 
@@ -17,41 +18,49 @@ use std::{
         Arc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
 use smg_worker::{
     identity::basic::Worker,
     load::state::{one_rank_load, LoadSnapshot},
+    worker::WorkerStatus,
 };
 
 use super::super::single::{
     self,
-    tests::{answered, decided, pool, Asks, MODEL},
+    tests::{
+        answered, decided, hashed_document, lending, lending_map_of, lending_under, pool, Asks,
+        MODEL,
+    },
 };
 use crate::{
     document::spec::{
         AffinitySource, AppliedSpec, Assignment, BestParams, PickStage, PolicySpec,
-        PrefixAffinityParams, ProfileSpec, ScoreStage, ShadowSpec, WarmupSliceParams,
+        PrefixAffinityParams, ProfileSpec, ScoreSpec, ScoreStage, ShadowSpec, WarmupSliceParams,
     },
     engine::{
         decision::{Decision, ShadowKind, ShedReason, Targets},
-        decision_engine::{Decided, DecisionEngine, Request},
+        decision_engine::{Decided, Decides, DecisionEngine, Request},
         demands::Demands,
-        framework::{Picker, ShadowRows, TieBand},
-        in_process::InProcess,
-        list_cell::PublishedList,
+        explain::shadow::{
+            ShadowCount, ShadowCounts, ShadowSide, Shadowed, ShadowsRead, SHADOW_FLOOR,
+        },
+        framework::{DecisionScope, Filter, Picker, ShadowRows, TieBand},
+        in_process::{lists::PublishedList, InProcess},
         prompt_hashes::HashSeeds,
         records::worker_id,
-        shadow::{ShadowCount, ShadowCounts, ShadowSide, Shadowed, SHADOW_FLOOR},
         sticky_sessions::SessionVerdict,
-        view::{Candidate, Identity, Phase, RequestFacts, WorkerId},
+        view::{
+            AffinityHolder, AffinityRows, Candidate, Constraints, Identity, Phase, PoolFacts,
+            RequestFacts, TreeMatch, WorkerId,
+        },
     },
     stages::{lifecycle::Lifecycle, pickers::target_of, registry::StageRegistry},
     store::GatewayId,
     tracking::{
-        lease::{EventKind, EventSet, Lease, Outcome, Side, TransportClass},
+        lease::{EventKind, EventSet, Lease, LeaseId, Outcome, Side, TransportClass},
         DecisionGuard,
     },
 };
@@ -303,11 +312,15 @@ fn a_shadow_that_picks_another_worker_is_counted_and_the_live_answer_served() {
     let pick = answer.decision.pick().expect("a pick");
     let live = pick.targets.first().expect("a target").id;
     let lease = answer.lease.expect("a lease").lease;
-    assert_eq!((lease.booked, lease.id.0), (live, 1));
+    assert_eq!((lease.booked, lease.id.0), (live, LeaseId::OWN + 1));
     let heard = [("takes-live", live), ("takes-shadow", live)];
     assert_eq!(*seen.heard.lock(), heard);
     let next = decided(&engine, &Asks::of(request(7), Some(&members)));
-    assert_eq!(next.lease.expect("a lease").lease.id.0, 2, "one id taken");
+    assert_eq!(
+        next.lease.expect("a lease").lease.id.0,
+        LeaseId::OWN + 2,
+        "one id taken"
+    );
 
     let (agreeing, _) = bed(Rule::Place(0), Rule::Place(0));
     assert_eq!(placed(&agreeing, &list, request(7)), answer.decision);
@@ -446,7 +459,7 @@ fn a_shadow_that_panics_leaves_the_live_answer_and_counts_a_fault() {
         // next answer takes a new run of its own counter.
         assert_eq!(answer.decision, placed(&unshadowed, &list, request(7)));
         let lease = answer.lease.expect("the live pick's lease").lease;
-        let id = (faults - 1) * single::ID_RUN + 1;
+        let id = LeaseId::OWN + (faults - 1) * single::ID_RUN + 1;
         assert_eq!(lease.id.0, id, "a run is issued under its own engine");
         assert_eq!(engine.faults(), faults);
         assert_eq!(kinds(&engine), [0; 4]);
@@ -469,7 +482,7 @@ fn a_decision_whose_issue_panics_counts_its_shadow() {
     let pick = answer.decision.pick().expect("a pick");
     let live = pick.targets.first().expect("a target").id;
     let lease = answer.lease.expect("the live pick's lease").lease;
-    assert_eq!((lease.booked, lease.id.0), (live, 1));
+    assert_eq!((lease.booked, lease.id.0), (live, LeaseId::OWN + 1));
     assert_eq!(seen.shadows(), 1, "the shadow profile ran");
     assert_eq!((engine.faults(), engine.unheard()), (0, 1));
     // The shadow's picker takes the row behind the live pick's.
@@ -502,7 +515,11 @@ fn a_decision_without_a_lease_answers_what_its_shadow_said() {
         first: Some(alternate),
     };
     assert_eq!(said, Some(said_of));
-    assert_eq!(engine.leases.0.load(Ordering::Relaxed), 0, "no id taken");
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
     assert!(seen.heard.lock().is_empty(), "no lease, no issue");
 
     let (leasing, _) = bed(Rule::Place(0), Rule::Place(1));
@@ -864,21 +881,23 @@ fn a_shadow_leaves_the_live_rotation_one_turn_a_request() {
     }
 }
 
-/// The default policy's prompt goes back to the worker it was sent to, by
-/// the engine's record of sent prefixes. Its shadow writes nothing there:
-/// each prompt returns to its live pick at every seed, never to the worker
-/// the shadow picked, and every answer is the one the document gives with
-/// no shadow. The shadow profile reads no affinity column, so it runs
-/// without the rows named for the live one.
+/// Under a hash index and a host that lends no placement map, the default
+/// policy's prompt goes back to the worker it was sent to, by the engine's
+/// record of sent prefixes. Its shadow writes nothing there: each prompt
+/// returns to its live pick at every seed, never to the worker the shadow
+/// picked, and every answer is the one the document gives with no shadow.
+/// The shadow profile reads no affinity column, so it runs without the
+/// rows named for the live one.
 #[test]
 fn a_shadow_writes_nothing_to_the_record_of_sent_prefixes() {
     let seen = Seen::default();
     let stages = seen.stages(Rule::Nobody, Rule::Place(0));
     let mut twin = profile_of("random");
     twin.pick = "takes-shadow".into();
-    let engine = engine_of(with_shadow_profile("cache_aware", twin), &stages);
+    let keyed = single::tests::keyed_by_block;
+    let engine = engine_of(keyed(with_shadow_profile("cache_aware", twin)), &stages);
     let unshadowed = engine_of(
-        PolicySpec::preset("cache_aware").expect("a built-in preset"),
+        keyed(PolicySpec::preset("cache_aware").expect("a built-in preset")),
         &stages,
     );
     let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
@@ -1039,6 +1058,257 @@ fn a_shadow_with_other_affinity_rows_than_the_live_profile_is_skipped() {
     assert_eq!((kinds.iter().sum::<u64>(), kinds[3]), (1, 0), "{kinds:?}");
 }
 
+/// An engine over a host that lends its placement map, under a hash
+/// index, whose one binding names a shadow: a copy of the live profile as
+/// `turn` leaves it. The live profile's bare picker takes no sample, so
+/// its rows are named under a cap that cannot fill, where the shadow's
+/// word compares no test: the shadow reads the live profile's rows
+/// ([`ShadowRows::Same`]) whatever its filters.
+fn lending_with_a_twin(turn: &dyn Fn(&mut ProfileSpec)) -> InProcess {
+    let mut document = hashed_document(None);
+    let live = document.profiles.get_mut("cache_aware");
+    let live = live.expect("the preset's profile");
+    live.pick = "best".into();
+    let mut twin = live.clone();
+    turn(&mut twin);
+    document.profiles.insert("twin".into(), twin);
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    let (engine, _) = lending_under(&document);
+    let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
+    assert_eq!(word, Some((0, ShadowRows::Same)));
+    engine
+}
+
+/// Inside a placement map its host lends, a head stands by the live
+/// profile's test of a worker, whatever the profile's sample. A shadow
+/// profile of other filters that takes no sample reads the live profile's
+/// rows by its word ([`ShadowRows::Same`]), yet its own test could name
+/// another head, and no caller names a shadow rows of its own. So for a
+/// request that reaches a boundary of the map it is counted as skipped,
+/// and nothing is counted as agreed: behind a request the map holds
+/// nothing of, behind the same request again, whose head then names its
+/// holder, behind a retry of it that tried that holder, and behind the
+/// request once more, whose head then names two holders. A request that
+/// reaches no boundary is named nobody under either test, and its shadow
+/// runs. A shadow of the live profile's own filters runs for every one
+/// of them.
+#[test]
+fn a_shadow_held_to_another_test_is_skipped_inside_a_lent_placement_map() {
+    // The counts behind a request of 256 tokens, behind that request
+    // again, behind a retry of it, behind the request once more, and
+    // behind one of 32 tokens: the document's first boundary stands at 64
+    // tokens.
+    let counted = |turn: &dyn Fn(&mut ProfileSpec)| {
+        let engine = lending_with_a_twin(turn);
+        let list = pool(4);
+        let members = PublishedList::new(Arc::clone(&list));
+        // Every send is decided at one instant: a holder's lifetime is
+        // counted from it, whatever the pace of the test's run.
+        let now = Instant::now();
+        let sent = |tokens: &[u32], tried: &[WorkerId]| {
+            let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+            let mut asked = request(7);
+            hashes.write_to(&mut asked.facts);
+            asked.facts.tried = tried;
+            let asks = Asks {
+                key: Some(tokens),
+                ..Asks::of(asked, Some(&members))
+            };
+            let answered = engine.decide_under(GatewayId::LOCAL, &asks, now);
+            let whole = answered.expect("an answer").whole();
+            let went = first(&whole.expect("a whole decision").0.decision);
+            (went, kinds(&engine))
+        };
+        let reaches: Vec<u32> = (0..256).collect();
+        let (holder, missed) = sent(&reaches, &[]);
+        // The worker the request went to then holds five requests where
+        // the others hold none: the request goes back to it by the map
+        // alone.
+        (0..5).for_each(|_| list[holder as usize].increment_load());
+        let (again, held) = sent(&reaches, &[]);
+        assert_eq!(again, holder, "the head names its holder");
+        // A retry that tried the holder leaves it and is written beside
+        // it, so the head then names two holders.
+        let tried = [worker_id(list[holder as usize].as_ref())];
+        let (other, retried) = sent(&reaches, &tried);
+        assert_ne!(other, holder, "a retry leaves the worker it tried");
+        let (_, two) = sent(&reaches, &[]);
+        let (_, short) = sent(&reaches[..32], &[]);
+        [missed, held, retried, two, short]
+    };
+    // Agreed, another target, another outcome, skipped.
+    let [missed, held, retried, two, short] = counted(&|twin| {
+        twin.filter.pop();
+    });
+    assert_eq!(missed, [0, 0, 0, 1], "a boundary reached, nobody named");
+    assert_eq!(held, [0, 0, 0, 2], "a boundary reached, a holder named");
+    assert_eq!(retried, [0, 0, 0, 3], "a retry that left the holder");
+    assert_eq!(two, [0, 0, 0, 4], "a boundary reached, two holders named");
+    assert_eq!((short.iter().sum::<u64>(), short[3]), (5, 4), "{short:?}");
+
+    for (ran, counts) in (1..).zip(counted(&|_| {})) {
+        let read = (counts.iter().sum::<u64>(), counts[3]);
+        assert_eq!(read, (ran, 0), "{counts:?}");
+    }
+}
+
+/// The skip asks whether a shadow is held as its live profile is of the
+/// binding the request is decided by, not of the document's first. The
+/// binding ahead is another model's, and its shadow holds the live
+/// profile's own filters: that one would run. The request's binding names
+/// a shadow of other filters. Behind a request that reaches a boundary of
+/// the lent map its shadow is counted as skipped, and the binding ahead
+/// counts nothing.
+#[test]
+fn a_shadows_skip_inside_a_lent_map_asks_the_requests_own_binding() {
+    let mut document = hashed_document(None);
+    let live = document.profiles.get_mut("cache_aware");
+    let live = live.expect("the preset's profile");
+    live.pick = "best".into();
+    let alike = live.clone();
+    let mut other = alike.clone();
+    other.filter.pop();
+    document.profiles.insert("alike".into(), alike);
+    document.profiles.insert("other".into(), other);
+    let mut ahead = document.bindings[0].clone();
+    ahead.matcher.model = "another-model".into();
+    ahead.shadow = Some(ShadowSpec::Profile("alike".into()));
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("other".into()));
+    document.bindings.insert(0, ahead);
+    let (engine, _) = lending_under(&document);
+    let word = |model| engine.spec().engine().shadow_for(model, Phase::Single);
+    assert_eq!(word("another-model"), Some((0, ShadowRows::Same)));
+    assert_eq!(word(MODEL), Some((1, ShadowRows::Same)));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..256).collect();
+    let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+    let mut asked = request(7);
+    hashes.write_to(&mut asked.facts);
+    let asks = Asks {
+        key: Some(&tokens),
+        ..Asks::of(asked, Some(&members))
+    };
+    let answered = engine.decide_under(GatewayId::LOCAL, &asks, Instant::now());
+    let whole = answered.expect("an answer").whole();
+    assert!(whole.is_some(), "a whole decision");
+    assert_eq!(kinds_at(&engine, 1), [0, 0, 0, 1], "skipped by its own");
+    assert_eq!(kinds_at(&engine, 0), [0; 4], "the binding ahead: none");
+}
+
+/// A lent token tree's match came by no test of the live profile: the
+/// tree names the workers that hold the prompt, whatever a filter says of
+/// them. So a shadow of other filters that reads the live profile's rows
+/// runs behind a request the tree names a holder for, as behind one it
+/// names nobody for. The skip reads a head priced by its whole count
+/// ([`TreeMatch::counted`]), as a lent placement map's head is priced,
+/// and a tree's match is priced by blocks.
+#[test]
+fn a_shadow_held_to_another_test_runs_behind_a_lent_trees_match() {
+    let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    document.generation = 1;
+    let live = document.profiles.get_mut("cache_aware");
+    let live = live.expect("the preset's profile");
+    live.pick = "best".into();
+    let mut twin = live.clone();
+    twin.filter.pop();
+    document.profiles.insert("twin".into(), twin);
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    let (engine, _) = lending(spec);
+    let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
+    assert_eq!(word, Some((0, ShadowRows::Same)));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..256).collect();
+    let sent = |seed: u64| {
+        let hashes = engine.prompt_hashes(MODEL, Some(&tokens), None, HashSeeds::PLAIN);
+        let mut asked = request(seed);
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks {
+            key: Some(&tokens),
+            ..Asks::of(asked, Some(&members))
+        };
+        first(&decided(&engine, &asks).decision)
+    };
+    // The prompt goes back to its worker at every seed: the tree's match
+    // names that worker.
+    let holder = sent(7);
+    for seed in 8..16 {
+        assert_eq!(sent(seed), holder, "seed {seed}");
+    }
+    // Agreed, another target, another outcome, skipped.
+    let kinds = kinds(&engine);
+    assert_eq!((kinds.iter().sum::<u64>(), kinds[3]), (9, 0), "{kinds:?}");
+}
+
+/// Rows a request's host named itself came by no test of the live
+/// profile: the engine's lookup is passed for them, inside no lent map.
+/// So a shadow that reads the live profile's rows runs beside them
+/// whatever its filters, and reads those rows. The host states a match
+/// priced by its whole count ([`TreeMatch::counted`]), as a lent placement
+/// map's head is priced, and names one worker, which holds five requests
+/// where the others hold none. The live answer follows that worker and
+/// the shadow agrees: a shadow that read no row would leave it. A shadow
+/// runs too beside such a match whose host names no holder and beside a
+/// match of nothing: what a host names is its own, whatever it holds.
+/// Beside two holders, the first away and the second with five requests,
+/// the live answer follows the second and the shadow agrees: both read
+/// the second row as they read the first.
+#[test]
+fn a_shadow_runs_beside_the_rows_a_requests_host_named() {
+    let engine = lending_with_a_twin(&|twin| {
+        twin.filter.pop();
+    });
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    (0..5).for_each(|_| list[1].increment_load());
+    let holder = |row| AffinityHolder {
+        row,
+        overlap_blocks: 0,
+        predicted_blocks: 0,
+    };
+    let holders = [holder(1), holder(2)];
+    let named = |holders, matched| AffinityRows {
+        holders,
+        warming: &[],
+        thin: false,
+        mean_in_flight: None,
+        tree: Some(TreeMatch::head(matched, 256)),
+    };
+    let mut asked = request(7);
+    asked.facts.named = Some(named(&holders[..1], 64));
+    let decision = decided(&engine, &Asks::of(asked, Some(&members))).decision;
+    assert_eq!(first(&decision), 1, "the worker its host named");
+    // Agreed, another target, another outcome, skipped.
+    assert_eq!(kinds(&engine), [1, 0, 0, 0]);
+
+    // No holder, and a match of nothing.
+    let more: [(&[AffinityHolder], u32); 2] = [(&[], 64), (&[], 0)];
+    for (ran, (holders, matched)) in (2..).zip(more) {
+        let mut asked = request(ran);
+        asked.facts.named = Some(named(holders, matched));
+        let _ = decided(&engine, &Asks::of(asked, Some(&members)));
+        let kinds = kinds(&engine);
+        let read = (kinds.iter().sum::<u64>(), kinds[3]);
+        assert_eq!(read, (ran, 0), "{kinds:?}");
+    }
+
+    // Two holders: the first is away, and the second holds five requests
+    // beside two workers that hold none. A decision that read the first
+    // row alone, and a shadow that was handed no row, would each take a
+    // worker that holds none.
+    list[1].set_status(WorkerStatus::NotReady);
+    (0..5).for_each(|_| list[2].increment_load());
+    let before = kinds(&engine);
+    let mut asked = request(4);
+    asked.facts.named = Some(named(&holders, 64));
+    let decision = decided(&engine, &Asks::of(asked, Some(&members))).decision;
+    assert_eq!(first(&decision), 2, "the second its host named");
+    let agreed = [before[0] + 1, before[1], before[2], before[3]];
+    assert_eq!(kinds(&engine), agreed, "the shadow agrees beside two");
+}
+
 /// A fresh key under a sessions rule is the shadow profile's to place too.
 /// It reads the sessions as the live decision found them, with no pin, and
 /// picks its own worker. The key is pinned where the live answer was sent
@@ -1180,6 +1450,60 @@ fn a_host_is_told_each_count_of_a_binding_that_names_a_shadow_and_zeros_too() {
     assert_ne!(number(&engine), number(&unshadowed));
 }
 
+/// What the counts of the first binding's single requests grew by since
+/// `last` read them, under the document in force on `engine`
+/// (`Loaded::shadow_growth`): agreed, another target, another outcome,
+/// skipped. Each kind is told once, a count of zero too.
+fn grown(engine: &InProcess, last: &mut ShadowsRead) -> [u64; 4] {
+    let (mut grown, mut told) = ([0; 4], 0);
+    let held = engine.spec();
+    held.under(engine).shadow_growth(last, |count, grew| {
+        assert_eq!((count.binding, count.side), (0, ShadowSide::Single));
+        grown[count.kind.index()] = grew;
+        told += 1;
+    });
+    assert_eq!(told, 4, "each kind is told");
+    grown
+}
+
+/// A host that shows the counts as series that only rise adds what each
+/// count grew by between two reads. Its first read tells every count of
+/// the binding with no growth. A read behind it tells what was counted
+/// since the read before, and a read with nothing counted between tells
+/// none. A document put in force later starts its counts at zero: its one
+/// count is told whole, though it reads under the three the record last
+/// kept of the document before. A record of its own reads the engine from
+/// its own start, and a count that read less would add nothing.
+#[test]
+fn a_hosts_record_of_its_reads_tells_what_each_shadow_count_grew_by() {
+    let list = pool(3);
+    let (engine, _) = bed(Rule::Place(0), Rule::Place(1));
+    let mut last = ShadowsRead::default();
+    assert_eq!(grown(&engine, &mut last), [0; 4], "nothing counted yet");
+    for seed in 0..2 {
+        let _ = placed(&engine, &list, request(seed));
+    }
+    assert_eq!(grown(&engine, &mut last), [0, 2, 0, 0]);
+    assert_eq!(grown(&engine, &mut last), [0; 4], "nothing between");
+    let _ = placed(&engine, &list, request(2));
+    assert_eq!(grown(&engine, &mut last), [0, 1, 0, 0]);
+
+    let (live, shadow) = (Rule::Place(0), Some(Rule::Place(1)));
+    let (document, stages, _) = bed_document("random", live, shadow, |_| {});
+    let applied = engine.apply(spec_at(2, document, &stages));
+    applied.expect("a number above the standing one");
+    let _ = placed(&engine, &list, request(7));
+    assert_eq!(kinds(&engine), [0, 1, 0, 0], "the new document's own");
+    assert_eq!(grown(&engine, &mut last), [0, 1, 0, 0], "added whole");
+    assert_eq!(grown(&engine, &mut last), [0; 4]);
+
+    let mut other = ShadowsRead::default();
+    assert_eq!(grown(&engine, &mut other), [0, 1, 0, 0], "its own start");
+    for fallen in counts_of(0, ShadowSide::Single, [0; 4]) {
+        assert_eq!(other.grew(fallen), 0, "a count that read less");
+    }
+}
+
 /// A pair's binding is told by the sides that name a shadow. Its prefill
 /// side is one table. Its decode side is two: beside the pair's first
 /// decision, and beside a decode decided again. Each table's counts are
@@ -1284,4 +1608,285 @@ fn a_binding_behind_the_sixteenth_that_alone_names_a_shadow_is_told() {
         let _ = placed(&engine, &list, request(seed));
     }
     assert_eq!(told(&engine), last_row([0, 2, 0, 0]));
+}
+
+/// What each open of a case's scope was handed: the request's budget, and
+/// the places whose own stalled bit was set.
+type Opens = Arc<Mutex<Vec<(u32, Vec<u32>)>>>;
+
+/// The frame the scopes of these cases state: twenty milliseconds.
+const FRAME: u32 = 20_000;
+
+/// A filter of a host's own build that opens a scope over the rows, as a
+/// plugin's stage does, and states [`FRAME`]. It keeps every row. Under
+/// the name `framed` it keeps what each open was handed. Under the name
+/// `waits` its open takes a frame and a half on the clock and keeps
+/// nothing: a live decision's wait for a plugin of its own. Under the name
+/// `framed-by-row` it is `framed` that answers row by row, as a host's own
+/// stage may and a plugin's does not.
+#[derive(Debug)]
+struct Framed {
+    name: &'static str,
+    opens: Opens,
+}
+
+impl DecisionScope for Framed {
+    fn open(&self, facts: &RequestFacts<'_>, rows: &[Candidate], _: &PoolFacts<'_>) {
+        if self.name == "waits" {
+            thread::sleep(Duration::from_micros(u64::from(FRAME) * 3 / 2));
+            return;
+        }
+        let stalled = rows.iter().filter(|row| row.health.stalled);
+        let stalled = stalled.map(|row| row.position).collect();
+        self.opens.lock().push((facts.budget_micros, stalled));
+    }
+
+    fn close(&self) {}
+
+    fn frame_micros(&self) -> u32 {
+        FRAME
+    }
+}
+
+impl Filter for Framed {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
+        true
+    }
+
+    fn row_wise(&self) -> bool {
+        self.name == "framed-by-row"
+    }
+
+    fn scope(&self) -> Option<&dyn DecisionScope> {
+        Some(self)
+    }
+}
+
+/// Adds the stages `framed`, `waits` and `framed-by-row` ([`Framed`]) to
+/// `stages`, and answers what the scopes of the two framed ones are handed.
+fn framed_into(stages: &mut StageRegistry) -> Opens {
+    let opens = Opens::default();
+    for name in ["framed", "waits", "framed-by-row"] {
+        let kept = Arc::clone(&opens);
+        let added = stages.filter(name, move || {
+            Box::new(Framed {
+                name,
+                opens: Arc::clone(&kept),
+            })
+        });
+        added.expect("a free name");
+    }
+    opens
+}
+
+/// The crate's own stages with those of [`framed_into`].
+fn framed_stages() -> (StageRegistry, Opens) {
+    let mut stages = StageRegistry::builtin();
+    let opens = framed_into(&mut stages);
+    (stages, opens)
+}
+
+/// `preset`'s document with a shadow profile of the preset's own stages
+/// and the stage `framed`. Under `waits` the binding's own profile holds
+/// the stage `waits`.
+fn framed_document(preset: &str, waits: bool) -> PolicySpec {
+    let mut twin = profile_of(preset);
+    twin.filter.push("framed".into());
+    let mut document = with_shadow_profile(preset, twin);
+    if waits {
+        let own = document.profiles.get_mut(preset);
+        let own = own.expect("the preset's profile");
+        own.filter.push("waits".into());
+    }
+    document
+}
+
+/// What the scopes of a case were handed since the last read.
+fn handed(opens: &Opens) -> Vec<(u32, Vec<u32>)> {
+    std::mem::take(&mut *opens.lock())
+}
+
+/// A shadow profile may hold a stage that shows its rows to a plugin. The
+/// engine opens the stage's scope once for each request of the binding,
+/// behind the live decision, and the answer is the one the document gives
+/// with no shadow. The list's word of such a shadow is its own. With no
+/// budget stated the scope is handed the widest one, less what the live
+/// decision took and the floor.
+#[test]
+fn a_shadow_that_shows_its_rows_is_asked_once_for_each_request() {
+    let list = pool(3);
+    let (stages, opens) = framed_stages();
+    let engine = engine_of(framed_document("least_load", false), &stages);
+    let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
+    assert_eq!(word, Some((0, ShadowRows::SameShown)));
+    let preset = PolicySpec::preset("least_load").expect("a built-in preset");
+    let unshadowed = engine_of(preset, &stages);
+    for seed in 0..16 {
+        let answer = placed(&engine, &list, request(seed));
+        let alone = placed(&unshadowed, &list, request(seed));
+        assert_eq!(answer, alone, "seed {seed}");
+    }
+    let handed = handed(&opens);
+    assert_eq!(handed.len(), 16, "one open a request");
+    let widest = |(budget, _): &(u32, Vec<u32>)| *budget > u32::MAX / 2;
+    assert!(handed.iter().all(widest), "{handed:?}");
+    let said = kinds(&engine);
+    assert_eq!((said.iter().sum::<u64>(), said[3]), (16, 0), "{said:?}");
+}
+
+/// A request waits for a shadow's plugin as it waits for a live one's, and
+/// a shadow's answer is only counted. So a shadow profile that shows its
+/// rows is asked only of a request that has the plugin's frame left beside
+/// the floor: a budget a microsecond short of the two skips it, counted as
+/// skipped, however fast the live decision. What is left is read behind
+/// the live decision. So a budget that held the frame at the receipt does
+/// not hold it behind a live decision that waited a frame and a half for a
+/// plugin of its own, and that shadow is skipped too. Under a wide budget
+/// each is asked, and handed what is left less the floor.
+#[test]
+fn a_request_without_the_frame_left_skips_a_shadow_that_shows_its_rows() {
+    let list = pool(3);
+    let (stages, opens) = framed_stages();
+    let floor = u32::try_from(SHADOW_FLOOR.as_micros()).expect("a floor in microseconds");
+    let budgeted = |micros: u32| {
+        let mut stated = request(7);
+        stated.facts.budget_micros = micros;
+        stated
+    };
+    let wide = 60_000_000;
+    let engine = engine_of(framed_document("least_load", false), &stages);
+    let short = placed(&engine, &list, budgeted(floor + FRAME - 1));
+    assert!(handed(&opens).is_empty(), "the frame is not left");
+    assert_eq!(kinds(&engine), [0, 0, 0, 1]);
+    let asked = placed(&engine, &list, budgeted(wide));
+    assert_eq!(first(&asked), first(&short), "the live answer");
+    let under = handed(&opens);
+    assert_eq!(under.len(), 1);
+    assert!((FRAME..=wide - floor).contains(&under[0].0), "{under:?}");
+    assert_eq!(kinds(&engine)[3], 1, "no second skip");
+
+    let waiting = engine_of(framed_document("least_load", true), &stages);
+    let held = floor + 2 * FRAME;
+    let _ = placed(&waiting, &list, budgeted(held));
+    assert!(
+        handed(&opens).is_empty(),
+        "the live decision spent the frame"
+    );
+    assert_eq!(kinds(&waiting), [0, 0, 0, 1]);
+    let _ = placed(&waiting, &list, budgeted(wide));
+    assert_eq!(handed(&opens).len(), 1);
+    assert_eq!(kinds(&waiting)[3], 1, "no second skip");
+}
+
+/// A standing veto its host states beside the rows is written into them
+/// for a binding whose shadow profile shows its rows: the shadow is asked
+/// under the veto, its stage reads the bits in the rows, and the live
+/// answer is the one the document gives with no shadow, on a worker the
+/// veto leaves.
+#[test]
+fn a_shadow_that_shows_its_rows_is_shown_a_veto_written_into_the_rows() {
+    let list = pool(4);
+    let (stages, opens) = framed_stages();
+    let engine = engine_of(framed_document("least_load", false), &stages);
+    let preset = PolicySpec::preset("least_load").expect("a built-in preset");
+    let unshadowed = engine_of(preset, &stages);
+    let vetoed = |seed: u64| {
+        let mut stated = request(seed);
+        stated.constraints.stalled = &[1, 3];
+        stated.constraints.held = &[3];
+        stated
+    };
+    for seed in 0..8 {
+        let answer = first(&placed(&engine, &list, vetoed(seed)));
+        assert!([0, 2].contains(&answer), "seed {seed}: {answer}");
+        let alone = first(&placed(&unshadowed, &list, vetoed(seed)));
+        assert_eq!(answer, alone, "seed {seed}");
+    }
+    let handed = handed(&opens);
+    assert_eq!(handed.len(), 8, "asked under the veto");
+    let shown = |(_, stalled): &(u32, Vec<u32>)| stalled == &[1, 3];
+    assert!(handed.iter().all(shown), "{handed:?}");
+    assert_eq!(kinds(&engine)[3], 0, "none skipped");
+}
+
+/// A shadow profile that shows its rows and sheds, as one whose plugin
+/// fails closed does, has decided: its outcome is counted as another one,
+/// and the live answer stands as the document gives it with no shadow.
+#[test]
+fn a_shadow_that_shows_its_rows_and_sheds_is_counted_beside_the_live_answer() {
+    let list = pool(3);
+    let framed = |document: &mut PolicySpec| {
+        let twin = document.profiles.get_mut("twin");
+        let twin = twin.expect("the shadow profile");
+        twin.filter.push("framed".into());
+    };
+    let (live, shadow) = (Rule::Place(0), Some(Rule::Nobody));
+    let (document, mut stages, seen) = bed_document("random", live, shadow, framed);
+    let opens = framed_into(&mut stages);
+    let engine = engine_of(document, &stages);
+    let (unshadowed, _) = bed_of("random", Rule::Place(0), None, |_| {});
+    let answer = placed(&engine, &list, request(7));
+    assert_eq!(answer, placed(&unshadowed, &list, request(7)));
+    assert_eq!(handed(&opens).len(), 1, "the shadow was asked");
+    assert_eq!(seen.shadows(), 1);
+    assert_eq!(kinds(&engine), [0, 0, 1, 0], "another outcome, counted");
+}
+
+/// Inside a placement map its host lends, a shadow profile that shows its
+/// rows to a plugin is held as one that shows none
+/// ([`a_shadow_held_to_another_test_is_skipped_inside_a_lent_placement_map`]).
+/// The shadow here holds a host's own stage that opens a scope and answers
+/// row by row. So it draws first, and beside a scorer that weighs every
+/// holder its rows are named under a cap that cannot fill, as the live
+/// profile's are: its word is the live rows shown
+/// ([`ShadowRows::SameShown`]), which compares no test. Its own test of a
+/// row is not known to be the live profile's. So behind a request that
+/// reaches a boundary of the map it is counted as skipped, and its scope is
+/// not opened. A request that reaches none is named nobody under either
+/// test: its shadow runs, and the scope opens once.
+#[test]
+fn a_shadow_that_shows_its_rows_under_another_test_is_skipped_inside_a_lent_placement_map() {
+    let (stages, opens) = framed_stages();
+    let mut document = hashed_document(None);
+    let live = document.profiles.get_mut("cache_aware");
+    let live = live.expect("the preset's profile");
+    live.pick = "best".into();
+    for stage in &mut live.score {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
+            params.decay = Some(0.5);
+        }
+    }
+    let mut twin = live.clone();
+    twin.filter.push("framed-by-row".into());
+    twin.pick = PickStage::Best(BestParams { sample: 2 }).into();
+    document.profiles.insert("twin".into(), twin);
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    let (engine, _) = lending_map_of(spec_at(1, document, &stages));
+    let word = engine.spec().engine().shadow_for(MODEL, Phase::Single);
+    assert_eq!(word, Some((0, ShadowRows::SameShown)));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let now = Instant::now();
+    let sent = |tokens: &[u32]| {
+        let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+        let mut asked = request(7);
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks {
+            key: Some(tokens),
+            ..Asks::of(asked, Some(&members))
+        };
+        let answered = engine.decide_under(GatewayId::LOCAL, &asks, now);
+        let _ = answered.expect("an answer").whole();
+        (kinds(&engine), handed(&opens).len())
+    };
+    let reaches: Vec<u32> = (0..256).collect();
+    let skipped = sent(&reaches);
+    assert_eq!(skipped, ([0, 0, 0, 1], 0), "a boundary reached: no scope");
+    let (short, opened) = sent(&reaches[..32]);
+    let ran = (short.iter().sum::<u64>(), short[3], opened);
+    assert_eq!(ran, (2, 1, 1), "no boundary reached: {short:?}");
 }

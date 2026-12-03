@@ -126,7 +126,7 @@ impl Blocks {
     /// The term of `lease`, as the mint lays an id out: the half over its
     /// counter. A gateway's own id reads a term no controller leads.
     fn term_of(lease: LeaseId) -> u64 {
-        lease.0 >> u32::BITS
+        lease.0 >> LeaseId::MINTED_UNDER
     }
 
     /// The block of `lease`'s counter.
@@ -163,7 +163,9 @@ impl Blocks {
     }
 
     /// The term rose to `term`, under every file's turn; `on_file` are the
-    /// ids of the leases on file. The blocks start again under `term`. The
+    /// ids of the leases on file, and of those a file remembers behind
+    /// their deadline's end, which a dispatch can file again
+    /// (`Leases::filed_again`). The blocks start again under `term`. The
     /// table the leaving term wrote is kept where a lease of that term is
     /// on file, and a kept table whose term holds none is dropped. The
     /// kept tables are told first, then the word, and the bytes are

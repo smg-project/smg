@@ -16,7 +16,7 @@ use crate::{
         view::{fingerprint, Role, WireModes, WorkerId},
     },
     store::{encoding::EncodeOffer, pairing::PairingDescriptor, GatewayId},
-    tracking::{in_flight::HostCount, lease::Membership},
+    tracking::lease::Membership,
 };
 
 /// The stable identity of a registration: the key (the URL today) and the
@@ -116,6 +116,21 @@ pub enum Reachability {
     Gateway(GatewayId),
 }
 
+/// The HTTP version a worker answered on a clear-text URL, as the
+/// registration that probed it found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HttpVersion {
+    /// No registration found one: the worker is dialed over HTTP/1.1.
+    #[default]
+    Unknown,
+    /// HTTP/1.1. The worker answered no HTTP/2 by prior knowledge, or its
+    /// registration probed for none.
+    Http11,
+    /// HTTP/2 by prior knowledge.
+    Http2,
+}
+
 /// What the registration handshake learned about a worker before its row
 /// exists: the workers row of the design, in the host's own words.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -139,7 +154,10 @@ pub struct WorkerFacts {
     pub dp_size: u16,
     /// The labels of record: the registration's, over those discovered from
     /// the engine (`policy`, zone, the discovery provenance, the pairing
-    /// descriptor's fields).
+    /// descriptor's fields). One label stands beside them: the engine's KV
+    /// transfer id, `kv_engine_id`, which a registration's door keeps where a
+    /// registration in place is silent of it: a worker host's door, and a
+    /// served controller's registration call.
     pub labels: BTreeMap<String, String>,
     pub zone: Option<String>,
     /// What the worker offers a prefill-decode partner, when the handshake
@@ -150,8 +168,8 @@ pub struct WorkerFacts {
     /// shared pointer: a worker that reports none holds one word for it,
     /// and every copy of a row shares the one its worker reported.
     pub pairing: Option<Arc<PairingDescriptor>>,
-    /// The worker's end of the encode handoff, as the handshake learned it;
-    /// the default states none. A worker host derives its encode classes
+    /// The worker's end of the encode handoff, as its registration states
+    /// it; the default states none. A worker host derives its encode classes
     /// from it by the engine's rule, with the engine kind as the runtime
     /// ([`EncodeClasses`](crate::engine::EncodeClasses)). The door drops a
     /// blank connector and reads its name past its blanks.
@@ -172,15 +190,26 @@ pub struct WorkerFacts {
     pub signals: Signals,
     pub health: HealthPolicy,
     pub overload: Overload,
-    /// The seconds a removal waits behind a drain, where the worker's
-    /// registration states another window than the default. A host that
-    /// builds the worker's object from the row gives the object this window.
+    /// The seconds a removal waits behind a drain, where the row states a
+    /// window: a control call's registration states any, and a found
+    /// worker's is a fact of its row where it is not the default. At the
+    /// default a found worker's row keeps the number where the standing
+    /// row states it, and states none at a replacement by id. A host that
+    /// builds the worker's object from the row gives the object this
+    /// window.
     pub drain_settle_secs: Option<u32>,
     /// What the worker states for a request's hard demands beside its
     /// vision ([`DemandFacts`]), in its registering host's own numbers. A
     /// host that states none registers a worker that meets no demand that
     /// reads them.
     pub demand_facts: DemandFacts,
+    /// The HTTP version the worker answered on a clear-text URL, where the
+    /// registration that wrote the row probed for one: a controller's own
+    /// registration does. A host that builds the worker's object from the
+    /// row dials it over HTTP/2 where the row states so and the host's own
+    /// clients are built for HTTP/2 upstreams. A row on another wire and a
+    /// row under `https://` state none.
+    pub http_version: HttpVersion,
 }
 
 /// The bytes of a URL: the bound of a worker's URL and of a provider's key.
@@ -413,58 +442,5 @@ impl MembershipChange {
             | Self::Resized { id } => id,
             Self::Replaced { new, .. } => new,
         }
-    }
-}
-
-/// The membership store's rows, as a host reads them.
-///
-/// The trait holds no write. A host writes a row through the holder of its
-/// worker objects. A store with no holder takes a decided change
-/// ([`crate::store::MemoryStore::follow`]).
-///
-/// Every write moves the store's epoch; a write of a row's facts moves the
-/// row's revision, a status change does not. The store keeps no log of
-/// its changes. A journaled store tells each write to its journal
-/// ([`Journal::member`](super::Journal::member)), and a watcher reads
-/// the journal's log. A
-/// snapshot carries the
-/// facts the gateways' pools derive from (role, wire modes, engine kind,
-/// reachability), never a pool list.
-///
-/// A write is answered once its row is written, told to the journal and
-/// counted in the epoch. What a decision reads follows it. The crate's
-/// store builds its pools from the membership once a publication window
-/// ([`crate::store::PUBLISH_WINDOW`]), however many writes the window
-/// took. The build of a registration, its refresh and a patch starts
-/// within one window of their answer, where the store's host pays the due
-/// instant ([`crate::store::MemoryStore::publish_due`]), and they are in force
-/// for decisions when it ends. A caller that needs its own write in force
-/// at once, or whose host runs no loop, asks for the build
-/// ([`crate::store::MemoryStore::publish_now`]). A removal and a replaced
-/// incarnation pay the build before they answer, and so does a
-/// registration that takes its worker off a model, for the pools it
-/// leaves. A status change builds no pool and publishes nothing: a
-/// decision reads a worker's status on its worker object, which the holder
-/// of the objects moves with the row's.
-pub trait WorkersStore: Send + Sync {
-    fn get(&self, id: WorkerId) -> Option<WorkerRow>;
-
-    /// The row under a registration key, whatever its incarnation.
-    fn by_key(&self, key: &str) -> Option<WorkerRow>;
-
-    /// The epoch of the last write.
-    fn epoch(&self) -> u64;
-
-    /// Every row with the epoch it stands at.
-    fn all_rows(&self) -> (u64, Vec<WorkerRow>);
-
-    /// Takes the count the store's host keeps for the row `id`
-    /// ([`HostCount`]): the store keeps it equal to the count its leases
-    /// on file book on that worker. Whether the store keeps it: `false`
-    /// for a row that is gone. The holder of a host's worker objects hands
-    /// one as it lays a row's object. A store that books no count keeps
-    /// none, which is the default.
-    fn host_count(&self, _id: WorkerId, _count: Box<dyn HostCount>) -> bool {
-        false
     }
 }

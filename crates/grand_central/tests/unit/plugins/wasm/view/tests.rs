@@ -3,6 +3,7 @@ use crate::{
     document::spec::MAX_BLOCK_HASHES,
     engine::view::{AffinityHolder, AffinityRows, Header, MediaCounts, WorkerId},
     plugins::shared::config::HeaderSet,
+    tracking::lease::LeaseId,
 };
 
 fn candidate_row() -> Candidate {
@@ -785,6 +786,27 @@ fn a_lease_record_names_the_index_of_its_lease() {
         ..Lease::default()
     };
     assert_eq!(lease(&told, &Exposure::default()).target_index, 1);
+}
+
+/// The guest's lease record carries its lease's id as made, whatever its
+/// bits: an id of a gateway's own engine keeps its bit, past the greatest
+/// signed 64-bit number, as the contract tells a guest, and an id with the
+/// bit clear stays clear. The two patterns hold every bit once set and once
+/// clear, so a copier that forced any one bit would fail.
+#[test]
+fn a_lease_record_carries_its_leases_id_whole() {
+    for id in [
+        0x8000_0000_0000_0001,
+        3 << 32 | 7,
+        0x5555_5555_5555_5555,
+        0xaaaa_aaaa_aaaa_aaaa,
+    ] {
+        let told = Lease {
+            id: LeaseId(id),
+            ..Lease::default()
+        };
+        assert_eq!(lease(&told, &Exposure::default()).id, id, "{id:#x}");
+    }
 }
 
 /// The guest's lease record states the size its request record stated:

@@ -106,6 +106,7 @@ use crate::{
 mod arena;
 mod slab;
 #[cfg(test)]
+#[path = "../tests/unit/chain_index/tests.rs"]
 pub(crate) mod tests;
 mod walk;
 
@@ -192,7 +193,8 @@ pub struct ChainIndexStats {
     /// Bytes the word arena holds from the process allocator: whole chunks (8 MiB each), the
     /// first taken by the first array or table and each kept once taken.
     pub arena_chunk_bytes: usize,
-    /// Bytes of run headers, coverage words included (all allocated runs).
+    /// Bytes of the headers of all allocated runs, the first coverage word of each included.
+    /// The words a chunk made past the first are counted in `slab_bytes`.
     pub header_bytes: usize,
     /// Bytes the run slab holds from the process allocator: whole chunks of headers and coverage
     /// words, used or not.
@@ -275,10 +277,6 @@ pub struct ChainIndex {
     /// Stores whose blocks carried the engine hashes the index holds for other content.
     landing_mismatches: AtomicUsize,
     /// Blocks a store moved to another place for their worker (the old membership released).
-    /// Coverage words a lookup has to read: enough for the highest worker id interned so far
-    /// (ids are handed out densely and reused), at most `words`. An index sized for a thousand
-    /// workers that serves eight reads one word per run instead of sixteen.
-    live_words: AtomicUsize,
     moved_hashes: AtomicUsize,
     /// Splits by cause and runs unlinked, always counted (one relaxed increment per split or
     /// death): the fragmentation figures a churn harness and the gateway's gauges read.
@@ -398,8 +396,11 @@ impl ChainIndex {
         self.arena.cap_words = words;
     }
 
-    /// An index for up to `max_workers` interned workers (at most 1024); coverage costs one bit
-    /// per worker per run, rounded up to 64.
+    /// An index for up to `max_workers` interned workers (at most 1024). A chunk of runs made
+    /// before the index has had more than 64 workers interned at once lays one word per run, and
+    /// the rest of the ceiling once a worker of a later word holds a whole run there; a chunk
+    /// made after that lays the whole ceiling, also once the pool has shrunk: the bound only
+    /// rises.
     pub fn with_max_workers(max_workers: usize) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
@@ -436,7 +437,6 @@ impl ChainIndex {
             engine_conflicts: AtomicUsize::new(0),
             cap_refusals: AtomicUsize::new(0),
             landing_mismatches: AtomicUsize::new(0),
-            live_words: AtomicUsize::new(0),
             moved_hashes: AtomicUsize::new(0),
             splits_branch: AtomicUsize::new(0),
             splits_hole: AtomicUsize::new(0),
@@ -493,7 +493,8 @@ impl ChainIndex {
                         let id = (registry.names.len() - 1) as u32;
                         // Published before the id can hold anything: the worker's first store
                         // comes after this returns.
-                        self.live_words
+                        self.slab
+                            .live_words
                             .fetch_max(id as usize / 64 + 1, Ordering::Release);
                         id
                     }
@@ -948,11 +949,18 @@ impl ChainIndex {
         }
     }
 
+    /// Coverage words that can carry a holder: see the slab's `live_words`. An id is published
+    /// there before its first store, so a walk of a whole coverage reads these and no further.
+    #[inline]
+    fn coverage_words(&self) -> usize {
+        self.slab.live_words.load(Ordering::Acquire).min(self.words)
+    }
+
     /// Blocks of a run held by at least one worker: all of them while anybody holds the whole
     /// run, otherwise the longest partial prefix.
     fn held_len(&self, run_id: u32) -> usize {
         let run = self.slab.run(run_id);
-        if coverage_is_empty(self.slab.coverage(run_id)) {
+        if coverage_is_empty(self.slab.coverage(run_id), self.coverage_words()) {
             self.arena.partial_max(run.partials.load(Ordering::Relaxed))
         } else {
             run.len()
@@ -960,7 +968,7 @@ impl ChainIndex {
     }
 
     fn has_holders(&self, run_id: u32) -> bool {
-        !coverage_is_empty(self.slab.coverage(run_id))
+        !coverage_is_empty(self.slab.coverage(run_id), self.coverage_words())
             || self
                 .arena
                 .table_live(self.slab.run(run_id).partials.load(Ordering::Relaxed))
@@ -1112,7 +1120,8 @@ impl ChainIndex {
             .filter(|(_, cutoff)| *cutoff as usize > at)
             .map(|&(worker, cutoff)| (worker, cutoff - at as u32))
             .collect();
-        let suffix_held = !coverage_is_empty(coverage) || !beyond.is_empty();
+        let words = self.coverage_words();
+        let suffix_held = !coverage_is_empty(coverage, words) || !beyond.is_empty();
         // Children hang off any offset of the run: those past `at` move to the suffix, keyed by
         // their offset within it; the rest stay. Decided under the version step, after
         // the inserts in flight have landed, so none is missed.
@@ -1158,9 +1167,7 @@ impl ChainIndex {
                 },
             );
             let suffix = self.slab.run(suffix_id);
-            for (slot, word) in self.slab.coverage(suffix_id).iter().zip(coverage) {
-                slot.store(word.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
+            coverage.copy_into(self.slab.coverage(suffix_id), words);
             for &(_, child, _) in &moved {
                 self.slab
                     .run(child)
@@ -1430,18 +1437,14 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     }
                     let head = remaining[0].content_hash.0;
-                    let contents: Vec<u64> = remaining
-                        .iter()
-                        .map(|stored| stored.content_hash.0)
-                        .collect();
-                    let engines: Vec<u64> =
-                        remaining.iter().map(|stored| stored.seq_hash.0).collect();
-                    let block = self
-                        .arena
-                        .alloc_array(&contents, capacity_for(contents.len()));
-                    let engine = self
-                        .arena
-                        .alloc_array(&engines, self.arena.array_capacity(block));
+                    let block = self.arena.alloc_array(
+                        remaining.iter().map(|stored| stored.content_hash.0),
+                        capacity_for(remaining.len()),
+                    );
+                    let engine = self.arena.alloc_array(
+                        remaining.iter().map(|stored| stored.seq_hash.0),
+                        self.arena.array_capacity(block),
+                    );
                     let new_id = self.slab.alloc(
                         0,
                         run_id,
@@ -1449,7 +1452,7 @@ impl ChainIndex {
                             block,
                             base: 0,
                             engine,
-                            len: contents.len() as u32,
+                            len: remaining.len() as u32,
                             children: NONE,
                             partials: NONE,
                             forwards: NONE,
@@ -1465,8 +1468,8 @@ impl ChainIndex {
                                 count: remaining.len(),
                                 conflicts: 0,
                             });
-                            self.credit(worker, contents.len());
-                            self.distinct_add(worker, contents.len());
+                            self.credit(worker, remaining.len());
+                            self.distinct_add(worker, remaining.len());
                             return Walk::Done;
                         }
                         Claim::Exists(child, generation) => {
@@ -1766,29 +1769,26 @@ impl ChainIndex {
             offset <= len,
             "a child hangs off the run: {offset} <= {len}"
         );
-        let contents: Vec<u64> = remaining
-            .iter()
-            .map(|stored| stored.content_hash.0)
-            .collect();
-        let engines: Vec<u64> = remaining.iter().map(|stored| stored.seq_hash.0).collect();
         let own_leaf = offset == len
             && run_id != ROOT
             && children == NONE
             && run.forwards.load(Ordering::Relaxed) == NONE
-            && covered_only_by(coverage, worker);
+            && covered_only_by(coverage, worker, self.coverage_words());
         let (target, first) = if own_leaf {
-            self.append(run, &contents, &engines)?;
+            self.append(run, remaining)?;
             (run_id, len)
         } else {
-            if !self.arena.array_fits(capacity_for(contents.len())) {
+            if !self.arena.array_fits(capacity_for(remaining.len())) {
                 return Err(AtCap);
             }
-            let block = self
-                .arena
-                .alloc_array(&contents, capacity_for(contents.len()));
-            let engine = self
-                .arena
-                .alloc_array(&engines, self.arena.array_capacity(block));
+            let block = self.arena.alloc_array(
+                remaining.iter().map(|stored| stored.content_hash.0),
+                capacity_for(remaining.len()),
+            );
+            let engine = self.arena.alloc_array(
+                remaining.iter().map(|stored| stored.seq_hash.0),
+                self.arena.array_capacity(block),
+            );
             let new_id = self.slab.alloc(
                 run.start() + offset,
                 run_id,
@@ -1796,7 +1796,7 @@ impl ChainIndex {
                     block,
                     base: 0,
                     engine,
-                    len: contents.len() as u32,
+                    len: remaining.len() as u32,
                     children: NONE,
                     partials: NONE,
                     forwards: NONE,
@@ -1827,15 +1827,15 @@ impl ChainIndex {
             count: remaining.len(),
             conflicts: 0,
         });
-        self.credit(worker, contents.len());
-        self.distinct_add(worker, contents.len());
+        self.credit(worker, remaining.len());
+        self.distinct_add(worker, remaining.len());
         Ok(None)
     }
 
     /// Extend a leaf in place when its window ends the hash array and the array has room;
     /// otherwise move it to a larger array. `Err` when the larger array would not fit an arena
     /// chunk: the run is at the length cap and keeps what it has.
-    fn append(&self, run: &Run, contents: &[u64], engines: &[u64]) -> Result<(), AtCap> {
+    fn append(&self, run: &Run, blocks: &[StoredBlock]) -> Result<(), AtCap> {
         let block = run.block.load(Ordering::Relaxed);
         let engine = run.engine.load(Ordering::Relaxed);
         let base = run.base.load(Ordering::Relaxed) as usize;
@@ -1844,11 +1844,11 @@ impl ChainIndex {
         let (used, capacity) = unpack(header.load(Ordering::Acquire));
         let end = base + len;
         let claimed = end == used as usize
-            && end + contents.len() <= capacity as usize
+            && end + blocks.len() <= capacity as usize
             && header
                 .compare_exchange(
                     pack(used, capacity),
-                    pack((end + contents.len()) as u32, capacity),
+                    pack((end + blocks.len()) as u32, capacity),
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 )
@@ -1858,46 +1858,47 @@ impl ChainIndex {
             // from the life before. One that reads a word stored here and then passes its
             // acquire fence reads, in its check of its run's version, the step that ended that
             // life.
-            let slots = self.arena.words(block + end as u32, contents.len());
-            for (slot, &hash) in slots.iter().zip(contents) {
-                slot.store(hash, Ordering::Release);
+            let slots = self.arena.words(block + end as u32, blocks.len());
+            for (slot, stored) in slots.iter().zip(blocks) {
+                slot.store(stored.content_hash.0, Ordering::Release);
             }
-            let slots = self.arena.words(engine + end as u32, engines.len());
-            for (slot, &hash) in slots.iter().zip(engines) {
-                slot.store(hash, Ordering::Release);
+            let slots = self.arena.words(engine + end as u32, blocks.len());
+            for (slot, stored) in slots.iter().zip(blocks) {
+                slot.store(stored.seq_hash.0, Ordering::Release);
             }
             run.len
-                .store((len + contents.len()) as u32, Ordering::Release);
+                .store((len + blocks.len()) as u32, Ordering::Release);
             return Ok(());
         }
-        if !self.arena.array_fits(capacity_for(len + contents.len())) {
+        if !self.arena.array_fits(capacity_for(len + blocks.len())) {
             return Err(AtCap);
         }
-        let mut grown: Vec<u64> = self
-            .arena
-            .words(block + base as u32, len)
-            .iter()
-            .map(|slot| slot.load(Ordering::Relaxed))
-            .collect();
-        grown.extend_from_slice(contents);
-        let mut grown_engines: Vec<u64> = self
-            .arena
-            .words(engine + base as u32, len)
-            .iter()
-            .map(|slot| slot.load(Ordering::Relaxed))
-            .collect();
-        grown_engines.extend_from_slice(engines);
-        let new_block = self.arena.alloc_array(&grown, capacity_for(grown.len()));
+        // The standing words are read where they lie and the new ones off the stored blocks:
+        // the run moves with no list built on the way.
+        let grown = len + blocks.len();
+        let standing = self.arena.words(block + base as u32, len);
+        let new_block = self.arena.alloc_array(
+            (0..grown).map(|at| match standing.get(at) {
+                Some(slot) => slot.load(Ordering::Relaxed),
+                None => blocks[at - len].content_hash.0,
+            }),
+            capacity_for(grown),
+        );
         // The engine array must hold at least what the content array can: an in-place append
         // claims room from the content array's header and writes both.
-        let new_engine = self
-            .arena
-            .alloc_array(&grown_engines, self.arena.array_capacity(new_block));
+        let standing = self.arena.words(engine + base as u32, len);
+        let new_engine = self.arena.alloc_array(
+            (0..grown).map(|at| match standing.get(at) {
+                Some(slot) => slot.load(Ordering::Relaxed),
+                None => blocks[at - len].seq_hash.0,
+            }),
+            self.arena.array_capacity(new_block),
+        );
         run.begin_update();
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
         run.engine.store(new_engine, Ordering::Relaxed);
-        run.len.store(grown.len() as u32, Ordering::Release);
+        run.len.store(grown as u32, Ordering::Release);
         run.end_update();
         self.arena.array_release(block);
         self.arena.array_release(engine);
@@ -2138,18 +2139,8 @@ impl ChainIndex {
                 .collect();
             if let [only] = children[..] {
                 let (child_window, _) = self.slab.run(only).snapshot();
-                let parent_words: Vec<u64> = self
-                    .slab
-                    .coverage(run_id)
-                    .iter()
-                    .map(|w| w.load(Ordering::Relaxed))
-                    .collect();
-                let child_words: Vec<u64> = self
-                    .slab
-                    .coverage(only)
-                    .iter()
-                    .map(|w| w.load(Ordering::Relaxed))
-                    .collect();
+                let parent_words = self.slab.coverage(run_id).to_words();
+                let child_words = self.slab.coverage(only).to_words();
                 let same_coverage = parent_words == child_words;
                 let subset = parent_words
                     .iter()
@@ -2181,7 +2172,7 @@ impl ChainIndex {
             arena_bytes: self.arena.used() as usize * size_of::<AtomicU64>(),
             arena_free_bytes: self.arena.free_words() * size_of::<AtomicU64>(),
             arena_chunk_bytes: self.arena.chunk_bytes(),
-            header_bytes: allocated * (size_of::<Run>() + self.words * size_of::<AtomicU64>()),
+            header_bytes: allocated * (size_of::<Run>() + size_of::<AtomicU64>()),
             slab_bytes: self.slab.chunk_bytes(),
             engine_conflicts: self.engine_conflicts.load(Ordering::Relaxed),
             cap_refusals: self.cap_refusals.load(Ordering::Relaxed),

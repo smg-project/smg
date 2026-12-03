@@ -6,7 +6,11 @@
 //!
 //! A stream says `Hello` within [`HELLO_DEADLINE`] of its open or is ended,
 //! and while it waits it reads the election's steps: a replica that stops
-//! leading ends a stream that said nothing as it ends a `Hello`.
+//! leading ends a stream that said nothing as it ends a `Hello`. The wait
+//! looks for a frame first, then at its deadline, and for a step last: a
+//! `Hello` that stands at the poll that finds the deadline ended is read,
+//! whenever it came, and with no frame there the stream is ended for its
+//! silence, whatever step stands beside the deadline's end.
 //!
 //! The fence judges the `Hello` and every frame after it. One read of the
 //! fence gives the verdict and the term together, and a frame out carries
@@ -25,14 +29,41 @@
 //! the `Welcome` and after it: only the gateway's own close ends a stream
 //! with none.
 //!
-//! One arm a kind of frame. `Hello` and `GatewayVeto` are served here, and
-//! the lifecycle's three frames in [`lifecycle`]. The other kinds are
-//! refused by name until the step that serves each adds its arm, as the
-//! service refuses an unserved call.
+//! One arm a kind of frame. `Hello`, `GatewayVeto` and `SpecAck` are served
+//! here, and the lifecycle's three frames in
+//! [`lifecycle`](super::lifecycle).
+//!
+//! A `Hello` that counts a lease or a pin on a session of protocol 3 is
+//! followed by its pages, ahead of the `Welcome`
+//! ([`hello_pages`](super::hello_pages)). Each page is waited for as the
+//! `Hello` is, under the same deadline and the election's steps, and any
+//! other frame there ends the session by name. The pages come within
+//! [`PAGES_DEADLINES`] such deadlines of their `Hello` in all: the wait
+//! for a page ends there at the latest. The fence is read once the
+//! last page came, so the `Welcome` carries the term the restore ran
+//! under. The gateway's leases are restored behind its seat and its
+//! vetoes, and the `Welcome` counts them. A lease that a decide stream of
+//! the gateway is issued meanwhile stands: the restore ends none that
+//! waits for its dispatch. A page behind a `Welcome` is refused by name.
 //!
 //! A gateway's vetoes ride its `Hello`, whole, and are held before the
 //! `Welcome` leaves: a new leader masks for the gateway from its first
 //! decision. After it a `GatewayVeto` sets or lifts one kind's veto.
+//!
+//! The policy document is pushed on the session, for the gateway's own
+//! engine: a gateway decides by itself where no answer comes in time, and
+//! it decides under the document its controller runs. The `Welcome` tells
+//! the number of the generation that stands. Behind it the session pushes
+//! that generation's document, whatever number the `Hello` states: a
+//! controller that starts again counts its generations anew, so a number
+//! names no document across two starts. From there the session pushes each
+//! generation that enters while it stands, once, under the fence's verdict
+//! at that instant ([`push`]). A generation whose document the door does
+//! not hold is pushed once the door holds it: the session is told then.
+//! A store that runs none pushes nothing. The gateway answers a push with
+//! a `SpecAck`, which the session keeps with its seat and which ends
+//! nothing ([`acked`]). The controller waits for no answer: a gateway that
+//! reads no push is pushed all the same.
 //!
 //! The session's loop is polled with the stream it answers on, so no task
 //! outlives its stream: a gateway that stops reading its stream stops its
@@ -46,24 +77,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time};
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
 use tracing::{debug, info, warn};
 
 use super::{
     decide,
     floor::{unbelieved, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
-    gateways::{over_kinds, Refused, SessionPlace, Vetoed, KINDS_MAX, VETOES_MAX},
-    lifecycle,
+    gateways::{
+        over_kinds, Refused, SessionPlace, SpecAnswer, Vetoed, ANSWER_ERROR_MAX, KINDS_MAX,
+    },
+    hello_pages::Pages,
     principal::Principal,
-    service::Shared,
-    wire::millis,
+    service::{LeaseHand, Shared},
+    wire::{millis, spec_push},
     PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
 use crate::{
     engine::view::WorkerId,
-    service::proto::{self, controller_frame, gateway_frame::Frame},
-    store::Hand,
+    service::{
+        proto::{self, controller_frame, gateway_frame::Frame},
+        protocol::{frame_ranges::VETOES_MAX, SESSION_REPLACED},
+    },
     tracking::lease::DISPATCH_TTL,
 };
 
@@ -83,6 +118,11 @@ const RELEASE_MAX: usize = 64;
 /// ended, so a silent stream holds no listener past it.
 pub(crate) const HELLO_DEADLINE: Duration = Duration::from_secs(5);
 
+/// How long the pages of a `Hello` may take in all, in that deadline's
+/// lengths: each page has the deadline whole, so a stream that drips them
+/// would else hold its listener with no end.
+const PAGES_DEADLINES: u32 = 6;
+
 /// The refusal of a `Hello` on a replica that does not lead.
 const NOT_LEADING: &str = "this controller does not lead: find the leader through Leader";
 
@@ -92,8 +132,9 @@ const LISTED_MAX: usize = VETOES_MAX;
 /// How often a gateway polls `Leader` for its term floor (design 5.3).
 const LEADER_POLL: Duration = Duration::from_secs(1);
 
-/// The frames a session sends before its loop reads again: a `Welcome` or
-/// a `NotLeader`, and the status the stream ends with.
+/// The frames a session sends before its loop reads again: a `Welcome` and
+/// the document behind it, or a `NotLeader`, and the status the stream ends
+/// with. A frame past them waits for room.
 const OUT_QUEUE: usize = 4;
 
 type Out = Result<proto::ControllerFrame, Status>;
@@ -162,7 +203,7 @@ impl Answers {
     /// The `NotLeader` of a replica whose fence read closed: the leader
     /// `Leader` names, under the highest term this replica knows.
     async fn not_leader(&mut self, shared: &Shared) {
-        let leader = shared.leader(None);
+        let leader = shared.leader_elsewhere();
         let frame = controller_frame::Frame::NotLeader(proto::NotLeader {
             leader_address: leader.address,
             successor_id: String::new(),
@@ -175,11 +216,67 @@ impl Answers {
     }
 }
 
-/// What a `Welcome` tells of the applied spec. No generation is applied
-/// yet: generation `0`, no needs and no hashing rule. The holder of the
-/// applied generation fills this one function.
-fn applied() -> (u64, Option<proto::NeedsSummary>, Vec<proto::ModelHashing>) {
-    (0, None, Vec::new())
+/// What a `Welcome` tells of the applied spec: the number of the generation
+/// the store runs, `0` where it runs none. No needs and no hashing rule are
+/// told yet.
+fn applied(shared: &Shared) -> (u64, Option<proto::NeedsSummary>, Vec<proto::ModelHashing>) {
+    (shared.generations.generation(), None, Vec::new())
+}
+
+/// Pushes the standing generation's document where it is not the generation
+/// `pushed`, the one this session pushed last, and answers the generation
+/// pushed last from here. The frame leaves under `term`, the session's
+/// own: its caller read the fence.
+///
+/// The document is the door's, as its source wrote it, under the door's
+/// number and digest. The door shows the number and the bytes together, so
+/// no push names one generation over another's bytes. Where the store runs
+/// no generation, or the door does not hold the document of the one it
+/// runs, nothing is pushed.
+async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) -> u64 {
+    match shared.generations.document(0) {
+        Ok(document) if document.generation != pushed => {
+            let generation = document.generation;
+            let push = controller_frame::Frame::Spec(spec_push(document));
+            answers.frame(term, push).await;
+            generation
+        }
+        _ => pushed,
+    }
+}
+
+/// The `SpecAck` arm: the gateway's answer to a pushed document, kept with
+/// the session's seat ([`SessionPlace::answered`]): the generation it names,
+/// whether the gateway took the document, and its reason, the first
+/// [`ANSWER_ERROR_MAX`] bytes of it, ended on a character's boundary. The
+/// spec read call lists it. One the gateway refused is logged too: the
+/// gateway's own engine keeps the document it ran before, and decides
+/// under that one where it decides by itself. The line is written only
+/// where the refusal changed the row's answer: a gateway chooses how many
+/// frames it sends, so a refusal said again writes nothing, and neither
+/// does one of a session that no longer stands. The reason is the
+/// gateway's own text: the line carries it as a field, escaped, and never
+/// as its words. The session stands behind either answer: a refusal is an
+/// answer in the stream, and no status.
+fn acked(subject: &str, seat: &SessionPlace, ack: &proto::SpecAck) {
+    let mut cut = ack.error.len().min(ANSWER_ERROR_MAX);
+    while !ack.error.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let reason = &ack.error[..cut];
+    let changed = seat.answered(SpecAnswer {
+        generation: ack.generation,
+        accepted: ack.accepted,
+        error: reason.to_owned(),
+    });
+    if changed && !ack.accepted {
+        warn!(
+            gateway = %subject,
+            generation = ack.generation,
+            reason = ?reason,
+            "a gateway refused a pushed policy spec: its own engine keeps the spec it ran before"
+        );
+    }
 }
 
 /// The status of a `Hello` the presence table refused.
@@ -265,40 +362,55 @@ async fn session(
     // the open and the loop after the Welcome hears on. Every mark of it
     // is made before the session's read of the fence, so no step after
     // that read is missed.
-    let mut steps = shared.standing.clone();
+    let mut steps = shared.steps();
     steps.mark_unchanged();
     let mut election = true;
-    let first = {
-        // The deadline's timer lives as long as the wait: the block's end
-        // drops it at the Hello.
-        let deadline = tokio::time::sleep(shared.hello_deadline);
+    // The next frame of a stream that holds no Welcome yet: its Hello, or a
+    // page behind it, which is `frame` with what its deadline counts from.
+    // `Err` ends the session: with `None` the gateway closed the stream.
+    let mut awaited = async |frame: &'static str, since: &'static str, left: Duration| {
+        // The deadline's timer lives as long as the wait: each wait has the
+        // stream's deadline whole, or `left`, the rest of the pages' wait.
+        let deadline = time::sleep(shared.hello_deadline.min(left));
         tokio::pin!(deadline);
         loop {
             tokio::select! {
+                // The branches are polled in their order: the frame, the
+                // deadline, the step. A poll that comes late can find the
+                // deadline ended beside a frame or a step. The frame is
+                // read: a stream that said its Hello is not a silent one.
+                // With no frame the deadline's word is said whatever step
+                // stands there, so steps that keep coming hold no silent
+                // stream open. A frame ends the wait, so the branches behind
+                // it wait on no second frame.
+                biased;
                 first = inbound.message() => match first {
-                    Ok(Some(first)) => break first,
-                    Ok(None) => return None,
-                    Err(status) => return Some(unread("a Session frame", status)),
+                    Ok(Some(first)) => break Ok(first),
+                    Ok(None) => break Err(None),
+                    Err(status) => break Err(Some(unread("a Session frame", status))),
                 },
                 () = &mut deadline => {
-                    return Some(Status::deadline_exceeded(format!(
-                        "no Hello came within {:?} of the stream's open",
+                    break Err(Some(Status::deadline_exceeded(format!(
+                        "no {frame} came within {:?} of {since}",
                         shared.hello_deadline
-                    )));
+                    ))));
                 }
                 stepped = steps.changed(), if election => {
                     if stepped.is_err() {
                         // The election is gone with the run loop: the deadline
                         // bounds the wait.
                         election = false;
-                    } else if shared.fence.leader_term(Instant::now()).is_none() {
-                        return Some(not_leading(shared, answers).await);
+                    } else if shared.leading(Instant::now()).is_none() {
+                        break Err(Some(not_leading(shared, answers).await));
                     }
                 }
             }
         }
     };
-    let now = Instant::now();
+    let first = match awaited("Hello", "the stream's open", shared.hello_deadline).await {
+        Ok(first) => first,
+        Err(ended) => return ended,
+    };
     let hello = match first.frame {
         Some(Frame::Hello(hello)) => hello,
         other => {
@@ -322,18 +434,58 @@ async fn session(
     if let Some(status) = listed(&hello) {
         return Some(status);
     }
+    // The pages of a Hello that counts a lease or a pin, read whole ahead
+    // of the fence's read, each by a replica that leads as it waits for
+    // it. The floor judged is the highest a frame said.
+    let mut pages = match Pages::counted(&hello, protocol) {
+        Ok(pages) => pages,
+        Err(status) => return Some(status),
+    };
+    let mut said_floor = first.term_floor;
+    // Each page's wait ends with its own deadline, or with the pages' wait
+    // in all where that is sooner: no wait for a page begins behind it.
+    let pages_end = time::Instant::now() + shared.hello_deadline * PAGES_DEADLINES;
+    let since = "the frame before it, or within six times that of its Hello";
+    while let Some(open) = pages.as_mut().filter(|pages| !pages.whole()) {
+        // A page is awaited by a replica that leads: one that does not
+        // sends its gateway on at once, and holds no page of a stream it
+        // refuses.
+        if shared.leading(Instant::now()).is_none() {
+            return Some(not_leading(shared, answers).await);
+        }
+        let left = pages_end.saturating_duration_since(time::Instant::now());
+        let frame = match awaited("HelloPage", since, left).await {
+            Ok(frame) => frame,
+            Err(ended) => return ended,
+        };
+        said_floor = said_floor.max(frame.term_floor);
+        let read = match &frame.frame {
+            Some(Frame::HelloPage(page)) => open.page(page),
+            other => Err(Status::failed_precondition(format!(
+                "a Hello that counts a lease or a pin is followed by its pages: {} came",
+                other.as_ref().map_or("a frame of no kind", kind)
+            ))),
+        };
+        if let Err(status) = read {
+            return Some(status);
+        }
+    }
     // One read: the verdict and the term the Welcome carries.
-    let Some(term) = shared.fence.leader_term(now) else {
+    let now = Instant::now();
+    let Some(term) = shared.leading(now) else {
         return Some(not_leading(shared, answers).await);
     };
-    if let Some(status) = floor(shared, &principal.subject, first.term_floor, term) {
+    if let Some(status) = floor(shared, &principal.subject, said_floor, term) {
         return Some(status);
     }
     let gateway = principal.gateway();
-    let seat = match shared
-        .gateways
-        .welcome(gateway, &principal.subject, term, now)
-    {
+    let seat = match shared.welcome_hello(
+        gateway,
+        &principal.subject,
+        (protocol, hello.locality.as_ref()),
+        term,
+        now,
+    ) {
         Ok(seat) => seat,
         // The fence closed between this session's read and the table's.
         Err(Refused::Stepped { shown: None, .. }) => {
@@ -351,7 +503,32 @@ async fn session(
         })
         .collect();
     let vetoes_restored = seat.restore(&vetoes, now);
-    let (generation, needs, hashing) = applied();
+    // The session's hand-over at the leases' file: what its pages and its
+    // frames say of a lease is handed there, and applied before the
+    // session leaves. The pages' leases are restored through it before
+    // the Welcome leaves, a step at a time: the thread is let go between
+    // two. A session a newer one replaced restores nothing from there on:
+    // it is asked ahead of each step. The pages' pins follow the leases,
+    // a step at a time too.
+    let mut hand = shared.hand(gateway);
+    let (mut leases_restored, mut pins_restored) = (0_u32, 0_u32);
+    if let Some(pages) = pages.as_ref().filter(|_| !seat.replaced()) {
+        hand.release_unlisted(pages);
+        for step in pages.steps().take_while(|_| !seat.replaced()) {
+            leases_restored += hand.restored(step, now);
+            tokio::task::yield_now().await;
+        }
+        for step in pages.pin_steps().take_while(|_| !seat.replaced()) {
+            pins_restored += hand.pinned(step, now);
+            tokio::task::yield_now().await;
+        }
+    }
+    // The generations that enter from here on, taken ahead of the read of
+    // the one that stands: one that enters between the two is shown by the
+    // read or told by the wake.
+    let mut entries = shared.generations.entries();
+    let mut entering = true;
+    let (generation, needs, hashing) = applied(shared);
     let welcome = proto::Welcome {
         protocol,
         generation,
@@ -369,11 +546,10 @@ async fn session(
         decide_window: decide::WINDOW,
         max_decide_streams: decide::MAX_STREAMS,
         dispatch_ttl_ms: millis(DISPATCH_TTL),
-        grace_period_ms: millis(shared.gateways.grace()),
+        grace_period_ms: millis(seat.grace()),
         leader_poll_ms: millis(LEADER_POLL),
-        // The design sends no page: no lease and no pin is restored.
-        leases_restored: 0,
-        pins_restored: 0,
+        leases_restored,
+        pins_restored,
         vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
     };
     answers
@@ -383,14 +559,24 @@ async fn session(
         gateway = %principal.subject,
         version = %release(&hello.version),
         term,
+        generation,
+        gateway_generation = hello.generation,
         vetoes = hello.vetoes.len(),
         vetoes_restored,
+        leases = pages.as_ref().map_or(0, Pages::leases),
+        leases_restored,
+        pins = pages.as_ref().map_or(0, Pages::pins),
+        pins_restored,
         "a gateway is welcomed"
     );
+    // The pages' lists leave here, the leases' and the pins': the restore
+    // read them last, and the session lives on while its gateway stays.
+    drop(pages);
+    // The document the gateway's own engine decides under, behind the
+    // Welcome and under its read of the fence, whatever number the Hello
+    // states: no generation was pushed on this session yet.
+    let mut pushed = push(shared, term, 0, answers).await;
 
-    // The session's hand-over at the leases' file: what its frames say of
-    // a lease is handed there, and applied before the session leaves.
-    let hand = Hand::new(gateway);
     let status = loop {
         tokio::select! {
             frame = inbound.message() => {
@@ -399,7 +585,7 @@ async fn session(
                     Ok(None) => break None,
                     Err(status) => break Some(unread("a Session frame", status)),
                 };
-                if let Some(status) = judge(shared, &principal.subject, &hand, term, &seat, &frame, answers).await {
+                if let Some(status) = judge(shared, &principal.subject, &mut hand, term, &seat, &frame, answers).await {
                     break Some(status);
                 }
             }
@@ -412,11 +598,23 @@ async fn session(
                     break Some(status);
                 }
             }
+            entered = entries.changed(), if entering => {
+                if entered.is_err() {
+                    // The door is gone with the serve: nothing enters.
+                    entering = false;
+                } else if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
+                    // A replica that leads no more under the session's term
+                    // pushes nothing: the session ends as at a step.
+                    break Some(status);
+                } else {
+                    pushed = push(shared, term, pushed, answers).await;
+                }
+            }
             () = seat.superseded() => break Some(replaced()),
         }
     };
     debug!(gateway = %principal.subject, term, ended = ?status.as_ref().map(Status::code), "a gateway's session ended");
-    shared.store.hand_back(hand);
+    hand.back();
     // The seat's drop starts the gateway's grace period.
     drop(seat);
     status
@@ -425,7 +623,7 @@ async fn session(
 /// The fence's verdict at `now` on a session welcomed under `term`:
 /// `None` while the fence shows that term.
 async fn fenced(shared: &Shared, term: u64, now: Instant, answers: &mut Answers) -> Option<Status> {
-    match shared.fence.leader_term(now) {
+    match shared.leading(now) {
         Some(shown) if shown == term => None,
         Some(later) => Some(Status::aborted(format!(
             "this controller leads under term {later} now and welcomed the session under term {term}: say Hello again"
@@ -485,7 +683,7 @@ fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status
 
 /// The end of a session a newer one of its gateway replaced.
 fn replaced() -> Status {
-    Status::aborted("a newer session of this gateway took this one's place")
+    Status::aborted(SESSION_REPLACED)
 }
 
 /// The protocol version a session speaks: the newest that a `Hello`'s range
@@ -577,12 +775,33 @@ fn vetoed(seat: &SessionPlace, veto: &proto::GatewayVeto, now: Instant) -> Optio
     }
 }
 
+/// The `Completed` arm: the frame goes to the session's hand
+/// ([`LeaseHand::completed`]). One line is written the first time a failed
+/// end of a request the gateway placed itself meets the session's bound,
+/// with the gateway and the worker: a bound that bites in silence would
+/// hide the fault it bounds. Such an end has no answer in the stream, and
+/// each later one writes a `debug!` line alone.
+fn completed(subject: &str, hand: &mut LeaseHand, frame: &proto::Completed) -> Option<Status> {
+    match hand.completed(frame) {
+        Ok(None) => None,
+        Ok(Some(worker)) => {
+            warn!(
+                gateway = %subject,
+                worker = worker.0,
+                "a gateway's failed ends under its own ids met their bound for a worker: the next are not recorded"
+            );
+            None
+        }
+        Err(status) => Some(status),
+    }
+}
+
 /// One frame after the `Welcome`: the seat, the fence, the floor, then its
 /// kind's arm. `Some` ends the session; the frame is then not applied.
 async fn judge(
     shared: &Shared,
     subject: &str,
-    hand: &Hand,
+    hand: &mut LeaseHand,
     term: u64,
     seat: &SessionPlace,
     frame: &proto::GatewayFrame,
@@ -608,16 +827,16 @@ async fn judge(
         Some(Frame::Hello(_)) => Some(Status::failed_precondition(
             "a session stands on this stream: a second Hello needs a new stream",
         )),
-        Some(Frame::Dispatched(dispatched)) => {
-            lifecycle::dispatched(&shared.store, hand, dispatched, now).err()
-        }
-        Some(Frame::Completed(completed)) => {
-            lifecycle::completed(&shared.store, hand, completed).err()
-        }
-        Some(Frame::Released(released)) => lifecycle::released(&shared.store, hand, released).err(),
+        Some(Frame::Dispatched(dispatched)) => hand.dispatched(dispatched, now).err(),
+        Some(Frame::Completed(ended)) => completed(subject, hand, ended),
+        Some(Frame::Released(released)) => hand.released(released).err(),
         Some(Frame::Veto(veto)) => vetoed(seat, veto, now),
-        Some(unserved @ (Frame::HelloPage(_) | Frame::SpecAck(_))) => Some(Status::unimplemented(
-            format!("{} is not served by this build", kind(unserved)),
+        Some(Frame::SpecAck(ack)) => {
+            acked(subject, seat, ack);
+            None
+        }
+        Some(Frame::HelloPage(_)) => Some(Status::unimplemented(
+            "HelloPage is not served behind a Welcome: a gateway's pages follow a Hello that counts them, on protocol 3",
         )),
     }
 }

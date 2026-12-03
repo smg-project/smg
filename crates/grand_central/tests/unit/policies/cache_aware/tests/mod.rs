@@ -4,12 +4,15 @@ use crate::{
     engine::{
         decision::OverlapSource,
         framework::{Engine, Scratch},
-        prefix_pass::forget_prefix_pass,
+        prefix_pass::tests::forget_prefix_pass,
         view::{AffinityHolder, Constraints, Health, LoadRow, PoolFacts},
     },
 };
 
+mod accounted;
+mod decayed;
 mod prefix_affinity;
+mod tempered;
 mod warmup_slice;
 
 /// A row and its entry of the affinity column, as a case writes a pool.
@@ -122,7 +125,8 @@ fn a_request_made_with_no_block_hashed_is_sized_as_the_one_hashed() {
         let prompt: Vec<u32> = (0..tokens).collect();
         let listed =
             PromptHashes::under_document(&spec, Some(16), Some(&prompt), None, HashSeeds::PLAIN);
-        let unhashed = PromptHashes::unhashed(&spec, Some(16), &prompt, HashSeeds::PLAIN);
+        let unhashed =
+            PromptHashes::unhashed(&spec, Some(16), Some(&prompt), None, HashSeeds::PLAIN);
         let mut with_list = RequestFacts::default();
         listed.write_to(&mut with_list);
         let mut without = RequestFacts::default();
@@ -136,6 +140,115 @@ fn a_request_made_with_no_block_hashed_is_sized_as_the_one_hashed() {
         assert_eq!((full.block, full.size), size, "{tokens}");
         assert_eq!((bare.block, bare.size), size, "{tokens}");
     }
+}
+
+/// A request the engine makes of a prompt's text with no window hashed
+/// is sized as the one it makes with its list, and states the same
+/// lengths. The list the engine makes of a text is never longer than
+/// the count its bytes give: one hash for each whole window, as deep as
+/// the document reads at most, one for a shorter text, none for an
+/// empty one. A window is sixty-four bytes here, four a token. So an
+/// empty text, one under one window, one that ends on a window's edge,
+/// one that ends inside a window, one of two bytes a character and one
+/// longer than the document reads each state one size both ways. The
+/// whole list, hashed where a lookup reads it, is the one the making
+/// with its list holds: the same windows in the same order, under the
+/// same cache partition. One text is of windows that all differ, so a
+/// list in another order is another list. A document whose prefix stage
+/// reads cache events alone reads no window of a text: behind such a
+/// making no list is hashed of one, though it reads token blocks.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_text_made_with_no_window_hashed_is_sized_as_the_one_hashed() {
+    use crate::{
+        document::spec::{AppliedSpec, ScoreSpec},
+        engine::prompt_hashes::{HashSeeds, PromptHashes},
+    };
+    // A cache partition's seeds: the plain ones would hide a list hashed
+    // under no partition.
+    let seeds = HashSeeds {
+        event: 11,
+        partition: 13,
+    };
+    // Five windows of sixty-four bytes and a tail, no two windows alike.
+    let varied = "abcdefghijklmnopqrstuvwxyz0123456789".repeat(9);
+    let document = PolicySpec::preset("cache_aware").expect("a preset");
+    let spec = AppliedSpec::validate(&document).expect("the preset validates");
+    let gates = Gates::of(None, None, Some(16));
+    // A text, the hashes of its list and its size in windows.
+    let texts = [
+        (String::new(), 0, 1),
+        ("a".repeat(7), 1, 1),
+        ("a".repeat(63), 1, 1),
+        ("a".repeat(64), 1, 1),
+        ("a".repeat(65), 1, 1),
+        ("a".repeat(216), 3, 3),
+        (varied.clone(), 5, 5),
+        ("é".repeat(100), 3, 3),
+        ("a".repeat(6_400), 100, 100),
+        ("a".repeat(400_000), 256, 6_250),
+    ];
+    for (text, hashes, blocks) in texts {
+        let bytes = u32::try_from(text.len()).expect("a short text");
+        let chars = u32::try_from(text.chars().count()).expect("a short text");
+        let listed = PromptHashes::under_document(&spec, Some(16), None, Some(&text), seeds);
+        let unhashed = PromptHashes::unhashed(&spec, Some(16), None, Some(&text), seeds);
+        let mut with_list = RequestFacts::default();
+        listed.write_to(&mut with_list);
+        let mut without = RequestFacts::default();
+        unhashed.write_to(&mut without);
+        assert_eq!(with_list.block_hashes.len(), hashes, "{bytes}");
+        assert!(without.block_hashes.is_empty(), "{bytes}");
+        for facts in [&with_list, &without] {
+            assert_eq!(facts.hash_kind, HashKind::Text, "{bytes}");
+            assert_eq!(facts.block_size, 64, "{bytes}");
+            assert_eq!((facts.prompt_bytes, facts.prompt_chars), (bytes, chars));
+        }
+        let counted = (with_list.blocks(16), without.blocks(16));
+        assert_eq!(counted, (blocks, blocks), "{bytes}");
+        let size = (64, (bytes / 4 * 4).max(64));
+        let (full, bare) = (gates.whole(&with_list), gates.whole(&without));
+        assert_eq!((full.block, full.size), size, "{bytes}");
+        assert_eq!((bare.block, bare.size), size, "{bytes}");
+        // The list a lookup asks for behind such a making is the same,
+        // under the same partition.
+        let whole = unhashed.whole(&spec, None, Some(&text), seeds);
+        let whole = whole.expect("the preset reads a text's windows");
+        let asked = whole.over(&without);
+        assert_eq!(asked.block_hashes, with_list.block_hashes, "{bytes}");
+        assert_eq!((asked.prompt_bytes, asked.prompt_chars), (bytes, chars));
+        assert_eq!((asked.hash_kind, asked.block_size), (HashKind::Text, 64));
+        assert_eq!(asked.namespace_seed, with_list.namespace_seed, "{bytes}");
+        assert_eq!(asked.namespace_seed, seeds.partition, "{bytes}");
+        if text == varied {
+            let hashes = with_list.block_hashes;
+            let turned = hashes.iter().ne(hashes.iter().rev());
+            assert!(turned, "the windows differ, so the list's order is held");
+            let plain =
+                PromptHashes::under_document(&spec, Some(16), None, Some(&text), HashSeeds::PLAIN);
+            let mut under_none = RequestFacts::default();
+            plain.write_to(&mut under_none);
+            // A partition's list is none the plain seeds hash.
+            assert_ne!(under_none.block_hashes, hashes);
+        }
+    }
+    // A document that reads token blocks and no window of a text.
+    let mut index_alone = PolicySpec::preset("cache_aware").expect("a preset");
+    let stages = index_alone.profiles.values_mut();
+    for stage in stages.flat_map(|profile| &mut profile.score) {
+        if let ScoreSpec::Params(ScoreStage::PrefixAffinity(params)) = stage {
+            params.source = Some(AffinitySource::Index);
+        }
+    }
+    let spec = AppliedSpec::validate(&index_alone).expect("the document validates");
+    let text = "a".repeat(64);
+    let unhashed = PromptHashes::unhashed(&spec, Some(16), None, Some(&text), seeds);
+    let whole = unhashed.whole(&spec, None, Some(&text), seeds);
+    assert!(whole.is_none(), "no window of a text is read there");
+    let tokens: Vec<u32> = (0..64).collect();
+    let unhashed = PromptHashes::unhashed(&spec, Some(16), Some(&tokens), None, seeds);
+    let whole = unhashed.whole(&spec, Some(&tokens), None, seeds);
+    assert!(whole.is_some(), "its token blocks are");
 }
 
 fn reporting(position: u32, in_flight: u32, overlap_blocks: u32, active_kv: u16) -> Held {
@@ -433,7 +546,8 @@ fn every_reader_of_the_column_declares_it_whatever_feeds_it() {
 /// source: a host may state zero where no stage declares the size
 /// ([`Needs::prompt_size`]), and a zero size reads every sent prefix as
 /// the whole prompt. The classic policy is handed the prompt's length
-/// always (`model_gateway/src/policies/cache_aware.rs:3474-3482`).
+/// always (`select_worker_with_tokens`,
+/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn the_stages_that_read_the_prompts_size_declare_it() {
     for source in [
@@ -803,7 +917,7 @@ fn the_spill_gate_reads_the_drawn_rows_mean_where_the_engine_set_one() {
 /// and the two read the same scores.
 #[test]
 fn behind_a_draw_the_stages_search_the_rows_named_and_keep_no_cursor() {
-    use crate::engine::view::LOOKS_BEHIND;
+    use crate::engine::affinity_feed::LOOKS_BEHIND;
     let pool: Vec<Held> = (0..6).map(|row| candidate(row, 2, 0)).collect();
     let pool = rows(&pool);
     // A draw's order. The holders are shallow, so the slice takes the

@@ -25,6 +25,7 @@ use std::{
     ops::ControlFlow,
     pin::Pin,
     sync::Arc,
+    task::Poll,
     time::Duration,
 };
 
@@ -349,9 +350,65 @@ impl WorkerManager {
         }
     }
 
+    /// [`Self::start_with_sink`] for a host that knows when its workers are
+    /// next due. `first_due` is asked once for each worker the start finds
+    /// with a verdict, on the caller's thread, and answers how long from
+    /// now that worker's first probe waits. A wait past the worker's own
+    /// interval is its interval, and so is `None`: the worker is then armed
+    /// as [`Self::start_with_sink`] arms it. A worker with no verdict is
+    /// due at once and a worker that is not probed holds no time: the host
+    /// is asked of neither. From its first probe on a worker is armed from
+    /// each launch, as under every start. So is a worker registered later,
+    /// and one the loop seeds again behind a lagged subscription.
+    pub fn start_with_sink_due<G: Generation>(
+        registry: Arc<WorkerRegistry<G>>,
+        sink: Arc<dyn HealthSink>,
+        config: WorkerManagerConfig,
+        job_queue: Option<Arc<dyn WorkerJobs>>,
+        first_due: impl Fn(&WorkerId) -> Option<Duration>,
+    ) -> Self {
+        let shutdown_notify = Arc::new(Notify::new());
+        let shutdown_clone = shutdown_notify.clone();
+
+        // The steps of `start_with_sink`, in its order and for its reasons:
+        // the subscription ahead of the bootstrap, the bootstrap on the
+        // caller's thread, then the connect signals and the loop. The
+        // bootstrap alone differs: the host's word follows the standing one.
+        let events_rx = registry.subscribe_events();
+        let mut next_check: HashMap<WorkerId, tokio::time::Instant> = HashMap::new();
+        reconcile_with_first_due(&registry, &mut next_check, &config, first_due);
+        let signals = HeldSignals::take(&registry);
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "WorkerManager loop runs for the lifetime of the registry; handle is stored and abort() runs on drop"
+        )]
+        let handle = tokio::spawn(async move {
+            run_health_loop(
+                registry,
+                sink,
+                events_rx,
+                signals,
+                next_check,
+                config,
+                job_queue,
+                shutdown_clone,
+            )
+            .await;
+        });
+
+        Self {
+            handle: Some(handle),
+            shutdown_notify,
+        }
+    }
+
     /// Gracefully shut down the WorkerManager loop, awaiting the task.
     /// Prefer this over dropping when an async context is available — it
-    /// lets the in-flight probe iteration finish instead of aborting.
+    /// lets the in-flight probe iteration finish instead of aborting. A
+    /// removal or a label re-read that still waits for a slot of the job
+    /// queue is not awaited here: one task waits it out, so it may reach the
+    /// queue after this returns.
     pub async fn shutdown(&mut self) {
         self.shutdown_notify.notify_one();
         if let Some(handle) = self.handle.take() {
@@ -386,8 +443,8 @@ type ProbeFutures = FuturesUnordered<Pin<Box<dyn Future<Output = ProbeCompletion
 
 /// What the schedule does with a worker. Decided in one place,
 /// [`ProbeSlot::of`], for every writer of the schedule (the bootstrap and
-/// lag-recovery reconcile, the registration and replacement events, the
-/// connect signal, the due probes) and for the readers that ask whether a
+/// lag-recovery reconcile, the registration, replacement and status events,
+/// the connect signal, the due probes) and for the readers that ask whether a
 /// Failed worker is being removed (the connect signal, the loop after a
 /// probe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,8 +516,9 @@ impl ProbeSlot {
 
 /// Writes `worker_id`'s slot. A probed worker is due at once (`immediate`: a
 /// registration or replacement is probed without waiting an interval, so is
-/// a demoted worker a contact brings forward, and so is a worker the
-/// bootstrap finds without a verdict) or after its interval; any other slot
+/// a demoted worker a contact brings forward, a worker the bootstrap finds
+/// without a verdict, and one a status change puts back in a probed state
+/// with no deadline held) or after its interval; any other slot
 /// leaves the schedule. (A demoted worker's passing probe short of
 /// its success threshold brings the next read to a probe timeout away, or
 /// leaves an earlier deadline standing; that write is the health loop's own.)
@@ -489,6 +547,143 @@ fn deadline_after(now: tokio::time::Instant, delay: Duration) -> tokio::time::In
     now + delay.min(MAX_PROBE_DELAY)
 }
 
+/// A hand-over of the loop that waits in the line of the job queue, with
+/// what is said at its end.
+type WaitingHandOver = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The loop's wrapper of the job queue. The loop never waits for a slot of
+/// the queue: while it waited, no probe was launched, no outcome applied, no
+/// registry event read and no shutdown heard. A hand-over is polled once
+/// where the loop asks it. One that does not end there found no slot: it
+/// keeps its place in the line of the queue, as it had while the loop
+/// waited there, and the loop reads its end by a branch of its own. What
+/// still waits when the loop ends is waited out by one task.
+struct LoopJobs {
+    queue: Arc<dyn WorkerJobs>,
+    waiting: parking_lot::Mutex<FuturesUnordered<WaitingHandOver>>,
+}
+
+impl LoopJobs {
+    fn new(queue: Arc<dyn WorkerJobs>) -> Self {
+        Self {
+            queue,
+            waiting: parking_lot::Mutex::new(FuturesUnordered::new()),
+        }
+    }
+
+    /// Polls `hand_over` once. `Some` is its end. `None` says that it found
+    /// no slot and waits in the line; `said` is told its end then. Called on
+    /// the loop's own task alone: a hand-over that waits is next polled by
+    /// the loop's branch on `next_handed`.
+    async fn begin<T: Send + 'static>(
+        &self,
+        hand_over: impl Future<Output = T> + Send + 'static,
+        said: impl FnOnce(T) + Send + 'static,
+    ) -> Option<T> {
+        let mut hand_over = Box::pin(hand_over);
+        let first = std::future::poll_fn(|cx| Poll::Ready(hand_over.as_mut().poll(cx))).await;
+        match first {
+            Poll::Ready(handed) => Some(handed),
+            Poll::Pending => {
+                self.waiting
+                    .lock()
+                    .push(Box::pin(async move { said(hand_over.await) }));
+                None
+            }
+        }
+    }
+
+    /// Ends when a hand-over that waited in the line ends; pending while
+    /// none waits.
+    async fn next_handed(&self) {
+        std::future::poll_fn(|cx| match self.waiting.lock().poll_next_unpin(cx) {
+            Poll::Ready(Some(())) => Poll::Ready(()),
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        })
+        .await;
+    }
+
+    /// Gives what still waits in the line to one task that waits it out:
+    /// the end of the loop ends no hand-over.
+    fn wait_out(&self) {
+        let waiting = std::mem::take(&mut *self.waiting.lock());
+        if waiting.is_empty() {
+            return;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the hand-overs that wait in the queue's line outlive the loop; the task ends with the last of them"
+        )]
+        let _waited_out = tokio::spawn(waiting.collect::<()>());
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerJobs for LoopJobs {
+    async fn remove_workers_at(
+        &self,
+        url: String,
+        guards: Vec<(WorkerId, u64)>,
+        asker: WorkerJobAsker,
+    ) -> Result<(), String> {
+        let queue = Arc::clone(&self.queue);
+        let said_url = url.clone();
+        self.begin(
+            async move { queue.remove_workers_at(url, guards, asker).await },
+            move |handed| {
+                if let Err(error) = handed {
+                    say_removal_refused(&said_url, &error);
+                }
+            },
+        )
+        .await
+        // One that waits in the line is not refused: its end is said then.
+        .unwrap_or(Ok(()))
+    }
+
+    async fn refresh_worker_labels(
+        &self,
+        url: String,
+        asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        let queue = Arc::clone(&self.queue);
+        let said_url = url.clone();
+        self.begin(
+            async move { queue.refresh_worker_labels(url, asker).await },
+            // The caller was answered `Ok(true)`: any other end is said.
+            move |handed| {
+                if !matches!(handed, Ok(true)) {
+                    say_label_refresh(&said_url, handed);
+                }
+            },
+        )
+        .await
+        .unwrap_or(Ok(true))
+    }
+
+    async fn add_worker(
+        &self,
+        spec: crate::worker::WorkerSpec,
+        mode: crate::jobs::WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+    ) -> Result<bool, String> {
+        self.queue.add_worker(spec, mode, asker).await
+    }
+
+    fn job_in_flight(&self, url: &str) -> bool {
+        self.queue.job_in_flight(url)
+    }
+}
+
+/// The end of the next hand-over of the loop that waited in the line of the
+/// job queue; pending while none waits, and for a loop with no queue.
+async fn next_handed(jobs: Option<&LoopJobs>) {
+    match jobs {
+        Some(jobs) => jobs.next_handed().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Background task body: deadline-driven probe loop + event subscription.
 ///
 /// The loop keeps deadline scheduling, in-flight probe tracking, and event
@@ -515,6 +710,11 @@ async fn run_health_loop<G: Generation>(
     job_queue: Option<Arc<dyn WorkerJobs>>,
     shutdown: Arc<Notify>,
 ) {
+    // The loop reaches the queue through its own wrapper, which never waits
+    // for a slot there.
+    let loop_jobs = job_queue.map(|queue| Arc::new(LoopJobs::new(queue)));
+    let job_queue: Option<Arc<dyn WorkerJobs>> =
+        loop_jobs.clone().map(|jobs| jobs as Arc<dyn WorkerJobs>);
     // Removals go to the queue only under a removal scope; label refreshes
     // (a worker coming into service) always do.
     let removal_queue = if config.remove_unhealthy == UnhealthyRemovalScope::Disabled {
@@ -554,9 +754,23 @@ async fn run_health_loop<G: Generation>(
             }
         }
 
-        let sleep_until = next_check.values().min().copied().unwrap_or_else(|| {
-            deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
-        });
+        // The loop sleeps until the earliest deadline its next pass can
+        // serve. A deadline at or behind the clock of this pass is served by
+        // a probe that ends, where its worker's probe is in flight or no
+        // slot is free, and that wakes the loop by its own branch. A sleep
+        // until such a deadline returns at once, and the loop turned without
+        // a wait for as long as the probe ran.
+        let slot_free = in_flight.len() < MAX_CONCURRENT_HEALTH_PROBES;
+        let sleep_until = next_check
+            .iter()
+            .filter(|(worker_id, deadline)| {
+                **deadline > now || (slot_free && !in_flight.contains(*worker_id))
+            })
+            .map(|(_, deadline)| *deadline)
+            .min()
+            .unwrap_or_else(|| {
+                deadline_after(now, Duration::from_secs(config.default_check_interval_secs))
+            });
 
         tokio::select! {
             Some(completion) = probes.next(), if !probes.is_empty() => {
@@ -575,7 +789,8 @@ async fn run_health_loop<G: Generation>(
                 {
                     ProbeAnswer::Moved { new, .. } => {
                         // A worker that just failed under removal leaves the
-                        // schedule (its removal is in flight). Every other
+                        // schedule (its removal is in flight, or waits its
+                        // turn at the job queue). Every other
                         // transition keeps the deadline armed at the probe's
                         // launch.
                         if ProbeSlot::of_worker(
@@ -644,6 +859,8 @@ async fn run_health_loop<G: Generation>(
                 }
             }
             () = tokio::time::sleep_until(sleep_until) => {}
+            // A hand-over that waited in the line of the job queue ended.
+            () = next_handed(loop_jobs.as_deref()) => {}
             signal = signals.recv() => {
                 match signal {
                     Some(WorkerSignal::LivenessMoved { url }) => {
@@ -670,21 +887,25 @@ async fn run_health_loop<G: Generation>(
             event = events_rx.recv() => {
                 tell_liveness_at_event(&event, &registry, sink.as_ref());
                 if apply_registry_event(event, &registry, &mut next_check, &config).is_break() {
-                    return;
+                    break;
                 }
             }
             () = shutdown.notified() => {
                 debug!("WorkerManager received shutdown signal");
-                return;
+                break;
             }
         }
+    }
+    if let Some(jobs) = &loop_jobs {
+        jobs.wait_out();
     }
 }
 
 /// Keeps the schedule in step with the registry: a registered or replaced
-/// worker is probed at once, a removed one leaves the schedule, and a lagged
-/// subscription rebuilds it from a fresh snapshot. `Break` when the registry
-/// is gone and the loop has nothing left to serve.
+/// worker is probed at once, so is one whose status moves into a probed state
+/// while the schedule holds no deadline for it, a removed one leaves the
+/// schedule, and a lagged subscription rebuilds it from a fresh snapshot.
+/// `Break` when the registry is gone and the loop has nothing left to serve.
 fn apply_registry_event<G: Generation>(
     event: Result<WorkerEvent, broadcast::error::RecvError>,
     registry: &Arc<WorkerRegistry<G>>,
@@ -716,9 +937,32 @@ fn apply_registry_event<G: Generation>(
         Ok(WorkerEvent::Removed { worker_id, .. }) => {
             next_check.remove(&worker_id);
         }
-        Ok(WorkerEvent::StatusChanged { .. }) => {
-            // Self-published; nothing to do.
+        // The loop's own transitions and a contact's promotion find their
+        // deadline in place. Another writer's finds none when the worker last
+        // read a state without a slot (`Draining`, or `Failed` with its
+        // removal due): a transition out of it puts back in service a worker
+        // the schedule no longer holds.
+        Ok(WorkerEvent::StatusChanged { worker_id, .. })
+            if !next_check.contains_key(&worker_id) =>
+        {
+            if let Some(worker) = registry.get(&worker_id) {
+                let slot = ProbeSlot::of_worker(
+                    registry,
+                    &worker_id,
+                    worker.as_ref(),
+                    worker.status(),
+                    config,
+                );
+                schedule_at(
+                    next_check,
+                    worker_id,
+                    slot,
+                    tokio::time::Instant::now(),
+                    true,
+                );
+            }
         }
+        Ok(WorkerEvent::StatusChanged { .. }) => {}
         Err(broadcast::error::RecvError::Lagged(n)) => {
             warn!("WorkerManager lagged {n} events; rebuilding schedule from registry");
             next_check.clear();
@@ -763,6 +1007,33 @@ fn reconcile_from_registry<G: Generation>(
     }
 }
 
+/// The bootstrap of the start that takes a host's first due times
+/// ([`WorkerManager::start_with_sink_due`]): the standing bootstrap
+/// ([`reconcile_from_registry`]) to the letter, then the host's word on each
+/// worker that bootstrap armed past now. Such a worker carries a verdict and
+/// waits its own interval. The host brings its first probe forward, to
+/// `first_due` from now, and moves none back: a wait past the interval
+/// leaves the interval's deadline standing, and so does `None`. The host is
+/// not asked of a worker that is due at once, which has no verdict, nor of
+/// one that holds no time.
+fn reconcile_with_first_due<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
+    next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    config: &WorkerManagerConfig,
+    first_due: impl Fn(&WorkerId) -> Option<Duration>,
+) {
+    reconcile_from_registry(registry, next_check, config);
+    let now = tokio::time::Instant::now();
+    let armed_out = next_check
+        .iter_mut()
+        .filter(|(_, deadline)| **deadline > now);
+    for (worker_id, deadline) in armed_out {
+        if let Some(wait) = first_due(worker_id) {
+            *deadline = (*deadline).min(deadline_after(now, wait));
+        }
+    }
+}
+
 fn queue_due_probes<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     config: &WorkerManagerConfig,
@@ -776,11 +1047,21 @@ fn queue_due_probes<G: Generation>(
         return Vec::new();
     }
 
-    let due_ids: Vec<WorkerId> = next_check
+    // The free slots go to the workers that have been due longest. Taken in
+    // map order, the same workers filled the slots of every round whose
+    // probes outlasted their interval, and the rest were never probed.
+    let mut due: Vec<(tokio::time::Instant, &WorkerId)> = next_check
         .iter()
         .filter(|(worker_id, deadline)| now >= **deadline && !in_flight.contains(*worker_id))
-        .map(|(worker_id, _)| worker_id.clone())
-        .take(capacity)
+        .map(|(worker_id, deadline)| (*deadline, worker_id))
+        .collect();
+    if due.len() > capacity {
+        due.select_nth_unstable_by_key(capacity, |(deadline, _)| *deadline);
+        due.truncate(capacity);
+    }
+    let due_ids: Vec<WorkerId> = due
+        .into_iter()
+        .map(|(_, worker_id)| worker_id.clone())
         .collect();
 
     let mut removals = Vec::new();
@@ -1300,20 +1581,25 @@ fn labels_follow_the_engine<G: Generation>(
 /// submission is logged; the next transition retries.
 async fn submit_label_refresh(worker: &Arc<dyn Worker>, job_queue: &dyn WorkerJobs) {
     let url = worker.url().to_string();
-    match job_queue
+    let handed = job_queue
         .refresh_worker_labels(url.clone(), WorkerJobAsker::Health)
-        .await
-    {
+        .await;
+    say_label_refresh(&url, handed);
+}
+
+/// Says what the job queue answered a label refresh.
+fn say_label_refresh(url: &str, handed: Result<bool, String>) {
+    match handed {
         Ok(true) => debug!(
-            worker_url = %Endpoint::redacted_str(&url),
+            worker_url = %Endpoint::redacted_str(url),
             "Submitted a label refresh for a worker that came into service"
         ),
         Ok(false) => debug!(
-            worker_url = %Endpoint::redacted_str(&url),
+            worker_url = %Endpoint::redacted_str(url),
             "A job for the worker is in flight; its label refresh runs when that job ends"
         ),
         Err(error) => warn!(
-            worker_url = %Endpoint::redacted_str(&url),
+            worker_url = %Endpoint::redacted_str(url),
             %error,
             "Could not submit a label refresh for a worker that came into service"
         ),
@@ -1365,7 +1651,13 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
         worker_id: &WorkerId,
         revision: u64,
     ) -> Option<(WorkerStatus, WorkerStatus)> {
-        self.transition_status_if_revision(worker_id, revision, WorkerStatus::Ready)
+        // Decided under the worker's lock: a worker its removal drains stays
+        // so, and a signal queued before the mark does not put it back.
+        self.apply_if_revision(worker_id, revision, |worker| {
+            let leaving = worker.status() == WorkerStatus::Draining;
+            ((), (!leaving).then_some(WorkerStatus::Ready))
+        })?
+        .1
     }
 }
 
@@ -1536,12 +1828,17 @@ async fn submit_removal_job<G: Generation>(
         )
         .await
     {
-        error!(
-            worker_url = %Endpoint::redacted_str(&url),
-            error = %e,
-            "Failed to submit worker removal job"
-        );
+        say_removal_refused(&url, &e);
     }
+}
+
+/// Says a removal the job queue refused.
+fn say_removal_refused(url: &str, error: &str) {
+    error!(
+        worker_url = %Endpoint::redacted_str(url),
+        error = %error,
+        "Failed to submit worker removal job"
+    );
 }
 
 impl WorkerManager {

@@ -1,6 +1,6 @@
 //! Fields a policy can use in a sum, in the units of the row that holds them.
 
-use crate::{engine::view::LoadRow, tracking::dispatch_credit::DispatchCounts};
+use crate::{engine::view::LoadRow, tracking::rank_credit::DispatchCounts};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CostTerm {
@@ -116,8 +116,8 @@ impl Coefficients {
 
     /// Whether a term prices the sends by their tokens (`sent.tokens`). A
     /// send of text alone is counted there by its text's bytes, which a
-    /// host that can send a request on without reading its prompt states
-    /// only where a stage asks for a request's size
+    /// host that can send a request on without reading its prompt may
+    /// leave unstated where no stage asks for a request's size
     /// ([`Needs::prompt_size`](crate::document::Needs::prompt_size)). So a
     /// stage that holds such a term asks for it.
     pub(crate) fn sizes_sends(&self) -> bool {
@@ -171,6 +171,22 @@ impl Coefficients {
             }
         }
         Some(sum)
+    }
+
+    /// The report's terms summed for a reader that keeps a sum of many
+    /// rows, off a request's road ([`Self::add_report`], every optional
+    /// value asked): `None` where the report lacks a value a term names.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn report_sum(&self, row: &LoadRow) -> Option<f64> {
+        let lacks_resident = self.resident_tokens != 0.0 && !row.resident_counted;
+        // A queue reported by depth alone gives no count of its tokens.
+        let lacks_waiting = self.waiting_uncached_tokens != 0.0
+            && row.waiting_uncached_tokens == 0
+            && row.queued != 0;
+        if lacks_resident || lacks_waiting {
+            return None;
+        }
+        self.add_report::<true, true, true>(0.0, row, false)
     }
 }
 

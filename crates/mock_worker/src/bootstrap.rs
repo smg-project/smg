@@ -22,6 +22,24 @@ pub(crate) async fn bind(host: &str, port: Option<u16>) -> Result<Option<TcpList
         .map_err(|e| format!("bootstrap port bind {host}:{port} failed: {e}"))
 }
 
+/// The listener a worker's caller bound for it, held to the `port` the worker
+/// advertises: the configuration says the port once, so a listener on any
+/// other port, or one handed to a worker that advertises none, is an error,
+/// which stops the worker as a port that could not be bound does.
+pub(crate) fn handed(
+    listener: TcpListener,
+    port: Option<u16>,
+) -> Result<Option<TcpListener>, String> {
+    let bound = listener.local_addr().ok().map(|addr| addr.port());
+    if bound.is_some() && bound == port {
+        Ok(Some(listener))
+    } else {
+        Err(format!(
+            "bootstrap listener stands on port {bound:?}, the worker advertises {port:?}"
+        ))
+    }
+}
+
 /// Accept and close every connection to the bootstrap port until the worker
 /// stops.
 pub(crate) async fn accept_and_close(listener: TcpListener, mut stopped: watch::Receiver<bool>) {

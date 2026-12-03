@@ -2,7 +2,10 @@ use std::{
     future::{poll_fn, Future},
     net::SocketAddr,
     pin::{pin, Pin},
-    sync::{atomic::Ordering, mpsc as std_mpsc, Arc},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc as std_mpsc, Arc,
+    },
     task::{Context, Poll, Waker},
     thread,
     time::{Duration, Instant},
@@ -13,7 +16,7 @@ use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
     task::{
-        coop::{consume_budget, has_budget_remaining},
+        coop::{consume_budget, has_budget_remaining, unconstrained},
         spawn_blocking, yield_now, JoinSet,
     },
     time::{sleep, timeout},
@@ -39,12 +42,12 @@ use crate::{
                 tests::{
                     busy,
                     encode::{encode_plan_in, frame_of, member_of, ENCODED, PUSHING},
-                    fleet, followed, frame, frame_for, gone, hearing, lease_of, picked, preset,
-                    settled, unserved, Script, Step, BUDGET, PATIENCE,
+                    fleet, followed, frame, frame_for, gone, hearing, lease_of, picked, pins_of,
+                    preset, settled, unserved, Script, Step, BUDGET, PATIENCE,
                 },
                 Clock, DecideStats, DecisionSlots, Job, Reads,
             },
-            election::{ElectionObservation, LeasePlace},
+            election::{ElectionObservation, Leadership, LeasePlace},
             frame_loads,
             gateways::{tests::PATIENT, SessionPlace},
             principal::{tests::told, Layer, ENTRY},
@@ -58,7 +61,7 @@ use crate::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
     },
     stages::StageRegistry,
-    store::{HealthSink, LeasesStore},
+    store::MemoryStore,
     tracking::lease::{LeaseId, ReleaseReason, DISPATCH_TTL},
 };
 
@@ -70,6 +73,15 @@ const OTHER: &str = "gateway-b";
 /// The answers a `Credit` frame follows.
 const HALF: u32 = WINDOW / 2;
 const MS: Duration = Duration::from_millis(1);
+
+impl Streams {
+    /// One more open stream of `gateway`, as a `Decide` call takes its
+    /// place: for a case of another module that counts the open streams.
+    /// The place goes back at the drop of what this returns.
+    pub(crate) fn opened(self: &Arc<Self>, gateway: crate::store::GatewayId) -> impl Sized {
+        self.place(gateway).expect("a place under the cap")
+    }
+}
 
 /// The inbound side of a stream a case polls by hand.
 type Frames = mpsc::Sender<Result<proto::DecideRequest, Status>>;
@@ -87,6 +99,8 @@ struct Bed {
     /// holds it: the state holds its receiver.
     stop: watch::Sender<bool>,
     shared: Arc<Shared>,
+    /// The store the bed's own `journaled_at` made, which the state holds.
+    store: Arc<MemoryStore>,
     script: Arc<Script>,
     /// The members serving the cases' model in the single role, ready.
     workers: Vec<WorkerId>,
@@ -162,6 +176,9 @@ async fn bed_over(
     // One holder for the service's calls, the store's word to the engine
     // and the bed's own deciders, as a replica has one.
     let (store, feed, objects, loads) = followed((store, feed));
+    // The bed's own deciders read through a reader over the feed's log, as
+    // the state's deciders do.
+    let log = Arc::clone(&feed.log);
     // The listeners' close is the case's to say: the bed keeps its
     // sender, and the state its receiver.
     let (stop, stopped) = watch::channel(false);
@@ -181,9 +198,8 @@ async fn bed_over(
     let reads = Reads {
         objects,
         loads: frame_loads::tests::silent(),
-        store,
-        fence: elector.fence(),
-        standing: stood,
+        store: Arc::clone(&store),
+        lead: Leadership::new(ID.to_owned(), ADDRESS.to_owned(), &elector, stood, log),
         clock,
         counts: Arc::default(),
     };
@@ -208,6 +224,7 @@ async fn bed_over(
         standing,
         stop,
         shared,
+        store,
         script,
         workers,
         addr,
@@ -250,7 +267,7 @@ impl Bed {
     fn takes(&mut self, term: u64) {
         let tick = self.elector.tick(self.now()).expect("the take");
         assert_eq!(tick, TickOutcome::Acquired { term });
-        self.shared.store.set_term(term);
+        self.store.set_term(term);
         self.standing.send_replace(ElectionObservation {
             holder: IDENTITY.to_owned(),
             term,
@@ -446,13 +463,13 @@ async fn a_stream_is_refused_at_its_open_where_no_session_of_its_gateway_stands(
     // Another gateway's session is not this one's.
     let _other = bed.welcomed(OTHER, 1);
     assert_eq!(
-            bed.refused(NAME).await,
-            (
-                Code::FailedPrecondition,
-                "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)"
-                    .to_owned()
-            )
-        );
+        bed.refused(NAME).await,
+        (
+            Code::FailedPrecondition,
+            "no session of this gateway stands on this controller: a decide stream is a present gateway's (say Hello on a Session stream first)"
+                .to_owned()
+        )
+    );
     let mut theirs = bed.opened(OTHER).await;
     bed.decides(&mut theirs, 1, 1).await;
 }
@@ -463,9 +480,9 @@ async fn a_session_that_ends_and_one_that_follows_inside_the_grace_period_change
     let bed = bed().await;
     let seat = bed.welcomed(NAME, 1);
     let mut early = bed.opened(NAME).await;
-    // The session ends; a millisecond of its gateway's period is left.
+    // The session ends; a nanosecond of its gateway's period is left.
     seat.end(bed.now());
-    bed.at(GRACE_PERIOD - MS);
+    bed.at(GRACE_PERIOD - Duration::from_nanos(1));
     let mut late = bed.opened(NAME).await;
     bed.decides(&mut early, 1, 1).await;
     bed.decides(&mut late, 2, 1).await;
@@ -710,6 +727,36 @@ async fn a_place_taken_at_a_request_ends_its_stream_while_the_request_is_decided
     release.send(()).expect("the decider waits for the case");
 }
 
+/// A stream that holds no place in the table asks it at the receipt of
+/// the first request that spends a credit under a term, whatever budget
+/// the request states. A nanosecond inside its gateway's period the
+/// request is decided. At the period's end a request that states no
+/// budget ends its stream in an open's words.
+#[tokio::test]
+async fn an_unplaced_streams_first_request_under_a_term_asks_the_table_at_its_receipt() {
+    let mut bed = bed().await;
+    assert!(bed.elector.release().expect("the release"));
+    // Opened under no lead, neither stream holds a place in the table.
+    let mut inside = bed.opened(NAME).await;
+    let mut past = bed.opened(NAME).await;
+    bed.takes(2);
+    let seat = bed.welcomed(NAME, 2);
+    seat.end(bed.now());
+    bed.at(GRACE_PERIOD - Duration::from_nanos(1));
+    bed.decides(&mut inside, 1, 2).await;
+    bed.at(GRACE_PERIOD);
+    // A request that brings no budget asks the table ahead of the check
+    // of its budget.
+    let mut none = frame(1, 1);
+    none.facts
+        .as_mut()
+        .expect("the case's frame has facts")
+        .budget_micros = 0;
+    past.send(none).await;
+    let no_session = (Code::FailedPrecondition, NO_SESSION.to_owned());
+    assert_eq!(past.status().await, no_session);
+}
+
 /// A stream of the gateway `NAME` that a case polls by hand, beside its
 /// inbound side, which the case keeps open.
 fn by_hand(bed: &Bed) -> (Frames, impl Stream<Item = super::Out> + Unpin) {
@@ -757,27 +804,59 @@ async fn an_end_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     assert_eq!(second.wakes(), 1);
 }
 
+/// Polls `stream`, which sleeps, under `waker`, behind what spends the
+/// budget of the task's poll it is called in.
+fn refused_by_the_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker) {
+    // More units than a task's budget holds.
+    let mut spent = pin!(async {
+        for _ in 0..1_024 {
+            consume_budget().await;
+        }
+    });
+    let mut idle = Context::from_waker(Waker::noop());
+    assert!(spent.as_mut().poll(&mut idle).is_pending());
+    assert!(!has_budget_remaining());
+    let mut cx = Context::from_waker(waker);
+    assert!(Pin::new(&mut *stream).poll_next(&mut cx).is_pending());
+}
+
+/// Polls `stream`, which sleeps, under `waker` in a poll of the case's
+/// task that spent its budget first. The task then yields, as the runtime
+/// makes one that spent its budget.
+async fn polled_with_no_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker) {
+    poll_fn(|_| {
+        refused_by_the_budget(&mut *stream, waker);
+        Poll::Ready(())
+    })
+    .await;
+    yield_now().await;
+}
+
+/// What `stream` answers at its next poll behind one that spent its
+/// task's budget, in the same poll of the case's task. That next poll
+/// runs outside the budget, ahead of the wake the runtime owes a side it
+/// refused.
+async fn next_ahead_of_the_runtimes_wake<S: Stream + Unpin>(
+    stream: &mut S,
+    waker: &Waker,
+) -> Poll<Option<S::Item>> {
+    poll_fn(|_| {
+        refused_by_the_budget(&mut *stream, waker);
+        let mut cx = Context::from_waker(waker);
+        let mut next = pin!(unconstrained(poll_fn(|cx| {
+            Pin::new(&mut *stream).poll_next(cx)
+        })));
+        Poll::Ready(next.as_mut().poll(&mut cx))
+    })
+    .await
+}
+
 /// Polls `stream`, which sleeps, in a poll of the case's task that spent
 /// its budget first, then in the task's next poll under the same
 /// waker, as the runtime polls a task it made yield.
 async fn slept_with_no_budget<S: Stream + Unpin>(stream: &mut S) -> Arc<Woken> {
     let (woken, waker) = Woken::waker();
-    poll_fn(|_| {
-        // More units than a task's budget holds.
-        let mut spent = pin!(async {
-            for _ in 0..1_024 {
-                consume_budget().await;
-            }
-        });
-        let mut idle = Context::from_waker(Waker::noop());
-        assert!(spent.as_mut().poll(&mut idle).is_pending());
-        assert!(!has_budget_remaining());
-        let mut cx = Context::from_waker(&waker);
-        assert!(Pin::new(&mut *stream).poll_next(&mut cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-    yield_now().await;
+    polled_with_no_budget(stream, &waker).await;
     let mut cx = Context::from_waker(&waker);
     assert!(Pin::new(&mut *stream).poll_next(&mut cx).is_pending());
     woken
@@ -805,6 +884,310 @@ async fn an_end_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
     let before = woken.wakes();
     bed.stop.send_replace(true);
     assert_eq!(woken.wakes(), before + 1);
+}
+
+/// A request that brings no budget: the stream answers it itself, in the
+/// poll that reads it.
+fn no_budget(id: u8) -> proto::DecideRequest {
+    let mut none = frame(id, u64::from(id));
+    none.facts
+        .as_mut()
+        .expect("the case's frame has facts")
+        .budget_micros = 0;
+    none
+}
+
+/// The stream's next at one poll under a waker nobody reads: the `Busy`
+/// for a budget gone at arrival that answers request `id`.
+fn told_at_once<S: Stream<Item = super::Out> + Unpin>(stream: &mut S, id: u8) {
+    let mut cx = Context::from_waker(Waker::noop());
+    match Pin::new(&mut *stream).poll_next(&mut cx) {
+        Poll::Ready(Some(Ok(answer))) => assert_eq!(
+            (busy(&answer), answer.request_id.as_slice()),
+            (Reason::BudgetGoneOnArrival, &[id][..])
+        ),
+        other => panic!("the stream's own answer at this poll: {other:?}"),
+    }
+}
+
+/// A frame wakes a sleeping stream under the waker it was last polled
+/// under, once, and the stream reads the frame at its next poll.
+#[tokio::test]
+async fn a_frame_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
+    let bed = bed().await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (frames, mut stream) = by_hand(&bed);
+    let wakers = [Woken::waker(), Woken::waker()];
+    for (_, waker) in &wakers {
+        let mut cx = Context::from_waker(waker);
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    }
+    let [(first, _), (second, _)] = &wakers;
+    assert!(frames.try_send(Ok(no_budget(1))).is_ok());
+    assert_eq!((first.wakes(), second.wakes()), (0, 1));
+    told_at_once(&mut stream, 1);
+}
+
+/// A decider's answer wakes a sleeping stream under the waker it was last
+/// polled under, once, and the answer leaves at the stream's next poll.
+#[tokio::test]
+async fn an_answer_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
+    let (step, at_read, release) = hold();
+    let bed = bed_with((1, 8), None, [step]).await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (frames, mut stream) = by_hand(&bed);
+    // The first poll hands the request to its decider, which the case
+    // holds at its first read: the stream sleeps under both wakers.
+    assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
+    let wakers = [Woken::waker(), Woken::waker()];
+    for (_, waker) in &wakers {
+        let mut cx = Context::from_waker(waker);
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    }
+    let [(first, _), (second, waker)] = &wakers;
+    held(at_read).await;
+    assert_eq!((first.wakes(), second.wakes()), (0, 0));
+    release.send(()).expect("the decider waits for the case");
+    let answered = async {
+        while second.wakes() == 0 {
+            sleep(MS).await;
+        }
+    };
+    assert!(
+        timeout(PATIENCE, answered).await.is_ok(),
+        "the answer's wake"
+    );
+    assert_eq!((first.wakes(), second.wakes()), (0, 1));
+    let mut cx = Context::from_waker(waker);
+    match Pin::new(&mut stream).poll_next(&mut cx) {
+        Poll::Ready(Some(Ok(answer))) => {
+            assert_eq!(answer.request_id, [1]);
+            assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
+        }
+        other => panic!("the decision at this poll: {other:?}"),
+    }
+}
+
+/// A frame wakes a stream that slept with its task's budget spent. The
+/// runtime refused the read of the gateway's side before it registered a
+/// waker, and woke the stream for it. So the stream's next poll asks that
+/// side again.
+#[tokio::test]
+async fn a_frame_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
+    let bed = bed().await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (frames, mut stream) = by_hand(&bed);
+    let woken = slept_with_no_budget(&mut stream).await;
+    let before = woken.wakes();
+    assert!(frames.try_send(Ok(no_budget(1))).is_ok());
+    assert_eq!(woken.wakes(), before + 1);
+    told_at_once(&mut stream, 1);
+}
+
+/// An answer wakes a stream whose request the runtime's budget held back
+/// a poll. The poll that spent the budget was refused the read of the
+/// gateway's side. The next poll reads the request and hands it on, and
+/// its decider's answer wakes the stream.
+#[tokio::test]
+async fn an_answer_wakes_a_stream_whose_request_a_spent_budget_held_back() {
+    let (step, at_read, release) = hold();
+    let bed = bed_with((1, 8), None, [step]).await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (frames, mut stream) = by_hand(&bed);
+    assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
+    // The second of the two polls hands the request to its decider, which
+    // the case holds at its first read.
+    let woken = slept_with_no_budget(&mut stream).await;
+    held(at_read).await;
+    let before = woken.wakes();
+    release.send(()).expect("the decider waits for the case");
+    let answered = async {
+        while woken.wakes() == before {
+            sleep(MS).await;
+        }
+    };
+    assert!(
+        timeout(PATIENCE, answered).await.is_ok(),
+        "the answer's wake"
+    );
+    assert_eq!(woken.wakes(), before + 1);
+    let mut cx = Context::from_waker(Waker::noop());
+    match Pin::new(&mut stream).poll_next(&mut cx) {
+        Poll::Ready(Some(Ok(answer))) => assert_eq!(answer.request_id, [1]),
+        other => panic!("the decision at this poll: {other:?}"),
+    }
+}
+
+/// The gateway's side, counting how often the stream asks it.
+struct Counted<S>(S, Arc<AtomicU32>);
+
+impl<S: Stream + Unpin> Stream for Counted<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Pin::new(&mut self.0).poll_next(cx)
+    }
+}
+
+/// A sleeping stream polled again asks its gateway's side nothing: the
+/// side holds the stream's waker and woke nothing. The transport polls a
+/// stream again behind every answer and every frame it sends. A frame's
+/// wake has the side asked once more, and a frame the stream answered
+/// itself leaves the side to ask at the next poll, with no wake between.
+#[tokio::test]
+async fn a_stream_polled_again_asks_no_side_that_woke_nothing() {
+    let bed = bed().await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (frames, inbound) = mpsc::channel::<Result<proto::DecideRequest, Status>>(4);
+    let asked = Arc::new(AtomicU32::new(0));
+    let inbound = Counted(ReceiverStream::new(inbound), Arc::clone(&asked));
+    let mut stream = match serve(Arc::clone(&bed.shared), &told(NAME), inbound) {
+        Ok(stream) => stream,
+        Err(status) => panic!("a present gateway's stream opens: {status:?}"),
+    };
+    let asked = || asked.load(Ordering::Relaxed);
+    let (woken, waker) = Woken::waker();
+    let mut cx = Context::from_waker(&waker);
+    // The stream sleeps: its first poll asked the side once, and three
+    // more polls ask it nothing.
+    for _ in 0..4 {
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    }
+    assert_eq!((asked(), woken.wakes()), (1, 0));
+    // Two frames at once wake it once. The first is the stream's own to
+    // answer: the side is asked for it alone, and left with the second.
+    assert!(frames.try_send(Ok(no_budget(1))).is_ok());
+    assert!(frames.try_send(Ok(no_budget(2))).is_ok());
+    assert_eq!(woken.wakes(), 1);
+    told_at_once(&mut stream, 1);
+    assert_eq!(asked(), 2);
+    // No wake came since: the next poll asks the side all the same.
+    told_at_once(&mut stream, 2);
+    assert_eq!((asked(), woken.wakes()), (3, 1));
+    // The side is empty: one poll leaves it pending, and one more asks it
+    // nothing.
+    for _ in 0..2 {
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    }
+    assert_eq!(asked(), 4);
+}
+
+/// A sleeping stream polled again with its task's budget spent asks
+/// neither side. The runtime refuses a side asked there and wakes the
+/// stream for it, and no wake comes. The queue of answers holds the
+/// stream's waker as the gateway's side does.
+#[tokio::test]
+async fn a_sleeping_stream_polled_with_its_tasks_budget_spent_asks_neither_side() {
+    let bed = bed().await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (_frames, mut stream) = by_hand(&bed);
+    let (woken, waker) = Woken::waker();
+    // Both sides are refused at the first poll and wake the stream. The
+    // second poll leaves each pending under its waker.
+    polled_with_no_budget(&mut stream, &waker).await;
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    let before = woken.wakes();
+    assert!(before > 0, "the runtime's refusal wakes the stream");
+    polled_with_no_budget(&mut stream, &waker).await;
+    assert_eq!(woken.wakes(), before);
+}
+
+/// A frame the runtime's budget hid is read at the stream's next poll,
+/// ahead of the wake the runtime owes for it. The poll that spent its
+/// task's budget was refused the gateway's side, and a side refused holds
+/// no waker. So it stays to ask, as it does at every poll on main.
+#[tokio::test]
+async fn a_frame_a_spent_budget_hid_is_read_at_the_next_poll_ahead_of_the_runtimes_wake() {
+    let bed = bed().await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (frames, mut stream) = by_hand(&bed);
+    let (_woken, waker) = Woken::waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    assert!(frames.try_send(Ok(no_budget(1))).is_ok());
+    match next_ahead_of_the_runtimes_wake(&mut stream, &waker).await {
+        Poll::Ready(Some(Ok(answer))) => assert_eq!(
+            (busy(&answer), answer.request_id.as_slice()),
+            (Reason::BudgetGoneOnArrival, &[1][..])
+        ),
+        other => panic!("the stream's own answer at this poll: {other:?}"),
+    }
+}
+
+/// A decision the runtime's budget hid leaves at the stream's next poll,
+/// ahead of the wake the runtime owes for it. The queue of answers stays
+/// to ask there, as the gateway's side does.
+#[tokio::test]
+async fn a_decision_a_spent_budget_hid_leaves_at_the_next_poll_ahead_of_the_runtimes_wake() {
+    let (step, at_read, release) = hold();
+    let bed = bed_with((1, 8), None, [step]).await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (frames, mut stream) = by_hand(&bed);
+    assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
+    let (woken, waker) = Woken::waker();
+    let mut cx = Context::from_waker(&waker);
+    // The request is with its decider, which the case holds at its first
+    // read, and the stream sleeps until the answer wakes it.
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    held(at_read).await;
+    release.send(()).expect("the decider waits for the case");
+    let answered = async {
+        while woken.wakes() == 0 {
+            sleep(MS).await;
+        }
+    };
+    assert!(
+        timeout(PATIENCE, answered).await.is_ok(),
+        "the answer's wake"
+    );
+    match next_ahead_of_the_runtimes_wake(&mut stream, &waker).await {
+        Poll::Ready(Some(Ok(answer))) => assert_eq!(answer.request_id, [1]),
+        other => panic!("the decision at this poll: {other:?}"),
+    }
+}
+
+/// A second answer that waits in a stream's queue leaves at the stream's
+/// next poll. It woke nothing: the first answer took the queue's waker.
+/// So the queue behind an answer is asked again, with no wake between.
+#[tokio::test]
+async fn a_second_answer_in_the_queue_leaves_at_the_next_poll_with_no_wake_between() {
+    let (step, at_read, release) = hold();
+    let bed = bed_with((1, 8), None, [step]).await;
+    let _seat = bed.welcomed(NAME, 1);
+    let (frames, inbound) = mpsc::channel(2);
+    let mut stream = match serve(
+        Arc::clone(&bed.shared),
+        &told(NAME),
+        ReceiverStream::new(inbound),
+    ) {
+        Ok(stream) => stream,
+        Err(status) => panic!("a present gateway's stream opens: {status:?}"),
+    };
+    // One poll hands both requests to their decider, which the case holds
+    // at its first read: the stream sleeps.
+    assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
+    assert!(frames.try_send(Ok(frame(2, 2))).is_ok());
+    let (woken, waker) = Woken::waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    held(at_read).await;
+    release.send(()).expect("the decider waits for the case");
+    let both = async {
+        while stream.decided.len() < 2 {
+            sleep(MS).await;
+        }
+    };
+    assert!(timeout(PATIENCE, both).await.is_ok(), "the two answers");
+    assert_eq!(woken.wakes(), 1);
+    for id in [1, 2] {
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(answer))) => assert_eq!(answer.request_id, [id]),
+            other => panic!("the decision at this poll: {other:?}"),
+        }
+    }
+    assert_eq!(woken.wakes(), 1);
 }
 
 /// Under no lead a request spends a credit as any other, and its
@@ -1030,6 +1413,17 @@ async fn two_queued(
     at_read: std_mpsc::Receiver<()>,
     release: &std_mpsc::SyncSender<()>,
 ) -> (Frames, ByHand) {
+    two_queued_of(bed, at_read, release, |id| frame(id, 1)).await
+}
+
+/// [`two_queued`], with the frame of each of the two requests made by
+/// `made` from its id.
+async fn two_queued_of(
+    bed: &Bed,
+    at_read: std_mpsc::Receiver<()>,
+    release: &std_mpsc::SyncSender<()>,
+    made: impl Fn(u8) -> proto::DecideRequest,
+) -> (Frames, ByHand) {
     let gateway = told(NAME);
     let (frames, inbound) = mpsc::channel(4);
     let mut stream = match serve(
@@ -1042,7 +1436,7 @@ async fn two_queued(
     };
     for id in [1, 2] {
         frames
-            .send(Ok(frame(id, 1)))
+            .send(Ok(made(id)))
             .await
             .expect("the stream's side is open");
     }
@@ -1111,13 +1505,13 @@ async fn a_decision_stopped_for_the_fence_gives_its_lease_up_at_the_send() {
     let (step, at_read, release) = hold();
     let bed = bed_with((1, 8), None, [step]).await;
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let later = bed.shared.store.apply(hearing(&heard, 2));
+    let later = bed.store.apply(hearing(&heard, 2));
     later.expect("a later generation");
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.shared.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // Two leases of the stream's decisions and the case's own.
     assert_eq!(store.live(gateway), 3);
     assert_eq!(*heard.lock(), [(id(1), None), (id(2), None), (id(3), None)]);
@@ -1158,13 +1552,13 @@ async fn an_answer_queued_before_its_request_is_asked_again_leaves_with_the_ende
     let (step, at_read, release) = hold();
     let bed = bed_with((1, 8), None, [step]).await;
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let later = bed.shared.store.apply(hearing(&heard, 2));
+    let later = bed.store.apply(hearing(&heard, 2));
     later.expect("a later generation");
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.shared.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 3);
     // Request 1 again, as on a second stream of its gateway, while the
     // answer to its first ask waits in the open stream's queue.
@@ -1208,13 +1602,13 @@ async fn a_stream_that_ends_gives_up_the_leases_of_the_decisions_in_its_queue() 
     let (step, at_read, release) = hold();
     let bed = bed_with((1, 8), None, [step]).await;
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let later = bed.shared.store.apply(hearing(&heard, 2));
+    let later = bed.store.apply(hearing(&heard, 2));
     later.expect("a later generation");
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, stream) = two_queued(&bed, at_read, &release).await;
     let gateway = told(NAME).gateway();
     let id = |count: u64| 1 << 32 | count;
-    let store: &dyn LeasesStore = bed.shared.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // Two leases of the stream's decisions and the case's own.
     assert_eq!(store.live(gateway), 3);
     drop(stream);
@@ -1237,7 +1631,7 @@ async fn a_request_asked_again_behind_its_streams_end_finds_no_lease_to_end() {
     let (step, at_read, release) = hold();
     let bed = bed_with((1, 8), None, [step]).await;
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let later = bed.shared.store.apply(hearing(&heard, 2));
+    let later = bed.store.apply(hearing(&heard, 2));
     later.expect("a later generation");
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, stream) = two_queued(&bed, at_read, &release).await;
@@ -1262,7 +1656,7 @@ async fn a_request_asked_again_behind_its_streams_end_finds_no_lease_to_end() {
     // The repeat found no lease that waits: `none` is counted, not `ended`.
     let again = bed.counts().again.each_ref();
     assert_eq!(again.map(|count| count.load(Ordering::Relaxed)), [1, 0]);
-    let store: &dyn LeasesStore = bed.shared.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     assert_eq!(store.live(gateway), 2);
 }
 
@@ -1276,14 +1670,14 @@ async fn a_stream_that_ends_at_a_watched_file_applies_its_releases_as_it_leaves(
     let (step, at_read, release) = hold();
     let bed = bed_with((2, 8), None, [step]).await;
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let later = bed.shared.store.apply(hearing(&heard, 2));
+    let later = bed.store.apply(hearing(&heard, 2));
     later.expect("a later generation");
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, stream) = two_queued(&bed, at_read, &release).await;
     // Three leases stand on the decider's file, so it keeps its watch
     // there. The watch can start ahead of the case's own request: the
     // case goes on once the decider has left that work too.
-    let store = Arc::clone(&bed.shared.store);
+    let store = Arc::clone(&bed.store);
     settled(|| store.watches() == 1 && store.working() == 0).await;
     let issued: Vec<u64> = heard.lock().iter().map(|&(id, _)| id).collect();
     assert_eq!(issued.len(), 3);
@@ -1305,7 +1699,7 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
     let (step, at_read, release) = hold();
     let bed = bed_with((1, 8), None, [step]).await;
     let heard = Arc::new(Mutex::new(Vec::new()));
-    let later = bed.shared.store.apply(hearing(&heard, 2));
+    let later = bed.store.apply(hearing(&heard, 2));
     later.expect("a later generation");
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = two_queued(&bed, at_read, &release).await;
@@ -1325,7 +1719,7 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
         (busy(&second), second.request_id.as_slice(), second.term),
         (Reason::BudgetGoneOnArrival, &[2][..], 1)
     );
-    let store: &dyn LeasesStore = bed.shared.store.as_ref();
+    let store: &MemoryStore = bed.store.as_ref();
     // The lease's release was handed at the send: its file's decider
     // applies it as it leaves its work, or this read does.
     settled(|| store.get(gateway, LeaseId(id(2))).is_none()).await;
@@ -1334,6 +1728,63 @@ async fn a_decision_sent_past_its_leases_span_leaves_as_busy_and_gives_the_lease
     assert_eq!(heard.lock()[3..], [late]);
     assert_eq!(bed.busied(Reason::BudgetGoneOnArrival), 1);
     assert_eq!(bed.counts().outlasted.load(Ordering::Relaxed), 0);
+}
+
+/// A decision sent with under a millisecond of its lease's dispatch span
+/// left gives its key's claim back with the lease: that is no span to
+/// hand over. Under a sessions rule the decisions of two new keys each
+/// claimed a worker. The one sent with a millisecond left keeps its claim
+/// for its dispatch. The one sent a microsecond later leaves as `Busy`.
+/// Its stream hands its release to its file at the send, and its key
+/// holds no pin once that release is applied.
+#[tokio::test]
+async fn a_decision_sent_with_under_a_millisecond_of_its_span_takes_its_keys_claim_back() {
+    use crate::engine::sticky_sessions::SessionVerdict;
+    let (step, at_read, release) = hold();
+    let bed = bed_with((1, 8), None, [step]).await;
+    let ruled = bed.store.apply(preset("manual", 2));
+    ruled.expect("a later generation");
+    let _seat = bed.welcomed(NAME, 1);
+    let keyed = |id: u8| {
+        let mut frame = frame(id, 1);
+        let facts = frame.facts.as_mut();
+        facts.expect("the case's frame has facts").session_key = Some(proto::Identity {
+            form: Some(Form::Hash(u64::from(id))),
+        });
+        frame
+    };
+    let (_frames, mut stream) = two_queued_of(&bed, at_read, &release, keyed).await;
+    let gateway = told(NAME).gateway();
+    let store: &MemoryStore = bed.store.as_ref();
+    // Both decisions wait in the queue: each lease is on file, and each
+    // key holds its decision's claim.
+    let filed = |count: u64| {
+        let filed = store.get(gateway, LeaseId(1 << 32 | count));
+        filed.expect("the lease is on file").lease
+    };
+    let (first, second) = (filed(1), filed(2));
+    let pins = |session| pins_of(&bed.store, session);
+    let claim = |verdict: SessionVerdict| {
+        let SessionVerdict::Claimed(worker) = verdict else {
+            panic!("a new key's decision claims its worker: {verdict:?}");
+        };
+        Some([worker, WorkerId(0)])
+    };
+    let claims = (claim(first.session_verdict), claim(second.session_verdict));
+    assert_eq!((pins(first.session), pins(second.session)), claims);
+    let mut next = async || match timeout(PATIENCE, stream.next()).await {
+        Ok(Some(Ok(answer))) => answer,
+        other => panic!("an answer within the case's patience: {other:?}"),
+    };
+    bed.at(DISPATCH_TTL - MS);
+    assert_eq!(lease_of(&next().await).id, first.id.0);
+    bed.at(DISPATCH_TTL - MS + Duration::from_micros(1));
+    assert_eq!(busy(&next().await), Reason::BudgetGoneOnArrival);
+    // The lease's release was handed at the send: its file's decider
+    // applies it as it leaves its work, or this read does.
+    settled(|| store.get(gateway, second.id).is_none()).await;
+    assert_eq!(pins(first.session), claims.0, "a millisecond left");
+    assert_eq!(pins(second.session), Some([WorkerId(0); 2]), "given up");
 }
 
 /// The controller stops for a deciding thread that ended. Until it has,
@@ -1536,7 +1987,7 @@ async fn a_request_out_of_its_range_ends_the_stream_by_its_fields_name_and_a_pro
 #[tokio::test]
 async fn an_encode_requests_frame_is_answered_its_items_encoders_on_the_stream() {
     let bed = bed().await;
-    let store = &bed.shared.store;
+    let store = &bed.store;
     let later = encode_plan_in(&StageRegistry::builtin(), 2, ["random"; 3]);
     store.apply(later).expect("a later generation");
     let objects = &bed.shared.objects;
@@ -1855,8 +2306,7 @@ async fn a_stream_decides_for_the_gateway_its_principal_names() {
     let _other = bed.welcomed(OTHER, 1);
     let vetoed = bed.workers[0];
     let until = bed.now() + Duration::from_secs(60);
-    bed.shared
-        .store
+    bed.store
         .gateway_veto(told(NAME).gateway(), vetoed, Some(until));
     let mut own = bed.opened(NAME).await;
     let mut theirs = bed.opened(OTHER).await;

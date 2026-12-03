@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::engine::{
+    framework::pair_classes::PartnerClasses,
     in_process::pair::{PairAdmission, PairLists},
-    pair_classes::PartnerClasses,
     view::Phase,
 };
 
@@ -183,12 +183,14 @@ impl RequestMaker for AsksPair<'_> {
         self.request
     }
 
-    fn workers(&self) -> WorkerLists<'_> {
-        WorkerLists::Pair(self.lists)
-    }
-
     fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
         self.loads.as_ref()
+    }
+}
+
+impl LendsLists for AsksPair<'_> {
+    fn workers(&self) -> WorkerLists<'_> {
+        WorkerLists::Pair(self.lists)
     }
 }
 
@@ -497,7 +499,7 @@ fn the_decode_decided_again_reads_the_snapshot_of_its_own_call() {
     let again = guard.decide_decode_under(&call, now).expect("a decision");
     assert!(again.pick().is_some());
     assert_eq!(read_of(&sides), stepped_side(Phase::Decode, 3, 500.0));
-    let asked = |list: &PublishedList| sides.engine.members_of(list.lent()).signal.get().is_some();
+    let asked = |list: &PublishedList| sides.engine.members_of(list.lent()).ahead.get().is_some();
     let asked = anew.members.each_ref().map(asked);
     assert_eq!(
         asked,

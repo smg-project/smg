@@ -1,9 +1,13 @@
+// A request's end on the served worker's circuit breaker.
+mod breaker;
 // What an applied document keeps of the stages, and who hears a lease
 // of the document before it.
 mod kept_stages;
 // The rule a guard's lease is told by.
 mod lease_on_file;
 mod pair_on_file;
+// What a restore of a gateway's pages files and tells.
+mod restored;
 
 use std::{
     cell::RefCell,
@@ -15,12 +19,12 @@ use parking_lot::Mutex;
 use tonic::{Code, Status};
 
 use super::{
-    class, completed, dispatch, dispatched, outcome, reason, release, released, side, tells, told,
+    class, dispatch, dispatched, outcome, reason, release, released, side, tells, told, OwnFailed,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
-        decision::{Pair, Target, Targets},
+        decision::{Decision, Pair, Target, Targets},
         framework::{Picker, TieBand},
         sticky_sessions::SessionVerdict,
         view::{Candidate, Health, Phase, RequestFacts, Role, Session, WireModes, WorkerId},
@@ -40,13 +44,17 @@ use crate::{
     },
     stages::{lifecycle::Lifecycle, registry::StageRegistry},
     store::{
-        memory::seam, DecodeSide, GatewayId, Hand, LeaseRecord, LeaseState, LeasesStore,
-        MemoryStore, PickRecord, Registrant, WorkerFacts, WorkersStore,
+        memory::seam, DecodeSide, GatewayId, Hand, LeaseRecord, LeaseState, MemoryStore,
+        PickRecord, WorkerFacts,
     },
     tracking::{
-        lease::{Dispatch, Lease, LeaseId, Outcome, ReleaseReason, Side, TransportClass},
+        lease::{
+            Dispatch, EventKind, EventSet, Lease, LeaseId, Outcome, ReleaseReason, Side,
+            TransportClass,
+        },
         DispatchCredit,
     },
+    worker_host::Objects,
 };
 
 const A: GatewayId = GatewayId(11);
@@ -72,6 +80,21 @@ pub(crate) fn open(store: &MemoryStore, gateway: GatewayId) -> Hand {
         told(store, world, found, said, by, |_, _| true);
     });
     Hand::new(gateway)
+}
+
+/// The arm of a `Completed` frame ([`super::completed`]) for a case that
+/// sends a frame under a lease. Such an end is recorded through the
+/// store's word, and the arm reads no worker object by its own hand: it
+/// is handed a holder of none, and a count of no session's. A case of an
+/// end under a gateway's own id calls the arm itself, with its worker
+/// objects and its session's count.
+pub(crate) fn completed(
+    store: &MemoryStore,
+    hand: &Hand,
+    frame: &proto::Completed,
+) -> Result<(), Status> {
+    let (objects, mut said) = (Objects::new(Arc::default()), OwnFailed::default());
+    super::completed(store, hand, &objects, &mut said, frame).map(drop)
 }
 
 /// What a worker of the cases states under `key`.
@@ -124,7 +147,7 @@ pub(crate) fn a_released(lease: u64) -> proto::Released {
 }
 
 fn state(store: &MemoryStore, gateway: GatewayId, lease: u64) -> Option<LeaseState> {
-    LeasesStore::get(store, gateway, LeaseId(lease)).map(|record| record.state)
+    MemoryStore::get(store, gateway, LeaseId(lease)).map(|record| record.state)
 }
 
 /// What the engine told a stage of leases: the call, the lease's id and
@@ -163,6 +186,14 @@ impl Lifecycle for Hears {
             step();
         }
         assert_ne!(lease.id.0, BURSTS, "the stage's call panics");
+    }
+
+    fn hears(&self) -> EventSet {
+        EventSet::of([
+            EventKind::Dispatched,
+            EventKind::Completed,
+            EventKind::Released,
+        ])
     }
 }
 
@@ -311,6 +342,7 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
     let pair = |id: u64| LeaseRecord {
         lease: Lease {
@@ -330,7 +362,7 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
         dispatch_deadline: now + Duration::from_secs(5),
         state: LeaseState::ISSUED,
     };
-    LeasesStore::issue_pair(&store, pair(1), side).expect("the key is free");
+    MemoryStore::issue_pair(&store, pair(1), side).expect("the key is free");
     let frame = |side: proto::Side, index: u32| proto::Dispatched {
         side: side.into(),
         target_index: index,
@@ -361,9 +393,9 @@ fn a_pairs_frames_tell_the_engine_once_a_side_on_that_sides_worker() {
     // A release with no side ends what stands: the decode alone.
     released(&store, &open(&store, A), &a_released(1)).expect("the frame reads");
     assert_eq!(heard.lock()[3..], [("released decode", 1, WorkerId(0))]);
-    assert_eq!(LeasesStore::get(&store, A, LeaseId(1)), None);
+    assert_eq!(MemoryStore::get(&store, A, LeaseId(1)), None);
     // A pair given up whole is told once a side.
-    LeasesStore::issue_pair(&store, pair(2), side).expect("the key is free");
+    MemoryStore::issue_pair(&store, pair(2), side).expect("the key is free");
     released(&store, &open(&store, A), &a_released(2)).expect("the frame reads");
     let whole = ["released prefill", "released decode"].map(|call| (call, 2, WorkerId(0)));
     assert_eq!(heard.lock()[4..], whole);
@@ -408,8 +440,9 @@ fn issued_pair(
         state: stands,
         tokens: 0,
         target_index: 0,
+        untold: false,
     };
-    LeasesStore::issue_pair(store, record, side).expect("the key is free");
+    MemoryStore::issue_pair(store, record, side).expect("the key is free");
 }
 
 /// A pair's words reach the stages of the generation that issued its
@@ -536,28 +569,25 @@ fn a_dispatch_on_another_target_of_the_pick_is_told_on_that_target() {
     // The key's pin follows the dispatch, and so does the lease.
     let pins = store.with_snapshot(|world| world.spec().engine().sessions().pins(session));
     assert_eq!(pins, Some([WorkerId(9), WorkerId(0)]));
-    let filed = LeasesStore::get(&store, A, LeaseId(1)).expect("on file");
+    let filed = MemoryStore::get(&store, A, LeaseId(1)).expect("on file");
     assert_eq!((filed.target, filed.lease.target_index), (WorkerId(9), 1));
     assert_eq!(filed.target_at(1), Some((WorkerId(9), 2)));
 }
 
-/// The worker the bucket stage leads a request of `tokens` with, beside
-/// the two workers of its view as a first pick ordered them, after a
-/// lease of that size was issued on that pick's first target and its
-/// gateway dispatched on the pick's second: the other worker, or
-/// `another_rank` of the first target's own.
-fn led_after_a_dispatch_on_the_second_target(
-    tokens: u32,
-    another_rank: bool,
-) -> (WorkerId, [WorkerId; 2]) {
+/// A store whose standing spec is the `bucket` preset, as generation 1.
+fn under_bucket() -> MemoryStore {
     let store = MemoryStore::new();
-    let t0 = Instant::now();
     let mut document = PolicySpec::preset("bucket").expect("a preset of this build");
     document.generation = 1;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     store.apply(spec).expect("a later generation");
-    // Two workers of one model, as a view shows them, and a prefill
-    // request decided by the standing engine.
+    store
+}
+
+/// The standing engine's decision of a prefill request of `tokens` at
+/// `now_micros`, over two workers of one model as a view shows them:
+/// workers 7 and 9.
+fn decided(store: &MemoryStore, tokens: u32, seed: u64, now_micros: u64) -> Decision {
     let view: Vec<Candidate> = [7, 9]
         .iter()
         .zip(0..)
@@ -571,27 +601,38 @@ fn led_after_a_dispatch_on_the_second_target(
             ..Candidate::default()
         })
         .collect();
-    let mut scratch = Scratch::new();
-    let mut decide = |seed: u64| {
-        let facts = RequestFacts {
-            model: "m",
-            phase: Phase::Prefill,
-            prompt_tokens: tokens,
-            seed,
-            now_micros: 1_000_000,
-            ..RequestFacts::default()
-        };
-        let pool = PoolFacts {
-            pool_size: 2,
-            generation: 1,
-            ..PoolFacts::default()
-        };
-        store.with_snapshot(|world| {
-            let engine = world.spec().engine();
-            engine.decide(&facts, &pool, &view, &Constraints::default(), &mut scratch)
-        })
+    let facts = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        prompt_tokens: tokens,
+        seed,
+        now_micros,
+        ..RequestFacts::default()
     };
-    let decision = decide(1);
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    store.with_snapshot(|world| {
+        let engine = world.spec().engine();
+        engine.decide(&facts, &pool, &view, &Constraints::default(), &mut scratch)
+    })
+}
+
+/// The worker the bucket stage leads a request of `tokens` with, beside
+/// the two workers of its view as a first pick ordered them, after a
+/// lease of that size was issued on that pick's first target and its
+/// gateway dispatched on the pick's second: the other worker, or
+/// `another_rank` of the first target's own.
+fn led_after_a_dispatch_on_the_second_target(
+    tokens: u32,
+    another_rank: bool,
+) -> (WorkerId, [WorkerId; 2]) {
+    let store = under_bucket();
+    let t0 = Instant::now();
+    let decision = decided(&store, tokens, 1, 1_000_000);
     let pick = decision.pick().expect("a pick");
     let [owner, other] = [0, 1].map(|at| pick.targets.as_slice()[at].id);
     assert_ne!(owner, other);
@@ -629,7 +670,7 @@ fn led_after_a_dispatch_on_the_second_target(
     let mut second_target = a_dispatched(1);
     second_target.target_index = 1;
     dispatched(&store, &open(&store, A), &second_target, t0).expect("the frame reads");
-    let next = decide(2);
+    let next = decided(&store, tokens, 2, 1_000_000);
     let led = next.pick().expect("a pick").targets.as_slice()[0].id;
     (led, [owner, other])
 }
@@ -1324,6 +1365,10 @@ impl Lifecycle for Bursts {
     fn on_dispatched(&self, lease: &Lease, _: &Target, _: Side, _: u32) {
         assert_eq!(lease.id.0, 0, "the stage's call panics");
     }
+
+    fn hears(&self) -> EventSet {
+        EventSet::of([EventKind::Dispatched])
+    }
 }
 
 impl Picker for Bursts {
@@ -1390,8 +1435,8 @@ fn a_stage_that_panics_at_a_dispatch_leaves_the_send_counted_and_the_pin_moved()
 /// A dispatch that comes late enters no rank of a worker that left: a
 /// count asks the worker objects the store's word holds whether the
 /// rank is listed, and the removal took the worker's object out
-/// before the store was told. The lease reads dispatched all the
-/// same, and a worker whose object stands is counted.
+/// behind the store's yes. The lease reads dispatched all the same,
+/// and a worker whose object stands is counted.
 #[test]
 fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
     let store = Arc::new(MemoryStore::new());
@@ -1417,7 +1462,7 @@ fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
     let count = counting(&store, 1);
     issued_on(&store, 1, 1, left, t0);
     issued_on(&store, 2, 1, stays, t0);
-    let row = WorkersStore::get(&*store, left).expect("the row");
+    let row = objects.read_row(left).expect("the row");
     let removed = objects.remove(&store, left, row.revision);
     assert!(removed.is_some(), "the row leaves");
     let hand = Hand::new(A);
@@ -1434,7 +1479,10 @@ fn a_late_dispatch_enters_no_rank_of_a_worker_that_left() {
 /// A pair's dispatch is counted as a single's is: on the side's own
 /// worker, by the generation that stands, whichever issued the lease,
 /// and at no rank of a worker that left. The standing generation states
-/// another limit, so its count is built new.
+/// another limit, so its count is built new. The decodes counted here
+/// stood chosen, so each one's dispatch is its issue. A decode issued with
+/// its prefill was counted where that issue was told: its dispatch frame
+/// enters no count.
 #[test]
 fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stands() {
     let store = Arc::new(MemoryStore::new());
@@ -1452,48 +1500,73 @@ fn a_pairs_dispatch_is_counted_by_the_standing_generation_where_its_worker_stand
         )
     });
     let first = counting(&store, 1);
-    // Two pairs of the first generation, each on a decode of its own.
+    // Two pairs of the first generation whose decodes stand chosen, each
+    // on a decode of its own, and a third whose decode was issued with its
+    // prefill.
     for (id, decode) in [(1, stays), (2, left)] {
-        issued_pair(&store, (id, 1), (prefill, decode), LeaseState::ISSUED, t0);
+        issued_pair(&store, (id, 1), (prefill, decode), LeaseState::Chosen, t0);
     }
+    issued_pair(&store, (3, 1), (prefill, stays), LeaseState::ISSUED, t0);
     let standing = counting_under(&store, 2, Some(60_000));
     assert!(!Arc::ptr_eq(&first, &standing), "a count built new");
-    let row = WorkersStore::get(&*store, left).expect("the row");
+    let row = objects.read_row(left).expect("the row");
     let removed = objects.remove(&store, left, row.revision);
     assert!(removed.is_some(), "the row leaves");
     let hand = Hand::new(A);
-    for id in [1, 2] {
+    for id in [1, 2, 3] {
         let frame = proto::Dispatched {
             side: proto::Side::Decode.into(),
             ..a_dispatched(id)
         };
         dispatched(&store, &hand, &frame, t0).expect("the frame reads");
     }
-    assert_eq!(sends(&standing, stays), 1);
+    assert_eq!(sends(&standing, stays), 1, "the chosen decode's alone");
     assert_eq!(sends(&standing, left), 0);
     assert_eq!(sends(&standing, prefill), 0, "no prefill was sent");
     assert_eq!(sends(&first, stays), 0, "the generation that left");
 }
 
-/// A dispatch on a worker whose object stands is counted while the
-/// store's world lists the worker not yet: a registration's object
-/// stands from its write, and the world lists the worker at the build
-/// its publication window ends with. The decision that sent the
-/// request read the worker objects, and so does its count.
+/// A pair that its prefill's late dispatch files again stands issued once
+/// more, each side that waited. The counts of sends take its decode at
+/// that issue, as at its first, and the decode's own dispatch frame then
+/// enters none. The prefill is counted at its dispatch, as ever.
 #[test]
-fn a_dispatch_inside_a_registrations_window_is_counted() {
-    let store = Arc::new(MemoryStore::with_publish_window(Duration::from_secs(3600)));
+fn a_pair_filed_again_counts_its_decode_at_the_issue_told_again() {
+    let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     tells(&store, &objects);
     let t0 = Instant::now();
+    let [prefill, decode] = ["p", "a"].map(|key| {
+        ready(
+            &store,
+            &objects,
+            key,
+            COUNTED,
+            Role::Single,
+            WireModes::HTTP,
+        )
+    });
     let count = counting(&store, 1);
-    let written = objects.upsert(&store, stated("late"), Registrant::Control);
-    let joined = written.expect("the store takes the write").id();
-    issued_on(&store, 1, 1, joined, t0);
-    let listed = store.deciding(|world| world.booked_of(joined).is_some());
-    assert!(!listed, "the world lists the worker inside its window");
-    dispatched(&store, &Hand::new(A), &a_dispatched(1), t0).expect("the frame reads");
-    assert_eq!(sends(&count, joined), 1);
+    issued_pair(&store, (1, 1), (prefill, decode), LeaseState::ISSUED, t0);
+    // The sweep one second behind the pair's dispatch deadline takes it
+    // whole, and its file remembers it.
+    let end = t0 + Duration::from_secs(6);
+    MemoryStore::expire(&store, end);
+    let late = end + Duration::from_secs(30);
+    let hand = Hand::new(A);
+    let said = |side: proto::Side| proto::Dispatched {
+        side: side.into(),
+        ..a_dispatched(1)
+    };
+    dispatched(&store, &hand, &said(proto::Side::Prefill), late).expect("the frame reads");
+    assert_eq!(sends(&count, prefill), 1, "the prefill's own dispatch");
+    assert_eq!(sends(&count, decode), 1, "the decode's issue told again");
+    dispatched(&store, &hand, &said(proto::Side::Decode), late).expect("the frame reads");
+    assert_eq!(
+        sends(&count, decode),
+        1,
+        "the decode's dispatch enters none"
+    );
 }
 
 /// An apply hands the standing generation's sends to the generation it
@@ -1523,4 +1596,46 @@ fn an_apply_hands_the_standing_sends_to_the_generation_it_takes() {
     assert_eq!(sends(&refused, served), 0, "a refused generation");
     let next = counting(&store, 2);
     assert_eq!(sends(&next, served), 1);
+}
+
+/// Every completion a host can say of a request it placed itself reads
+/// whole at this door, as the host's link writes it: under an id of the
+/// host's own, for each side a placement ends, each class, and a status at
+/// either end of its range. They go under one id, as a pair's two sides
+/// do: a second completion under it reads as the first. None is refused,
+/// so no such frame ends its session by its form, and none finds a lease.
+#[cfg(feature = "follower")]
+#[test]
+fn a_hosts_word_of_a_request_it_placed_itself_reads_whole() {
+    use crate::{service::client::wire, tracking::lease::Said};
+
+    let store = MemoryStore::new();
+    let hand = open(&store, A);
+    let own = LeaseId((1 << 63) | 7);
+    let classes = [
+        TransportClass::Ok,
+        TransportClass::ClientError,
+        TransportClass::ServerError,
+        TransportClass::ConnectFailed,
+        TransportClass::Timeout,
+        TransportClass::Cancelled,
+    ];
+    for class in classes {
+        for side in [Side::Single, Side::Prefill, Side::Decode] {
+            for status in [0, 200, 503, u16::MAX] {
+                let outcome = Outcome {
+                    side,
+                    served: WorkerId(3),
+                    ..Outcome::reported(status, class)
+                };
+                let said = wire::frame(own, side, Said::Completed(outcome));
+                let proto::gateway_frame::Frame::Completed(frame) = said else {
+                    panic!("a completion");
+                };
+                let read = completed(&store, &hand, &frame);
+                assert!(read.is_ok(), "{class:?} {side:?} {status}: {read:?}");
+            }
+        }
+    }
+    assert_eq!(state(&store, A, own.0), None, "no lease is found");
 }

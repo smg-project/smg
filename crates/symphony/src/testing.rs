@@ -574,8 +574,8 @@ pub(crate) fn a_call_terminal_ends_an_invoke_whose_arguments_are_json(
 /// thought closed, where the engine does not say or starts at the first token, the calls at once,
 /// as before, and on every start where the prompt wrote `after` itself after the close it wrote
 /// (thinking switched off); with the thought open, the thought closed by its marker (at the first
-/// token) or the free text that may hold the close (where the engine does not say) comes first,
-/// then `after`, then the calls.
+/// token) or the free text that cannot hold the close and then the close, written or not (where
+/// the engine does not say), comes first, then `after`, then the calls.
 pub(crate) fn a_forced_tag_begins_with_the_templates_text(
     format: &Format,
     tools: &[Tool],
@@ -607,14 +607,12 @@ pub(crate) fn a_forced_tag_begins_with_the_templates_text(
         // With the thought closed, where the engine does not say: the calls at once.
         let calls = tag(false, GrammarStart::Unknown);
         let calls = &calls["format"];
-        assert_eq!(calls["type"], "triggered_tags", "{choice}: {calls}");
-        assert_eq!(calls["at_least_one"], true, "{choice}: {calls}");
+        let tags = call_tags(format, one_call, calls);
         assert_eq!(
             calls["stop_after_first"],
             if one_call { value!(true) } else { Value::Null },
             "{choice}: {calls}"
         );
-        let tags = calls["tags"].as_array().expect("tags");
         assert!(!tags.is_empty(), "{choice}: {calls}");
         for tag in tags {
             let begin = tag["begin"].as_str().expect("a begin");
@@ -667,17 +665,29 @@ pub(crate) fn a_forced_tag_begins_with_the_templates_text(
         assert_eq!(elements[0]["end"], close, "{choice}: {first}");
         assert_eq!(elements[1], text, "{choice}: {first}");
         assert_eq!(elements[2], *calls, "{choice}: {first}");
-        // The thought open, where the engine does not say: free text that may hold the close,
-        // `after`, the calls.
+        // The thought open, where the engine does not say: free text that cannot write the
+        // close, the close once or not at all, `after`, the calls.
         let unknown = tag(true, GrammarStart::Unknown);
         let elements = unknown["format"]["elements"]
             .as_array()
             .unwrap_or_else(|| panic!("{choice}: {unknown}"));
         assert_eq!(unknown["format"]["type"], "sequence", "{choice}: {unknown}");
-        assert_eq!(elements.len(), 3, "{choice}: {unknown}");
+        assert_eq!(elements.len(), 4, "{choice}: {unknown}");
         assert_eq!(elements[0]["type"], "any_text", "{choice}: {unknown}");
-        assert_eq!(elements[1], text, "{choice}: {unknown}");
-        assert_eq!(elements[2], *calls, "{choice}: {unknown}");
+        assert_eq!(
+            elements[0]["excludes"]
+                .as_array()
+                .and_then(|excludes| excludes.last()),
+            Some(&value!(close)),
+            "{choice}: {unknown}"
+        );
+        assert_eq!(
+            elements[1],
+            value!({"type": "optional", "content": {"type": "const_string", "value": close}}),
+            "{choice}: {unknown}"
+        );
+        assert_eq!(elements[2], text, "{choice}: {unknown}");
+        assert_eq!(elements[3], *calls, "{choice}: {unknown}");
     }
 }
 
@@ -726,11 +736,7 @@ pub(crate) fn a_forced_tag_after_a_prompt_that_wrote_the_templates_text(
             .unwrap_or_else(|| panic!("{name}: no tag"))
             .payload();
         let calls = &tag["format"];
-        assert_eq!(
-            calls["type"], "triggered_tags",
-            "{name}: {start:?}: {calls}"
-        );
-        for tag in calls["tags"].as_array().expect("tags") {
+        for tag in call_tags(format, false, calls) {
             let begin = tag["begin"].as_str().expect("a begin");
             assert!(
                 begin.starts_with(marker),
@@ -738,6 +744,24 @@ pub(crate) fn a_forced_tag_after_a_prompt_that_wrote_the_templates_text(
             );
         }
     }
+}
+
+/// The tags of a forced tag's calls on `format`: where the table says what it writes between
+/// calls and more than one call may come, the calls repeat with that text allowed after each;
+/// triggered tags otherwise.
+fn call_tags<'a>(format: &Format, one_call: bool, calls: &'a Value) -> &'a [Value] {
+    let says = format
+        .layout()
+        .is_some_and(|layout| layout.between_calls.is_some());
+    let tags = if says && !one_call {
+        assert_eq!(calls["type"], "plus", "{calls}");
+        &calls["content"]["elements"][0]["elements"]
+    } else {
+        assert_eq!(calls["type"], "triggered_tags", "{calls}");
+        assert_eq!(calls["at_least_one"], true, "{calls}");
+        &calls["tags"]
+    };
+    tags.as_array().expect("tags")
 }
 
 /// A function tool named `name` with `parameters` as its schema.

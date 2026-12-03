@@ -4,6 +4,10 @@ mod exif_orientation;
 mod hop_budget;
 mod ico_png_entry;
 mod max_long_side_pixel;
+mod named_containers;
+mod opaque_composite;
+mod plain_bmp;
+mod pooled_general;
 mod pooled_png;
 mod seek_decode;
 mod sixteen_bit_colour;
@@ -335,11 +339,14 @@ const TINY_PNG: &[u8] = &[
 #[test]
 fn a_base64_source_decodes_as_its_data_url() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let connector = connector_with_local_root(None);
     let data = STANDARD.encode(TINY_PNG);
     let data_url = format!("data:image/png;base64,{data}");
-    let from_data_url = MediaConnector::fetch_data_url(&data_url, ImageFetchConfig::default())
+    let from_data_url = connector
+        .fetch_data_url(&data_url, ImageFetchConfig::default())
         .expect("the data url decodes");
-    let from_base64 = MediaConnector::fetch_base64(&data, ImageFetchConfig::default())
+    let from_base64 = connector
+        .fetch_base64(&data, ImageFetchConfig::default())
         .expect("the base64 text decodes");
     assert_eq!(from_base64.raw_bytes, from_data_url.raw_bytes);
     assert_eq!(from_base64.hash, from_data_url.hash);
@@ -353,23 +360,25 @@ fn a_base64_source_decodes_as_its_data_url() {
 #[test]
 fn a_data_url_with_parameters_before_the_marker_decodes_the_same() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let connector = connector_with_local_root(None);
     let data = STANDARD.encode(TINY_PNG);
-    let plain = MediaConnector::fetch_data_url(
-        &format!("data:image/png;base64,{data}"),
-        ImageFetchConfig::default(),
-    )
-    .expect("the plain header decodes");
+    let plain = connector
+        .fetch_data_url(
+            &format!("data:image/png;base64,{data}"),
+            ImageFetchConfig::default(),
+        )
+        .expect("the plain header decodes");
     for header in [
         "data:image/png;charset=x;base64,",
         "data:image/png;charset=x;name=a.png;base64,",
     ] {
-        let frame =
-            MediaConnector::fetch_data_url(&format!("{header}{data}"), ImageFetchConfig::default())
-                .expect(header);
+        let frame = connector
+            .fetch_data_url(&format!("{header}{data}"), ImageFetchConfig::default())
+            .expect(header);
         assert_eq!(frame.raw_bytes, plain.raw_bytes, "{header}");
         assert_eq!(frame.hash, plain.hash, "{header}");
     }
-    let Err(error) = MediaConnector::fetch_data_url(
+    let Err(error) = connector.fetch_data_url(
         &format!("data:image/png;base64;charset=x,{data}"),
         ImageFetchConfig::default(),
     ) else {
@@ -378,6 +387,44 @@ fn a_data_url_with_parameters_before_the_marker_decodes_the_same() {
     assert_eq!(
         error.to_string(),
         "data URL parse error: only base64 encoded data URLs are supported"
+    );
+}
+
+#[tokio::test]
+async fn image_reserves_base64_capacity_and_full_source_pixels() {
+    use std::sync::{Arc, Mutex};
+
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(200, 100)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let encoded = STANDARD.encode(png.get_ref());
+    let charges = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&charges);
+    let connector = connector_with_local_root(None).with_byte_reservation(move |bytes| {
+        recorded.lock().unwrap().push(bytes);
+        Ok(())
+    });
+    let frame = connector
+        .fetch_image(
+            MediaSource::DataUrl(format!("data:image/png;base64,{encoded}").into()),
+            ImageFetchConfig {
+                max_long_side_pixel: Some(56),
+                ..ImageFetchConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(frame.size(), crate::ImageSize::new(56, 28));
+    assert_eq!(
+        *charges.lock().unwrap(),
+        [
+            encoded.len().div_ceil(4) * 3,
+            3 * (200 * 100 + 56 * 28) + 200 * 12
+        ]
     );
 }
 
@@ -448,6 +495,7 @@ fn ffprobe_metadata_prefers_short_video_stream_over_long_container() {
         sample_fps: 2.0,
         max_long_side_pixel: None,
         sampling: FrameSampling::Even,
+        loader_fps: None,
     };
     let metadata = VideoMetadata {
         width: info.width.expect("video width"),
@@ -606,6 +654,75 @@ async fn a_sized_command_output_is_read_into_one_reservation() {
     assert_eq!(output.stdout.capacity(), bytes);
 }
 
+fn limited_video_budget(bytes: usize) -> super::VideoByteBudget {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    let remaining = AtomicUsize::new(bytes);
+    super::VideoByteBudget {
+        reserve: Arc::new(move |bytes| {
+            remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(bytes)
+                })
+                .map(|_| ())
+                .map_err(|_| "request budget exhausted".to_string())
+        }),
+        usage: Mutex::default(),
+    }
+}
+
+#[tokio::test]
+async fn managed_stdout_admits_both_buffers_before_growing() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+
+    const PLANNED: usize = 64;
+    const TARGET: usize = 128;
+    let payload = [42; PLANNED + 1];
+    for limit in [TARGET, PLANNED + TARGET] {
+        let charged = AtomicUsize::new(0);
+        let budget = super::VideoByteBudget {
+            reserve: Arc::new(move |bytes| {
+                charged
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                        let total = used + bytes;
+                        (total <= limit).then_some(total)
+                    })
+                    .map(|_| ())
+                    .map_err(|_| "request budget exhausted".to_string())
+            }),
+            usage: Mutex::default(),
+        };
+        budget.admit(PLANNED, 0).unwrap();
+        let mut stdout = Vec::with_capacity(PLANNED);
+        let result = super::read_managed_video_stdout(
+            &mut &payload[..],
+            &mut stdout,
+            TARGET,
+            (&budget, None),
+        )
+        .await;
+        if limit == TARGET {
+            assert!(matches!(
+                result,
+                Err(MediaConnectorError::InputBudgetExhausted(_))
+            ));
+            assert_eq!(stdout.capacity(), PLANNED);
+            assert_eq!(stdout, payload[..PLANNED]);
+        } else {
+            result.unwrap();
+            assert_eq!(stdout.capacity(), TARGET);
+            assert_eq!(stdout, payload);
+            assert_eq!(budget.usage.lock().unwrap().peak, PLANNED + TARGET);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_refused_output_reservation_ends_the_decode() {
     // A decoder that is not there: a spawn tried first would answer for it.
@@ -727,6 +844,7 @@ fn effective_sample_fps_tracks_min_and_max_frame_clamps() {
         sample_fps: 2.0,
         max_long_side_pixel: None,
         sampling: FrameSampling::Even,
+        loader_fps: None,
     };
 
     assert_eq!(effective_sample_fps(Some(1.0), cfg), 4.0);
@@ -806,23 +924,28 @@ async fn raw_inline_fetch_enforces_limit_for_each_media_type() {
 #[test]
 fn enforces_base64_payload_limit_before_and_after_decode() {
     for media in ["image", "video", "audio"] {
-        assert_eq!(decode_base64_with_limit("AAAA", 3, media).unwrap().len(), 3);
+        assert_eq!(
+            decode_base64_with_limit("AAAA", 3, media, None)
+                .unwrap()
+                .len(),
+            3
+        );
         assert!(matches!(
-            decode_base64_with_limit("AAAA", 2, media),
+            decode_base64_with_limit("AAAA", 2, media, None),
             Err(MediaConnectorError::PayloadTooLarge { media: actual, limit: 2 })
                 if actual == media
         ));
     }
 
     assert!(matches!(
-        decode_base64_with_limit("AAAAAAAAAAAAAAAA", 8, "audio"),
+        decode_base64_with_limit("AAAAAAAAAAAAAAAA", 8, "audio", None),
         Err(MediaConnectorError::PayloadTooLarge {
             media: "audio",
             limit: 8
         })
     ));
     assert!(matches!(
-        decode_base64_with_limit("AAAAAAAAAAAA", 8, "audio"),
+        decode_base64_with_limit("AAAAAAAAAAAA", 8, "audio", None),
         Err(MediaConnectorError::PayloadTooLarge {
             media: "audio",
             limit: 8
@@ -856,7 +979,7 @@ async fn collects_http_body_with_content_and_streaming_limits() -> Result<(), Me
         Bytes::from_static(b"12345"),
     )));
     assert!(matches!(
-        collect_http_body_with_limit(known_oversized, 4, "image").await,
+        collect_http_body_with_limit(known_oversized, 4, "image", None).await,
         Err(MediaConnectorError::PayloadTooLarge {
             media: "image",
             limit: 4
@@ -871,7 +994,7 @@ async fn collects_http_body_with_content_and_streaming_limits() -> Result<(), Me
         reqwest::Body::wrap_stream(oversized_stream),
     ));
     assert!(matches!(
-        collect_http_body_with_limit(unknown_oversized, 4, "video").await,
+        collect_http_body_with_limit(unknown_oversized, 4, "video", None).await,
         Err(MediaConnectorError::PayloadTooLarge {
             media: "video",
             limit: 4
@@ -885,9 +1008,117 @@ async fn collects_http_body_with_content_and_streaming_limits() -> Result<(), Me
     let within_limit = reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
         within_limit_stream,
     )));
-    let body = collect_http_body_with_limit(within_limit, 4, "audio").await?;
+    let body = collect_http_body_with_limit(within_limit, 4, "audio", None).await?;
     assert_eq!(body, Bytes::from_static(b"1234"));
     Ok(())
+}
+
+#[tokio::test]
+async fn http_body_reserves_each_growth_peak() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // The 16-byte body fits the length cap. The final growth may hold the
+    // old 8-byte allocation alongside the new 16-byte one.
+    for budget in [23, 24] {
+        let charged = AtomicUsize::new(0);
+        let reserve = |additional| {
+            charged
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    let total = used + additional;
+                    (total <= budget).then_some(total)
+                })
+                .map(|_| ())
+                .map_err(|_| "request budget exhausted".to_string())
+        };
+        let chunks = stream::iter([
+            Ok::<_, std::io::Error>(Bytes::from_static(b"12")),
+            Ok(Bytes::from_static(b"34")),
+            Ok(Bytes::from_static(b"5678")),
+            Ok(Bytes::from_static(b"abcdefgh")),
+        ]);
+        let response =
+            reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(chunks)));
+        let fetched = collect_http_body_with_limit(response, 16, "image", Some(&reserve)).await;
+        if budget == 23 {
+            assert!(matches!(
+                fetched,
+                Err(MediaConnectorError::InputBudgetExhausted(message))
+                    if message == "request budget exhausted"
+            ));
+            assert_eq!(charged.load(Ordering::Relaxed), 12);
+        } else {
+            assert_eq!(
+                fetched.expect("the growth peak fits"),
+                Bytes::from_static(b"12345678abcdefgh"),
+            );
+            assert_eq!(charged.load(Ordering::Relaxed), 24);
+        }
+    }
+}
+
+#[tokio::test]
+async fn short_video_reserves_from_its_plan() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    if !video_tools_available() {
+        return;
+    }
+    let bytes = Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/videos/testsrc_128x96_8fps_1s.mp4"
+    ));
+    let source = super::VideoSource::InlineBytes;
+    let config = VideoFetchConfig {
+        min_frames: 2,
+        max_frames: 2,
+        ..VideoFetchConfig::default()
+    };
+    let connector = connector_with_local_root(None);
+    let mut charges = Vec::new();
+    for (cap, dimensions) in [
+        (None, (128, 96)),
+        (Some(140), (128, 96)),
+        (Some(56), (56, 42)),
+    ] {
+        let charged = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&charged);
+        let connector = connector.with_byte_reservation(move |additional| {
+            counter
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    let total = used + additional;
+                    (total <= 256 * 1024).then_some(total)
+                })
+                .map(|_| ())
+                .map_err(|_| "request budget exhausted".to_string())
+        });
+        let clip = connector
+            .decode_video(
+                bytes.clone(),
+                VideoFetchConfig {
+                    max_long_side_pixel: cap,
+                    ..config
+                },
+                source.clone(),
+            )
+            .await
+            .expect("the short clip fits within 256 KiB");
+        let video = clip.rgb_video().expect("packed RGB from the decoder");
+        assert_eq!(video.frames.len(), 2);
+        assert_eq!((video.frames[0].width, video.frames[0].height), dimensions);
+        charges.push(charged.load(Ordering::Relaxed));
+    }
+    assert!(charges[0] >= 2 * 128 * 96 * 3, "{charges:?}");
+    assert_eq!(charges[0], charges[1], "{charges:?}");
+    assert!(charges[2] > charges[0], "{charges:?}");
+
+    let refused = connector.with_byte_reservation(|_| Err("request budget exhausted".into()));
+    assert!(matches!(
+        refused.decode_video(bytes, config, source).await,
+        Err(MediaConnectorError::InputBudgetExhausted(message))
+            if message == "request budget exhausted"
+    ));
 }
 
 #[test]
@@ -898,6 +1129,7 @@ fn sampled_frame_indices_preserve_min_frames_for_short_clips() {
         sample_fps: 2.0,
         max_long_side_pixel: None,
         sampling: FrameSampling::Even,
+        loader_fps: None,
     };
     let indices = super::sampled_frame_indices(1, 30.0, cfg);
     assert_eq!(indices, vec![0, 0, 0, 0]);
@@ -986,11 +1218,28 @@ fn even_rounded_sampling_picks_the_reference_processors_frames() {
     // A clip shorter than the minimum gives each of its frames once.
     assert_eq!(super::sampled_frame_indices(1, 30.0, cfg), vec![0]);
     assert_eq!(super::sampled_frame_indices(3, 10.0, cfg), vec![0, 1, 2]);
-    // An unknown rate takes the maximum, bounded by the clip.
-    assert_eq!(
-        super::sampled_frame_indices(5, 0.0, cfg),
-        vec![0, 1, 2, 3, 4]
-    );
+}
+
+/// A rate that is unknown is read as 24 frames a second, as the family's
+/// loader reads a container that states none: `trunc(frames / 24 x rate)`
+/// frames, not the maximum.
+#[test]
+fn even_rounded_sampling_reads_an_unknown_rate_as_24_frames_a_second() {
+    let cfg = VideoFetchConfig {
+        sampling: FrameSampling::EvenRounded,
+        ..VideoFetchConfig::default()
+    };
+    let at_24 = super::sampled_frame_indices(240, 24.0, cfg);
+    assert_eq!(at_24.len(), 20);
+    for unknown in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            super::sampled_frame_indices(240, unknown, cfg),
+            at_24,
+            "{unknown}"
+        );
+    }
+    // Five frames are less than a second at 24: the minimum of four stands.
+    assert_eq!(super::sampled_frame_indices(5, 0.0, cfg), vec![0, 1, 3, 4]);
 }
 
 /// The frames the Qwen2-VL line's own video loader picks at its 2 fps rate,
@@ -1162,7 +1411,7 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     let budget = super::video_max_decoded_bytes();
     for (total_frames, fps) in [(1usize << 31, 30.0), (1_000, 1.0)] {
         let refused =
-            super::ensure_interval_picks_fit(total_frames, fps, full_hd, interval, budget);
+            super::ensure_video_picks_fit(total_frames, fps, full_hd, interval, budget, None);
         assert!(
             matches!(
                 refused,
@@ -1178,27 +1427,78 @@ fn an_interval_claim_past_the_decoded_bytes_budget_is_refused_before_its_picks()
     // The smallest frames and an unsized probe are bounded through the picks'
     // records alone: the claim is refused, a clip within the budget passes.
     for frame_size in [3, 0] {
-        let refused = super::ensure_interval_picks_fit(1 << 31, 30.0, frame_size, interval, budget);
+        let refused =
+            super::ensure_video_picks_fit(1 << 31, 30.0, frame_size, interval, budget, None);
         assert!(
             matches!(refused, Err(MediaConnectorError::DecodedTooLarge { .. })),
             "frame size {frame_size}: {refused:?}"
         );
-        assert!(super::ensure_interval_picks_fit(1_000, 1.0, frame_size, interval, budget).is_ok());
+        assert!(
+            super::ensure_video_picks_fit(1_000, 1.0, frame_size, interval, budget, None).is_ok()
+        );
     }
-    assert!(super::ensure_interval_picks_fit(150, 30.0, full_hd, interval, budget).is_ok());
+    assert!(super::ensure_video_picks_fit(150, 30.0, full_hd, interval, budget, None).is_ok());
     let even = VideoFetchConfig::default();
-    assert!(super::ensure_interval_picks_fit(1 << 31, 30.0, full_hd, even, budget).is_ok());
-    assert!(super::ensure_interval_picks_fit(1 << 31, f64::NAN, full_hd, interval, budget).is_ok());
+    assert!(super::ensure_video_picks_fit(1 << 31, 30.0, full_hd, even, budget, None).is_ok());
+    assert!(
+        super::ensure_video_picks_fit(1 << 31, f64::NAN, full_hd, interval, budget, None).is_ok()
+    );
     // The boundary, pinned with a small budget and no allocation: at 1 fps
     // every frame is a pick, so the count is the frame count; the records
     // alone price an unsized pick at 128 bytes, a one-pixel pick at 131.
     let small = 1usize << 20;
+    let record_bytes = 5 * super::PICK_RECORD_BYTES;
+    let request_budget = limited_video_budget(record_bytes);
+    super::ensure_video_picks_fit(5, 1.0, 3, interval, small, Some(&request_budget)).unwrap();
+    assert!(matches!(
+        super::ensure_video_picks_fit(6, 1.0, 3, interval, small, Some(&request_budget)),
+        Err(MediaConnectorError::InputBudgetExhausted(_))
+    ));
+    assert_eq!(
+        request_budget.usage.lock().unwrap().pick_records,
+        record_bytes
+    );
     for (frame_size, fits, refused) in [(0, 8_192, 8_193), (3, 8_004, 8_005)] {
-        assert!(super::ensure_interval_picks_fit(fits, 1.0, frame_size, interval, small).is_ok());
-        let error = super::ensure_interval_picks_fit(refused, 1.0, frame_size, interval, small);
+        assert!(
+            super::ensure_video_picks_fit(fits, 1.0, frame_size, interval, small, None).is_ok()
+        );
+        let error = super::ensure_video_picks_fit(refused, 1.0, frame_size, interval, small, None);
         assert!(
             matches!(error, Err(MediaConnectorError::DecodedTooLarge { limit, .. }) if limit == small),
             "frame size {frame_size}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn budgeted_video_admits_bounded_pick_records_before_sampling() {
+    let even = VideoFetchConfig {
+        min_frames: 4,
+        max_frames: 4,
+        ..VideoFetchConfig::default()
+    };
+    let up_to = VideoFetchConfig {
+        sampling: FrameSampling::UpTo {
+            max_frames: usize::MAX,
+        },
+        loader_fps: Some(2.0),
+        ..VideoFetchConfig::default()
+    };
+    // Even repeats a single frame to its minimum. The loader's rate bounds
+    // the otherwise unlimited UpTo sampler to four picks for a 2 s clip.
+    let bytes = 4 * super::PICK_RECORD_BYTES;
+    for (total_frames, cfg) in [(1, even), (60, up_to)] {
+        let limited = limited_video_budget(bytes - 1);
+        assert!(matches!(
+            super::ensure_video_picks_fit(total_frames, 30.0, 3, cfg, 4096, Some(&limited)),
+            Err(MediaConnectorError::InputBudgetExhausted(_))
+        ));
+        let budget = limited_video_budget(bytes);
+        super::ensure_video_picks_fit(total_frames, 30.0, 3, cfg, 4096, Some(&budget)).unwrap();
+        assert_eq!(budget.usage.lock().unwrap().pick_records, bytes);
+        assert_eq!(
+            super::sampled_frame_indices(total_frames, 30.0, cfg).len(),
+            4
         );
     }
 }

@@ -397,7 +397,8 @@ def workflow():
 
 def test_the_label_is_read_where_the_change_is_classified(workflow) -> None:
     """The classify step yields to ci:full itself, with the lanes step's expression, so the job
-    output, the summary line and the lanes agree; the benchmark job reads the output."""
+    output, the summary line and the lanes agree. The benchmark job starts in a manual run
+    alone, which is never classed version-only, so its condition does not read the output."""
     jobs, steps = workflow
     classify, lanes = steps["version-only"], steps["lanes"]
     assert classify["env"]["FORCE_FULL"] == lanes["env"]["FORCE_FULL"]
@@ -406,7 +407,7 @@ def test_the_label_is_read_where_the_change_is_classified(workflow) -> None:
     assert jobs["detect-changes"]["outputs"]["card-tier-from"] == (
         "${{ steps.version-only.outputs.card-tier-from }}"
     )
-    assert "needs.detect-changes.outputs.card-tier-from == ''" in jobs["benchmarks"]["if"]
+    assert "card-tier-from" not in jobs["benchmarks"]["if"]
     assert jobs["detect-changes"]["permissions"]["actions"] == "read"
 
 

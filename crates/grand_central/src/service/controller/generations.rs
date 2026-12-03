@@ -34,6 +34,16 @@
 //! file is a mount that lags: it is left for its next move, and brings
 //! nothing older back ([`Generations::source_stood`]).
 //!
+//! An audit under a file is entered beside the file and written nowhere
+//! ([`Generations::audit_in_turn`]): the file then states the audit's base,
+//! and not what runs. The door holds its file to that base ([`stood`]): a
+//! replica that follows the audit's generation holds its own file as stood
+//! where it is the base, so its take reads no file and the audit stands
+//! on. The file's next document ends the audit, at the look of the replica
+//! that leads. So does a start of every replica: the audit is on no file.
+//! A replica built with no source takes no audit, whatever it follows: no
+//! file of its own would end one ([`Generations::takes_audits`]).
+//!
 //! Limits. Under a file, a replica that starts remembers nothing. A number
 //! only rises in a process, so a replica that led, and comes back behind a
 //! leader that never got its generations, may run a number its leader's is
@@ -61,7 +71,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use tokio::task::JoinError;
+use tokio::{sync::watch, task::JoinError};
 use tracing::{debug, warn};
 
 use super::{
@@ -75,8 +85,8 @@ pub(crate) use crate::document::operator::{
 use crate::{
     document::{
         operator::{
-            above, over_bound, Checked, DocumentManager, DryRun, EnforceOutcome, EnforceRefused,
-            Entered, FollowerTurn, Held, Line, SerialTurn,
+            above, audit, over_bound, Checked, DocumentManager, DryRun, EnforceOutcome,
+            EnforceRefused, Entered, FollowerTurn, Held, Line, SerialTurn,
         },
         spec::{AppliedSpec, Digest, OverloadSwitch, PolicySpec, SpecError},
     },
@@ -122,12 +132,35 @@ enum Handed {
         digest: Digest,
         /// Its own `generation` line, 0 where it states none. A digest
         /// reads no line: a document that states a number stood only
-        /// where a generation of that number carried its digest.
+        /// where a generation of that number carried its digest, or
+        /// where an audit of a higher number ran beside it ([`stood`]).
         line: u64,
     },
     /// The file held no document that could stand: one a look could not
     /// read or parse, or one the validator's pass refused.
     Undigested,
+}
+
+/// Whether a handed document, by its digest and its own line, stood under
+/// the generation that stands, by its number and its digest. The hand's
+/// one rule, read where a file is shown and where a generation enters
+/// ([`Generations::shown`], [`Generations::stands`]).
+///
+/// It is that generation's document where the digests are one and its line
+/// is none or that number. Under an audit's generation it stood too where
+/// it is the audit's base, `base`, and its line is none or a number under
+/// the audit's: the audit runs beside it, under a number no file states.
+/// A base that states a higher number is the newer word and has not stood:
+/// a take applies it, and the audit ends. One that states the audit's own
+/// number is no document at a look, whose pass refuses it as changed under
+/// its line, and fits neither rule here.
+fn stood(
+    (handed, line): (Digest, u64),
+    (generation, standing): (u64, Digest),
+    base: Option<audit::Base>,
+) -> bool {
+    (handed == standing && (line == 0 || line == generation))
+        || base.is_some_and(|base| base.is(handed) && line < generation)
 }
 
 /// The length of a digest's text: `sha256:` and 64 hex digits. No digest is
@@ -164,6 +197,10 @@ pub(crate) enum Unanswered {
     Waiting,
     /// A write call's thread did not end.
     Unwritten(JoinError),
+    /// The replica's lead ended under an audit that is entered beside a
+    /// file, or the replica leads under another term by then: nothing was
+    /// entered ([`Generations::audit_in_turn`]).
+    Unled,
     /// A generation on file was not read from its file.
     Unread {
         /// The generation.
@@ -192,8 +229,8 @@ pub(crate) struct Generations {
     /// first lead applies it or refuses it, or a followed generation
     /// stands ([`Generations::defer`], [`Generations::deferred_now`]).
     deferred: Mutex<Option<(Vec<u8>, Format)>>,
-    /// A file is this door's source: a start passed its document
-    /// ([`Generations::defer`]). Never unset.
+    /// A file is this door's source: it handed a document that passed, at
+    /// a start or at a look ([`Generations::sourced`]). Never unset.
     file_sourced: AtomicBool,
     /// The fence of a replica under a shared lease, handed where the door
     /// is built ([`Generations::stating`]): the source's entry is admitted
@@ -216,6 +253,14 @@ pub(crate) struct Generations {
     /// again at a retry is refused from here: no second pass and no second
     /// warning.
     unfollowed: Mutex<Option<Unfollowable>>,
+    /// The number of the generation whose document the door told last:
+    /// the wake of a gateway's session, which pushes the document that
+    /// took force ([`Generations::entries`]). The door's hook tells it
+    /// behind each entry ([`Generations::stating`]), and a source's apply
+    /// tells it where the door comes to hold the bytes of a generation the
+    /// store runs already ([`tell_sessions`]). A door built with no hook
+    /// tells none behind an entry.
+    entered: watch::Sender<u64>,
 }
 
 impl Deref for Generations {
@@ -240,10 +285,10 @@ macro_rules! one_word {
     };
 }
 
-/// A controller's pass of a document: the stock pass, then one word of the
-/// overload switch. A controller builds its workers with one default set
-/// of overload thresholds, so the bindings of its document say the switch
-/// once. A document whose bindings differ is refused by the path of the
+/// A controller's pass of a document: the stock pass, then one word of
+/// the overload switch. A controller builds its workers with one default
+/// set of overload thresholds, so the bindings of its document say the
+/// switch once. A document whose bindings differ is refused by the path of the
 /// first binding that differs from the first, with its value
 /// ([`OverloadSwitch::differs`]), as a gateway refuses it at its start.
 /// Every pass of the door runs this: a source's hand, a dry run, a
@@ -291,6 +336,23 @@ fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entere
     })
 }
 
+/// Tells the sessions that wait on the door's document the number of the
+/// generation whose bytes the door holds now, where it is not the number
+/// told last: a session wakes once a generation, whichever word comes
+/// first. The door's hook says it behind an entry. A source's apply says
+/// it under the lock of the bytes held: where an entry keeps them, and
+/// where a document the store runs already is shown to a door that held
+/// none of it. That replica's store took the generation by another road
+/// than its door, so a session it welcomed since was pushed nothing, and
+/// is pushed now.
+fn tell_sessions(entered: &watch::Sender<u64>, generation: u64) {
+    entered.send_if_modified(|told| {
+        let news = *told != generation;
+        *told = generation;
+        news
+    });
+}
+
 impl Generations {
     /// The door of a replica that keeps worker objects. Its pass refuses a
     /// document whose bindings differ on the overload switch
@@ -317,6 +379,10 @@ impl Generations {
     /// handed here and nowhere later: a door never changes the lease it
     /// stands under, and its file's start asks the door which start it is
     /// ([`Generations::start_with`]).
+    ///
+    /// The same hook tells each generation's number to the sessions that
+    /// wait on it ([`Generations::entries`]), ahead of the rows' word: a
+    /// panic there leaves the sessions told.
     pub(crate) fn stating(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
@@ -324,8 +390,20 @@ impl Generations {
         fence: Option<Arc<Fence>>,
     ) -> Self {
         let door = DocumentManager::validating(store, catalog, Vec::new(), one_switch);
-        let entered = states_on(holder, fence.clone());
-        Self::over(door.telling(entered), fence)
+        let states = states_on(holder, fence.clone());
+        let entered = watch::Sender::new(0);
+        let told = entered.clone();
+        let hook: Entered = Box::new(move |store: &MemoryStore| {
+            tell_sessions(
+                &told,
+                store.with_snapshot(|world| world.spec().generation()),
+            );
+            states(store);
+        });
+        Self {
+            entered,
+            ..Self::over(door.telling(hook), fence)
+        }
     }
 
     fn over(door: DocumentManager, fence: Option<Arc<Fence>>) -> Self {
@@ -339,7 +417,19 @@ impl Generations {
             takes: AtomicU64::new(0),
             handed: Mutex::new(Handed::Stood),
             unfollowed: Mutex::new(None),
+            entered: watch::Sender::new(0),
         }
+    }
+
+    /// The generations that enter after this call, for a gateway's session:
+    /// the receiver changes behind each one, once its document is held
+    /// ([`DocumentManager::document`]). It changes too where the door comes
+    /// to hold the document of a generation the store ran already. A
+    /// session takes the receiver ahead of its read of the standing
+    /// document, so a generation that enters between the two is shown by
+    /// the read or told by the wake.
+    pub(crate) fn entries(&self) -> watch::Receiver<u64> {
+        self.entered.subscribe()
     }
 
     /// Applies `document`, as its source wrote it in `format`, read under
@@ -399,16 +489,19 @@ impl Generations {
             |store, spec| store.apply_admitted(spec, || self.leads(lead)),
             |passed| {
                 if news {
-                    // A case counts a replica's notices, and this step itself tells each one.
-                    #[cfg(test)]
-                    tests::count_replica_notice(self, false);
                     match passed {
                         Some((digest, line)) => self.sourced(digest, line),
                         None => *self.handed.lock() = Handed::Undigested,
                     }
                 }
             },
-            |generation, digest| self.stands(generation, digest),
+            |generation, digest| {
+                // An operator's own document: no audit's, so it has no base.
+                self.stands(generation, digest, None);
+                // The bytes of `generation` are held from here on, by an
+                // entry or by a document the store ran already.
+                tell_sessions(&self.entered, generation);
+            },
         )
     }
 
@@ -475,6 +568,78 @@ impl Generations {
         document: Vec<u8>,
         format: Format,
     ) -> Result<EnforceOutcome, Unanswered> {
+        let enforce = |door: &Self, expected: &str, document, format| {
+            door.enforce(expected, document, format).map_err(Into::into)
+        };
+        self.written_in_turn(expected, document, format, enforce)
+            .await
+    }
+
+    /// An audit off the runtime's workers, as an enforce runs
+    /// ([`Generations::enforce_in_turn`]): behind the write calls that came
+    /// first, with the same two refusals at once.
+    ///
+    /// Under a spec store it is the door's own
+    /// ([`DocumentManager::audit`]): composed, persisted, then applied.
+    /// Under a file it is composed and entered beside the file, written
+    /// nowhere ([`DocumentManager::audit_unwritten`]), while this replica
+    /// leads as it does when the call's turn comes. A lead that ended by
+    /// then, or under the turn, enters nothing ([`Unanswered::Unled`]).
+    /// The entry reads the hand as every entry does
+    /// ([`Generations::stands`]), and the door's hook tells the sessions.
+    ///
+    /// A door with neither source takes no audit
+    /// ([`Generations::takes_audits`]): its call answers ahead of this
+    /// one, and the door's own audit refuses what comes here all the same.
+    pub(crate) async fn audit_in_turn(
+        self: &Arc<Self>,
+        expected: String,
+        document: Vec<u8>,
+        format: Format,
+    ) -> Result<EnforceOutcome, Unanswered> {
+        self.written_in_turn(expected, document, format, Self::audited)
+            .await
+    }
+
+    /// The audit of a call whose turn it is ([`Generations::audit_in_turn`]):
+    /// entered beside the door's file where a file is its source, and the
+    /// door's own everywhere else, which a spec store persists and a door
+    /// with no store refuses.
+    fn audited(
+        &self,
+        expected: &str,
+        document: Vec<u8>,
+        format: Format,
+    ) -> Result<EnforceOutcome, Unanswered> {
+        if self.writable() || !self.file_sourced.load(Ordering::Relaxed) {
+            return self
+                .door
+                .audit(expected, document, format)
+                .map_err(Into::into);
+        }
+        let lead = self.lead();
+        let leads = || self.leads(lead);
+        let entered = self.door.audit_unwritten(
+            expected,
+            &document,
+            format,
+            leads,
+            |generation, digest, base| {
+                self.stands(generation, digest, base);
+            },
+        )?;
+        entered.ok_or(Unanswered::Unled)
+    }
+
+    /// One write of a call's document, `write`, in the write calls' turn
+    /// ([`Generations::in_turn`]): an enforce's or an audit's.
+    async fn written_in_turn(
+        self: &Arc<Self>,
+        expected: String,
+        document: Vec<u8>,
+        format: Format,
+        write: fn(&Self, &str, Vec<u8>, Format) -> Result<EnforceOutcome, Unanswered>,
+    ) -> Result<EnforceOutcome, Unanswered> {
         if expected.len() > DIGEST_TEXT_LEN {
             // It names no digest: the guard refuses it.
             self.guarded(&expected)?;
@@ -488,11 +653,8 @@ impl Generations {
                 needs: None,
             });
         }
-        self.in_turn(move |door| {
-            door.enforce(&expected, document, format)
-                .map_err(Into::into)
-        })
-        .await
+        self.in_turn(move |door| write(door, &expected, document, format))
+            .await
     }
 
     /// [`DocumentManager::roll_back`] off the runtime's workers, in the write
@@ -536,6 +698,15 @@ impl Generations {
     /// rendered from then on.
     pub(crate) fn bound(&self) -> bool {
         self.writable() || self.file_sourced.load(Ordering::Relaxed) || self.holds()
+    }
+
+    /// Whether the door takes an audit ([`Generations::audit_in_turn`]): a
+    /// spec store is bound, which persists it, or a file is the door's
+    /// source, and the audit is entered beside it. A replica built with no
+    /// source takes none, though it holds a spec it followed: it has no
+    /// file whose next document would end the audit.
+    pub(crate) fn takes_audits(&self) -> bool {
+        self.writable() || self.file_sourced.load(Ordering::Relaxed)
     }
 
     /// `GetPolicySpec`: the standing generation's document from memory
@@ -629,14 +800,14 @@ impl Generations {
     /// and the door has its source from here on ([`Generations::bound`]).
     fn defer(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {
         self.admit_deferred(|standing| {
-            let Checked { digest, line, next } =
-                self.pass(standing, &document, format, Line::Claim)?;
+            let Checked {
+                digest, line, next, ..
+            } = self.pass(standing, &document, format, Line::Claim)?;
             if let Some(next) = next {
                 above(standing.0, next.generation())?;
             }
             self.sourced(digest, line);
             *self.deferred.lock() = Some((document, format));
-            self.file_sourced.store(true, Ordering::Relaxed);
             Ok(())
         })
     }
@@ -677,7 +848,8 @@ impl Generations {
     /// once the fence is open ([`Generations::nap`]). A replica that leads
     /// decides under no unbound generation all the same: until its first
     /// document lands a request is no decision, answered `Busy` with no
-    /// reason ([`AppliedSpec::mark_document_awaited`]).
+    /// reason, as under every unbound start (the deciders' count
+    /// `awaited`).
     ///
     /// Behind a generation the replica followed, nothing is applied: the
     /// start's bytes are as old as the start, and the watch reads the file
@@ -745,7 +917,9 @@ impl Generations {
     /// rollback: the watch reads the file behind a take though it never
     /// moved. One that stood since is the standing document or an older
     /// one, a mount that lags: the file is left for its next move, and a
-    /// take brings nothing older back.
+    /// take brings nothing older back. So is the base of a standing audit:
+    /// the audit was entered beside it, and a take leaves both
+    /// ([`stood`]).
     pub(crate) fn source_stood(&self) -> bool {
         *self.handed.lock() == Handed::Stood
     }
@@ -767,7 +941,9 @@ impl Generations {
     /// and an entry stand in one order, whichever thread runs first. The
     /// pass runs ahead of that lock: it takes its time. A document the
     /// pass found standing stood, whichever generation stands under the
-    /// lock by then: one that entered under the pass replaced it.
+    /// lock by then: one that entered under the pass replaced it. Any
+    /// other stood by the hand's rule ([`stood`]): under a standing audit,
+    /// the audit's base did.
     ///
     /// A file that does not run leaves one debug line here, at each state
     /// of the file: no count and no warning, which are the take's.
@@ -779,14 +955,12 @@ impl Generations {
                 })
                 .ok()
         });
-        self.observing(|number, standing| {
+        self.observing(|number, standing, base| {
+            let stands =
+                |handed| standing.is_some_and(|digest| stood(handed, (number, digest), base));
             *self.handed.lock() = match passed {
                 Some(Checked { next: None, .. }) => Handed::Stood,
-                Some(Checked { digest, line, .. })
-                    if standing == Some(digest) && (line == 0 || line == number) =>
-                {
-                    Handed::Stood
-                }
+                Some(Checked { digest, line, .. }) if stands((digest, line)) => Handed::Stood,
                 Some(Checked { digest, line, .. }) => Handed::Unstood { digest, line },
                 None => Handed::Undigested,
             };
@@ -794,25 +968,28 @@ impl Generations {
     }
 
     /// The source handed a document that passed, by its digest and its
-    /// own line: it has not stood here since.
+    /// own line: it has not stood here since. A file alone hands this door
+    /// a document, at its start and at a look, so a file is the door's
+    /// source from here on ([`Generations::takes_audits`]).
     fn sourced(&self, digest: Digest, line: u64) {
         *self.handed.lock() = Handed::Unstood { digest, line };
+        self.file_sourced.store(true, Ordering::Relaxed);
     }
 
     /// A document stands on this replica under `generation`, by its
-    /// digest: the source's last one stood, where it is that one. A
-    /// document that states its own number is that one under that number
-    /// alone. The caller holds the lock of the bytes held.
-    fn stands(&self, generation: u64, digest: Digest) {
-        #[cfg(test)]
-        tests::count_replica_notice(self, true);
+    /// digest, with its base where it is an audit's: the source's last one
+    /// stood, where the hand's rule says so ([`stood`]). A document that
+    /// states its own number is the standing one under that number alone,
+    /// and an audit's base under a lower one. The caller holds the lock of
+    /// the bytes held.
+    fn stands(&self, generation: u64, digest: Digest, base: Option<audit::Base>) {
         let mut handed = self.handed.lock();
-        let stood = matches!(
+        let fits = matches!(
             *handed,
             Handed::Unstood { digest: held, line }
-                if held == digest && (line == 0 || line == generation)
+                if stood((held, line), (generation, digest), base)
         );
-        if stood {
+        if fits {
             *handed = Handed::Stood;
         }
     }
@@ -914,12 +1091,14 @@ impl Generations {
         // The standing digest is no part of this pass: the leader's number
         // is taken whatever the document under it.
         let rule = Line::Record(number);
-        let (digest, next) = match self.pass((standing, None), &push.document, format, rule) {
+        let (digest, next, audit) = match self.pass((standing, None), &push.document, format, rule)
+        {
             Ok(Checked {
                 digest,
                 next: Some(next),
+                audit,
                 ..
-            }) => (digest, next),
+            }) => (digest, next, audit),
             Ok(Checked { next: None, .. }) => return Ok(following(turn, None)),
             Err(rejected) => {
                 warn!(
@@ -949,6 +1128,7 @@ impl Generations {
             document: push.document.clone(),
             format,
             applied,
+            audit,
         };
         Ok(following(turn, Some((next, kept))))
     }
@@ -991,9 +1171,12 @@ impl Following<'_> {
             change,
         } = self;
         match (change, at) {
-            (Some((next, kept)), at) => turn
-                .enter(at, next, kept, |generation, digest| door.stands(generation, digest))
-                .map_err(|stale| {
+            (Some((next, kept)), at) => {
+                // An audit's generation enters with its base: a file that
+                // holds the base stood.
+                let base = kept.audit;
+                let stands = |generation, digest| door.stands(generation, digest, base);
+                turn.enter(at, next, kept, stands).map_err(|stale| {
                     warn!(
                         generation = number,
                         standing = stale.standing,
@@ -1003,7 +1186,8 @@ impl Following<'_> {
                         path: NUMBER,
                         why: NOT_ABOVE,
                     }
-                }),
+                })
+            }
             (None, Some(at)) => {
                 turn.place(at, number);
                 Ok(())

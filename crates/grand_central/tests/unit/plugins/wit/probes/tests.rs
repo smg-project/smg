@@ -28,9 +28,9 @@ fn a_field_the_order_leaves_out_follows_it() {
     };
     let column = Column { x: 0, y: 0 };
     let probe = probe!("toy", before [],
-            Row { a, b, c } = &row,
-            Column { x, y } = &column,
-            order [b, x, a] host [c]);
+        Row { a, b, c } = &row,
+        Column { x, y } = &column,
+        order [b, x, a] host [c]);
     assert_eq!(
         probe.fields,
         [("b", "u64"), ("x", "u32"), ("a", "u32"), ("y", "u16")]

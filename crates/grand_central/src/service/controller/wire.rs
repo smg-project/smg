@@ -17,8 +17,9 @@
 //! (the attempt, the media counts) saturates at the record's width. A
 //! header's name is a position, so one past the record's 256 is refused:
 //! saturated, it would read as another header's. A frame's headers are as
-//! many as those positions at most ([`MAX_HEADERS`]): a longer list repeats
-//! a name, and is refused by its count.
+//! many as those positions at most
+//! ([`MAX_HEADERS`](crate::document::spec::MAX_HEADERS)): a longer list
+//! repeats a name, and is refused by its count.
 //!
 //! A key is read in the form its frame carries, and the two keys' hash
 //! forms are two things (the contract's `Identity`). A tenant's is its
@@ -26,7 +27,8 @@
 //! is the session's value, the key within the request's model and phase
 //! already, while the record carries a key's fingerprint and scopes it
 //! itself: the fingerprint is read back from the value
-//! ([`key_of_session`]), once, at the check. So one key names one session
+//! ([`key_of_session`](crate::engine::view::key_of_session)), once, at the
+//! check. So one key names one session
 //! in either form, and a stage that reads the key itself reads one key.
 //! The one value that would give the fingerprint no key has is refused.
 //!
@@ -53,18 +55,28 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use super::gateways::SpecAnswer;
+// A file imports what it reads from its home, and the home of these names
+// is `service::protocol::frame_ranges`: the gateway's side reads them too.
+// This line names them here, where they stood. The controller's files and
+// the cases read them by this module, and changes in flight stand on many
+// of those files. One change turns every reader to the home, and this line
+// leaves with it.
+pub(crate) use crate::service::protocol::frame_ranges::{
+    asked_decode, ranges, stated_demands, stated_items, Refusal, MAX_FRAME, MAX_REQUEST_ID,
+};
 use crate::{
     document::{
         operator::{Document, NeedsRow, Status},
-        spec::{AppliedSpec, MAX_HEADERS},
+        spec::AppliedSpec,
     },
     engine::{
         decision::{Decision, ShedReason, Target},
-        demands::{Demands, References},
+        demands::Demands,
         framework::{EncodeItems, EncodePlaced},
         view::{
-            fingerprint, key_of_session, Constraints, HashKind, Header, Identity, MediaCounts,
-            ModelFingerprint, Phase, RequestFacts, Session, WireModes, WorkerId,
+            Constraints, HashKind, Header, Identity, MediaCounts, ModelFingerprint, Phase,
+            RequestFacts, Session, WireModes, WorkerId,
         },
     },
     service::proto::{
@@ -73,33 +85,6 @@ use crate::{
     store::{DecodeIssue, Hand, MemoryStore},
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
 };
-
-/// Why a frame is refused before any decision: the field, by its path in
-/// the contract. A frame's size is the transport's to refuse
-/// ([`MAX_FRAME`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum Refusal {
-    /// The field holds a number its record has no place for.
-    #[error("{0} is out of its range in this protocol version")]
-    OutOfRange(&'static str),
-}
-
-/// The longest `request_id` a frame carries, in bytes; the shortest is one.
-/// The id is its request's key and rides back on every answer, so its
-/// length is a range of the contract.
-pub(crate) const MAX_REQUEST_ID: usize = 256;
-
-/// The largest `DecideRequest`, in bytes as received: the transport refuses
-/// a longer one on the `Decide` call at its length, before it reads it, so
-/// a field this build does not know counts too. A stream's window and a
-/// decider's queue hold frames by the place, so the frame's size is what
-/// bounds their bytes: as read, a frame holds no more than it was received
-/// as and one record for each of its headers, [`MAX_HEADERS`] of them at
-/// most. A frame over the bound is refused whole, whatever its lists hold:
-/// a sender cuts its hashes at the tail until its frame fits, and the
-/// spec's range for their cap ends at what one frame carries
-/// ([`MAX_BLOCK_HASHES`](crate::document::spec::MAX_BLOCK_HASHES)).
-pub(crate) const MAX_FRAME: usize = 64 * 1024;
 
 /// The bit of a [`Checked`] frame's rare words for one that carried its
 /// prompt as text.
@@ -120,157 +105,6 @@ const DECODE_OF: u8 = 1 << 3;
 /// The bit for a frame that is an encode request: it carries the request's
 /// items (`DecideRequest.encode`), with a key or with none.
 const ITEMS: u8 = 1 << 4;
-
-/// The most keys an encode request's items hold (`EncodeItems.keys`): a
-/// longer list is out of the field's range. The engine states no bound of
-/// its own, so the contract does.
-pub(crate) const MAX_ITEMS: usize = 256;
-
-/// The lease a frame asks the decode side of (`DecideRequest.decode_of`),
-/// `0` where it asks none. An id of 0 is no lease's and out of the field's
-/// range. The check of a frame received reads the field here, and so does
-/// a sender whose callers share one stream, as both read [`ranges`].
-#[inline(always)]
-pub(crate) fn asked_decode(decode_of: Option<u64>) -> Result<u64, Refusal> {
-    match decode_of {
-        Some(0) => Err(Refusal::OutOfRange("decode_of")),
-        asked => Ok(asked.unwrap_or(0)),
-    }
-}
-
-/// What the ranges of a frame's facts read as: its phase, the kind of its
-/// block hashes and its session key's fingerprint (`0` for a key carried
-/// plain, and for none). Refuses by the first field the record cannot
-/// hold. The check of a frame received reads its facts here
-/// ([`Checked::new`]), and so does a sender whose callers share one
-/// stream: a frame out of its ranges ends the stream it is sent on.
-/// Inline in both, so the check of a frame received pays no call for it.
-#[inline(always)]
-pub(crate) fn ranges(facts: &proto::RequestFacts) -> Result<(Phase, HashKind, u64), Refusal> {
-    let phase = match proto::Phase::try_from(facts.phase) {
-        Ok(proto::Phase::Unspecified | proto::Phase::Single) => Phase::Single,
-        Ok(proto::Phase::Prefill) => Phase::Prefill,
-        Ok(proto::Phase::Decode) => Phase::Decode,
-        Ok(proto::Phase::Encode) => Phase::Encode,
-        Err(_) => return Err(Refusal::OutOfRange("facts.phase")),
-    };
-    let hash_kind = match proto::HashKind::try_from(facts.hash_kind) {
-        Ok(proto::HashKind::Unspecified | proto::HashKind::Token) => HashKind::Token,
-        // A text request states its window: the window is its host's
-        // choice, and the view's block size is in tokens. One that carries
-        // hashes and states none cannot be priced. One with no hash prices
-        // nothing and is taken.
-        Ok(proto::HashKind::Text) if facts.block_size == 0 && !facts.block_hashes.is_empty() => {
-            return Err(Refusal::OutOfRange("facts.block_size"));
-        }
-        Ok(proto::HashKind::Text) => HashKind::Text,
-        Err(_) => return Err(Refusal::OutOfRange("facts.hash_kind")),
-    };
-    // The headers by their count first: an empty one is two bytes as
-    // encoded and a record of its own as read, so the frame's size
-    // does not bound them, and a list longer than a view's names
-    // repeats one.
-    if facts.headers.len() > MAX_HEADERS {
-        return Err(Refusal::OutOfRange("facts.headers"));
-    }
-    if facts
-        .headers
-        .iter()
-        .any(|header| u8::try_from(header.name).is_err())
-    {
-        return Err(Refusal::OutOfRange("facts.headers.name"));
-    }
-    // A session key's hash form is the session's value: the key's
-    // fingerprint is read back from it within the request's model and
-    // phase. A value of zero is no session.
-    let session = facts.session_key.as_ref();
-    let session_key = match session.and_then(|key| key.form.as_ref()) {
-        Some(Form::Hash(value @ 1..)) => {
-            let model = fingerprint(facts.model.as_bytes());
-            match key_of_session(*value, model, phase) {
-                0 => return Err(Refusal::OutOfRange("facts.session_key.hash")),
-                key => key,
-            }
-        }
-        _ => 0,
-    };
-    Ok((phase, hash_kind, session_key))
-}
-
-/// The range of the items a frame states (`DecideRequest.encode`). `phase`
-/// is the phase the frame is read at ahead of its items and `decode_of`
-/// the lease whose decode side it asks ([`asked_decode`]). A sender hands
-/// the phase its facts state ([`ranges`]). The check of a frame received
-/// hands that phase too, or the decode phase where the frame asks a
-/// lease's decode side ([`Checked::new`]): the answer is the same, since
-/// such a frame is refused here by its lease. Items are read on a frame
-/// of the encode phase, [`MAX_ITEMS`] keys at most. A frame of another
-/// phase that states them is out of range, and one that asks a lease's
-/// decode side is such a frame, whatever its facts say. The check of a
-/// frame received reads the field here, and so does a sender whose
-/// callers share one stream, as both read [`ranges`].
-#[inline(always)]
-pub(crate) fn stated_items(
-    encode: Option<&proto::EncodeItems>,
-    phase: Phase,
-    decode_of: u64,
-) -> Result<(), Refusal> {
-    match encode {
-        Some(_) if phase != Phase::Encode || decode_of != 0 => Err(Refusal::OutOfRange("encode")),
-        Some(stated) if stated.keys.len() > MAX_ITEMS => Err(Refusal::OutOfRange("encode.keys")),
-        _ => Ok(()),
-    }
-}
-
-/// The hard demands a frame states (`DecideRequest.demands`), or the field
-/// that puts them out of range. A message with no part demands nothing, on
-/// any frame. A stated demand is read on every frame but an encode
-/// request's. That frame is out of range by `demands`: its decision holds
-/// no demand yet, so it drops none in silence.
-///
-/// `phase` is the phase the frame's facts state, or the decode phase for a
-/// decode call. An encode request's frame states the encode phase there,
-/// with its items or with none. The check of a frame received hands that
-/// phase ([`Checked::new`]). A sender whose callers share one stream reads
-/// the field here too, and hands the same phase.
-///
-/// Out of line: a frame that states no message reads none of it.
-#[cold]
-#[inline(never)]
-pub(crate) fn stated_demands(stated: &proto::Demands, phase: Phase) -> Result<Demands, Refusal> {
-    // Every field by its name: one the contract gains stops the build here,
-    // so no demand passes unread.
-    let proto::Demands {
-        runtime,
-        vision,
-        references,
-        input_window,
-        output_window,
-        decoding,
-    } = *stated;
-    let references = match proto::demands::References::try_from(references) {
-        Ok(proto::demands::References::None) => References::None,
-        Ok(proto::demands::References::Any) => References::Any,
-        Ok(proto::demands::References::Caller) => References::Caller,
-        Ok(proto::demands::References::Worker) => References::Worker,
-        Err(_) => return Err(Refusal::OutOfRange("demands.references")),
-    };
-    let Ok(decoding) = u8::try_from(decoding) else {
-        return Err(Refusal::OutOfRange("demands.decoding"));
-    };
-    let demands = Demands {
-        runtime,
-        vision,
-        references,
-        input_window,
-        output_window,
-        decoding,
-    };
-    if !demands.is_none() && phase == Phase::Encode {
-        return Err(Refusal::OutOfRange("demands"));
-    }
-    Ok(demands)
-}
 
 /// A `DecideRequest` the engine's record holds whole.
 #[derive(Debug)]
@@ -351,11 +185,9 @@ impl Checked {
             };
             Box::new(Items { stated, placed })
         });
-        // A stated demand is read at the phase the frame states, ahead of
-        // the phase its items are read at.
         let demands = match &request.demands {
             None => Demands::default(),
-            Some(stated) => stated_demands(stated, phase)?,
+            Some(stated) => stated_demands(stated)?,
         };
         let phase = if items.is_some() {
             Phase::Prefill
@@ -457,7 +289,9 @@ impl Checked {
 
     /// The request's hard demands as the frame states them
     /// (`DecideRequest.demands`). The count of a frame that names its
-    /// worker reads them: a worker they leave out takes no number.
+    /// worker reads them: a worker they leave out takes no number. A pair
+    /// that reads the number on neither side runs no count, and its
+    /// decision holds them as every frame's does.
     pub(crate) const fn demands(&self) -> Demands {
         self.demands
     }
@@ -674,6 +508,8 @@ impl Checked {
             // The number a pair's decision counts is its maker's to state
             // ([`FrameRequest::naming_decode`]): this reader states none.
             target_worker: None,
+            // The places a number counts are the pair's door's to state.
+            counted: None,
         }
     }
 }
@@ -931,18 +767,15 @@ pub(super) fn millis(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
-/// Where a controller's lease id holds the term that minted it: the bits
-/// from this one up, over the term's counter.
-const MINTED_UNDER: u32 = 32;
-
 /// A lease this controller minted, as the wire carries it under the term
 /// that minted it, with `left`: what is left, where it is sent, of the time
 /// its gateway has to name the dispatch. The term is the one in the id's
-/// own bits ([`MINTED_UNDER`]): a decode call answered under a later term
-/// names a lease an earlier one minted. The decide call issues one kind of
-/// lease, a credit: on a single request's target, or on each side of a
-/// pair under one id.
-fn lease(lease: &Lease, left: Duration) -> proto::Lease {
+/// own bits ([`LeaseId::MINTED_UNDER`]): a decode call answered under a
+/// later term names a lease an earlier one minted. The decide call issues
+/// one kind of lease, a credit: on a single request's target, or on each
+/// side of a pair under one id. A snapshot's row of a lease on file tells
+/// it by this too.
+pub(super) fn lease(lease: &Lease, left: Duration) -> proto::Lease {
     let side = match lease.side {
         Side::Single => proto::Side::Single,
         Side::Prefill => proto::Side::Prefill,
@@ -957,7 +790,7 @@ fn lease(lease: &Lease, left: Duration) -> proto::Lease {
         generation: lease.generation,
         session_key: lease.session.get(),
         tokens: lease.tokens,
-        term: lease.id.0 >> MINTED_UNDER,
+        term: lease.id.0 >> LeaseId::MINTED_UNDER,
         dispatch_ttl_ms: millis(left),
         origin: proto::LeaseOrigin::Controller.into(),
     }
@@ -1041,10 +874,20 @@ pub(super) fn snapshot_row(row: &crate::store::WorkerRow, now: Instant) -> proto
     told
 }
 
+/// The mode a generation runs in, as the contract names it: an audit's
+/// where its document bears an audit's mark, an enforce's otherwise.
+const fn mode_of(audit: bool) -> proto::ApplyMode {
+    if audit {
+        proto::ApplyMode::Audit
+    } else {
+        proto::ApplyMode::Enforce
+    }
+}
+
 /// The operator's status in the contract's form.
 pub(super) fn spec_status(status: Status) -> proto::SpecStatus {
     let mode = if status.applied.is_some() {
-        proto::ApplyMode::Enforce
+        mode_of(status.audit)
     } else {
         proto::ApplyMode::Unspecified
     };
@@ -1068,29 +911,48 @@ pub(super) fn spec_document(document: Document) -> proto::PolicySpecDocument {
         document: document.document,
         format: document.format.as_str().to_owned(),
         applied_unix_micros: unix_micros(document.applied),
-        mode: proto::ApplyMode::Enforce.into(),
+        mode: mode_of(document.audit).into(),
         acks: Vec::new(),
+    }
+}
+
+/// A gateway's answer to a pushed policy spec as the spec read call lists
+/// it: the gateway by its subject, and the answer as its session kept it.
+pub(super) fn ack_row((gateway_id, answer): (String, SpecAnswer)) -> proto::GatewayAckRow {
+    proto::GatewayAckRow {
+        gateway_id,
+        generation: answer.generation,
+        accepted: answer.accepted,
+        error: answer.error,
+    }
+}
+
+/// The source's document as a push carries it, to a gateway's session and
+/// in a standby's event: the source's bytes in the form it wrote them,
+/// under the door's number and digest. No needs are told.
+pub(super) fn spec_push(document: Document) -> proto::SpecPush {
+    proto::SpecPush {
+        generation: document.generation,
+        digest: document.digest.to_string(),
+        document: document.document,
+        format: document.format.as_str().to_owned(),
+        needs: None,
     }
 }
 
 /// The source's document and its status as a standby is sent them.
 pub(super) fn generation_event(document: Document) -> proto::GenerationEvent {
-    let digest = document.digest.to_string();
+    let (applied, mode) = (unix_micros(document.applied), mode_of(document.audit));
+    let push = spec_push(document);
     proto::GenerationEvent {
         status: Some(proto::SpecStatus {
-            generation: document.generation,
-            digest: digest.clone(),
-            applied_unix_micros: unix_micros(document.applied),
-            mode: proto::ApplyMode::Enforce.into(),
+            generation: push.generation,
+            digest: push.digest.clone(),
+            applied_unix_micros: applied,
+            mode: mode.into(),
             ..proto::SpecStatus::default()
         }),
-        document: Some(proto::SpecPush {
-            generation: document.generation,
-            digest,
-            document: document.document,
-            format: document.format.as_str().to_owned(),
-            needs: None,
-        }),
+        document: Some(push),
     }
 }
 

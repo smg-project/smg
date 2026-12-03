@@ -26,7 +26,7 @@ use crate::{
     identity::basic::Worker,
     metrics::writers::WorkerHandles,
     model_card::ModelCard,
-    pd::pairing::PdPairing,
+    pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
     registry::event::WorkerSignal,
     settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     worker::{
@@ -507,6 +507,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),
             )),
+            prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
             metadata,
             engine_connection,
             engine_connector: self.engine_connector.or_else(D::default_connector),

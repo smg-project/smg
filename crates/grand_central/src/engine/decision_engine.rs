@@ -3,8 +3,8 @@
 //!
 //! The engine decides over the worker objects its host lends and holds no
 //! store. A [`DecisionGuard`](crate::tracking::DecisionGuard) holds a
-//! decision of it, and a host's own object asks it, through
-//! [`DecisionEngine`].
+//! decision of it. A host's own object asks it for a decision through
+//! [`Decides`], and tells it of a lease through [`DecisionEngine`].
 //!
 //! **What a guard lends.** A guard lends its engine one view of the
 //! decision it holds, with each word and with a pair's decode call
@@ -30,12 +30,6 @@
 //!   decisions that meet at a list's first ask wait for the one that fills
 //!   its cell (`ListCell`).
 
-#![expect(
-    clippy::exhaustive_enums,
-    clippy::exhaustive_structs,
-    reason = "a caller still builds or matches these types whole: each mark comes with its call"
-)]
-
 use std::time::Instant;
 #[cfg(feature = "in-process")]
 use std::{borrow::Cow, fmt, sync::Arc};
@@ -60,6 +54,13 @@ use crate::{
 /// What the host reads of the applied document to state the request, the
 /// sources of its routing key for one ([`AppliedSpec::key_sources_for`]),
 /// is then of the same generation as the engine that decides.
+///
+/// Under a document that matches by a fact of the request, a maker asks
+/// [`AppliedSpec::key_sources_of`] with the request's facts:
+/// [`AppliedSpec::key_sources_for`] answers none there for a model whose
+/// first binding asks such a fact. A host whose maker asks so says it on
+/// its catalog
+/// ([`StageRegistry::keying_by_binding`](crate::stages::StageRegistry::keying_by_binding)).
 ///
 /// A request its host stated ahead is its own maker ([`Request`]).
 ///
@@ -97,6 +98,15 @@ pub trait RequestMaker {
     /// the other. A panic here is the shadow's fault, and the time it
     /// takes is the shadow's: spent, like the rest of a shadow's run,
     /// ahead of a later ask of the same call.
+    ///
+    /// There, for a side's shadow profile one of whose filters declares
+    /// the ring need ([`Needs::ring`](crate::document::spec::Needs::ring)),
+    /// it asks this ahead of the shadow's filters, which read the answer:
+    /// it asks whether or not they keep a worker, and once a decision.
+    /// Beside a pair the pair's default made, the decode's shadow makes no
+    /// run of its own and follows the default's step: the engine asks
+    /// this for such a profile there, and the filters that step asks read
+    /// the answer.
     fn shadow_ring<'w>(
         &'w self,
         spec: &'w AppliedSpec,
@@ -120,9 +130,70 @@ pub trait RequestMaker {
     /// A request held to places of its list
     /// ([`Constraints::places`](super::view::Constraints::places)) is not
     /// plain: that pick reads no constraint. A maker that states places
-    /// answers `None` here.
+    /// answers `None` here. A retry is not plain either, by its number
+    /// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)) or
+    /// by a worker it names as tried: a pick that takes turns takes the
+    /// list's turn there, and a retry takes none. A maker answers `None`
+    /// for one.
     fn plain(&self) -> Option<Plain> {
         None
+    }
+
+    /// Whether the request states a value for the key of its place's
+    /// sessions rule, as the request made would state it
+    /// ([`RequestFacts::session_key`](super::view::RequestFacts::session_key)).
+    /// `true` from a maker that does not say: its request may state one.
+    ///
+    /// An engine that decides over its host's lists asks this ahead of
+    /// [`RequestMaker::make`], with the document, for a plain single
+    /// request of a place whose sessions rule's assignment decides a
+    /// request with no key by one pick, and of a place one pick decides
+    /// under a rule that places no request without a key. It asks it of a
+    /// place whose one scorer is the hash ring keyed by a key's own text
+    /// too ([`RequestMaker::states_client_key`]), and nowhere else. A request
+    /// that states no key is then decided by that pick where the pick
+    /// finds its worker, with none made, as a plain request of a place one
+    /// pick of a picker decides is: a pick that finds none leaves the
+    /// request to its whole decision, which makes it. One that states a
+    /// key, and one whose maker does not say, is made and decided as
+    /// before.
+    ///
+    /// The answer is the making's own. A maker that reads the key of the
+    /// document's sources answers by the rule that derives it
+    /// ([`KeySources::derive`](crate::document::KeySources::derive)): a
+    /// request answered `false` here and made with a key would have
+    /// stepped past its pin.
+    fn states_session_key(&self, spec: &AppliedSpec) -> bool {
+        let _ = spec;
+        true
+    }
+
+    /// Whether the request states a client's value, as the request made
+    /// would state it
+    /// ([`RequestFacts::client_key`](super::view::RequestFacts::client_key)):
+    /// what a hash ring places a request by where it states no session's
+    /// key. `true` from a maker that does not say: its request may state
+    /// one.
+    ///
+    /// An engine that decides over its host's lists asks this ahead of
+    /// [`RequestMaker::make`], with the document, for a plain single
+    /// request of a place whose one scorer is the hash ring keyed by a
+    /// key's own text, behind a [`RequestMaker::states_session_key`] that
+    /// said the request states none, and nowhere else. The ring ranks no
+    /// row for a request that states neither, and its picker draws such a
+    /// request a worker among the ones the filters keep. So that request
+    /// is decided by one pick where the pick finds its worker, with none
+    /// made. One that states either value, and one whose maker does not
+    /// say, is made and placed by the ring as before.
+    ///
+    /// The answer is the making's own. A maker that reads the value of the
+    /// document's sources answers by the rule that derives it
+    /// ([`KeySources::derive_client`](crate::document::KeySources::derive_client)):
+    /// a request answered `false` here and made with a client's key would
+    /// have left the worker the ring places it on.
+    fn states_client_key(&self, spec: &AppliedSpec) -> bool {
+        let _ = spec;
+        true
     }
 
     /// The length of the request's text in characters, as the request made
@@ -197,17 +268,6 @@ pub trait RequestMaker {
         SessionCountedUnder::KeyText
     }
 
-    /// The workers the request may be sent to, where its host holds them:
-    /// the lists the decision's targets name by position
-    /// ([`Target::position`], [`Pair::decode_position`](super::decision::Pair::decode_position)).
-    /// An engine with no store decides over these and refuses a request
-    /// that hands none. An engine that reads its own rows asks for none,
-    /// and a host of such an engine states none.
-    #[cfg(feature = "in-process")]
-    fn workers(&self) -> WorkerLists<'_> {
-        WorkerLists::None
-    }
-
     /// The load reports of the host's workers, as the host holds them for
     /// this decision: its load monitor's snapshot, borrowed once. An engine
     /// that decides over its host's lists reads each worker's report there,
@@ -235,11 +295,20 @@ pub trait RequestMaker {
     /// prompt, and from a maker that does not say. `page` is the tree's
     /// page in tokens, which the marker of a cache partition fills whole.
     ///
+    /// Under a hash index it is the request's entry in the placement map
+    /// the host lends ([`CacheIndexes::placement_map`]), asked for at a
+    /// page of one token: the marker is then the partition's two ids.
+    ///
     /// Asked at most once a decision, and only where the host lends the
-    /// request's place such a tree: never by a place one pick decides, and
-    /// never by an engine that reads its own rows.
+    /// request's place such a tree or map: never by a place one pick
+    /// decides, and never by an engine that reads its own rows. A pair's
+    /// decision asks once for its two sides, by the page of the first
+    /// side whose list holds a tree, the prefills' ahead of the decodes':
+    /// the other side walks its tree by the same entry where its page is
+    /// the same.
     ///
     /// [`CacheIndexes::token_tree`]: crate::engine::CacheIndexes::token_tree
+    /// [`CacheIndexes::placement_map`]: crate::engine::CacheIndexes::placement_map
     #[cfg(feature = "in-process")]
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>> {
         let _ = page;
@@ -265,9 +334,9 @@ pub trait RequestMaker {
 
     /// Whether the request's caller sends it to `target`, a target of the
     /// decision's pick. A decision that stores where its prompt went, in
-    /// the host's token tree ([`Self::token_key`]), in its string tree
-    /// ([`Self::text_key`]) or in the engine's record of sent prefixes,
-    /// asks it of the pick's targets, best first,
+    /// the host's token tree or placement map ([`Self::token_key`]), in
+    /// its string tree ([`Self::text_key`]) or in the engine's record of
+    /// sent prefixes, asks it of the pick's targets, best first,
     /// and stores the prompt for the first one answered `true`: for none
     /// where each is answered `false`, so neither names a worker the
     /// request was not sent to. A pair's decode decided again asks it of
@@ -321,7 +390,11 @@ impl RequestMaker for Request<'_> {
 
     fn plain(&self) -> Option<Plain> {
         let (facts, cx) = (&self.facts, &self.constraints);
-        let plain = facts.tried.is_empty()
+        // A first attempt by each of a retry's two signs: its number, and
+        // the workers it names as tried. A retry whose tried worker left
+        // its list names none and states its number alone.
+        let plain = facts.attempt == 0
+            && facts.tried.is_empty()
             && cx.excluded.is_empty()
             && cx.subset_hint.is_none()
             && cx.demands.is_none()
@@ -334,6 +407,16 @@ impl RequestMaker for Request<'_> {
             wires: cx.wire_modes,
             prompt_tokens: facts.prompt_tokens,
         })
+    }
+
+    // The request is made: its facts state the key or none.
+    fn states_session_key(&self, _: &AppliedSpec) -> bool {
+        !self.facts.session_key.is_none()
+    }
+
+    // And its client's key or none.
+    fn states_client_key(&self, _: &AppliedSpec) -> bool {
+        self.facts.client_key != 0
     }
 
     fn prompt_chars(&self) -> u32 {
@@ -353,12 +436,17 @@ impl RequestMaker for Request<'_> {
 /// which reads no fact of a request still needs of it.
 ///
 /// A request is plain where it is a first attempt that asks nothing beyond
-/// a worker of its list: it names no worker tried or just missed, states no
-/// subset hint, no hard demand, no later decode and no places of its list,
-/// lifts no veto, and no standing veto of its host masks a row.
+/// a worker of its list: it states no attempt past its first
+/// ([`RequestFacts::attempt`](super::view::RequestFacts::attempt)), names
+/// no worker tried or just missed, states no subset hint, no hard demand,
+/// no later decode and no places of its list, lifts no veto, and no
+/// standing veto of its host masks a row. A retry is not plain by either
+/// of its signs, its number or a worker it names as tried: a pick that
+/// takes turns gives a retry no turn of its list.
 ///
 /// A lease issued for a plain request that was never made states no
-/// session: no rule of a place picked by its picker alone reads one.
+/// session: a place one pick decides has no sessions rule, or its request
+/// states no key of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Plain {
@@ -394,43 +482,6 @@ impl Plain {
     }
 }
 
-/// The workers a request may be sent to, as its host lends them for one
-/// decision: each list with the cell the host keeps beside it
-/// ([`LentList`](super::list_cell::LentList)). The engine asks a cell for
-/// its own value of the list inside the decision, where it decides over
-/// the list, under the document it decides under: a host holds no value of
-/// a list and asks the engine for none. A plain single request that one
-/// pick does not decide lends its list again behind its making, since a
-/// maker may name its list while it makes the request: a cell the pick
-/// asked is not asked again.
-/// A list is the host's own: the host finds a target's worker at the
-/// target's position in the list it lent, with no lookup by id.
-#[cfg(feature = "in-process")]
-#[derive(Clone, Copy, Debug, Default)]
-#[non_exhaustive]
-pub enum WorkerLists<'a> {
-    /// The host hands no list.
-    #[default]
-    None,
-    /// A single request's list, and the one list of a request of another
-    /// phase that stands alone.
-    Single(super::list_cell::LentList<'a>),
-    /// A pair's two lists, its prefills and its decodes, with the pair
-    /// classes of their workers and the host's reads of its admission.
-    Pair(super::in_process::pair::PairLists<'a>),
-    /// An encode request's three lists: its pair's two and its encoders,
-    /// with what the encode side reads of the workers beside their records
-    /// ([`InProcess::decide_encode_at`](super::in_process::InProcess::decide_encode_at)).
-    /// The engine's other entries take no items: through them the three
-    /// are the pair's two, for a request with no item and for a decode
-    /// asked again. Such a decision does not read whether a decode takes
-    /// images, so the encode entry declines a request that states the
-    /// later decode where its decode is held to the ones that take images:
-    /// by its demand, or by the preference of references beside an image
-    /// or a video.
-    Encode(super::in_process::encode::EncodeLists<'a>),
-}
-
 /// The entry of a request's prompt in its host's token tree of sent
 /// prefixes, named by the request's host ([`RequestMaker::token_key`]).
 ///
@@ -440,13 +491,21 @@ pub enum WorkerLists<'a> {
 /// within the marker, and says how long the marker is. The engine keeps two
 /// partitions apart exactly as well as these ids do.
 ///
+/// Under a hash index it is the prompt's entry in the placement map the
+/// host lends ([`CacheIndexes::placement_map`]), asked for at a page of one
+/// token. The marker is then two ids, which are hashed ahead of each head,
+/// or none: an entry with a marker of any other length names nobody.
+///
 /// It is never a field of a request's facts: no stage, trace or kept
 /// sample holds a client's tokens. Its `Debug` prints sizes alone.
+///
+/// [`CacheIndexes::placement_map`]: crate::engine::CacheIndexes::placement_map
 #[cfg(feature = "in-process")]
 #[non_exhaustive]
 pub struct TokenKey<'a> {
-    /// The ids the tree is matched and written by: the prompt's token ids,
-    /// behind the partition's marker where the request has one.
+    /// The ids the tree is matched and written by, or the placement map
+    /// read and written by: the prompt's token ids, behind the partition's
+    /// marker where the request has one.
     pub tokens: Cow<'a, [u32]>,
     /// How many of the leading ids are the marker and no part of the
     /// prompt: a match's length has them taken off. Zero with no partition.
@@ -528,7 +587,7 @@ impl fmt::Debug for TextKey<'_> {
 
 /// What a guard holds of its decision, lent to its engine for one word
 /// ([`DecisionEngine::say`]) or for a pair's decode call
-/// ([`DecisionEngine::decide_decode_under`]). It is read before the word
+/// ([`Decides::decide_decode_under`]). It is read before the word
 /// moves the guard.
 ///
 /// An engine that keeps no file of its leases tells its stages of a request
@@ -604,15 +663,24 @@ pub struct HeldDecode {
     pub chosen: bool,
 }
 
-/// What the one entry answers its host ([`DecisionEngine::decide_under`]).
+/// What the one entry answers its host ([`Decides::decide_under`]).
 ///
 /// The answer is written where its host reads it and matched at once: it
 /// is not kept, so the two forms differ in size freely. A whole decision in
 /// a box would be an allocation a decision.
+///
+/// The enum is closed: a `match` that covers these two forms needs no arm
+/// for the rest, and a third form would be a breaking change. Where a host
+/// keeps an arm for the rest, an `else` or an `if let`, a third form would
+/// be taken as the rest is.
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
     reason = "matched where it is returned; a boxed decision would allocate at each one"
+)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed by its doc: a match that covers both forms needs no arm for the rest"
 )]
 pub enum Decided {
     /// A pick of which nothing is owed ([`AlonePick`]): the host sends to
@@ -639,12 +707,15 @@ impl Decided {
 }
 
 /// A plain single request's pick, where the document decides the request's
-/// place by one pick of its picker and no stage of the document takes a
-/// word on a lease ([`Lifecycle::hears`](crate::stages::Lifecycle::hears)).
+/// place by one pick and no stage of the document takes a word on a lease
+/// ([`Lifecycle::hears`](crate::stages::Lifecycle::hears)). The pick is
+/// the profile's picker's, or its sessions rule's assignment's for a
+/// request that states no key of the rule
+/// ([`RequestMaker::states_session_key`]).
 ///
 /// The worker is the one at `place` of the list its host handed
-/// (`WorkerLists::Single`): the picker's turn landed on it and read it
-/// eligible at this call. No request was made for the pick, no lease is
+/// (`WorkerLists::Single`): the pick landed on it and read it eligible at
+/// this call. No request was made for the pick, no lease is
 /// issued, no id is taken and nothing is dated. The host sends to the
 /// worker and owes the engine no word of the request.
 ///
@@ -657,8 +728,8 @@ impl Decided {
 pub struct AlonePick {
     /// The worker's place in the list.
     pub place: u32,
-    /// The profile whose picker picked, by its position in the document:
-    /// with `generation`, what a host counts the decision under.
+    /// The profile the pick was made under, by its position in the
+    /// document: with `generation`, what a host counts the decision under.
     pub profile: u16,
     /// The document's generation.
     pub generation: u64,
@@ -695,84 +766,9 @@ impl AlonePick {
     }
 }
 
-/// An engine a host asks for whole decisions and tells of each lease.
+/// An engine a host tells of each lease, and reads the document in force
+/// of. What it decides for stands beside it ([`Decides`]).
 pub trait DecisionEngine {
-    /// One decision for `gateway`'s request at `now`, on the calling
-    /// thread: the binding, its rules, the plan and the profile, for the
-    /// request `maker` makes under the document in force.
-    ///
-    /// The answer is whole ([`Decided::Whole`]) or a place alone
-    /// ([`Decided::Alone`]). A whole pick comes with its lease where a
-    /// stage of the document takes a word on one, issued before the answer
-    /// leaves: the stages that take the issue have heard of the request,
-    /// and its booking stands on the first target. The flag beside it says
-    /// whether the request the maker made stated the later decode
-    /// ([`Constraints::decode_later`](super::view::Constraints::decode_later)).
-    /// A place answers only a maker that hands a single list
-    /// (`RequestMaker::workers`) and says its request plain
-    /// ([`RequestMaker::plain`]).
-    ///
-    /// # Errors
-    ///
-    /// [`DecisionRefused`]: the engine made no decision for the request.
-    fn decide_under(
-        &self,
-        gateway: GatewayId,
-        maker: &impl RequestMaker,
-        now: Instant,
-    ) -> Result<Decided, DecisionRefused>;
-
-    /// [`Self::decide_under`] for a request its host stated ahead.
-    ///
-    /// # Errors
-    ///
-    /// [`DecisionRefused`]: the engine made no decision for the request.
-    fn decide(
-        &self,
-        gateway: GatewayId,
-        request: &Request<'_>,
-        now: Instant,
-    ) -> Result<DecideOutcome, DecisionRefused> {
-        // A request stated ahead hands no list: no place answers it.
-        let decided = self.decide_under(gateway, request, now)?;
-        let (decided, _) = decided.whole().ok_or(DecisionRefused::Faulted)?;
-        Ok(decided)
-    }
-
-    /// A pair's decode, decided again behind its prefill's dispatch: among
-    /// the decodes of the prefill the host holds, as they stand at `now`.
-    /// `held` is the view of the guard that holds the first decision: the
-    /// pair's lease as issued, and the target its host took, which names
-    /// the held prefill. The guard asks only where its prefill is
-    /// dispatched and not ended and its decode stands chosen. A pick
-    /// issues the decode side under the lease's id.
-    ///
-    /// # Errors
-    ///
-    /// [`DecisionRefused`]: the engine made no decision for the call.
-    fn decide_decode_under(
-        &self,
-        gateway: GatewayId,
-        maker: &impl RequestMaker,
-        held: &HeldDecision<'_>,
-        now: Instant,
-    ) -> Result<DecideOutcome, DecisionRefused>;
-
-    /// [`Self::decide_decode_under`] for a request its host stated ahead.
-    ///
-    /// # Errors
-    ///
-    /// [`DecisionRefused`]: the engine made no decision for the call.
-    fn decide_decode(
-        &self,
-        gateway: GatewayId,
-        request: &Request<'_>,
-        held: &HeldDecision<'_>,
-        now: Instant,
-    ) -> Result<DecideOutcome, DecisionRefused> {
-        self.decide_decode_under(gateway, request, held, now)
-    }
-
     /// What the host says of a lease at `now`: a side's dispatch, a side's
     /// end, or a release. `held` is the guard's view of the decision at the
     /// word. The word names its side. Whoever applies the word tells the
@@ -806,9 +802,59 @@ pub trait DecisionEngine {
     fn faults(&self) -> u64;
 }
 
+/// An engine that decides the requests a maker `M` makes. An engine says
+/// by its implementations which makers it decides for: one that asks more
+/// of a maker than a request names that as the bound of its own
+/// implementation.
+pub trait Decides<M: RequestMaker>: DecisionEngine {
+    /// One decision for `gateway`'s request at `now`, on the calling
+    /// thread: the binding, its rules, the plan and the profile, for the
+    /// request `maker` makes under the document in force.
+    ///
+    /// The answer is whole ([`Decided::Whole`]) or a place alone
+    /// ([`Decided::Alone`]). A whole pick comes with its lease where a
+    /// stage of the document takes a word on one, issued before the answer
+    /// leaves: the stages that take the issue have heard of the request,
+    /// and its booking stands on the first target. The flag beside it says
+    /// whether the request the maker made stated the later decode
+    /// ([`Constraints::decode_later`](super::view::Constraints::decode_later)).
+    /// A place answers only a maker that hands a single list and says its
+    /// request plain ([`RequestMaker::plain`]).
+    ///
+    /// # Errors
+    ///
+    /// [`DecisionRefused`]: the engine made no decision for the request.
+    fn decide_under(
+        &self,
+        gateway: GatewayId,
+        maker: &M,
+        now: Instant,
+    ) -> Result<Decided, DecisionRefused>;
+
+    /// A pair's decode, decided again behind its prefill's dispatch: among
+    /// the decodes of the prefill the host holds, as they stand at `now`.
+    /// `held` is the view of the guard that holds the first decision: the
+    /// pair's lease as issued, and the target its host took, which names
+    /// the held prefill. The guard asks only where its prefill is
+    /// dispatched and not ended and its decode stands chosen. A pick
+    /// issues the decode side under the lease's id.
+    ///
+    /// # Errors
+    ///
+    /// [`DecisionRefused`]: the engine made no decision for the call.
+    fn decide_decode_under(
+        &self,
+        gateway: GatewayId,
+        maker: &M,
+        held: &HeldDecision<'_>,
+        now: Instant,
+    ) -> Result<DecideOutcome, DecisionRefused>;
+}
+
 /// A request and its constraints as the host holds them. A door reads
 /// these facts in process. A link carries them to the controller.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Request<'a> {
     /// The request's id as the host states it: its lease keeps the id's
     /// fingerprint.
@@ -822,6 +868,23 @@ pub struct Request<'a> {
     pub constraints: Constraints<'a>,
 }
 
+impl<'a> Request<'a> {
+    /// A request's id and its facts, under the constraints' default. It takes
+    /// the facts: a request of default facts names no model, and the engine
+    /// finds a request's binding by its model. A host that knows more assigns
+    /// its constraints. It checks nothing. Code outside this crate starts
+    /// here: the record gains fields, so no literal of it builds there.
+    #[inline]
+    #[must_use]
+    pub fn of(id: &'a [u8], facts: RequestFacts<'a>) -> Self {
+        Self {
+            id,
+            facts,
+            constraints: Constraints::default(),
+        }
+    }
+}
+
 /// A decision as its host takes it.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -830,14 +893,15 @@ pub struct DecideOutcome {
     pub decision: Decision,
     /// The lease issued for a pick, with the target index it books. For
     /// a pair this is the prefill side. `None` for a decision that
-    /// picks no worker.
+    /// picks no worker, and for a pick that takes no lease: a single
+    /// request's, or a pair's first, of which the engine is owed no word.
     pub lease: Option<Leased>,
     /// A pair's session under the decode phase: the decode side's lease
     /// carries it, and it cannot be told from the prefill side's. A guard
     /// lends it back with each word
     /// ([`HeldDecision`]).
-    /// [`Session::NONE`] for a single, for a pair with no key, and from an
-    /// engine whose file of leases holds the decode side whole.
+    /// [`Session::NONE`] for a single, for a pair with no key or no lease,
+    /// and from an engine whose file of leases holds the decode side whole.
     pub decode_session: Session,
 }
 
@@ -848,6 +912,26 @@ impl DecideOutcome {
     pub fn pair(&self) -> bool {
         self.lease
             .is_some_and(|leased| leased.lease.side == Side::Prefill)
+    }
+
+    /// The outcome again, part by part: each of the three is a plain copy.
+    /// For a caller that reads the outcome in the room its call keeps and
+    /// holds it elsewhere: the value is then written once, into the place
+    /// that holds it.
+    ///
+    /// The copy carries the same lease. One guard at most is made of an
+    /// outcome: taken by value an outcome had one owner, and a second
+    /// guard of it did not compile. The room a guard was made from is read
+    /// as a value alone from then on: a second guard of it would say the
+    /// lease's words twice.
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) const fn copied(&self) -> Self {
+        Self {
+            decision: self.decision,
+            lease: self.lease,
+            decode_session: self.decode_session,
+        }
     }
 }
 
@@ -887,7 +971,9 @@ pub enum DecisionRefused {
 pub enum DecodeRefused {
     /// No lease of the gateway under that id.
     NoLease,
-    /// The lease was filed without a chosen decode side.
+    /// The lease was filed without a chosen decode side. The engine's own
+    /// call on a handle held over a link is refused by this name too, past
+    /// the names a file of leases would refuse it by.
     NotChosen,
     /// The prefill side is waiting for dispatch or has ended.
     PrefillNotHeld,

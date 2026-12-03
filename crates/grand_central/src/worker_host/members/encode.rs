@@ -35,9 +35,9 @@ impl EncodeColumns {
     }
 
     /// What the encode side reads of each encoder beside its record: its
-    /// encode class, whether its registration states a push and whether it
-    /// takes an item's references. One entry an encoder, by its place in
-    /// the list lent.
+    /// encode class, the form its registration states and whether it takes
+    /// an item's references. One entry an encoder, by its place in the list
+    /// lent.
     #[must_use]
     pub fn facts(&self) -> &[EncoderFacts] {
         &self.facts

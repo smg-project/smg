@@ -9,15 +9,49 @@
 //! completion sink, and the engine of the document the cell's routing
 //! settings mean, started by the gateway's own start over the cell's
 //! registry and, where the cell publishes reports, its load feed. The
-//! same routing calls then place by it. The engine's task is spawned and
-//! not waited for, as at a gateway's start: a cell's first decisions,
-//! which are untimed, may run ahead of its first step. The bench keeps no
-//! cache-event monitor, so the engine is handed no index of cache events.
+//! same routing calls then place by it. The engine's task is spawned as
+//! at a gateway's start, and the cell waits for its first step, where it
+//! takes the registry and the feed: every decision of a run then has the
+//! reports at hand, and a run with `--reports false` has none. The bench
+//! keeps no cache-event monitor, so the engine is handed no index of cache
+//! events.
 //! Where the document reads the prefixes sent to each worker, as
 //! `cache_aware`'s does, the start lends the engine the gateway's token
 //! trees and string trees.
 //! The paths `object` and `records` are refused by name: they are no
 //! longer part of this bench.
+//!
+//! `--path controller` runs the cell under a controller's address. The
+//! bench serves the stock controller on loopback, on a thread and a runtime
+//! of its own, under a spec of one round-robin profile, and tells it the
+//! cell's fleet. A gateway is then started under that address by the
+//! gateway's own start: it follows the controller's worker list and holds
+//! a session with it. Each request is placed as the regular HTTP router
+//! places a single request there. The controller is asked, its answer is
+//! waited for on the caller's thread, 5 ms at most, and the request is
+//! placed by it. A request whose answer comes later is decided by the
+//! gateway's own engine. The cell starts behind the controller's first
+//! placement. A line `controller_placed=N of=M` ahead of the cell's own
+//! says how many of all its decisions, the untimed ones too, the
+//! controller's answer placed. The cell is read by its time alone: an
+//! instruction counter slows the answers past the wait. It takes `--route
+//! http`, `--policy round_robin` and `--reports false`, a fleet all ready,
+//! and of the flags below `--models` alone. Linux and macOS build it.
+//!
+//! On either path the bench makes, for each worker, the calls by which a
+//! gateway's registration tells its policies of the worker. Under the
+//! classic policies they give the model its policy and the worker its
+//! completion sink, and list the workers to the policies that keep a list
+//! of them: a cache-aware policy gives each listed worker a root in its
+//! string tree, and a pair gateway's `bucket` prefill policy splits the
+//! request sizes over its prefill workers. A `bucket` policy that was
+//! listed no worker draws one at random where it is asked: so do a pair's
+//! decode side and a single request under `bucket`, whose policies no
+//! registration lists. Under Grand Central the same calls find no classic
+//! policy. Beside its registrations a gateway keeps the hash rings filled
+//! by a task and may run a cache-event monitor. The bench runs neither:
+//! the first request that reads a ring fills it, and a cache-aware policy
+//! is told no cache event.
 //!
 //! A cell is one route, one policy, one fleet size and one count of
 //! callers. Each caller routes requests back to back: the placement, the
@@ -45,6 +79,12 @@
 //! and a request is placed as a pair: by the classic pair placement over
 //! its two side policies, or by the engine, whose document plans the pair
 //! alone. `--not-ready` and `--ready` then hold for each side.
+//! `--route http` places a pair cell's request as the HTTP pair router
+//! does: it reads who decides the pair, and its one selection is handed
+//! the slot of a controller's answer. A pair cell's gateway is under no
+//! controller, so nobody is asked and the slot is empty: the cell counts
+//! what that costs such a request. Its fleet stays on the gRPC wire, and
+//! it takes no `--end`.
 //!
 //! `--encode-side true` makes a pair cell's gateway a three-sided one: its
 //! settings name the encode mode, so the engine's document plans an encode
@@ -53,6 +93,44 @@
 //! placed as a pair, and the encode side places nothing. The cell counts
 //! what a pair pays for a side it does not use. Only a pair cell on the
 //! engine's path takes it.
+//!
+//! `--encode true` makes the cell an encode gateway's: the fleet is the
+//! cell's size of prefill workers and as many decode workers, and an eighth
+//! as many encoders, one at least, on the gRPC wire, each stating its end of
+//! the encode handoff. A request carries four images and is placed whole by the encode
+//! stage's own selection: the pair, and each image's encoder. On the classic
+//! path the pair is placed by its two side policies and each image by the
+//! encode side's policy: `--encode-policy`, and consistent hashing where the
+//! cell names none. On the engine's path one call places all of it. The
+//! cell sends no request: the answers are let go, which the engine hears as
+//! a release. Its requests hold no prompt and state no reference. A route
+//! whose encoders push places each image by itself only where it forwards
+//! references, so the cell counts that placement without a reference's own
+//! reads. It keeps `--prompts` at 1 and `--overloaded` at false: encoders
+//! all over their thresholds take no item.
+//!
+//! `--doubted true` puts an encode cell's pair under a liveness doubt: every
+//! prefill worker and every decode worker stands doubted, and the fleet
+//! gains one idle decode worker of another runtime, which no encoder
+//! serves. The classic lines leave that decode out and place the pair
+//! across the doubt. The engine's first ask judges that decode beside the
+//! rest and places nobody. Behind it the classic lines name no gap, and the
+//! engine's second ask, under their own filter, places the pair. The cell
+//! counts that request on both paths. Only an encode cell takes it.
+//!
+//! `--admitted true` sends an encode cell's request through the stage's
+//! admission, as a request takes it: the stage reads who decides the request
+//! ahead of the admission, and the admission's own selection takes the
+//! prefill's load. The bench's gateway is under no controller and holds no
+//! admission queue, so nobody is asked and nothing waits. The cell counts
+//! what a request pays for the ask's arm with no address stated. Only an
+//! encode cell takes it.
+//!
+//! `--ruled true` gives every request a rule of its route's own: one that
+//! refuses the fleet's first worker and takes every other. The classic
+//! path narrows its list by the rule, and the engine is handed it as the
+//! request's rule. Only a single request's cell on the gRPC route takes
+//! it, with token ids and no `--end`.
 //!
 //! `--keys N` gives each request one of `N` routing keys in turn, in the
 //! header `x-smg-routing-key`: a policy that places by a key places by it.
@@ -135,6 +213,24 @@
 //! `layered-read` reads that stream once through the layer. They count what
 //! the layer costs a request and a read, the report itself apart.
 //!
+//! `--selection-temperature T` and `--overlap-decay D` set the two numbers
+//! of the cache-aware policy, as the gateway's flags of those names do.
+//! Both paths read them: the classic policy takes its configuration, and
+//! the engine's document is the one that configuration means. `0`, the
+//! default of each, leaves the policy as the command line does.
+//! `--selection-accounting-ttl-ms N` sets the policy's accounting time the
+//! same way. The bench tells no cache event, so no booked dispatch is read
+//! under a time: such a cell counts what the time costs a decision where
+//! the model's index holds no block.
+//! `--balance-uncached-credit true` sets the policy's uncached credit the
+//! same way: a pick on a holder of the prompt is booked what is left to
+//! prefill.
+//! `--cache-index hash` puts the policy under its hash index, with heads
+//! that end at 256 and at 512 tokens, as the gateway's `--cache-index hash
+//! --cache-boundaries 256,512` does. Each path then decides inside the
+//! placement map of the prompts it sent, and a prompt of 1,024 tokens
+//! reaches both heads. `tree`, the default, leaves the tree index.
+//!
 //! No Criterion harness: a cell runs a fixed count of decisions, so the same
 //! binary counts instructions under callgrind (two counts, one difference).
 //!
@@ -169,25 +265,27 @@ use openai_protocol::{
 use smg::{
     app_context::AppContextBuilder,
     config::{
-        types::{PolicyConfig, RoutingMode},
+        types::{CacheIndexKind, PolicyConfig, RoutingMode},
         RouterConfig,
     },
     observability::metrics::{start_prometheus, PrometheusConfig},
-    policies::PolicyRegistry,
+    policies::{PolicyRegistry, Side},
     routers::{
         common::{
             bench_support::{
-                attach_loads, route_classic, route_classic_ended, route_pair, route_pair_ended,
-                set_pair_sides, thread_allocated_bytes, Ended, Route,
+                attach_loads, route_classic, route_classic_ended, route_pair, route_pair_asked,
+                route_pair_ended, route_ruled, set_pair_sides, thread_allocated_bytes, Ended,
+                Route,
             },
             snapshot::WorkerRegistry,
         },
-        grpc::backend_client::BasicWorkerBuilder,
+        grpc::{backend_client::BasicWorkerBuilder, SelectionBench},
     },
 };
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
     load::state::{one_rank_load, TestFeed},
+    runtime::StallReason,
 };
 
 // The gateway's binary runs on its stock allocator under its own run-time
@@ -233,6 +331,21 @@ struct Cell {
     /// A pair cell's settings name the encode mode: the engine's document
     /// plans an encode side beside the pair's two.
     encode_side: bool,
+    /// An encode gateway: `workers` prefill workers, as many decode workers
+    /// and an eighth as many encoders a model, one at least, and a request
+    /// of four images placed whole.
+    encode: bool,
+    /// The encode side's policy; `None` for the side's own default.
+    encode_policy: Option<String>,
+    /// An encode cell's pair stands under a liveness doubt, beside one idle
+    /// decode worker of another runtime that no encoder serves.
+    doubted: bool,
+    /// An encode cell's request goes through the stage's admission, where
+    /// the stage reads who decides it.
+    admitted: bool,
+    /// Every request states a rule of its route that refuses the fleet's
+    /// first worker and takes every other.
+    ruled: bool,
     /// The routing keys the requests carry in turn; `0` for none.
     keys: usize,
     /// The prompts the requests carry in turn.
@@ -249,6 +362,19 @@ struct Cell {
     /// What a route that tells the request's end does with it; `None` for
     /// the route that drops its guard at once.
     end: Option<Ended>,
+    /// The cache-aware policy's selection temperature; `0` draws nothing.
+    selection_temperature: f32,
+    /// The cache-aware policy's overlap decay; `0` decays nothing.
+    overlap_decay: f32,
+    /// The cache-aware policy's accounting time, in milliseconds; `0` books
+    /// no dispatch.
+    selection_accounting_ttl_ms: u64,
+    /// The cache-aware policy's uncached credit; `false` books every pick
+    /// its whole prompt.
+    balance_uncached_credit: bool,
+    /// The cache-aware policy under its hash index, with heads that end at
+    /// 256 and at 512 tokens; `false` leaves it under its tree index.
+    hashed: bool,
 }
 
 fn cell() -> Cell {
@@ -266,12 +392,22 @@ fn cell() -> Cell {
         models: 1,
         pair: false,
         encode_side: false,
+        encode: false,
+        encode_policy: None,
+        doubted: false,
+        admitted: false,
+        ruled: false,
         keys: 0,
         prompts: 1,
         text: false,
         publish_ms: 0,
         grow: 0,
         end: None,
+        selection_temperature: 0.0,
+        overlap_decay: 0.0,
+        selection_accounting_ttl_ms: 0,
+        balance_uncached_credit: false,
+        hashed: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -302,11 +438,29 @@ fn cell() -> Cell {
             "--models" => cell.models = value.parse().unwrap(),
             "--pair" => cell.pair = value.parse().unwrap(),
             "--encode-side" => cell.encode_side = value.parse().unwrap(),
+            "--encode" => cell.encode = value.parse().unwrap(),
+            "--encode-policy" => cell.encode_policy = Some(value),
+            "--doubted" => cell.doubted = value.parse().unwrap(),
+            "--admitted" => cell.admitted = value.parse().unwrap(),
+            "--ruled" => cell.ruled = value.parse().unwrap(),
             "--keys" => cell.keys = value.parse().unwrap(),
             "--prompts" => cell.prompts = value.parse().unwrap(),
             "--text" => cell.text = value.parse().unwrap(),
             "--publish-ms" => cell.publish_ms = value.parse().unwrap(),
             "--grow" => cell.grow = value.parse().unwrap(),
+            "--selection-temperature" => cell.selection_temperature = value.parse().unwrap(),
+            "--overlap-decay" => cell.overlap_decay = value.parse().unwrap(),
+            "--selection-accounting-ttl-ms" => {
+                cell.selection_accounting_ttl_ms = value.parse().unwrap();
+            }
+            "--balance-uncached-credit" => cell.balance_uncached_credit = value.parse().unwrap(),
+            "--cache-index" => {
+                cell.hashed = match value.as_str() {
+                    "hash" => true,
+                    "tree" => false,
+                    other => panic!("no cache index {other}"),
+                }
+            }
             "--end" => {
                 cell.end = Some(match value.as_str() {
                     "passed" => Ended::Passed,
@@ -327,14 +481,61 @@ fn cell() -> Cell {
             other => panic!("no flag {other}"),
         }
     }
+    // An encode cell's requests hold no prompt, and encoders all over their
+    // thresholds take none of its items: the two flags keep their defaults
+    // there. Said here, ahead of the prompts and the fleet a cell builds.
+    assert!(
+        !cell.encode || (cell.prompts == 1 && !cell.overloaded),
+        "an encode cell keeps --prompts at 1 and --overloaded at false"
+    );
+    assert!(
+        !cell.doubted || cell.encode,
+        "a doubted pair is an encode cell's"
+    );
+    assert!(
+        !cell.admitted || cell.encode,
+        "an admitted request is an encode cell's"
+    );
+    // A ruled cell's rule names the gRPC fleet's first worker, and the route
+    // that states it takes token ids and tells no end.
+    assert!(
+        !cell.ruled || (cell.route == Route::Grpc && !cell.pair && !cell.encode),
+        "a ruled cell is a single request's on the gRPC route"
+    );
+    assert!(
+        !cell.ruled || (!cell.text && cell.end.is_none()),
+        "a ruled cell sends token ids and takes no --end"
+    );
     cell
 }
 
-fn policy_config(name: &str) -> PolicyConfig {
+fn policy_config(name: &str, cell: &Cell) -> PolicyConfig {
     // The cache-aware policy has no form of one word: its thresholds are
-    // the ones the command line gives it with every switch left out.
+    // the ones the command line gives it with every switch left out, and
+    // its temperature, its decay, its accounting time, its uncached credit
+    // and its index are the cell's.
     if name == "cache_aware" {
-        return PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
+        let mut config = PolicyConfig::cache_aware(0.3, 64, 1.5, 120, 67_108_864);
+        if let PolicyConfig::CacheAware {
+            selection_temperature,
+            overlap_decay,
+            selection_accounting_ttl_ms,
+            balance_uncached_credit,
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut config
+        {
+            *selection_temperature = cell.selection_temperature;
+            *overlap_decay = cell.overlap_decay;
+            *selection_accounting_ttl_ms = cell.selection_accounting_ttl_ms;
+            *balance_uncached_credit = cell.balance_uncached_credit;
+            if cell.hashed {
+                *cache_index = CacheIndexKind::Hash;
+                *cache_boundaries = vec![256, 512];
+            }
+        }
+        return config;
     }
     // Nor has the bucket policy: the command line's two spill thresholds
     // and its seconds between two adjustments of the boundaries.
@@ -407,6 +608,71 @@ fn side(model: &str, role: WorkerType, count: usize) -> Vec<Arc<dyn Worker>> {
                     .build(),
             ) as Arc<dyn Worker>
         })
+        .collect()
+}
+
+/// One role of an encode fleet of `model`: `count` ready workers of `role`
+/// on the gRPC wire, with no health checker behind them. Each states its end
+/// of the encode handoff on one connector: an encoder the producer's, a
+/// prefill worker the consumer's.
+fn encode_role(model: &str, role: WorkerType, count: usize) -> Vec<Arc<dyn Worker>> {
+    let (name, end) = match role {
+        WorkerType::Encode => ("encode", "ec_producer"),
+        WorkerType::Prefill => ("prefill", "ec_consumer"),
+        _ => ("decode", "ec_consumer"),
+    };
+    (0..count)
+        .map(|i| {
+            Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://{model}-{name}-{i:04}:9000"))
+                    .model(ModelCard::new(model))
+                    .worker_type(role)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .label("supports_ec_transfer", "true")
+                    .label("ec_connector", "ECCPUConnector")
+                    .label("ec_role", end)
+                    .build(),
+            ) as Arc<dyn Worker>
+        })
+        .collect()
+}
+
+/// One idle decode worker of `model` of another runtime than an encode
+/// fleet's, on the gRPC wire, with no health checker behind it. No encoder
+/// of that fleet is of its runtime, and its encode handoff is no prepared
+/// input: the route's rules take it, and the classic lines' filter of a
+/// pair leaves it out.
+fn other_runtime_decode(model: &str) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://{model}-decode-other:9000"))
+            .model(ModelCard::new(model))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    )
+}
+
+/// The images of an encode cell's requests in turn, four a request: each
+/// image by a hash of its own, of the 32 bytes the gateway hashes an image
+/// to.
+fn encode_requests() -> Vec<Vec<Vec<u8>>> {
+    let image = |request: u64, item: u64| -> Vec<u8> {
+        (0..4u64)
+            .flat_map(|word| mix(request * 64 + item * 8 + word).to_le_bytes())
+            .collect()
+    };
+    (0..256u64)
+        .map(|request| (0..4u64).map(|item| image(request, item)).collect())
         .collect()
 }
 
@@ -647,16 +913,188 @@ struct Built {
     runtime: Option<tokio::runtime::Runtime>,
 }
 
+/// The policy spec the controller of a cell under one holds: every model's
+/// requests take their turns over the healthy workers.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const CONTROLLER_SPEC: &str = "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n";
+
+/// Serves the stock controller on loopback ports for the cell's life, on a
+/// thread and a runtime of its own, and answers its gateway listener's
+/// address. The controller holds [`CONTROLLER_SPEC`] and a ready row for
+/// each of `workers` workers of each model. Nobody probes a row, and
+/// nobody polls its load.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn serve_controller(models: Vec<String>, workers: usize) -> std::net::SocketAddr {
+    use std::{
+        net::{Ipv4Addr, SocketAddr},
+        sync::mpsc,
+    };
+
+    use smg_grand_central::{
+        engine::Role,
+        service::controller::{Config, Controller, Listener, Scope, State},
+        store::{HealthPolicy, Registrant, WorkerFacts},
+    };
+
+    let (told, bound) = mpsc::channel();
+    let serving = move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let loopback = || SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+            let listener =
+                |name: &str, scope| Listener::of(name.to_owned(), loopback(), vec![scope], None);
+            let listeners = vec![
+                listener("gateway", Scope::Gateway),
+                listener("control", Scope::Control),
+                listener("replication", Scope::Replication),
+            ];
+            let mut config = Config::of("bench-controller".to_owned(), listeners, loopback());
+            config.load_poll_interval = Duration::from_secs(3_600);
+            let spec = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(spec.path(), CONTROLLER_SPEC).unwrap();
+            let mut controller = Controller::bind(config).await.unwrap();
+            controller.identity_as_told("gateway").unwrap();
+            controller.spec_file(spec.path()).await.unwrap();
+            let address = controller.addresses().of(Scope::Gateway).unwrap();
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let leads = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                for model in &models {
+                    for at in 0..workers {
+                        let url = format!("http://{model}-{at:04}:9000");
+                        let stated = WorkerFacts {
+                            key: url.clone(),
+                            engine: url,
+                            incarnation: 1,
+                            role: Role::Single,
+                            models: vec![model.clone()],
+                            dp_size: 1,
+                            health: HealthPolicy {
+                                probes: false,
+                                ..HealthPolicy::default()
+                            },
+                            ..WorkerFacts::default()
+                        };
+                        let written = holder.upsert(&store, stated, Registrant::Control);
+                        let id = written.unwrap().id();
+                        let revision = holder.read_row(id).unwrap().revision;
+                        holder.connect_row(&store, id, revision);
+                    }
+                }
+                told.send(address).unwrap();
+            };
+            let serving = controller.serve(std::future::pending());
+            let (served, ()) = tokio::join!(serving, leads);
+            served.unwrap();
+        });
+    };
+    thread::spawn(serving);
+    bound.recv().unwrap()
+}
+
+/// A cell under a controller's address (`--path controller`): a gateway
+/// started by the gateway's own start under the address of a controller the
+/// bench serves ([`serve_controller`]), once it follows the cell's whole
+/// fleet. Its routing call places a request as the regular HTTP router
+/// places a single request there, and waits for the controller's answer on
+/// the caller's thread.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn under_controller(cell: &Cell) -> Built {
+    use smg::{app_context::AppContext, routers::common::bench_support::route_asked};
+
+    assert!(
+        cell.route == Route::Http && cell.policy == "round_robin" && !cell.reports,
+        "a cell under a controller takes --route http, --policy round_robin and --reports false"
+    );
+    let single = !(cell.pair || cell.encode || cell.text || cell.ruled) && cell.end.is_none();
+    let all_ready = cell.not_ready == 0 && cell.ready == 0 && !cell.overloaded;
+    assert!(
+        single && all_ready && cell.keys == 0 && cell.grow == 0 && cell.publish_ms == 0,
+        "a cell under a controller is a single request's, of token ids and no key, over a fleet all ready"
+    );
+    let models = model_ids(cell.models);
+    let address = serve_controller(models.clone(), cell.workers);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let settings = RouterConfig {
+        grand_central: true,
+        grand_central_address: Some(address.to_string()),
+        ..RouterConfig::default()
+    };
+    let app = runtime
+        .block_on(AppContext::from_config(settings, 60, None, None))
+        .unwrap();
+    // The follower's task writes the controller's list into the registry:
+    // the cell waits for the whole fleet, ready.
+    let fleet = models.len() * cell.workers;
+    let followed = || {
+        let workers = app.worker_registry.get_all();
+        workers.len() == fleet && workers.iter().all(|worker| worker.is_healthy())
+    };
+    let waited = Instant::now();
+    while !followed() {
+        assert!(
+            waited.elapsed() < Duration::from_secs(20),
+            "the gateway followed no whole fleet"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let handle = runtime.handle().clone();
+    let routing: Routing = Box::new(move |tokens, turn| {
+        // The whole context is this call's, not two fields of it: the
+        // link's keeper lives in the context, and a keeper that is dropped
+        // empties the cell a request asks its controller through.
+        let app = &app;
+        let model = &models[(turn % models.len() as u64) as usize];
+        let (registry, policies) = (&app.worker_registry, &app.policy_registry);
+        handle.block_on(route_asked(registry, policies, model, Some(tokens), None))
+    });
+    Built {
+        routing,
+        feed: None,
+        runtime: Some(runtime),
+    }
+}
+
+/// No such cell on a target that builds no controller.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn under_controller(_: &Cell) -> Built {
+    panic!("the path controller is built on Linux and macOS alone")
+}
+
+/// The requests the gateway's selection series counts under the policy
+/// value `controller` in `rendered`, the recorder's text: those a
+/// controller's answer placed.
+fn controller_placed(rendered: &str) -> u64 {
+    let counted = |line: &&str| {
+        line.starts_with("smg_worker_selection_total{") && line.contains("policy=\"controller\"")
+    };
+    let count = |line: &str| line.rsplit(' ').next()?.parse::<u64>().ok();
+    rendered.lines().filter(counted).filter_map(count).sum()
+}
+
 /// A cell's path, built: a registry with the fleet, what a registration
-/// leaves (under the classic policies the model's policy and each worker's
-/// completion sink, under the engine neither), and the load feed the
+/// leaves (under the classic policies the model's policy, each worker's
+/// completion sink and the workers listed to the policies that keep a list
+/// of them, under the engine none of the three), and the load feed the
 /// monitor would publish. A classic pair cell's registry holds the two
 /// side policies a pair gateway's start sets, and each model's fleet is
 /// its two sides. On the engine's path the engine is started last.
 fn build(cell: &Cell) -> Built {
+    if cell.path == "controller" {
+        return under_controller(cell);
+    }
     let registry = Arc::new(WorkerRegistry::new());
     let mut config = RouterConfig {
-        policy: policy_config(&cell.policy),
+        policy: policy_config(&cell.policy, cell),
         ..RouterConfig::default()
     };
     assert!(
@@ -687,10 +1125,24 @@ fn build(cell: &Cell) -> Built {
         // document reads this.
         config.connection_mode = ConnectionMode::Grpc;
     }
+    if cell.encode {
+        config.mode = RoutingMode::EncodePrefillDecode {
+            encode_urls: vec![],
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            encode_policy: cell
+                .encode_policy
+                .as_deref()
+                .map(|name| policy_config(name, cell)),
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        config.connection_mode = ConnectionMode::Grpc;
+    }
     let policies = match cell.path.as_str() {
         "classic" => {
-            let policies = PolicyRegistry::new(policy_config(&cell.policy));
-            if cell.pair {
+            let policies = PolicyRegistry::new(policy_config(&cell.policy, cell));
+            if cell.pair || cell.encode {
                 set_pair_sides(&policies, &config);
             }
             Arc::new(policies)
@@ -707,10 +1159,24 @@ fn build(cell: &Cell) -> Built {
         }
         other => panic!("no path {other}"),
     };
+    if cell.encode {
+        // The encode side as an encode gateway's start sets it on either
+        // path: its own policy, or consistent hashing. Where the engine
+        // places, the registry keeps the side's name alone, and an
+        // encoder's selection is counted under it.
+        let ring = PolicyConfig::ConsistentHashing;
+        policies.set_side_policy(Side::Encode, config.mode.get_encode_policy(&ring));
+    }
     let models = model_ids(cell.models);
     let mut every = Vec::with_capacity(models.len() * cell.workers);
     for model in &models {
-        let fleets = if cell.pair {
+        let mut fleets = if cell.encode {
+            vec![
+                encode_role(model, WorkerType::Encode, (cell.workers / 8).max(1)),
+                encode_role(model, WorkerType::Prefill, cell.workers),
+                encode_role(model, WorkerType::Decode, cell.workers),
+            ]
+        } else if cell.pair {
             vec![
                 side(model, WorkerType::Prefill, cell.workers),
                 side(model, WorkerType::Decode, cell.workers),
@@ -718,6 +1184,14 @@ fn build(cell: &Cell) -> Built {
         } else {
             vec![fleet(cell.route, model, cell.workers)]
         };
+        if cell.doubted {
+            // The pair's two sides stand doubted and the encoders do not.
+            // One decode of another runtime stands idle beside them.
+            for worker in fleets[1].iter().chain(&fleets[2]) {
+                worker.set_stall(Some(StallReason::Wedged));
+            }
+            fleets.push(vec![other_runtime_decode(model)]);
+        }
         for fleet in fleets {
             for worker in &fleet {
                 registry.register(Arc::clone(worker)).unwrap();
@@ -725,6 +1199,10 @@ fn build(cell: &Cell) -> Built {
                 // The sink a registration gives a worker: the registry's own
                 // under the classic policies, none where the engine places.
                 worker.set_completion_sink(policies.worker_completion_sink());
+                // A registration then lists the model's workers, as they
+                // stand, to the model's policy: a cache-aware one gives
+                // each a root in its string tree, any other keeps no list.
+                policies.init_cache_aware_policy(model, &registry.get_by_model(model));
             }
             leave_not_ready(&fleet, cell.not_ready);
             leave_ready(&fleet, cell.ready);
@@ -734,6 +1212,20 @@ fn build(cell: &Cell) -> Built {
             every.extend(fleet);
         }
     }
+    // A registration lists a pair gateway's two sides as well, to the side
+    // policies that keep a list: a cache-aware side gives its workers their
+    // roots, and a `bucket` prefill side splits the request sizes over the
+    // prefill workers. A gateway does so at each registration, and reads a
+    // side's workers only where its policy keeps a list. The bench makes
+    // the last registration's lists, once, and leaves that test to the two
+    // calls, which make it themselves. A list holds a worker whether it is
+    // ready or not.
+    let (prefill, decode) = (
+        registry.get_prefill_workers(),
+        registry.get_decode_workers(),
+    );
+    policies.init_pd_cache_aware_policies(&prefill, &decode);
+    policies.init_pd_bucket_policies(&prefill);
     // The feed's receiver goes to the registry's policies, and to the engine
     // on its path.
     let mut receiver = None;
@@ -754,7 +1246,7 @@ fn build(cell: &Cell) -> Built {
     // on in the cell's settings, behind the fleet's registration and, where
     // the cell publishes reports, the feed's first publication. The engine's
     // task runs on a runtime of its own thread, kept for the cell's life,
-    // and its first step is not waited for.
+    // and its first step is waited for.
     let runtime = (cell.path == "engine").then(|| {
         config.grand_central = true;
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -767,6 +1259,12 @@ fn build(cell: &Cell) -> Built {
             AppContextBuilder::start_engine_for_bench(&config, &policies, &registry, engine_loads)
                 .unwrap();
         }
+        // The engine's task takes the registry and the feed at its first
+        // step. The cell waits for that step, behind a task of its own on
+        // the runtime's one thread: every decision of a run then has the
+        // reports at hand. A run under Callgrind may otherwise end ahead of
+        // the step and decide with none.
+        runtime.block_on(runtime.spawn(async {})).unwrap();
         runtime
     });
     let (route, pair, end) = (cell.route, cell.pair, cell.end);
@@ -786,12 +1284,84 @@ fn build(cell: &Cell) -> Built {
         !(cell.grow > 0 && cell.models > 1),
         "a growing conversation is one model's"
     );
+    if cell.encode {
+        assert!(
+            !pair && cell.keys == 0 && end.is_none() && cell.grow == 0 && !cell.text,
+            "an encode cell is no pair's, and takes no key, no end, no conversation and no text"
+        );
+        // Its fleet is on the gRPC wire, and its line's route says so.
+        assert!(
+            matches!(route, Route::Grpc),
+            "an encode cell stands on the gRPC route"
+        );
+        let stage_of = |model: &String| {
+            SelectionBench::encode(Arc::clone(&registry), Arc::clone(&policies), model)
+        };
+        let stages: Vec<SelectionBench> = models.iter().map(stage_of).collect();
+        let requests = encode_requests();
+        // The same request through the stage's admission, as a closure of
+        // its own: an encode cell without `--admitted` runs the code it ran
+        // before this flag, instruction for instruction.
+        if cell.admitted {
+            let routing: Routing = Box::new(move |_tokens, turn| {
+                let stage = &stages[(turn % stages.len() as u64) as usize];
+                let images = &requests[(turn % requests.len() as u64) as usize];
+                let (prefill, encoders) = stage.admit_encode(images)?;
+                assert_eq!(encoders, images.len(), "each image has its encoder");
+                Some(Arc::as_ptr(&prefill).addr())
+            });
+            return Built {
+                routing,
+                feed,
+                runtime,
+            };
+        }
+        let routing: Routing = Box::new(move |_tokens, turn| {
+            let stage = &stages[(turn % stages.len() as u64) as usize];
+            let images = &requests[(turn % requests.len() as u64) as usize];
+            let (prefill, encoders) = stage.place_encode(images)?;
+            assert_eq!(encoders, images.len(), "each image has its encoder");
+            Some(Arc::as_ptr(&prefill).addr())
+        });
+        return Built {
+            routing,
+            feed,
+            runtime,
+        };
+    }
     if cell.text {
         assert!(!pair, "a pair cell sends token ids");
         assert!(end.is_none(), "a cell of text takes no --end");
         let keys = keyed_headers(cell.keys);
         return Built {
             routing: text_routing(registry, policies, models, keys, route),
+            feed,
+            runtime,
+        };
+    }
+    if cell.ruled {
+        return Built {
+            routing: Box::new(move |tokens, turn| {
+                let model = &models[(turn % models.len() as u64) as usize];
+                route_ruled(&registry, &policies, model, route, Some(tokens), None)
+            }),
+            feed,
+            runtime,
+        };
+    }
+    if pair && route == Route::Http {
+        assert!(
+            end.is_none(),
+            "a pair cell on the HTTP route takes no --end"
+        );
+        // A closure of its own: a pair cell on the gRPC route runs the code
+        // it ran before this route's.
+        let routing: Routing = Box::new(move |tokens, turn| {
+            let model = &models[(turn % models.len() as u64) as usize];
+            route_pair_asked(&registry, &policies, model, Some(tokens))
+        });
+        return Built {
+            routing,
             feed,
             runtime,
         };
@@ -851,6 +1421,20 @@ fn main() {
         feed,
         runtime: _engine_runtime,
     } = build(&cell);
+    // A cell under a controller starts behind the controller's first
+    // placement: until the session stands, the gateway's own engine decides.
+    let mut ahead = 0u64;
+    if cell.path == "controller" {
+        let waited = Instant::now();
+        while controller_placed(&recorder.render()) == 0 {
+            assert!(
+                waited.elapsed() < Duration::from_secs(20),
+                "the controller placed no request"
+            );
+            black_box(routing(tokens_at(ahead), ahead));
+            ahead += 1;
+        }
+    }
     // The path's first sight of the pool, untimed: what a registration and
     // the first request after it build once.
     let warm = (cell.workers as u64 * 8).max(4_096) * cell.models.max(1) as u64;
@@ -977,8 +1561,28 @@ fn main() {
         // it was before this flag.
         println!("prompt=text");
     }
+    if let Some(policy) = &cell.encode_policy {
+        // The encode side's policy where the cell names one, on a line of
+        // its own too: two encode cells' lines differ by nothing else.
+        println!("encode_policy={policy}");
+    }
+    if cell.doubted {
+        // The doubted fleet on a line of its own, as the two above.
+        println!("fleet=doubted");
+    }
+    if cell.ruled {
+        // The route's rule on a line of its own too.
+        println!("rule=first-refused");
+    }
+    if cell.path == "controller" {
+        // What the controller's answer placed, of every decision the cell
+        // made, the untimed ones too, on a line of its own.
+        let untimed = ahead + warm + CALLER_WARM * cell.models.max(1) as u64 * cell.callers as u64;
+        let by_controller = controller_placed(&recorder.render());
+        println!("controller_placed={by_controller} of={}", untimed + total);
+    }
     println!(
-        "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
+        "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
         cell.path,
         cell.route,
         cell.policy,
@@ -991,6 +1595,7 @@ fn main() {
         cell.models,
         cell.pair,
         cell.encode_side,
+        cell.encode,
         cell
             .end
             .map_or_else(|| "dropped".to_owned(), |end| format!("{end:?}").to_lowercase()),

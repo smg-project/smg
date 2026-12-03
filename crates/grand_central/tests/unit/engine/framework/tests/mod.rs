@@ -8,8 +8,8 @@ use crate::{
     document::spec::{self, PolicySpec, Recovery, RulePlaced},
     engine::{
         decision::{self, Pair},
-        sticky_sessions::DecodeVerdict,
-        view::{self, Health, Identity, MediaCounts, Role, Session, WorkerId},
+        sticky_sessions::{DecodeVerdict, SessionExpiry, SessionSides},
+        view::{self, AffinityFacts, Health, Identity, MediaCounts, Role, Session, WorkerId},
     },
     policies::{
         manual::Manual,
@@ -23,8 +23,11 @@ use crate::{
         pickers::{self, Best, CountFirst},
         scorers::{self, LeastRequests},
     },
+    tracking::lease::{Lease, Membership, Outcome, ReleaseReason, Side, Signal},
 };
 
+#[cfg(feature = "in-process")]
+mod binding_rest;
 mod class_tables;
 mod columns_and_named_rows;
 mod decode_again;
@@ -39,6 +42,14 @@ mod sessions;
 mod shadow_decisions;
 mod shadow_reads;
 mod sheds;
+mod side_traces;
+
+impl Binding {
+    /// [`Self::matches_as`], of a binding no engine holds.
+    fn matches(&self, model: &str, phase: Phase) -> bool {
+        self.matches_as(&self.pattern().glob(), model, phase)
+    }
+}
 
 fn candidate(position: u32, in_flight: u32) -> Candidate {
     Candidate {
@@ -373,6 +384,7 @@ const SESSIONS: SessionRule = SessionRule {
     sweep_micros: 0,
     recovery: Recovery::Latest,
     rule_placed: RulePlaced::Told,
+    sides: SessionSides::Any,
 };
 
 /// The least-requests profile under a sessions rule.

@@ -81,6 +81,12 @@ impl LoadReportReader {
         Self { max_age_ms }
     }
 
+    /// The maximum report age this reading holds, or none: the limit a
+    /// built-in stage of the same build is made under.
+    pub(crate) fn max_age_ms(&self) -> Option<u64> {
+        self.max_age_ms
+    }
+
     /// One pass's reads, at the request's clock. A stage that scores many
     /// rows opens one pass a decision and asks it for each row.
     #[inline]

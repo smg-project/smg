@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use smg_worker::identity::basic::Worker;
 
+use super::place::Made;
 use crate::engine::{
     decision::Decision,
     framework::{Engine, PoolRows},
@@ -54,6 +55,13 @@ impl PoolRows for ListRows<'_> {
 /// The decision's instant is written into `facts` here
 /// ([`RequestFacts::now_micros`]), the one `live` was made at.
 ///
+/// `late` is the request its call made, where a call made one. A ring's
+/// walk names the decision's first target alone where that call reads no
+/// other ([`Made::names_first_target_alone`], which keeps the word with
+/// the call) and nobody reads the best rows of the trace
+/// ([`Engine::decide_keyed_among`]). The walk asks where it is reached: no
+/// other request pays for the word.
+///
 /// Marked for inlining across the crate line: the single decision that
 /// calls it is compiled for its host's maker, in the host's crate. Without
 /// the mark the call stays, 33 instructions a decision.
@@ -67,6 +75,7 @@ pub(super) fn decide(
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
+    late: Option<&Made<'_, '_>>,
 ) -> Option<Decision> {
     facts.now_micros = live.now_micros();
     let rows = ListRows {
@@ -74,7 +83,8 @@ pub(super) fn decide(
         workers,
         live,
     };
-    engine.decide_keyed_among(facts, &rows, cx, records.regular())
+    let first_alone = move || live.is_unread() && late.is_some_and(Made::names_first_target_alone);
+    engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
 }
 
 #[cfg(test)]

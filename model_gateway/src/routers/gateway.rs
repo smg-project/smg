@@ -46,6 +46,7 @@ use openai_protocol::{
 };
 use smg_data_connector::MemoryConfig;
 use smg_external_router::spec_for_provider;
+use smg_grand_central::engine::{LentList, Phase};
 use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
@@ -58,7 +59,8 @@ use crate::{
         common::{
             body_policy::REASON_MODEL_SELECTION,
             header_utils::ROUTING_KEY_HINT_MAX_BYTES,
-            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            pair_index::PdWire,
+            snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error as route_error,
         factory::{router_ids, RouterId},
@@ -360,6 +362,118 @@ impl Gateway {
         weights
     }
 
+    /// `weights`, the families' weights by their pools' sizes
+    /// ([`Self::family_weights`]), with each family that the labels of the
+    /// model's binding reach weighed by the workers they leave it, where
+    /// Grand Central places the request
+    /// ([`InProcess::labelled_count`](smg_grand_central::engine::InProcess::labelled_count)).
+    /// A regular family's pool is asked at the single phase. A pair
+    /// family's two sides are asked at the prefill's, over the lists its
+    /// route lends: a pair's decode is held to the labels of the binding
+    /// its prefill's lookup finds. The EPD family's encoders are asked at
+    /// the encode's, and are left out where the plan places no encode
+    /// request: under a pair plan the family is weighed by its pair alone.
+    /// A family weighs the sum of its sides' counts where each side of its
+    /// pair holds a worker, else nothing: its router would shed each
+    /// request under the labels' name while another family has weight.
+    /// Encoders add to the sum and take nothing from it: a family whose
+    /// encoders carry no label still serves a request with no item, which
+    /// its route holds to its pair alone.
+    ///
+    /// The draw states what a router's placement states: the model's own
+    /// name behind an alias. The count is the engine's: the gateway keeps
+    /// no rule of what carries a label. A family's shadow stands as the
+    /// pools' sizes judged it ([`Self::family_weights`]): a family that
+    /// stands aside is asked nothing.
+    ///
+    /// The weights stand as they were:
+    ///
+    /// - With no engine, and for a request that names no model.
+    /// - Where fewer than two families have weight: the draw has one
+    ///   answer, and nothing is asked.
+    /// - For a kind of family, regular or pair, that hears no count at its
+    ///   first phase: the labelled binding places no request of that kind,
+    ///   the model's binding lists no label, or no one binding takes the
+    ///   model's every request (the call's own page lists each case). The
+    ///   kind is asked no more: under a document that binds no label that
+    ///   is one read of a flag a kind.
+    /// - Where that leaves no family a weight: the drawn family's router
+    ///   sheds the request under the labels' name, as before. With every
+    ///   weight at zero the default router would answer in its place.
+    ///
+    /// A kind that keeps its pools' sizes beside one whose families hold
+    /// no labelled worker takes the model's every request, and its route
+    /// refuses them where no binding places them.
+    fn by_labelled_workers(
+        &self,
+        model: Option<&str>,
+        snapshot: &ModelWorkerSnapshot,
+        weights: [usize; ROUTER_FAMILIES.len()],
+    ) -> [usize; ROUTER_FAMILIES.len()] {
+        let engine = self
+            .policies
+            .as_ref()
+            .and_then(|policies| policies.engine());
+        let (Some(engine), Some(model)) = (engine, model) else {
+            return weights;
+        };
+        if weights.iter().filter(|weight| **weight > 0).count() < 2 {
+            return weights;
+        }
+        let canonical = self.worker_registry.resolve_model_alias(model);
+        let model = canonical.as_deref().unwrap_or(model);
+        let count = |phase: Phase, list: LentList<'_>| engine.labelled_count(model, phase, list);
+        // A family's weight by its sides. `None` where its kind's first
+        // phase hears nothing: the single phase, or a pair's prefill.
+        let of_sides = |pools: &[RoutingPool]| {
+            if let [pool] = *pools {
+                return count(Phase::Single, snapshot.lent(pool));
+            }
+            let http = pools.contains(&RoutingPool::HttpPrefill);
+            let wire = if http { PdWire::Http } else { PdWire::Grpc };
+            // The engine is the policies' own: they are there.
+            let pairing = self.policies.as_ref()?.pd_pairing_mode();
+            let pairs = snapshot.pd_pairs(wire, pairing);
+            let ([prefills, decodes], _) = pairs.lent();
+            // A pair's two sides are held to the labels of the binding its
+            // prefill's lookup finds.
+            let prefill = count(Phase::Prefill, prefills)?;
+            let decode = count(Phase::Prefill, decodes)?;
+            // Encoders are a side where the plan places the encode phase.
+            // They add to the weight and never empty it: a request with no
+            // item is held to its pair alone.
+            let encode = if pools.contains(&RoutingPool::GrpcEncode) {
+                count(Phase::Encode, snapshot.lent(RoutingPool::GrpcEncode))
+            } else {
+                None
+            };
+            let held = prefill > 0 && decode > 0;
+            Some(if held {
+                prefill + decode + encode.unwrap_or(0)
+            } else {
+                0
+            })
+        };
+        let mut labelled = weights;
+        // A kind of family, regular or pair, that hears no count keeps its
+        // pools' sizes, and is asked no more.
+        let mut unheard = [false; 2];
+        for (weight, family) in labelled.iter_mut().zip(&ROUTER_FAMILIES) {
+            let kind = usize::from(family.pools.len() > 1);
+            if *weight == 0 || unheard[kind] {
+                continue;
+            }
+            let asked = of_sides(family.pools);
+            unheard[kind] = asked.is_none();
+            *weight = asked.unwrap_or(*weight);
+        }
+        if labelled.iter().all(|weight| *weight == 0) {
+            weights
+        } else {
+            labelled
+        }
+    }
+
     /// One router drawn with probability proportional to its family's
     /// weight, `weights` in [`ROUTER_FAMILIES`] order ([`Self::family_weights`]
     /// for the model-serving draw; other routes weigh the families their own
@@ -414,7 +528,10 @@ impl Gateway {
     /// the wire the family selects over, which is how a worker on a transport
     /// the family cannot use (ZMQ prefill or decode) no longer counts; a
     /// family with one pool missing takes the request only when no family
-    /// has weight (see [`Self::incomplete_disaggregated_router`]).
+    /// has weight (see [`Self::incomplete_disaggregated_router`]). Under a
+    /// binding that lists labels a family that the binding places is
+    /// weighted by the workers that carry them
+    /// ([`Self::by_labelled_workers`]).
     fn select_router_for_model(&self, model_id: Option<&str>) -> Option<Arc<dyn RouterTrait>> {
         let snapshot = self
             .worker_registry
@@ -426,6 +543,7 @@ impl Gateway {
         }
         let size = |pool: RoutingPool| snapshot.pool(pool).len();
         let weights = self.family_weights(size);
+        let weights = self.by_labelled_workers(model_id, &snapshot, weights);
         self.pick_router_by_weights(&weights).or_else(|| {
             self.incomplete_disaggregated_router(
                 size(RoutingPool::GrpcEncode),
@@ -1152,6 +1270,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1162,7 +1281,7 @@ impl RouterTrait for Gateway {
         };
         let model = body.model.as_deref();
         self.dispatch(model, miss, |router| async move {
-            router.route_realtime_session(headers, body).await
+            router.route_realtime_session(headers, caller, body).await
         })
         .await
     }
@@ -1170,6 +1289,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1180,7 +1300,9 @@ impl RouterTrait for Gateway {
         };
         let model = body.session.model.as_deref();
         self.dispatch(model, miss, |router| async move {
-            router.route_realtime_client_secret(headers, body).await
+            router
+                .route_realtime_client_secret(headers, caller, body)
+                .await
         })
         .await
     }
@@ -1188,6 +1310,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1199,7 +1322,7 @@ impl RouterTrait for Gateway {
         let model = body.model.as_deref();
         self.dispatch(model, miss, |router| async move {
             router
-                .route_realtime_transcription_session(headers, body)
+                .route_realtime_transcription_session(headers, caller, body)
                 .await
         })
         .await
@@ -1245,6 +1368,10 @@ impl std::fmt::Debug for Gateway {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/routers/gateway/labelled_draw.rs"]
+mod labelled_draw;
 
 #[cfg(test)]
 mod tests {
@@ -1520,13 +1647,14 @@ mod tests {
             ),
             (
                 gateway
-                    .route_realtime_session(None, &body(json!({"type": "realtime"})))
+                    .route_realtime_session(None, None, &body(json!({"type": "realtime"})))
                     .await,
                 "No router available for realtime session request",
             ),
             (
                 gateway
                     .route_realtime_client_secret(
+                        None,
                         None,
                         &body(json!({"session": {"type": "realtime"}})),
                     )
@@ -1536,6 +1664,7 @@ mod tests {
             (
                 gateway
                     .route_realtime_transcription_session(
+                        None,
                         None,
                         &body(json!({"type": "transcription"})),
                     )

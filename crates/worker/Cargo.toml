@@ -96,7 +96,7 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_with.workspace = true
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, optional = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tonic = { workspace = true, optional = true }
 tonic-prost = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }

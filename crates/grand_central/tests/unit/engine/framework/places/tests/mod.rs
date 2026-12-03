@@ -24,6 +24,7 @@ use crate::{
     tracking::lease::{Lease, Side},
 };
 
+mod held_side;
 mod named_decode;
 
 /// A ready row at `position`, under an id and a stable key of its own.
@@ -135,8 +136,8 @@ fn by_the_pass(decision: &Decision) -> Option<u32> {
 /// rows, for a request with no key: no target stands outside the
 /// places, and the presets that place a request by its pool alone place
 /// every one. A preset with its filters folds them into one test of a row,
-/// asked in one pass (`keep_folded`): that pass steps aside for a request
-/// held to places, and the staged pass decides.
+/// asked in one pass (`keep_folded`) behind its lead (`leads`): the lead
+/// sends a request held to places to the staged pass, which decides.
 fn no_preset_hands_a_target_outside_the_places(rows: u32) {
     let places = [2, 5];
     let by_pool = [
@@ -285,46 +286,34 @@ fn the_draw_steps_aside_for_a_request_held_to_places() {
     }
 }
 
-/// The draw over rows written when asked steps aside too: handed a
-/// request held to places, it draws nothing, every row is written once and
-/// the whole pass decides among the places.
+/// The draw over rows written when asked is handed no request held to
+/// places: its host asks no draw of one, writes its list whole and asks
+/// the whole decision, whose draw steps aside as above. A host that hands
+/// the written draw such a request stops a debug build.
 #[cfg(feature = "in-process")]
+#[cfg(debug_assertions)]
 #[test]
-fn the_written_draw_steps_aside_for_a_request_held_to_places() {
+#[should_panic(expected = "a request held to places is asked no draw over rows written when asked")]
+fn a_written_draw_handed_a_request_held_to_places_stops_a_debug_build() {
     let engine = stock("random", true);
     let fixed = pool(4 * DRAW_FROM as u32);
-    let places = [3, 40];
-    for seed in 0..16 {
-        let request = facts(seed);
-        let unsaid = of(&fixed);
-        let drawn = engine
-            .drawn_for(&request, &unsaid, fixed.len())
-            .expect("a draw's decision");
-        let mut rows = vec![Candidate::default(); fixed.len()];
-        let mut written = 0_usize;
-        let mut write = |fixed: &Candidate, row: &mut Candidate| {
-            written += 1;
-            *row = *fixed;
-        };
-        let (cx, mut scratch) = (stating(&places), Scratch::new());
-        let decision = engine.decide_drawn(
-            drawn,
-            &request,
-            &unsaid,
-            &fixed,
-            &mut rows,
-            &mut write,
-            &cx,
-            &mut scratch,
-        );
-        assert_eq!(written, fixed.len(), "the whole pass reads every row");
-        assert_eq!(by_the_pass(&decision), Some(2), "seed {seed}");
-        let named = named(&decision);
-        assert!(
-            named.iter().all(|place| places.contains(place)),
-            "{named:?}"
-        );
-    }
+    let (request, unsaid) = (facts(0), of(&fixed));
+    let drawn = engine
+        .drawn_for(&request, &unsaid, fixed.len())
+        .expect("a draw's decision");
+    let mut rows = vec![Candidate::default(); fixed.len()];
+    let mut write = |fixed: &Candidate, row: &mut Candidate| *row = *fixed;
+    let (cx, mut scratch) = (stating(&[3, 40]), Scratch::new());
+    let _decision = engine.decide_drawn(
+        drawn,
+        &request,
+        &unsaid,
+        &fixed,
+        &mut rows,
+        &mut write,
+        &cx,
+        &mut scratch,
+    );
 }
 
 /// A pool of `engines` engines of `ranks` rows each, listed engine after
@@ -577,6 +566,7 @@ fn a_pin_outside_the_places_stands_and_the_worker_picked_is_claimed_beside_it() 
             sweep_micros: 10_000_000,
             recovery,
             rule_placed: RulePlaced::Told,
+            sides: Default::default(),
         };
         let profile = bare("random", vec![], Box::new(Random));
         let binding = Binding {

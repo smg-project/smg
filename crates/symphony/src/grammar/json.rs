@@ -9,32 +9,59 @@ use openai_protocol::common::Tool;
 use serde_json::Value;
 
 use super::{calls, CallMarkers, Count, Grammar, Tag, WayIn};
-use crate::format::{Emits, Format, Whitespace};
+use crate::{
+    format::{Emits, Format, Whitespace},
+    shape::Layout,
+};
 
 /// The arguments a tool's schema accepts, written as free JSON: no engine style, no word left
 /// out, the whitespace between tokens as JSON has it. Every JSON spelling's call puts this grammar
 /// after the tool's name, and so does the shaped syntax's JSON arguments.
 pub(super) fn arguments(tool: &Tool) -> Grammar {
+    arguments_without(tool, &[])
+}
+
+/// The same arguments, their strings and keys holding none of `excludes`.
+pub(super) fn arguments_without(tool: &Tool, excludes: &[String]) -> Grammar {
     Grammar::JsonSchema {
         schema: Arc::new(tool.function.parameters_schema().clone()),
         style: None,
-        excludes: Vec::new(),
+        excludes: excludes.to_vec(),
         whitespace: Whitespace::Free,
     }
 }
 
 /// The JSON family: each call is the call markers around one JSON object whose `name` is the
-/// tool's and whose `arguments` the tool's schema accepts, the template's newlines included.
-pub(super) fn calls(markers: &CallMarkers<'_>, tools: &[&Tool], count: Count<'_>) -> Grammar {
+/// tool's and whose `arguments` the tool's schema accepts. Where the table's layout writes a
+/// call's header and trailer ([`Layout::json_call`]), the object is spelled as they say; a table
+/// that gives none, or a call that does not fit, takes the family's spelling, the Qwen
+/// templates' newlines and blanks.
+pub(super) fn calls(
+    markers: &CallMarkers<'_>,
+    layout: Option<&Layout>,
+    tools: &[&Tool],
+    count: Count<'_>,
+) -> Grammar {
     let tags = tools
         .iter()
         .map(|tool| {
-            let name = Value::String(tool.function.name.clone());
-            Tag::new(
-                format!("{}\n{{\"name\": {name}, \"arguments\": ", markers.call_open),
-                arguments(tool),
-                format!("}}\n{}", markers.call_close),
-            )
+            let name = Value::String(tool.function.name.clone()).to_string();
+            // A header writes its own quotes around the name: it takes the string's text.
+            let text = name
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+                .unwrap_or(&name);
+            let (begin, end) = match layout.and_then(|layout| layout.json_call(text)) {
+                Some((header, trailer)) => (
+                    format!("{}{header}", markers.call_open),
+                    format!("{trailer}{}", markers.call_close),
+                ),
+                None => (
+                    format!("{}\n{{\"name\": {name}, \"arguments\": ", markers.call_open),
+                    format!("}}\n{}", markers.call_close),
+                ),
+            };
+            Tag::new(begin, arguments(tool), end)
         })
         .collect();
     count.triggered(vec![markers.call_open.to_string()], tags)

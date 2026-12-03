@@ -2,21 +2,25 @@
 //! among the rows the filters kept. None allocates per decision.
 //!
 //! The draw helpers of this file (`draw_kept`, `push_drawn`, `target_of`,
-//! `below_band`) also serve the pickers of the named policies.
+//! `below_band`, `draw_alone`, `draw_among`) also serve the pickers of the
+//! named policies.
 
 use crate::{
     document::spec::Needs,
     engine::{
         decision::{Target, Targets, MAX_TARGETS},
-        framework::{top_drawn, top_pass, Picker, Shortlist, TieBand, DRAW_BOUND},
+        framework::{top_drawn, top_pass, Picker, PoolWord, Shortlist, TieBand, DRAW_BOUND},
         view::{Candidate, PoolFacts, RequestFacts},
     },
+    fresh_seed,
     stages::lifecycle::Lifecycle,
     Draw,
 };
 
 /// The best score first, ties drawn uniformly from the decision's seed, then
-/// the next best as alternates.
+/// the next best as alternates. Over rows no stage orders every row ties, so
+/// a place's pick is one draw of the calling thread's own and names no
+/// alternate ([`Picker::pick_alone`]).
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Best;
@@ -93,25 +97,11 @@ fn draw_flat(
         rows += 1;
     }
     let fills = picks.len().min(rows);
-    // A slot's rank among the band's rows left, counted from the last as a
-    // slot's draw counts it, becomes its rank among all of them: past each
-    // row taken at or before it. `ranks` ascends, and `slots` names the slot
-    // of each.
+    // `ranks` ascends, and `slots` names the slot of each.
     let mut ranks = [usize::MAX; MAX_TARGETS];
     let mut slots = [0usize; MAX_TARGETS];
     for slot in 0..fills {
-        let left = rows - slot;
-        let back = if left > 1 { draw.below(left) } else { 0 };
-        let mut rank = left - 1 - back;
-        let mut at = 0;
-        while at < slot && ranks[at] <= rank {
-            rank += 1;
-            at += 1;
-        }
-        ranks.copy_within(at..slot, at + 1);
-        slots.copy_within(at..slot, at + 1);
-        ranks[at] = rank;
-        slots[at] = slot;
+        draw_rank(draw, rows, slot, &mut ranks, &mut slots);
     }
     // Where every row is of the band, a row's rank is its place.
     if rows == scores.len() {
@@ -134,6 +124,45 @@ fn draw_flat(
         }
     }
     fills
+}
+
+/// One slot of a flat band of `rows` rows, drawn by rank. The slot's rank
+/// among the band's rows left, counted from the last as a slot's draw
+/// counts it ([`draw_in_band`]: one value of `draw` while two rows are
+/// left, none for the last), becomes its rank among all of them: past each
+/// row taken at or before it. `ranks` holds the ranks of the slots before
+/// `slot` in ascending order and `slots` the slot of each: both take this
+/// one, and its rank comes back.
+#[inline(always)]
+fn draw_rank(
+    draw: &mut Draw,
+    rows: usize,
+    slot: usize,
+    ranks: &mut [usize; MAX_TARGETS],
+    slots: &mut [usize; MAX_TARGETS],
+) -> usize {
+    let left = rows - slot;
+    let back = if left > 1 { draw.below(left) } else { 0 };
+    let rank = left - 1 - back;
+    // One pass from the last rank down. With `at` ranks before it the
+    // slot's rank among all rows is `rank + at`. The ranks ascend and no
+    // two are equal, so once a rank stands at or before that place every
+    // rank before it does: the first such rank ends the pass. Each rank
+    // behind moves up a place, with its slot: three at the most, moved
+    // one by one. By count a call that moves a range costs more than
+    // every move here. A pass that counts the ranks before the slot first
+    // and moves the ranks behind it second costs more too: the second
+    // loop is laid wide, for four moves a pass that no draw makes.
+    let mut at = slot;
+    while at > 0 && ranks[at - 1] > rank + (at - 1) {
+        ranks[at] = ranks[at - 1];
+        slots[at] = slots[at - 1];
+        at -= 1;
+    }
+    let rank = rank + at;
+    ranks[at] = rank;
+    slots[at] = slot;
+    rank
 }
 
 /// Whether the entry at `at` of the five best stands alone in its band: no
@@ -359,6 +388,60 @@ fn draw_left(
     taken.len()
 }
 
+/// Whether every row of `scores` scores alike, two rows or more, under a
+/// band of zero or more: a pool the ranked push has nothing to rank in
+/// ([`push_alike`]). A score that is no number equals none, so a pool that
+/// holds one is not alike. Under a band below zero a row lies below its
+/// own band and each is its slot's pick with no draw: such a pool stays
+/// with the ranked push. The first two rows are compared first: a pool
+/// whose rows differ is told apart there.
+#[inline(always)]
+fn alike(scores: &[f32], band: TieBand) -> bool {
+    match scores {
+        [first, second, behind @ ..] => {
+            first == second && band.0 >= 0.0 && all_score(behind, *first)
+        }
+        _ => false,
+    }
+}
+
+/// Whether every row of `rows` scores `level`. The rows are read sixteen at
+/// a time, what that leaves four at a time, and the last of them one by
+/// one. A chunk's tests fold into one answer with no way out inside it, so
+/// they may be laid wide, and a pool that differs is left between chunks.
+#[inline(always)]
+fn all_score(rows: &[f32], level: f32) -> bool {
+    let whole = |chunk: &[f32]| {
+        chunk
+            .iter()
+            .fold(true, |all, &score| all & (score == level))
+    };
+    let (wide, rest) = rows.as_chunks::<16>();
+    let (narrow, last) = rest.as_chunks::<4>();
+    wide.iter().all(|chunk| whole(chunk))
+        && narrow.iter().all(|chunk| whole(chunk))
+        && last.iter().all(|&score| score == level)
+}
+
+/// The ranked push over `rows` rows that all score alike ([`alike`]). The
+/// pool is one flat band from its first slot to its last and a rank is its
+/// row, so each slot is drawn by rank at once ([`draw_rank`]): no pass
+/// keeps the best scores and none counts the band. The targets are the
+/// ranked push's, seed for seed.
+fn push_alike(
+    mut draw: Draw,
+    candidates: &[Candidate],
+    kept: &[u32],
+    rows: usize,
+    out: &mut Targets,
+) {
+    let (mut ranks, mut order) = ([usize::MAX; MAX_TARGETS], [0usize; MAX_TARGETS]);
+    for slot in 0..MAX_TARGETS.min(kept.len()).min(rows) {
+        let row = draw_rank(&mut draw, rows, slot, &mut ranks, &mut order);
+        out.push(target_of(&candidates[kept[row] as usize]));
+    }
+}
+
 /// Push the kept positions in descending score order, ties by draw
 /// ([`draw_ranked`]). The rows drawn live in a fixed array: nothing is
 /// allocated.
@@ -474,6 +557,17 @@ pub(crate) fn push_drawn(candidates: &[Candidate], kept: &[u32], out: &mut Targe
     }
 }
 
+/// The targets of a rotation's turn over `kept`, which holds one row or
+/// more: the row at `turn`, counted round the rows kept, then the rows kept
+/// behind it in their order, wrapping, as far as a decision names targets.
+pub(crate) fn push_turn(candidates: &[Candidate], kept: &[u32], turn: usize, out: &mut Targets) {
+    for k in 0..MAX_TARGETS.min(kept.len()) {
+        out.push(target_of(
+            &candidates[kept[(turn + k) % kept.len()] as usize],
+        ));
+    }
+}
+
 /// One uniform draw over the rows of the pool `keep` keeps, or over those
 /// but the row `except`: a row is drawn again while it is refused, and each
 /// refusal counts into `refused`. `None` once [`DRAW_BOUND`] rows were
@@ -502,6 +596,48 @@ pub(crate) fn draw_kept(
     None
 }
 
+/// One pick over a pool no stage orders: a uniform draw over the pool, drawn
+/// again while its worker is refused, [`DRAW_BOUND`] draws at most. That is
+/// a uniform draw over the workers `keep` keeps. The draws are the calling
+/// thread's own (`fresh_seed`), as the seed of a request that states none
+/// is: no word is shared, and two processes draw apart. Past the bound the
+/// pool is left to its caller's pass ([`draw_among`]).
+///
+/// The first draw stands here, in line: over a pool whose workers are ready
+/// it lands, and that request runs no draw behind it ([`drawn_again`]).
+#[inline]
+pub(crate) fn draw_alone(
+    pool: &PoolWord<'_>,
+    keep: &mut dyn FnMut(usize) -> bool,
+) -> Option<usize> {
+    if pool.rows == 0 {
+        return None;
+    }
+    let mut draw = Draw::new(fresh_seed());
+    let first = draw.below(pool.rows);
+    if keep(first) {
+        return Some(first);
+    }
+    drawn_again(draw, pool.rows, keep)
+}
+
+/// The draws of [`draw_alone`] behind a first that was refused: the same
+/// sequence drawn on, to [`DRAW_BOUND`] draws in all. Out of line: a request
+/// whose first draw lands runs none of this.
+#[inline(never)]
+fn drawn_again(mut draw: Draw, rows: usize, keep: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+    (1..DRAW_BOUND)
+        .map(|_| draw.below(rows))
+        .find(|&at| keep(at))
+}
+
+/// A uniform draw among the `passed` workers a pass kept, of the calling
+/// thread's own.
+#[inline]
+pub(crate) fn draw_among(passed: usize) -> usize {
+    Draw::new(fresh_seed()).below(passed)
+}
+
 impl Picker for Best {
     fn name(&self) -> &'static str {
         "best"
@@ -510,6 +646,27 @@ impl Picker for Best {
     // Picks the best score of the rows kept.
     fn refuses_by_reports(&self) -> bool {
         false
+    }
+
+    // The engine asks where no stage orders a place's rows: every row
+    // ties there, and the pick is the draw between them.
+    fn picks_alone(&self) -> bool {
+        true
+    }
+
+    /// The pick among rows that all tie: one uniform draw over the workers
+    /// `keep` keeps, by the draw `random` picks alone by (`draw_alone`).
+    fn pick_alone(
+        &self,
+        pool: &PoolWord<'_>,
+        keep: &mut dyn FnMut(usize) -> bool,
+    ) -> Option<usize> {
+        draw_alone(pool, keep)
+    }
+
+    /// A uniform draw among the workers a pass kept.
+    fn pick_among(&self, _: u64, passed: usize) -> usize {
+        draw_among(passed)
     }
 
     /// The targets are the best of the rows handed: a rank may put rows in
@@ -533,7 +690,13 @@ impl Picker for Best {
         band: TieBand,
         out: &mut Targets,
     ) {
-        push_ranked::<false>(Draw::new(facts.seed), candidates, kept, scores, band, out);
+        let draw = Draw::new(facts.seed);
+        // Rows that all score alike hold nothing to rank. A scorer that
+        // orders nothing at the request's phase hands such a pool.
+        if alike(scores, band) {
+            return push_alike(draw, candidates, kept, scores.len(), out);
+        }
+        push_ranked::<false>(draw, candidates, kept, scores, band, out);
     }
 }
 
@@ -650,6 +813,166 @@ impl Picker for SampledBest {
             sample: self.sample,
             ..Needs::default()
         }
+    }
+}
+
+/// The targets drawn by score under a temperature. A row weighs
+/// `exp((score - top) / (spread * temperature))`: `top` is the best score
+/// handed and `spread` the best less the lowest. So the best row weighs
+/// one and the lowest `exp(-1 / temperature)`. The pick is drawn by weight
+/// from the decision's seed, and each alternate the same way among the
+/// rows left. The order tends to the scores' own as the temperature falls
+/// and to a uniform draw's as it rises.
+///
+/// Where the spread lies within the profile's tie band, every row ties
+/// under the `best` picker, and every row weighs alike here. Where it
+/// does not, the band is not read: two rows the `best` picker ties are
+/// told apart by their scores. At a temperature of zero the picker is the
+/// `best` picker: the same pick, and the same word to the engine of the
+/// rows it may be handed. It does not pick alone as `best` does
+/// ([`Picker::picks_alone`]): where one pick decides a single request's
+/// place it still runs the whole pass, draws from the decision's seed and
+/// names its alternates.
+///
+/// The classic policy weighs its candidates by the same formula under a
+/// selection temperature. Its candidates are the workers that hold a
+/// request's prefix, weighed by what each holds. This picker's are every
+/// row it is handed, weighed by the profile's combined score. So beside
+/// a stage that scores by prefix affinity this picker's draw can leave
+/// the holders: the classic policy's draw is that stage's own
+/// temperature, and the gateway's settings write theirs there.
+#[derive(Debug)]
+pub struct BestWithTemperature {
+    temperature: f32,
+}
+
+impl BestWithTemperature {
+    /// The picker under `temperature`. One below zero, or no number, is
+    /// read as zero.
+    pub fn new(temperature: f32) -> Self {
+        Self {
+            temperature: temperature.max(0.0),
+        }
+    }
+}
+
+impl Lifecycle for BestWithTemperature {}
+
+/// The step between the values a tempered draw makes of 52 bits of its
+/// stream.
+const UNIT_STEP: f64 = 1.0 / (1u64 << 52) as f64;
+
+/// The key of a tempered draw. `term` is what a row lies below the best
+/// by, over the spread and the temperature: zero or below. `value` is the
+/// row's own value of a draw: its 52 high bits and a half make a number
+/// strictly between zero and one, and the key is the term less that
+/// number's double logarithm. Of rows keyed so, the highest key falls on a
+/// row with the chance of `exp(term)` over the sum of the rows' such
+/// weights.
+#[inline]
+pub(crate) fn tempered_key(term: f64, value: u64) -> f64 {
+    let u = ((value >> 12) as f64 + 0.5) * UNIT_STEP;
+    term - (-u.ln()).ln()
+}
+
+/// The rows of a tempered pick, by their places in `scores`, handed to
+/// `pick` in slot order: as many as a target list holds or `scores` holds.
+/// `temperature` is above zero.
+///
+/// One pass draws every slot and allocates nothing. A row takes one value
+/// `u` of `draw`, strictly between zero and one, and the key
+/// `(score - top) / (spread * temperature) - ln(-ln(u))`. The rows of the
+/// highest keys are the slots, in the order of their keys. That order is
+/// the draw by weight of [`BestWithTemperature`], each slot among the
+/// rows left: the highest of such keys falls on a row with the chance of
+/// its weight over the weights' sum.
+///
+/// A score that is no number ties with the best, as the ranked push reads
+/// it. Under a temperature so low that a key's two terms no longer add,
+/// rows below the best that score alike go out in the order they stand.
+fn draw_tempered(
+    draw: &mut Draw,
+    scores: &[f32],
+    band: TieBand,
+    temperature: f32,
+    mut pick: impl FnMut(usize),
+) {
+    let (mut low, mut top) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &score in scores {
+        low = low.min(score);
+        top = top.max(score);
+    }
+    let top = f64::from(top);
+    let spread = top - f64::from(low);
+    // One over the spread and the temperature: zero where every row ties.
+    let scale = if spread > f64::from(band.0.max(0.0)) {
+        (spread * f64::from(temperature)).recip()
+    } else {
+        0.0
+    };
+    let slots = MAX_TARGETS.min(scores.len());
+    let mut keys = [f64::NEG_INFINITY; MAX_TARGETS];
+    let mut rows = [usize::MAX; MAX_TARGETS];
+    for (row, &score) in scores.iter().enumerate() {
+        let term = (f64::from(score) - top) * scale;
+        let term = if term.is_nan() { 0.0 } else { term };
+        let key = tempered_key(term, draw.next_u64());
+        // Every key is a finite number, so the first rows fill the slots.
+        if key > keys[slots - 1] {
+            let mut at = slots - 1;
+            while at > 0 && key > keys[at - 1] {
+                keys[at] = keys[at - 1];
+                rows[at] = rows[at - 1];
+                at -= 1;
+            }
+            keys[at] = key;
+            rows[at] = row;
+        }
+    }
+    for &row in &rows[..slots] {
+        pick(row);
+    }
+}
+
+impl Picker for BestWithTemperature {
+    fn name(&self) -> &'static str {
+        "best-with-temperature"
+    }
+
+    // Picks by the scores of the rows kept.
+    fn refuses_by_reports(&self) -> bool {
+        false
+    }
+
+    /// At zero the targets are the best of the rows handed, as the `best`
+    /// picker's are: a rank may put rows in front of this picker. Above
+    /// zero any row handed may be drawn, so it is handed every row.
+    fn front_wise(&self) -> bool {
+        self.temperature <= 0.0
+    }
+
+    /// At zero the best scores are taken in their order, as the `best`
+    /// picker takes them. Above zero the draw follows no scorer's order.
+    fn takes_best(&self) -> bool {
+        self.temperature <= 0.0
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        let mut draw = Draw::new(facts.seed);
+        if self.temperature <= 0.0 {
+            return push_ranked::<false>(draw, candidates, kept, scores, band, out);
+        }
+        draw_tempered(&mut draw, scores, band, self.temperature, |row| {
+            out.push(target_of(&candidates[kept[row] as usize]));
+        });
     }
 }
 

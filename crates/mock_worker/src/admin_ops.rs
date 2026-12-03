@@ -132,9 +132,9 @@ impl AdminOps {
     }
 
     /// One encode request served by an encode worker (`encodes` in the
-    /// status): the vLLM wire's encoder completion or the TokenSpeed wire's
-    /// `Encode`. The gateway's own per-worker request count does not see the
-    /// encode side, so a bed reads it here.
+    /// status): the vLLM wire's encoder completion or the TokenSpeed and the
+    /// SGLang wires' `Encode`. The gateway's own per-worker request count
+    /// does not see the encode side, so a bed reads it here.
     pub fn record_encode(&self) {
         self.encodes.fetch_add(1, Ordering::Relaxed);
     }

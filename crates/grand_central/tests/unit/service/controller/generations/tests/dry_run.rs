@@ -339,12 +339,12 @@ fn a_dry_runs_time_by_the_documents_size() {
         }
         micros.sort_unstable();
         writeln!(
-                out,
-                "DRY bytes={} bindings={bindings} rounds={ROUNDS} median_us={} worst_us={} diff_bytes={diff}",
-                document.len(),
-                micros[ROUNDS / 2],
-                micros[ROUNDS - 1]
-            )
-            .expect("stdout");
+            out,
+            "DRY bytes={} bindings={bindings} rounds={ROUNDS} median_us={} worst_us={} diff_bytes={diff}",
+            document.len(),
+            micros[ROUNDS / 2],
+            micros[ROUNDS - 1]
+        )
+        .expect("stdout");
     }
 }
