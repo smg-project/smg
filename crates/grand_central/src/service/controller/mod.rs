@@ -565,7 +565,6 @@ impl Controller {
         // lent it once, ahead of the first decision, and its one engine
         // holds it under every policy spec it applies.
         journal.0.lend_cache_indexes(workers.cache_indexes());
-        let prober = worker_objects::Prober::new(Arc::clone(&workers), elector.fence());
         // The load monitor is built stopped, ahead of the deciding threads:
         // each takes its channel at its start, and the serve runs its task.
         let monitor = worker_objects::LoadMonitor::new(&workers, config.load_poll_interval);
@@ -583,6 +582,10 @@ impl Controller {
         // its one writer: the serve hands the writer to the standby it
         // runs, and `Shared` and the readiness hold the lag to read it.
         let (lag_writer, lag) = Lag::new(standby::synced_within(config.load_poll_interval));
+        // The prober reads in that lag when this replica last heard a
+        // leader: a term's loop arms its rows from there.
+        let prober =
+            worker_objects::Prober::new(Arc::clone(&workers), elector.fence(), Arc::clone(&lag));
         // No method of the shared state returns its store or the log that
         // store journals to: the run loop's handle of the store and the
         // readiness's handle of the log are taken here, ahead of it.
