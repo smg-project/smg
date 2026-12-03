@@ -19,7 +19,7 @@ use super::{
     lease_on_file::{
         target, Bed, Event, DISPATCH_TTL, GATEWAY, GENERATION, ISSUED_MICROS, KEY, SINCE, TOKENS,
     },
-    open,
+    open, IDLES,
 };
 use crate::{
     engine::{
@@ -545,7 +545,7 @@ fn a_decodes_release_behind_a_dispatch_elsewhere_takes_back_no_claim() {
         let seen = pins();
         let claim = |world: &StoreSnapshot| {
             let table = world.spec().engine().sessions();
-            table.claim(DECODE_KEY, seen, on, ISSUED_MICROS)
+            table.claim(DECODE_KEY, seen, on, ISSUED_MICROS, &IDLES)
         };
         assert_eq!(bed.store.deciding(claim), Claim::Made(on));
     };
