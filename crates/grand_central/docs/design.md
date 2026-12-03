@@ -5215,8 +5215,9 @@ sent it.
 
 The dial is plain by default. Under a root file (`--grand-central-ca-cert-path`) it is TLS and
 never plain: the gateway trusts that root alone and holds the controller's certificate to the
-address's host. Its start reads the file as the dial does. A file it cannot read, one with a
-block that does not decode, or one that holds no certificate refuses the start. Of
+address's host. Its start reads the file as the dial does, by the crate's own call
+(`PemFile::check_as_root`). A file it cannot read, one with a block that does not decode, or one
+that holds no certificate refuses the start. Of
 the list itself one thing is not built: the gateway presents no certificate of its own. Under
 mutual TLS the contract holds the name to the certificate's subject, and the change that brings
 the gateway's certificate settles the name there.

@@ -790,6 +790,7 @@ For example, the watch may start again while a request is running. Its lease sta
 `LinkKeeper::start` does the following and the dialing above in one task, for a host that asks a controller for its decisions.
 
 - It takes the settings of the dial, the store, the host's `Objects` and a function it calls after each event the store takes.
+- `PemFile::check_as_root()` reads a root file once, for a host to call at its start, ahead of the first dial. It refuses a file nobody can read, one with a block that does not decode, and one that holds no certificate: under such a root every dial fails.
 - `link()` is the host's one link, there from the start. With no session standing, an ask on it answers `DecisionUnavailable::Ended` and a report waits for the next session.
 - The keeper opens the watch on the link's channel, so one session stands for the gateway id.
 - After a session's end, or a dial that fails, it waits and dials the link again in place. The wait is 250 ms at first and doubles each time, up to five seconds.
