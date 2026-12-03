@@ -168,6 +168,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn decode_zmq_engine_count(mut self, count: Option<usize>) -> Self {
+        self.config.decode_zmq_engine_count = count;
+        self
+    }
+
     pub fn connection_mode(mut self, mode: ConnectionMode) -> Self {
         self.config.connection_mode = mode;
         self

@@ -104,6 +104,9 @@ pub struct RouterConfig {
     /// several at the handshake. HTTP/gRPC workers ignore this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zmq_engine_count: Option<usize>,
+    /// Overrides `zmq_engine_count` for startup ZMQ decode workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_zmq_engine_count: Option<usize>,
     pub policy: PolicyConfig,
     /// Token positions at which serving engines retain reusable prefix state;
     /// cache-affinity policies hash request heads at the deepest applicable
@@ -2118,6 +2121,7 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             startup_worker_runtime_type: None,
             zmq_engine_count: None,
+            decode_zmq_engine_count: None,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,

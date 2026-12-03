@@ -565,6 +565,7 @@ struct Router {
     decode_policy: Option<PolicyType>,
     decode_selector: HashMap<String, String>,
     decode_urls: Option<Vec<String>>,
+    decode_zmq_engine_count: Option<usize>,
     disable_circuit_breaker: bool,
     disable_health_check: bool,
     disable_load_monitoring: bool,
@@ -1439,6 +1440,7 @@ impl Router {
             .connection_mode(self.connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .zmq_engine_count(self.zmq_engine_count)
+            .decode_zmq_engine_count(self.decode_zmq_engine_count)
             .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
@@ -1673,6 +1675,7 @@ impl Router {
         decode_policy = None,
         decode_selector = HashMap::new(),
         decode_urls = None,
+        decode_zmq_engine_count = None,
         disable_circuit_breaker = false,
         disable_health_check = false,
         disable_load_monitoring = false,
@@ -1909,6 +1912,7 @@ impl Router {
         decode_policy: Option<PolicyType>,
         decode_selector: HashMap<String, String>,
         decode_urls: Option<Vec<String>>,
+        decode_zmq_engine_count: Option<usize>,
         disable_circuit_breaker: bool,
         disable_health_check: bool,
         disable_load_monitoring: bool,
@@ -2201,6 +2205,7 @@ impl Router {
             decode_policy,
             decode_selector,
             decode_urls,
+            decode_zmq_engine_count,
             disable_circuit_breaker,
             disable_health_check,
             disable_load_monitoring,
