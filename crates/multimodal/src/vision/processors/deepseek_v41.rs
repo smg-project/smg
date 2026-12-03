@@ -710,6 +710,22 @@ mod tests {
         assert_eq!((zero.patch_size, zero.downsample_ratio), (1, 1));
     }
 
+    /// `min_pixels` of the config sets the floor below which a small image
+    /// is scaled up; a config without it keeps the default.
+    #[test]
+    fn the_floor_follows_the_min_pixels_key() {
+        let from = |value: serde_json::Value| {
+            let config: PreProcessorConfig = serde_json::from_value(value).unwrap();
+            DeepseekV41Processor::from_preprocessor_config(&config)
+        };
+
+        assert_eq!(
+            from(serde_json::json!({"min_pixels": 1024})).min_pixels,
+            1024
+        );
+        assert_eq!(from(serde_json::json!({})).min_pixels, DEFAULT_MIN_PIXELS);
+    }
+
     #[test]
     fn respects_max_image_tokens() {
         let config: PreProcessorConfig =
