@@ -219,7 +219,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Neither hands an issued id on yet, and each refuses a document that writes the word.
   A host that links the library issues ids through `engine::IssuedSession`.
 
-- A `canary` profile for the encode side of `epd` (`canary.profiles.encode`): the validator refuses it by its path.
+- A picker that places by the `sessions` rule on the encode side of an `epd` canary (`canary.profiles.encode`): the validator refuses it by its path.
   A `canary` under `pd-pair` or `epd` in a host whose stage catalog does not say that a later decode is handed its pair's first decision: `StageRegistry::following_first_decisions`.
   An SMG gateway says the word, in the sum of the placing calls: `StageRegistry::asking_by_placing_calls`.
   The stock controller says it of itself, over every catalog: its file of leases keeps whether the canary took a pair, and the pair's decode call follows that word.
@@ -229,7 +229,8 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A `canary` on a `single` binding is decided in a host's own process and through the stock controller, by `percent`, by `tenants` or by `header`.
   A `canary` on a `pd-pair` or an `epd` binding is decided in the process of a host that says the word, and through the stock controller, by the same three.
   It names its profiles by side of the pair (`canary.profiles`), and a pair falls on one side at its first decision and at its decode decided again.
-  Under `epd` that pair is an encode request's, and each item's encoder runs the binding's own encode profile.
+  Under `epd` that pair is an encode request's.
+  The canary may name a profile for the encode side too (`canary.profiles.encode`): it places each item of a request the canary takes, and the binding's own encode profile places every other request's items.
   A canary stands beside a `shadow` on its binding.
   A canary stands in a document that matches on a fact of the request, on a `single` binding and on a `pd-pair` binding.
 

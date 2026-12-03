@@ -263,8 +263,6 @@ It still calls the policy spec "the policy document".
 
 - `override: allowed` in an SMG gateway and in the standalone service.
 
-- A `canary` profile for the encode side of `epd`.
-
 - A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
 
 - A plugin loaded with no host code.

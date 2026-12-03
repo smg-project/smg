@@ -43,7 +43,7 @@ fn by_request(sheds: bool) -> PolicySpec {
 
 /// The place of the profile `name` in `engine`, as a decision's trace says
 /// a profile: by the order of the profiles' names.
-fn place_of(spec: &PolicySpec, name: &str) -> u16 {
+pub(super) fn place_of(spec: &PolicySpec, name: &str) -> u16 {
     let at = spec.profiles.keys().position(|profile| profile == name);
     at.expect("a profile of the document") as u16
 }

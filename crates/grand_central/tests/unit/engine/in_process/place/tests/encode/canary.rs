@@ -3,7 +3,9 @@
 //! decisions or at neither, and the placement names the pair's two sides by
 //! the profiles that ran them ([`Placement::profile`],
 //! [`Placement::decode_profile`]). Each item's encoder is placed by the
-//! binding's own encode profile, whichever profile decides the pair.
+//! binding's own encode profile, whichever profile decides the pair: but
+//! where the canary names a profile for the encode side, by that profile
+//! for a request the canary takes.
 //!
 //! The classic router holds no canary, so every answer here is the
 //! engine's own.
@@ -17,19 +19,41 @@ use crate::engine::{
     view::{fingerprint, PoolFacts},
 };
 
+/// The canary's profile of the encode side, where it names one.
+const NEXT_ENCODE: &str = "next-encode";
+
 /// An engine under the encode document of [`fewest`], whose caller asks a
 /// pair's decode again behind its prefill, with a canary on its binding
 /// ([`canaried_under`]). The binding's encode profile takes the second
-/// encoder of its list.
+/// encoder of its list, and the canary names no profile for that side.
 fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
+    canaried_on(named, false, by)
+}
+
+/// [`canaried`], and where `encode` is set the canary names a profile for
+/// the encode side too: a copy of the binding's own that takes the first
+/// encoder of its list.
+fn canaried_on(named: [bool; 2], encode: bool, by: &str) -> &'static InProcess {
     let mut catalog = StageRegistry::builtin();
     let added = catalog.picker("takes-encode", taking("takes-encode", 1));
     added.expect("a free name");
     let mut document = fewest(DecodePick::AfterPrefill);
-    let encode = document.profiles.get_mut("encode");
-    let encode = encode.expect("the encode profile");
-    encode.filter.clear();
-    encode.pick = "takes-encode".into();
+    let own = document.profiles.get_mut("encode");
+    let own = own.expect("the encode profile");
+    own.filter.clear();
+    own.pick = "takes-encode".into();
+    if encode {
+        let added = catalog.picker(NEXT_ENCODE, taking(NEXT_ENCODE, 0));
+        added.expect("a free name");
+        let mut twin = own.clone();
+        twin.pick = NEXT_ENCODE.into();
+        document.profiles.insert(NEXT_ENCODE.to_owned(), twin);
+        // The side stands; the requests it decides are written with the
+        // canary's other sides ([`canaried_under`]).
+        let side = serde_json::json!({ "profiles": { "encode": NEXT_ENCODE }, "percent": 1 });
+        document.bindings[0].canary = serde_json::from_value(side).ok();
+        assert!(document.bindings[0].canary.is_some(), "the canary reads");
+    }
     canaried_under(document, catalog, named, by)
 }
 
@@ -76,6 +100,51 @@ fn an_encode_requests_pair_is_its_canarys_at_both_decisions_or_at_neither() {
             };
             let mut placement = engine.place(&request).expect("a placement");
             let stands = (labels.map(Some), (at.0, at.1, vec![1]));
+            assert_eq!(shown(&three, &placement), stands, "{named:?}");
+            placement.sent(Side::Prefill);
+            assert_eq!(placement.decode_again(&request), Ok(()));
+            assert_eq!(shown(&three, &placement), stands, "{named:?}, again");
+        }
+        assert_eq!((engine.faults(), engine.unheard()), (0, 0));
+    }
+}
+
+/// A canary that names a profile for the encode side decides each item's
+/// encoder of a request it takes by that profile: here the first encoder
+/// of the list, where the binding's own encode profile takes the second.
+/// The canary is asked of the request's own facts, so the item falls on
+/// the side its pair falls on, whichever sides of the pair the canary
+/// names, and where it names neither. The placement's labels, its pair and
+/// its encoder say so at the first call, and behind the decode decided
+/// again. A request the canary leaves is the binding's own on its three
+/// sides.
+#[test]
+fn an_encode_requests_item_is_its_canarys_where_the_canary_names_that_side() {
+    let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());
+    let cases = [
+        ([true, true], NEXT, (1, 1)),
+        ([false, true], [OWN[0], NEXT[1]], (0, 1)),
+        ([true, false], [NEXT[0], OWN[1]], (1, 0)),
+        ([false, false], OWN, (0, 0)),
+    ];
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    for (named, taken, places) in cases {
+        let engine = canaried_on(named, true, r#""header": { "name": "x-canary" }"#);
+        let three = Three::of([2, 2, 2], |_, _| false);
+        let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
+        let asked = [(carried, taken, places, 0), (bare, OWN, (0, 0), 1)];
+        for (headers, labels, at, encoder) in asked {
+            let request = PlaceRequest {
+                decode_again: true,
+                headers,
+                ..asking(three.lists(said), items)
+            };
+            let mut placement = engine.place(&request).expect("a placement");
+            let stands = (labels.map(Some), (at.0, at.1, vec![encoder]));
             assert_eq!(shown(&three, &placement), stands, "{named:?}");
             placement.sent(Side::Prefill);
             assert_eq!(placement.decode_again(&request), Ok(()));

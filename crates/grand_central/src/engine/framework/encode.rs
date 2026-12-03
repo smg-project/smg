@@ -1259,6 +1259,14 @@ impl Engine {
     /// item. `placed` holds each placed key's encoder; a request without
     /// items reads no encoder and places none.
     ///
+    /// Under a binding whose canary names a profile for the encode side,
+    /// that profile stands in the binding's own for a request the canary
+    /// takes: in every test of this pass that reads the encode profile,
+    /// the open encoders ahead of the pair among them, and in each key's
+    /// run. The canary is asked of the request's own facts, at the pass's
+    /// start and again by the pair's decision. So a request falls on one
+    /// side of the canary for its pair and for its items.
+    ///
     /// Under a class that takes a prepared input
     /// ([`EncodeHandoff::PreparedInput`]) a profile that places a key by
     /// its text places one item under a load bound, which no field of a
@@ -1438,10 +1446,21 @@ impl Engine {
         // names the encode profile and both sides of the pair. Its word
         // for a pool the overload veto empties is kept from the same
         // lookup, for the encoders below.
+        //
+        // The binding's canary may name an encode profile of its own. It
+        // is asked here, of the request's own facts, as the pair's
+        // decision asks it below: the pass reads the encode profile's
+        // hard filters ahead of that decision. A request the canary takes
+        // runs the canary's encode profile through the whole pass, and
+        // every other the binding's own.
         let epd = self
             .entry_of(facts, Phase::Prefill)
             .and_then(|entry| match entry.binding.plan {
-                Plan::Epd { encode } => Some((encode, entry.vetoed)),
+                Plan::Epd { encode } => {
+                    let canary = entry.canary.as_ref();
+                    let taken = canary.and_then(|canary| canary.encode_of(facts));
+                    Some((taken.unwrap_or(encode), entry.vetoed))
+                }
                 Plan::Single | Plan::PdPair => None,
             });
         let Some((index, vetoed)) = epd else {

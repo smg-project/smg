@@ -974,7 +974,11 @@ impl StageRegistry {
     /// `epd` binding over this catalog: a pair's canary is asked once, at
     /// the pair's first decision, and decides both of the pair's
     /// decisions, an encode request's pair among them, so a decode
-    /// decided again follows its first decision. Over any other it
+    /// decided again follows its first decision. An `epd` canary that
+    /// names a profile for the encode side is asked by the encode pass
+    /// too, ahead of that first decision and by the same facts: the
+    /// request's items and its pair fall on one side. Over any other
+    /// catalog the validator
     /// refuses the canary as not in this build, by its path, so no host
     /// takes a word it does not keep. The standalone controller says the
     /// word of itself, over whatever catalog it is handed: it decides a
