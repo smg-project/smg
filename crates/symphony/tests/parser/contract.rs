@@ -143,6 +143,10 @@ fn hy_v3() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::HyV3.format(), keyed_tools()))
 }
 
+fn zaya() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Zaya.format(), keyed_tools()))
+}
+
 fn longcat() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::LongCat.format(), keyed_tools()))
 }
@@ -863,6 +867,12 @@ const FORMATS: &[Subject] = &[
         new: qwen3_tagged,
         outputs: QWEN3_TAGGED_OUTPUTS,
         table: Some(Table::Qwen3Tagged),
+    },
+    Subject {
+        name: "zaya",
+        new: zaya,
+        outputs: ZAYA_OUTPUTS,
+        table: Some(Table::Zaya),
     },
     Subject {
         name: "qwen2.5",
@@ -2077,6 +2087,24 @@ const DSML_OUTPUTS: &[&str] = &[
      {\"b\": 3}</｜DSML｜ invoke>\n</｜DSML｜ calls>",
     "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">{\"a\": \"x </｜DSML｜ calls> y\"}\
      </｜DSML｜ invoke>\n</｜DSML｜ calls>",
+];
+
+/// The ZAYA1 table: a thought and a call; two calls; Qwen's own call block, which is text to the
+/// family; a call cut short; an answer alone; a thought and an answer; a thought the end cuts; and
+/// nothing.
+const ZAYA_OUTPUTS: &[&str] = &[
+    "<think>\nThe user asks about Paris.\n</think>\n\n<zyphra_tool_call>\n<function=get_weather>\n\
+     <parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n\
+     </zyphra_tool_call>",
+    "<zyphra_tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n\
+     </zyphra_tool_call>\n<zyphra_tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n\
+     </parameter>\n</function>\n</zyphra_tool_call>",
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    "<zyphra_tool_call>\n<function=get_weather>\n<parameter=city>\nPar",
+    "Hello!",
+    "<think>\nThe user greets me.\n</think>\n\nHello!",
+    "<think>\nThe user gre",
+    "",
 ];
 
 /// Outputs in the tagged syntax: the recorded shapes, and the cuts and faults the assembler
