@@ -38,7 +38,7 @@
 //! `AllBlocksCleared` batch, as the scheduler does; replay replies are
 //! `[routing…, seq, payload]` and `[routing…, END, b""]`.
 
-use std::collections::VecDeque;
+use std::{cmp::Ordering, collections::VecDeque};
 
 use futures::StreamExt;
 use rmpv::Value;
@@ -372,14 +372,27 @@ pub fn encode_batch(
     spans: &[(usize, Vec<u32>)],
 ) -> Vec<u8> {
     let mut events: Vec<Value> = Vec::new();
+    // The engine hands the spans over in the order of their stores: a cursor
+    // then passes each span once; any other order keeps the search.
+    let ordered = spans.is_sorted_by_key(|(at, _)| *at);
+    let mut cursor = spans.iter().peekable();
     for (index, event) in batch.events.iter().enumerate() {
         match (&event.data, wire) {
             (Some(common::kv_cache_event::Data::Stored(stored)), Wire::Vllm) => {
-                let span = spans
-                    .iter()
-                    .find(|(at, _)| *at == index)
-                    .map(|(_, span)| span.as_slice());
-                events.push(stored_map(stored, span));
+                let span = if ordered {
+                    loop {
+                        match cursor.peek().map(|(at, _)| at.cmp(&index)) {
+                            Some(Ordering::Less) => {
+                                cursor.next();
+                            }
+                            Some(Ordering::Equal) => break cursor.next(),
+                            _ => break None,
+                        }
+                    }
+                } else {
+                    spans.iter().find(|(at, _)| *at == index)
+                };
+                events.push(stored_map(stored, span.map(|(_, span)| span.as_slice())));
             }
             (Some(common::kv_cache_event::Data::Stored(stored)), Wire::Sglang) => {
                 events.push(sglang_stored_map(stored));
@@ -771,6 +784,58 @@ mod tests {
             field(&events[0], "kv_cache_spec_sliding_window").as_i64(),
             Some(8)
         );
+    }
+
+    /// Each span goes to the store of its own event, past the events that
+    /// carry none (a remove, the store of a full group), in any order.
+    #[test]
+    fn each_span_goes_to_the_store_of_its_event() {
+        let sample = sample_batch();
+        let store = sample.events[0].clone();
+        let mut batch = sample_batch();
+        batch.events = vec![
+            store.clone(),
+            sample.events[1].clone(),
+            store.clone(),
+            store.clone(),
+            store,
+        ];
+        let tokens = |payload: &[u8], at: usize| -> Vec<u64> {
+            let Value::Array(root) = rmpv::decode::read_value(&mut &payload[..]).expect("msgpack")
+            else {
+                panic!("array");
+            };
+            field(&root[1].as_array().expect("events")[at], "token_ids")
+                .as_array()
+                .expect("tokens")
+                .iter()
+                .map(|t| t.as_u64().expect("token"))
+                .collect()
+        };
+        let plain = encode_batch(&batch, 0, Wire::Vllm, &[]);
+        let spanned = encode_batch(
+            &batch,
+            0,
+            Wire::Vllm,
+            &[(2, vec![200, 201]), (4, vec![400])],
+        );
+        assert_eq!(tokens(&spanned, 2), [200, 201]);
+        assert_eq!(tokens(&spanned, 4), [400]);
+        let unordered = encode_batch(
+            &batch,
+            0,
+            Wire::Vllm,
+            &[(4, vec![400]), (2, vec![200, 201])],
+        );
+        assert_eq!(tokens(&unordered, 2), [200, 201], "in any order");
+        assert_eq!(tokens(&unordered, 4), [400], "in any order");
+        for at in [0, 3] {
+            assert_eq!(
+                tokens(&spanned, at),
+                tokens(&plain, at),
+                "the store at {at} carries its own blocks"
+            );
+        }
     }
 
     #[test]
