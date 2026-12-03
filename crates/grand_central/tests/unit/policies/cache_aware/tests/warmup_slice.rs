@@ -103,15 +103,12 @@ fn a_request_past_the_hash_cap_keeps_its_token_size() {
     capped.prompt_tokens = 16 * 16;
     assert_eq!(scores(&slice, &capped, &held(4)), vec![0.0, 0.0, 1.0]);
     assert_eq!(scores(&slice, &capped, &held(8)), vec![1.0, 1.0, 1.0]);
-    // A text-kind request states its length and no count of tokens.
-    // Its windows are bytes: 128 two-byte characters are 256 bytes,
-    // sixteen windows of sixteen, the same quarter. Read by its
-    // characters the request would be eight windows, and four of them
-    // half of it.
+    // A text-kind request takes no turn, whatever blocks a host's column
+    // states of it: the stage warms on token ids alone.
     let mut text = facts(8);
     text.hash_kind = HashKind::Text;
     (text.prompt_tokens, text.prompt_chars, text.prompt_bytes) = (0, 128, 256);
-    assert_eq!(scores(&slice, &text, &held(4)), vec![0.0, 0.0, 1.0]);
+    assert_eq!(scores(&slice, &text, &held(4)), vec![1.0, 1.0, 1.0]);
 }
 
 /// A diverting hit reserves its thin worker on the lock turn that found
@@ -260,11 +257,25 @@ fn a_thin_worker_among_the_deepest_holders_takes_a_due_hit_however_busy() {
     }
 }
 
-/// Two arms of the rule that tells who warms and who takes a miss: a
-/// fleet fed no index size still warms its young worker, and a warming
-/// worker over the load gate takes no miss.
+/// Two arms of the rule that tells who warms and who takes a miss: over a
+/// column of no index size nobody warms, a young worker among old ones
+/// neither, and a warming worker over the load gate takes no miss.
+///
+/// A column says nothing of its model's index. A list whose model's index
+/// holds no block is on the classic policy's tree roads, and that policy
+/// warms on its road of cache events alone: the roads part in
+/// `select_worker_scanned`, and `warmup_slice` is called in
+/// `select_worker_event_driven` alone
+/// (`model_gateway/src/policies/cache_aware.rs`). A pair's side reads such
+/// a column. The same young worker beside one worker that holds a block
+/// takes every miss.
+///
+/// The corner, by name: a list whose workers hold no block while workers
+/// outside it do reads as the column of no size. The classic policy is on
+/// its road of cache events there and slices a miss to the young worker,
+/// and the stage's pass over a column does not.
 #[test]
-fn a_young_worker_warms_with_no_size_fed_and_none_over_the_load_gate_takes_a_miss() {
+fn no_worker_warms_over_a_column_of_no_size_and_none_over_the_load_gate_takes_a_miss() {
     let (row, held) = sized(2, 0, 0, 0);
     let young = (
         row,
@@ -273,9 +284,16 @@ fn a_young_worker_warms_with_no_size_fed_and_none_over_the_load_gate_takes_a_mis
             ..held
         },
     );
+    // A pair's side under an index that holds no block, and the corner:
+    // one column for both.
     let unfed = [sized(0, 1, 0, 0), sized(1, 1, 0, 0), young];
+    let slice = warmup(1.0, 0);
+    assert_eq!(scores(&slice, &facts(16), &unfed), vec![1.0, 1.0, 1.0]);
+    assert_eq!(slice.misses.load(Ordering::Relaxed), 0, "no counter moves");
+    // One worker of the list holds a block: the young one takes the miss.
+    let fed = [sized(0, 1, 0, 1), sized(1, 1, 0, 0), young];
     assert_eq!(
-        scores(&warmup(1.0, 0), &facts(16), &unfed),
+        scores(&warmup(1.0, 0), &facts(16), &fed),
         vec![0.0, 0.0, 1.0]
     );
     // One thin worker beside nine warm ones: level with them it takes
@@ -313,6 +331,56 @@ fn no_warming_row_named_slices_nothing_and_moves_no_counter() {
         ),
         (0, 0)
     );
+}
+
+/// A request that gives no token ids takes no turn and moves no counter:
+/// one hashed by its text, and one that states no prompt, neither a size
+/// nor a block. The stage tells a miss by the blocks the index's events
+/// state, and such a request states none on any row: it would be a miss
+/// whatever was sent. Token ids under one block state their size and keep
+/// their turn. A column and the rows a host named answer alike.
+///
+/// The classic policy sends a request with no token ids to its string
+/// tree, with an empty text where it states no prompt, and calls its
+/// warm-up on its road of cache events alone. Token ids under one block
+/// are a miss it slices there (`select_worker_scanned` and
+/// `select_worker_event_driven` in
+/// `model_gateway/src/policies/cache_aware.rs`).
+#[test]
+fn a_request_with_no_token_ids_takes_no_turn_and_moves_no_counter() {
+    // Level 64: the empty worker is thin, and nobody holds the request.
+    let pool = [sized(0, 3, 0, 64), sized(1, 2, 0, 64), sized(2, 5, 0, 0)];
+    let text = RequestFacts {
+        hash_kind: HashKind::Text,
+        prompt_tokens: 0,
+        prompt_bytes: 1_024,
+        block_size: 64,
+        ..facts(16)
+    };
+    let no_prompt = facts(0);
+    let slice = warmup(1.0, 1);
+    let moved = |slice: &WarmupSlice| {
+        (
+            slice.misses.load(Ordering::Relaxed),
+            slice.hits.load(Ordering::Relaxed),
+        )
+    };
+    for (request, kind) in [(&text, "text"), (&no_prompt, "no prompt")] {
+        assert_eq!(scores(&slice, request, &pool), vec![1.0; 3], "{kind}");
+        let by_rows = scores_named(&slice, request, &rows(&pool), named(&[], &[2], true));
+        assert_eq!(by_rows, vec![1.0; 3], "{kind}, the rows named");
+    }
+    assert_eq!(moved(&slice), (0, 0));
+    // Token ids, of whole blocks and under one block: a miss the slice
+    // takes, each.
+    let short = RequestFacts {
+        prompt_tokens: 5,
+        ..facts(0)
+    };
+    for request in [&facts(16), &short] {
+        assert_eq!(scores(&slice, request, &pool), vec![0.0, 0.0, 1.0]);
+    }
+    assert_eq!(moved(&slice), (2, 0));
 }
 
 /// A hit the slice diverts behind a draw reads the rows named as the
@@ -357,8 +425,8 @@ fn behind_a_draw_a_diverted_hit_reads_the_rows_named_as_a_whole_read_does() {
 /// A host that names a pool's warming rows enters the stage's own
 /// ruling: for fleets of every kind the rows it is handed, and the bit,
 /// are what the stage's pass rules over a column of the same sizes and
-/// ages; a young row leaves the rows named with its window; and a
-/// parameter of the stage moves the rows named.
+/// ages, but over a pool of no size; a young row leaves the rows named
+/// with its window; and a parameter of the stage moves the rows named.
 #[test]
 fn a_host_that_names_warming_rows_enters_the_stages_own_ruling() {
     const NOW: u64 = 600_000_000;
@@ -417,6 +485,21 @@ fn a_host_that_names_warming_rows_enters_the_stages_own_ruling() {
     assert_eq!(seen[0], (vec![2], true));
     assert_eq!(seen[2], (vec![1, 3], false));
     assert_eq!(seen[3], (vec![], false));
+    // The two part over a pool of no size, one young among old. The
+    // ruling a host is handed names the young row, and the stage's pass
+    // over a column of the same sizes and ages rules nobody: a column
+    // says nothing of its model's index, where a host asks the ruling
+    // only while its index holds a block.
+    let no_size: [(u32, u64); 3] = [(0, 500), (0, 10), (0, 500)];
+    assert_eq!(named_by(&rule, &no_size, NOW), (vec![1], false));
+    let column: Vec<AffinityFacts> = no_size
+        .iter()
+        .map(|&(_, age)| AffinityFacts {
+            admitted_age_ms: (age * 1_000) as u32,
+            ..AffinityFacts::default()
+        })
+        .collect();
+    assert!(stage.ruled(&column).is_none());
     // A young row is named until its window ends: sixty seconds from its
     // admission.
     assert_eq!(named_by(&rule, fleets[2], 639_999_999).0, vec![1, 3]);

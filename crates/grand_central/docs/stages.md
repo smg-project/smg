@@ -330,13 +330,20 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 - The slice gives young or thin workers a share of the misses.
 
-- A single request warms nobody while the model's index of cache events holds no block.
-  A pair's side still warms a young worker there.
-  So does a profile with a plugin's stage, or with warm-up stages that rule differently.
+- A request that gives no token ids takes no turn: one hashed by its text, or one that states no prompt.
+  The slice takes no miss for it and diverts no hit.
+  The classic policy warms on its road of cache events alone.
+
+- Nobody warms while the model's index of cache events holds no block: not at a single request, and not on a pair's side.
+
+- A pair's side warms nobody either while the index holds no block for its own workers, though it holds blocks for the other side's.
+  The classic policy slices a miss to a young worker there.
 
 - Under a `tree` index a single request warms nobody either where `prefix-affinity` reads sent prefixes alone (`source: predictor`) and no other stage reads the index's holders.
   The slice takes no miss there and diverts no hit.
-  A pair's side and those two profiles still warm.
+
+- A pair's side still warms under such an index.
+  So does a profile with a plugin's stage, or with warm-up stages that rule differently.
 
 - It can divert shallow hits to refill a thin cache.
 
