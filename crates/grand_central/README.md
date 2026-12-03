@@ -187,9 +187,10 @@ A host can add stages of its own in three ways:
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
 - A worker named by a number for a pair under a labelled binding, where the decode's side alone reads the number. The request is declined under `target-worker`.
 - A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.
-- A pair plan beside such a match, outside one case. A `pd-pair` binding can match on a prompt size, a header, a tenant or a priority where the engine runs in its host's own process. The `epd` plan, the standalone service and `override: allowed` on a pair's binding stay refused.
-- A decode profile chosen by the request. The `pd-pair` bindings that can take one model's requests name one decode profile, one `overload` block and the same labels. They differ in the rest of `match`, in the prefill profile and in `sessions`.
-- Two profiles with `prefix-affinity` or `warmup-slice` for one model's requests beside such a match, where the two read rows of their own. Two that read the same rows are taken, and so is one a model. A pair's side cannot name one.
+- A pair plan beside such a match, outside one case. A `pd-pair` or an `epd` binding can match on a prompt size or a header where the engine runs in its host's own process. The standalone service and `override: allowed` on such a binding stay refused.
+- A tenant, a priority or a sessions rule on an `epd` binding beside such a match. Every host refuses each. A `pd-pair` binding takes each where a binding of one profile does.
+- A decode profile or an encode profile chosen by the request. `pd-pair` or `epd` bindings that can take one model's requests name one decode profile, one encode profile, one `overload` block and the same labels. They differ in the rest of `match`, in the prefill profile and in `sessions`.
+- Two profiles with `prefix-affinity` or `warmup-slice` for one model's requests beside such a match, where the two read rows of their own. Two that read the same rows are taken, and so is one a model. No side of a `pd-pair` or an `epd` binding can name one.
 - An admission that is on. A spec lists `admissions` and a binding names one, and each is checked for its shape. No build holds a request yet.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` under `epd`.

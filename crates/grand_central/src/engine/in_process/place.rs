@@ -583,10 +583,12 @@ pub struct PlaceRequest<'a> {
     /// binding asks a fact of the request is not held so, whatever its
     /// picker: its rule is asked of its picks.
     ///
-    /// Under a pair's binding either of whose two pickers takes turns,
+    /// Where a picker that may decide a side of its pair takes turns,
     /// the rule of a pair or of an encode request that names no worker
     /// is asked of both of the pair's lists ahead of the call's first
-    /// decision. It is asked of every prefill and then of every decode,
+    /// decision. Such a picker is either picker of a pair binding the
+    /// model's requests can take, or of that binding's canary. The rule
+    /// is asked of every prefill and then of every decode,
     /// among the places the caller states for each, ready or not, and of
     /// each pick's two workers behind that. A list of which it refuses a
     /// worker and takes another is decided among the workers it takes, at
@@ -2893,8 +2895,8 @@ enum Named {
     /// two workers.
     Both,
     /// The workers its route's rule takes of both lists: the call of a
-    /// pair or of an encode request that names no worker, under a pair
-    /// binding either of whose pickers takes turns, whose rule was asked
+    /// pair or of an encode request that names no worker, where a picker
+    /// that may decide a side of its pair takes turns, whose rule was asked
     /// of each list ahead of its first ask and takes a worker of each
     /// ([`pair::Ahead`]). Every decision of such a call judges the rule's
     /// workers alone. So an ask's shed or wait answers the call: the
@@ -3720,7 +3722,7 @@ impl InProcess {
     /// the route's rule is asked of the pair's two workers and of its two
     /// lists. With no item the three lists are placed as their pair.
     ///
-    /// Under a pair's binding either of whose two pickers takes turns, a
+    /// Where a picker that may decide a side of its pair takes turns, a
     /// pair or an encode request that states a rule and names no worker
     /// is held ahead of its first decision ([`PlaceRequest::admits`]).
     /// Where the rule refuses a worker of a list and takes another,
