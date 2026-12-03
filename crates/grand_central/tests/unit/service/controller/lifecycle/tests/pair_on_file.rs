@@ -1022,6 +1022,66 @@ fn a_decode_filed_again_behind_its_prefills_end_is_told_its_issue_again_ahead_of
     assert!(Books::left_by(&told).is_empty(), "the books balance");
 }
 
+/// [`picked_on_file`] where the decode side went to the pick's second
+/// target. The side keeps no first target behind its move: the first
+/// target bears no pair, and the second the decode the side went to. No
+/// pair states the side's verdict, which named the first decode.
+fn picked_on_file_moved() -> Pick {
+    let own = picked_on_file();
+    let mut targets = Targets::new();
+    for (at, target) in own.targets.iter().enumerate() {
+        let pair = target.pair.filter(|_| at != 0);
+        targets.push(Target { pair, ..*target });
+    }
+    Pick { targets, ..own }
+}
+
+/// A decode side that went to the pick's second target keeps no first
+/// target behind its move. Where that side ended while its prefill waited,
+/// the prefill's late dispatch files the pair again, and the pick lent
+/// with the prefill's issue told again names every target the record
+/// keeps: the first bears no pair, and the second the decode the side went
+/// to. So a stage that books the target at its lease's index books the
+/// prefill's worker at that issue. The decode ended ahead of the deadline,
+/// and no word of it is told again. A stage that books by those words
+/// holds nothing behind the ends.
+#[test]
+fn a_prefill_filed_again_beside_a_decode_that_moved_is_told_under_its_own_target() {
+    let bed = Bed::new();
+    bed.file_pair(1, LeaseState::ISSUED);
+    let decided = Decision::Pick(picked());
+    bed.issue_told(&prefill(1), &decided);
+    bed.issue_told(&decode(1), &decided);
+    bed.frame(1, Said::Dispatched(dispatch(Side::Decode, 1), bed.now));
+    bed.frame(1, Said::Completed(ended(1, Side::Decode, D1)));
+    let late = bed.deadline_passes() + Duration::from_secs(30);
+    bed.frame(1, Said::Dispatched(dispatch(Side::Prefill, 0), late));
+    bed.frame(1, Said::Completed(ended(1, Side::Prefill, P)));
+    let told = bed.told();
+    let at = bed.store.micros(late);
+    let moved = Lease {
+        booked: D1,
+        ..decode_sent(1)
+    };
+    let on_file = picked_on_file_moved();
+    let own = on_file.targets.as_slice()[0];
+    assert_eq!((own.id, own.dp_rank, own.pair), (P, 1, None));
+    assert_eq!(
+        told,
+        [
+            Event::Issued(prefill(1), Box::new(decided)),
+            Event::Issued(decode(1), Box::new(decided)),
+            Event::Dispatched(decode_sent(1), target(D1, 2), Side::Decode, SINCE),
+            Event::Completed(moved, ended(1, Side::Decode, D1)),
+            Event::Released(prefill(1), ABANDONED),
+            again(prefill(1), at, on_file),
+            Event::Dispatched(prefill(1), target(P, 1), Side::Prefill, SINCE),
+            Event::Completed(prefill(1), ended(1, Side::Prefill, P)),
+        ]
+    );
+    assert!(Books::left_by(&told).is_empty(), "the books balance");
+}
+
 /// In a pair filed again a side its sessions rule keeps from the profile is
 /// told no issue and no dispatch, as at its first filing, beside a side of
 /// the same pair that is told whole. The pick lent with an issue told

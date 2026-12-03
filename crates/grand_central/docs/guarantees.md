@@ -178,7 +178,7 @@ A gateway asks the stock controller for decisions on a stream. A pick carries a 
 - A pair's decode side that was issued with its prefill is held while that prefill is dispatched. Once the prefill has ended, the side has at least five seconds to be dispatched.
 - A pair whose gateway says that the request's encode is out is held while its prefill waits. It is held until the prefill's dispatch, a release, or the end of the gateway. The crate's client says so for an encode request that its controller placed.
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight. A dispatch said in that time files it again.
-- A pair is filed again by its prefill's dispatch. One whose prefill had ended is filed again by its decode's: a decode sent over five seconds behind that prefill's end.
+- A pair is filed again by its prefill's dispatch. One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 - Each side that waited then books its worker again, and the request is counted until its end.
 - A pair with a side in flight stays on file, and the side given up there takes no later dispatch. That is a decode a call issued, or a prefill whose decode was sent first: sent later, it runs uncounted.
 - A pair with a side its gateway released as abandoned is not remembered.
