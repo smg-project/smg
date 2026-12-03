@@ -100,9 +100,14 @@ struct ChatStreamUsage {
     /// The gateway's reasoning parser runs for this request and counts the
     /// tokens it routes to reasoning (reported even when zero).
     reasoning_parsed: bool,
+    /// The choices' counts as a snapshot reports them, moved by every record
+    /// so that a snapshot walks no choice.
+    totals: TokenCounts,
+    /// The sum of the choices' parsed reasoning tokens.
+    reasoning_parsed_total: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct ChatStreamTokenCounts {
     prompt: u32,
     completion: u32,
@@ -119,67 +124,106 @@ impl ChatStreamUsage {
             choices: (0..expected_choices)
                 .map(|index| (index, ChatStreamTokenCounts::default()))
                 .collect(),
-            reasoning_parsed: false,
+            ..Self::default()
         }
     }
 
     fn record_chunk(&mut self, chunk: &ProtoGenerateStreamChunk) {
-        let counts = self.choices.entry(chunk.index()).or_default();
-        counts.prompt = chunk.prompt_tokens();
-        counts.cached = chunk.cached_tokens();
-        counts.reasoning = chunk.reasoning_tokens();
-        if chunk.chunk_semantics().is_delta() {
-            counts.completion += chunk.token_ids().len() as u32;
-        } else {
-            counts.completion = chunk.completion_tokens();
-        }
+        self.record(chunk.index(), |counts| {
+            counts.prompt = chunk.prompt_tokens();
+            counts.cached = chunk.cached_tokens();
+            counts.reasoning = chunk.reasoning_tokens();
+            if chunk.chunk_semantics().is_delta() {
+                counts.completion += chunk.token_ids().len() as u32;
+            } else {
+                counts.completion = chunk.completion_tokens();
+            }
+        });
     }
 
     fn record_complete(&mut self, complete: &ProtoGenerateComplete) {
-        let counts = self.choices.entry(complete.index()).or_default();
-        counts.prompt = complete.prompt_tokens();
-        counts.cached = complete.cached_tokens();
-        counts.reasoning = complete.reasoning_tokens();
-        counts.spec_accepted = complete.spec_accepted_tokens();
-        counts.spec_drafted = complete.spec_draft_tokens();
-        // Match CompletionTokenTracker: delta streams retain their observed
-        // token count, including when a local stop suppresses subsequent output.
-        if !complete.chunk_semantics().is_delta() {
-            counts.completion = complete.completion_tokens();
-        }
+        self.record(complete.index(), |counts| {
+            counts.prompt = complete.prompt_tokens();
+            counts.cached = complete.cached_tokens();
+            counts.reasoning = complete.reasoning_tokens();
+            counts.spec_accepted = complete.spec_accepted_tokens();
+            counts.spec_drafted = complete.spec_draft_tokens();
+            // Match CompletionTokenTracker: delta streams retain their observed
+            // token count, including when a local stop suppresses subsequent output.
+            if !complete.chunk_semantics().is_delta() {
+                counts.completion = complete.completion_tokens();
+            }
+        });
     }
 
     /// Tokens of a chunk the reasoning parser attributed to reasoning.
     fn record_reasoning(&mut self, index: u32, tokens: u32) {
-        self.choices.entry(index).or_default().reasoning_parsed += tokens;
+        self.record(index, |counts| counts.reasoning_parsed += tokens);
+    }
+
+    /// Applies `update` to the counts of choice `index` (a choice first seen
+    /// here starts at zero) and moves the totals by what it changed. Only two
+    /// changes walk the choices: a choice that held the greatest prompt or
+    /// cache hit reporting less, and a choice joining or changing its
+    /// speculative counts, which sets the proposal sum again.
+    fn record(&mut self, index: u32, update: impl FnOnce(&mut ChatStreamTokenCounts)) {
+        let known = self.choices.len();
+        let counts = self.choices.entry(index).or_default();
+        let old = *counts;
+        update(counts);
+        let new = *counts;
+        let joined = self.choices.len() > known;
+
+        let totals = &mut self.totals;
+        totals.completion = totals.completion - old.completion + new.completion;
+        totals.reasoning = totals.reasoning - old.reasoning + new.reasoning;
+        totals.spec_accepted = totals.spec_accepted - old.spec_accepted + new.spec_accepted;
+        self.reasoning_parsed_total =
+            self.reasoning_parsed_total - old.reasoning_parsed + new.reasoning_parsed;
+        // Choices share one prompt/cache but each generates its own output.
+        self.totals.prompt = if new.prompt < old.prompt && old.prompt == self.totals.prompt {
+            self.walk().map(|c| c.prompt).max().unwrap_or(0)
+        } else {
+            self.totals.prompt.max(new.prompt)
+        };
+        self.totals.cached = if new.cached < old.cached && old.cached == self.totals.cached {
+            self.walk().map(|c| c.cached).max().unwrap_or(0)
+        } else {
+            self.totals.cached.max(new.cached)
+        };
+        if joined || (old.spec_accepted, old.spec_drafted) != (new.spec_accepted, new.spec_drafted)
+        {
+            // Expected but unseen choices retain the proto's unknown zero
+            // sentinel: they invalidate a measured partial proposal sum while
+            // preserving legacy all-zero/no-speculation usage defaults.
+            self.totals.spec_drafted =
+                known_spec_drafted(self.walk().map(|c| (c.spec_accepted, c.spec_drafted)));
+        }
+    }
+
+    /// Every choice's counts, for a total that is walked again.
+    fn walk(&self) -> impl Iterator<Item = &ChatStreamTokenCounts> {
+        #[cfg(test)]
+        CHOICES_WALKED.set(CHOICES_WALKED.get() + self.choices.len());
+        self.choices.values()
     }
 
     /// The usage so far, in the shape of the request's final usage.
     fn snapshot(&self, unbilled_prompt_tokens: u32, image_tokens: Option<u32>) -> Usage {
-        // Choices share one prompt/cache but each generates its own output.
-        let counts = TokenCounts {
-            prompt: self.choices.values().map(|c| c.prompt).max().unwrap_or(0),
-            completion: self.choices.values().map(|c| c.completion).sum(),
-            cached: self.choices.values().map(|c| c.cached).max().unwrap_or(0),
-            reasoning: self.choices.values().map(|c| c.reasoning).sum(),
-            spec_accepted: self.choices.values().map(|c| c.spec_accepted).sum(),
-            // Expected but unseen choices retain the proto's unknown zero
-            // sentinel: they invalidate a measured partial proposal sum while
-            // preserving legacy all-zero/no-speculation usage defaults.
-            spec_drafted: known_spec_drafted(
-                self.choices
-                    .values()
-                    .map(|c| (c.spec_accepted, c.spec_drafted)),
-            ),
-        };
         chat_usage(
-            counts.usage(),
-            self.reasoning_parsed
-                .then(|| self.choices.values().map(|c| c.reasoning_parsed).sum()),
+            self.totals.usage(),
+            self.reasoning_parsed.then_some(self.reasoning_parsed_total),
             unbilled_prompt_tokens,
             image_tokens,
         )
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The choices the usage walks on this thread read. A test reads it to
+    /// pin which records walk the choices.
+    static CHOICES_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The generate stream's usage, tallied the same way by its two loops (with
