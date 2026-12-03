@@ -452,6 +452,20 @@ pub struct RouterConfig {
     /// `SMG_MM_FETCH_TIMEOUT_MS`, then 10000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mm_fetch_timeout_ms: Option<u64>,
+    /// Maximum retries for transient media URL fetch failures (`0` disables
+    /// retries). Falls back to `SMG_MM_FETCH_MAX_RETRIES`, then 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_max_retries: Option<u32>,
+    /// Initial exponential backoff delay before the first media URL fetch
+    /// retry, in milliseconds; positive. Falls back to
+    /// `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, then 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_initial_backoff_ms: Option<u64>,
+    /// Maximum exponential backoff delay between media URL fetch retries, in
+    /// milliseconds; positive and >= initial backoff. Falls back to
+    /// `SMG_MM_FETCH_MAX_BACKOFF_MS`, then 5000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_fetch_max_backoff_ms: Option<u64>,
     /// Listener IP for the RDMA metadata exchange, a plain IPv4 or IPv6 address
     /// (the workers connect to it as written, so `ConfigValidator` refuses
     /// anything else); when unset, falls back to `SMG_RDMA_LISTEN_IP`, and
@@ -2073,6 +2087,9 @@ impl Default for RouterConfig {
             mm_turbojpeg: None,
             mm_video_fetch_timeout_ms: None,
             mm_fetch_timeout_ms: None,
+            mm_fetch_max_retries: None,
+            mm_fetch_initial_backoff_ms: None,
+            mm_fetch_max_backoff_ms: None,
             rdma_listen_ip: None,
             rdma_slot_ttl_s: None,
             log_mm_timing: false,
@@ -2594,6 +2611,9 @@ mod tests {
             "mm_turbojpeg",
             "mm_fetch_timeout_ms",
             "mm_video_fetch_timeout_ms",
+            "mm_fetch_max_retries",
+            "mm_fetch_initial_backoff_ms",
+            "mm_fetch_max_backoff_ms",
             "rdma_listen_ip",
             "rdma_slot_ttl_s",
         ] {
@@ -2615,6 +2635,9 @@ mod tests {
         assert_eq!(without.mm_turbojpeg, None);
         assert_eq!(without.mm_fetch_timeout_ms, None);
         assert_eq!(without.mm_video_fetch_timeout_ms, None);
+        assert_eq!(without.mm_fetch_max_retries, None);
+        assert_eq!(without.mm_fetch_initial_backoff_ms, None);
+        assert_eq!(without.mm_fetch_max_backoff_ms, None);
         assert_eq!(without.rdma_listen_ip, None);
         assert_eq!(without.rdma_slot_ttl_s, None);
         assert!(!without.log_mm_timing);
@@ -2630,6 +2653,9 @@ mod tests {
             .mm_turbojpeg(Some(TurboJpegPolicy::Require))
             .mm_fetch_timeout_ms(Some(60000))
             .mm_video_fetch_timeout_ms(Some(120000))
+            .mm_fetch_max_retries(Some(3))
+            .mm_fetch_initial_backoff_ms(Some(100))
+            .mm_fetch_max_backoff_ms(Some(2000))
             .rdma_listen_ip(Some("10.0.0.7"))
             .rdma_slot_ttl_s(Some(600))
             .log_mm_timing(true)
@@ -2649,6 +2675,9 @@ mod tests {
         assert_eq!(with.mm_turbojpeg, Some(TurboJpegPolicy::Require));
         assert_eq!(with.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(with.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(with.mm_fetch_max_retries, Some(3));
+        assert_eq!(with.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(with.mm_fetch_max_backoff_ms, Some(2000));
         assert_eq!(with.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(with.rdma_slot_ttl_s, Some(600));
         assert!(with.log_mm_timing);

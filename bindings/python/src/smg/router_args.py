@@ -561,6 +561,15 @@ class RouterArgs:
     # media itself (every redirect hop included); None allows any host the
     # address policy passes
     mm_allowed_media_domains: list[str] | None = None
+    # Initial exponential backoff delay before the first media URL fetch retry,
+    # in milliseconds; None uses SMG_MM_FETCH_INITIAL_BACKOFF_MS, then 50
+    mm_fetch_initial_backoff_ms: int | None = None
+    # Maximum exponential backoff delay between media URL fetch retries, in
+    # milliseconds; None uses SMG_MM_FETCH_MAX_BACKOFF_MS, then 5000
+    mm_fetch_max_backoff_ms: int | None = None
+    # Maximum retries for transient media URL fetch failures (0 disables retries);
+    # None uses SMG_MM_FETCH_MAX_RETRIES, then 0
+    mm_fetch_max_retries: int | None = None
     # Image/audio download budget in milliseconds; None uses SMG_MM_FETCH_TIMEOUT_MS, then 10000
     mm_fetch_timeout_ms: int | None = None
     # Per-request image-count limit replacing model spec limits; None keeps spec limits
@@ -1964,6 +1973,35 @@ class RouterArgs:
             help=(
                 "Video download timeout in milliseconds; positive. "
                 "Falls back to SMG_MM_VIDEO_FETCH_TIMEOUT_MS, then 30000."
+            ),
+        )
+        parser.add_argument(
+            f"--{prefix}mm-fetch-max-retries",
+            type=_non_negative_int,
+            default=RouterArgs.mm_fetch_max_retries,
+            help=(
+                "Maximum retries for transient media URL fetch failures (0 disables retries). "
+                "Falls back to SMG_MM_FETCH_MAX_RETRIES, then 0."
+            ),
+        )
+        parser.add_argument(
+            f"--{prefix}mm-fetch-initial-backoff-ms",
+            type=_positive_int,
+            default=RouterArgs.mm_fetch_initial_backoff_ms,
+            help=(
+                "Initial exponential backoff delay before the first media URL fetch retry, "
+                "in milliseconds; positive. Falls back to SMG_MM_FETCH_INITIAL_BACKOFF_MS, "
+                "then 50."
+            ),
+        )
+        parser.add_argument(
+            f"--{prefix}mm-fetch-max-backoff-ms",
+            type=_positive_int,
+            default=RouterArgs.mm_fetch_max_backoff_ms,
+            help=(
+                "Maximum exponential backoff delay between media URL fetch retries, in "
+                "milliseconds; positive and >= initial backoff. Falls back to "
+                "SMG_MM_FETCH_MAX_BACKOFF_MS, then 5000."
             ),
         )
         parser.add_argument(

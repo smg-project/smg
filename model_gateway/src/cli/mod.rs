@@ -1025,10 +1025,28 @@ struct WorkerArgs {
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
     mm_video_fetch_timeout_ms: Option<u64>,
 
-    /// Image/audio download timeout in milliseconds; positive.
+    /// Image/audio download timeout in milliseconds; positive (per attempt when
+    /// retries are enabled).
     /// Falls back to `SMG_MM_FETCH_TIMEOUT_MS`, then 10000.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
     mm_fetch_timeout_ms: Option<u64>,
+
+    /// Maximum retries for transient media URL fetch failures (0 disables retries).
+    /// Falls back to `SMG_MM_FETCH_MAX_RETRIES`, then 0.
+    #[arg(long, help_heading = "Multimodal")]
+    mm_fetch_max_retries: Option<u32>,
+
+    /// Initial exponential backoff delay before the first media URL fetch retry,
+    /// in milliseconds; positive.
+    /// Falls back to `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, then 50.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
+    mm_fetch_initial_backoff_ms: Option<u64>,
+
+    /// Maximum exponential backoff delay between media URL fetch retries, in
+    /// milliseconds; positive and >= initial backoff.
+    /// Falls back to `SMG_MM_FETCH_MAX_BACKOFF_MS`, then 5000.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Multimodal")]
+    mm_fetch_max_backoff_ms: Option<u64>,
 
     /// Listener IP for the RDMA pixel lane's metadata exchange, a plain IPv4
     /// or IPv6 address (no hostname, port or brackets: the workers connect to
@@ -4838,13 +4856,23 @@ mod tests {
         assert!(Cli::try_parse_from(["smg", "--cache-ttl-secs", "0"]).is_err());
     }
 
-    /// Millisecond fetch budgets accept only positive integers at the CLI boundary.
+    /// Millisecond fetch budgets and retry backoff flags accept only positive
+    /// integers, while `--mm-fetch-max-retries` accepts 0 or positive integers.
     #[test]
     fn mm_fetch_timeout_flags_reject_invalid_values() {
-        for flag in ["--mm-fetch-timeout-ms", "--mm-video-fetch-timeout-ms"] {
+        for flag in [
+            "--mm-fetch-timeout-ms",
+            "--mm-video-fetch-timeout-ms",
+            "--mm-fetch-initial-backoff-ms",
+            "--mm-fetch-max-backoff-ms",
+        ] {
             for value in ["0", "-1", "invalid", "1.5"] {
                 assert!(Cli::try_parse_from(["smg", flag, value]).is_err());
             }
+        }
+        assert!(Cli::try_parse_from(["smg", "--mm-fetch-max-retries", "0"]).is_ok());
+        for value in ["-1", "invalid", "1.5"] {
+            assert!(Cli::try_parse_from(["smg", "--mm-fetch-max-retries", value]).is_err());
         }
     }
 
@@ -4859,6 +4887,12 @@ mod tests {
             "60000",
             "--mm-video-fetch-timeout-ms",
             "120000",
+            "--mm-fetch-max-retries",
+            "3",
+            "--mm-fetch-initial-backoff-ms",
+            "100",
+            "--mm-fetch-max-backoff-ms",
+            "2000",
             "--mm-pixel-cache-mb",
             "256",
             "--mm-pixel-rdma",
@@ -4880,6 +4914,9 @@ mod tests {
         assert_eq!(router_config.mm_pixel_cache_mb, Some(256));
         assert_eq!(router_config.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(router_config.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(router_config.mm_fetch_max_retries, Some(3));
+        assert_eq!(router_config.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(router_config.mm_fetch_max_backoff_ms, Some(2000));
         assert!(router_config.mm_pixel_rdma);
         assert_eq!(router_config.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(router_config.rdma_slot_ttl_s, Some(600));
@@ -4894,6 +4931,9 @@ mod tests {
         assert_eq!(nested.mm_pixel_cache_mb, Some(256));
         assert_eq!(nested.mm_fetch_timeout_ms, Some(60000));
         assert_eq!(nested.mm_video_fetch_timeout_ms, Some(120000));
+        assert_eq!(nested.mm_fetch_max_retries, Some(3));
+        assert_eq!(nested.mm_fetch_initial_backoff_ms, Some(100));
+        assert_eq!(nested.mm_fetch_max_backoff_ms, Some(2000));
         assert!(nested.mm_pixel_rdma);
         assert_eq!(nested.rdma_listen_ip.as_deref(), Some("10.0.0.7"));
         assert_eq!(nested.rdma_slot_ttl_s, Some(600));
@@ -4918,6 +4958,9 @@ mod tests {
         assert_eq!(router_config.mm_turbojpeg, None);
         assert_eq!(router_config.mm_fetch_timeout_ms, None);
         assert_eq!(router_config.mm_video_fetch_timeout_ms, None);
+        assert_eq!(router_config.mm_fetch_max_retries, None);
+        assert_eq!(router_config.mm_fetch_initial_backoff_ms, None);
+        assert_eq!(router_config.mm_fetch_max_backoff_ms, None);
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.mm_processing, None);

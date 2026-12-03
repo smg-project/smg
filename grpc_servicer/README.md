@@ -177,16 +177,27 @@ the worker's 32 MiB, so that flag is the one to raise; the router's
 
 Media URL download budgets can be set with `--mm-fetch-timeout-ms` (images
 and audio, default **10000**) and `--mm-video-fetch-timeout-ms` (video,
-default **30000**). Both take positive integer milliseconds and cover the
-fetch from connection through the last byte, not decoding or inference.
-Set them on the process that downloads the media:
+default **30000**). Both take positive integer milliseconds and cover one
+fetch attempt from connection through the last byte, not decoding or inference.
+Opt-in retries for transient HTTP fetch failures (timeouts, connection/stream
+errors, and HTTP 408/429/500/502/503/504) can be configured with
+`--mm-fetch-max-retries` (non-negative integer, default **0** to disable
+retries for backwards compatibility), `--mm-fetch-initial-backoff-ms` (positive
+integer milliseconds, default **50**), and `--mm-fetch-max-backoff-ms`
+(positive integer milliseconds `>=` initial backoff, default **5000**), using
+exponential backoff with jitter. Set them on the process that downloads the
+media:
 
 - **Router preprocessing** (shared by vLLM, SGLang and TokenSpeed): the Rust
-  and Python router CLIs accept both flags, with environment fallbacks
-  `SMG_MM_FETCH_TIMEOUT_MS` and `SMG_MM_VIDEO_FETCH_TIMEOUT_MS`.
+  and Python router CLIs accept these flags, with environment fallbacks
+  `SMG_MM_FETCH_TIMEOUT_MS`, `SMG_MM_VIDEO_FETCH_TIMEOUT_MS`,
+  `SMG_MM_FETCH_MAX_RETRIES`, `SMG_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_MM_FETCH_MAX_BACKOFF_MS`.
 - **vLLM Rust worker**, `--servicer-impl rust --mm-processor smg`: the same
-  flags use `SMG_VLLM_MM_FETCH_TIMEOUT_MS` and
-  `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS` as environment fallbacks.
+  flags use `SMG_VLLM_MM_FETCH_TIMEOUT_MS`,
+  `SMG_VLLM_MM_VIDEO_FETCH_TIMEOUT_MS`, `SMG_VLLM_MM_FETCH_MAX_RETRIES`,
+  `SMG_VLLM_MM_FETCH_INITIAL_BACKOFF_MS`, and
+  `SMG_VLLM_MM_FETCH_MAX_BACKOFF_MS` as environment fallbacks.
 
 An explicit flag takes precedence over its environment variable. Unset
 values retain the defaults above. These settings do not change downloads

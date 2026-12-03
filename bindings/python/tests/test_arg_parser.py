@@ -727,6 +727,41 @@ class TestParseRouterArgs:
             with pytest.raises(SystemExit):
                 parse_router_args([flag, raw])
 
+    def test_media_fetch_retry_flags(self):
+        """Media fetch retry flags default to None, validate bounds, and reach the binding."""
+        defaults = parse_router_args([])
+        assert defaults.mm_fetch_max_retries is None
+        assert defaults.mm_fetch_initial_backoff_ms is None
+        assert defaults.mm_fetch_max_backoff_ms is None
+
+        assert parse_router_args(["--mm-fetch-max-retries", "0"]).mm_fetch_max_retries == 0
+        args = parse_router_args(
+            [
+                "--mm-fetch-max-retries",
+                "3",
+                "--mm-fetch-initial-backoff-ms",
+                "100",
+                "--mm-fetch-max-backoff-ms",
+                "2000",
+            ]
+        )
+        assert args.mm_fetch_max_retries == 3
+        assert args.mm_fetch_initial_backoff_ms == 100
+        assert args.mm_fetch_max_backoff_ms == 2000
+        with patch("smg.router._Router") as native:
+            Router.from_args(args)
+        assert native.call_args.kwargs["mm_fetch_max_retries"] == 3
+        assert native.call_args.kwargs["mm_fetch_initial_backoff_ms"] == 100
+        assert native.call_args.kwargs["mm_fetch_max_backoff_ms"] == 2000
+
+        for raw in ("-1", "invalid", "1.5"):
+            with pytest.raises(SystemExit):
+                parse_router_args(["--mm-fetch-max-retries", raw])
+        for flag in ("--mm-fetch-initial-backoff-ms", "--mm-fetch-max-backoff-ms"):
+            for raw in ("0", "-1", "invalid", "1.5"):
+                with pytest.raises(SystemExit):
+                    parse_router_args([flag, raw])
+
     def test_rdma_listen_ip_takes_an_ip_address_only(self):
         """The RDMA listener address is parsed as the router validates it: a plain IPv4
         or IPv6 literal (padding dropped, blank is unset); a non-address, a hostname, a

@@ -7,7 +7,14 @@
 use std::{str::FromStr, sync::OnceLock};
 
 use anyhow::{Context, Result};
-use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
+use llm_multimodal::{
+    jpeg_turbo::TurboJpegPolicy,
+    media::{
+        DEFAULT_FETCH_INITIAL_BACKOFF_MS, DEFAULT_FETCH_MAX_BACKOFF_MS, DEFAULT_FETCH_MAX_RETRIES,
+        DEFAULT_FETCH_TIMEOUT, DEFAULT_VIDEO_FETCH_TIMEOUT,
+    },
+    MediaFetchRetryConfig,
+};
 use openai_protocol::worker::MmProcessingMode;
 use tracing::warn;
 
@@ -67,12 +74,18 @@ const ENV_ONE_PASS_WIRE: &str = "SMG_MM_ONE_PASS_WIRE";
 const ENV_TURBOJPEG: &str = "SMG_MM_TURBOJPEG";
 const ENV_FETCH_TIMEOUT_MS: &str = "SMG_MM_FETCH_TIMEOUT_MS";
 const ENV_VIDEO_FETCH_TIMEOUT_MS: &str = "SMG_MM_VIDEO_FETCH_TIMEOUT_MS";
+const ENV_FETCH_MAX_RETRIES: &str = "SMG_MM_FETCH_MAX_RETRIES";
+const ENV_FETCH_INITIAL_BACKOFF_MS: &str = "SMG_MM_FETCH_INITIAL_BACKOFF_MS";
+const ENV_FETCH_MAX_BACKOFF_MS: &str = "SMG_MM_FETCH_MAX_BACKOFF_MS";
 /// The env settings an unreadable value of which stops start-up ([`strict`]).
-const STRICT_ENV: [&str; 4] = [
+const STRICT_ENV: [&str; 7] = [
     ENV_PROCESSING,
     ENV_TURBOJPEG,
     ENV_FETCH_TIMEOUT_MS,
     ENV_VIDEO_FETCH_TIMEOUT_MS,
+    ENV_FETCH_MAX_RETRIES,
+    ENV_FETCH_INITIAL_BACKOFF_MS,
+    ENV_FETCH_MAX_BACKOFF_MS,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +127,12 @@ pub(crate) struct MultimodalSettings {
     pub video_fetch_timeout_ms: Setting<u64>,
     /// Image/audio URL fetch budget in milliseconds.
     pub fetch_timeout_ms: Setting<u64>,
+    /// Maximum retries for transient media URL fetch failures (`0` disables retries).
+    pub fetch_max_retries: Setting<u32>,
+    /// Initial backoff delay before the first media URL fetch retry, in milliseconds.
+    pub fetch_initial_backoff_ms: Setting<u64>,
+    /// Maximum backoff delay between media URL fetch retries, in milliseconds.
+    pub fetch_max_backoff_ms: Setting<u64>,
 }
 
 impl Default for MultimodalSettings {
@@ -130,11 +149,12 @@ impl Default for MultimodalSettings {
             one_pass_wire: Setting::from_default(true),
             turbojpeg: Setting::from_default(TurboJpegPolicy::Prefer),
             video_fetch_timeout_ms: Setting::from_default(
-                llm_multimodal::media::DEFAULT_VIDEO_FETCH_TIMEOUT.as_millis() as u64,
+                DEFAULT_VIDEO_FETCH_TIMEOUT.as_millis() as u64
             ),
-            fetch_timeout_ms: Setting::from_default(
-                llm_multimodal::media::DEFAULT_FETCH_TIMEOUT.as_millis() as u64,
-            ),
+            fetch_timeout_ms: Setting::from_default(DEFAULT_FETCH_TIMEOUT.as_millis() as u64),
+            fetch_max_retries: Setting::from_default(DEFAULT_FETCH_MAX_RETRIES),
+            fetch_initial_backoff_ms: Setting::from_default(DEFAULT_FETCH_INITIAL_BACKOFF_MS),
+            fetch_max_backoff_ms: Setting::from_default(DEFAULT_FETCH_MAX_BACKOFF_MS),
         }
     }
 }
@@ -178,6 +198,37 @@ impl MultimodalSettings {
                     switch,
                 ))
             };
+
+        let fetch_initial_backoff_ms = positive_ms_setting(
+            config.mm_fetch_initial_backoff_ms,
+            "mm_fetch_initial_backoff_ms",
+            env_nonempty(ENV_FETCH_INITIAL_BACKOFF_MS)?,
+            ENV_FETCH_INITIAL_BACKOFF_MS,
+            defaults.fetch_initial_backoff_ms,
+        )?;
+        let fetch_max_backoff_ms = positive_ms_setting(
+            config.mm_fetch_max_backoff_ms,
+            "mm_fetch_max_backoff_ms",
+            env_nonempty(ENV_FETCH_MAX_BACKOFF_MS)?,
+            ENV_FETCH_MAX_BACKOFF_MS,
+            defaults.fetch_max_backoff_ms,
+        )?;
+        let initial_name = setting_label(
+            fetch_initial_backoff_ms.source,
+            "mm_fetch_initial_backoff_ms",
+            ENV_FETCH_INITIAL_BACKOFF_MS,
+        );
+        let max_name = setting_label(
+            fetch_max_backoff_ms.source,
+            "mm_fetch_max_backoff_ms",
+            ENV_FETCH_MAX_BACKOFF_MS,
+        );
+        anyhow::ensure!(
+            fetch_max_backoff_ms.value >= fetch_initial_backoff_ms.value,
+            "{max_name} ({}) must be >= {initial_name} ({})",
+            fetch_max_backoff_ms.value,
+            fetch_initial_backoff_ms.value
+        );
 
         Ok(Self {
             processing: strict(
@@ -258,20 +309,29 @@ impl MultimodalSettings {
                     )
                 },
             ),
-            fetch_timeout_ms: timeout_setting(
+            fetch_timeout_ms: positive_ms_setting(
                 config.mm_fetch_timeout_ms,
                 "mm_fetch_timeout_ms",
                 env_nonempty(ENV_FETCH_TIMEOUT_MS)?,
                 ENV_FETCH_TIMEOUT_MS,
                 defaults.fetch_timeout_ms,
             )?,
-            video_fetch_timeout_ms: timeout_setting(
+            video_fetch_timeout_ms: positive_ms_setting(
                 config.mm_video_fetch_timeout_ms,
                 "mm_video_fetch_timeout_ms",
                 env_nonempty(ENV_VIDEO_FETCH_TIMEOUT_MS)?,
                 ENV_VIDEO_FETCH_TIMEOUT_MS,
                 defaults.video_fetch_timeout_ms,
             )?,
+            fetch_max_retries: strict(
+                config.mm_fetch_max_retries,
+                env_nonempty(ENV_FETCH_MAX_RETRIES)?,
+                ENV_FETCH_MAX_RETRIES,
+                None,
+                defaults.fetch_max_retries,
+            )?,
+            fetch_initial_backoff_ms,
+            fetch_max_backoff_ms,
             // Not a legacy name either (a worker's pipeline without the flag
             // reads it), so no deprecation line; unreadable, it stops
             // start-up: `require` misread as the default would serve the
@@ -285,10 +345,30 @@ impl MultimodalSettings {
             )?,
         })
     }
+
+    /// Build the [`MediaFetchRetryConfig`] implied by these resolved settings.
+    pub(crate) fn media_fetch_retry_config(&self) -> MediaFetchRetryConfig {
+        MediaFetchRetryConfig {
+            max_retries: self.fetch_max_retries.value,
+            initial_backoff_ms: self.fetch_initial_backoff_ms.value,
+            max_backoff_ms: self.fetch_max_backoff_ms.value,
+            ..MediaFetchRetryConfig::default()
+        }
+    }
 }
 
-/// Resolve a positive millisecond budget without deprecating its env spelling.
-fn timeout_setting(
+/// Name a resolved setting using its flag/config spelling or env spelling for
+/// validation errors.
+fn setting_label<'a>(source: SettingSource, config_name: &'a str, env_name: &'a str) -> &'a str {
+    if source == SettingSource::Env {
+        env_name
+    } else {
+        config_name
+    }
+}
+
+/// Resolve a positive millisecond setting without deprecating its env spelling.
+fn positive_ms_setting(
     flag: Option<u64>,
     config_name: &str,
     env: Option<String>,
@@ -296,11 +376,7 @@ fn timeout_setting(
     default: Setting<u64>,
 ) -> Result<Setting<u64>> {
     let setting = strict(flag, env, name, None, default)?;
-    let name = if setting.source == SettingSource::Flag {
-        config_name
-    } else {
-        name
-    };
+    let name = setting_label(setting.source, config_name, name);
     anyhow::ensure!(setting.value > 0, "{name} must be positive");
     Ok(setting)
 }

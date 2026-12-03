@@ -4088,6 +4088,7 @@ dependencies = [
  "once_cell",
  "opencv",
  "pkg-config",
+ "rand 0.10.2",
  "rayon",
  "reqwest 0.12.28",
  "reqwest 0.13.4",
