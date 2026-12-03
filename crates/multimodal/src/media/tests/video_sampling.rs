@@ -2501,6 +2501,25 @@ async fn a_work_cap_refusal_at_an_assumed_rate_runs_one_pass_without_a_selection
     assert_eq!(passes, 1, "the passes without a selection");
 }
 
+/// The budget rule reads a clip that states no rate at the rate 0 and
+/// assumes none, so a refusal of a budget stands for its selection.
+#[test]
+fn the_budget_rule_assumes_no_rate_for_a_clip_that_states_none() {
+    let stated = ProbedVideoInfo {
+        width: Some(64),
+        height: Some(48),
+        duration_seconds: Some(1.0),
+        source_fps: None,
+        total_frames: Some(24),
+        container_frames: Some(24),
+    };
+    let probed = video_metadata_from(stated, false).expect("the probe states a size");
+    assert!(
+        FrameSelection::from_metadata(probed, up_to_cfg(cfg().max_frames))
+            .is_some_and(|selection| !selection.rate_assumed)
+    );
+}
+
 /// A clip that states a frame count and no rate, whose selection a byte
 /// budget refuses: a refusal by memory ends the decode by rule, at an assumed
 /// rate too, so no pass without a selection runs and the refusal read is the
