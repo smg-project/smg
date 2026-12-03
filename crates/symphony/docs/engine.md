@@ -179,6 +179,16 @@ is a later step).
   separate reasoning, the calls of one without tools), where the table counted none: a thought
   reads the same whether the request separates reasoning or not, and a call's header is the
   call syntax's to judge; text in a wrapper state is malformed as text between calls, as before.
+  A table may name closers that its ignored terminal marks as its own
+  (`Format::drops_closers_behind`, MiniMax M3's `</invoke>` and `</tool_call>` behind its
+  separator): such a closer right behind that terminal, in the table's own content, is dropped
+  in its place with it as `Dropped { Wrapper }`, nothing counted, and the text around it is
+  kept. For that the engine holds the ignored terminal in the stay's run until the next piece,
+  which places it as it places any held terminal, one at a time where several come in a row
+  with nothing else held before them;
+  without the terminal right before it the closer is text, as above, and so it is where the
+  request shows the closer (`Format::without_calls`). Such a table has no start row, which
+  would enter its first state afresh past a terminal held.
 - A table can trim a state's text stay by stay (`Format::trims`), as Hugging Face's `text` parser
   strips a field's value: whitespace before a stay's first other character is
   `Dropped { Whitespace }` as it arrives, and a run of it after the last one is held, with any

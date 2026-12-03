@@ -163,7 +163,10 @@ struct Pending {
 /// held lead and the wrapping read it: whether text other than whitespace has arrived, and the
 /// run held. A trimmed stay holds the run after its last text that is not whitespace; a content
 /// stay holds the run before its first ([`Engine::lead`]); a wrapping stay (between a block's
-/// calls, after a call's object) holds the run after its last text ([`Engine::wrapping`]).
+/// calls, after a call's object) holds the run after its last text ([`Engine::wrapping`]). In
+/// the table's own content a stay also holds the separator that closers are dropped behind until
+/// the next piece, and such a closer right after it where something undecided stands before the
+/// separator ([`Format::drops_closers_behind`]).
 #[derive(Debug, Default)]
 struct Stay {
     begun: bool,
@@ -171,7 +174,9 @@ struct Stay {
 }
 
 /// Bytes a stay holds, in the output's order: a trimmed stay's run after its last text that is not
-/// whitespace, a content stay's lead before its first, or a wrapping stay's run after its last.
+/// whitespace, a content stay's lead before its first, or a wrapping stay's run after its last;
+/// in content, the separator that closers are dropped behind, and a closer right after it behind
+/// something undecided.
 #[derive(Debug)]
 enum Held {
     /// Whitespace: the state's text if more text follows in the stay, dropped if the stay ends.
@@ -1330,7 +1335,9 @@ impl Engine {
     /// A terminal the table ignores is dropped where it stands, and moves nothing: inside a call
     /// whose assembler holds bytes it is placed where it arrived once the bytes around it leave
     /// ([`Region`]), and in a stay's held run (a trimmed stay's tail, a content stay's lead, the
-    /// run a wrapping stay holds after its text) it keeps its place among them. Inside the JSON
+    /// run a wrapping stay holds after its text) it keeps its place among them; the separator
+    /// that closers are dropped behind is held in content, so the closer after it is known
+    /// ([`Format::drops_closers_behind`]). Inside the JSON
     /// a request's schema forces it is the value's text
     /// ([`CallAssembler::markers_are_text`]).
     fn terminal(&mut self, index: usize, out: &mut Events) {
@@ -1347,7 +1354,8 @@ impl Engine {
                 self.text(Cow::Owned(text), out);
                 return;
             }
-            if self.emits() == Emits::Arguments {
+            let emits = self.emits();
+            if emits == Emits::Arguments {
                 if let Some(call) = &mut self.call {
                     let mut events: Events<'static> = std::mem::take(&mut self.scratch);
                     call.ignored(&text, &self.declared, &mut events);
@@ -1359,8 +1367,23 @@ impl Engine {
                     }
                 }
             }
-            // Inside a stay's held run, the terminal keeps its place among the bytes held.
-            if !self.stay.held.is_empty() {
+            // Inside a stay's held run, the terminal keeps its place among the bytes held. The
+            // one that closers are dropped behind waits there in the table's own content, so
+            // that a closer right behind it is known ([`Self::behind_the_guard`]); the next
+            // piece places it, as any held terminal.
+            if self.stay.held.is_empty() {
+                if emits == Emits::Content
+                    && self.format.closer_guard() == Some(index)
+                    && !self.format.is_framing(self.state)
+                    && !self.format.is_remade(self.state)
+                {
+                    self.stay.held.push(Held::Ignored(text));
+                    return;
+                }
+            } else {
+                if emits == Emits::Content && self.format.closer_guard() == Some(index) {
+                    self.drop_held_terminals(out);
+                }
                 self.stay.held.push(Held::Ignored(text));
                 return;
             }
@@ -1389,6 +1412,22 @@ impl Engine {
                 && !self.format.is_framing(self.state)
                 && !self.format.is_remade(self.state)
             {
+                if self.behind_the_guard(index) {
+                    // A closer the table drops behind its separator, right behind it: the
+                    // template's markup and no text the model meant, dropped in its place with
+                    // the separator ([`Format::drops_closers_behind`]). With nothing undecided
+                    // before the separator both leave now, so the run holds one slot at most.
+                    if self.stay.held.len() == 1 {
+                        self.end_stay(out);
+                        out.push(Event::Dropped {
+                            text: self.tokens.text(text),
+                            why: DropReason::Wrapper,
+                        });
+                    } else {
+                        self.stay.held.push(Held::Ignored(text));
+                    }
+                    return;
+                }
                 self.release_stay(out);
                 out.push(Event::Malformed {
                     text: self.tokens.text(""),
@@ -1400,7 +1439,12 @@ impl Engine {
         };
         if self.format.leading_next(self.state, index).is_some() {
             // A boundary closer does not end the content stay: keep it among the held
-            // whitespace so later text or a call decides the whitespace's ownership.
+            // whitespace so later text or a call decides the whitespace's ownership. Behind
+            // a lone held separator of a table that drops closers behind one, the separator
+            // leaves first, so the run holds one slot at most.
+            if self.format.closer_guard().is_some() {
+                self.drop_held_terminals(out);
+            }
             self.stay
                 .held
                 .push(Held::Ignored(self.format.terminal_text(index).to_string()));
@@ -1408,6 +1452,34 @@ impl Engine {
             return;
         }
         self.take_row(index, next, None, out);
+    }
+
+    /// Whether terminal `index`, which no row reads here, is a closer the table drops behind its
+    /// separator, and the separator is the last thing the stay holds, right before it. Asked of
+    /// a marker out of place alone, so it stays out of the terminal's own path.
+    #[inline(never)]
+    fn behind_the_guard(&self, index: usize) -> bool {
+        self.format.dropped_behind_guard(index)
+            && !self.format.shown(index)
+            && self.format.closer_guard().is_some_and(|guard| {
+                matches!(
+                    self.stay.held.last(),
+                    Some(Held::Ignored(held)) if held == self.format.terminal_text(guard)
+                )
+            })
+    }
+
+    /// A lone ignored terminal the stay holds, nothing undecided before it, is dropped now, in
+    /// its place, as the stay would drop it: the separator that closers are dropped behind is
+    /// about to be held, and only the last one stands before a closer, so a run of separators
+    /// holds one at a time. Behind anything else the run is held as it was, and the test looks
+    /// at the run's one slot, never along it, so a long run costs no walk per separator.
+    #[cold]
+    #[inline(never)]
+    fn drop_held_terminals(&mut self, out: &mut Events) {
+        if matches!(self.stay.held.as_slice(), [Held::Ignored(_)]) {
+            self.end_stay(out);
+        }
     }
 
     /// Takes the row that terminal `index` makes from this state into `next`, entering a call
