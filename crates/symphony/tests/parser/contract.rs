@@ -1332,6 +1332,12 @@ const M3_OUTPUTS: &[&str] = &[
     "</mm:think><tool_call>\n<invoke name=\"f\"><a>x</a><invoke name=\"g\"><b>y</b></invoke>\n\
      </tool_call>",
     "</mm:think><tool_call>\n<invoke name=\"f\"><opts><a>1</a><b>tex</tool_call>Sunny.",
+    // An element left open: a string and a list closed through by the close of the element
+    // around them, a value the next invoke's opening finds open, and one the invoke's close does.
+    "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
+     <opts>]<]minimax[>[<unit>C]<]minimax[>[</opts>]<]minimax[>[<tags>]<]minimax[>[<item>a\
+     ]<]minimax[>[</tags>]<]minimax[>[<days>5]<]minimax[>[<invoke name=\"f\">\
+     ]<]minimax[>[<city>NYC]<]minimax[>[<days>2]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
     "<tool_call>\n<invoke name=\"f\"><expr>a < b and c > d</expr>junk<n>1</n><q>a <b> c</q>\
      </x></invoke>\n</tool_call>",
     "<tool_call>\n<invoke name=\"get_weather\"><city> </city><año>2024</año><opts><deep><item>\
