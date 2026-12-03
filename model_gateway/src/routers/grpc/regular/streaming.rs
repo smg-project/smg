@@ -4539,12 +4539,13 @@ impl<'a> ChatStream<'a> {
 
     /// A choice Symphony reads ends: the decoder's last text (`flushed`) is
     /// the reader's, then its output ends with the choice's finish reason
-    /// (the engine's, or the "stop" a local stop pinned). The `Finish` event
-    /// says what the Complete frame would have: the calls made, for the
-    /// finish reason, and the reasoning tokens, for the usage. A choice
-    /// without a reader yet (its first engine output is its Complete) gets
-    /// one for its end, so an output of no tokens is recorded as every
-    /// output is.
+    /// (the engine's, or the "stop" a local stop pinned), a stop sequence's
+    /// as another finish than the model's stop ([`engine_finish`]). The
+    /// `Finish` event says what the Complete frame would have: the calls
+    /// made, for the finish reason, and the reasoning tokens, for the usage.
+    /// A choice without a reader yet (its first engine output is its
+    /// Complete) gets one for its end, so an output of no tokens is recorded
+    /// as every output is.
     async fn end_reader(
         &mut self,
         index: u32,
@@ -4558,12 +4559,14 @@ impl<'a> ChatStream<'a> {
         let mut events: Events<'_> = std::mem::take(&mut self.spare);
         let ChoiceState {
             finish_reason,
+            matched_stop,
             reader,
             has_tool_calls,
             parsed_reasoning_tokens,
             ..
         } = &mut self.choices[index as usize];
         let reason = finish_reason.as_deref().unwrap_or("stop");
+        let finish = engine_finish(reason, matched_stop.as_ref());
         let reader = match reader {
             Some(reader) => reader,
             None => reader.insert(
@@ -4584,7 +4587,7 @@ impl<'a> ChatStream<'a> {
             model: &self.dispatch.model,
             choice: index,
         };
-        reader.end(engine_finish(reason), who, &mut events)?;
+        reader.end(finish, who, &mut events)?;
         if let Some(finished) = finished(events.as_slice()) {
             *has_tool_calls = finished.tool_calls > 0;
             *parsed_reasoning_tokens = finished.reasoning_tokens;
@@ -6092,7 +6095,7 @@ impl<'a> MessagesStream<'a> {
                     &mut self.machine_input,
                 ),
                 flushed,
-                engine_finish(&self.finish_reason_str),
+                engine_finish(&self.finish_reason_str, self.matched_stop.as_ref()),
                 Who {
                     request_id: &self.dispatch.request_id,
                     model: &self.dispatch.model,
@@ -6132,14 +6135,17 @@ impl<'a> MessagesStream<'a> {
         };
         if let Some((reader, machine)) = self.symphony.as_mut() {
             // A stream that ends without Complete is cut: the reader ends on an
-            // abort, which leaves an open call cut, as the message says.
+            // abort, which leaves an open call cut, as the message says. A
+            // stop the decoder matched first ends it as the stop it was: a
+            // stop sequence leaves the call cut as well, and the model's stop
+            // token closes what the table closes at the stop.
             if reader.ended() {
                 return Ok(None);
             }
             let finish = if self.finish_reason_str.is_empty() {
                 EngineFinish::Abort
             } else {
-                engine_finish(&self.finish_reason_str)
+                engine_finish(&self.finish_reason_str, self.matched_stop.as_ref())
             };
             self.symphony_stop = StreamingProcessor::end_symphony_message(
                 self.tx,

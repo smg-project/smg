@@ -304,10 +304,12 @@ pub(crate) fn reason_label(why: MalformedReason) -> &'static str {
     REASONS[reason_index(why)]
 }
 
-/// The engine's finish as the line spells it, the public API's words.
+/// The engine's finish as the line spells it, the public API's words: a stop sequence, which
+/// the reader takes as another finish spelled `stop` (`reader::engine_finish`), is `stop`.
 fn finish_label(reason: &FinishReason) -> &'static str {
     match reason {
         FinishReason::Stop => "stop",
+        FinishReason::Other(other) if other == "stop" => "stop",
         FinishReason::Length => "length",
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::Abort => "abort",
