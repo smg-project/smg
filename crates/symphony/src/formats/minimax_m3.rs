@@ -2248,4 +2248,356 @@ mod tests {
         assert_eq!(blocks[0]["type"], "tool_use", "{blocks}");
         assert_eq!(blocks[0]["input"], serde_json::json!({}), "{blocks}");
     }
+
+    /// A parameter the model writes again keeps its first value: the first was streamed when
+    /// the second's tag came, so the second is never written, and the arguments stay a JSON
+    /// object with one value per key. One `Malformed { KeyWrittenTwice }` event of no bytes says
+    /// so at that tag, the second value's bytes leave dropped, and the call is whole. A member
+    /// after it is written, a third value is dropped as the second, and an object nested in the
+    /// arguments keeps its first value the same way; a list's items are no keys and all stay.
+    /// Read whole, one character at a time and at every two-way cut, each output says the same.
+    #[test]
+    fn a_parameter_written_again_keeps_its_first_value() {
+        let sep = SEPARATOR;
+        let declared = || {
+            declared(
+                "get_weather",
+                value!({"type": "object", "properties": {
+                    "city": {"type": "string"},
+                    "days": {"type": "integer"},
+                    "o": {"type": "object", "properties": {"k": {"type": "string"}}},
+                    "list": {"type": "array", "items": {"type": "string"}},
+                }}),
+            )
+        };
+        let read = |pieces: &[&str]| run_with(declared(), "", pieces);
+        let call = |body: &str| {
+            format!(
+                "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"get_weather\">{}{sep}</invoke>\n\
+                 {sep}</tool_call>",
+                body.replace('<', &format!("{sep}<"))
+            )
+        };
+        for (body, expected, repeats) in [
+            (
+                "<city>Seattle</city><city>NYC</city>",
+                value!({"city": "Seattle"}),
+                1,
+            ),
+            (
+                "<city>A</city><city>B</city><days>3</days><city>C</city>",
+                value!({"city": "A", "days": 3}),
+                2,
+            ),
+            ("<o><k>a</k><k>b</k></o>", value!({"o": {"k": "a"}}), 1),
+            (
+                "<o><k>a</k></o><o><k>b</k></o>",
+                value!({"o": {"k": "a"}}),
+                1,
+            ),
+            (
+                "<list><item>x</item><item>y</item></list>",
+                value!({"list": ["x", "y"]}),
+                0,
+            ),
+            // An object's keys are its own: a nested object may hold its parent's key.
+            (
+                "<city>A</city><o><city>B</city><k>x</k><city>C</city></o><k>y</k>",
+                value!({"city": "A", "o": {"city": "B", "k": "x"}, "k": "y"}),
+                1,
+            ),
+            // Left open at the invoke's close, the second value is dropped all the same.
+            ("<city>A</city><city>B", value!({"city": "A"}), 1),
+        ] {
+            let output = call(body);
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            let events = read(&[&output]);
+            assert_eq!(bytes(&events), output, "{body}: every byte in one event");
+            assert_eq!(
+                said.calls,
+                [("get_weather".to_string(), arguments_of(&events, 0))],
+                "{body}"
+            );
+            assert_eq!(arguments(&events), expected, "{body}");
+            assert_eq!(endings(&events), [(0, CallEnd::Closed)], "{body}");
+            assert_eq!(
+                malformed(&events),
+                vec![(String::new(), MalformedReason::KeyWrittenTwice); repeats],
+                "{body}: only the repeat is counted"
+            );
+            let characters: Vec<&str> = output
+                .char_indices()
+                .map(|(at, character)| &output[at..at + character.len_utf8()])
+                .collect();
+            assert_eq!(
+                malformed(&read(&characters)),
+                malformed(&events),
+                "{body}: one character at a time"
+            );
+        }
+        // The first value streamed as it came: the second's tag adds nothing after it.
+        let events = read(&[&call("<city>Seattle</city><city>NYC</city>")]);
+        assert_eq!(
+            fragments_of(&events, 0),
+            [r#"{"city": ""#, "Seattle", "\"", "}"]
+        );
+    }
+
+    /// An object of more members than a list is walked for keeps finding a key written again:
+    /// past 64 keys its keys are in a set, an object nested in it keeps its own, and the set
+    /// stands after the nested object closes.
+    #[test]
+    fn a_key_written_again_is_found_in_an_object_of_many_members() {
+        let sep = SEPARATOR;
+        let mut body: String = (0..70).map(|at| format!("<k{at}>{at}</k{at}>")).collect();
+        body.push_str("<k0>again</k0><o><a>1</a><a>2</a><b>3</b></o><k69>again</k69><z>last</z>");
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"f\">{}{sep}</invoke>\n{sep}</tool_call>",
+            body.replace('<', &format!("{sep}<"))
+        );
+        let events = run_with(Declared::default(), "", &[&output]);
+        assert_eq!(bytes(&events), output);
+        let mut expected: serde_json::Map<String, serde_json::Value> =
+            (0..70).map(|at| (format!("k{at}"), value!(at))).collect();
+        expected.insert("o".to_string(), value!({"a": 1, "b": 3}));
+        expected.insert("z".to_string(), value!("last"));
+        assert_eq!(arguments(&events), serde_json::Value::Object(expected));
+        assert_eq!(
+            malformed(&events),
+            vec![(String::new(), MalformedReason::KeyWrittenTwice); 3]
+        );
+        let written = arguments_of(&events, 0);
+        assert_eq!(written.matches("\"k0\"").count(), 1, "{written}");
+        assert_eq!(written.matches("\"a\"").count(), 1, "{written}");
+        // An object nested after five keys, past the four kept in place, moves its own run to a
+        // set at its 65th key and leaves the parent's run as it was; so does one nested after two
+        // keys, its run starting under the four.
+        for lead in [2, 5] {
+            let mut body: String = (0..lead).map(|at| format!("<t{at}>{at}</t{at}>")).collect();
+            body.push_str("<o>");
+            body.extend((0..66).map(|at| format!("<k{at}>{at}</k{at}>")));
+            body.push_str("<k3>again</k3><t0>inner</t0><t0>again</t0></o><t1>again</t1><z>1</z>");
+            let output = format!(
+                "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"f\">{}{sep}</invoke>\n\
+                 {sep}</tool_call>",
+                body.replace('<', &format!("{sep}<"))
+            );
+            let events = run_with(Declared::default(), "", &[&output]);
+            assert_eq!(bytes(&events), output);
+            let mut inner: serde_json::Map<String, serde_json::Value> =
+                (0..66).map(|at| (format!("k{at}"), value!(at))).collect();
+            inner.insert("t0".to_string(), value!("inner"));
+            let mut expected: serde_json::Map<String, serde_json::Value> =
+                (0..lead).map(|at| (format!("t{at}"), value!(at))).collect();
+            expected.insert("o".to_string(), serde_json::Value::Object(inner));
+            expected.insert("z".to_string(), value!(1));
+            assert_eq!(
+                arguments(&events),
+                serde_json::Value::Object(expected),
+                "{lead}"
+            );
+            assert_eq!(
+                malformed(&events),
+                vec![(String::new(), MalformedReason::KeyWrittenTwice); 3],
+                "{lead}"
+            );
+        }
+    }
+
+    /// Where the reading of a key written again meets the call's end or a close out of its place.
+    /// Each reads as the same bytes do without the repeat: the end refuses a value held for its
+    /// close that it finds open, the repeated one or one inside it, and the cut cuts; a nesting
+    /// past the bound inside it, and a close that leaves it with an inner close left out, refuse
+    /// the rest of the call. The arguments then get no close, so the members after them are not
+    /// silently lost.
+    #[test]
+    fn the_end_or_a_close_left_out_inside_a_key_written_again() {
+        let sep = SEPARATOR;
+        let separated = |body: &str| body.replace('<', &format!("{sep}<"));
+        let head = format!("</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"f\">");
+        let closed =
+            |body: &str| format!("{head}{}{sep}</invoke>\n{sep}</tool_call>", separated(body));
+        let deep = format!("<o>1</o><o>{}1", "<d>".repeat(34));
+        for (output, finish, ended, written, reasons) in [
+            (
+                format!("{head}{}", separated("<city>A</city><city>B")),
+                EngineFinish::Stop,
+                CallEnd::Stop,
+                r#"{"city": "A""#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            (
+                format!("{head}{}", separated("<city>A</city><city>B")),
+                EngineFinish::Length,
+                CallEnd::Cut,
+                r#"{"city": "A""#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("<city>B", MalformedReason::UnterminatedRegion),
+                ],
+            ),
+            (
+                closed(&deep),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": 1"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::InvalidArguments),
+                ],
+            ),
+            // `</o>` leaves the second `<k>` with `<x>` open: `days` would land in it.
+            (
+                closed("<o><k>a</k><k><x>1</x></o><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": {"k": "a""#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagOutOfPlace),
+                ],
+            ),
+            // `</o>` names the second `<o>` itself, with `<p>` left open in it.
+            (
+                closed("<o><p><q>1</q></p></o><o><p><q>2</q></o><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": {"p": {"q": 1}}"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagOutOfPlace),
+                ],
+            ),
+            // `</loc>` inside the second value's `<lat>` is the leaf's text, and the end finds
+            // the leaf open: refused, so `units`, read as its text, is not silently lost.
+            (
+                closed("<loc><lat>1</lat></loc><loc><lat>2</loc><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"loc": {"lat": 1}"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            // The repeated value itself held for its close, its close left out: the tags after
+            // it are its text, and the end refuses it, as without the repeat.
+            (
+                closed("<days>3</days><days>4<units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"days": 3"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            // The same with a stray close in its text, and with the repeat nested in an object.
+            (
+                closed("<city>A</city><city>B</city2><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"city": "A""#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            (
+                closed("<loc><lat>1</lat><lat>2</loc><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"loc": {"lat": 1"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            // `</a>` crosses `<b>` inside the second value and nothing closes `<a>` after it: the
+            // end refuses the call, as the close is refused without the repeat.
+            (
+                closed("<o>1</o><o><a><b><c>1</c></a><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": 1"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagOutOfPlace),
+                ],
+            ),
+            // A tag the end cut short between elements inside the second value: refused, as
+            // without the repeat.
+            (
+                format!("{head}{}", separated("<o>1</o><o><x>2</x><uni")),
+                EngineFinish::Stop,
+                CallEnd::Stop,
+                r#"{"o": 1"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            // A close out of place under the second value (`</a>` with `<b>` open) is its own
+            // and costs nothing: the model closes `<b>`, `<a>` and `<o>` after it.
+            (
+                closed("<o><a>1</a></o><o><a><b><c>1</c></a></b></a></o><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": {"a": 1}, "days": 3}"#,
+                vec![("", MalformedReason::KeyWrittenTwice)],
+            ),
+        ] {
+            let read = |pieces: &[&str]| {
+                drive_to(
+                    &mut Engine::new(minimax_m3(), Declared::default()),
+                    "",
+                    pieces,
+                    finish.clone(),
+                )
+            };
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            let events = read(&[&output]);
+            assert_eq!(bytes(&events), output, "{output}: every byte in one event");
+            assert_eq!(
+                said.calls,
+                [("f".to_string(), written.to_string())],
+                "{output}"
+            );
+            assert_eq!(endings(&events), [(0, ended)], "{output}");
+            let reasons: Vec<_> = reasons
+                .into_iter()
+                .map(|(text, why)| (text.to_string(), why))
+                .collect();
+            assert_eq!(malformed(&events), reasons, "{output}");
+        }
+        // A streamed string the stop finds open in the second value drops quietly, and the stop
+        // still says once that it ended the call, as it closes the string without the repeat.
+        let tools = declared(
+            "f",
+            value!({"type": "object", "properties": {"city": {"type": "string"}}}),
+        );
+        let output = format!("{head}{}", separated("<city>A</city><city>B"));
+        let read = |pieces: &[&str]| {
+            drive_to(
+                &mut Engine::new(minimax_m3(), tools.clone()),
+                "",
+                pieces,
+                EngineFinish::Stop,
+            )
+        };
+        crate::testing::the_same_at_every_cut(read, &output);
+        let events = read(&[&output]);
+        assert_eq!(arguments_of(&events, 0), r#"{"city": "A"}"#);
+        assert_eq!(endings(&events), [(0, CallEnd::Stop)]);
+        assert_eq!(
+            malformed(&events),
+            [
+                (String::new(), MalformedReason::KeyWrittenTwice),
+                (String::new(), MalformedReason::OpenAtTheStop),
+            ]
+        );
+    }
 }

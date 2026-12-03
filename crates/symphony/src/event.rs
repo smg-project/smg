@@ -250,7 +250,10 @@ malformed_reasons! {
     /// A name with no call after it: a message that names a tool and writes none, a Python
     /// name without its parenthesis.
     NameWithoutACall => "a name without a call",
-    /// A parameter whose key the call already wrote.
+    /// A parameter whose key the call already wrote. Where the syntax keeps the first value
+    /// (the shaped syntax under a reader that says so, the XML syntax for every object of the
+    /// arguments written as tags), the second is never written; dropping it does not by itself
+    /// make the call less whole.
     KeyWrittenTwice => "a parameter whose key the call already wrote",
     /// A key with no value after it.
     KeyWithoutAValue => "a key without a value",
