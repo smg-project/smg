@@ -154,6 +154,32 @@ fn a_request_that_passes_books_its_part_until_its_send_or_its_release() {
     assert_eq!(held(engine), (vec![1.0], 0));
 }
 
+/// Under a document that holds requests, the words of a request that
+/// booked no part end no booking. Its send is counted on the line as any
+/// send is, and the booked request beside it keeps its part until it is
+/// given up.
+#[test]
+fn an_unbooked_requests_words_count_its_send_and_end_no_booking() {
+    // Two workers of two sends each: the line's limit is four.
+    let lines = json!([{ "used": { "sent.requests": 1 }, "capacity": 2 }]);
+    let engine = hosted(&holding(stock("round_robin"), 1, lines, 8));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&request).expect("a placement")
+    };
+    let booked = place(-100);
+    let mut unheld = place(0);
+    assert_eq!(held(engine), (vec![1.0], 1), "no part of the second's");
+    unheld.sent(Side::Single);
+    assert_eq!(held(engine), (vec![2.0], 1), "its send, and the part");
+    drop(unheld);
+    assert_eq!(held(engine), (vec![2.0], 1), "its end moves no booking");
+    drop(booked);
+    assert_eq!(held(engine), (vec![1.0], 0), "the send stays counted");
+}
+
 /// A request of a held band with no room takes a ticket, and the
 /// admission holds its `queue_size` tickets at the most: the next request is
 /// shed under the admission's name, with a retry hint of the admission's
