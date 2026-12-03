@@ -665,7 +665,8 @@ impl Link {
     /// kind ends at the link with its session. The next session is seated
     /// with none and its hello lists none. That lifts each at the
     /// controller for the gateway the next welcome names: under another
-    /// name the controller keeps the old name's until they end. A window
+    /// name the controller keeps the old name's until they end, or until
+    /// that name's grace period ends with no new hello. A window
     /// still open says its veto again at its next target passed over,
     /// counted by the welcome that stands then.
     ///
@@ -932,7 +933,9 @@ impl Pins {
     }
 
     /// What a hello's pages say of the pins at `now`: each key once, by
-    /// its newest dispatch, with the time since it. The model is stated
+    /// its newest dispatch, with the time since it. A time longer than the
+    /// page's field can say, 49.7 days, is stated at the field's most: a
+    /// controller reads that as this long or longer. The model is stated
     /// empty: a session's key holds its model already.
     fn listed(&self, now: Instant) -> Vec<Pin> {
         let older = self.old.iter();

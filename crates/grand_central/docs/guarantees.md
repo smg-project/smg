@@ -547,6 +547,10 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The link keeps at least the 32,768 keys it sent last, and 65,536 at the most.
   It applies no idle time: it lists a key however long the session idled, and the controller restores none past its rules' idle time.
 
+- A pin idle for over 49.7 days is stated at 49.7 days, the most its page's field can say.
+  Where a rule states an idle time the controller restores no pin stated so: its age is not known.
+  Where no rule states one it is restored.
+
 - Pages that list a pin and no lease have the controller release every dispatched single of the gateway it has on file: the link holds none.
 
 **What is not restored yet.**

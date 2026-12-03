@@ -4639,7 +4639,7 @@ The welcome of the session that stands names the gateway those workers are count
 A link dialed again meanwhile says nothing, since its next welcome can name another gateway.
 Such a veto ends with its session too.
 The next hello lists no veto of the breaker's kind, which lifts each at the controller for the gateway the next welcome names.
-Under another name the controller keeps the old name's until they end.
+Under another name the controller keeps the old name's until they end, or until that name's grace period ends with no new hello.
 A window still open says its veto again at its next target passed over.
 
 A controller sheds a request all of whose workers its gateway vetoed, and the gateway takes that shed for the request's answer.

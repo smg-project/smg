@@ -211,7 +211,8 @@ message GatewayFrame {
 // the Welcome follows the Hello. On protocol 3 a Hello counts 65,536
 // leases at most, and as many pins: one past either is refused
 // RESOURCE_EXHAUSTED before a page is read. A gateway of this build counts
-// its single leases where its pages are read (HelloPage), and no pin.
+// its single leases where its pages are read (HelloPage), and its
+// sessions' pins behind them.
 message Hello {
   // Must equal the principal's subject.
   string gateway_id = 1;
@@ -391,6 +392,11 @@ message Pin {
   fixed64 key = 1;
   fixed64 worker_id = 2;
   uint32 dp_rank = 3;
+  // A time over 49.7 days is stated at the field's most. A controller of
+  // this build reads that value as that long or longer: it restores such a
+  // pin where no sessions rule states an idle time. Under a rule that
+  // states one it restores none stated so, since the pin's age is not
+  // known.
   uint32 idle_ms = 4;
   // Not read, and stated empty by a gateway of this build: the key is
   // within its model already.
