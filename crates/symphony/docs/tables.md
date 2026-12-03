@@ -1367,10 +1367,10 @@ as for every table, and which result answers which call is the chat template's t
 What the table leaves out, for want of fixtures: no recorded set stands for the family yet, so
 its unit case holds these readings, and nothing holds a shape a served checkpoint may add to them.
 
-The tag of a forced call does not write the template's text inside the markers. A table under the
-JSON syntax takes the JSON family's tag: the opener, a newline, `{"name": NAME, "arguments": `, the
-arguments, `}`, a newline, the closer, which is how the Qwen templates write a call. This
-checkpoint's template writes the object compact and with no newline
-(`<ctrl3>{"name":NAME,"arguments":{…}}<ctrl4>`), so a forced call carries two newlines and the
-wrapper's blanks that the template does not write. The table reads both spellings the same; its
-unit tests hold the tag as it stands and a turn in the template's spelling.
+The tag of a forced call writes the template's text inside the markers. A table under the JSON
+syntax takes the JSON family's tag where it says nothing else: the opener, a newline,
+`{"name": NAME, "arguments": `, the arguments, `}`, a newline, the closer, which is how the Qwen
+templates write a call. This checkpoint's template writes the object compact and with no newline
+(`<ctrl3>{"name":NAME,"arguments":{…}}<ctrl4>`), and the table's layout says so: its call writes
+the header `{"name":NAME,"arguments":` and the trailer `}`, and the tag takes both. The table
+reads both spellings the same; its unit tests hold the tag and a turn in the template's spelling.
