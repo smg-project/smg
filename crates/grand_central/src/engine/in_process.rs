@@ -1128,6 +1128,34 @@ impl Loaded<'_, '_> {
         among_listed(picker, listed, RoundRobin::name_of, admits)
     }
 
+    /// [`Self::pick_held`] among the workers at `places` whose read says
+    /// eligible, for a call's held request ([`single::alone_among`]), with
+    /// no worker read where the list rests and the places are a third of
+    /// it or more ([`set_at_rest`]).
+    ///
+    /// Every worker of a list at rest would answer its read eligible, so
+    /// the pass would keep every place and name their set by their rows'
+    /// names, folded in the list's order. That key is folded here from the
+    /// rows alone, and the pick is one step of the set's rotation: the turn
+    /// the pass would take. Where the list does not rest, and for fewer
+    /// places than that share, the pass over the places decides, as
+    /// before, and no turn is taken ahead of it.
+    #[inline]
+    pub(super) fn pick_eligible(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        places: &[u32],
+    ) -> Option<usize> {
+        let Some(set) = set_at_rest(members, places) else {
+            let eligible = |state: RoutingState| state.eligible();
+            return self.pick_held(profile, members, places, eligible);
+        };
+        let picker = self.picker_of(profile)?;
+        let turn = picker.pick_among(set, places.len());
+        places.get(turn).map(|&place| place as usize)
+    }
+
     /// One pick under `profile` among the workers of `members` at `places`,
     /// a cut of the list, by the cut's own turn: the short path of a place
     /// whose binding asks nothing but its labels, under the crate's own
@@ -2347,6 +2375,67 @@ fn rows_of(members: &PoolMembers) -> Option<&[Candidate]> {
     Some(rows)
 }
 
+/// How many times over the places a request is held to must hold their
+/// list's workers for the request to ask the list whether it rests
+/// ([`resting_rows`]): three, so places that are a third of the list or
+/// more ask. Behind a published state that moved the question asks every
+/// worker of the list once, each at about a quarter of what a pass's read
+/// of a worker costs. From that share on it costs a request less than the
+/// reads its answer saves the same request.
+const ASKS_ITS_LIST: usize = 3;
+
+/// The rows of `members` ([`rows_of`]) where the list rests, for a
+/// request held to `places` of its workers: its records are made, and
+/// every worker of it publishes its routing state available. Such a
+/// worker answers its read eligible with no read of its facts, so a pass
+/// over any places of the list would keep them all.
+///
+/// Places that are a third of the list or more ask it
+/// ([`PoolRecords::stands`], [`ASKS_ITS_LIST`]): one load where no
+/// published state moved, and one question of every worker behind a state
+/// that did. Fewer places ask nothing, and read no record of the list: a
+/// rule that takes one worker of many reads that worker, as it did.
+///
+/// `None` for fewer places than that share, for a list no decision made
+/// records of, and for one that does not rest: a worker that publishes a
+/// veto, or one that publishes no state.
+#[inline]
+fn resting_rows(members: &PoolMembers, places: usize) -> Option<&[Candidate]> {
+    let workers = &members.workers;
+    if places.saturating_mul(ASKS_ITS_LIST) < workers.len() {
+        return None;
+    }
+    let records = members.records.get()?;
+    let rows = records.fixed();
+    if rows.len() != workers.len() {
+        return None;
+    }
+    records
+        .stands(workers, smg_worker::runtime::published_word())
+        .then_some(rows)
+}
+
+/// The key of the set of the workers of `members` at `places`, where the
+/// list rests ([`resting_rows`]): the names of their rows, folded in the
+/// order of the places ([`RoundRobin::key_with`]). It is the key a pass
+/// over those places folds where every worker there passes
+/// ([`among_listed`]), and no worker is read for it.
+///
+/// `None` for a list that does not rest, for no place, and where a place
+/// names no row: the pass decides those. So it does for places that are
+/// under a third of their list ([`ASKS_ITS_LIST`]).
+#[inline]
+fn set_at_rest(members: &PoolMembers, places: &[u32]) -> Option<u64> {
+    if places.is_empty() {
+        return None;
+    }
+    let rows = resting_rows(members, places.len())?;
+    places.iter().try_fold(RoundRobin::KEY_OF_NONE, |key, &at| {
+        let row = rows.get(at as usize)?;
+        Some(RoundRobin::key_with(key, RoundRobin::name_of(row)))
+    })
+}
+
 /// The pass behind a pick that left its pool open ([`pick_by`]): over
 /// every worker of `members`, each named by its row of the list's records
 /// ([`among_listed`], [`rows_of`]). The rows are read here and nowhere
@@ -2428,6 +2517,8 @@ fn pass_listed<'w, N>(
     passed.clear();
     let mut set = RoundRobin::KEY_OF_NONE;
     for (worker, at, name) in listed {
+        #[cfg(test)]
+        PASS_READS.with(|reads| reads.set(reads.get() + 1));
         if admits(worker.routing_state()) {
             passed.push(at);
             set = RoundRobin::key_with(set, named(name));
@@ -2445,6 +2536,14 @@ thread_local! {
     /// calling thread's own list, so a pass allocates nothing after a
     /// thread's first picks.
     static PASSED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many workers the passes of this thread read ([`pass_listed`]):
+    /// a case reads it to tell a pick by a set's turn from one by the
+    /// pass.
+    pub(super) static PASS_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;

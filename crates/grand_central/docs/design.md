@@ -2027,6 +2027,18 @@ scorer and under another picker.
    rule is asked of the pick all the same, and where it refuses the pick the call decides
    again among the workers it took.
 
+   Over a list every worker of which publishes its state available, none of them is read for
+   the pick of a rule that takes a third of the list's workers or more. The set of the
+   workers the rule takes is named by the list's own records, and the pick is that set's
+   turn: the same rotation, stepped once. A list with a worker that publishes a veto or no
+   state keeps the read of each.
+
+   A rule of that share asks the list whether it rests: one load where no published state
+   moved, and one question of every worker behind a state that did. From that share on the
+   question costs a request less than the reads it saves. A rule that takes fewer asks the
+   list nothing and reads its own workers, as before. It takes no answer another decision
+   left either: the look costs every such request, and it pays only where an answer stands.
+
    It is still one pick, and step 2 holds for it. Where none of the workers it takes is
    eligible, the request takes the full path among them. So do a retry and a request that
    states a demand. So does every such request under a host's own picker that takes turns:
@@ -3661,7 +3673,9 @@ pair, in the three cases the text above names.
 A picker that takes turns is the exception. Under it the rule of a single request that names no
 worker is asked of its whole list ahead of the first decision, but for a model whose first
 binding states a fact of the request (section 5.6). A rule that refuses a worker and takes
-another then costs its request one read of each worker it takes. The pick is made among them,
+another then costs its request one read of each worker it takes. Over a list every worker of
+which publishes its state available it costs none, where the rule takes a third of the list's
+workers or more. The pick is made among them,
 still on the short path. A retry and a request that states a demand take the full path among
 them.
 

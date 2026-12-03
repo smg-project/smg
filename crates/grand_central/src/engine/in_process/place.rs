@@ -569,7 +569,10 @@ pub struct PlaceRequest<'a> {
     /// and it takes no turn of the whole list. Where a request with no
     /// rule is one pick, such a request is one pick among those workers
     /// under the crate's own `round-robin`: each of them is read once,
-    /// and no whole decision is made for it. A retry, a request that
+    /// and no whole decision is made for it. Over a list every worker
+    /// of which publishes its state available, none of them is read
+    /// where the rule takes a third of the list's workers or more.
+    /// A retry, a request that
     /// states a demand, and every such request under a host's own picker
     /// are decided whole among them. Where it takes every
     /// worker, the request takes its list's turn, and the rule is asked

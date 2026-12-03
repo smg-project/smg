@@ -438,6 +438,12 @@ fn labelled_alone(
 /// same workers and turns among them too. The place picked is answered as
 /// a plain request's is ([`alone`]).
 ///
+/// Over a list that rests, where the places are a third of it or more,
+/// no worker is read for the pick ([`Loaded::pick_eligible`]): the pass
+/// would keep every place there, so the key of their set is folded from
+/// the list's rows and its turn is taken. Over a list that does not
+/// rest, and for fewer places, the pass picks.
+///
 /// At a place where a request's key decides ([`AloneAsks::SessionKey`],
 /// [`AloneAsks::RingKey`]) the whole pass decides: the hold is a picker's
 /// that takes turns, and such a place's one pick is a draw. So it does at
@@ -463,7 +469,7 @@ pub(super) fn alone_among(
     let (profile, AloneAsks::Nothing) = members.alone(spec, model)? else {
         return None;
     };
-    let position = own.pick_held(profile, members, places, |state| state.eligible())?;
+    let position = own.pick_eligible(profile, members, places)?;
     Some(AlonePick {
         place: u32::try_from(position).ok()?,
         profile: profile.0,
@@ -473,7 +479,9 @@ pub(super) fn alone_among(
 
 /// Whether the worker at the place `pick` names reads ready now
 /// ([`super::place::ready`]): the second read of it, behind the one that
-/// found it eligible, as a noted pick's target has at its walk. Under a
+/// found it eligible, as a noted pick's target has at its walk. Behind a
+/// pick that read no worker, over a list every worker of which publishes
+/// its state available, it is the first read. Under a
 /// document whose session table alone takes a word on a lease a place is
 /// the whole answer where this holds. A pick whose worker turned not
 /// ready between the two reads is noted ([`noted`]) and takes its lease,
