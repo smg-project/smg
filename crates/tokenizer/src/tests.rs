@@ -3863,3 +3863,48 @@ fn decode_stream_completes_the_open_character_of_the_prompt_behind_its_own_decod
         );
     }
 }
+
+/// Where the decoder strips the first space of a text, the end of a stream
+/// that sent text sends the piece it held with its leading space: `▁hello`,
+/// then `▁x�` held to the end.
+#[test]
+fn decode_stream_end_keeps_the_leading_space_of_a_held_piece() {
+    let table = piece_table_tokenizer(true);
+    for skip in [true, false] {
+        assert_eq!(
+            decode_stream_chunks(&table, &[], &[4, 16], skip),
+            ["hello", "", " x\u{FFFD}"],
+            "skip={skip}"
+        );
+    }
+}
+
+/// Bytes that complete no character read as one replacement character a
+/// byte behind the text the stream sent: `A`, a lead byte and a space read
+/// `A`, then `�` and the space. A run of such bytes streams while it runs:
+/// its fourth byte sends the first four, every later byte its own.
+#[test]
+fn decode_stream_sends_a_byte_that_completes_no_character_as_one_replacement_character() {
+    let table = piece_table_tokenizer(false);
+    for skip in [true, false] {
+        assert_eq!(
+            decode_stream_chunks(&table, &[], &[15, 8, 3], skip),
+            ["A", "", "\u{FFFD} ", ""],
+            "skip={skip}"
+        );
+        assert_eq!(
+            decode_stream_chunks(&table, &[], &[15, 8, 8, 8, 8, 8, 3], skip),
+            [
+                "A",
+                "",
+                "",
+                "",
+                "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}",
+                "\u{FFFD}",
+                " ",
+                ""
+            ],
+            "skip={skip}"
+        );
+    }
+}
