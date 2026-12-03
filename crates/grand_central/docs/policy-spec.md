@@ -797,7 +797,8 @@ A binding with no block says the defaults.
 - A session table is full at 4,194,304 keys.
 - A full table records no new key: the rule places each request of such a key with no pin. The keys the table holds keep their pins.
 - The table records keys again once keys leave it: at the sweep after their `ttl_s` ends, or with a worker the table forgets.
-- Under a rule with no expiry, a key that holds no pin can also leave when its request pins none. Such a request is shed, placed by a fallback with no pin, or refused at its commit by every target. The key stays where another request read it.
+- Under a rule with no expiry, a key that holds no pin can also leave when its request pins none. Such a request is shed, placed by a fallback with no pin, refused at its commit by every target, or released as a late decision.
+- A key with no pin stays where another request read it.
 - A gateway's own engine tells its table of no worker that left. So there a key that a sent request pinned leaves at its end alone.
 - So a table full of such keys stays full under a rule with no expiry.
 
