@@ -3600,12 +3600,14 @@ impl PDRouter {
     /// One data frame of a streamed decode answer written again into `out`,
     /// the prefill side's logprobs ahead of its own. `prefill_entries` is the
     /// prefill side's array as it was serialized once, short of its closing
-    /// bracket. An error leaves `out` as it was.
+    /// bracket. A text long enough to be shared is left out of `out`: the
+    /// offset in `out` where it belongs is returned. An error leaves `out` as
+    /// it was.
     fn merge_streaming_logprobs(
         prefill_entries: Option<&[u8]>,
         decode_chunk: &[u8],
         out: &mut Vec<u8>,
-    ) -> Result<(), ()> {
+    ) -> Result<Option<usize>, ()> {
         // Skip non-data chunks
         let chunk_str = std::str::from_utf8(decode_chunk).map_err(|_| ())?;
         if !chunk_str.starts_with("data: ") {
@@ -3630,33 +3632,40 @@ impl PDRouter {
                 &["meta_info", "input_token_logprobs"],
                 prefill_entries,
             ),
-            None => serde_json::to_writer(&mut *out, &decode_json),
+            None => serde_json::to_writer(&mut *out, &decode_json).map(|()| None),
         };
-        if written.is_err() {
+        let Ok(shared_at) = written else {
             out.truncate(start);
             return Err(());
-        }
+        };
         out.extend_from_slice(b"\n\n");
-        Ok(())
+        Ok(shared_at)
     }
 }
 
 /// Writes `value` as `serde_json` writes it, the array under `path` excepted:
 /// that one opens with `prefill_entries` (an array as serialized, short of its
 /// closing bracket) and its own entries follow. A value under `path` that is
-/// no array is written `null`.
+/// no array is written `null`. A `prefill_entries` of `SHARED_ENTRIES_FROM`
+/// bytes or more is not copied: the offset in `out` where it belongs is
+/// returned.
 fn write_with_prefill_entries(
     out: &mut Vec<u8>,
     value: &Value,
     path: &[&str],
     prefill_entries: &[u8],
-) -> serde_json::Result<()> {
+) -> serde_json::Result<Option<usize>> {
     let Some((key, rest)) = path.split_first() else {
         let Value::Array(decode_entries) = value else {
             out.extend_from_slice(b"null");
-            return Ok(());
+            return Ok(None);
         };
-        out.extend_from_slice(prefill_entries);
+        let shared_at = if prefill_entries.len() < SHARED_ENTRIES_FROM {
+            out.extend_from_slice(prefill_entries);
+            None
+        } else {
+            Some(out.len())
+        };
         for (at, entry) in decode_entries.iter().enumerate() {
             if at > 0 || prefill_entries.len() > 1 {
                 out.push(b',');
@@ -3664,12 +3673,13 @@ fn write_with_prefill_entries(
             serde_json::to_writer(&mut *out, entry)?;
         }
         out.push(b']');
-        return Ok(());
+        return Ok(shared_at);
     };
     let Value::Object(object) = value else {
-        return serde_json::to_writer(out, value);
+        return serde_json::to_writer(out, value).map(|()| None);
     };
     out.push(b'{');
+    let mut shared_at = None;
     for (at, (name, member)) in object.iter().enumerate() {
         if at > 0 {
             out.push(b',');
@@ -3677,13 +3687,13 @@ fn write_with_prefill_entries(
         serde_json::to_writer(&mut *out, name)?;
         out.push(b':');
         if name == key {
-            write_with_prefill_entries(out, member, rest, prefill_entries)?;
+            shared_at = write_with_prefill_entries(out, member, rest, prefill_entries)?;
         } else {
             serde_json::to_writer(&mut *out, member)?;
         }
     }
     out.push(b'}');
-    Ok(())
+    Ok(shared_at)
 }
 
 impl PDRouter {
@@ -3710,12 +3720,36 @@ impl PDRouter {
                     }
                     ChunkStep {
                         bytes: chunk,
+                        rest: Vec::new(),
                         last: is_done,
                     }
                 })
             }
         }
     }
+}
+
+/// A prefill text of this many bytes or more is shared between the frames of
+/// a stream; a shorter one is copied into each frame.
+const SHARED_ENTRIES_FROM: usize = 2 * 1024;
+
+/// `out` cut at every offset of `at`, with `shared` between each two pieces:
+/// the first piece, then what follows it in order. No byte is copied.
+fn cut_around(out: Vec<u8>, at: &[usize], shared: &Bytes) -> (Bytes, Vec<Bytes>) {
+    let out = Bytes::from(out);
+    let Some((&first, later)) = at.split_first() else {
+        return (out, Vec::new());
+    };
+    let mut rest = Vec::with_capacity(2 * at.len());
+    let mut from = first;
+    for &cut in later {
+        rest.push(shared.clone());
+        rest.push(out.slice(from..cut));
+        from = cut;
+    }
+    rest.push(shared.clone());
+    rest.push(out.slice(from..));
+    (out.slice(..first), rest)
 }
 
 /// The decode side's reading of its stream when the request asked for
@@ -3726,9 +3760,11 @@ impl PDRouter {
 /// and so does a frame past the re-chunker's bound, with the rest of it.
 struct LogprobMerge {
     /// The prefill side's array, serialized once and short of its closing
-    /// bracket: every merged frame opens its own array with this text. `None`
-    /// when the prefill side's value is no array: nothing is merged then.
-    prefill_entries: Option<Vec<u8>>,
+    /// bracket: every merged frame opens its own array with this text, a
+    /// short one copied into the frame and a long one as this one buffer.
+    /// `None` when the prefill side's value is no array: nothing is merged
+    /// then.
+    prefill_entries: Option<Bytes>,
     /// The bytes after the last frame delimiter: a frame still arriving.
     partial: Vec<u8>,
     /// The rest of a frame past the bound is still arriving: it passes as it
@@ -3743,7 +3779,7 @@ impl LogprobMerge {
             tests::PREFILL_ENTRIES_SERIALIZED.with(|count| count.set(count.get() + entries.len()));
             let mut text = serde_json::to_vec(entries).ok()?;
             text.pop();
-            Some(text)
+            Some(Bytes::from(text))
         });
         Self {
             prefill_entries,
@@ -3756,6 +3792,8 @@ impl LogprobMerge {
 impl ChunkHook for LogprobMerge {
     fn step(&mut self, chunk: Bytes) -> ChunkStep {
         let mut out = Vec::with_capacity(chunk.len());
+        // The offsets in `out` where the shared prefill text belongs.
+        let mut shared_at = Vec::new();
         // A delimiter is up to four bytes long and may straddle the boundary.
         let mut from = self.partial.len().saturating_sub(3);
         self.partial.extend_from_slice(&chunk);
@@ -3784,8 +3822,10 @@ impl ChunkHook for LogprobMerge {
                 break;
             }
             let prefill_entries = self.prefill_entries.as_deref();
-            if PDRouter::merge_streaming_logprobs(prefill_entries, frame, &mut out).is_err() {
-                out.extend_from_slice(frame);
+            match PDRouter::merge_streaming_logprobs(prefill_entries, frame, &mut out) {
+                Ok(Some(at)) => shared_at.push(at),
+                Ok(None) => {}
+                Err(()) => out.extend_from_slice(frame),
             }
         }
         if last {
@@ -3800,10 +3840,11 @@ impl ChunkHook for LogprobMerge {
                 self.overflowed = true;
             }
         }
-        ChunkStep {
-            bytes: Bytes::from(out),
-            last,
-        }
+        let (bytes, rest) = match &self.prefill_entries {
+            Some(shared) => cut_around(out, &shared_at, shared),
+            None => (Bytes::from(out), Vec::new()),
+        };
+        ChunkStep { bytes, rest, last }
     }
 
     /// A last frame cut short of its delimiter goes out as it came.
@@ -5125,6 +5166,99 @@ mod tests {
             }
         }
         assert_eq!(merges, 9, "three sides hold a list: 9 pairs merge");
+    }
+
+    /// A step copies a short prefill text into the buffer it writes a frame
+    /// into, and none of a long one, however many entries it holds.
+    #[test]
+    fn a_frames_own_buffer_holds_no_long_prefill_text() {
+        let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"meta_info\":{\"input_token_logprobs\":[[-0.5,2,null]]}}\n\n";
+        // The prefill entries of a step, and the bytes of their text it copies.
+        let copied: Vec<(i32, usize)> = [50, 1_000, 100_000]
+            .into_iter()
+            .map(|entries| {
+                let prefill: Vec<Value> = (0..entries).map(|at| json!([-0.25, at, null])).collect();
+                let text = Value::Array(prefill.clone()).to_string();
+                let text = &text.as_bytes()[..text.len() - 1];
+                let mut merge = LogprobMerge::new(Value::Array(prefill));
+
+                let step = merge.step(Bytes::from(frame));
+
+                assert!(!step.last);
+                let holds_text = step.bytes.windows(text.len()).any(|piece| piece == text);
+                (entries, if holds_text { text.len() } else { 0 })
+            })
+            .collect();
+
+        // 50 entries are a text of 790 bytes, short of `SHARED_ENTRIES_FROM`.
+        assert_eq!(copied, [(50, 790), (1_000, 0), (100_000, 0)]);
+    }
+
+    /// The frames of a stream carry a long prefill text as one buffer between
+    /// the two parts of each frame, and read as they do with a copy of it.
+    #[test]
+    fn the_frames_of_a_stream_share_a_long_prefill_text() {
+        let prefill: Vec<Value> = (0..1_000).map(|at| json!([-0.25, at, null])).collect();
+        let text = Value::Array(prefill.clone()).to_string();
+        let entries = &text[..text.len() - 1];
+        assert!(entries.len() >= SHARED_ENTRIES_FROM);
+        let frame = |id: u32| {
+            format!(
+                "data: {{\"id\":{id},\"meta_info\":{{\"input_token_logprobs\":[[-0.5,{id},null]]}}}}\n\n"
+            )
+        };
+        let merged = |id: u32| {
+            format!(
+                "data: {{\"id\":{id},\"meta_info\":{{\"input_token_logprobs\":{entries},[-0.5,{id},null]]}}}}\n\n"
+            )
+        };
+        let pieces = |step: ChunkStep| -> Vec<Bytes> {
+            std::iter::once(step.bytes).chain(step.rest).collect()
+        };
+        let mut merge = LogprobMerge::new(Value::Array(prefill));
+
+        // Two frames in one chunk, then a third in its own.
+        let first = pieces(merge.step(Bytes::from(frame(1) + &frame(2))));
+        let second = pieces(merge.step(Bytes::from(frame(3))));
+
+        assert_eq!(first.concat(), (merged(1) + &merged(2)).into_bytes());
+        assert_eq!(second.concat(), merged(3).into_bytes());
+        let shared: Vec<&Bytes> = first
+            .iter()
+            .chain(&second)
+            .filter(|piece| piece.as_ref() == entries.as_bytes())
+            .collect();
+        assert_eq!(shared.len(), 3);
+        assert!(shared
+            .iter()
+            .all(|piece| piece.as_ptr() == shared[0].as_ptr()));
+    }
+
+    /// The length a prefill text is shared from: one byte short of it the
+    /// text is copied into its frame, and the frame reads the same both ways.
+    #[test]
+    fn a_prefill_text_is_shared_from_its_length_on() {
+        let frame = "data: {\"meta_info\":{\"input_token_logprobs\":[[-0.5,2,null]]}}\n\n";
+        for (len, shared) in [
+            (SHARED_ENTRIES_FROM - 1, false),
+            (SHARED_ENTRIES_FROM, true),
+        ] {
+            // `["x…x"` is the text of a one-entry array, short of its bracket.
+            let entry = "x".repeat(len - 3);
+            let mut merge = LogprobMerge::new(json!([entry.as_str()]));
+
+            let step = merge.step(Bytes::from(frame));
+
+            assert_eq!(!step.rest.is_empty(), shared, "{len} bytes");
+            let read = std::iter::once(step.bytes)
+                .chain(step.rest)
+                .collect::<Vec<_>>()
+                .concat();
+            let expected = format!(
+                "data: {{\"meta_info\":{{\"input_token_logprobs\":[\"{entry}\",[-0.5,2,null]]}}}}\n\n"
+            );
+            assert_eq!(read, expected.into_bytes(), "{len} bytes");
+        }
     }
 
     #[test]
