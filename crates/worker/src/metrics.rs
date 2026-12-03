@@ -38,7 +38,7 @@ static BOUNDED_LABEL_SENTINEL_ARC: LazyLock<Arc<str>> =
     LazyLock::new(|| Arc::from(BOUNDED_LABEL_SENTINEL));
 
 /// A label set that admits at most `cap` distinct values, each at most
-/// [`MAX_LABEL_BYTES`] long; everything else maps to the sentinel `other`.
+/// `MAX_LABEL_BYTES` long; everything else maps to the sentinel `other`.
 ///
 /// Distinct values beyond `cap` collapse to the shared sentinel, so untrusted
 /// input (client-supplied model names, model-generated tool names, tenant
@@ -68,7 +68,7 @@ impl BoundedLabels {
 
     /// `s` as the label value: its own interned copy while the set has room,
     /// the sentinel `other` once it has none or where `s` is longer than
-    /// [`MAX_LABEL_BYTES`].
+    /// `MAX_LABEL_BYTES`.
     pub fn intern(&self, s: &str) -> Arc<str> {
         if let Some(entry) = self.map.get(s) {
             return Arc::clone(entry.value());
