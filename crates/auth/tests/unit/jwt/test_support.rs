@@ -125,3 +125,23 @@ pub(crate) fn token_for_kid(kid: &str, nbf: Option<u64>) -> String {
     let key = EncodingKey::from_rsa_pem(TEST_KEYS.private_key_pem.as_bytes()).unwrap();
     encode(&header, &claims, &key).unwrap()
 }
+
+/// The admin token of [`token`], with no `nbf`, without the claim `name`.
+pub(crate) fn token_without(name: &str) -> String {
+    let now = now();
+    let mut claims = json!({
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "sub": "alice",
+        "iat": now,
+        "exp": now + 3600,
+        "roles": ["admin"],
+    });
+    if let Some(claims) = claims.as_object_mut() {
+        claims.remove(name);
+    }
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(KID.to_string());
+    let key = EncodingKey::from_rsa_pem(TEST_KEYS.private_key_pem.as_bytes()).unwrap();
+    encode(&header, &claims, &key).unwrap()
+}

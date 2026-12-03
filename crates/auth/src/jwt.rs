@@ -201,6 +201,11 @@ impl JwtValidator {
     ) -> Self {
         let mut shared = Validation::default();
 
+        // `exp`, `iss` and `aud` are required: jsonwebtoken checks the issuer
+        // and the audience set below only when the token carries the claim,
+        // so a token that left either out would skip its check.
+        shared.set_required_spec_claims(&["exp", "iss", "aud"]);
+
         // Set audience
         shared.set_audience(&[&config.audience]);
 

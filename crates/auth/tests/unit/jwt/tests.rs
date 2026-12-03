@@ -22,6 +22,46 @@ fn test_audience_contains() {
     assert!(!none.contains("anything"));
 }
 
+/// A token names the audience and the issuer it is checked against: one that
+/// leaves either claim out is refused, as one naming another is.
+#[tokio::test]
+async fn a_token_without_its_audience_or_issuer_is_rejected() {
+    let validator = validator().await;
+
+    let mut taken = Vec::new();
+    for claim in ["aud", "iss"] {
+        let partial = test_support::token_without(claim);
+        match validator.validate(&partial).await {
+            Ok(_) => taken.push(claim),
+            Err(err) => assert!(
+                matches!(
+                    &err,
+                    JwtValidatorError::DecodeFailed(e)
+                        if matches!(e.kind(), ErrorKind::MissingRequiredClaim(missing) if missing == claim)
+                ),
+                "expected MissingRequiredClaim({claim}), got {err:?}"
+            ),
+        }
+    }
+    assert!(
+        taken.is_empty(),
+        "tokens taken without the claims {taken:?}"
+    );
+}
+
+/// A token that carries the configured audience and issuer is taken, its
+/// subject, issuer and role read from its claims.
+#[tokio::test]
+async fn a_token_with_its_audience_and_issuer_is_taken() {
+    let validator = validator().await;
+
+    let validated = validator.validate(&token(None)).await.unwrap();
+
+    assert_eq!(validated.subject, "alice");
+    assert_eq!(validated.issuer, ISSUER);
+    assert_eq!(validated.role, Role::Admin);
+}
+
 #[tokio::test]
 async fn a_token_that_is_not_valid_yet_is_rejected() {
     let validator = validator().await;
