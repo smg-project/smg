@@ -200,7 +200,10 @@ run_commands() {
     local shard=$1 mode=$2 line cargo_args test_args commands status=0
     # Assigned first: a process substitution would hide a failure of commands_of.
     commands=$(commands_of "$shard")
-    while IFS= read -r line; do
+    # Read from fd 3 and detach child stdin (/dev/null, fd 3 closed) so a test
+    # binary or subprocess (e.g. ffmpeg) cannot consume bytes from subsequent
+    # command lines.
+    while IFS= read -r line <&3; do
         [ -n "$line" ] || continue
         cargo_args=${line%% :: *}
         test_args=
@@ -209,7 +212,7 @@ run_commands() {
             # Doc tests compile when they run; cargo refuses --doc with --no-run.
             case " $cargo_args " in *" --doc "*) continue ;; esac
             # shellcheck disable=SC2086
-            (set -x; cargo test $cargo_args --no-run)
+            (set -x; cargo test $cargo_args --no-run) </dev/null 3<&-
         # A shard names several binaries per invocation and may run several
         # invocations: without --no-fail-fast cargo stops at the first binary that
         # fails, and under the script's errexit a failed invocation would end this
@@ -219,12 +222,12 @@ run_commands() {
         # when any binary did.
         elif [ -n "$test_args" ]; then
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) || status=$?
+            (set -x; cargo test --no-fail-fast $cargo_args -- $test_args) </dev/null 3<&- || status=$?
         else
             # shellcheck disable=SC2086
-            (set -x; cargo test --no-fail-fast $cargo_args) || status=$?
+            (set -x; cargo test --no-fail-fast $cargo_args) </dev/null 3<&- || status=$?
         fi
-    done <<< "$commands"
+    done 3<<< "$commands"
     return "$status"
 }
 

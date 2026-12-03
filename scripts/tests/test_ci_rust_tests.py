@@ -599,11 +599,16 @@ class ShardTableTests(unittest.TestCase):
 class RunModeTests(unittest.TestCase):
     """`run <shard>` runs every invocation of the shard and fails at the end if any did."""
 
-    def run_tokenizer(
-        self, failing_calls: set[int]
+    def run_shard(
+        self,
+        shard: str,
+        *,
+        failing_calls: set[int] = frozenset(),
+        consume_stdin: bool = False,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-        """The tokenizer shard (two invocations, no metadata read) under a cargo stub on PATH that
-        records each call's arguments and exits 101 on the calls numbered in ``failing_calls``."""
+        """Run a multi-invocation shard under a cargo stub on PATH that records
+        each call's arguments, optionally drains stdin, and exits 101 on the
+        calls numbered in ``failing_calls``."""
         with tempfile.TemporaryDirectory() as tmp:
             stubs = Path(tmp) / "bin"
             stubs.mkdir()
@@ -612,6 +617,7 @@ class RunModeTests(unittest.TestCase):
             stub = stubs / "cargo"
             stub.write_text(
                 "#!/usr/bin/env bash\n"
+                'if [ -n "${CARGO_STUB_CONSUME_STDIN:-}" ]; then cat >/dev/null; fi\n'
                 'printf "%s\\n" "$*" >> "$CARGO_STUB_CALLS"\n'
                 'n=$(wc -l < "$CARGO_STUB_CALLS")\n'
                 'case " $CARGO_STUB_FAIL " in *" $n "*) exit 101 ;; esac\n'
@@ -619,7 +625,7 @@ class RunModeTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             done = subprocess.run(
-                ["bash", str(SCRIPT), "run", "tokenizer"],
+                ["bash", str(SCRIPT), "run", shard],
                 capture_output=True,
                 text=True,
                 cwd=REPO,
@@ -627,12 +633,13 @@ class RunModeTests(unittest.TestCase):
                     "PATH": f"{stubs}:/usr/bin:/bin",
                     "CARGO_STUB_CALLS": str(calls),
                     "CARGO_STUB_FAIL": " ".join(str(n) for n in sorted(failing_calls)),
+                    "CARGO_STUB_CONSUME_STDIN": "1" if consume_stdin else "",
                 },
             )
             return done, calls.read_text().splitlines()
 
     def test_a_red_invocation_does_not_stop_the_ones_after_it_and_the_shard_still_fails(self):
-        done, calls = self.run_tokenizer(failing_calls={1})
+        done, calls = self.run_shard("tokenizer", failing_calls={1})
         self.assertEqual(
             calls,
             [
@@ -643,8 +650,19 @@ class RunModeTests(unittest.TestCase):
         self.assertEqual(done.returncode, 101, done.stderr)
 
     def test_a_shard_whose_invocations_all_pass_exits_0(self):
-        done, calls = self.run_tokenizer(failing_calls=set())
+        done, calls = self.run_shard("tokenizer")
         self.assertEqual(len(calls), 2, done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_child_reading_stdin_does_not_consume_later_invocations(self):
+        done, calls = self.run_shard("multimodal", consume_stdin=True)
+        self.assertEqual(
+            calls,
+            [
+                "test --no-fail-fast -p llm-multimodal",
+                "test --no-fail-fast -p llm-multimodal --lib --features heif -- media::tests::heif",
+            ],
+        )
         self.assertEqual(done.returncode, 0, done.stderr)
 
 
