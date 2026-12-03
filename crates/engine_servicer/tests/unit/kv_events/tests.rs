@@ -1373,49 +1373,48 @@ fn restart_rules_read_the_same_on_every_wire() {
         Admission::Accept,
         "no cursor yet: anything goes"
     );
-    // A replay relayed 495..=500 past the last live batch: their live copies
-    // are duplicates, unless stamped after the replay's newest batch (the
-    // publisher restarted since); the counter's restart is one anyway.
+    // A replay relayed 495..=500 past the last live batch, each stamped its
+    // sequence over 100 (499 did not decode): a live batch carrying the
+    // stamp its sequence was replayed with is that batch's copy; another
+    // stamp is a publisher that restarted since.
     record.cursor = Some(500);
     record.replayed_ahead = Some(ReplayedAhead {
-        from: 495,
-        newest_ts: 10.0,
+        stamps: (495..=500)
+            .map(|seq| (seq, (seq != 499).then(|| seq as f64 / 100.0)))
+            .collect(),
     });
     assert_eq!(
-        record.admit_live(497, false, Some(9.0)),
+        record.admit_live(497, false, Some(4.97)),
         Admission::Duplicate
     );
     assert_eq!(
-        record.admit_live(500, true, Some(10.0)),
+        record.admit_live(500, true, Some(5.0)),
         Admission::Duplicate
     );
-    assert_eq!(record.admit_live(497, false, None), Admission::Duplicate);
+    assert_eq!(record.admit_live(499, false, None), Admission::Duplicate);
     assert_eq!(
-        record.admit_live(494, false, Some(9.0)),
+        record.admit_live(497, false, None),
         restart(RestartReason::SequenceRegression)
     );
     assert_eq!(
-        record.admit_live(497, false, Some(11.0)),
-        restart(RestartReason::SequenceRegression)
+        record.admit_live(497, false, Some(4.96)),
+        restart(RestartReason::SequenceRegression),
+        "an earlier stamp is no copy either"
     );
     assert_eq!(
-        record.admit_live(1, false, Some(9.0)),
-        restart(RestartReason::CounterRestarted)
+        record.admit_live(494, false, Some(4.94)),
+        restart(RestartReason::SequenceRegression)
     );
-    assert_eq!(record.admit_live(501, false, Some(11.0)), Admission::Accept);
+    assert_eq!(record.admit_live(501, false, Some(5.01)), Admission::Accept);
     // A replay from the publisher's first batch: the live copy of 0 or 1 is
-    // a duplicate by its stamp; a later stamp, or none, is the restart.
+    // a duplicate by its stamp; another stamp, or none, is the restart.
     record.replayed_ahead = Some(ReplayedAhead {
-        from: 0,
-        newest_ts: 10.0,
+        stamps: (0..=500).map(|seq| (seq, Some(seq as f64))).collect(),
     });
-    assert_eq!(record.admit_live(0, true, Some(9.0)), Admission::Duplicate);
+    assert_eq!(record.admit_live(0, true, Some(0.0)), Admission::Duplicate);
+    assert_eq!(record.admit_live(1, false, Some(1.0)), Admission::Duplicate);
     assert_eq!(
-        record.admit_live(1, false, Some(10.0)),
-        Admission::Duplicate
-    );
-    assert_eq!(
-        record.admit_live(1, false, Some(11.0)),
+        record.admit_live(1, false, Some(0.5)),
         restart(RestartReason::CounterRestarted)
     );
     assert_eq!(
@@ -3058,14 +3057,16 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
     );
 }
 
-/// A start replay whose page after the first fails is asked again from
-/// where it stopped, with no live batch to set off a gap fill: an engine
-/// that went quiet is still known to its newest batch.
+/// A start replay whose page after the first fails still settles the
+/// start (the next page may come from a restarted engine, so it is not
+/// asked from where the pages stopped): the next live batch fills the rest
+/// as its gap.
 #[tokio::test]
-async fn a_start_replay_cut_short_goes_on_from_where_it_stopped() {
+async fn a_start_replay_cut_short_is_filled_at_the_next_live_batch() {
     let mut lab = start_lab_unanswered(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
     let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
         .await;
     let request = lab.replay_requested(2).await;
@@ -3079,7 +3080,7 @@ async fn a_start_replay_cut_short_goes_on_from_where_it_stopped() {
         .await
         .expect("reply");
     wait_relayed(&lab.relay, 2).await;
-    // The next try asks from 2, not from 0, and the engine publishes nothing.
+    lab.publish(5, &batch2).await;
     let request = lab.replay_requested(2).await;
     lab.send_replay(
         &request,
@@ -3090,16 +3091,50 @@ async fn a_start_replay_cut_short_goes_on_from_where_it_stopped() {
         ],
     )
     .await;
-    wait_relayed(&lab.relay, 5).await;
+    wait_relayed(&lab.relay, 6).await;
     let counts = lab.relay.counts();
     assert_eq!(
         (
             counts.relayed,
             counts.primed_batches,
+            counts.gap_batches_recovered,
             counts.gap_batches_lost,
-            counts.unknown_before_start,
+            counts.publisher_restarts,
         ),
-        (5, 5, 0, 0),
+        (6, 2, 3, 0, 0),
+        "{counts:?}"
+    );
+}
+
+/// The engine restarts between two start replay pages: page two is the new
+/// engine's. Its live batches 0 and 1, queued meanwhile, carry other stamps
+/// than the old engine's replayed 0 and 1, so they restart the rank rather
+/// than pass for their echo.
+#[tokio::test]
+async fn a_restart_between_start_replay_pages_is_a_restart() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old = store_payload(1.0, &[-1], None);
+    let new = |seq: u64| store_payload(100.0 + seq as f64, &[-(seq as i64) - 10], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, old.clone()), (1, old.clone())])
+        .await;
+    let request = lab.replay_requested(2).await;
+    for sequence in 0..=4 {
+        lab.publish(sequence, &new(sequence)).await;
+    }
+    lab.send_replay(&request, &[(2, new(2)), (3, new(3)), (4, new(4))])
+        .await;
+    wait_relayed(&lab.relay, 10).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (10, 5, 1, 0),
         "{counts:?}"
     );
 }
