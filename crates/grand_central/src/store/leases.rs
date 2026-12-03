@@ -365,13 +365,14 @@ impl Sides {
 
     /// The read of the dispatch `said`, where that dispatch filed the lease
     /// again: the store hands the lease as the end of its dispatch deadline
-    /// left it, off its file. The side the dispatch names stands released
-    /// as abandoned: the record's own side, a single's lease or a pair's
-    /// prefill, or a pair's decode, the side that waited where its prefill
-    /// had ended. A store hands a lease so with the one dispatch that filed
-    /// it again, and with no other: a dispatch it tells of a lease on file
-    /// found the side it names waiting, or a decode side chosen. `None` for
-    /// any other word.
+    /// left it. The side the dispatch names stands released as abandoned:
+    /// the record's own side, a single's lease or a pair's prefill, or a
+    /// pair's decode. The lease had left its file, or it stood on file by
+    /// its other side, in flight, and the dispatch took the named side up
+    /// again there. A store hands a lease so with the one dispatch that
+    /// filed it again, and with no other: any other dispatch it tells of a
+    /// lease on file found the side it names waiting, or a decode side
+    /// chosen. `None` for any other word.
     ///
     /// The word is read first, and a dispatch reads the state of the one
     /// side it names: no other word is asked a state.
@@ -393,9 +394,10 @@ impl Sides {
     /// The lease as its store filed it again ahead of the dispatch that
     /// names it ([`Self::filed_again_by`]): each side the deadline's end
     /// released stands issued. A decode side that stood chosen stands
-    /// chosen, and a side that had ended stands as it ended. The store
-    /// remembers no pair a side of which an earlier word released as
-    /// abandoned, so each side that reads so here is one that end took.
+    /// chosen, a side in flight stays in flight, and a side that had ended
+    /// stands as it ended. The store remembers no pair a side of which
+    /// another word released as abandoned, and takes up no such side on
+    /// file, so each side that reads so here is one that end took.
     /// The dispatch is told over this lease, by the rule of a lease on
     /// file.
     #[cfg(feature = "controller")]

@@ -2520,10 +2520,17 @@ as any lease on file. Past either bound the dispatch names no lease, and the req
 uncounted. A release or a completion that names a remembered lease finds none, and ends what
 the file remembers of it.
 
-Two pairs are not remembered. A pair with a side in flight stays on file by that side, and the
-side the deadline released there takes no later dispatch: a decode a call issued, or a prefill
-whose decode was sent first. A pair with a side its host released as abandoned leaves the file
-as it did: a lease filed again is told by that state.
+A pair with a side in flight stays on file by that side, and the file remembers it too, inside
+the same two bounds: a decode a call issued while its prefill is held, or a prefill whose decode
+was sent first. A dispatch of the side the deadline released takes that side up again on file:
+it is issued again, books its worker and is dispatched, and the stages hear its issue first.
+Where the side in flight ends first, the lease leaves the file and is remembered as it left,
+so the dispatch files it again. A release or a completion that names the released side says no
+send of it will come. So does an end of the whole lease: a release of both sides, a record filed
+over it, or the end of its gateway.
+
+One pair is not remembered: a pair with a side its host released as abandoned leaves the file as
+it did. A lease filed again is told by that state.
 
 The engine stores nothing about a lease. The host keeps what it was handed and hands it back
 with each event (`DecisionEngine::say`). The crate has a guard for that, `DecisionGuard`

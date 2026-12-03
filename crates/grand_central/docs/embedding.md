@@ -243,8 +243,10 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - A dispatch on a chosen side can also book a target from the original pick. An index outside the pick books none, and the side stays chosen.
 - `MemoryStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
 - A lease the sweep took off its file stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most. A dispatch in that time files it again, books each side that waited and answers `true`.
-- A pair takes its prefill's dispatch for that, or its decode's where the prefill had ended. A pair with a side in flight stays on file: the side the sweep ended there takes no later dispatch.
-- A pair with a side released as `ReleaseReason::Abandoned` ahead of the sweep is not kept so.
+- A pair takes its prefill's dispatch for that, or its decode's where the prefill had ended. A pair with a side in flight stays on file and is kept too: a dispatch of the side the sweep ended takes that side up again there.
+- Where the side in flight ends first, the lease is kept as it left the file. A release or a completion that names the side the sweep ended ends what the file keeps of it.
+- A pair with a side released as `ReleaseReason::Abandoned` is not kept so. That holds for a release ahead of the sweep, and for one that ends the side in flight behind it.
+- A release of the whole lease behind the sweep leaves nothing to file again either.
 - A dispatch that names `Side::Encode` on a pair's lease dispatches no side. Said while the prefill waits, it keeps the lease out of `MemoryStore::expire` until the prefill's dispatch, a release or the end of its gateway.
 
 `issue_decode` refuses with a reason:

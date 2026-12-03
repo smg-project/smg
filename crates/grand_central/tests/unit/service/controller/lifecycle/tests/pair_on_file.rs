@@ -1128,6 +1128,59 @@ fn a_decode_that_keeps_fewer_targets_is_told_again_under_its_own_alone() {
     );
 }
 
+/// A prefill the deadline ended while its decode was in flight is taken up
+/// again on file by its own late dispatch. The stages hear the prefill's
+/// issue again, dated at the read of its frame, ahead of its dispatch. They
+/// hear no word of the decode again: that side was in flight throughout. A
+/// stage that books by those words holds nothing behind the ends.
+///
+/// The decode flies on the pick's first target, then on its second. Behind
+/// that move the side keeps no first target, and the prefill's issue is
+/// told again under a pick whose first target bears no pair
+/// ([`picked_on_file_moved`]).
+#[test]
+fn a_prefill_taken_up_again_beside_its_decode_in_flight_is_told_its_issue_again_alone() {
+    let moved = Lease {
+        booked: D1,
+        ..decode_sent(1)
+    };
+    let on_second = picked_on_file_moved();
+    let flights = [
+        (0, decode(1), target(D0, 0), decode(1), D0, picked_on_file()),
+        (1, decode_sent(1), target(D1, 2), moved, D1, on_second),
+    ];
+    for (index, sent, went_to, ends, served, on_file) in flights {
+        let bed = Bed::new();
+        bed.file_pair(1, LeaseState::ISSUED);
+        let decided = Decision::Pick(picked());
+        bed.issue_told(&prefill(1), &decided);
+        bed.issue_told(&decode(1), &decided);
+        bed.frame(1, Said::Dispatched(dispatch(Side::Decode, index), bed.now));
+        let late = bed.deadline_passes() + Duration::from_secs(30);
+        bed.frame(1, Said::Dispatched(dispatch(Side::Prefill, 0), late));
+        bed.frame(1, Said::Completed(ended(1, Side::Prefill, P)));
+        bed.frame(1, Said::Completed(ended(1, Side::Decode, served)));
+        let told = bed.told();
+        let at = bed.store.micros(late);
+        assert_ne!(at, ISSUED_MICROS);
+        assert_eq!(
+            told,
+            [
+                Event::Issued(prefill(1), Box::new(decided)),
+                Event::Issued(decode(1), Box::new(decided)),
+                Event::Dispatched(sent, went_to, Side::Decode, SINCE),
+                Event::Released(prefill(1), ABANDONED),
+                again(prefill(1), at, on_file),
+                Event::Dispatched(prefill(1), target(P, 1), Side::Prefill, SINCE),
+                Event::Completed(prefill(1), ended(1, Side::Prefill, P)),
+                Event::Completed(ends, ended(1, Side::Decode, served)),
+            ],
+            "the decode in flight on target {index}"
+        );
+        assert!(Books::left_by(&told).is_empty(), "the books balance");
+    }
+}
+
 /// In a pair filed again a side its sessions rule keeps from the profile is
 /// told no issue and no dispatch, as at its first filing, beside a side of
 /// the same pair that is told whole. The pick lent with an issue told
