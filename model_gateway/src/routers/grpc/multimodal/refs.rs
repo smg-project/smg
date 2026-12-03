@@ -585,7 +585,7 @@ pub(crate) fn resolve_mm_processing_for(
         MmProcessingMode::Router => (MmProcessing::Router, "config"),
         MmProcessingMode::Worker => {
             let hinted = plan_carries_hints(plan)?;
-            let sets_detail = plan_sets_detail(plan);
+            let sets_detail = placeholders.resizes_source_images() && plan_sets_detail(plan);
             let detail_forwarded = !sets_detail
                 || (!hinted
                     && pool_accepts_prepared_input_detail(&registry.get_by_model(model_id)));
@@ -594,12 +594,13 @@ pub(crate) fn resolve_mm_processing_for(
             // them. Otherwise they are knobs of the router's own pipeline: a
             // hinted request that pipeline can serve is preprocessed here, as
             // under `auto`; every other request keeps forwarding references.
-            // A plan whose image or video sets a non-default `detail` keeps
-            // the router pipeline unless an unhinted prepared-input encode pool
-            // carries it via `ImageOption.detail`: ordinary media references
-            // have no field for `detail`, so forwarding would size the media at
-            // the default. So does a hinted request pinned to SGLang, whose
-            // workers apply no hints.
+            // For a family whose spec resizes source media by `detail`, a plan
+            // whose image or video sets a non-default `detail` keeps the router
+            // pipeline unless an unhinted prepared-input encode pool carries it
+            // via `ImageOption.detail`: ordinary media references have no field
+            // for `detail`, so forwarding would size the media at the default.
+            // So does a hinted request pinned to SGLang, whose workers apply no
+            // hints.
             if (hinted
                 && (pins_sglang
                     || !fleet_applies_hints(
@@ -644,18 +645,20 @@ pub(crate) fn resolve_mm_processing_for(
                 // workers consume the identity and need no media processor.
                 let epd = pool_has_encode_worker(workers.iter());
                 let prepared_input_encode = pool_accepts_prepared_input_detail(&workers);
-                let push_encode = prepared_input_encode
-                    || (epd
-                        && workers
-                            .iter()
-                            .filter(|worker| *worker.worker_type() == WorkerType::Encode)
-                            .all(|worker| {
-                                PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
-                                    == Some(EncodeHandoff::Push)
-                                    && worker_supports_ec_transfer(worker.as_ref())
-                                    && worker_accepts_media_refs(worker.as_ref())
-                            }));
-                let sets_detail = plan_sets_detail(plan);
+                let push_encode = epd
+                    && workers
+                        .iter()
+                        .filter(|worker| *worker.worker_type() == WorkerType::Encode)
+                        .all(|worker| {
+                            (PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
+                                == Some(EncodeHandoff::PreparedInput)
+                                || (PdProtocol::encode_handoff(
+                                    worker.metadata().spec.runtime_type,
+                                ) == Some(EncodeHandoff::Push)
+                                    && worker_supports_ec_transfer(worker.as_ref())))
+                                && worker_accepts_media_refs(worker.as_ref())
+                        });
+                let sets_detail = placeholders.resizes_source_images() && plan_sets_detail(plan);
                 let uniform = if sets_detail {
                     prepared_input_encode
                 } else {

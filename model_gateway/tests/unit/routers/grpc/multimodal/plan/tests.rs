@@ -36,21 +36,25 @@ pub(crate) fn image_urls(count: usize) -> MediaPlan {
 async fn placeholder_preparation_records_whether_the_language_model_reads_the_grids() {
     assert!(MediaPlan::default().language_model_reads_grids());
     assert!(PlaceholderTokens::default().language_model_reads_grids());
+    assert!(!PlaceholderTokens::default().resizes_source_images());
+    assert!(!PlaceholderTokens::worker_only().resizes_source_images());
     let families = [
         (
             "org/minimax-m3",
             &[("]<]image[>[", 200025)],
             serde_json::json!({"model_type": "minimax_m3_vl"}),
             false,
+            true,
         ),
         (
             "org/qwen2-vl",
             &[("<|image_pad|>", 151655)],
             serde_json::json!({"model_type": "qwen2_vl", "image_token_id": 151655}),
             true,
+            false,
         ),
     ];
-    for (model_id, tokens, config, reads) in families {
+    for (model_id, tokens, config, reads, resizes) in families {
         let registry = Arc::new(MultimodalConfigRegistry::new());
         registry.insert(
             "tok".to_string(),
@@ -82,6 +86,7 @@ async fn placeholder_preparation_records_whether_the_language_model_reads_the_gr
             reads,
             "{model_id}"
         );
+        assert_eq!(placeholders.resizes_source_images(), resizes, "{model_id}");
     }
 }
 

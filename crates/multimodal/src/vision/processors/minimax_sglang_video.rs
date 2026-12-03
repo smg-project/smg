@@ -11,7 +11,55 @@ use crate::{
     },
 };
 
+/// Planned staged and final output dimensions for SGLang video preprocessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SglangVideoDimensions {
+    stage: (usize, usize),
+    output: (usize, usize),
+}
+
 impl MiniMaxM3VisionProcessor {
+    /// Plan staged and final output dimensions for SGLang video preprocessing
+    /// and enforce MiniMax's temporal-merged pixel budget on the final grid.
+    fn plan_sglang_video_dimensions(
+        &self,
+        width: u32,
+        height: u32,
+        frame_count: usize,
+        clip: &VideoClipOptions,
+    ) -> Result<SglangVideoDimensions, TransformError> {
+        let factor = self.inner.get_factor();
+        let cap = self.inner.video_max_pixels().isqrt() / factor * factor;
+        if cap == 0 {
+            return Err(TransformError::ShapeError(
+                "MiniMax video pixel budget is below one patch group".into(),
+            ));
+        }
+        let cap = clip.max_long_side_pixel.unwrap_or(cap as u32);
+        let (stage_w, stage_h) = sglang_dimensions(width, height, cap)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        let (stage_w, stage_h) = (stage_w as usize, stage_h as usize);
+        let (out_h, out_w) = if self.inner.resizes() {
+            self.inner
+                .smart_resize_video(frame_count, stage_h, stage_w)?
+        } else {
+            (stage_h, stage_w)
+        };
+        let (Ok(out_w_u32), Ok(out_h_u32)) = (u32::try_from(out_w), u32::try_from(out_h)) else {
+            return Err(TransformError::ShapeError(
+                "MiniMax video output dimensions overflow u32".into(),
+            ));
+        };
+        // Enforce MiniMax's API video pixel budget (`temporal_patch_size = 2`):
+        // `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`.
+        check_video_pixel_budget(out_w_u32, out_h_u32, frame_count)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        Ok(SglangVideoDimensions {
+            stage: (stage_w, stage_h),
+            output: (out_w, out_h),
+        })
+    }
+
     /// Mirror SGLang `get_video_tensor` followed by the builtin day-0 processor.
     pub(super) fn preprocess_sglang_video(
         &self,
@@ -35,37 +83,10 @@ impl MiniMaxM3VisionProcessor {
                 "MiniMax video fps must be positive and finite".into(),
             ));
         }
-        let factor = self.inner.get_factor();
-        let cap = self.inner.video_max_pixels().isqrt() / factor * factor;
-        if cap == 0 {
-            return Err(TransformError::ShapeError(
-                "MiniMax video pixel budget is below one patch group".into(),
-            ));
-        }
-        let cap = clip.max_long_side_pixel.unwrap_or(cap as u32);
-        let (stage_w, stage_h) = sglang_dimensions(width, height, cap)
-            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
-        // Enforce MiniMax's API video pixel budget (`temporal_patch_size = 2`):
-        // `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`.
-        check_video_pixel_budget(stage_w, stage_h, frames.len())
-            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
-        let (stage_w, stage_h) = (stage_w as usize, stage_h as usize);
-        let (out_h, out_w) = if self.inner.resizes() {
-            self.inner
-                .smart_resize_video(frames.len(), stage_h, stage_w)?
-        } else {
-            (stage_h, stage_w)
-        };
-        if (out_w, out_h) != (stage_w, stage_h) {
-            let (Ok(out_w_u32), Ok(out_h_u32)) = (u32::try_from(out_w), u32::try_from(out_h))
-            else {
-                return Err(TransformError::ShapeError(
-                    "MiniMax video output dimensions overflow u32".into(),
-                ));
-            };
-            check_video_pixel_budget(out_w_u32, out_h_u32, frames.len())
-                .map_err(|error| TransformError::ShapeError(error.to_string()))?;
-        }
+        let SglangVideoDimensions {
+            stage: (stage_w, stage_h),
+            output: (out_w, out_h),
+        } = self.plan_sglang_video_dimensions(width, height, frames.len(), clip)?;
         let output_frames = out_w.saturating_mul(out_h).saturating_mul(frames.len());
         // Only the current frame's first resize can overlap the materialized output frames.
         let intermediate = if (stage_w, stage_h) == (out_w, out_h) {
@@ -348,6 +369,31 @@ mod tests {
         assert!(
             enlarged_err.contains("301056000"),
             "expected enlarged video pixel budget refusal, got: {enlarged_err}"
+        );
+
+        // When `do_resize = true` and an explicit `max_pixels` override
+        // downscales staged frames that would otherwise exceed the budget
+        // (1288x1288 over 364 frames -> 56x56), the planned output fits and
+        // is admitted instead of rejected on staged dimensions.
+        let mut downscaling_config = PreProcessorConfig {
+            do_resize: Some(true),
+            max_pixels: Some(3_136),
+            ..PreProcessorConfig::default()
+        };
+        downscaling_config
+            .extra
+            .insert(SGLANG_RESIZE_KEY.into(), true.into());
+        let downscaling =
+            MiniMaxM3VisionProcessor::from_preprocessor_config(&downscaling_config).unwrap();
+        let dims = downscaling
+            .plan_sglang_video_dimensions(1288, 1288, 364, &clip)
+            .expect("explicit max_pixels downscaling into budget must be admitted");
+        assert_eq!(
+            dims,
+            SglangVideoDimensions {
+                stage: (1288, 1288),
+                output: (56, 56),
+            }
         );
     }
 }

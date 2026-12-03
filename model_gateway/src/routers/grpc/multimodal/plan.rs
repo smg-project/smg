@@ -337,6 +337,11 @@ pub(crate) struct PlaceholderTokens {
     /// (`ModelProcessorSpec::language_model_reads_grids`); `true` for a
     /// model without a spec.
     language_model_reads_grids: bool,
+    /// The spec's answer to whether the model's multimodal pipeline resizes
+    /// source media and applies per-item `detail` tiers
+    /// (`ModelProcessorSpec::resizes_source_images`); `false` for a model
+    /// without a spec or a family whose pipeline ignores `detail`.
+    resizes_source_images: bool,
 }
 
 /// Every field empty except `language_model_reads_grids`, which is `true`
@@ -349,6 +354,7 @@ impl Default for PlaceholderTokens {
             rendered_markers: Vec::new(),
             worker_only: false,
             language_model_reads_grids: true,
+            resizes_source_images: false,
         }
     }
 }
@@ -392,6 +398,19 @@ impl PlaceholderTokens {
     /// generated token. `true` when no spec answered.
     pub(crate) fn language_model_reads_grids(&self) -> bool {
         self.language_model_reads_grids
+    }
+
+    /// Record whether the model's spec resizes source media and applies
+    /// per-item `detail` tiers (`ModelProcessorSpec::resizes_source_images`).
+    pub(crate) fn set_resizes_source_images(&mut self, resizes: bool) {
+        self.resizes_source_images = resizes;
+    }
+
+    /// Whether the model's spec resizes source media and applies per-item
+    /// `detail` tiers (`false` when no spec answered or the family ignores
+    /// `detail`).
+    pub(crate) fn resizes_source_images(&self) -> bool {
+        self.resizes_source_images
     }
 
     /// Whether a vLLM worker can expand the rendered anchor for `modality`
@@ -612,6 +631,7 @@ async fn prepare_placeholder_tokens_with_env(
         })?;
     let mut placeholders = PlaceholderTokens::default();
     placeholders.set_language_model_reads_grids(spec.language_model_reads_grids());
+    placeholders.set_resizes_source_images(spec.resizes_source_images());
     for &modality in plan.modalities() {
         let token = spec
             .placeholder_token_for(&metadata, modality)
