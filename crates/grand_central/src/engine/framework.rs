@@ -6543,10 +6543,11 @@ pub struct Engine {
     /// any other list, a dispatch tells the tallies out of line, which is
     /// right for every list.
     one_whole_count: bool,
-    /// Whether one of the tallies credits a send's remainder, said where
-    /// [`Self::one_whole_count`] is: a dispatch told out of line reads it
-    /// in the place of a walk of the tallies.
-    credits_remainder: bool,
+    /// How a send told out of line reaches the tallies ([`Tells`]), said
+    /// where [`Self::one_whole_count`] is: a dispatch told out of line
+    /// reads it in the place of a walk of the tallies, and so does a send
+    /// that no lease states (`Engine::credit_sent`).
+    tells: Tells,
     /// The admissions of the document that are on, with what the engine
     /// keeps of their pressure lines ([`Self::admit`]): none under a
     /// document that turns none on.
@@ -6750,6 +6751,30 @@ pub(crate) const PAIR_CANARIES: u8 = 32;
 /// A binding of the generation names an admission that is on
 /// ([`Engine::admit`]).
 pub(crate) const ADMISSIONS: u8 = 64;
+
+/// How a send told out of line reaches the tallies of sends
+/// (`Engine::tells`): one byte of two bits, the first for a tally that
+/// credits a send's remainder and the second for an admission's lines. A
+/// document of neither and a document of the first alone each take a
+/// road that holds no instruction of the lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Tells {
+    /// Each tally takes the send whole.
+    Whole = 0,
+    /// One of the tallies credits a send's remainder: the holding the
+    /// send's decision states is read once, and each tally takes the
+    /// send by it.
+    Holding = 1,
+    /// The lines of an admission take the send behind the tallies, which
+    /// take it whole.
+    #[cfg(feature = "in-process")]
+    Lines = 2,
+    /// The lines of an admission take the send behind the tallies, which
+    /// take it by the holding its decision states.
+    #[cfg(feature = "in-process")]
+    LinesHolding = 3,
+}
 
 /// Which of a profile's leading stages are ranks, read once when the engine
 /// is built: a stage that writes levels ([`ScoreSpread::Levels`]) and whose
@@ -8449,7 +8474,7 @@ impl Engine {
             takers,
             sent_credits: Vec::new(),
             one_whole_count: false,
-            credits_remainder: false,
+            tells: Tells::Whole,
             #[cfg(feature = "in-process")]
             admitted: None,
             #[cfg(feature = "in-process")]
@@ -9168,12 +9193,29 @@ impl Engine {
     /// at the build, at a keep and for the engine that hears on.
     pub(crate) fn count_sends(&mut self) {
         let credits = |count: &Arc<DispatchCredit>| count.credits_remainder();
-        self.credits_remainder = self.sent_credits.iter().any(credits);
+        let holding = self.sent_credits.iter().any(credits);
         // An admission's lines take each send behind the tallies, out of
-        // line with them.
-        self.one_whole_count = self.sent_credits.len() == 1
-            && !self.credits_remainder
-            && self.seat_flags & ADMISSIONS == 0;
+        // line with them and on a road of their own.
+        let lines = self.seat_flags & ADMISSIONS != 0;
+        self.tells = match (lines, holding) {
+            (false, false) => Tells::Whole,
+            (false, true) => Tells::Holding,
+            #[cfg(feature = "in-process")]
+            (true, false) => Tells::Lines,
+            #[cfg(feature = "in-process")]
+            (true, true) => Tells::LinesHolding,
+            // No build without the engine over worker lists turns an
+            // admission on.
+            #[cfg(not(feature = "in-process"))]
+            (true, holding) => {
+                if holding {
+                    Tells::Holding
+                } else {
+                    Tells::Whole
+                }
+            }
+        };
+        self.one_whole_count = self.sent_credits.len() == 1 && !holding && !lines;
     }
 
     /// `hears` with the dispatch a count of sends takes. A count takes a

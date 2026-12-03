@@ -2432,6 +2432,17 @@ const fn declined(stated: &'static str) -> Unplaced {
 /// whose place no one pick decides. A request held ahead to the workers
 /// its route's rule takes is not plain: the decision asks `made` of the
 /// hold, and picks among those workers ([`Made::held`]).
+///
+/// The engine's catch is built into each ask of the call
+/// ([`InProcess::caught`]), and the decision's pass stands behind it in
+/// one function of its own ([`decide_pass`]), which takes its words as a
+/// function's arguments. Where the catch held the pass as its closure,
+/// the compiler's own count of the pass's size said where the pass
+/// stood. Built into this function it kept the catch's words beside its
+/// own: 11 to 18 instructions more on a decision the call placed. A pass
+/// that grew past the count stood out of line as the closure and read its
+/// words out of its ask's frame: 18 to 34 instructions more. Both are
+/// counted with Callgrind.
 #[inline]
 pub(super) fn decide(
     engine: Loaded<'_, '_>,
@@ -2440,13 +2451,30 @@ pub(super) fn decide(
     whole: &mut Option<(DecideOutcome, bool)>,
 ) -> Result<(Option<AlonePick>, Option<Instant>), DecisionRefused> {
     let dated = Cell::new(None);
+    let alone = engine.caught(|| decide_pass(engine, made, plain, &dated, whole))?;
+    Ok((alone, dated.get()))
+}
+
+/// The pass of [`decide`] behind its catch ([`Loaded::placed_or`]), over
+/// the request as the engine's own call made it. `dated` takes the instant
+/// the decision is dated at, where the pass reads the clock.
+///
+/// Out of line, whatever its size: the one function the call's asks
+/// share.
+#[inline(never)]
+fn decide_pass(
+    engine: Loaded<'_, '_>,
+    made: &Made<'_, '_>,
+    plain: Option<Plain>,
+    dated: &Cell<Option<Instant>>,
+    whole: &mut Option<(DecideOutcome, bool)>,
+) -> Result<Option<AlonePick>, DecisionRefused> {
     let clock = || {
         let now = Instant::now();
         dated.set(Some(now));
         now
     };
-    let alone = engine.decide_into(made, Some(made), || plain, clock, whole)?;
-    Ok((alone, dated.get()))
+    engine.placed_or(made, Some(made), || plain, clock, whole)
 }
 
 /// The pick of a whole decision, or why the decision placed nothing: its
@@ -2948,6 +2976,13 @@ fn taken_by_none(
 /// it names ([`Call::alone`]).
 const ASKS: usize = 3;
 
+/// The bit of [`Call::spent`] that says the call has asked again
+/// ([`Call::again`]): the highest, above every count of asks. A write of
+/// the whole field clears the word. The two that stand are made ahead of
+/// a call's first ask, for a request that names its worker ([`target`]):
+/// the word is clear there.
+const ASKED_AGAIN: usize = 1 << (usize::BITS - 1);
+
 /// The workers of its pair a call is held to ahead of its first ask: at
 /// the places its request's number reached ([`target::pair`], and an
 /// encode request's pair by [`target::encode`]), or the workers its
@@ -3029,15 +3064,17 @@ pub(super) struct Call {
     /// made where that lookup first asks, once a call, and `None` under a
     /// document that reads no block.
     whole: OnceCell<Option<PromptHashes>>,
-    /// The asks of the call that took no target.
+    /// The asks of the call that took no target, and above their count
+    /// the word that the call has asked again ([`ASKED_AGAIN`], set by
+    /// [`Self::again`]). An ask behind the first decides the same
+    /// request, and a request is judged against its admission once a
+    /// call ([`first_ask`]). The count does not say it: a request that
+    /// names its worker spends asks ahead of its one decision
+    /// ([`target`]), and is judged at that one. The word stands in this
+    /// field, which a call's start writes already: as a field of its own
+    /// it cost every placing call one instruction, counted with
+    /// Callgrind.
     spent: usize,
-    /// Whether the call has asked again ([`Self::again`]). An ask behind
-    /// the first decides the same request, and a request is judged
-    /// against its admission once a call ([`first_ask`]). The word is no
-    /// count of the call's asks ([`Self::spent`]): a request that names
-    /// its worker spends them ahead of its one decision ([`target`]), and
-    /// is judged at that one.
-    later: bool,
     /// Whether the call's first ask may be named fewer targets than four:
     /// written by that ask's request, where a ring's walk is named its
     /// first target alone and where a rank may leave rows in front, down
@@ -3110,7 +3147,7 @@ pub(super) struct Call {
 /// a host asks by itself: the one a request is judged against its
 /// admission at. `late` is the request as the engine's own call made it,
 /// which names its call, and the call says where it asks again
-/// ([`Call::later`]), off the road of a first ask. A single's decision
+/// ([`ASKED_AGAIN`]), off the road of a first ask. A single's decision
 /// and a pair's are each handed that request. A host's own maker hands
 /// none: its decision is judged.
 ///
@@ -3119,7 +3156,8 @@ pub(super) struct Call {
 /// that request is judged at the first ask of its own call, inside
 /// another call's later ask too.
 pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
-    !late.is_some_and(|made| made.of_call.is_some_and(|call| call.later))
+    let again = |call: &Call| call.spent & ASKED_AGAIN != 0;
+    !late.is_some_and(|made| made.of_call.is_some_and(again))
 }
 
 impl Call {
@@ -3196,8 +3234,8 @@ impl Call {
             self.alone.set(false);
         }
         self.spent += 1;
-        if self.spent < ASKS + usize::from(self.alone.get()) {
-            self.later = true;
+        if (self.spent & !ASKED_AGAIN) < ASKS + usize::from(self.alone.get()) {
+            self.spent |= ASKED_AGAIN;
             ask(self)
         } else {
             Err(Unplaced::NoWorkers)

@@ -60,20 +60,27 @@ use crate::{
 };
 
 /// What a pair's entry does beside its decision
-/// ([`InForce::pair_beside`]): one byte for a shadow and for an admission
-/// that holds requests, so that a document of neither pays one test for
-/// the two.
+/// ([`InForce::pair_beside`]): one byte for a shadow and for an
+/// admission, so that a document of neither pays one test for the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PairBeside {
     /// Nothing: the pair is decided and issued.
     Nothing,
-    /// A binding of the document names a shadow, and none of its
-    /// admissions holds requests: each side's shadow is asked and what
-    /// it said is counted.
+    /// A binding of the document names a shadow, and the document turns
+    /// no admission on: each side's shadow is asked and what it said is
+    /// counted.
     Shadows,
+    /// The document turns an admission on, and none of its admissions
+    /// holds requests (`mode: log-only`): a pair's first decision is
+    /// judged ahead of it, out of line
+    /// ([`admitted::pair`](super::admitted::pair)), and the pair is then
+    /// decided as any pair is. The sides' shadows are asked where a
+    /// binding names one.
+    Judges,
     /// An admission of the document holds requests (`mode: enforce`): a
     /// pair of a band one of them holds takes a road of its own, and so
-    /// does the decode call of a pair that booked its part. The sides'
+    /// does the decode call of a pair that booked its part. Every pair's
+    /// first decision is judged as under [`Self::Judges`]. The sides'
     /// shadows are asked where a binding names one.
     Holds,
 }
@@ -205,7 +212,7 @@ pub(in crate::engine) struct InForce {
     pub(super) any_shadow: bool,
     /// What a pair's entry does beside its decision ([`PairBeside`]),
     /// read once, here: a pair's decision pays one test of this word for
-    /// a shadow and for an admission that holds requests.
+    /// a shadow and for an admission.
     pub(super) pair_beside: PairBeside,
     /// The bands that the document's admissions which hold requests hold,
     /// as one range, both ends inclusive
@@ -248,13 +255,8 @@ pub(in crate::engine) struct InForce {
     /// Whether a binding of the document names an admission that is on
     /// ([`ADMISSIONS`]), read once, here. It is read behind a test a
     /// decision makes already: a single request's of [`Self::asks_ahead`],
-    /// which such a document sets, and a pair's of [`Self::pair_asks`].
+    /// which such a document sets.
     pub(super) admits: bool,
-    /// What a pair's first decision asks ahead of its two sides, at the
-    /// one load where it tested its draws alone: [`PAIRS_DRAW`] where some
-    /// binding's pair draws, and the bit above it where a binding names an
-    /// admission that is on ([`Self::admits`]). Read once, here.
-    pub(super) pair_asks: u8,
     /// Whether the first ask of the engine's own call may be answered the
     /// rows a rank left in front, however few ([`super::single::decide`]):
     /// a profile of the document decides by rank and may put rows in
@@ -407,9 +409,6 @@ pub(super) const fn issues_of(words: u8) -> bool {
     words & ISSUES != 0
 }
 
-/// The bit of [`InForce::pair_asks`] that says some binding's pair draws.
-pub(super) const PAIRS_DRAW: u8 = 1;
-
 impl InForce {
     /// What the engine holds of `spec`, under the next number of the
     /// process.
@@ -470,10 +469,11 @@ impl InForce {
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,
-            pair_beside: match (held_bands, any_shadow) {
-                (Some(_), _) => PairBeside::Holds,
-                (None, true) => PairBeside::Shadows,
-                (None, false) => PairBeside::Nothing,
+            pair_beside: match (held_bands, admits, any_shadow) {
+                (Some(_), _, _) => PairBeside::Holds,
+                (None, true, _) => PairBeside::Judges,
+                (None, false, true) => PairBeside::Shadows,
+                (None, false, false) => PairBeside::Nothing,
             },
             // No band lies in a range whose ends are crossed.
             held_bands: held_bands.unwrap_or((1, 0)),
@@ -481,7 +481,6 @@ impl InForce {
             unborne: None,
             any_second,
             admits,
-            pair_asks: u8::from(engine.pairs_drawn()) | (u8::from(admits) << 1),
             fronts_first_asks,
             samples,
             kept: Mutex::default(),
