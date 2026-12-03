@@ -478,6 +478,7 @@ impl StreamBench {
             model: MODEL.to_string(),
             expected_choices: 1,
             dispatch_wait: None,
+            selection: None,
         };
         let (tx, rx) = sse_channel();
         let driven = async {
@@ -565,6 +566,7 @@ fn dispatch(request_id: &str) -> DispatchMetadata {
         model: MODEL.to_string(),
         created: 1_700_000_000,
         weight_version: None,
+        selection: None,
     }
 }
 

@@ -32,6 +32,7 @@ use smg_worker::metrics::{
 
 use crate::{
     config::{ConfigError, ConfigResult},
+    policies::selection_tag::PickClass,
     routers::grpc::regular::symphony::telemetry as symphony_telemetry,
 };
 
@@ -59,7 +60,7 @@ mod handles {
         ByLabels, MAX_KEPT_PER_MAP,
     };
 
-    use super::{intern_model_label, intern_string};
+    use super::{intern_model_label, intern_string, PickClass};
 
     /// Handles by the matched path (the only label a request computes: the
     /// route template, the gateway's own, so these maps hash with FxHash).
@@ -254,16 +255,20 @@ mod handles {
         pub(super) static WORKER_SELECTIONS: RefCell<ByLabels<SelectionLabels, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_mm_request_images` by source class, then the model.
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
-        /// `smg_cache_aware_policy_branch_total` by branch.
-        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_cache_aware_policy_branch_total` by selection policy and branch.
+        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_selection_decisions_total` by selection policy and outcome.
+        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<PickClass, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_selection_time_to_first_token_seconds` by selection policy and outcome.
+        pub(super) static SELECTION_TTFTS: RefCell<FxHashMap<PickClass, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_manual_policy_branch_total` by branch.
         pub(super) static MANUAL_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_consistent_hashing_policy_branch_total` by branch.
         pub(super) static CONSISTENT_HASHING_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_prefix_hash_policy_branch_total` by branch.
         pub(super) static PREFIX_HASH_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_cache_aware_match_ratio`: one series.
-        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<Option<Histogram>> = const { RefCell::new(None) };
+        /// `smg_cache_aware_match_ratio` by selection policy.
+        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_kv_index_lookup_seconds` by index.
         pub(super) static KV_INDEX_LOOKUPS: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_routing_key_source_total` by source.
@@ -295,10 +300,12 @@ mod handles {
         WORKER_SELECTIONS.with_borrow_mut(HashMap::clear);
         MM_REQUEST_IMAGES.with_borrow_mut(HashMap::clear);
         CACHE_AWARE_BRANCHES.with_borrow_mut(HashMap::clear);
+        SELECTION_DECISIONS.with_borrow_mut(HashMap::clear);
+        SELECTION_TTFTS.with_borrow_mut(HashMap::clear);
         MANUAL_BRANCHES.with_borrow_mut(HashMap::clear);
         CONSISTENT_HASHING_BRANCHES.with_borrow_mut(HashMap::clear);
         PREFIX_HASH_BRANCHES.with_borrow_mut(HashMap::clear);
-        CACHE_AWARE_MATCH_RATIO.set(None);
+        CACHE_AWARE_MATCH_RATIO.with_borrow_mut(HashMap::clear);
         KV_INDEX_LOOKUPS.with_borrow_mut(HashMap::clear);
         ROUTING_KEY_SOURCES.with_borrow_mut(HashMap::clear);
         ADMISSION_QUEUE_DEPTH.set(None);
@@ -429,6 +436,11 @@ pub(crate) const CACHE_AWARE_MATCH_RATIO_BUCKETS: &[f64] =
 /// `smg_router_ttft_seconds`, which keeps the request-duration buckets (and
 /// so the `le` values recording rules were written against).
 pub(crate) const TIME_TO_FIRST_TOKEN_SECONDS: &str = "smg_router_time_to_first_token_seconds";
+/// The same first token, by the class of the cache-aware pick the answer came
+/// from, on the same edges. Named so that the `ttft_seconds` suffix matcher
+/// does not also claim it.
+pub(crate) const SELECTION_TIME_TO_FIRST_TOKEN_SECONDS: &str =
+    "smg_selection_time_to_first_token_seconds";
 /// Per-request mean time per output token on edges that resolve it. The
 /// same observation as `smg_router_tpot_seconds`, which keeps the
 /// request-duration buckets; named like the servicer's per-request mean
@@ -998,7 +1010,21 @@ pub(crate) fn init_metrics() {
     describe_counter!(
         "smg_cache_aware_policy_branch_total",
         "Cache-aware tree-mode selection branch (tree_match, spill, expected_wait_fallback, \
-         first_healthy_fallback)"
+         first_healthy_fallback), by selection policy"
+    );
+    describe_counter!(
+        "smg_selection_decisions_total",
+        "Prefill and single-worker picks a cache-aware decision made in tree or event mode, by \
+         selection policy and outcome against the deepest prefix a worker the decision read \
+         holds: miss (no such worker holds one), deepest_holder, shallower_holder, non_holder \
+         (holds none, the decision having read every holder), not_deepest (none of the deepest \
+         holders, its own prefix unread: shorter or none)"
+    );
+    describe_histogram!(
+        SELECTION_TIME_TO_FIRST_TOKEN_SECONDS,
+        "Time to first token of streamed answers by the selection policy and outcome of the \
+         prefill or single-worker pick they answered from (gRPC only; the clock of \
+         smg_router_ttft_seconds, on the buckets of smg_router_time_to_first_token_seconds)"
     );
     describe_counter!(
         "smg_cache_aware_prefix_margin_held_total",
@@ -1023,7 +1049,8 @@ pub(crate) fn init_metrics() {
         "The predicted overlap of a cache-aware routing decision as a ratio (0..1), one observation per decision: in tree mode the best prefix match in the tree (matched/input units, whatever branch the decision took); in event mode the chosen worker's overlap in blocks over the request's blocks (0 where the chosen worker holds none: a miss, a spill, a warm-up placement). \
          With --grand-central on: the share of the request's blocks that the policy \
          engine's placement states the chosen worker holds, one observation per placement \
-         that states a share"
+         that states a share. By selection: the selection policy that decided, or engine where \
+         the policy engine placed the request"
     );
 
     // Layer 3: Worker resilience metrics (retry)
@@ -1441,6 +1468,8 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
     // The first-token and per-output-token families: their own log-spaced
     // edges, which `--prometheus-duration-buckets` does not replace.
     let first_token_matcher = Matcher::Full(String::from(TIME_TO_FIRST_TOKEN_SECONDS));
+    let selection_first_token_matcher =
+        Matcher::Full(String::from(SELECTION_TIME_TO_FIRST_TOKEN_SECONDS));
     let per_output_token_matcher =
         Matcher::Full(String::from(REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS));
 
@@ -1480,6 +1509,10 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
         (dispatch_wait_matcher, duration_bucket.clone()),
         (dispatch_wait_after_body_matcher, duration_bucket),
         (first_token_matcher, TIME_TO_FIRST_TOKEN_BUCKETS.to_vec()),
+        (
+            selection_first_token_matcher,
+            TIME_TO_FIRST_TOKEN_BUCKETS.to_vec(),
+        ),
         (
             per_output_token_matcher,
             REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS.to_vec(),
@@ -1572,6 +1605,9 @@ pub struct StreamingMetricsParams<'a> {
     pub cached_tokens: Option<u64>,
     /// Output token count
     pub output_tokens: u64,
+    /// The class of the cache-aware pick the answer came from, when one
+    /// chose its worker: its first token is filed under it too.
+    pub selection: Option<PickClass>,
 }
 
 impl Metrics {
@@ -2152,7 +2188,11 @@ impl Metrics {
             input_tokens,
             cached_tokens,
             output_tokens,
+            selection,
         } = params;
+        if let (Some(class), Some(ttft)) = (selection, ttft) {
+            Self::record_selection_first_token(class, ttft);
+        }
 
         // TPOT is only meaningful past the first token.
         let tpot = ttft.and_then(|ttft| {
@@ -2585,13 +2625,54 @@ impl Metrics {
         gauge!("smg_cache_placement_entries", "model" => model).set(count as f64);
     }
 
-    /// Record cache-aware policy execution branch for tree-mode routing decisions
-    pub fn record_worker_cache_aware_policy_branch(branch: &'static str) {
+    /// Record cache-aware policy execution branch for tree-mode routing
+    /// decisions, under the selection policy that decided
+    pub fn record_worker_cache_aware_policy_branch(selection: &'static str, branch: &'static str) {
         handles::with_static(
             &handles::CACHE_AWARE_BRANCHES,
-            branch,
-            || counter!("smg_cache_aware_policy_branch_total", "branch" => branch),
+            (selection, branch),
+            || {
+                counter!(
+                    "smg_cache_aware_policy_branch_total",
+                    "selection" => selection,
+                    "branch" => branch
+                )
+            },
             |count| count.increment(1),
+        );
+    }
+
+    /// Record the class of a prefill or single-worker pick a cache-aware
+    /// decision made
+    pub fn record_selection_decision(class: PickClass) {
+        handles::with_static(
+            &handles::SELECTION_DECISIONS,
+            class,
+            || {
+                counter!(
+                    "smg_selection_decisions_total",
+                    "selection" => class.selection,
+                    "outcome" => class.outcome
+                )
+            },
+            |count| count.increment(1),
+        );
+    }
+
+    /// Record a streamed answer's time to first token under the class of the
+    /// pick it answered from
+    pub fn record_selection_first_token(class: PickClass, ttft: Duration) {
+        handles::with_static(
+            &handles::SELECTION_TTFTS,
+            class,
+            || {
+                histogram!(
+                    SELECTION_TIME_TO_FIRST_TOKEN_SECONDS,
+                    "selection" => class.selection,
+                    "outcome" => class.outcome
+                )
+            },
+            |first_token| first_token.record(ttft.as_secs_f64()),
         );
     }
 
@@ -2617,10 +2698,11 @@ impl Metrics {
     /// worker's overlap over the request's blocks in event mode. Where
     /// Grand Central decides, the share of the request's blocks that its
     /// placement states the chosen worker holds.
-    pub fn record_cache_aware_match_ratio(ratio: f64) {
-        handles::with_single(
+    pub fn record_cache_aware_match_ratio(selection: &'static str, ratio: f64) {
+        handles::with_static(
             &handles::CACHE_AWARE_MATCH_RATIO,
-            || histogram!("smg_cache_aware_match_ratio"),
+            selection,
+            || histogram!("smg_cache_aware_match_ratio", "selection" => selection),
             |ratios| ratios.record(ratio),
         );
     }

@@ -706,10 +706,11 @@ fn row_name(policies: &PolicyRegistry, side: Option<RowSide>, label: &'static st
 /// of the request's blocks a placement states its worker holds
 /// ([`Placement::overlap`]), a miss as zero. `blocks` of `of` are that
 /// statement's two numbers. One that states nothing, `of` at zero, observes
-/// nothing.
+/// nothing. It is observed under the selection [`BY_ENGINE`]: no selection
+/// policy of the gateway decided it.
 fn observe_match_ratio(blocks: u16, of: u16) {
     if of != 0 {
-        Metrics::record_cache_aware_match_ratio(f64::from(blocks) / f64::from(of));
+        Metrics::record_cache_aware_match_ratio(BY_ENGINE, f64::from(blocks) / f64::from(of));
     }
 }
 

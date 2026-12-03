@@ -86,6 +86,7 @@ async fn generated_texts(
         model: "byte-level-test".to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     };
     let (tx, rx) = sse_channel();
     let result = if with_logprobs {
@@ -191,6 +192,7 @@ async fn stream_with_failing_decode(
         model: MODEL.to_string(),
         expected_choices: 1,
         dispatch_wait: None,
+        selection: None,
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(FailingTokenizer {
         special_tokens: llm_tokenizer::SpecialTokens::default(),

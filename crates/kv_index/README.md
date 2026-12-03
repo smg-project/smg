@@ -231,7 +231,16 @@ child table or hash array would outgrow an arena chunk);
 `smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds`, `smg_kv_event_degraded_ranks`,
 `smg_kv_event_subscriptions_total`; `smg_worker_stalled{reason}`,
 `smg_worker_stall_transitions_total`, `smg_worker_overload_fallback_total`,
-`smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{branch}`.
+`smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{selection,branch}`
+and `smg_cache_aware_match_ratio{selection}` (`selection` is the selection policy that decided,
+`cache-aware-default`, or `engine` for a placement of the policy engine);
+`smg_selection_decisions_total{selection,outcome}` (each prefill or single-worker pick of a tree or
+event decision, by its outcome against the deepest prefix a worker the decision read holds: `miss`,
+`deepest_holder`, `shallower_holder`, `non_holder`, or `not_deepest` where the decision read only the
+deepest holders, so the pick's own prefix is unknown) and, on the gRPC router,
+`smg_selection_time_to_first_token_seconds{selection,outcome}` (the streamed answer's first token
+under the class of the pick its prompt went to: a single worker's, or a pair's prefill's; a decode
+pick records neither).
 
 ## Routing evidence per request
 

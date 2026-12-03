@@ -73,6 +73,7 @@ fn streamed_scrape(with_logprobs: bool) -> String {
                 model: MODEL.to_string(),
                 expected_choices: 2,
                 dispatch_wait: None,
+                selection: None,
             };
             let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
             let (tx, rx) = sse_channel();
@@ -133,6 +134,7 @@ fn a_collected_generate_answer_counts_its_prompt_and_cache_hit_once_per_request(
                 model: MODEL.to_string(),
                 created: 1,
                 weight_version: None,
+                selection: None,
             };
             let responses = ResponseProcessor::new(
                 ToolParserFactory::new(),

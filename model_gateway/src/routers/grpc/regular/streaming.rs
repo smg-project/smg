@@ -47,6 +47,7 @@ use super::{
 };
 use crate::{
     observability::metrics::{metrics_labels, LocalStopAbort, Metrics, StreamingMetricsParams},
+    policies::selection_tag::PickClass,
     rate_limit::SharedReservationHandle,
     routers::{
         common::{prefill_admission::PrefillLoadGuard, sse::SseSender, sse_rechunk},
@@ -663,6 +664,8 @@ struct GenerateStreamContext {
     /// The request's wait ahead of the dispatch the stream's clocks start
     /// at, recorded at the stream's end (see [`context::dispatch_wait`]).
     dispatch_wait: context::DispatchWait,
+    /// [`context::DispatchMetadata::selection`].
+    selection: Option<PickClass>,
 }
 
 /// The chat stream's frame buffer: the first size of the block its frames are
@@ -1085,6 +1088,7 @@ impl StreamingProcessor {
             model: dispatch.model.clone(),
             expected_choices: generate_request.expected_choices,
             dispatch_wait,
+            selection: dispatch.selection,
         };
 
         // The reading of the engine's answer, by execution mode; the response
@@ -1800,6 +1804,7 @@ impl StreamingProcessor {
             input_tokens: Some(u64::from(counts.prompt)),
             cached_tokens: Some(u64::from(counts.cached)),
             output_tokens: u64::from(counts.completion),
+            selection: ctx.selection,
         });
     }
 
@@ -3361,6 +3366,7 @@ impl StreamingProcessor {
                         input_tokens: Some(total_prompt as u64),
                         cached_tokens: Some(u64::from(total_cached)),
                         output_tokens: total_completion as u64,
+                        selection: dispatch.selection,
                     });
                     ReadingEnd::Complete
                 }
@@ -5271,6 +5277,7 @@ impl<'a> ChatStream<'a> {
             input_tokens: Some(total_prompt as u64),
             cached_tokens: Some(u64::from(counts.cached)),
             output_tokens: total_completion as u64,
+            selection: self.dispatch.selection,
         });
     }
 }
@@ -6603,6 +6610,7 @@ impl<'a> MessagesStream<'a> {
             input_tokens: Some(u64::from(self.prompt_tokens)),
             cached_tokens: Some(u64::from(self.cached_tokens)),
             output_tokens: u64::from(self.completion_tokens.total()),
+            selection: self.dispatch.selection,
         });
     }
 }

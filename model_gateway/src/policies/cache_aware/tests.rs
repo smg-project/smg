@@ -1177,19 +1177,32 @@ fn token_tree_selection_records_branch_and_match_ratio_metrics() {
     let rendered = handle.render();
 
     for series in [
-        "smg_cache_aware_policy_branch_total{branch=\"tree_match\"} 1",
-        "smg_cache_aware_policy_branch_total{branch=\"expected_wait_fallback\"} 2",
-        "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.1\"} 2",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 2",
-        "smg_cache_aware_match_ratio_bucket{le=\"1\"} 3",
-        "smg_cache_aware_match_ratio_count 3",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"tree_match\"} 1",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"expected_wait_fallback\"} 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.1\"} 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.9\"} 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"1\"} 3",
+        "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 3",
+        // The full hit goes to its holder, the novel prompt is a miss; the
+        // thin match's pick is either worker (a holder or not), one decision.
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1",
     ] {
         assert!(
             rendered.lines().any(|l| l == series),
             "{series} missing; rendered:\n{rendered}"
         );
     }
+    let decisions: u64 = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_selection_decisions_total{"))
+        .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+        .sum();
+    assert_eq!(decisions, 3, "{rendered}");
+    assert!(
+        rendered.lines().any(|l| l.starts_with("smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"}")),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -3007,18 +3020,73 @@ fn an_event_driven_decision_observes_its_match_ratio() {
     });
     let rendered = handle.render();
     for series in [
-        "smg_cache_aware_policy_branch_total{branch=\"event_hit\"} 1",
-        "smg_cache_aware_policy_branch_total{branch=\"event_miss\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-        "smg_cache_aware_match_ratio_count 2",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"event_hit\"} 1",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"event_miss\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.9\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"1\"} 2",
+        "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 2",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 1",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1",
     ] {
         assert!(
             rendered.lines().any(|line| line == series),
             "missing {series} in:\n{rendered}"
         );
     }
+}
+
+/// A prefill or single-worker pick becomes the request's selection tag, for
+/// the worker it chose; a decode pick follows its prefill and neither tags
+/// the request nor counts a decision.
+#[tokio::test]
+async fn a_prefill_pick_tags_the_request_and_a_decode_pick_records_nothing() {
+    let (policy, workers) = initialised_pair();
+    update_expected_wait_loads(&policy, &workers, &[0, 0]);
+    let monitor = Arc::new(KvEventMonitor::new());
+    let indexer = setup_indexer_with_blocks("http://w1:8000", &[&[1, 2, 3, 4], &[5, 6, 7, 8]]);
+    monitor.indexers.insert("unknown".to_string(), indexer);
+    policy.set_kv_event_monitor(Some(monitor));
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let cached = [1, 2, 3, 4, 5, 6, 7, 8];
+    let pick = |role| {
+        metrics::with_local_recorder(&recorder, || {
+            let info = SelectWorkerInfo {
+                tokens: Some(&cached),
+                role,
+                ..Default::default()
+            };
+            policy.select_worker(&workers, &info).expect("a worker")
+        })
+    };
+    let (decode, prefill) = selection_tag::scope(async {
+        let decode = pick(WorkerRole::Decode);
+        let after_decode = selection_tag::class_for(workers[decode].as_ref());
+        let prefill = pick(WorkerRole::Prefill);
+        (
+            (decode, after_decode),
+            (prefill, selection_tag::class_for(workers[prefill].as_ref())),
+        )
+    })
+    .await;
+    assert_eq!(decode, (0, None), "the decode pick tags nothing");
+    let deepest = PickClass {
+        selection: cost::DEFAULT_POLICY,
+        outcome: selection_tag::DEEPEST_HOLDER,
+    };
+    assert_eq!(prefill, (0, Some(deepest)));
+    let rendered = handle.render();
+    let decisions: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_selection_decisions_total{"))
+        .collect();
+    assert_eq!(
+        decisions,
+        ["smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 1"],
+        "{rendered}"
+    );
 }
 
 #[test]

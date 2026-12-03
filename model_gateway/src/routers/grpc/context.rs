@@ -58,7 +58,7 @@ use crate::{
     config::ParserChoice,
     middleware::{RequestStarted, TenantRequestMeta},
     observability::{cache_trace, metrics::Metrics},
-    policies::CacheNamespace,
+    policies::{selection_tag::PickClass, CacheNamespace},
     routers::{
         common::{
             attempt_ledger::AttemptLedger,
@@ -1089,6 +1089,9 @@ pub(crate) struct DispatchMetadata {
     pub model: String,
     pub created: u64,
     pub weight_version: Option<String>,
+    /// The class of the cache-aware pick that chose this attempt's worker,
+    /// for `smg_selection_time_to_first_token_seconds`.
+    pub selection: Option<PickClass>,
 }
 
 /// Load guards for worker load tracking
