@@ -181,8 +181,10 @@ is a later step).
   separator): such a closer right behind that terminal, in the table's own content, is dropped
   in its place with it as `Dropped { Wrapper }`, nothing counted, and the text around it is
   kept. For that the engine holds the ignored terminal in the stay's run until the next piece,
-  which places it as it places any held terminal; without the terminal right before it the
-  closer is text, as above.
+  which places it as it places any held terminal, one at a time where several come in a row;
+  without the terminal right before it the closer is text, as above, and so it is where the
+  request shows the closer (`Format::without_calls`). Such a table has no start row, which
+  would enter its first state afresh past a terminal held.
 - A table can trim a state's text stay by stay (`Format::trims`), as Hugging Face's `text` parser
   strips a field's value: whitespace before a stay's first other character is
   `Dropped { Whitespace }` as it arrives, and a run of it after the last one is held, with any

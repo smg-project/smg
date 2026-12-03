@@ -746,33 +746,53 @@ mod tests {
             "get_weather".to_string(),
             r#"{"city": "Seattle"}"#.to_string(),
         )];
-        for (output, said_content, calls) in [
+        // The output around the stray closer, the closer, the content and the calls said.
+        for (before, stray, after, said_content, calls) in [
             (
-                format!("</mm:think>Hello {sep}</invoke>world"),
+                "</mm:think>Hello ".to_string(),
+                "</invoke>",
+                "world".to_string(),
                 "Hello world",
                 vec![],
             ),
             (
-                format!("</mm:think>Hello {sep}</tool_call>world"),
+                "</mm:think>Hello ".to_string(),
+                "</tool_call>",
+                "world".to_string(),
+                "Hello world",
+                vec![],
+            ),
+            // A run of separators before the closer: the last one stands right before it.
+            (
+                format!("</mm:think>Hello {sep}{sep}"),
+                "</invoke>",
+                "world".to_string(),
                 "Hello world",
                 vec![],
             ),
             (
-                format!("</mm:think>Hi {sep}</invoke>{call}"),
+                "</mm:think>Hi ".to_string(),
+                "</invoke>",
+                call.clone(),
                 "Hi ",
                 seattle.clone(),
             ),
             (
-                format!("</mm:think>{call}{sep}</invoke>"),
+                format!("</mm:think>{call}"),
+                "</invoke>",
+                String::new(),
                 "",
                 seattle.clone(),
             ),
             (
-                format!("</mm:think>{call}{sep}</invoke>{sep}</tool_call> Done."),
+                format!("</mm:think>{call}"),
+                "</invoke>",
+                format!("{sep}</tool_call> Done."),
                 " Done.",
                 seattle.clone(),
             ),
         ] {
+            let output = format!("{before}{sep}{stray}{after}");
             let said = crate::testing::the_same_at_every_cut(read, &output);
             assert_eq!(said.content, said_content, "{output:?}");
             assert_eq!(said.calls, calls, "{output:?}");
@@ -783,13 +803,49 @@ mod tests {
                 "{output:?}: every byte in one event"
             );
             assert_eq!(malformed(&events), [], "{output:?}: nothing counted");
-            assert!(
-                events.iter().any(|event| matches!(
-                    event,
-                    Event::Dropped { text, why: DropReason::Wrapper } if text.text.starts_with("</")
-                )),
+            // The stray closer leaves as wrapping: one such event more than the same output
+            // without it gives.
+            let wrapped = |events: &[Event]| {
+                events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event,
+                            Event::Dropped { text, why: DropReason::Wrapper } if text.text == stray
+                        )
+                    })
+                    .count()
+            };
+            assert_eq!(
+                wrapped(&events),
+                wrapped(&read(&[&format!("{before}{sep}{after}")])) + 1,
                 "{output:?}: the closer leaves as wrapping"
             );
+        }
+        // Before any thought's close, the turn's first state is content too.
+        let said =
+            crate::testing::the_same_at_every_cut(read, &format!("Hello {sep}</invoke>world"));
+        assert_eq!(said.content, "Hello world");
+        // A request that shows call markup (no tools, `tool_choice: none`) keeps the closer as
+        // the model wrote it, and a thought the request made content keeps it as its text.
+        for (format, output, said_content) in [
+            (
+                minimax_m3().without_calls(),
+                format!("</mm:think>Hello {sep}</invoke>world"),
+                "Hello </invoke>world",
+            ),
+            (
+                minimax_m3().without_reasoning(),
+                format!("<mm:think>Plan {sep}</invoke> more</mm:think>Answer"),
+                "<mm:think>Plan </invoke> more</mm:think>Answer",
+            ),
+        ] {
+            let read = |pieces: &[&str]| {
+                drive(&mut Engine::new(format.clone(), get_weather()), "", pieces)
+            };
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            assert_eq!(said.content, said_content, "{output:?}");
+            assert_eq!(bytes(&read(&[&output])), output, "{output:?}");
         }
         // Without the separator right before it, the closer is the answer's text, counted as a
         // marker out of place; so is the separator with a space between, and a marker that is

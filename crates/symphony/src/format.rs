@@ -2369,6 +2369,13 @@ impl Format {
                     self.name
                 ));
             }
+            if self.closer_guard.is_some() {
+                return Err(format!(
+                    "format {}: a start row enters its first state afresh, which would lose a \
+                     separator held for the closers dropped behind it",
+                    self.name
+                ));
+            }
         }
         if let Some(unopened) = &self.unopened {
             if self.turn_opener.is_none() {
@@ -4143,6 +4150,24 @@ mod tests {
     #[should_panic(expected = "format t: no ignored terminal named \"close\"")]
     fn closers_dropped_behind_a_terminal_the_table_does_not_ignore_is_a_programming_error() {
         let _ = two_states().drops_closers_behind("close", &["close"]);
+    }
+
+    /// A start row enters the turn's first state afresh, which would lose the separator held
+    /// before it: a table drops closers behind a separator or starts the turn in a state.
+    #[test]
+    fn closers_dropped_behind_a_separator_need_a_table_without_a_start_row() {
+        let format = two_states()
+            .ignores("sep", "|")
+            .drops_closers_behind("sep", &["close"]);
+        assert!(format.validate().is_ok());
+        assert_eq!(
+            format.starts_in("inside").validate(),
+            Err(
+                "format t: a start row enters its first state afresh, which would lose a \
+                 separator held for the closers dropped behind it"
+                    .to_string()
+            )
+        );
     }
 
     #[test]

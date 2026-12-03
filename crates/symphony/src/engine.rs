@@ -163,7 +163,9 @@ struct Pending {
 /// held lead and the wrapping read it: whether text other than whitespace has arrived, and the
 /// run held. A trimmed stay holds the run after its last text that is not whitespace; a content
 /// stay holds the run before its first ([`Engine::lead`]); a wrapping stay (between a block's
-/// calls, after a call's object) holds the run after its last text ([`Engine::wrapping`]).
+/// calls, after a call's object) holds the run after its last text ([`Engine::wrapping`]). In
+/// the table's own content a stay also holds the separator that closers are dropped behind, and
+/// such a closer right after it ([`Format::drops_closers_behind`]), until the next piece.
 #[derive(Debug, Default)]
 struct Stay {
     begun: bool,
@@ -171,7 +173,8 @@ struct Stay {
 }
 
 /// Bytes a stay holds, in the output's order: a trimmed stay's run after its last text that is not
-/// whitespace, a content stay's lead before its first, or a wrapping stay's run after its last.
+/// whitespace, a content stay's lead before its first, or a wrapping stay's run after its last;
+/// in content, the separator that closers are dropped behind and a closer right after it.
 #[derive(Debug)]
 enum Held {
     /// Whitespace: the state's text if more text follows in the stay, dropped if the stay ends.
@@ -1328,7 +1331,9 @@ impl Engine {
     /// A terminal the table ignores is dropped where it stands, and moves nothing: inside a call
     /// whose assembler holds bytes it is placed where it arrived once the bytes around it leave
     /// ([`Region`]), and in a stay's held run (a trimmed stay's tail, a content stay's lead, the
-    /// run a wrapping stay holds after its text) it keeps its place among them. Inside the JSON
+    /// run a wrapping stay holds after its text) it keeps its place among them; the separator
+    /// that closers are dropped behind is held in content, so the closer after it is known
+    /// ([`Format::drops_closers_behind`]). Inside the JSON
     /// a request's schema forces it is the value's text
     /// ([`CallAssembler::markers_are_text`]).
     fn terminal(&mut self, index: usize, out: &mut Events) {
@@ -1362,12 +1367,19 @@ impl Engine {
             // one that closers are dropped behind waits there in the table's own content, so
             // that a closer right behind it is known ([`Self::behind_the_guard`]); the next
             // piece places it, as any held terminal.
-            if !self.stay.held.is_empty()
-                || (emits == Emits::Content
+            if self.stay.held.is_empty() {
+                if emits == Emits::Content
                     && self.format.closer_guard() == Some(index)
                     && !self.format.is_framing(self.state)
-                    && !self.format.is_remade(self.state))
-            {
+                    && !self.format.is_remade(self.state)
+                {
+                    self.stay.held.push(Held::Ignored(text));
+                    return;
+                }
+            } else {
+                if emits == Emits::Content && self.format.closer_guard() == Some(index) {
+                    self.drop_held_terminals(out);
+                }
                 self.stay.held.push(Held::Ignored(text));
                 return;
             }
@@ -1430,12 +1442,30 @@ impl Engine {
     #[inline(never)]
     fn behind_the_guard(&self, index: usize) -> bool {
         self.format.dropped_behind_guard(index)
+            && !self.format.shown(index)
             && self.format.closer_guard().is_some_and(|guard| {
                 matches!(
                     self.stay.held.last(),
                     Some(Held::Ignored(held)) if held == self.format.terminal_text(guard)
                 )
             })
+    }
+
+    /// A run the stay holds of ignored terminals alone, nothing undecided before them, is
+    /// dropped now, in its place, as the stay would drop it: the separator that closers are
+    /// dropped behind is about to be held, and only the last one stands before a closer, so a
+    /// run of them holds one at a time.
+    #[cold]
+    #[inline(never)]
+    fn drop_held_terminals(&mut self, out: &mut Events) {
+        if self
+            .stay
+            .held
+            .iter()
+            .all(|held| matches!(held, Held::Ignored(_)))
+        {
+            self.end_stay(out);
+        }
     }
 
     /// Takes the row that terminal `index` makes from this state into `next`, entering a call
