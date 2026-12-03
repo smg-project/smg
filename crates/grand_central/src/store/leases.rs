@@ -430,9 +430,10 @@ impl Sides {
     ///   the one its first issue was told under: a side that stands chosen
     ///   has no issue, and none is told. Both go under the pick a chosen
     ///   decode's dispatch lends ([`Self::pick_on_file`]). That pick names
-    ///   every target the record keeps, so a prefill told again reads its
-    ///   own target there whatever target its decode side went to: a stage
-    ///   that books at its issue books the prefill's worker.
+    ///   its first target whatever the decode side keeps there, so a
+    ///   prefill told again reads its own target whatever target its decode
+    ///   side went to: a stage that books at its issue books the prefill's
+    ///   worker.
     ///
     /// Each pick states its sides' words of who hears, as the file keeps
     /// them ([`LeaseRecord::untold`], [`DecodeSide::untold`]): the caller
@@ -764,13 +765,13 @@ impl Sides {
     /// The targets of a pair's pick as its record keeps them, lent with
     /// the dispatch that is the issue of a decode side no call issued
     /// ([`Self::with_held_pair`]), and with an issue told again
-    /// (`Sides::with_issues`): every target the record keeps, by its
-    /// prefill's worker and rank, with its pair's decode where the decode
-    /// side keeps one. The first pair alone states the side's session
-    /// verdict.
+    /// (`Sides::with_issues`): every target's two workers and their ranks,
+    /// the first pair alone stating the side's session verdict. The pick
+    /// ends at the first target either side keeps none at.
     ///
-    /// A decode side that went to another target keeps no first target:
-    /// the worker it went to stands in that one's place
+    /// One target is named with no pair: the first, where the decode side
+    /// went to another target. Such a side keeps no first target: the
+    /// worker it went to stands in that one's place
     /// ([`DecodeSide::target`]). The first target then bears no pair, as
     /// the target of a prefill's dispatch said behind that move bears
     /// none, and no pair states the verdict: a claim names the first
@@ -781,7 +782,11 @@ impl Sides {
     /// the decode side's word of who hears, which a pick states in its
     /// first pair (`Pick::decode_untold`).
     fn pick_on_file(&self, decode: &DecodeSide) -> Targets {
-        let named = |index| Some((self.record.target_at(index)?, decode.target_at(index)));
+        let named = |index: u8| {
+            let paired = decode.target_at(index);
+            let prefill = self.record.target_at(index)?;
+            (index == 0 || paired.is_some()).then_some((prefill, paired))
+        };
         let mut verdict = DecodeVerdict::of(decode.session_verdict);
         let (untold, _, placing) = self.words(decode);
         let mut targets = targets_under(untold);

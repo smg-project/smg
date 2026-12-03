@@ -243,6 +243,13 @@ impl Bed {
     /// [`Self::file_pair`] with each side filed under its own word of
     /// whether it is kept from its profile, the prefill's first.
     fn file_pair_under(&self, id: u64, state: LeaseState, untold: [bool; 2]) {
+        self.file_pair_over(id, state, untold, &picked().targets);
+    }
+
+    /// [`Self::file_pair_under`] with a decode side that keeps the decodes
+    /// of `decodes` alone: fewer than its record's targets, as a side a
+    /// later call decided over fewer.
+    fn file_pair_over(&self, id: u64, state: LeaseState, untold: [bool; 2], decodes: &Targets) {
         let pick = picked();
         let record = LeaseRecord {
             lease: prefill(id),
@@ -259,7 +266,7 @@ impl Bed {
         };
         let side = DecodeSide {
             target: D0,
-            picked: PickRecord::of_decodes(&pick.targets),
+            picked: PickRecord::of_decodes(decodes),
             session: DECODE_KEY,
             session_verdict: SessionVerdict::Claimed(D0),
             state,
@@ -1039,9 +1046,9 @@ fn picked_on_file_moved() -> Pick {
 /// A decode side that went to the pick's second target keeps no first
 /// target behind its move. Where that side ended while its prefill waited,
 /// the prefill's late dispatch files the pair again, and the pick lent
-/// with the prefill's issue told again names every target the record
-/// keeps: the first bears no pair, and the second the decode the side went
-/// to. So a stage that books the target at its lease's index books the
+/// with the prefill's issue told again still names its first target: it
+/// bears no pair, and the second bears the decode the side went to. So a
+/// stage that books the target at its lease's index books the
 /// prefill's worker at that issue. The decode ended ahead of the deadline,
 /// and no word of it is told again. A stage that books by those words
 /// holds nothing behind the ends.
@@ -1080,6 +1087,45 @@ fn a_prefill_filed_again_beside_a_decode_that_moved_is_told_under_its_own_target
         ]
     );
     assert!(Books::left_by(&told).is_empty(), "the books balance");
+}
+
+/// The pick lent with an issue told again ends where the decode side keeps
+/// no target, as the pick a chosen decode's dispatch lends does. A decode
+/// side that keeps fewer targets than its pair's record, as one a later
+/// call decided over fewer, is told again under its own targets alone: no
+/// further target of the record is named with no pair. A bound plugin is
+/// handed that pick whole.
+#[test]
+fn a_decode_that_keeps_fewer_targets_is_told_again_under_its_own_alone() {
+    let bed = Bed::new();
+    let mut first = Targets::new();
+    first.push(picked().targets.as_slice()[0]);
+    bed.file_pair_over(1, LeaseState::ISSUED, [false; 2], &first);
+    bed.frame(1, Said::Dispatched(dispatch(Side::Prefill, 0), bed.now));
+    bed.frame(1, Said::Completed(ended(1, Side::Prefill, P)));
+    // The first pass starts the decode's own deadline, and the pass behind
+    // that deadline ends the side.
+    let second = bed.deadline_passes() + DISPATCH_TTL;
+    MemoryStore::expire(&bed.store, second);
+    let late = second + Duration::from_secs(30);
+    bed.frame(1, Said::Dispatched(dispatch(Side::Decode, 0), late));
+    let on_file = picked_on_file();
+    let mut own = Targets::new();
+    own.push(on_file.targets.as_slice()[0]);
+    let own = Pick {
+        targets: own,
+        ..on_file
+    };
+    assert_eq!(
+        bed.told(),
+        [
+            Event::Dispatched(prefill(1), target(P, 1), Side::Prefill, SINCE),
+            Event::Completed(prefill(1), ended(1, Side::Prefill, P)),
+            Event::Released(decode(1), ABANDONED),
+            again(decode(1), bed.store.micros(late), own),
+            Event::Dispatched(decode(1), target(D0, 0), Side::Decode, SINCE),
+        ]
+    );
 }
 
 /// In a pair filed again a side its sessions rule keeps from the profile is
