@@ -665,7 +665,7 @@ Here every `chat-` request uses `reserved`, on a worker whose `tier` label is `g
 - There the shed names the side of the first list that holds no such worker: the prefills, then the decodes. A shed for the encoders names no side.
 - A hard demand of such a request is judged among the workers the labels left.
 - A pair that names a worker counts every worker on each side. A number that reaches one the labels leave out sheds the pair under `target-worker`, for that side.
-- Where the decode's side alone reads the number, a labelled pair that names a worker is declined under `target-worker`. No decision counts a number among labelled workers yet.
+- Where the decode's side alone reads the number, it counts every decode the same way. The prefill is the profile's pick among the prefills that carry the labels.
 - The standalone service and the SMG gateway take the field.
 - A gateway under the service asks it for a single request's worker and for a pair, and the service holds each to the labels. The gateway's own engine holds a request it decides itself.
 - A sessions rule's pin is followed among the workers that carry the labels. A pin on a worker outside them is not followed: the rule places the request among them, and the key keeps both pins.

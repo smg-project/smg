@@ -186,7 +186,6 @@ A host can add stages of its own in three ways:
 - An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt but the encode requests named above, and for a pair's later decode.
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
 - An SMG gateway that presents a certificate of its own to a standalone service. Under `--grand-central-ca-cert-path` it proves the service's certificate, and the service takes the gateway's name as told.
-- A worker named by a number for a pair under a labelled binding, where the decode's side alone reads the number. The request is declined under `target-worker`.
 - A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.
 - A pair plan beside such a match, outside one case. A `pd-pair` or an `epd` binding can match on a prompt size or a header where the engine runs in its host's own process. The standalone service and `override: allowed` on such a binding stay refused.
 - A tenant or a priority on an `epd` binding beside such a match. Every host refuses each. A `pd-pair` binding takes each where a binding of one profile does.
