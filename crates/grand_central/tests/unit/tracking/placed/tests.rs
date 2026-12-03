@@ -197,3 +197,20 @@ fn an_empty_handle_adds_no_tokens() {
     shared.reader().add_tokens(7, 5);
     assert!(shared.take(false).is_empty());
 }
+
+/// A body's own size is the count its host states, in tokens, and it rides
+/// with what else the request states. A record whose size was never stated
+/// says zero, as one sized at zero does.
+#[test]
+fn a_bodys_own_size_rides_with_the_limit_and_the_caller_a_request_states() {
+    let caller = Stated::of_limit(Some(64)).of_caller(7, -1);
+    assert_eq!(caller.body_tokens, 0);
+    let whole = caller.sized(48);
+    assert_eq!(whole.body_tokens, 48);
+    assert_eq!(
+        (whole.tenant, whole.priority, whole.max_output_tokens),
+        (7, -1, 64)
+    );
+    assert_eq!(whole.sized(0), caller);
+    assert_eq!(Stated::nothing().sized(u32::MAX).body_tokens, u32::MAX);
+}

@@ -675,15 +675,23 @@ impl WorkerSelectionStage {
         let placement = inputs.placement(inputs.media_refs.then_some(&accepts_refs));
         let sticky_key = ctx.state.sticky_key.as_deref();
         // The request's caller, for Grand Central alone: a first selection
-        // states it off the request's input, where the engine decides. The
-        // call rides with two references. A single request and a pair
-        // state their caller by this one call.
+        // states it off the request's input, where the engine decides.
+        // Under a limit of tokens it states the body's own size too, where
+        // the tenant rate limiter's reserve charges a tenant
+        // (`RateLimitReserveStage`: the route handed it a cell, and the
+        // request a tenant): the count of every prompt's token ids, the
+        // reserve's own number. The call rides with three references. A
+        // single request and a pair state their caller by this one call.
         let (policies, input) = (&self.policy_registry, &ctx.input);
         let caller = move || {
             let (headers, meta) = (&input.headers, &input.tenant_request_meta);
             let stated = placement::Stated::nothing();
             let callers = policies.callers();
-            callers.states(stated, headers.as_ref(), meta.as_ref())
+            if input.rate_limit_cell.is_none() || meta.is_none() {
+                return callers.states(stated, headers.as_ref(), meta.as_ref());
+            }
+            let size = || u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX);
+            callers.states_sized(stated, headers.as_ref(), meta.as_ref(), size)
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
@@ -12150,6 +12158,45 @@ mod tests {
                 assert_eq!(traced, labels, "{shape}");
             }
         }
+    }
+
+    /// Under a limit of tokens a gRPC request states its body's own size to
+    /// Grand Central, at its first selection, where the tenant rate
+    /// limiter's reserve charges a tenant: the count of its token ids, the
+    /// reserve's own number. A request whose route handed the limiter no
+    /// cell states none, and under a spec with no such limit none does. A
+    /// pair's decode answer keeps what its request stated, so the case
+    /// reads the size there. No spec that validates states such a limit in
+    /// an admission that is on yet, so the word is set by hand.
+    #[tokio::test]
+    async fn a_grpc_request_states_its_bodys_size_under_a_limit_of_tokens_alone() {
+        use crate::routers::common::{
+            place_request::callers::limiting_tokens_on, placement::tests::hearing_pairs_on,
+            rate_limit_cell::RateLimitCell,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        register_pd_workers(&registry, "test-model", 1);
+        let stage = round_robin_pd_stage(Arc::clone(&registry));
+        let _heard = hearing_pairs_on(&stage.policy_registry, false);
+        let mut sizes = Vec::new();
+        // No limit, then a limit: for a request that the limiter charges,
+        // and for one whose route handed the limiter no cell.
+        for (limited, charged) in [(false, true), (true, true), (true, false)] {
+            if limited {
+                limiting_tokens_on(&stage.policy_registry);
+            }
+            let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+            ctx.input.rate_limit_cell = charged.then(|| Arc::new(RateLimitCell::new()));
+            stage
+                .execute(&mut ctx)
+                .await
+                .expect("the engine places the pair");
+            let decode = ctx.state.workers.as_ref().and_then(WorkerSelection::decode);
+            sizes.push(decode.expect("a pair").stated().body_tokens);
+        }
+        // The prepared request holds three token ids.
+        assert_eq!(sizes, [0, 3, 0]);
     }
 
     /// A retry of the encode mode states the request's budget again. The

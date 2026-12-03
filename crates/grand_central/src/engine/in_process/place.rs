@@ -449,6 +449,13 @@ pub struct PlaceRequest<'a> {
     pub streaming: bool,
     /// The most tokens the answer may hold. Zero states none.
     pub max_output_tokens: u32,
+    /// The size in tokens of the request's body, every prompt of it, as
+    /// its host states it apart from the prompt
+    /// ([`Stated::sized`](crate::tracking::Stated::sized)). Zero states
+    /// none. No build reads it yet: the stages, a binding's match and a
+    /// send's count read the size of the prompt itself
+    /// ([`RequestFacts::prompt_size`]), which this word does not change.
+    pub body_tokens: u32,
     /// The media the request carries, by count.
     pub media: MediaCounts,
     /// What the request demands of the worker that takes it.
@@ -691,9 +698,9 @@ pub struct PlaceRequest<'a> {
 impl<'a> PlaceRequest<'a> {
     /// A first attempt for `model` over `lists` that states no other fact:
     /// no prompt, no header, no id, no value for an issued id, no tenant,
-    /// no media, no demand, no encode item, nothing tried, no budget, no
-    /// second ask of a decode, no count on a decode, no ring, no rule of
-    /// its route and no ticket.
+    /// no size of its body, no media, no demand, no encode item, nothing
+    /// tried, no budget, no second ask of a decode, no count on a decode,
+    /// no ring, no rule of its route and no ticket.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -710,6 +717,7 @@ impl<'a> PlaceRequest<'a> {
             priority: 0,
             streaming: false,
             max_output_tokens: 0,
+            body_tokens: 0,
             media: MediaCounts::NONE,
             demands: Demands::default(),
             encode: None,

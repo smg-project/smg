@@ -155,7 +155,7 @@ fn a_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
     let taken = taken.expect("a canary by tenant keys");
     assert_eq!(taken.engine().asks_of_callers(), (true, false));
     let callers = Callers::default();
-    callers.read_spec(taken.engine());
+    callers.read_spec(&taken);
     let acme = RouteRequestMeta::new(TenantKey::new("auth:acme"));
     let stated = callers.states(Stated::nothing(), None, Some(&acme));
     let fingerprint = smg_grand_central::engine::fingerprint(b"auth:acme");
