@@ -47,19 +47,14 @@ async function pullNumbers({github, context}) {
   }
   let pulls = run.pull_requests || [];
   if (!pulls.length) {
-    const associated = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
-      ...context.repo, commit_sha: run.head_sha, per_page: 100,
+    // Commit associations can omit open peers once a SHA reaches the default branch.
+    const openPulls = await github.paginate(github.rest.pulls.list, {
+      ...context.repo, state: 'open', per_page: 100,
     });
-    // An association may instead be the merged PR that introduced this commit.
-    pulls = associated.filter(pr => pr.state === 'open' && pr.head.sha === run.head_sha
-      && pr.head.ref === run.head_branch
-      && pr.head.repo?.owner?.login === run.head_repository?.owner?.login);
-  }
-  // Fork runs can omit pull_requests and report a commit not yet indexed by the API.
-  if (!pulls.length && run.head_repository?.owner?.login && run.head_branch) {
-    pulls = await github.paginate(github.rest.pulls.list, {
-      ...context.repo, state: 'open', head: `${run.head_repository.owner.login}:${run.head_branch}`, per_page: 100,
-    });
+    const owner = run.head_repository?.owner?.login;
+    pulls = openPulls.filter(pr => pr.head.sha === run.head_sha
+      || (owner && run.head_branch && pr.head.ref === run.head_branch
+        && pr.head.repo?.owner?.login === owner));
   }
   return [...new Set(pulls.map(pr => pr.number))];
 }

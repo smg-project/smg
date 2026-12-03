@@ -31,7 +31,7 @@ serialized per head commit, including manual reevaluations. If open PRs share
 a head commit, all API approvals required by those PRs must be satisfied: a
 passing check on a non-API PR must not overwrite an API PR's failure on the
 same commit. Fork runs with missing PR
-metadata are resolved through commit associations or the head branch. No PR
+metadata are resolved by matching open PR heads by commit or source branch. No PR
 artifacts or caches are consumed by the privileged workflow.
 
 Both workflows must first be merged into the default branch. Then add

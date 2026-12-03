@@ -102,10 +102,11 @@ test('fork events resolve through GitHub metadata without reading artifacts or P
     event: 'pull_request_review', head_sha: sha, pull_requests: [],
     head_branch: 'change', head_repository: {owner: {login: 'contributor'}}}};
   const head = {sha, ref: 'change', repo: {owner: {login: 'contributor'}}};
-  f.state.associated = [{number: 7, state: 'open', head}];
+  f.state.pulls = [{number: 7, state: 'open', head}];
   assert.deepEqual(await pullNumbers(f), [7]);
   f.state.associated = [{number: 3, state: 'closed', head: {...head, sha: 'old'}}];
-  f.state.pulls = [{number: 7}];
+  f.state.pulls = [{number: 7, state: 'open', head: {...head, sha: 'new'}},
+    {number: 8, state: 'open', head: {...head, sha: 'unrelated', ref: 'unrelated'}}];
   assert.deepEqual(await pullNumbers(f), [7]);
   f.context.payload.workflow_run.path = '.github/workflows/untrusted.yml';
   await assert.rejects(pullNumbers(f), /Unexpected/);
@@ -140,4 +141,31 @@ test('closing an unapproved PR without open peers cannot publish success', async
   await evaluate(f, 1, sha);
   assert.equal(f.state.checks.at(-1).conclusion, 'failure');
   assert.equal(f.state.comments.length, 0);
+});
+
+test('a fork close event reevaluates a remaining peer on another branch and owner', async () => {
+  const f = fixture();
+  const peer = {...f.state.pr, number: 2,
+    head: {sha, ref: 'other-branch', repo: {owner: {login: 'other-contributor'}}}};
+  f.state.pulls = [f.state.pr, peer];
+  f.github.rest.pulls.get = async params => ({data: params.pull_number === 2 ? peer : f.state.pr});
+  f.github.paginate = async (method, params) => {
+    if (method === 'pulls' && params.head) return [];
+    if (method === 'files' && params.pull_number === 2) return [{filename: 'README.md'}];
+    return f.state[method] || [];
+  };
+  await evaluate(f, 2, sha);
+  assert.equal(f.state.checks.at(-1).conclusion, 'failure');
+  f.state.pr.state = 'closed';
+  f.state.pulls = [peer];
+  // The merged introducing PR can be the only association for a default-branch SHA.
+  f.state.associated = [{...f.state.pr, number: 3}];
+  f.context.eventName = 'workflow_run';
+  f.context.payload = {workflow_run: {path: '.github/workflows/api-review-events.yml',
+    event: 'pull_request', head_sha: sha, pull_requests: [],
+    head_branch: 'closed-branch', head_repository: {owner: {login: 'contributor'}}}};
+  const numbers = await pullNumbers(f);
+  assert.deepEqual(numbers, [2]);
+  await evaluate(f, numbers[0], sha);
+  assert.equal(f.state.checks.at(-1).conclusion, 'success');
 });
