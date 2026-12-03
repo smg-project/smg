@@ -185,6 +185,9 @@ pub struct AppContext {
     /// reader of the specs the controller pushes. Both end when the last
     /// clone of this context is dropped.
     pub(crate) worker_follower: Option<Arc<ListFollower>>,
+    /// The name this gateway states to its controller, where it is under
+    /// one: the gateway's ID in the controller's own calls.
+    pub(crate) stated_name: Option<String>,
     engine_connector: Arc<dyn EngineConnector>,
     pub prefill_admission: Option<Arc<PrefillAdmission>>,
     pub policy_registry: Arc<PolicyRegistry>,
@@ -292,6 +295,7 @@ pub struct AppContextBuilder {
     tool_parser_factory: Option<ToolParserFactory>,
     worker_registry: Option<Arc<WorkerRegistry>>,
     worker_follower: Option<Arc<ListFollower>>,
+    stated_name: Option<String>,
     engine_connector: Arc<dyn EngineConnector>,
     policy_registry: Option<Arc<PolicyRegistry>>,
     gateway: Option<Arc<Gateway>>,
@@ -512,6 +516,7 @@ impl AppContextBuilder {
             tool_parser_factory: None,
             worker_registry: None,
             worker_follower: None,
+            stated_name: None,
             // A host's connector is wrapped once: the gateway fronts each
             // gRPC connection it makes.
             engine_connector: connector.map_or_else(BackendConnector::shared, Fronting::around),
@@ -826,6 +831,7 @@ impl AppContextBuilder {
             tool_parser_factory: self.tool_parser_factory,
             worker_registry,
             worker_follower: self.worker_follower,
+            stated_name: self.stated_name,
             engine_connector: self.engine_connector,
             prefill_admission,
             policy_registry,
@@ -1540,6 +1546,9 @@ impl AppContextBuilder {
             info!(
                 "Grand Central: gateway {name} follows the workers of the controller at {address}{dial}"
             );
+            // Kept for the explain route's 404, which tells an operator
+            // the ID its controller knows this gateway by.
+            self.stated_name = Some(name.clone());
             let settings = WorkerFollowerSettings::of(address.clone(), tls, name);
             let store = Arc::new(MemoryStore::new());
             let engine = policies.engine().ok_or(
@@ -3366,6 +3375,7 @@ pub(crate) mod testing {
             rate_limit_manager: None,
             worker_registry: Arc::clone(&worker_registry),
             worker_follower: None,
+            stated_name: None,
             engine_connector: BackendConnector::shared(),
             prefill_admission: None,
             policy_registry: Arc::new(
