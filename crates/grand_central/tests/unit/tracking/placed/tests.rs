@@ -185,3 +185,15 @@ fn an_issued_id_leaves_an_answers_routing_value_as_it_stood() {
         assert_eq!((&kept.id, &*kept.under), (&issued.id, "x-session-id"));
     }
 }
+
+/// An empty handle adds no tokens: the call pays the handle's one test.
+/// The readers of an empty end add nothing through it either.
+#[test]
+fn an_empty_handle_adds_no_tokens() {
+    let end = RequestEnd::default();
+    end.add_tokens(7, 5);
+    assert!(end.is_empty());
+    let shared = SharedEnd::among(RequestEnd::default());
+    shared.reader().add_tokens(7, 5);
+    assert!(shared.take(false).is_empty());
+}

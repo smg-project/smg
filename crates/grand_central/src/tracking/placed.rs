@@ -257,6 +257,23 @@ impl RequestEnd {
         }
     }
 
+    /// The answer this handle's holder read took `tokens_in` tokens of its
+    /// request and gave `tokens_out`: the two counts of the outcome the
+    /// engine hears ([`Outcome::tokens_in`], [`Outcome::tokens_out`]). The
+    /// reader of an answer states them once, ahead of its end's report.
+    /// Each call adds, saturating, so the readers of a request's several
+    /// answers each state their own. An end with no outcome reported
+    /// states none: a client that left.
+    ///
+    /// A pair states its counts on its decode's end alone. A prompt counted
+    /// on both ends would be taken twice by whoever sums a request's use.
+    ///
+    /// An empty handle pays its one test, and nothing is added for it.
+    #[inline]
+    pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
+        self.0.add_tokens(tokens_in, tokens_out);
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -303,6 +320,14 @@ impl SharedEnd {
     pub fn reader(self: &Arc<Self>) -> Arc<Self> {
         self.0.lock().1 += 1;
         Arc::clone(self)
+    }
+
+    /// One reader's part of the request's tokens, stated ahead of its own
+    /// end ([`RequestEnd::add_tokens`]): added through the handle the
+    /// readers still share. A part stated behind the handle's taking is
+    /// dropped: a reader's failure took the request's end with it.
+    pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
+        self.0.lock().0.add_tokens(tokens_in, tokens_out);
     }
 
     /// The handle for a reader that met its end, `failed` or good: the
