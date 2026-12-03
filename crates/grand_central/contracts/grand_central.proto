@@ -210,8 +210,8 @@ message GatewayFrame {
 // the last. On a session of protocol 2 the two counts size nothing, and
 // the Welcome follows the Hello. On protocol 3 a Hello counts 65,536
 // leases at most, and as many pins: one past either is refused
-// RESOURCE_EXHAUSTED before a page is read. No build sends a page yet: a
-// gateway of this build counts neither.
+// RESOURCE_EXHAUSTED before a page is read. A gateway of this build counts
+// its single leases where its pages are read (HelloPage), and no pin.
 message Hello {
   // Must equal the principal's subject.
   string gateway_id = 1;
@@ -275,8 +275,21 @@ message Locality {
 // pin, idle or of a request in flight, is lost at a change of leader. The
 // Welcome follows the last page. A frame of another kind in a page's place
 // ends the session with FAILED_PRECONDITION, and a page behind a Welcome
-// with UNIMPLEMENTED. A replica that does not lead reads no page: it
-// answers NotLeader where a page is owed. No build sends a page yet.
+// with UNIMPLEMENTED. A page that reads wrong ends it with
+// INVALID_ARGUMENT, in words that begin with the page's name, `HelloPage`.
+// The pages read, the Hello can still be refused for a cause that is not
+// theirs, a term floor above the replica's term or a presence table at its
+// ceiling: such a status names no page. A replica that does not lead reads
+// no page: it answers NotLeader where a page is owed.
+//
+// A gateway of this build lists its single leases: each from the answer
+// its request took to the report of the lease's end, 512 a page at most.
+// One it reported no dispatch of leaves the list 120 seconds past its
+// dispatch deadline. It lists none where it holds more than a Hello
+// counts, and none on the Hello behind one whose pages a controller
+// refused by name, ahead of its Welcome or behind it: UNIMPLEMENTED or
+// INVALID_ARGUMENT in words that begin `HelloPage`. It lists no pin, no
+// side of a pair and no encode's lease.
 message HelloPage {
   repeated LeaseAssertion leases = 1;
   repeated Pin pins = 2;
@@ -675,7 +688,7 @@ message DecideRequest {
   // no items, and would hold the decode to both.
   //
   // A host states a demand only on a session whose Welcome chose protocol 2
-  // or later. A controller of protocol 1 reads no such field, and would
+  // or later. A controller older than that reads no such field, and would
   // place the request among the workers its demand rules out. A controller
   // that speaks protocol 2 reads a stated demand on a session of either
   // version.

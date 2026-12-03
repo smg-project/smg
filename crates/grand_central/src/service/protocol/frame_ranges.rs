@@ -48,6 +48,11 @@ pub(crate) const MAX_FRAME: usize = 64 * 1024;
 /// reaches is one its next `Hello` can carry.
 pub(crate) const VETOES_MAX: usize = 4_096;
 
+/// How many leases a `Hello` counts for its pages at most. A controller
+/// refuses a `Hello` that counts more, so a link that holds more lists
+/// none.
+pub(crate) const HELLO_LEASES: u32 = 65_536;
+
 /// The most keys an encode request's items hold (`EncodeItems.keys`): a
 /// longer list is out of the field's range. The engine states no bound of
 /// its own, so the contract does.

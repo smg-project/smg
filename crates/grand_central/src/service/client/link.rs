@@ -5,6 +5,7 @@
 use std::{collections::VecDeque, mem, pin::pin, sync::Arc, time::Duration};
 
 use parking_lot::{Mutex, MutexGuard};
+use prost::{length_delimiter_len, Message as _};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::{
     sync::{mpsc, oneshot, watch, Mutex as AsyncMutex},
@@ -12,27 +13,35 @@ use tokio::{
     time::{timeout_at, Instant},
 };
 use tokio_stream::{
-    once,
+    iter,
     wrappers::{ReceiverStream, UnboundedReceiverStream},
     Stream, StreamExt,
 };
-use tonic::{transport::Endpoint, Status};
+use tonic::{transport::Endpoint, Code, Status};
+use tracing::warn;
 
 use super::{
     dial_leader, fit, hello, kept_alive, numbered, reads_demands, Answer, Decide, Error, Session,
     Stub, VetoRefused, Watch, ANSWER_WAIT,
 };
 use crate::{
-    engine::view::{Phase, WorkerId},
+    engine::{
+        decision::MAX_TARGETS,
+        view::{Phase, WorkerId},
+    },
     service::{
         proto::{
-            busy, controller_frame, decide_answer, gateway_frame, gateway_veto, released, Busy,
-            ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
-            GatewayFrame, GatewayVeto, Released, Side, SpecAck, SpecPush, VetoAssertion,
-            WatchWorkersRequest, Welcome,
+            busy, controller_frame, decide_answer, decision, gateway_frame, gateway_veto, released,
+            Busy, ControllerFrame, DecideAnswer, DecideRequest, Decision, Demands, EncodePlaced,
+            GatewayFrame, GatewayVeto, HelloPage, Lease, LeaseAssertion, Released, Side, SpecAck,
+            SpecPush, VetoAssertion, WatchWorkersRequest, Welcome,
         },
-        protocol::frame_ranges::{self, Refusal, VETOES_MAX},
+        protocol::{
+            frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
+            PAGED_FROM, PAGE_NAMED,
+        },
     },
+    tracking::lease::REMEMBERED_FOR,
 };
 
 /// About six seconds at ten thousand reports a second, and about three
@@ -47,6 +56,17 @@ const LINE: usize = FRAME_QUEUE / 2;
 /// The ids a link keeps for the word of an ask sent again at most
 /// ([`Link::ask`]).
 const UNANSWERED: usize = 4_096;
+
+/// The leases one page lists at most. A page is held to a frame's bound as
+/// encoded too ([`MAX_FRAME`]): a request's id can take 256 bytes of its
+/// lease's entry.
+const PAGE_LEASES: usize = 512;
+
+/// The room a page keeps for one more lease: an entry at its longest as
+/// encoded, and the frame around the page. A request's id takes 256 bytes
+/// of an entry. Every other field of the entry and of the frame takes
+/// under 160 together.
+const ENTRY_MAX: usize = MAX_REQUEST_ID + 160;
 
 /// A stream's clean end, as the message of the `OK` status the link keeps
 /// of it ([`Link::ended`]).
@@ -68,6 +88,13 @@ const DECIDE_ENDED: &str = "the decide stream ended";
 ///
 /// A host says its vetoes of workers through the link ([`Link::veto`]).
 /// The link keeps the ones that stand, and every hello lists them whole.
+///
+/// The link keeps each single request's lease its asks were answered,
+/// from the answer its asker took to the report of the lease's end. A
+/// hello to a controller that reads pages counts them, and its pages list
+/// them ([`Link::redial`]): a controller that took the lead holds none of
+/// them otherwise. A pair's lease, an encode request's and a session's
+/// pin are in no page yet.
 #[derive(Clone, Debug)]
 pub struct Link {
     shared: Arc<Shared>,
@@ -154,6 +181,19 @@ impl Link {
     /// works on them. So a request that outlasts its session still reports
     /// its dispatch and its end where the controller reads them.
     ///
+    /// A replica that took the lead holds none of them. Where the replica's
+    /// `Leader` answer offers protocol 3, the hello counts the single
+    /// leases the link holds and its pages list them, so that replica
+    /// holds each from its welcome on. A controller that refuses the pages
+    /// by name is sent none by the next hello: by `UNIMPLEMENTED` or
+    /// `INVALID_ARGUMENT` in words that begin `HelloPage`, ahead of its
+    /// welcome or, where it reads no page, behind it. No other end does
+    /// so: not a refusal that names no page, behind the pages or behind
+    /// the welcome, and not the word that the replica does not lead.
+    /// The hello behind the next welcome pages again. A lease no dispatch
+    /// was reported of is listed until 120 seconds past its dispatch
+    /// deadline, and a dispatched one until the report of its end.
+    ///
     /// A session that still stands is let go once the dial and its `Leader`
     /// ask have answered, ahead of the next session's welcome
     /// ([`Error::Redialed`]): the controller lets it go at the next
@@ -176,16 +216,21 @@ impl Link {
         // session.
         let _turn = shared.dialing.lock().await;
         let endpoint = kept_alive(endpoint);
-        let (mut stub, floor) = dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
+        let (mut stub, floor, offered) =
+            dial_leader(endpoint.connect(), gateway_id, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         // Dropped ahead of the session's start, by an open that failed or
         // by a caller that left, the seat lets its session go.
         let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
         let session = seat.session;
-        let frames = shared.session_frames(session, shared.hello(gateway_id, floor), reports);
-        let (controller, welcome, term) =
-            Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT).await?;
+        let first = shared.hello(gateway_id, floor, offered);
+        let frames = shared.session_frames(session, first, reports);
+        // A controller that refuses the pages ahead of its welcome is sent
+        // none by the next hello.
+        let (controller, welcome, term) = Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
+            .await
+            .inspect_err(|why| shared.state.lock().refused(why))?;
         let requests = shared.decide_requests(session, requests);
         let decisions = Decide::opened(&mut stub, requests, ANSWER_WAIT).await?;
         match shared.start(session, welcome, term, controller, decisions) {
@@ -204,11 +249,11 @@ impl Link {
     /// Whether a frame asked over this link states the later decode its
     /// request states (`DecideRequest.decode_later`); `later` is the
     /// request's own word. The two words of a later decode are older than
-    /// protocol 2, and a controller of protocol 1 may predate them. So the
-    /// frame states the word over a session whose welcome chose protocol 2
-    /// or a later version the hello offered. The request's word is read
-    /// first: a request that states no later decode takes no lock of the
-    /// link here.
+    /// protocol 2, and a controller older than that version may predate
+    /// them. So the frame states the word over a session whose welcome
+    /// chose protocol 2 or a later version the hello offered. The request's
+    /// word is read first: a request that states no later decode takes no
+    /// lock of the link here.
     ///
     /// The session can change between this read and the send, and the link
     /// tests no word of a later decode under the lock its frame is queued
@@ -324,6 +369,14 @@ impl Link {
     /// [`DecisionUnavailable::InFlight`], so no ask takes an answer made for an
     /// earlier one.
     ///
+    /// **A lease the link keeps.** The link keeps the lease of a single
+    /// request's answer until the report of its end
+    /// ([`Self::queue_frame`]): the pages of its hellos list it
+    /// ([`Self::redial`]). So a host that does not dispatch the request
+    /// reports the lease released. An entry with no dispatch and no end
+    /// reported leaves at the first hello 120 seconds past its dispatch
+    /// deadline, and stays until that hello.
+    ///
     /// **An ask sent again.** A session's end can leave an ask with no
     /// answer read: its asker read [`DecisionUnavailable::Ended`], or left
     /// ahead of the answer. The link keeps that id, and the next ask it
@@ -362,8 +415,8 @@ impl Link {
     /// A request that states a hard demand (`DecideRequest.demands`) is
     /// sent only over a session whose welcome chose protocol 2 or later.
     /// Over any other it is refused here by `demands`, and nothing is
-    /// sent. A controller of protocol 1 reads no demand, and would decide
-    /// the request among the workers its demand rules out.
+    /// sent. A controller older than protocol 2 reads no demand, and would
+    /// decide the request among the workers its demand rules out.
     ///
     /// A request that names a decode call's lease
     /// (`DecideRequest.decode_of`) is sent over such a session alone too,
@@ -578,6 +631,106 @@ struct State {
     // The ids the ended sessions' tables held with no answer read. The
     // next ask under one says so.
     unanswered: Unanswered,
+    // Each single's lease an asker took, by its id, until the report of
+    // its end leaves the link: what a hello's pages list. One no dispatch
+    // was reported of leaves at a hello too, once its controller can file
+    // nothing of it.
+    leases: FxHashMap<u64, Held>,
+    // Whether the hello made last sent pages: the hello of the session
+    // seated last, made under its dial's turn.
+    paged: bool,
+    // A controller refused the pages of the hello before, by name: the
+    // next hello sends none. The welcome after it clears the word.
+    unpaged: bool,
+}
+
+/// A single's lease the link holds for its host: what a page says of it.
+#[derive(Clone, Debug)]
+struct Held {
+    lease: Lease,
+    request: Arc<[u8]>,
+    // The pick's targets, each by its worker and rank: a dispatch names
+    // one by its index.
+    targets: [(u64, u32); MAX_TARGETS],
+    // The index its `Dispatched` named, once that report was made.
+    sent: Option<u32>,
+    made: Instant,
+}
+
+impl Held {
+    /// The entry of the lease `decision` books for the request `request`,
+    /// by the lease's id. `None` for a decision a page lists nothing of: a
+    /// shed, a pair's, an encode request's, and one whose pick holds no
+    /// first target.
+    fn of(decision: &Decision, request: &Arc<[u8]>) -> Option<(u64, Self)> {
+        let ([lease], Some(decision::Outcome::Pick(pick))) =
+            (decision.leases.as_slice(), &decision.outcome)
+        else {
+            return None;
+        };
+        if lease.id == 0 || lease.side() != Side::Single {
+            return None;
+        }
+        let mut targets = [(0, 0); MAX_TARGETS];
+        for (kept, target) in targets.iter_mut().zip(&pick.targets) {
+            *kept = (target.id, target.dp_rank);
+        }
+        let held = Self {
+            lease: *lease,
+            request: Arc::clone(request),
+            targets,
+            sent: None,
+            made: Instant::now(),
+        };
+        held.target(0).map(|_| (lease.id, held))
+    }
+
+    /// The worker and the rank at `index` of the pick, where it holds a
+    /// target there.
+    fn target(&self, index: u32) -> Option<(u64, u32)> {
+        let target = *self.targets.get(usize::try_from(index).ok()?)?;
+        (target.0 != 0).then_some(target)
+    }
+
+    /// Whether a controller can file nothing of the lease at `now`: no
+    /// dispatch of it was reported, and its dispatch deadline passed
+    /// longer ago than a file remembers a lease behind that end
+    /// ([`REMEMBERED_FOR`]). A `Dispatched` said later files nothing, at
+    /// the leader that issued the lease or at one that restored it.
+    fn lapsed(&self, now: Instant) -> bool {
+        let span = Duration::from_millis(self.lease.dispatch_ttl_ms.into()) + REMEMBERED_FOR;
+        self.sent.is_none() && now.saturating_duration_since(self.made) > span
+    }
+
+    /// What a page says of the lease at `now`: dispatched on the worker
+    /// its report named, or waiting on the first target of its pick. That
+    /// is the one a `Dispatched` names by index 0, where a controller that
+    /// did not issue the lease files it.
+    fn asserted(&self, now: Instant) -> LeaseAssertion {
+        let index = self.sent.unwrap_or(0);
+        let (worker_id, dp_rank) = self.target(index).unwrap_or_default();
+        LeaseAssertion {
+            lease: Some(self.lease),
+            request_id: self.request.to_vec(),
+            worker_id,
+            dp_rank,
+            dispatched: self.sent.is_some(),
+            age_ms: u32::try_from(now.duration_since(self.made).as_millis()).unwrap_or(u32::MAX),
+            chosen: false,
+        }
+    }
+}
+
+/// The lease `frame` ends: a completion's, or a release's that names one.
+fn ended(frame: &gateway_frame::Frame) -> Option<u64> {
+    match frame {
+        gateway_frame::Frame::Completed(ended) => Some(ended.lease_id),
+        gateway_frame::Frame::Released(Released {
+            what: Some(released::What::LeaseId(lease)),
+            ..
+        }) => Some(*lease),
+        _ => None,
+    }
 }
 
 impl State {
@@ -596,9 +749,14 @@ impl State {
     }
 
     /// Takes the queues and waiters of the session that stands, and writes
-    /// why it ended. The caller drops them outside the lock.
+    /// why it ended. The caller drops them outside the lock. The end is
+    /// read as a hello's is ([`Self::refused`]): a controller that reads
+    /// no page welcomes at the hello and refuses the first page behind
+    /// it, by the page's name. An end that names no page refuses none,
+    /// under any code.
     fn close(&mut self, why: Error) -> Option<Open> {
         let open = self.open.take()?;
+        self.refused(&why);
         self.ended = Some(Arc::new(why));
         // An ask this session read no answer for: its asker reads the end,
         // or left ahead of the answer. An answer the link delivered, or
@@ -614,13 +772,77 @@ impl State {
     /// A report with no session to take it joins the line for the next
     /// one. A line at its bound drops its oldest report for it. No report
     /// is dropped by its age: only the controller knows whether it still
-    /// holds the report's lease.
+    /// holds the report's lease. A dropped end takes its lease out of the
+    /// table, so the next hello omits it. Where that hello lists another
+    /// lease its controller frees the omitted one. A hello that lists
+    /// none sends no page, and its controller frees nothing by it.
     fn wait(&mut self, frame: gateway_frame::Frame) {
         if self.line.len() == LINE {
-            self.line.pop_front();
+            let dropped = self.line.pop_front();
+            self.left(dropped.as_ref().and_then(|(_, frame)| ended(frame)));
             self.dropped += 1;
         }
         self.line.push_back((Instant::now(), frame));
+    }
+
+    /// The report of `lease`'s end left the link: a session's queue took
+    /// it, or the line dropped it. The lease is listed no more.
+    fn left(&mut self, lease: Option<u64>) {
+        if let Some(lease) = lease {
+            self.leases.remove(&lease);
+        }
+    }
+
+    /// The session of the hello made last ended with `why`: ahead of its
+    /// welcome, where the dial reads it, or behind it ([`Self::close`]).
+    /// Where the hello sent pages and its controller refused them by
+    /// name, the next hello sends none: the same pages would be refused
+    /// again, and the link would keep no session. Such a status is
+    /// `UNIMPLEMENTED` or `INVALID_ARGUMENT` in words that begin with the
+    /// page's name ([`PAGE_NAMED`]). A controller that reads pages refuses
+    /// one ahead of its welcome. One that reads none welcomes at the
+    /// hello and refuses the first page behind it.
+    ///
+    /// Any other end leaves the next hello its pages. A controller reads
+    /// the pages whole and can refuse the hello behind them: for a term
+    /// floor above its term, or a presence table at its ceiling. A
+    /// session that stood can end with a code a page is refused by: a
+    /// veto past the controller's count ends one so. A replica that does
+    /// not lead ends a session otherwise ([`Error::NotLeader`]), and so
+    /// does a dial that fails. That next hello is often the one a new
+    /// leader restores from.
+    fn refused(&mut self, why: &Error) {
+        let Error::Status(status) = why else {
+            return;
+        };
+        let named = matches!(status.code(), Code::Unimplemented | Code::InvalidArgument)
+            && status.message().starts_with(PAGE_NAMED);
+        self.unpaged |= self.paged && named;
+    }
+
+    /// The leases the hello made at `now` lists, where its controller
+    /// reads pages: `offered` is the newest protocol version the `Leader`
+    /// answer of its replica offers. A lease its controller can file
+    /// nothing of leaves the table first ([`Held::lapsed`]). The table is
+    /// pruned here alone: such an entry stays until the first hello past
+    /// that age, however long the session between stands. None is listed
+    /// where the controller reads none, where one refused the pages of
+    /// the hello before, and where the table holds more than a hello
+    /// counts: a list cut short would have the controller free the leases
+    /// it left out.
+    fn listed(&mut self, offered: u32, now: Instant) -> Vec<Held> {
+        self.leases.retain(|_, held| !held.lapsed(now));
+        let held = u32::try_from(self.leases.len()).unwrap_or(u32::MAX);
+        let read = offered >= PAGED_FROM && !self.unpaged;
+        if read && held > HELLO_LEASES {
+            warn!(held, "a hello lists no lease: the link holds too many");
+        }
+        self.paged = read && (1..=HELLO_LEASES).contains(&held);
+        if self.paged {
+            self.leases.values().cloned().collect()
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -756,6 +978,9 @@ impl Shared {
                 generation: 0,
                 vetoes: FxHashMap::default(),
                 unanswered: Unanswered::default(),
+                leases: FxHashMap::default(),
+                paged: false,
+                unpaged: false,
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
@@ -810,15 +1035,18 @@ impl Shared {
         drop(seated);
     }
 
+    /// The frames of the session `session`: `first`, its hello with the
+    /// pages behind it, then what its queue takes, numbered on from them.
+    /// So no frame of the queue stands between two pages.
     fn session_frames(
         self: &Arc<Self>,
         session: u64,
-        first: GatewayFrame,
+        first: Vec<GatewayFrame>,
         queued: mpsc::Receiver<gateway_frame::Frame>,
     ) -> impl Stream<Item = GatewayFrame> + use<> {
         let shared = Arc::downgrade(self);
-        let mut seq = first.seq;
-        once(first).chain(ReceiverStream::new(queued).map_while(move |frame| {
+        let mut seq = first.last().map_or(0, |last| last.seq);
+        iter(first).chain(ReceiverStream::new(queued).map_while(move |frame| {
             let shared = shared.upgrade()?;
             let state = shared.state.lock();
             state.holds(session).then_some(())?;
@@ -863,6 +1091,7 @@ impl Shared {
             let mut line = mem::take(&mut state.line);
             while let Some((made, frame)) = line.pop_front() {
                 let late = made.elapsed() >= grace;
+                let lease = ended(&frame);
                 // The line is no longer than half the session's queue, so
                 // only a queue whose stream is gone refuses. What it
                 // refuses waits for the next session with the rest, as a
@@ -872,11 +1101,13 @@ impl Shared {
                     state.line = mem::take(&mut line);
                     break;
                 }
+                state.left(lease);
             }
             if term >= state.floor {
                 state.floor = term;
                 open.credit = welcome.decide_window;
             }
+            state.unpaged = false;
             state.welcome = Arc::new(welcome);
             state.open = Some(open);
             state.ended = None;
@@ -915,12 +1146,21 @@ impl Shared {
         drop(open);
     }
 
-    /// The hello of the link's next session. It states the generation the
-    /// holder took last, and lists the vetoes that stand with the time each
-    /// has left. A veto whose end passed leaves the table here.
-    fn hello(&self, gateway_id: &str, floor: u64) -> GatewayFrame {
+    /// The hello of the link's next session, and the pages behind it. The
+    /// hello states the generation the holder took last, and lists the
+    /// vetoes that stand with the time each has left. A veto whose end
+    /// passed leaves the table here.
+    ///
+    /// Where the session's controller reads pages ([`State::listed`]) the
+    /// hello counts the leases the link holds, and the pages list them:
+    /// [`PAGE_LEASES`] a page at most and a frame's bound as encoded, the
+    /// last page saying so. The table is copied under the lock, and the
+    /// frames are made outside it. A lease is listed dispatched where its
+    /// `Dispatched` was reported, on the worker that report named, and
+    /// waiting on the first target of its pick otherwise. No pin is listed.
+    fn hello(&self, gateway_id: &str, floor: u64, offered: u32) -> Vec<GatewayFrame> {
         let now = Instant::now();
-        let (generation, vetoes) = {
+        let (generation, vetoes, held) = {
             let mut state = self.state.lock();
             state.vetoes.retain(|_, end| *end > now);
             let vetoes = state
@@ -932,9 +1172,32 @@ impl Shared {
                     remaining_micros: micros(end.duration_since(now)),
                 })
                 .collect();
-            (state.generation, vetoes)
+            (state.generation, vetoes, state.listed(offered, now))
         };
-        hello(gateway_id, floor, generation, vetoes)
+        let mut first = hello(gateway_id, floor, generation, vetoes);
+        if let Some(gateway_frame::Frame::Hello(said)) = &mut first.frame {
+            said.lease_count = u32::try_from(held.len()).unwrap_or(u32::MAX);
+        }
+        let mut seq = first.seq;
+        let mut frames = vec![first];
+        let (mut page, mut size) = (HelloPage::default(), 0);
+        for (at, lease) in held.iter().enumerate() {
+            let said = lease.asserted(now);
+            let body = said.encoded_len();
+            // An entry of the page's list, with its tag and its length.
+            size += 1 + length_delimiter_len(body) + body;
+            page.leases.push(said);
+            let last = at + 1 == held.len();
+            // The page leaves where one entry more could pass a bound.
+            if last || page.leases.len() == PAGE_LEASES || size + ENTRY_MAX > MAX_FRAME {
+                page.last = last;
+                seq += 1;
+                let page = gateway_frame::Frame::HelloPage(mem::take(&mut page));
+                frames.push(numbered(seq, floor, page));
+                size = 0;
+            }
+        }
+        frames
     }
 
     fn veto(
@@ -1037,14 +1300,27 @@ impl Shared {
         }
     }
 
+    /// Queues `frame`, and keeps the table of the leases a hello lists by
+    /// it. A dispatch marks its lease with the target it names, in a queue
+    /// or in the line: the request was sent, whenever the controller hears
+    /// of it. An end takes its lease out of the table where a session's
+    /// queue takes the report: one that waits in the line stays listed, so
+    /// the next session's controller holds the lease when its end comes.
     fn report(&self, frame: gateway_frame::Frame) {
         let mut state = self.state.lock();
+        if let gateway_frame::Frame::Dispatched(sent) = &frame {
+            if let Some(held) = state.leases.get_mut(&sent.lease_id) {
+                let named = held.target(sent.target_index).map(|_| sent.target_index);
+                held.sent = named.or(held.sent);
+            }
+        }
+        let lease = ended(&frame);
         let Some(open) = state.open.as_ref() else {
             state.wait(frame);
             return;
         };
         match open.reports.try_send(frame) {
-            Ok(()) => {}
+            Ok(()) => state.left(lease),
             // The session took no report for as long as its queue covers:
             // it ends, and this report waits for the next one.
             Err(mpsc::error::TrySendError::Full(frame)) => {
@@ -1245,6 +1521,17 @@ impl Shared {
             }
         };
         let id = frame.request_id.as_slice();
+        // A single's lease its asker takes is held from here, for the next
+        // hello's pages: read ahead of the hand-over, entered behind it.
+        // An asker that leaves with no handle gives the lease back by a
+        // report, which takes the entry out.
+        let held = match &answer {
+            Answer::Decision(decision, _) => {
+                let asked = open.pending.get_key_value(id);
+                asked.and_then(|(request, _)| Held::of(decision, request))
+            }
+            Answer::Busy(_) => None,
+        };
         let waiting = open.pending.get_mut(id);
         // An asker that left ahead of this answer kept its id for it.
         let left = waiting.as_ref().is_some_and(|waiting| waiting.left());
@@ -1254,6 +1541,9 @@ impl Shared {
         };
         if left {
             open.pending.remove(id);
+        }
+        if let (Some((lease, held)), None) = (held, &undelivered) {
+            state.leases.insert(lease, held);
         }
         drop(state);
         if let Some(Answer::Decision(decision, _)) = undelivered {
