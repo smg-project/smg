@@ -4686,8 +4686,10 @@ impl<'a> ChatStream<'a> {
     /// the stream un-marked is the abort path a client disconnect takes (the
     /// abort RPC or frame, and the worker's end of the stream drained off
     /// this task), so the slot goes back to the engine's batch within a step
-    /// instead of running to `max_tokens` for nobody. An engine that ended
-    /// on its own is marked completed, so that its drop sends no abort.
+    /// instead of running to `max_tokens` for nobody. Its end states this
+    /// reader's two counts ([`ProtoStream::abort_past_stop`]). An engine
+    /// that ended on its own is marked completed, so that its drop sends no
+    /// abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream, endpoint: &'static str) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -4700,7 +4702,10 @@ impl<'a> ChatStream<'a> {
             endpoint,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop();
+        grpc_stream.abort_past_stop(|| {
+            let counts = self.counts();
+            (counts.prompt, counts.completion)
+        });
     }
 
     /// The engine's end, one pass per call: first the choices Symphony reads
@@ -5853,8 +5858,9 @@ impl<'a> MessagesStream<'a> {
     /// An engine the gateway's own stop outlived is aborted now: dropping
     /// the stream un-marked is the abort path a client disconnect takes, so
     /// the slot goes back to the engine's batch within a step instead of
-    /// running to `max_tokens` for nobody. An engine that ended on its own
-    /// is marked completed, so that its drop sends no abort.
+    /// running to `max_tokens` for nobody. Its end states this reader's two
+    /// counts ([`ProtoStream::abort_past_stop`]). An engine that ended on
+    /// its own is marked completed, so that its drop sends no abort.
     fn release_engine(&self, mut grpc_stream: ProtoStream) {
         if !self.engine_outlived {
             grpc_stream.mark_completed();
@@ -5867,7 +5873,7 @@ impl<'a> MessagesStream<'a> {
             endpoint: metrics_labels::ENDPOINT_MESSAGES,
             tail_tokens: self.tail_tokens,
         });
-        grpc_stream.abort_past_stop();
+        grpc_stream.abort_past_stop(|| (self.prompt_tokens, self.completion_tokens.total()));
     }
 
     /// Phase 1: the `message_start` with the skeleton message.

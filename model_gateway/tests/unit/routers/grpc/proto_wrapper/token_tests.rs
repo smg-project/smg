@@ -242,12 +242,13 @@ async fn a_batchs_streams_each_add_their_part_through_the_end_they_share() {
     }
 }
 
-/// A generation its reader's own stop ended states no count. The good
-/// end is told as before. One sample's `Complete` never passes the
-/// layer. Of several samples, the `Complete` of one that ended ahead of
-/// the stop is not the answer's whole count, and is let go.
+/// A generation its reader's own stop ended states the two counts its
+/// reader hands, behind the good end's 200. They take the place of the
+/// layer's own, whole. One sample's `Complete` never passes the layer.
+/// Of several samples, the `Complete` of one that ended ahead of the
+/// stop passed it, and its count is let go for the reader's.
 #[tokio::test]
-async fn a_generation_its_readers_stop_ended_states_no_tokens() {
+async fn a_generation_its_readers_stop_ended_states_its_readers_counts() {
     let one = vec![chunk(0, "ab"), frame(&completed(0, 7, 5))];
     let several = vec![
         frame(&completed(0, 7, 5)),
@@ -261,17 +262,16 @@ async fn a_generation_its_readers_stop_ended_states_no_tokens() {
         for _ in 0..read {
             assert!(matches!(stream.next().await, Some(Ok(_))), "{read}");
         }
-        stream.abort_past_stop();
+        stream.abort_past_stop(|| (7, 3));
         drop(guard);
-        assert_eq!(ends(&heard), ["completed Ok 200"], "{read}");
+        assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 3"], "{read}");
     }
 }
 
-/// One of a batch's streams that its reader's own stop ended adds no
-/// part, whatever passed of it. The batch's good end carries what its
-/// other streams stated: a lower bound.
+/// One of a batch's streams that its reader's own stop ended adds its
+/// reader's part through the end the batch shares, whatever passed of it.
 #[tokio::test]
-async fn a_batchs_stream_its_readers_stop_ended_adds_no_part() {
+async fn a_batchs_stream_its_readers_stop_ended_adds_its_readers_part() {
     let (heard, guard, end) = heard_request();
     let shared = SharedEnd::among(end);
     let (whole, stopped) = (shared.reader(), shared.reader());
@@ -284,9 +284,9 @@ async fn a_batchs_stream_its_readers_stop_ended_adds_no_part() {
     for _ in 0..2 {
         assert!(matches!(second.next().await, Some(Ok(_))));
     }
-    second.abort_past_stop();
+    second.abort_past_stop(|| (7, 2));
     drop((first, shared, guard));
-    assert_eq!(ends(&heard), ["completed Ok 200 in 6 out 5"]);
+    assert_eq!(ends(&heard), ["completed Ok 200 in 13 out 7"]);
 }
 
 /// A request the classic policies placed pays nothing of this: its

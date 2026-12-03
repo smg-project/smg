@@ -777,7 +777,7 @@ pub mod bench_support {
                 }
                 black_box((&guards, &stream, *read));
                 if end == Ended::Stopped {
-                    stream.abort_past_stop();
+                    stream.abort_past_stop(|| (0, 0));
                 } else {
                     drop(stream);
                 }
