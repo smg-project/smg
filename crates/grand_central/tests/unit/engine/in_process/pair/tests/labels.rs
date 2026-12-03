@@ -394,8 +394,7 @@ fn a_labelled_pairs_number_counts_the_decodes_its_labels_leave_out() {
 /// What answers ahead of a labelled pair's number. A side its labels leave
 /// nobody sheds the pair under the labels' name, as it sheds a pair that
 /// names no decode. A number beside no places is declined under the
-/// number's name, as the pair of a binding that lists none is where no
-/// demand cuts its decodes.
+/// number's name, as the pair of a binding that lists none is.
 #[test]
 fn a_labelled_pairs_number_is_counted_behind_its_labels_shed_and_beside_places_alone() {
     let numbered = Constraints {
@@ -426,8 +425,8 @@ fn a_labelled_pairs_number_is_counted_behind_its_labels_shed_and_beside_places_a
 /// prefills nobody, and where the one decode that meets its demand carries
 /// no label: a demand's cut states places, and the number is counted among
 /// none that the labels never held. The pair of a binding that lists none
-/// reads its demand first: it is shed for its blind prefills, and its
-/// number counts the one decode the demand leaves.
+/// is declined the same way: its demand's cut would state places that its
+/// decodes' host never lent.
 #[test]
 fn a_labelled_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
     let numbered = Constraints {
@@ -439,22 +438,21 @@ fn a_labelled_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
     // Every worker carries the label. Each prefill is blind, and each
     // decode takes images.
     let blind = seeing([&[true, true], &[true, true]], |side, _| side == 1);
-    let decision = asked(&blind, (MODEL, 0), numbered, whole);
-    assert_eq!(shed_on(&decision), declined, "blind prefills");
-    let unseen = ((ShedReason::NoEndpoints, "vision"), Some(PairSide::Prefill));
-    let plain = asked(&blind, (PLAIN, 0), numbered, whole);
-    assert_eq!(shed_on(&plain), unseen, "blind prefills, no label");
     // Each prefill carries the label and takes images. Decode 0 carries
     // the label and is blind. Decode 1 takes images and carries none.
     let carries: [&[bool]; 2] = [&[true, true], &[true, false]];
-    let host = seeing(carries, |side, at| side == 0 || at == 1);
-    let first = asked(&host, (MODEL, 0), numbered, whole);
-    assert_eq!(shed_on(&first), declined, "one decode sees");
-    let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
-    let again = host.decide_among(&OPEN, 0, Some(&held), numbered, whole);
-    assert_eq!(shed_on(&again), declined, "one decode sees, decided again");
-    let plain = asked(&host, (PLAIN, 0), numbered, whole);
-    assert_eq!(host.picked(&plain).1, 1, "one decode sees, no label");
+    let one_sees = seeing(carries, |side, at| side == 0 || at == 1);
+    for (host, fleet) in [(&blind, "blind prefills"), (&one_sees, "one decode sees")] {
+        let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
+        for model in [MODEL, PLAIN] {
+            let first = asked(host, (model, 0), numbered, whole);
+            assert_eq!(shed_on(&first), declined, "{fleet}, {model}");
+            let stated = RequestFacts { model, ..facts() };
+            let sides = (stated, Some(&held));
+            let again = host.decide_stated(&OPEN, sides, numbered, whole, UNMASKED);
+            assert_eq!(shed_on(&again), declined, "{fleet}, {model}, again");
+        }
+    }
 }
 
 /// A demand goes ahead of a labelled pair's number, and the number passes

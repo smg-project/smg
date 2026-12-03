@@ -1251,6 +1251,8 @@ impl<'a> PairLists<'a> {
             // time, by what each side's role is held to. The records'
             // decision is handed the places and no demand. The decode
             // asked again judges no prefill: the held one ran already. A
+            // request that names its decode by a number beside no places
+            // has no demand judged: the engine declines it as it stands. A
             // pair of the labels' road comes with its demand judged, among
             // the workers its labels left: its sides are a part of their
             // lists where it states one, as any pair's are
@@ -1276,7 +1278,17 @@ impl<'a> PairLists<'a> {
                     let (cx, prefill_side, decode_side) = if demanded {
                         let [prefill_side, decode_side] = sides;
                         let [prefill_kept, decode_kept] = &mut buffers.meeting;
-                        let demands = cx.demands;
+                        // A number beside no places is the engine's to
+                        // decline, as where the request states no demand
+                        // ([`Constraints::target_worker`]). A demand's cut
+                        // would state places that the decodes' host never
+                        // lent, and the number would count them.
+                        let unlent = cx.target_worker.is_some() && decode_side.places.is_none();
+                        let demands = if unlent {
+                            Demands::default()
+                        } else {
+                            cx.demands
+                        };
                         let prefill_side = match held {
                             None => {
                                 let demands = demands.held_by(Role::Prefill);
