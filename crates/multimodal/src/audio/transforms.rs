@@ -317,6 +317,21 @@ pub(super) fn resampled_len(
         .map_err(|_| TransformError::ShapeError("resampled audio length exceeds usize".to_string()))
 }
 
+/// Refuses a resample whose output would hold more bytes than the decoded
+/// clip may (`SMG_AUDIO_MAX_DECODED_BYTES`), ahead of its kernel and its
+/// allocation: the resampled clip is held to the cap of the decoded one.
+fn ensure_resampled_within_cap(
+    samples: usize,
+    src_sample_rate: usize,
+    dst_sample_rate: usize,
+) -> Result<(), TransformError> {
+    let resampled = resampled_len(samples, src_sample_rate, dst_sample_rate)?;
+    super::decode::ensure_decoded_byte_limit(
+        resampled.saturating_mul(size_of::<f32>()),
+        super::decode::audio_max_decoded_bytes(),
+    )
+}
+
 /// Match torchaudio's default `functional.resample`: band-limited sinc
 /// interpolation with a Hann window, filter width 6, and rolloff 0.99.
 pub(super) fn bandlimited_resample(
@@ -335,6 +350,7 @@ pub(super) fn bandlimited_resample(
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
         return Ok(samples.to_vec());
     }
+    ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
 
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
@@ -577,6 +593,7 @@ pub(super) fn bandlimited_resample_exact(
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
         return Ok(samples.to_vec());
     }
+    ensure_resampled_within_cap(samples.len(), src_sample_rate, dst_sample_rate)?;
 
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
@@ -697,6 +714,28 @@ fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
 mod tests {
     use super::{bandlimited_resample, bandlimited_resample_exact, frexp_exponent};
     use crate::error::TransformError;
+
+    /// A clip whose resampled length holds more bytes than the decoded cap
+    /// (`SMG_AUDIO_MAX_DECODED_BYTES`, 256 MiB by default) is refused before
+    /// any output is built: 4,200 samples at 1 Hz pass it at 16 kHz.
+    /// Both resamplers hold it; a short clip at that rate still resamples.
+    #[test]
+    fn a_resample_past_the_decoded_cap_is_refused_before_its_output() {
+        let long = vec![0.0_f32; 4_200];
+        for result in [
+            bandlimited_resample(&long, 1, 16_000),
+            bandlimited_resample_exact(&long, 1, 16_000),
+        ] {
+            assert!(matches!(
+                result,
+                Err(TransformError::DecodedTooLarge { .. })
+            ));
+        }
+        assert_eq!(
+            bandlimited_resample(&[0.0; 3], 1, 16_000).unwrap().len(),
+            48_000
+        );
+    }
 
     #[test]
     fn bandlimited_resample_matches_torchaudio_golden_vector() {

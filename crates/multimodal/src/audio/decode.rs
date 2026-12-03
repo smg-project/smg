@@ -317,7 +317,7 @@ fn ensure_decoded_sample_limit(
     ensure_decoded_byte_limit(decoded_bytes, max_decoded_bytes)
 }
 
-fn ensure_decoded_byte_limit(
+pub(super) fn ensure_decoded_byte_limit(
     decoded_bytes: usize,
     max_decoded_bytes: usize,
 ) -> Result<(), TransformError> {
@@ -488,7 +488,7 @@ fn audio_process_timeout() -> Duration {
     })
 }
 
-fn audio_max_decoded_bytes() -> usize {
+pub(super) fn audio_max_decoded_bytes() -> usize {
     *AUDIO_MAX_DECODED_BYTES.get_or_init(|| {
         std::env::var("SMG_AUDIO_MAX_DECODED_BYTES")
             .ok()
