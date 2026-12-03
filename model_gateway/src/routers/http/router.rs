@@ -1119,7 +1119,8 @@ impl Router {
                     PlacementFailure::NoCandidates => error::model_not_found(model_id),
                     PlacementFailure::AllOverloaded(refusal)
                     | PlacementFailure::NoPlanBound(refusal)
-                    | PlacementFailure::DecisionFailed(refusal) => refusal,
+                    | PlacementFailure::DecisionFailed(refusal)
+                    | PlacementFailure::Refused(refusal) => refusal,
                     // The client's words stay, and the line names the
                     // engine's word.
                     PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
@@ -1921,7 +1922,8 @@ impl Router {
         ) {
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
-            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            | PlacementFailure::DecisionFailed(refusal)
+            | PlacementFailure::Refused(refusal) => refusal,
             // The client's words stay, and the line names the engine's word.
             PlacementFailure::ShedUnder(name) => placement::no_available_workers_because(
                 unavailable(),

@@ -126,7 +126,7 @@ Here each tenant may send 600 requests and two million tokens a minute. All tena
 
 **The SMG gateway answers 429** with `Retry-After`, under a code of its own: `policy_rate_limit_exceeded`. A zero hint sends no `Retry-After`. The gateway's own limiter answers 429 under `tenant_rate_limit_exceeded`, so a client can tell the two apart.
 
-On main a route reads no shed's reason but `PolicyDeclined`, and no retry hint. So this answer is new in the gateway, and it is a decision.
+That answer is built, ahead of the shed that it answers: no engine sheds under the name until build piece 7. A route reads a limit's refusal and its hint through one typed read of the crate, `Unplaced::refusal`, where a zero hint reads as no retry. The gateway's own retries leave the answer alone: they try a worker's 429 again, and this one is the spec's word. Every other shed is answered as before.
 
 ## Beside the gateway's own limiter
 
@@ -235,7 +235,7 @@ Each piece lands alone, and an item that is built says so. The first four are wh
 
 1. **The gateway states the tenant under a limit.** Built, but for the limit's own ask: main states it where a spec reads one, for a realtime session's set-up and a token count as well. A limit by tenant asks it too, from piece 6 on.
 2. **The gateway states each prompt's own size** under a limit of tokens. Built: on HTTP a batch's whole size, ids by their count, and the body's where a header states ids, and on gRPC the exact count. Nothing reads it before piece 6.
-3. **The gateway answers a limit's refusal.** Its routes read a shed's name and its retry hint, and send the 429. That read is one with the admission step's: a limit adds a name to it.
+3. **The gateway answers a limit's refusal.** Built: its routes read the refusal and its retry hint through one typed read of the crate, and send the 429. That read is one with the admission step's: the hold adds its names to it.
 4. **The routes report use.** A lease's end states its tokens in and out. On main the end of a gRPC generation states them. The HTTP roads, embeddings and classify, and a generation that its reader's own stop ended still state none.
 5. **The list's shape.** Built: the fields, their checks and the schema, with the admission page's rows turned. An admission that is on and states a limit is still refused.
 6. **The counter, log-only**, in a host's own process: both keys and the series. From this piece on, a limit by tenant asks a host for each request's tenant. The piece states the built counter's bytes and its table's. `enforce` is still refused.

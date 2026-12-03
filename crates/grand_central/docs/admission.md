@@ -584,7 +584,7 @@ Each piece lands alone. The crate comes first, log-only before enforce, and the 
 2. **The lines, log-only.** A host that links the library keeps an admission's lines and counts what it would hold. An SMG gateway and the standalone service refuse one that is on until the next piece. Piece 4 brings `enforce`. The bench shows what a spec with no admission pays.
 3. **The gateway reads.** It states the band, shows the series and makes the start's refusals. An operator can now set lines on live traffic.
 4. **Enforce in a host's own process.** Tickets, the order, turns, the longest wait, the cap and the close, with the calls above.
-5. **The gateway holds.** Its routes keep a request on a ticket, answer a refusal and close the step at shutdown. Two roads are new there: a route reads a shed's reason, where today it reads `PolicyDeclined` alone, and its retry hint.
+5. **The gateway holds.** Its routes keep a request on a ticket, answer a refusal and close the step at shutdown. The crate's typed read of a refusal and its retry hint stands on main, built for [a limit's refusal](rate-limit.md#the-answer): the hold adds its names to it.
 6. **Under a controller.** The two wire words and the protocol number, the controller's order, and the gateway's ask again.
 7. **A cluster proof.** A batch flood beside interactive traffic on a prefill-decode fleet, with the hold and without. Then several gateways, with a controller and without.
 8. **The scheduler's words.** In the crate, behind enforce: `bands` with a band's queue, its reserve and its ageing, then the section `tenants`. Each lands with its checks, the schema and its bench cells.

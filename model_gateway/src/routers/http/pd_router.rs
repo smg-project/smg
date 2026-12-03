@@ -335,6 +335,9 @@ enum PdSelectionFailure {
     /// Grand Central refused the pair's decision: the placement's
     /// ready-made 500.
     DecisionFailed(Response),
+    /// A limit of the policy spec in force refused the pair: the
+    /// placement's ready-made 429.
+    Refused(Response),
     /// The pre-existing string: no workers configured, all unhealthy or
     /// circuit-broken, or the policy declined.
     Unavailable(String),
@@ -693,6 +696,8 @@ impl PDRouter {
             PdSelectionFailure::NoPlanBound(refusal) => refusal,
             // The engine's own line says why it refused the decision.
             PdSelectionFailure::DecisionFailed(refusal) => refusal,
+            // A limit of the policy spec in force refused the pair.
+            PdSelectionFailure::Refused(refusal) => refusal,
             PdSelectionFailure::Incompatible(error) => {
                 error!("Failed to select PD pair error={}", error);
                 error::service_unavailable("no_compatible_pd_pair", error)
@@ -3236,6 +3241,7 @@ impl PDRouter {
             PlacementFailure::DecisionFailed(refusal) => {
                 PdSelectionFailure::DecisionFailed(refusal)
             }
+            PlacementFailure::Refused(refusal) => PdSelectionFailure::Refused(refusal),
             PlacementFailure::NoCandidates => PdSelectionFailure::Unavailable(format!(
                 "No {role} workers available. Please check if {role} servers are configured and healthy."
             )),
@@ -3891,7 +3897,8 @@ impl RouterTrait for PDRouter {
             Err(failure) => match Self::pair_failure(*failure) {
                 PdSelectionFailure::Shed(refusal)
                 | PdSelectionFailure::NoPlanBound(refusal)
-                | PdSelectionFailure::DecisionFailed(refusal) => {
+                | PdSelectionFailure::DecisionFailed(refusal)
+                | PdSelectionFailure::Refused(refusal) => {
                     return refusal;
                 }
                 PdSelectionFailure::Incompatible(e) => {
@@ -4116,7 +4123,8 @@ impl RouterTrait for PDRouter {
                     return match judged {
                         Some(
                             PlacementFailure::NoPlanBound(refusal)
-                            | PlacementFailure::DecisionFailed(refusal),
+                            | PlacementFailure::DecisionFailed(refusal)
+                            | PlacementFailure::Refused(refusal),
                         ) => self.report_refusal(
                             "PDRouter::route_messages_count_tokens",
                             model_id,
@@ -5690,7 +5698,9 @@ mod tests {
             }
             PdSelectionFailure::Shed(_) => panic!("an empty fleet is not an overload shed"),
             PdSelectionFailure::NoPlanBound(_) => panic!("a classic gateway runs no policy spec"),
-            PdSelectionFailure::DecisionFailed(_) | PdSelectionFailure::ShedUnder(..) => {
+            PdSelectionFailure::DecisionFailed(_)
+            | PdSelectionFailure::Refused(_)
+            | PdSelectionFailure::ShedUnder(..) => {
                 panic!("a classic gateway has no engine to refuse or to shed")
             }
             PdSelectionFailure::Incompatible(_) => {
