@@ -1817,6 +1817,69 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
     }
 }
 
+/// The selection series render the same through the kept handles a
+/// process with an installed recorder uses as through handles built for
+/// each record: the first-token family by class and model, the decisions
+/// by class, and the branch and match-ratio series by selection policy.
+#[test]
+fn the_selection_series_render_the_same_through_kept_handles() {
+    let deepest = PickClass {
+        selection: "cache-aware-default",
+        outcome: "deepest_holder",
+    };
+    let miss = PickClass {
+        selection: "cache-aware-default",
+        outcome: "miss",
+    };
+    let records = || {
+        for (model_id, class, ttft_ms) in
+            [("m1", deepest, 40), ("m1", deepest, 60), ("m2", miss, 90)]
+        {
+            Metrics::record_streaming_metrics(StreamingMetricsParams {
+                router_type: metrics_labels::ROUTER_GRPC,
+                backend_type: metrics_labels::BACKEND_REGULAR,
+                model_id,
+                endpoint: metrics_labels::ENDPOINT_CHAT,
+                ttft: Some(Duration::from_millis(ttft_ms)),
+                dispatch_wait: None,
+                dispatch_wait_after_body: None,
+                generation_duration: Duration::from_millis(100),
+                input_tokens: None,
+                cached_tokens: None,
+                output_tokens: 1,
+                selection: Some(class),
+            });
+        }
+        Metrics::record_selection_decision(deepest);
+        Metrics::record_selection_decision(deepest);
+        Metrics::record_selection_decision(miss);
+        Metrics::record_worker_cache_aware_policy_branch("cache-aware-default", "event_hit");
+        Metrics::record_cache_aware_match_ratio("cache-aware-default", 1.0);
+        Metrics::record_cache_aware_match_ratio("engine", 0.5);
+    };
+    let built = render_with_recorder(records);
+    let kept = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        records();
+        handles::reset();
+    });
+    assert_eq!(sorted_series(&kept), sorted_series(&built));
+    for expected in [
+        "smg_selection_time_to_first_token_seconds_count{model=\"m1\",selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 2",
+        "smg_selection_time_to_first_token_seconds_count{model=\"m2\",selection=\"cache-aware-default\",outcome=\"miss\"} 1",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 2",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"event_hit\"} 1",
+        "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 1",
+        "smg_cache_aware_match_ratio_count{selection=\"engine\"} 1",
+    ] {
+        assert!(
+            kept.lines().any(|line| line == expected),
+            "missing {expected} in:\n{kept}"
+        );
+    }
+}
+
 /// The upkeep forgets a retired address once nothing holds the removed
 /// worker: the set is bounded by the removed workers still referenced, not
 /// by the process's history of removals.

@@ -97,7 +97,10 @@ pub(crate) fn kept<R>(pick: impl FnOnce() -> R) -> R {
     picked
 }
 
-/// The class of the request's latest pick where it chose `worker`.
+/// The class of the request's latest pick where it chose `worker`. The class
+/// is the attempt's, not one admission pass's: a later pass that lands on
+/// the same worker without a cache-aware decision (a relaxed pair) reads the
+/// class of the pick an earlier pass of the attempt made for it.
 pub(crate) fn class_for(worker: &dyn Worker) -> Option<PickClass> {
     LATEST
         .try_with(|latest| {
