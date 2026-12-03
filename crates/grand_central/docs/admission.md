@@ -126,10 +126,11 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
 
 - **Under `epd`.**
   A line names `prefill` or `decode` and reads that pool, as a pair's line does.
-  No line reads the encoders' pool yet, and no admission holds a request there: the validator refuses both.
+  A line may name `encode` too, and reads the encoders' pool.
+  No admission holds a request there yet: the validator refuses `enforce` beside a line.
 
 - **An encode request.**
-  It is judged as its pair is: once, at its call's first decision, over those two pools, with an item or with none.
+  It is judged as its pair is: once, at its call's first decision, with an item or with none.
   Its part is its prefill's send.
   No tally takes an encoder's send, so an item adds nothing.
 
@@ -137,6 +138,23 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   The engine declines it under `binding`.
   Its binding's admission is asked first: limits charge it, `log-only` lines count it, and no hold takes it.
   A limit under `enforce` with no room sheds it under `admission-limit` instead.
+
+- **The encoders' line.**
+  A line of the `encode` side reads what the encoders report, and only gates.
+  Its sum names no `sent.` term, and no request books a part on it.
+  Every request of the held bands reads it, with an item or with none.
+
+- **Who staffs it.**
+  It counts the encoders that a request's host lends with its pair's lists.
+  Until a request lends them it counts no worker, and stands crossed.
+  An SMG gateway and the standalone service lend them only with a request that states an item.
+
+- **Behind each new list of the encoders it stands crossed again**, until the next such request.
+  Every request of the held bands counts `would-hold` through those stretches.
+
+- **A model with no encoder keeps it crossed.**
+  A request with no item then counts `would-hold`: it needs no encoder, so no decision sheds it.
+  One with an item passes, and its decision finds it no encoder.
 
 - **The sums.**
   A line's *use* is `used` summed over the pool's workers.
@@ -298,7 +316,7 @@ It also refuses these:
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission under `enforce` on an `epd` binding. |
-| `admissions.NAME.lines[N].pool` | `encode`, in an admission that is on: no line reads the encoders' pool. |
+| `admissions.NAME.lines[N].used` | A `sent.` term in a line of the `encode` side, in an admission that is on: no tally takes an encoder's send. |
 | `bindings[N].admission`, the later binding's | A word of the three below that two bindings state apart. |
 
 **One name is one hold, and its bindings agree.**
@@ -1272,4 +1290,4 @@ Pieces 8 to 10 are proposed with their sections.
   They are the gateway's.
 
 - `Engine::decide`, the call of a host that writes its own rows: it issues no ticket.
-  And under the `epd` plan, a hold and a line that reads the encoders' pool.
+  And a hold under the `epd` plan.

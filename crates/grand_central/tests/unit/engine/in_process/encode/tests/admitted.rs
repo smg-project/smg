@@ -2,9 +2,11 @@
 //! the entries of its decision. Each entry asks the admission once a first
 //! decision. A request that its decision declines ahead of its pass is
 //! asked nothing, and one the lists leave to its pair is asked by its pair
-//! alone. A request under a pair's binding is asked ahead of its decline.
+//! alone, with its encoders' list asked its word at this entry. A request
+//! under a pair's binding is asked ahead of its decline. One with no item
+//! is judged over its pair's two lists, its encoders' list asked its word.
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::*;
 use crate::{
@@ -30,10 +32,35 @@ fn admitting_at(requests: u32, capacity: u32, share: f64) -> Host {
 
 /// [`admitting_at`] under `document`, whose first binding names the
 /// admission.
-fn admitting_under(mut document: PolicySpec, requests: u32, capacity: u32, share: f64) -> Host {
+fn admitting_under(document: PolicySpec, requests: u32, capacity: u32, share: f64) -> Host {
+    let sends = json!({ "sent.requests": 1 });
+    let prefills = json!({ "pool": "prefill", "used": sends, "capacity": capacity });
+    admitting_over(document, json!([prefills]), (requests, share), 2)
+}
+
+/// A host of `encoders` encoders whose admission has two lines: one of its
+/// prefills that no case fills, and one of four queued at its encoders.
+fn admitting_by_its_encoders(encoders: usize) -> Host {
+    let mut document = stock();
+    document.view.max_report_age_ms = Some(15_000);
+    let lines = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 100 },
+        { "pool": "encode", "used": { "load.queued": 1 }, "capacity": 4 },
+    ]);
+    admitting_over(document, lines, (100, 1.0), encoders)
+}
+
+/// [`admitting_under`] with `lines` as the admission's own, over a host of
+/// `encoders` encoders.
+fn admitting_over(
+    mut document: PolicySpec,
+    lines: Value,
+    (requests, share): (u32, f64),
+    encoders: usize,
+) -> Host {
     let written = json!({
         "enabled": true,
-        "lines": [{ "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": capacity }],
+        "lines": lines,
         "limits": [{ "by": "admission", "requests_per_minute": requests, "mode": "enforce" }],
         "queue_timeout_ms": 1000,
         "queue_size": 8,
@@ -47,7 +74,7 @@ fn admitting_under(mut document: PolicySpec, requests: u32, capacity: u32, share
     document.bindings[0].admission = Some(BindingAdmission::Named("batch".to_owned()));
     let catalog = StageRegistry::builtin().stating_priorities();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
-    Host::under(applied.expect("the document validates"), 2, 2, 2)
+    Host::under(applied.expect("the document validates"), 2, 2, encoders)
 }
 
 /// [`Asks`] in the band -100, which the cases' admission holds.
@@ -368,4 +395,95 @@ fn a_request_the_lists_leave_to_its_pair_is_asked_by_its_pair_alone() {
     let (decision, _, _) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(declined_under(&decision), Some("places"), "{decision:?}");
     assert_eq!(charged(&host.engine), (1, 0), "charged once");
+}
+
+/// A request with an item that the encode lists leave to its pair has its
+/// encoders' list asked its word at the encode lists' entry: its pair's
+/// own decision asks the pair's two lists alone. So a line of the
+/// encoders counts that list's workers from such a request on, each by
+/// its report of the snapshot the request reads.
+#[test]
+fn a_request_left_to_its_pair_has_its_encoders_list_asked() {
+    let mut host = admitting_by_its_encoders(2);
+    host.own = [vec![1], Vec::new()];
+    host.loads = Some(reports(0));
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let mut placed = EncodePlaced::new();
+    let (decision, _, _) = host.decide(said, &keys, None, &mut placed);
+    assert_eq!(declined_under(&decision), Some("places"), "{decision:?}");
+    let mut counted = Vec::new();
+    host.engine
+        .admission_lines(|line| counted.push(line.workers));
+    assert_eq!(counted, [2, 2], "each line counts its list's two workers");
+}
+
+/// A request with no item needs no encoder: their pool is off its road
+/// at each entry of an encode request, as it is by the placing call. A
+/// model with no encoder keeps its encoders' line crossed, so such a
+/// request counts `would-hold` at each entry, and is decided as its pair
+/// all the same. A request with an item has that pool on its road: it
+/// passes its admission, and its decision finds it no encoder.
+#[test]
+fn a_request_with_no_item_passes_by_no_empty_pool_of_the_encoders() {
+    let host = admitting_by_its_encoders(0);
+    let said = (&[][..], &[1, 1][..]);
+    let keys = [Identity::plain("item")];
+    let (bare, item) = (
+        EncodeItems::default(),
+        EncodeItems {
+            keys: &keys,
+            ..EncodeItems::default()
+        },
+    );
+    let mut placed = EncodePlaced::new();
+    let (entry, now) = (&host.engine, Instant::now());
+    let asks = Banded(host.asks(said));
+    let own = |items, placed: &mut EncodePlaced| {
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts {
+                model: "model-a",
+                phase: Phase::Prefill,
+                priority: -100,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        };
+        let lists = host.lists(said);
+        lists.decide(entry, None, now, &mut request, items, placed)
+    };
+
+    let decided = own(bare, &mut placed);
+    assert!(decided.pick().is_some(), "decided as its pair: {decided:?}");
+    assert_eq!(judged(entry), (0, 1), "the lists' own decision");
+    let unleased = entry.decide_encode_without_lease(&asks, bare, &mut placed, now);
+    assert!(unleased.expect("a decision").pick().is_some());
+    assert_eq!(judged(entry), (0, 2), "a deciding thread's entry");
+    let leased = entry.decide_encode_at(&asks, bare, &mut placed, || now);
+    let (leased, _) = leased.expect("a decision");
+    assert!(leased.lease.is_some(), "no lease: {:?}", leased.decision);
+    assert_eq!(judged(entry), (0, 3), "the entry that issues a lease");
+
+    let shed = own(item, &mut placed);
+    assert!(shed.pick().is_none(), "no encoder for its item: {shed:?}");
+    assert_eq!(judged(entry), (1, 3), "an item's road holds that pool");
+}
+
+/// A request with no item has its encoders' list asked its word at an
+/// entry of its own all the same: a line of the encoders gates every
+/// request of its admission. So that line counts the list's workers from
+/// such a request on, each by its report of the snapshot the request reads.
+#[test]
+fn a_request_with_no_item_has_its_encoders_list_asked() {
+    let mut host = admitting_by_its_encoders(2);
+    host.loads = Some(reports(0));
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let mut placed = EncodePlaced::new();
+    let (decision, _, _) = host.decide(said, &[], None, &mut placed);
+    assert!(decision.pick().is_some(), "as its pair: {decision:?}");
+    let mut counted = Vec::new();
+    host.engine
+        .admission_lines(|line| counted.push(line.workers));
+    assert_eq!(counted, [2, 2], "each line counts its list's two workers");
 }

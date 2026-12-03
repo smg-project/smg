@@ -335,6 +335,14 @@ pub(in crate::engine) struct InForce {
     /// admission on runs no instruction of a limit, and one whose
     /// admissions state none runs this test alone.
     pub(super) charges: bool,
+    /// Whether a line of an admission of the document that is on reads
+    /// the encoders' pool, read once, here: a request that lends three
+    /// lists then has the third asked its word
+    /// ([`super::admitted::encoders_asked`]). A decision reads it behind
+    /// its test of [`Self::admits`]. A document whose admissions write no
+    /// such line asks no encoders' list: its encode requests are judged
+    /// over their pair's two lists, and pay this test alone.
+    pub(super) lines_encoders: bool,
     /// Whether the first ask of the engine's own call may be answered the
     /// rows a rank left in front, however few ([`super::single::decide`]):
     /// a profile of the document decides by rank and may put rows in
@@ -561,6 +569,7 @@ impl InForce {
         let on = engine.admitted();
         let admits = on.is_some();
         let charges = on.is_some_and(|on| on.has_limits());
+        let lines_encoders = on.is_some_and(|on| on.reads_encoders());
         let holds_labels = engine.holds_labels();
         let fronts_first_asks = engine.fronts_by_rank()
             && !any_shadow
@@ -650,6 +659,7 @@ impl InForce {
             any_second,
             admits,
             charges,
+            lines_encoders,
             fronts_first_asks,
             samples,
             kept: Mutex::default(),

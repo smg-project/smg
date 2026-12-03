@@ -457,8 +457,10 @@ pub(crate) struct PoolMembers {
     /// The model of the list's first request under a document that turns
     /// an admission on, and that model's pressure lines where a binding of
     /// it names one ([`Self::lines`]): a word for each pool of a plan the
-    /// list may stand in, since one list may be both of a pair's.
-    lines: [OnceLock<(Box<str>, admitted::LinesWord)>; 2],
+    /// list may stand in, since one list may be both of a pair's. The
+    /// third is the word of a list that stands as the encoders of the plan
+    /// `epd`.
+    lines: [OnceLock<(Box<str>, admitted::LinesWord)>; super::framework::admission::POOLS],
 }
 
 /// A word every pick over a pool writes, on cache lines of its own: what
@@ -1906,8 +1908,8 @@ impl Loaded<'_, '_> {
     /// two lists the host lends. It is asked under a document one of
     /// whose admissions keeps a booking, and answers for a band one of
     /// them may hold. Every other request goes on, and so does one that
-    /// hands an encode request's three lists: no line reads that plan's
-    /// pools.
+    /// hands an encode request's three lists: no admission holds a
+    /// request under that plan.
     ///
     /// Out of line and cold: a pair under a document that keeps no
     /// booking pays one test of the document's byte for it.

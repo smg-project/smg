@@ -24,16 +24,20 @@
 //! admission costs the requests of its binding. A cell whose host adds no
 //! stage takes the switch. An encode request's cell takes `held`,
 //! `unheld` and the two words of `shared`, with a line for its prefills
-//! and one for its decodes. Under `shared` its request's booking ends at
-//! its step. It takes no word of `enforced`: no admission holds a request
-//! under the plan `epd`.
+//! and one for its decodes. Its admission keeps a third line, for its
+//! encoders: that line reads the requests that wait at each encoder, as
+//! the reports state them, against a capacity no run reaches. Under
+//! `shared` its request's booking ends at its step. It takes no word of
+//! `enforced`: no admission holds a request under the plan `epd`.
 //!
 //! `--admission elsewhere`: the admission is `unheld`'s, and a copy of the
 //! cell's binding under another model's name states it, ahead of the
 //! cell's own binding, which names none. No request of the run is that
 //! model's. The count beside the same run without the switch is what a
 //! document that turns an admission on costs a request whose binding names
-//! none. An encode request's cell alone takes the word.
+//! none. An encode request's cell alone takes the word. Its admission
+//! writes no third line: the document then writes no line of the encoders,
+//! and the cell counts what such a document pays.
 //!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
 //! admission holds band 0 under `enforce` by one line that a single
@@ -217,9 +221,13 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     }
     let binding = &document.bindings[run.other_models];
     let mut written = vec![r#""enabled":true"#.to_owned()];
+    // Whether a line reads the encoders' reports: under the plan `epd`.
+    let mut gated = false;
     if let Some(held) = run.admission {
         // One line a side of the plan: a single request's one pool, or a
-        // pair's two.
+        // pair's two. A binding of the plan `epd` adds one for its
+        // encoders, which reads what they report: no count takes an
+        // encoder's send.
         let pools: &[&str] = if binding.profiles.is_empty() {
             &[""]
         } else {
@@ -235,7 +243,13 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         let line = |pool: &&str| {
             format!(r#"{{{pool}"used":{{"sent.requests":1}},"capacity":{capacity}}}"#)
         };
-        let lines: Vec<_> = pools.iter().map(line).collect();
+        let mut lines: Vec<_> = pools.iter().map(line).collect();
+        // Under `elsewhere` no request of the run is the admission's: its
+        // document writes no line of the encoders, as before one was taken.
+        gated = binding.profiles.contains_key("encode") && !run.elsewhere;
+        if gated {
+            lines.push(r#"{"pool":"encode","used":{"load.queued":1},"capacity":1e9}"#.to_owned());
+        }
         if run.enforced {
             written.push(r#""mode":"enforce""#.to_owned());
         }
@@ -283,6 +297,12 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
         document.bindings[run.other_models].admission = named;
     }
     document.admissions.insert("batch".to_owned(), admission);
+    if gated {
+        // A line that reads a report needs the view's age limit: the
+        // longest the view takes where the cell states none, a millisecond
+        // under an hour, which no run reaches.
+        document.view.max_report_age_ms.get_or_insert(3_599_999);
+    }
 }
 
 /// `document` as the run's host applies it: by the cell's own validator,
