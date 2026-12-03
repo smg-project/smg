@@ -224,11 +224,11 @@ fn a_streamed_request_without_fan_out_allocates_this_much_per_token() {
 const IDLE_SECONDS: u64 = 2;
 
 /// What an idle subscription to the load records alone allocates per second
-/// at one and at two ranks: the servicer's tick (ten a second) builds every
-/// rank's record for the change check, and a heartbeat a second per rank
-/// goes out. The per-rank build is the relay's own read of the servicer's
-/// figures, on the servicer's thread; the client's receipt of the heartbeats
-/// is counted with it.
+/// at one and at two ranks: with nothing written, the servicer reads every
+/// rank's record at its heartbeats alone (a second, then five), and the
+/// heartbeat goes out. The per-rank build is the relay's own read of the
+/// servicer's figures, on the servicer's thread; the client's receipt of the
+/// heartbeats is counted with it.
 #[test]
 fn an_idle_loads_only_subscription_allocates_this_much_per_second() {
     let _one_at_a_time = ONE_PIN_AT_A_TIME
@@ -263,14 +263,15 @@ fn an_idle_loads_only_subscription_allocates_this_much_per_second() {
     }
     assert!(
         per_second.iter().all(|&rate| rate <= 1.0),
-        "allocation calls per second: {per_second:?} (0 with the record read once per tick; 57 and \
-         114 at one and two ranks with the whole answer built per rank per tick)"
+        "allocation calls per second: {per_second:?} (0 with the record read at the heartbeats \
+         alone, and with it read once per 100 ms tick before; 57 and 114 at one and two ranks \
+         with the whole answer built per rank per tick)"
     );
 }
 
 /// The allocation calls an idle loads-only subscription makes over `stream`
 /// during [`IDLE_SECONDS`], once the records before the window (one per
-/// rank) are taken: every thread's calls, the servicer's tick and heartbeats
+/// rank) are taken: every thread's calls, the servicer's reads and heartbeats
 /// and the client's receipt of them.
 async fn idle_calls_per_second(
     stream: &mut Streaming<common_proto::KvEventBatch>,
