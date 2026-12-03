@@ -2043,10 +2043,11 @@ mod tests {
     }
 
     /// Where the reading of a key written again meets the call's end or a close out of its place.
-    /// The stop and the cut find the second value open and drop it, as the invoke's close does;
-    /// a nesting past the bound inside it, and a close that leaves it with an inner close left
-    /// out, refuse the rest of the call as they do without the repeat, so the arguments get no
-    /// close and the members after them are not silently lost.
+    /// Each reads as the same bytes do without the repeat: the end refuses a value held for its
+    /// close that it finds open, the repeated one or one inside it, and the cut cuts; a nesting
+    /// past the bound inside it, and a close that leaves it with an inner close left out, refuse
+    /// the rest of the call. The arguments then get no close, so the members after them are not
+    /// silently lost.
     #[test]
     fn the_end_or_a_close_left_out_inside_a_key_written_again() {
         let sep = SEPARATOR;
@@ -2060,10 +2061,10 @@ mod tests {
                 format!("{head}{}", separated("<city>A</city><city>B")),
                 EngineFinish::Stop,
                 CallEnd::Stop,
-                r#"{"city": "A"}"#,
+                r#"{"city": "A""#,
                 vec![
                     ("", MalformedReason::KeyWrittenTwice),
-                    ("", MalformedReason::OpenAtTheStop),
+                    ("", MalformedReason::TagCutShort),
                 ],
             ),
             (
@@ -2115,6 +2116,18 @@ mod tests {
                 EngineFinish::Stop,
                 CallEnd::Closed,
                 r#"{"loc": {"lat": 1}"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            // The repeated value itself held for its close, its close left out: the tags after
+            // it are its text, and the end refuses it, as without the repeat.
+            (
+                closed("<days>3</days><days>4<units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"days": 3"#,
                 vec![
                     ("", MalformedReason::KeyWrittenTwice),
                     ("", MalformedReason::TagCutShort),
