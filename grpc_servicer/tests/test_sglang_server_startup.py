@@ -833,22 +833,26 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
 
 
 @pytest.mark.parametrize(
-    ("hook", "sidecar_port", "excluded"),
+    ("hook", "sidecar_port", "mode", "excluded"),
     [
-        (True, None, {50052}),
-        (True, 29300, {29300}),
-        (False, None, set()),
+        (True, None, "null", {50052}),
+        (True, 29300, "null", {29300}),
+        (False, None, "null", set()),
+        (False, None, "prefill", {20000}),
+        (True, None, "prefill", {20000, 50052}),
     ],
-    ids=["default-port", "named-port", "no-hook"],
+    ids=["default-port", "named-port", "no-hook", "prefill-bootstrap", "bootstrap-and-sidecar"],
 )
 def test_the_python_path_draws_the_publishers_clear_of_sglangs_http_sidecar(
-    monkeypatch, server_mod, hook, sidecar_port, excluded
+    monkeypatch, server_mod, hook, sidecar_port, mode, excluded
 ):
     """SGLang's embedding process binds its HTTP sidecar from
     `on_request_manager_ready`, after the schedulers started and so after the
     publishers' ports were drawn, at --smg-http-sidecar-port or else the gRPC
-    port + 1: the draw is told to keep clear of it. Without the hook nothing
-    binds there, and nothing extra is excluded."""
+    port + 1, and a prefill side starts its bootstrap server after the draw:
+    the draw is told to keep clear of both. Without the hook nothing binds at
+    the sidecar's port, and without the prefill role nothing at the
+    bootstrap port."""
     from smg_grpc_servicer import rust_lifecycle
 
     asked: list = []
@@ -860,6 +864,8 @@ def test_the_python_path_draws_the_publishers_clear_of_sglangs_http_sidecar(
     monkeypatch.setattr(server_mod, "default_kv_events_config", recorded)
     server_args = _serving_server(monkeypatch, server_mod, [], scheduler_exited=False)
     server_args.smg_http_sidecar_port = sidecar_port
+    server_args.disaggregation_mode = mode
+    server_args.disaggregation_bootstrap_port = 20000
     callback = AsyncMock() if hook else None
     with pytest.raises(SystemExit):
         asyncio.run(

@@ -1925,7 +1925,13 @@ class RustLauncher:
             int(metrics_bind_address.rpartition(":")[2]) if metrics_bind_address else None,
             *self.listener_ports(args),
         )
-        if self.kv_events_default(args, exclude=listener_ports) is not None:
+        # A handshake port given by its knob is bound by the server before
+        # the engine starts, so the publishers keep clear of it too (a drawn
+        # one keeps clear of them below).
+        if (
+            self.kv_events_default(args, exclude=(*listener_ports, knobs.handshake_port))
+            is not None
+        ):
             announce_kv_events_default(self.engine, self.kv_events_env)
         facts = self.facts(args)
         engine_count = facts["data_parallel_size"]

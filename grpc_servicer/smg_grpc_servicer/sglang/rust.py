@@ -536,6 +536,22 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
         )
 
 
+def bootstrap_ports(server_args: Any) -> tuple[int, ...]:
+    """The bootstrap servers' ports a launch binds beside the schedulers,
+    after the KV event publishers' ports are drawn: a prefill side's KV
+    bootstrap server (``--disaggregation-bootstrap-port``) and a language-side
+    worker's encoder bootstrap server (``--encoder-bootstrap-port``, SGLang's
+    default 8997 when unset)."""
+    ports: list[int] = []
+    if EngineConfigView(server_args).server_args.disaggregation_mode == "prefill":
+        port = getattr(server_args, "disaggregation_bootstrap_port", None)
+        if isinstance(port, int):
+            ports.append(port)
+    if getattr(server_args, "language_only", False):
+        ports.append(int(getattr(server_args, "encoder_bootstrap_port", 8997) or 8997))
+    return tuple(ports)
+
+
 def start_bootstrap_server(server_args: Any) -> Any | None:
     """The prefill side's KV bootstrap server, started where the Python
     servicer starts it (``serve_grpc``, before the schedulers): SGLang's
@@ -592,9 +608,11 @@ class SglangLauncher(RustLauncher):
         return default_kv_events_config(args, exclude=exclude)
 
     def listener_ports(self, args: Any) -> tuple[int, ...]:
-        # The scheduler metrics endpoint (``launch``, under --enable-metrics)
-        # binds the sidecar's port once the ranks started.
-        return (sidecar_port(args),) if getattr(args, "enable_metrics", False) else ()
+        # The bootstrap servers ``launch`` starts, and the scheduler metrics
+        # endpoint it serves once the ranks started (under --enable-metrics)
+        # at the sidecar's port.
+        metrics = (sidecar_port(args),) if getattr(args, "enable_metrics", False) else ()
+        return (*bootstrap_ports(args), *metrics)
 
     def facts(self, args: Any) -> dict[str, Any]:
         """Share the resolved model config between model facts and the wire dtype label."""

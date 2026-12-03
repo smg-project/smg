@@ -1566,11 +1566,38 @@ def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkey
         ({"enable_metrics": True, "smg_http_sidecar_port": 29300}, (29300,)),
         ({"enable_metrics": False}, ()),
         ({}, ()),
+        (
+            {"disaggregation_mode": "prefill", "disaggregation_bootstrap_port": 20000},
+            (20000,),
+        ),
+        ({"disaggregation_mode": "decode", "disaggregation_bootstrap_port": 20000}, ()),
+        ({"language_only": True, "encoder_bootstrap_port": 20001}, (20001,)),
+        ({"language_only": True}, (8997,)),
+        (
+            {
+                "enable_metrics": True,
+                "disaggregation_mode": "prefill",
+                "disaggregation_bootstrap_port": 20000,
+            },
+            (20000, 30012),
+        ),
     ],
-    ids=["default-port", "named-port", "metrics-off", "no-flag"],
+    ids=[
+        "default-port",
+        "named-port",
+        "metrics-off",
+        "no-flag",
+        "prefill-bootstrap",
+        "decode-no-bootstrap",
+        "encoder-bootstrap",
+        "encoder-bootstrap-default",
+        "bootstrap-and-metrics",
+    ],
 )
 def test_the_launcher_names_the_scheduler_metrics_port_it_binds_beside_the_engine(overrides, ports):
-    """Under --enable-metrics the launcher serves the scheduler's metrics at
-    the sidecar's port once the ranks started (``launch``), after the port
-    draws: ``serve`` keeps them clear of it."""
+    """The launcher binds these beside the engine after the port draws: a
+    prefill side's bootstrap server, a language-side worker's encoder
+    bootstrap server, and under --enable-metrics the scheduler's metrics at
+    the sidecar's port once the ranks started (``launch``). ``serve`` keeps
+    the draws clear of them."""
     assert rust.SglangLauncher().listener_ports(_server_args(**overrides)) == ports

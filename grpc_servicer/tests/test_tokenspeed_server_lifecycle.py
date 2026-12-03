@@ -492,6 +492,29 @@ def test_a_host_with_no_free_publisher_port_is_a_named_exit_on_the_python_path_t
     launched.assert_not_called()
 
 
+@pytest.mark.parametrize(("mode", "excluded"), [("prefill", {20000}), ("decode", set())])
+def test_the_python_path_draws_the_publishers_clear_of_the_bootstrap_port(
+    monkeypatch, server_mod, mode, excluded
+):
+    """A prefill side's engine binds its KV bootstrap server after the
+    publishers' ports were drawn: the draw is told to keep clear of it."""
+    from smg_grpc_servicer import rust_lifecycle
+
+    asked: list = []
+
+    def recorded(server_args, exclude=()):
+        asked.append(set(exclude))
+        raise rust_lifecycle.ServicerConfigError("the draw is where this test stops")
+
+    monkeypatch.setattr(server_mod, "default_kv_events_config", recorded)
+    server_args = _wire(monkeypatch, server_mod, [])
+    server_args.disaggregation_mode = mode
+    server_args.disaggregation_bootstrap_port = 20000
+    with pytest.raises(SystemExit):
+        asyncio.run(server_mod.serve_grpc(server_args))
+    assert asked == [excluded]
+
+
 @pytest.mark.parametrize("warmup", [None, "off"], ids=["warm-up on", "warm-up off"])
 def test_a_remainders_knob_it_cannot_read_is_a_named_exit_on_the_python_path_too(
     monkeypatch, server_mod, caplog, warmup

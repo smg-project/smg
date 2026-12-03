@@ -732,6 +732,18 @@ def prefill_bootstrap_server_is_the_launchers(server_args: Any) -> bool:
     return getattr(getattr(pd_utils, "KVClassType", None), "BOOTSTRAP_SERVER", None) is None
 
 
+def bootstrap_ports(server_args: Any) -> tuple[int, ...]:
+    """The port a prefill side's KV bootstrap server binds
+    (``--disaggregation-bootstrap-port``), whoever starts it (this launcher,
+    the engine's headless launcher, or its frontend under the Python
+    servicer), once the KV event publishers' ports are drawn; none for the
+    other roles."""
+    args = EngineConfigView(server_args).server_args
+    if args.disaggregation_mode != "prefill" or not args.disaggregation_bootstrap_port:
+        return ()
+    return (args.disaggregation_bootstrap_port,)
+
+
 def kv_bootstrap_server(server_args: Any) -> Any | None:
     """Start the engine's KV bootstrap server for a prefill launch and return
     it; ``None`` for any other role, and on an engine whose own headless
@@ -905,6 +917,9 @@ class TokenSpeedLauncher(RustLauncher):
         if self._cached_model_config is None:
             self._cached_model_config = _model_config(args)
         return self._cached_model_config
+
+    def listener_ports(self, args: Any) -> tuple[int, ...]:
+        return bootstrap_ports(args)
 
     def kv_events_default(self, args: Any, exclude: Iterable[int | None] = ()) -> str | None:
         # An encode worker runs the vision tower only, with no KV cache to

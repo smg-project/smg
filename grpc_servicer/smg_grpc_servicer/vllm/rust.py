@@ -270,6 +270,24 @@ def default_kv_events_config(
     )
 
 
+# vLLM's default for ``--data-parallel-rpc-port``.
+DEFAULT_DATA_PARALLEL_RPC_PORT = 29550
+
+
+def engine_handshake_ports(args: argparse.Namespace) -> tuple[int, ...]:
+    """The port vLLM's own frontend binds its engine handshake on over TCP
+    once the KV event publishers' ports are drawn (the Python servicer's
+    launch; the Rust launch dials its own handshake instead): its
+    ``--data-parallel-rpc-port`` under data parallelism, where an engine off
+    this host or an elastic EP group makes the handshake TCP. None without
+    data parallelism, where the handshake is IPC."""
+    data_parallel = int(getattr(args, "data_parallel_size", None) or 1) > 1
+    if not data_parallel and not getattr(args, "enable_elastic_ep", False):
+        return ()
+    port = getattr(args, "data_parallel_rpc_port", None)
+    return (int(port) if port else DEFAULT_DATA_PARALLEL_RPC_PORT,)
+
+
 def _zmq_publisher_config(endpoint: str) -> Any:
     """vLLM's configuration of its ZMQ KV event publisher at ``endpoint``: the
     typed form once ``vllm.config`` is importable, else as the launcher's

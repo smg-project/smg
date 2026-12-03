@@ -386,6 +386,41 @@ def test_serve_draws_the_kv_events_ports_clear_of_the_ports_it_binds(monkeypatch
     assert {30000, 29100, 30001} <= handshake_excluded[0]
 
 
+def test_serve_draws_the_kv_events_ports_clear_of_a_handshake_port_given_by_its_knob(
+    monkeypatch, tmp_path
+):
+    """A handshake port named by its knob is not drawn, and the server binds it
+    before the engine starts: the publishers' draw keeps clear of it."""
+    excluded: list = []
+
+    class FakeServer:
+        def __init__(self, **kwargs):
+            self.address = kwargs["bind_address"]
+            self.metrics_address = kwargs["metrics_bind_address"]
+
+        def stop(self, timeout_secs=5.0):
+            pass
+
+    class _KvLauncher(_Launcher):
+        def kv_events_default(self, args, exclude=()):
+            excluded.append(set(exclude))
+            return None
+
+    monkeypatch.setenv("X_HANDSHAKE_PORT", "20000")
+    monkeypatch.setenv("SMG_ZMQ_SOCKET_DIR", str(tmp_path))
+    _install(monkeypatch, "smg")
+    _install(
+        monkeypatch,
+        "smg.servicer",
+        TestGrpcServer=FakeServer,
+        init_servicer_tracing=lambda level=None: None,
+    )
+    args = SimpleNamespace(host="127.0.0.1", port=50051)
+    with pytest.raises(RuntimeError, match="the launch is where this test stops"):
+        asyncio.run(_KvLauncher().serve(args))
+    assert 20000 in excluded[0]
+
+
 def test_serve_keeps_the_handshake_draw_clear_of_the_kv_events_block(monkeypatch, tmp_path):
     """The publishers bind once the engine starts, after the handshake port
     was bound: on a host whose ephemeral range starts low their block can sit
