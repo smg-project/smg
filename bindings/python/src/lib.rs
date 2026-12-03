@@ -568,6 +568,7 @@ struct Router {
     disable_circuit_breaker: bool,
     disable_health_check: bool,
     disable_load_monitoring: bool,
+    disable_pd_admission: bool,
     disable_retries: bool,
     disable_tokenizer_autoload: bool,
     /// The `discovery` mapping, read by the same rules as
@@ -1466,6 +1467,7 @@ impl Router {
             .load_monitor_interval_secs(self.load_monitor_interval)
             .load_monitor_interval_ms(self.load_monitor_interval_ms)
             .pd_admission_wait_secs(self.pd_admission_wait_secs)
+            .disable_pd_admission(self.disable_pd_admission)
             .max_concurrent_requests(self.max_concurrent_requests)
             .queue_size(self.queue_size)
             .queue_timeout_secs(self.queue_timeout_secs)
@@ -1676,6 +1678,7 @@ impl Router {
         disable_circuit_breaker = false,
         disable_health_check = false,
         disable_load_monitoring = false,
+        disable_pd_admission = false,
         disable_retries = false,
         disable_tokenizer_autoload = false,
         discovery = None,
@@ -1912,6 +1915,7 @@ impl Router {
         disable_circuit_breaker: bool,
         disable_health_check: bool,
         disable_load_monitoring: bool,
+        disable_pd_admission: bool,
         disable_retries: bool,
         disable_tokenizer_autoload: bool,
         discovery: Option<Bound<'_, PyAny>>,
@@ -2204,6 +2208,7 @@ impl Router {
             disable_circuit_breaker,
             disable_health_check,
             disable_load_monitoring,
+            disable_pd_admission,
             disable_retries,
             disable_tokenizer_autoload,
             discovery,

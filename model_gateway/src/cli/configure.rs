@@ -1277,6 +1277,7 @@ impl CliArgs {
             .worker_wedge_secs(self.workers.worker_wedge_secs)
             .worker_stale_secs(self.workers.worker_stale_secs)
             .pd_admission_wait_secs(self.workers.pd_admission_wait_secs)
+            .disable_pd_admission(self.workers.disable_pd_admission)
             .disable_load_monitoring(self.workers.disable_load_monitoring)
             .engine_metrics(self.workers.engine_metrics)
             .multimodal_tensor_transport(self.workers.multimodal_tensor_transport)

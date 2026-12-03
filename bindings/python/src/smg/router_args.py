@@ -422,6 +422,7 @@ class RouterArgs:
     disable_health_check: bool = False
     # Restore the conditional load-monitor poll gate (default: poll always)
     disable_load_monitoring: bool = False
+    disable_pd_admission: bool = False
     disable_retries: bool = False
     # Disable automatic tokenizer loading at startup and worker registration
     disable_tokenizer_autoload: bool = False
@@ -1616,6 +1617,11 @@ class RouterArgs:
                 " for the retries that take a failed transcription to another"
                 " worker; 0 disables both kinds of buffering"
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}disable-pd-admission",
+            action="store_true",
+            help="Let the decode engine admit PD requests without a gateway limit on its running window.",
         )
         routing_group.add_argument(
             f"--{prefix}pd-admission-wait-secs",

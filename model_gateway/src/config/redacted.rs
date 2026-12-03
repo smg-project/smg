@@ -66,6 +66,7 @@ const PLAIN: &[&str] = &[
     "worker_warmup_thin_ratio",
     "worker_warmup_divert_every",
     "pd_admission_wait_secs",
+    "disable_pd_admission",
     "disable_load_monitoring",
     "worker_overload_protection",
     "worker_overload_waiting_requests",

@@ -1209,7 +1209,7 @@ impl AppContextBuilder {
         }
         // PD dispatch waits here, not in the decode engine's queue, when the
         // pair's running window is full.
-        pd_admission::set_pd_admission_wait_secs(config.pd_admission_wait_secs);
+        pd_admission::configure(config.pd_admission_wait_secs, config.disable_pd_admission);
         self.worker_monitor = Some(monitor);
         Ok(self)
     }
