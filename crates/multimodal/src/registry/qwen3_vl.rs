@@ -236,7 +236,11 @@ impl ModelProcessorSpec for Qwen3VLVisionSpec {
             || id.contains("qwen3.6")
             || model_type.is_some_and(|mt| mt == "qwen3_5" || mt == "qwen3_5_moe");
         let is_qwen4_exp = model_type.is_some_and(|mt| mt == "qwen4_exp");
-        is_qwen3_vl || is_qwen3_5 || is_qwen4_exp
+        // An LFM3-VL config holds this family's processor keys for an image
+        // and a video (the patch, merge and temporal sizes, the size edges)
+        // and names its pads by its own token ids.
+        let is_lfm3_vl = model_type.is_some_and(|mt| mt == "lfm3_vl");
+        is_qwen3_vl || is_qwen3_5 || is_qwen4_exp || is_lfm3_vl
     }
 
     fn placeholder_token(&self, metadata: &ModelMetadata) -> RegistryResult<String> {
@@ -825,6 +829,112 @@ mod tests {
             .lookup(&metadata)
             .expect("should match qwen4_exp alias");
         assert_eq!(spec.name(), "qwen3_vl");
+    }
+
+    /// The media tokens of an LFM3-VL checkpoint: the pads carry its own
+    /// names, so only the ids of its config find them.
+    const LFM3_IMAGE_PAD: u32 = 125_030;
+    const LFM3_VIDEO_PAD: u32 = 125_029;
+
+    fn lfm3_vl_tokenizer() -> TestTokenizer {
+        TestTokenizer::new(&[
+            ("<|image|>", LFM3_IMAGE_PAD),
+            ("<|video|>", LFM3_VIDEO_PAD),
+            ("<|vision_start|>", 125_009),
+            ("<|vision_end|>", 125_010),
+        ])
+    }
+
+    fn lfm3_vl_config() -> serde_json::Value {
+        json!({
+            "model_type": "lfm3_vl",
+            "image_token_id": LFM3_IMAGE_PAD,
+            "video_token_id": LFM3_VIDEO_PAD,
+            "vision_start_token_id": 125_009,
+            "vision_end_token_id": 125_010,
+        })
+    }
+
+    #[test]
+    fn lfm3_vl_matches_alias_via_model_type() {
+        use std::collections::HashMap;
+
+        let tokenizer = lfm3_vl_tokenizer();
+        let config = lfm3_vl_config();
+        let registry = ModelRegistry::new();
+        // Neither id names the family: the model type alone decides.
+        for model_id in ["custom-model", "org/some-vl-2b"] {
+            let metadata = ModelMetadata {
+                model_id,
+                tokenizer: &tokenizer,
+                config: &config,
+            };
+            let spec = registry
+                .lookup(&metadata)
+                .expect("should match lfm3_vl alias");
+            assert_eq!(spec.name(), "qwen3_vl", "{model_id}");
+            // Image and video are declared as for the family: video because
+            // the config holds a video token id.
+            assert_eq!(
+                spec.modality_limits(&metadata).unwrap(),
+                HashMap::from([(Modality::Image, usize::MAX), (Modality::Video, usize::MAX)])
+            );
+            assert_eq!(
+                spec.placeholder_token_for(&metadata, Modality::Image)
+                    .unwrap(),
+                "<|image|>"
+            );
+            assert_eq!(
+                spec.placeholder_token_for(&metadata, Modality::Video)
+                    .unwrap(),
+                "<|video|>"
+            );
+        }
+    }
+
+    #[test]
+    fn lfm3_vl_video_splits_temporal_grid() {
+        // The model id names no family: the model type takes the layout of
+        // one stamped marker pair per temporal group.
+        assert_two_groups_at_the_assumed_rate("lfm3_vl", "custom-model");
+    }
+
+    /// The image section of an LFM3-VL processor config: a 200 x 120 picture
+    /// is raised to the smaller size edge (352 x 224, a 22 x 14 grid of
+    /// patches merged two by two) and its pad stands 77 times.
+    #[test]
+    fn lfm3_vl_image_is_prepared_by_its_own_section() {
+        let tokenizer = lfm3_vl_tokenizer();
+        let config = lfm3_vl_config();
+        let metadata = ModelMetadata {
+            model_id: "custom-model",
+            tokenizer: &tokenizer,
+            config: &config,
+        };
+        let registry = ModelRegistry::new();
+        let spec = registry
+            .lookup(&metadata)
+            .expect("should match lfm3_vl alias");
+        let section = PreProcessorConfig::from_json(
+            r#"{"do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                "do_resize": true, "image_mean": [0.5, 0.5, 0.5],
+                "image_std": [0.5, 0.5, 0.5], "merge_size": 2, "patch_size": 16,
+                "resample": 3, "rescale_factor": 0.00392156862745098,
+                "size": {"longest_edge": 16777216, "shortest_edge": 65536},
+                "temporal_patch_size": 2}"#,
+        )
+        .unwrap();
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(200, 120, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 11) as u8, (x ^ y) as u8])
+        }));
+
+        let processor = spec
+            .vision_processor(&config, &section, Modality::Image)
+            .unwrap();
+        let prepared = processor.preprocess(&[&image]).unwrap();
+        assert_eq!(prepared.feature_token_counts, [77]);
+        let replacements = spec.prompt_replacements(&metadata, &prepared).unwrap();
+        assert_eq!(replacements[0].tokens, vec![LFM3_IMAGE_PAD as TokenId; 77]);
     }
 
     #[test]
