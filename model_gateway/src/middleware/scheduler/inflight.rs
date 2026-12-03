@@ -36,9 +36,8 @@ use super::Class;
 pub struct InflightHandle {
     class: Class,
     request_id: RequestId,
-    /// When this request was admitted. Used as the preemption victim
-    /// tiebreaker (prefer the most-recently-admitted within a class, to
-    /// waste the least upstream work) and as the epoch for TTFT.
+    /// When this request was admitted: the epoch for TTFT. The preemption
+    /// search ranks a class by its admission order, not by this instant.
     admitted_at: Instant,
     first_byte_at: AtomicU64,
     /// Scheduler-owned cancellation token, fired by `try_mark_preempted`'s
@@ -59,9 +58,8 @@ impl InflightHandle {
     const PREEMPTED_SENTINEL: u64 = u64::MAX;
 
     /// Construct a handle for a freshly admitted request. The scheduler
-    /// inserts the resulting `Arc<Self>` into its inflight registry, keyed
-    /// by `request_id`, so per-class iteration (preemption, metrics)
-    /// can find it.
+    /// places the resulting `Arc<Self>` in the admission order of its
+    /// class, so per-class iteration (preemption, metrics) can find it.
     pub fn new(class: Class, request_id: RequestId) -> Self {
         Self {
             class,
@@ -78,12 +76,12 @@ impl InflightHandle {
         self.class
     }
 
-    /// Request id this handle tracks (registry key).
+    /// Request id this handle tracks.
     pub fn request_id(&self) -> &RequestId {
         &self.request_id
     }
 
-    /// When this request was admitted (preemption tiebreaker + TTFT epoch).
+    /// When this request was admitted (the TTFT epoch).
     pub fn admitted_at(&self) -> Instant {
         self.admitted_at
     }
