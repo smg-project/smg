@@ -176,6 +176,10 @@ pub struct Assembler {
     /// The place in `open` of an element whose key its object already holds: the first value
     /// stands, and nothing of this element is written ([`Self::skip_repeated`]).
     skipped: Option<usize>,
+    /// The place in `open` of an element that a close out of its place named inside the
+    /// skipped element: the model's elements are crossed under it until it closes, so a call's
+    /// end that finds it open refuses the call, as the close is refused without the repeat.
+    crossed: Option<usize>,
     /// A tag being read: the bytes after its `<`, while they still spell a tag.
     tag: Option<String>,
     /// Whether the last bytes taken were the table's ignored terminal: the separator the
@@ -277,6 +281,7 @@ impl Assembler {
             seen: 0,
             many: Vec::new(),
             skipped: None,
+            crossed: None,
             tag: None,
             after_separator: false,
             released: false,
@@ -714,9 +719,9 @@ impl Assembler {
     /// ([`Self::push_fragment`]). Nothing inside it is counted again or makes the call less
     /// whole ([`Self::report`]), but for a nesting past [`DEEPEST`], which refuses every byte
     /// from its tag on, the call's end finding it, or an element inside it, before its text's
-    /// close or its first child ([`Self::end_skip`]), and a close that leaves the element with an
-    /// inner close left out ([`Self::close_tag`]). The whitespace carried before the tag is the
-    /// template's.
+    /// close or its first child, or a tag cut short or a crossed element inside it
+    /// ([`Self::end_skip`]), and a close that leaves the element with an inner close left out
+    /// ([`Self::close_tag`]). The whitespace carried before the tag is the template's.
     #[cold]
     #[inline(never)]
     fn skip_repeated(&mut self, out: &mut Events) {
@@ -737,7 +742,9 @@ impl Assembler {
     /// An element the end finds before its text's close or its first child, the repeated one or
     /// one inside it (a close left out, `<lat>2</loc><units>…` or `<days>4<units>…`, the tags
     /// after it read as the value's text), may hold members the client would lose: refused, as
-    /// the end refuses it without the repeat, so the call is no whole call. A streamed string
+    /// the end refuses it without the repeat, so the call is no whole call. So are a tag the end
+    /// cut short between elements inside it (`<o><x>2</x><uni`), and an element a close out of
+    /// its place named inside it that the end finds still open (`crossed`). A streamed string
     /// the end finds open drops quietly, as the end closes one without the repeat
     /// (`<city>A</city><city>B`).
     fn end_skip(&mut self, out: &mut Events) {
@@ -747,20 +754,36 @@ impl Assembler {
         if self.too_deep {
             return;
         }
+        let crossed = self.crossed.take().is_some();
+        // A tag the end cut short between elements is a member begun, refused as the end
+        // refuses one without the repeat; inside a streamed string it is the string's text.
+        let tag_cut = self.tag.is_some() && self.between_elements();
         self.hold_tag();
-        let cut = matches!(
-            self.open.last().map(|element| element.shape),
-            Some(
-                Shape::Leaf(Leaf {
-                    mode: Mode::Whole | Mode::Undecided,
-                    ..
-                }) | Shape::Open
-            )
-        );
+        let cut = tag_cut
+            || matches!(
+                self.open.last().map(|element| element.shape),
+                Some(
+                    Shape::Leaf(Leaf {
+                        mode: Mode::Whole | Mode::Undecided,
+                        ..
+                    }) | Shape::Open
+                )
+            );
         self.open.truncate(at);
         self.value.clear();
-        if cut {
-            self.report(MalformedReason::TagCutShort, out);
+        if crossed || cut {
+            let why = if crossed {
+                MalformedReason::TagOutOfPlace
+            } else {
+                MalformedReason::TagCutShort
+            };
+            if self.carried.is_empty() {
+                // The repeated element's bytes have left as they came: the refusal is its word.
+                super::left_open(why, out);
+                self.refused |= self.started();
+            } else {
+                self.report(why, out);
+            }
         } else {
             super::drop_refused(std::mem::take(&mut self.carried), out);
         }
@@ -817,6 +840,12 @@ impl Assembler {
                     .filter(|&at| self.open[..=at].iter().any(|element| element.key == name));
                 if left.is_some() {
                     self.skipped = None;
+                } else if self.skipped.is_some() {
+                    // Strictly inside it: the bytes are its own, but the element the close named
+                    // stays open across it; the call's end refuses the call if it still is.
+                    if let Some(named) = self.open.iter().rposition(|element| element.key == name) {
+                        self.crossed = Some(self.crossed.map_or(named, |at| at.min(named)));
+                    }
                 }
                 self.refuse_between(&bytes, MalformedReason::TagOutOfPlace, out);
                 if left.is_some() {
@@ -1090,6 +1119,9 @@ impl Assembler {
             .is_some_and(|(at, _)| *at > self.open.len())
         {
             self.many.pop();
+        }
+        if self.crossed.is_some_and(|at| at >= self.open.len()) {
+            self.crossed = None;
         }
         match self.skipped {
             // The element of a key written again closed: what follows is written again.

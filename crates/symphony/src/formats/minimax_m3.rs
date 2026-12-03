@@ -2154,6 +2154,30 @@ mod tests {
                     ("", MalformedReason::TagCutShort),
                 ],
             ),
+            // `</a>` crosses `<b>` inside the second value and nothing closes `<a>` after it: the
+            // end refuses the call, as the close is refused without the repeat.
+            (
+                closed("<o>1</o><o><a><b><c>1</c></a><days>3</days>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"o": 1"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagOutOfPlace),
+                ],
+            ),
+            // A tag the end cut short between elements inside the second value: refused, as
+            // without the repeat.
+            (
+                format!("{head}{}", separated("<o>1</o><o><x>2</x><uni")),
+                EngineFinish::Stop,
+                CallEnd::Stop,
+                r#"{"o": 1"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
             // A close out of place under the second value (`</a>` with `<b>` open) is its own
             // and costs nothing: the model closes `<b>`, `<a>` and `<o>` after it.
             (
