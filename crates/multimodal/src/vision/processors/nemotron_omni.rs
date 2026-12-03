@@ -763,14 +763,31 @@ impl NemotronOmniProcessor {
         stride: usize,
         (x0, y0, w, h): (usize, usize, usize, usize),
     ) {
+        const BLOCK: usize = 16;
         let mean = self.geometry.norm_mean.map(|m| m as f32);
         let std = self.geometry.norm_std.map(|s| s as f32);
         let (pixels, _) = resized.as_chunks::<3>();
         for c in 0..3 {
             let (mean, std) = (mean[c], std[c]);
+            // f32 op order matches the reference: x / 255, - mean, / std.
+            let normalize = |value: f32| (value / 255.0 - mean) / std;
             for y in y0..y0 + h {
                 let row = &pixels[y * stride + x0..][..w];
-                out.extend(row.iter().map(|px| (px[c] / 255.0 - mean) / std));
+                // As in `Self::patches`: one channel of a block of pixels is
+                // gathered into a fixed array, then normalized there, so that
+                // the divisions of the block run as one vector block.
+                let (blocks, rest) = row.as_chunks::<BLOCK>();
+                for block in blocks {
+                    let mut values = [0.0_f32; BLOCK];
+                    for (value, pixel) in values.iter_mut().zip(block) {
+                        *value = pixel[c];
+                    }
+                    for value in &mut values {
+                        *value = normalize(*value);
+                    }
+                    out.extend_from_slice(&values);
+                }
+                out.extend(rest.iter().map(|pixel| normalize(pixel[c])));
             }
         }
     }
@@ -1306,6 +1323,34 @@ mod tests {
         }
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&patches), bits(&expected));
+    }
+
+    /// A window value is its resized pixel normalized in the reference's
+    /// `f32` operation order, channel-major, also where the window is not a
+    /// whole number of blocks wide.
+    #[test]
+    fn a_window_value_is_its_resized_pixel_normalized_at_its_place() {
+        let processor = NemotronOmniProcessor::new();
+        let (stride, height) = (41_usize, 9_usize);
+        let resized: Vec<f32> = (0..(stride * height * 3) as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 20) as f32 / 16.0)
+            .collect();
+        let (x0, y0, w, h) = (3, 2, 37, 5);
+        let mut window = Vec::new();
+        processor.push_window(&mut window, &resized, stride, (x0, y0, w, h));
+
+        let geometry = &processor.geometry;
+        let mut expected = Vec::with_capacity(3 * w * h);
+        for c in 0..3 {
+            let (mean, std) = (geometry.norm_mean[c] as f32, geometry.norm_std[c] as f32);
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    expected.push((resized[(y * stride + x) * 3 + c] / 255.0 - mean) / std);
+                }
+            }
+        }
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&window), bits(&expected));
     }
 
     /// Frame grids the engine's `_compute_aspect_preserving_size` gives these sizes.
