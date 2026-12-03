@@ -138,6 +138,7 @@ fn config_dialling(endpoint: &str) -> RelayConfig {
         heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
         snapshot_streams: DEFAULT_SNAPSHOT_STREAMS,
         snapshot_rate: DEFAULT_SNAPSHOT_RATE,
+        snapshot_stall: DEFAULT_SNAPSHOT_STALL,
     }
 }
 
@@ -433,6 +434,7 @@ async fn start_lab(history_batches: usize, with_replay: bool) -> Lab {
         heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
         snapshot_streams: DEFAULT_SNAPSHOT_STREAMS,
         snapshot_rate: DEFAULT_SNAPSHOT_RATE,
+        snapshot_stall: DEFAULT_SNAPSHOT_STALL,
     });
     relay.start();
     let mut lab = Lab {
@@ -559,6 +561,7 @@ async fn start_lab_with_loads_at(
         heartbeat_backoff: backoff,
         snapshot_streams: DEFAULT_SNAPSHOT_STREAMS,
         snapshot_rate: DEFAULT_SNAPSHOT_RATE,
+        snapshot_stall: DEFAULT_SNAPSHOT_STALL,
     });
     relay.set_load_source(loads);
     relay.start();
@@ -840,6 +843,7 @@ async fn start_lab_without_replay_socket_yet() -> (Lab, String) {
         heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
         snapshot_streams: DEFAULT_SNAPSHOT_STREAMS,
         snapshot_rate: DEFAULT_SNAPSHOT_RATE,
+        snapshot_stall: DEFAULT_SNAPSHOT_STALL,
     });
     relay.start();
     (
@@ -1866,6 +1870,7 @@ async fn rank_lab_serving(
         heartbeat_backoff,
         snapshot_streams,
         snapshot_rate: DEFAULT_SNAPSHOT_RATE,
+        snapshot_stall: DEFAULT_SNAPSHOT_STALL,
     });
     RankLab { publishers, relay }
 }
@@ -3331,6 +3336,21 @@ fn relay_with_snapshot_of(
     snapshot_rate: u64,
     blocks: i64,
 ) -> Arc<KvEventRelay> {
+    relay_with_snapshot_stall(
+        snapshot_streams,
+        snapshot_rate,
+        blocks,
+        DEFAULT_SNAPSHOT_STALL,
+    )
+}
+
+/// As [`relay_with_snapshot_of`], taking a snapshot permit back after `snapshot_stall` unpolled.
+fn relay_with_snapshot_stall(
+    snapshot_streams: usize,
+    snapshot_rate: u64,
+    blocks: i64,
+    snapshot_stall: Duration,
+) -> Arc<KvEventRelay> {
     let endpoint = format!(
         "tcp://127.0.0.1:{}",
         portpicker::pick_unused_port().expect("a free publisher port")
@@ -3338,6 +3358,7 @@ fn relay_with_snapshot_of(
     let relay = KvEventRelay::new(RelayConfig {
         snapshot_streams,
         snapshot_rate,
+        snapshot_stall,
         ..config_dialling(&endpoint)
     });
     relay.preload((0..200).map(|seq| synthetic_batch(seq, blocks)));
@@ -3503,6 +3524,127 @@ async fn streams_that_leave_while_waiting_are_counted_and_owe_the_pacer_nothing(
         "the next stream waited {:?}, owing the left stream's {paced:?} too",
         started.elapsed()
     );
+}
+
+/// A stream queued for a permit ends when its relay goes away, though the
+/// stream holding the one permit is alive and unread: the queued stream
+/// holds no reference to the relay that could keep it waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_stream_ends_when_its_relay_goes_away() {
+    // No stall watchdog: the holder keeps its permit for good.
+    let relay = relay_with_snapshot_stall(1, 0, 64, Duration::ZERO);
+    let _holder = subscribe_from_zero(&relay);
+    let mut queued = subscribe_from_zero(&relay);
+    assert!(timeout(Duration::from_millis(100), queued.next())
+        .await
+        .is_err());
+    drop(relay);
+    let ended = timeout(Duration::from_secs(5), queued.next())
+        .await
+        .expect("the queued stream ends with its relay");
+    assert!(ended.is_none(), "{ended:?}");
+}
+
+/// A relay that failed while a stream was queued ends that stream with its
+/// failure once the stream gets its permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_stream_ends_with_its_relays_failure() {
+    let relay = relay_with_snapshot(1, 0);
+    let holder = subscribe_from_zero(&relay);
+    let mut queued = subscribe_from_zero(&relay);
+    lock(&relay.shared).failed = Some("the publisher link broke".to_string());
+    drop(holder);
+    let status = read_error(&mut queued).await;
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+    assert!(
+        status.message().contains("the publisher link broke"),
+        "{status:?}"
+    );
+}
+
+/// A stream queued across a publisher restart is cut from the new
+/// incarnation once it gets its permit, in a build of its own: the build
+/// still held by the stream before it is the old incarnation's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_queued_across_a_restart_is_cut_from_the_new_incarnation() {
+    let relay = relay_with_snapshot(1, 0);
+    let mut holder = subscribe_from_zero(&relay);
+    let mut queued = subscribe_from_zero(&relay);
+    // The holder's last chunk frees the permit; the holder keeps its build.
+    let _ = read_snapshot(&mut holder).await;
+    lock(&relay.shared).restart_rank(0, Some(0));
+    relay.preload((0..=150).map(|seq| synthetic_batch(seq, 4)));
+    let chunks = read_snapshot(&mut queued).await;
+    assert_eq!(
+        chunks.last().map(|chunk| chunk.sequence_number),
+        Some(150),
+        "cut from the new incarnation"
+    );
+    let counts = relay.counts();
+    assert_eq!(
+        (counts.snapshots_built, counts.publisher_restarts),
+        (2, 1),
+        "{counts:?}"
+    );
+}
+
+/// A queued stream opened again at its turn that is served from the
+/// history needs no snapshot: its permit goes back at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_stream_served_from_the_history_gives_its_permit_back() {
+    let relay = relay_with_snapshot(1, 0);
+    let holder = subscribe_from_zero(&relay);
+    let mut queued = subscribe_from_zero(&relay);
+    // The new incarnation's window holds it from its first batch.
+    lock(&relay.shared).restart_rank(0, Some(0));
+    relay.preload((0..10).map(|seq| synthetic_batch(seq, 4)));
+    drop(holder);
+    let batch = read(&mut queued).await;
+    assert_eq!(
+        (batch.sequence_number, batch.snapshot),
+        (0, None),
+        "from the history"
+    );
+    assert_eq!(relay.snapshot_permits.available_permits(), 1);
+    assert_eq!(relay.counts().served_from_history, 1);
+}
+
+/// A stream nobody reads for its stall time mid-snapshot loses its permit
+/// to the stream waiting for one, and ends with `UNAVAILABLE` when it is
+/// read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_not_read_for_its_stall_time_gives_its_permit_to_the_next() {
+    let relay = relay_with_snapshot_stall(1, 0, 64, Duration::from_millis(300));
+    let mut stalled = subscribe_from_zero(&relay);
+    let chunk = read(&mut stalled).await;
+    assert!(
+        chunk.snapshot.as_ref().expect("a chunk").count > 2,
+        "several chunks"
+    );
+    let mut next = subscribe_from_zero(&relay);
+    let chunks = read_snapshot(&mut next).await;
+    assert!(chunks.len() > 2);
+    let status = read_error(&mut stalled).await;
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(relay.counts().snapshot_permits_revoked, 1);
+}
+
+/// A stream waiting out the pacer is being read: it keeps its permit past
+/// the stall time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_paced_past_its_stall_time_keeps_its_permit() {
+    const RATE: u64 = 16 << 10;
+    let relay = relay_with_snapshot_stall(1, RATE, 4, Duration::from_millis(200));
+    let mut stream = subscribe_from_zero(&relay);
+    let started = Instant::now();
+    let chunk = read(&mut stream).await;
+    assert!(chunk.snapshot.is_some());
+    assert!(
+        started.elapsed() > Duration::from_millis(600),
+        "paced past the stall: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(relay.counts().snapshot_permits_revoked, 0);
 }
 
 /// The relay sends its snapshot bytes no faster than its rate, past one burst.

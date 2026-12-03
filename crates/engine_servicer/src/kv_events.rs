@@ -59,15 +59,21 @@
 //!   follow parents first), then live events from the next sequence: no
 //!   gap, no duplicate. The gateway applies the chunks as a `snapshot`
 //!   resync. A relay serves a few snapshot streams at once
-//!   (`SMG_KV_EVENT_SNAPSHOT_STREAMS`), builds each chunk on the blocking
-//!   pool and paces their bytes together
-//!   (`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC`), so a burst of snapshots takes
-//!   little of the runtime it shares with the engine link (the RPC layer
-//!   still encodes each chunk as it sends it). A stream past the cap is cut
-//!   only once it holds a permit, so its cut is no older than its turn; it
-//!   sends nothing, load records included, while it waits. A stream that
-//!   stops reading mid-snapshot keeps its permit until its last chunk or
-//!   its end. A stale cursor below
+//!   (`SMG_KV_EVENT_SNAPSHOT_STREAMS`) and builds each chunk on the blocking
+//!   pool, so a burst of snapshots takes little of the runtime it shares
+//!   with the engine link (the RPC layer still encodes each chunk as it
+//!   sends it). Their bytes can also be paced together
+//!   (`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC`; unset or 0, the default,
+//!   unpaced). Pacing stretches a snapshot's send, and the live batches
+//!   behind its cut wait in the live channel meanwhile: a rate too low for
+//!   the history's horizon ends the stream with `DATA_LOSS` once it falls
+//!   behind past the history (logged as a warning naming the rate). A
+//!   stream past the cap is cut only once it holds a permit, so its cut is
+//!   no older than its turn; it sends nothing, load records included, while
+//!   it waits. A stream that goes [`DEFAULT_SNAPSHOT_STALL`] mid-snapshot
+//!   without being asked for its next chunk (its reader stopped reading)
+//!   loses its permit to the streams waiting and ends with `UNAVAILABLE`
+//!   when it is polled again. A stale cursor below
 //!   the window stays `OUT_OF_RANGE`: the gateway clears, resubscribes from
 //!   zero and receives the snapshot. Before
 //!   anything was relayed, zero is live only.
@@ -214,15 +220,19 @@ pub(crate) const HISTORY_BYTES_ENV: &str = "SMG_KV_EVENT_HISTORY_BYTES";
 /// later ones wait for one of them to finish.
 pub(crate) const SNAPSHOT_STREAMS_ENV: &str = "SMG_KV_EVENT_SNAPSHOT_STREAMS";
 /// The encoded snapshot bytes per second a relay sends across all its
-/// snapshot streams; 0 leaves them unpaced.
+/// snapshot streams; unset or 0 leaves them unpaced.
 pub(crate) const SNAPSHOT_RATE_ENV: &str = "SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC";
 pub const DEFAULT_HISTORY_BATCHES: usize = 10_000;
 pub const DEFAULT_HISTORY_BYTES: usize = 256 << 20;
 /// Snapshot streams a relay serves at once by default.
 pub const DEFAULT_SNAPSHOT_STREAMS: usize = 4;
 /// Encoded snapshot bytes per second a relay sends by default, across its
-/// streams.
-pub const DEFAULT_SNAPSHOT_RATE: u64 = 64 << 20;
+/// streams: unpaced. A paced snapshot's live batches wait behind it, so a
+/// rate is a trade against the history's horizon.
+pub const DEFAULT_SNAPSHOT_RATE: u64 = 0;
+/// How long a snapshot stream may go without being asked for its next item
+/// before its permit goes to the streams waiting for one.
+pub const DEFAULT_SNAPSHOT_STALL: Duration = Duration::from_secs(30);
 /// The burst the snapshot pacer lets through ahead of its rate.
 const SNAPSHOT_BURST: Duration = Duration::from_millis(125);
 const DEFAULT_REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -320,6 +330,9 @@ pub struct RelayConfig {
     /// Encoded snapshot bytes per second across the streams; 0 leaves them
     /// unpaced.
     pub snapshot_rate: u64,
+    /// How long a snapshot stream may go unpolled mid-snapshot before its
+    /// permit is taken back; zero never takes it.
+    pub snapshot_stall: Duration,
 }
 
 impl RelayConfig {
@@ -347,6 +360,7 @@ impl RelayConfig {
                 usize::try_from(DEFAULT_SNAPSHOT_RATE).unwrap_or(usize::MAX),
             ))
             .unwrap_or(u64::MAX),
+            snapshot_stall: DEFAULT_SNAPSHOT_STALL,
         }
     }
 
@@ -667,6 +681,9 @@ pub struct RelayCounts {
     /// Milliseconds snapshot chunks slept under the pacer, summed over the
     /// streams.
     pub snapshot_paced_ms: u64,
+    /// Snapshot permits taken back from streams nobody polled for the stall
+    /// time; each such stream ends with `UNAVAILABLE`.
+    pub snapshot_permits_revoked: u64,
 }
 
 /// One rank's record: its window and where its publisher's count stands.
@@ -964,6 +981,9 @@ impl Drop for KvEventRelay {
         {
             task.abort();
         }
+        // A stream queued for a permit holds no reference to the relay; it
+        // ends when its wait does, not when a holder's stream does.
+        self.snapshot_permits.close();
         let counts = self.counts();
         let shared = lock(&self.shared);
         info!(
@@ -1200,6 +1220,8 @@ impl KvEventRelay {
             sample: 0,
             snapshot_permits: Arc::clone(&self.snapshot_permits),
             snapshot_pacer: Arc::clone(&self.snapshot_pacer),
+            snapshot_stall: self.config.snapshot_stall,
+            paced_snapshot_bytes: 0,
             #[cfg(test)]
             chunk_threads: Arc::clone(&self.chunk_threads),
         };
@@ -1643,7 +1665,7 @@ enum SnapshotPhase {
     /// first poll.
     Building {
         build: Arc<SnapshotBuild>,
-        permit: OwnedSemaphorePermit,
+        permit: SnapshotLease,
     },
     /// The shared chunks from `next` on; the build is held so later
     /// subscribers can join it.
@@ -1653,8 +1675,102 @@ enum SnapshotPhase {
         next: u32,
         /// The relay's permit to serve them, taken before the cut and
         /// released once the last is built and paced.
-        permit: Option<OwnedSemaphorePermit>,
+        permit: Option<SnapshotLease>,
     },
+}
+
+impl SnapshotPhase {
+    fn lease(&self) -> Option<&SnapshotLease> {
+        match self {
+            Self::Building { permit, .. } => Some(permit),
+            Self::Serving { permit, .. } => permit.as_ref(),
+            Self::None | Self::Queued => None,
+        }
+    }
+}
+
+/// A snapshot stream's permit. It goes back when the stream finishes its
+/// last chunk or ends, or is taken back by a watchdog once the stream has
+/// gone the stall time without being asked for its next item: a stream
+/// whose reader stopped reading does not hold a place under the cap for
+/// good. A stream whose permit was taken ends with `UNAVAILABLE` at its
+/// next poll.
+struct SnapshotLease {
+    state: Arc<LeaseState>,
+}
+
+struct LeaseState {
+    permit: parking_lot::Mutex<Option<OwnedSemaphorePermit>>,
+    /// Since when the stream has not been asked for an item; `None` while a
+    /// poll for one is in flight.
+    idle_since: parking_lot::Mutex<Option<Instant>>,
+}
+
+impl SnapshotLease {
+    /// Hold `permit`, idle from now, taken back after `stall` without a
+    /// poll (never for zero).
+    fn start(
+        permit: OwnedSemaphorePermit,
+        stall: Duration,
+        shared: &Arc<parking_lot::Mutex<Shared>>,
+        endpoint: &str,
+    ) -> Self {
+        let state = Arc::new(LeaseState {
+            permit: parking_lot::Mutex::new(Some(permit)),
+            idle_since: parking_lot::Mutex::new(Some(Instant::now())),
+        });
+        if !stall.is_zero() {
+            let watched = Arc::downgrade(&state);
+            let shared = Arc::clone(shared);
+            let endpoint = endpoint.to_string();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the watchdog holds only a weak lease and ends within one stall of it"
+            )]
+            drop(tokio::spawn(async move {
+                let mut wait = stall;
+                loop {
+                    tokio::time::sleep(wait).await;
+                    let Some(state) = watched.upgrade() else {
+                        return;
+                    };
+                    let idle = state.idle_since.lock().map(|since| since.elapsed());
+                    match idle {
+                        Some(idle) if idle >= stall => {
+                            if state.permit.lock().take().is_some() {
+                                lock(&shared).counts.snapshot_permits_revoked += 1;
+                                warn!(
+                                    endpoint = %endpoint,
+                                    idle_ms = ceil_ms(idle),
+                                    "SubscribeKvEvents: a snapshot stream was not read for \
+                                     its stall time; its snapshot permit goes to the next stream"
+                                );
+                            }
+                            return;
+                        }
+                        Some(idle) => wait = stall - idle,
+                        None => wait = stall,
+                    }
+                }
+            }));
+        }
+        Self { state }
+    }
+
+    /// A poll for the stream's next item is in flight.
+    fn busy(&self) {
+        *self.state.idle_since.lock() = None;
+    }
+
+    /// The stream returned an item, or none; idle from now.
+    fn idle(&self) {
+        *self.state.idle_since.lock() = Some(Instant::now());
+    }
+
+    /// The watchdog took the permit back.
+    fn revoked(&self) -> bool {
+        self.state.permit.lock().is_none()
+    }
 }
 
 /// `duration` in whole milliseconds, rounded up.
@@ -1708,6 +1824,12 @@ impl SnapshotPacer {
 
 /// A paced chunk's bytes, refunded to the pacer unless [`Self::sent`]: a
 /// stream dropped while its chunk waits leaves no debt to the others.
+///
+/// A refund moves the clock back for chunks paced after it only: a stream
+/// already asleep on its delay keeps its wake time. That overshoot is at
+/// most one chunk's span per stream that left while paced, and it is not
+/// carried forward (the clock is already back), so it is left as is rather
+/// than waking the sleepers.
 struct PacerRefund<'a> {
     pacer: &'a SnapshotPacer,
     bytes: usize,
@@ -1814,6 +1936,10 @@ struct Subscriber {
     sample: u64,
     snapshot_permits: Arc<Semaphore>,
     snapshot_pacer: Arc<SnapshotPacer>,
+    snapshot_stall: Duration,
+    /// Snapshot bytes this stream sent under a pacer: named in the warning
+    /// if it falls behind past the history after them.
+    paced_snapshot_bytes: u64,
     #[cfg(test)]
     chunk_threads: Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
 }
@@ -1865,6 +1991,8 @@ impl Subscriber {
                     // Off the runtime's workers, in short holds of the lock.
                     drop(tokio::task::spawn_blocking(move || copy.run()));
                 }
+                let permit =
+                    SnapshotLease::start(permit, self.snapshot_stall, &self.shared, &self.endpoint);
                 (
                     replay,
                     BTreeMap::new(),
@@ -1968,7 +2096,33 @@ impl Subscriber {
         }
     }
 
+    /// The stream's next item, with its snapshot lease (if any) kept from
+    /// the watchdog while the poll for it is in flight.
     async fn next(&mut self) -> Option<Item> {
+        if let Some(lease) = self.snapshot.lease() {
+            lease.busy();
+        }
+        let item = self.next_item().await;
+        if let Some(lease) = self.snapshot.lease() {
+            lease.idle();
+        }
+        item
+    }
+
+    /// `UNAVAILABLE` for a stream whose snapshot permit was taken back.
+    fn revoked(&mut self) -> Option<Item> {
+        if !self.snapshot.lease().is_some_and(SnapshotLease::revoked) {
+            return None;
+        }
+        self.done = true;
+        Some(Err(Status::unavailable(format!(
+            "SubscribeKvEvents: the snapshot stream of {} was not read for {:?}; its \
+             permit went to the next stream; resubscribe from zero",
+            self.endpoint, self.snapshot_stall
+        ))))
+    }
+
+    async fn next_item(&mut self) -> Option<Item> {
         if self.done {
             return None;
         }
@@ -1976,22 +2130,30 @@ impl Subscriber {
             if let Some(batch) = self.due.pop_front() {
                 return Some(Ok(batch));
             }
+            if let Some(revoked) = self.revoked() {
+                return Some(revoked);
+            }
             match &mut self.snapshot {
                 SnapshotPhase::Queued => {
                     let permits = Arc::clone(&self.snapshot_permits);
                     let wait = PermitWait::start(&self.shared);
-                    let permit = permits.acquire_owned().await.ok();
+                    let acquired = permits.acquire_owned().await;
                     drop(wait);
-                    let Some(relay) = self.relay.upgrade() else {
+                    // Closed: the relay dropped, and with it the stream.
+                    let (Ok(permit), Some(relay)) = (acquired, self.relay.upgrade()) else {
                         self.done = true;
                         return None;
                     };
-                    match relay.open(0, permit) {
+                    match relay.open(0, Some(permit)) {
                         Ok(opened) => self.begin(opened),
                         Err(status) => {
                             self.done = true;
                             return Some(Err(status));
                         }
+                    }
+                    // Its poll is in flight: no stall to count yet.
+                    if let Some(lease) = self.snapshot.lease() {
+                        lease.busy();
                     }
                     continue;
                 }
@@ -2064,6 +2226,9 @@ impl Subscriber {
                     match built {
                         Ok(Some((chunk, bytes))) => {
                             *next += 1;
+                            if self.snapshot_pacer.rate > 0 {
+                                self.paced_snapshot_bytes += bytes as u64;
+                            }
                             let delay = self.snapshot_pacer.delay(bytes);
                             if !delay.is_zero() {
                                 lock(&self.shared).counts.snapshot_paced_ms += ceil_ms(delay);
@@ -2208,6 +2373,17 @@ impl Subscriber {
                         Err(_) => {
                             self.done = true;
                             lock(&self.shared).counts.subscribers_lost += 1;
+                            if self.paced_snapshot_bytes > 0 {
+                                warn!(
+                                    endpoint = %self.endpoint,
+                                    skipped,
+                                    snapshot_bytes = self.paced_snapshot_bytes,
+                                    rate = self.snapshot_pacer.rate,
+                                    "SubscribeKvEvents: a paced snapshot stream fell behind past \
+                                     the history; {SNAPSHOT_RATE_ENV} paces its snapshots slower \
+                                     than the history's horizon allows"
+                                );
+                            }
                             return Some(Err(Status::data_loss(format!(
                                 "SubscribeKvEvents: subscriber of {} fell {skipped} batches \
                                  behind and the history no longer reaches back; resubscribe \
