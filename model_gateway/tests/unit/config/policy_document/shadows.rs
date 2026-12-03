@@ -1,6 +1,6 @@
 //! The cases of a shadow this gateway would load and never run, as the
-//! judge of its table refuses it: at a start, and at every later check over
-//! that table, a spec a controller pushes among them.
+//! check over its table refuses it: at a start, and at every later check
+//! over that table, a spec a controller pushes among them.
 
 use super::*;
 
@@ -27,18 +27,19 @@ fn outside() -> SpecError {
     }
 }
 
-/// The judge of this gateway's table refuses a shadow by one profile whose
-/// binding leaves the `single` phase out. The check over the table says so
-/// by itself, with no call of the start's own behind it: so does every door
-/// that checks over the table, a controller's push among them. A table a
-/// host handed in is judged the same. Under no phase list, and under one
-/// that holds `single`, the shadow is taken.
+/// This gateway's table says it asks a single request at the `single`
+/// phase alone. So the check over the table refuses a shadow by one profile
+/// whose binding leaves that phase out, by itself and with no call of the
+/// start's own behind it: so does every door that checks over the table, a
+/// controller's push among them. A table made over one a host handed in
+/// refuses the same. Under no phase list, and under one that holds
+/// `single`, the shadow is taken.
 ///
-/// The start's own call stays. Over a table with no judge of this
-/// gateway's the check takes the spec, as the crate's validator does, and
-/// the start refuses it in the same words.
+/// The start's own call stays. Over a table that does not say so the check
+/// takes the spec, as the crate's validator does, and the start refuses it
+/// in the same words.
 #[test]
-fn the_tables_judge_refuses_a_shadow_outside_the_single_phase() {
+fn the_check_over_the_table_refuses_a_shadow_outside_the_single_phase() {
     let config = RouterConfig::default();
     let never_runs = shadowed(r#"["decode"]"#, "p", "q");
     for own in [None, Some(StageRegistry::builtin())] {
@@ -56,12 +57,12 @@ fn the_tables_judge_refuses_a_shadow_outside_the_single_phase() {
     assert_eq!(started.err(), Some(outside()));
 }
 
-/// The judge speaks ahead of the document's own check, so it reads a spec
-/// that check has not passed. A spec that holds such a shadow beside a
-/// fault of the document's own check, a profile it names and does not
+/// The table's word is asked ahead of the document's own check, so it reads
+/// a spec that check has not passed. A spec that holds such a shadow beside
+/// a fault of the document's own check, a profile it names and does not
 /// hold, is refused over this gateway's table by its shadow. Over a table
-/// with no judge of this gateway's the document's own check names its
-/// fault first. Each ends in a refusal.
+/// that does not say the word the document's own check names its fault
+/// first. Each ends in a refusal.
 #[test]
 fn a_shadow_beside_a_fault_of_the_documents_own_check_is_refused_by_its_shadow() {
     let config = RouterConfig::default();

@@ -143,6 +143,31 @@ A lent ring places a profile whose scorers read a ring at one `prefix_tokens` an
 Any other profile keys by its own blocks, and its depths are held to them.
 A shadow is held by its name alone, at its live profile's own depth too.
 
+### What a host says a spec cannot hold
+
+Two calls refuse what their host could never serve.
+The validator asks them behind the host's judge and ahead of its own checks, at every door that validates over the catalog.
+
+| Call | What the host says | What the validator refuses |
+|---|---|---|
+| `resolving_callers` | What a caller of its requests can be. `Callers` answers why no request is of a tenant or in a priority band. | A `match.tenant`, a canary's `tenants` entry or a `match.priority` the host has no request of, by the field's path, its value and the host's reason. |
+| `asking_singles_at_the_single_phase` | It asks a lone request at the `single` phase alone. | A shadow by one profile on a binding whose phase list leaves `single` out, as not in this build. |
+
+- A binding's tenants are asked first, its match's and then its canary's, then its priority band.
+  A pair's binding is asked as a single's is.
+
+- A question of `Callers` that its host does not write answers nothing.
+  A catalog that says neither call is asked nothing here.
+
+- A later `resolving_callers` replaces the answers before it.
+  `asking_singles_at_the_single_phase` joins no sum of words: a host says it by that call alone.
+
+- The SMG gateway says both.
+  Its answers hold a tenant to its four key forms and a band to its scheduler's classes.
+
+- The gateway's answers replace any on a table its host hands it.
+  That host refuses more by its own judge, which stays.
+
 ### A host's own check of a spec
 
 A catalog can carry its host's own judge of a spec: `StageRegistry::builtin().judged_by(|spec| ...)`.
@@ -184,9 +209,10 @@ The judge refuses a spec for a reason the crate cannot know, such as a field no 
   That one is asked first, and the new one of a spec it took.
 
 - The SMG gateway's catalog carries one.
-  It refuses a binding that matches by a caller no request of that gateway has.
+  It refuses an admission under `enforce` whose hold that gateway cannot keep.
+  It says the two calls of the section above too, and the validator asks them behind its judge.
 
-- A judge on a table its host hands the gateway stays, and is asked ahead of the gateway's.
+- A judge on a table its host hands the gateway stays, and is asked ahead of the gateway's and of those two calls.
 
 ### The example program
 

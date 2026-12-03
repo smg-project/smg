@@ -2518,9 +2518,10 @@ impl PolicySpec {
     /// empty and leaves out `single`, would load and never run.
     ///
     /// The engine itself asks such a shadow at whichever phase a lone
-    /// request is asked in. So this crate's validator takes the document,
-    /// and no check of the crate calls this: a document another host takes
-    /// stands as it stood.
+    /// request is asked in. So the validator takes the document over a
+    /// catalog that says nothing of it, and a document another host takes
+    /// stands as it stood. It calls this over a catalog whose host says
+    /// the word ([`StageRegistry::asking_singles_at_the_single_phase`]).
     ///
     /// # Errors
     ///

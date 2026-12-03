@@ -18,6 +18,9 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
   The validator asks it first, at every door that validates over the catalog.
   [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
 
+- A host that knows what a caller of its requests can be says so on the catalog too, and the validator refuses a spec that names another.
+  [What a host says a spec cannot hold](extending.md#what-a-host-says-a-spec-cannot-hold) has the two calls.
+
 - Call `Engine::decide` with request facts, pool facts, rows, constraints and a reusable `Scratch`.
 
 **With booking.**

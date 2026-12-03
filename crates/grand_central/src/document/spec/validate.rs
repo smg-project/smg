@@ -40,7 +40,7 @@ use crate::{
     },
     stages::{
         cost_terms::{signal_named, CostTerm},
-        registry::{PluginHold, StageKind, StageRegistry},
+        registry::{Callers, PluginHold, StageKind, StageRegistry},
     },
 };
 
@@ -761,6 +761,48 @@ impl Stated {
             priorities: catalog.states_priorities(),
         }
     }
+}
+
+/// Asks a host's word on each caller the bindings name
+/// ([`StageRegistry::resolving_callers`]), binding by binding in the
+/// document's order. The first one the host has no request of is refused,
+/// by the field's path, its value and the host's reason.
+///
+/// A binding's tenants are asked first: its match's, then each one its
+/// canary lists. Its priority band is asked last, with a bound the
+/// document leaves out at the end of its numbers. A binding of any plan
+/// is asked alike: a pair's request states its caller as a single one does.
+///
+/// Nothing of the document is checked yet where this is asked. It reads
+/// two fields of a binding and takes each as the document wrote it.
+fn check_callers(bindings: &[BindingSpec], callers: &dyn Callers) -> Result<(), SpecError> {
+    let refused = |index: usize, field: &str, value: String, reason| SpecError::BadField {
+        path: format!("bindings[{index}].{field}"),
+        value,
+        reason,
+    };
+    for (index, binding) in bindings.iter().enumerate() {
+        let matcher = &binding.matcher;
+        let matched = matcher.tenant.iter().map(|id| ("match.tenant", id));
+        let listed = binding.canary.iter().flat_map(|canary| &canary.tenants);
+        for (field, tenant) in matched.chain(listed.map(|id| ("canary.tenants", id))) {
+            if let Some(reason) = callers.tenant(tenant) {
+                return Err(refused(index, field, tenant.clone(), reason));
+            }
+        }
+        let Some(bounds) = &matcher.priority else {
+            continue;
+        };
+        let (min, max) = (
+            bounds.min.unwrap_or(i32::MIN),
+            bounds.max.unwrap_or(i32::MAX),
+        );
+        if let Some(reason) = callers.band(min, max) {
+            let value = serde_json::to_string(bounds).unwrap_or_default();
+            return Err(refused(index, "match.priority", value, reason));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a binding of `bindings` matches by a fact of the request beside
@@ -2123,6 +2165,13 @@ impl PolicySpec {
     /// A catalog whose host handed it a judge ([`StageRegistry::judged_by`])
     /// asks the judge first: its refusal is answered here, ahead of every
     /// check of the document's content.
+    ///
+    /// Behind the judge, and still ahead of the content, the validator
+    /// asks two words a host's catalog may say. One is what a caller of
+    /// the host's requests can be ([`StageRegistry::resolving_callers`]).
+    /// The other is that the host asks a lone request at the `single`
+    /// phase alone ([`StageRegistry::asking_singles_at_the_single_phase`]).
+    /// A catalog that says neither is asked nothing there.
     pub fn validate_in(
         &self,
         catalog: &StageRegistry,
@@ -2142,6 +2191,14 @@ impl PolicySpec {
     ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
         // The host's own judge, ahead of every check of the content.
         catalog.judged(self)?;
+        // Then what the host's catalog says of its own requests: the
+        // callers a binding names, and a shadow no lone request reaches.
+        if let Some(callers) = catalog.callers() {
+            check_callers(&self.bindings, callers)?;
+        }
+        if catalog.asks_singles_at_the_single_phase() {
+            self.shadows_run()?;
+        }
         if let Some(kind) = &self.kind {
             return Err(SpecError::Kind(kind.clone()));
         }
