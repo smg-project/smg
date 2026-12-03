@@ -34,7 +34,7 @@ This page says what a decision books and what the service refuses. It also cover
 **What is a shed.**
 
 - Unmatched bindings, no endpoints, an empty filter pass and a declined picker are sheds. So are incompatible pair or encode workers in a host's own process.
-- The built-ins emit no queue tickets.
+- No built-in stage emits a queue ticket. The engine over worker lists answers one under an admission in `enforce`, where its host holds requests.
 - Hosts decide how to map sheds to request status and retry behavior.
 
 **What a shed's answer names.**

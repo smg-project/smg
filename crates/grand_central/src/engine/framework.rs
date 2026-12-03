@@ -93,7 +93,7 @@ use canary::{OWN, TAKEN};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
-pub(crate) use issuing::{Issuing, Stood};
+pub(crate) use issuing::{Holding, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
 pub(crate) use pair::FollowsBy;
@@ -9109,13 +9109,19 @@ impl Engine {
 
     /// `hears` with the dispatch a count of sends takes. A count takes a
     /// pair's decode at its issue too, under the lease that dispatch holds
-    /// the pair to (`Engine::decode_issued`).
+    /// the pair to (`Engine::decode_issued`). Under an admission that holds
+    /// requests a release is taken too: a request given up ahead of its
+    /// send books its part no more ([`admission::Admitted::unbook`]).
     fn with_sends(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() {
-            hears
-        } else {
-            hears.with(EventKind::Dispatched)
+            return hears;
         }
+        let hears = hears.with(EventKind::Dispatched);
+        #[cfg(feature = "in-process")]
+        if self.admitted.as_ref().is_some_and(|held| held.holds()) {
+            return hears.with(EventKind::Released);
+        }
+        hears
     }
 
     pub(crate) fn set_explain_sample(&mut self, sample: u32) {
