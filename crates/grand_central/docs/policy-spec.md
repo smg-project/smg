@@ -2294,8 +2294,8 @@ The binding that takes the request says whether its name counts.
 - A gateway older than this word refuses a pushed spec that says it, by `bindings[N].override`.
   It keeps the spec it ran.
 
-- An SMG gateway answers a declined name with a 503, as it answers any request the engine sheds by name.
-  The refusal line names `profile-override`.
+- An SMG gateway answers a declined name with a 400 under the code `unknown_policy_profile`, and sends no `Retry-After`: the same name is declined again.
+  It writes no refusal line for it.
 
 - A controller declines one name that a gateway's own engine takes: a name under which one model's requests would read who holds a prompt by rows of two kinds.
   Taking it needs the sum of the placing calls (`asking_by_placing_calls`), which a controller's catalog does not say.

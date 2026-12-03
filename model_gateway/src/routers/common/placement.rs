@@ -29,7 +29,8 @@ use smg_grand_central::{
     engine::{
         Asked, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource,
         PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References,
-        Refusal as EngineRefusal, ShedReason, Turn, Unplaced, WorkerLists, BINDING, TARGET_WORKER,
+        Refusal as EngineRefusal, ShedReason, Turn, Unplaced, WorkerLists, BINDING,
+        PROFILE_OVERRIDE, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -65,7 +66,7 @@ use crate::{
             header_utils, overload,
             pair_index::PdPairIndex,
             pd_admission,
-            place_request::{named_profile, place_request, tried_ids, TriedIds},
+            place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
             prefill_admission::{PrefillCandidateError, PrefillSelectionContext},
             retry::mark_non_retryable,
             snapshot::{
@@ -368,7 +369,8 @@ pub(crate) enum PlacementFailure {
     /// Grand Central refused the request by a typed word of its own
     /// ([`EngineRefusal`]): a limit of the policy spec in force, a full
     /// hold of it or its closed step. The spec's verdict, judged from no
-    /// pool. Carries the answer ([`refusal_answer`]).
+    /// pool. Carries the answer ([`refusal_answer`]). So is a request that
+    /// names a profile its binding cannot take ([`unknown_profile`]).
     Refused(Response),
     /// Candidates exist and are not shed whole for overload, and Grand
     /// Central shed the request under this name, the one its answer
@@ -564,6 +566,9 @@ enum Declined {
     /// The policy spec in force binds no plan of the request's kind for the
     /// model: the engine's decline under `binding`.
     Unbound,
+    /// The request names a profile that its binding cannot take: the
+    /// engine's decline under `profile-override`.
+    Profile,
     /// The stage, the picker or the rule of this name picked nobody: the
     /// engine's word where a classic pass names its policy.
     By(&'static str),
@@ -571,7 +576,7 @@ enum Declined {
 
 /// Whether Grand Central declined by name the request it did not place
 /// ([`ShedReason::PolicyDeclined`]), and under which name. The gateway reads
-/// the engine's names here and nowhere else, by the crate's two constants
+/// the engine's names here and nowhere else, by the crate's constants
 /// ([`BINDING`], [`TARGET_WORKER`]). The engine declines an unbound request
 /// under `binding` ahead of either side, so that decline names no side. No
 /// policy spec that names a stage of that name validates. A stage that
@@ -581,6 +586,10 @@ enum Declined {
 /// whatever its reason: a classic pass answers a target that its hash
 /// policy finds nowhere as that policy's decline
 /// ([`PlacementFailure::PolicyDeclined`]).
+///
+/// A request that names a profile its binding cannot take is declined
+/// under a third constant ([`PROFILE_OVERRIDE`]), by the gateway's own
+/// engine and by a controller's answer alike.
 fn declined(unplaced: &Unplaced) -> Option<Declined> {
     match *unplaced {
         Unplaced::Shed {
@@ -589,6 +598,11 @@ fn declined(unplaced: &Unplaced) -> Option<Declined> {
             side: None,
             ..
         } => Some(Declined::Unbound),
+        Unplaced::Shed {
+            reason: ShedReason::PolicyDeclined,
+            emptied_by: PROFILE_OVERRIDE,
+            ..
+        } => Some(Declined::Profile),
         Unplaced::Shed {
             reason: ShedReason::PolicyDeclined,
             emptied_by,
@@ -628,6 +642,9 @@ pub(crate) enum Unnamed {
     /// The policy spec in force binds no single-request plan for the model
     /// ([`Declined::Unbound`]).
     Unbound,
+    /// The request names a profile that its binding cannot take
+    /// ([`Declined::Profile`]).
+    Profile,
     /// Grand Central refused the decision ([`Unplaced::Refused`]).
     Refused,
     /// Grand Central refused the request by a typed word of its own
@@ -654,6 +671,7 @@ impl SingleMiss {
             Unplaced::Refused(_) => Self::Unnamed(Unnamed::Refused),
             Unplaced::Shed { emptied_by, .. } => match declined(unplaced) {
                 Some(Declined::Unbound) => Self::Unnamed(Unnamed::Unbound),
+                Some(Declined::Profile) => Self::Unnamed(Unnamed::Profile),
                 Some(Declined::By(_)) | None => Self::Shed(emptied_by),
             },
             _ => Self::UNSAID,
@@ -1745,7 +1763,8 @@ pub(crate) fn single_failure(
 /// token count asks it only of a miss that says something. A pool nobody
 /// is in keeps its answer, whatever the engine says: a classic pass answers
 /// a model nobody serves the same. Then Grand Central's own verdict, judged
-/// from no pool: no plan bound ([`no_plan_bound`]), a decision it refused
+/// from no pool: no plan bound ([`no_plan_bound`]), a named profile the
+/// binding cannot take ([`unknown_profile`]), a decision it refused
 /// ([`decision_failed`]), or a refusal of the policy spec by the engine's
 /// typed word ([`refusal_answer`]). Then the pool's state ([`failure_from`]),
 /// and where that is neither empty nor a shed, the word the engine shed
@@ -1765,6 +1784,9 @@ pub(crate) fn miss_failure(
         SingleMiss::Unnamed(Unnamed::Unbound) => {
             let refusal = no_plan_bound(model_id, "single-request");
             return PlacementFailure::NoPlanBound(refusal);
+        }
+        SingleMiss::Unnamed(Unnamed::Profile) => {
+            return PlacementFailure::Refused(unknown_profile());
         }
         SingleMiss::Unnamed(Unnamed::Refused) => {
             return PlacementFailure::DecisionFailed(decision_failed(model_id));
@@ -1885,6 +1907,27 @@ pub(crate) fn no_plan_bound(model_id: &str, plan: &'static str) -> Response {
     let message = format!("the policy spec in force binds no {plan} plan for model '{model_id}'");
     let mut response = error::not_implemented(NO_PLAN_BOUND_CODE, message.clone());
     response.extensions_mut().insert(RefusalReason(message));
+    response
+}
+
+/// The client-visible code of [`unknown_profile`].
+pub(crate) const UNKNOWN_PROFILE_CODE: &str = "unknown_policy_profile";
+
+/// The 400 for a request that names a profile its binding cannot take: the
+/// engine's decline under `profile-override`, for a name the request's
+/// header states ([`PROFILE_HEADER`]) under a binding that says
+/// `override: allowed`. The request's own fault and no state of the fleet.
+/// It carries no `Retry-After`, and it is marked terminal for the retry
+/// layer: the same name is declined again. No refusal line is written for
+/// it: the access log has it.
+pub(crate) fn unknown_profile() -> Response {
+    let header = PROFILE_HEADER.as_str();
+    let unknown = format!(
+        "The binding of the policy spec in force cannot take the profile this request names in \
+         {header}"
+    );
+    let mut response = error::bad_request(UNKNOWN_PROFILE_CODE, unknown);
+    mark_non_retryable(&mut response);
     response
 }
 
@@ -3426,11 +3469,19 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 return Err(fail(WorkerRole::Single, PlacementFailure::Refused(answer)));
             }
             // The spec's own verdict, judged from no pool: the pair's
-            // whole, as an unbound pair's is.
-            if declined(&refused) == Some(Declined::Unbound) {
-                let refusal = no_plan_bound(model_id, "encode");
-                let verdict = PlacementFailure::NoPlanBound(refusal);
-                return Err(fail(WorkerRole::Single, verdict));
+            // whole, as an unbound pair's is, and as a pair's is that
+            // names a profile its binding cannot take.
+            match declined(&refused) {
+                Some(Declined::Unbound) => {
+                    let refusal = no_plan_bound(model_id, "encode");
+                    let verdict = PlacementFailure::NoPlanBound(refusal);
+                    return Err(fail(WorkerRole::Single, verdict));
+                }
+                Some(Declined::Profile) => {
+                    let verdict = PlacementFailure::Refused(unknown_profile());
+                    return Err(fail(WorkerRole::Single, verdict));
+                }
+                Some(Declined::By(_)) | None => {}
             }
             return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
         }
@@ -3546,6 +3597,12 @@ fn pair_unplaced(
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
             let verdict = PlacementFailure::NoPlanBound(refusal);
+            return fail(WorkerRole::Single, verdict);
+        }
+        // A name its binding cannot take is the request's own fault: no
+        // side's, and no pool is judged for it.
+        Some(Declined::Profile) => {
+            let verdict = PlacementFailure::Refused(unknown_profile());
             return fail(WorkerRole::Single, verdict);
         }
         Some(Declined::By(name)) => {
@@ -8892,7 +8949,8 @@ pub(crate) mod tests {
     }
 
     /// A miss holds what a route answers by, of the engine's answer. A
-    /// decline under `binding` is a spec that binds no plan. A decision the
+    /// decline under `binding` is a spec that binds no plan, and one under
+    /// `profile-override` a name the binding cannot take. A decision the
     /// engine refused is that. Every other shed keeps its name for the
     /// refusal's line, a decline under another name among them. Any other
     /// answer says nothing, as the gateway's own selection says nothing of
@@ -8909,6 +8967,8 @@ pub(crate) mod tests {
         };
         let unbound = SingleMiss::Unnamed(Unnamed::Unbound);
         assert_eq!(shed(ShedReason::PolicyDeclined, BINDING), unbound);
+        let profile = SingleMiss::Unnamed(Unnamed::Profile);
+        assert_eq!(shed(ShedReason::PolicyDeclined, PROFILE_OVERRIDE), profile);
         let named = SingleMiss::Shed("a-picker");
         assert_eq!(shed(ShedReason::PolicyDeclined, "a-picker"), named);
         let target = SingleMiss::Shed(TARGET_WORKER);
@@ -11733,7 +11793,8 @@ pub(crate) mod tests {
     /// (`RouterConfig::stage_table`). A request that states no such header
     /// goes to the binding's own profile's one worker, and one that names
     /// `turns` takes that profile's turns over the list. A name the binding
-    /// cannot take is the request's miss under the engine's name for it.
+    /// cannot take is the request's miss of that kind, which a route
+    /// answers 400 under a code of its own ([`unknown_profile`]).
     /// The name is the header's bytes, whole: one of other letters, one
     /// that goes on behind a profile's name and one too long to be a name
     /// are each no profile's.
@@ -11792,9 +11853,15 @@ pub(crate) mod tests {
         let turned = turns(&allowed, &naming("turns"));
         assert_eq!(turned.len(), 3, "{turned:?}: the named profile's turns");
         let long = "n".repeat(257);
+        let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
         for name in ["nobody", "Turns", "turns .", long.as_str()] {
-            let miss = placed(&allowed, &naming(name));
-            assert_eq!(miss, Err(SingleMiss::Shed("profile-override")), "{name}");
+            let miss = placed(&allowed, &naming(name)).expect_err(name);
+            assert_eq!(miss, SingleMiss::Unnamed(Unnamed::Profile), "{name}");
+            let answer = match miss_failure(miss, pool.as_slice(), MODEL, false) {
+                PlacementFailure::Refused(answer) => answer,
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{name}");
         }
 
         let locked = under(&spec(r#""profile":"first""#));
@@ -11813,7 +11880,7 @@ pub(crate) mod tests {
     /// `override: allowed`, a request that states no such header takes the
     /// binding's own profile's one pair, and one that names `turns` takes
     /// that profile's turns over both lists. A name the binding cannot take
-    /// is the pair's miss.
+    /// is the pair's miss, answered 400 for no side.
     #[test]
     fn a_pair_names_its_profile_by_its_header() {
         use std::collections::BTreeSet;
@@ -11863,7 +11930,22 @@ pub(crate) mod tests {
         assert_eq!(own.len(), 1, "{own:?}: the binding's own profile");
         let turned = turns(&naming("turns"));
         assert!(turned.len() > 1, "{turned:?}: the named profile's turns");
-        assert!(placed(&naming("nobody")).is_none(), "no profile's name");
+        let nobody = naming("nobody");
+        let inputs = PlacementInputs {
+            headers: Some(&nobody),
+            ..Default::default()
+        };
+        let stated = Stated::nothing;
+        let failed = select_pair(
+            &registry, &policies, MODEL, &index, None, None, inputs, stated, None,
+        );
+        let PairFailure { role, verdict } = *failed.err().expect("no profile's name");
+        assert_eq!(role, WorkerRole::Single);
+        let answer = match verdict {
+            PlacementFailure::Refused(answer) => answer,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
     }
 
     /// A traced single request Grand Central placed records one row, as
@@ -13461,3 +13543,7 @@ mod holders_by_profile;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/limit_refusal.rs"]
 mod limit_refusal;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/unknown_profile.rs"]
+mod unknown_profile;
