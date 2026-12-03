@@ -1175,21 +1175,17 @@ impl WorkerSelectionStage {
 
     /// Who decides a pair's decode asked again behind its prefill's answer
     /// ([`placement::OwnPlacer::decider`]): the gateway's controller where
-    /// this is the pair stage and the gateway stands under one, else the
-    /// gateway's own engine. The dispatch reads it once, for a decode it
-    /// holds ahead of its send. The dispatch of a pair the classic policies
-    /// picked holds none, and reads nothing.
+    /// the gateway stands under one, else the gateway's own engine. The
+    /// pair stage and the encode stage answer alike: an encode request's
+    /// pair is a pair, and its decode's call states no item. The dispatch
+    /// reads it once, for a decode it holds ahead of its send. The dispatch
+    /// of a pair the classic policies picked holds none, and reads nothing.
     ///
-    /// The encode stage asks no controller for a decode again: a controller
-    /// is asked once for an encode request. Its dispatch makes the
-    /// gateway's own engine's call ([`Self::decode_again`]).
+    /// A decode the gateway's own engine placed under a controller asks
+    /// nothing of it: the call's first half states nothing, and its second
+    /// is that engine's own call ([`placement::Asking::ask_decode`]).
     pub(crate) fn decode_decider(&self) -> placement::Decider {
-        let own = placement::OwnPlacer(self.policy_registry.engine());
-        if self.mode == WorkerSelectionMode::PrefillDecode {
-            own.decider(&self.policy_registry)
-        } else {
-            placement::Decider::Here(own)
-        }
+        placement::OwnPlacer(self.policy_registry.engine()).decider(&self.policy_registry)
     }
 
     /// Whether the routing snapshot keeps the body's `rid` for a pair's
@@ -3606,7 +3602,7 @@ impl WorkerSelectionStage {
     /// holds. A controller's shed or its queue is the request's answer: no
     /// classic line names a gap behind it and no ask goes out once more.
     /// The ask made once more is the gateway's own engine's always: a
-    /// controller is asked once a request.
+    /// controller is asked once for a request's first decision.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -7033,8 +7029,8 @@ mod tests {
         /// call that issued nothing leaves its decode as first decided:
         /// both are passed over, and the next pair asked.
         ///
-        /// The pair stage alone asks so. The encode stage of the same
-        /// gateway asks its own engine for a decode again.
+        /// The encode stage of the same gateway names the controller too:
+        /// its own cases ask it for an encode request's decode.
         #[tokio::test]
         async fn a_grpc_pairs_later_decode_is_asked_of_its_controller() {
             const PAIR: [&str; 2] = ["grpc://127.0.0.1:8411", "grpc://127.0.0.1:8412"];
@@ -7066,8 +7062,11 @@ mod tests {
                     WorkerSelectionMode::EncodePrefillDecode,
                     None,
                 );
-                let own = matches!(encode_stage.decode_decider(), placement::Decider::Here(_));
-                assert!(own, "the encode stage asks its own engine again");
+                let asked = matches!(
+                    encode_stage.decode_decider(),
+                    placement::Decider::Controller(_)
+                );
+                assert!(asked, "the encode stage names the controller too");
                 let wire = followed_wire(&app);
                 let ledger = AttemptLedger::default();
                 // The controller's counts on the prefill and on the decode.
