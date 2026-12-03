@@ -27,13 +27,18 @@ const BOUNDED_LABEL_SENTINEL: &str = MODEL_OTHER;
 /// on adversarial or unvalidated input.
 const MAX_MODEL_LABELS: usize = 1024;
 
+/// The longest value, in bytes, a label set admits. A model id, a tool name or
+/// a tenant key is far shorter; a longer value maps to the sentinel and takes
+/// no slot, so a set holds at most its cap times this many bytes of values.
+const MAX_LABEL_BYTES: usize = 256;
+
 static MODEL_LABELS: LazyLock<BoundedLabels> =
     LazyLock::new(|| BoundedLabels::new(MAX_MODEL_LABELS));
 static BOUNDED_LABEL_SENTINEL_ARC: LazyLock<Arc<str>> =
     LazyLock::new(|| Arc::from(BOUNDED_LABEL_SENTINEL));
 
-/// A label set that admits at most `cap` distinct values; everything past
-/// the cap maps to the sentinel `other`.
+/// A label set that admits at most `cap` distinct values, each at most
+/// [`MAX_LABEL_BYTES`] long; everything else maps to the sentinel `other`.
 ///
 /// Distinct values beyond `cap` collapse to the shared sentinel, so untrusted
 /// input (client-supplied model names, model-generated tool names, tenant
@@ -62,10 +67,15 @@ impl BoundedLabels {
     }
 
     /// `s` as the label value: its own interned copy while the set has room,
-    /// the sentinel `other` once it has none.
+    /// the sentinel `other` once it has none or where `s` is longer than
+    /// [`MAX_LABEL_BYTES`].
     pub fn intern(&self, s: &str) -> Arc<str> {
         if let Some(entry) = self.map.get(s) {
             return Arc::clone(entry.value());
+        }
+        // Behind the hit: an admitted value is never too long.
+        if s.len() > MAX_LABEL_BYTES {
+            return Arc::clone(&BOUNDED_LABEL_SENTINEL_ARC);
         }
         let mut admitted = self.admitted.load(Ordering::Relaxed);
         loop {
@@ -496,6 +506,23 @@ mod tests {
         let b2 = labels.intern("m2");
         assert!(Arc::ptr_eq(&b, &b2));
         assert_ne!(&*a, BOUNDED_LABEL_SENTINEL);
+    }
+
+    #[test]
+    fn a_value_longer_than_the_bound_is_the_sentinel_and_takes_no_slot() {
+        let labels = BoundedLabels::new(2);
+
+        let too_long = "m".repeat(MAX_LABEL_BYTES + 1);
+        assert_eq!(&*labels.intern(&too_long), BOUNDED_LABEL_SENTINEL);
+        assert_eq!(labels.map.len(), 0);
+        assert_eq!(labels.admitted.load(Ordering::Relaxed), 0);
+
+        // A value at the bound is admitted, and the slot the long value did
+        // not take still serves a value of its own.
+        let at_bound = "m".repeat(MAX_LABEL_BYTES);
+        assert_eq!(&*labels.intern(&at_bound), at_bound.as_str());
+        assert_eq!(&*labels.intern("m1"), "m1");
+        assert_eq!(labels.map.len(), 2);
     }
 
     #[test]
