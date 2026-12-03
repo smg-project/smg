@@ -185,6 +185,16 @@ struct EncodeStated {
     media: MediaCounts,
 }
 
+/// What the statement of an encode request's items keeps for the ask it
+/// answers ([`WorkerSelectionStage::encode_ask`]): each key's text, the
+/// keys that borrow those texts, and the one key's text.
+#[derive(Default)]
+struct EncodeKeys<'a> {
+    texts: Vec<String>,
+    keys: Vec<Identity<'a>>,
+    one: Option<String>,
+}
+
 /// Worker selection stage: Select appropriate worker(s) based on routing mode
 pub(crate) struct WorkerSelectionStage {
     worker_registry: Arc<WorkerRegistry>,
@@ -253,9 +263,11 @@ impl WorkerSelectionStage {
     /// so neither the overload shed nor the admission queue ever answers.
     /// Checked again after the prefill admission wait of a PD or EPD request,
     /// which can outlast the bound, and after a regular request's wait for
-    /// its controller's answer, which can carry it past the bound. Terminal
-    /// for the retry layer, like every shed, with the same back-off hint as
-    /// the admission queue's refusals.
+    /// its controller's answer, which can carry it past the bound. An encode
+    /// request's wait for its controller's answer, `CONTROLLER_WAIT` at
+    /// most, stands inside the prefill admission: under its budget, and
+    /// ahead of this second check. Terminal for the retry layer, like every
+    /// shed, with the same back-off hint as the admission queue's refusals.
     fn refuse_if_expired(&self, ctx: &RequestContext, accepted: Instant) -> Option<Response> {
         let timeout = self.queue_timeout?;
         let waited = waited_past_timeout(accepted, AcceptedAt::clock_now(), timeout)?;
@@ -1405,6 +1417,7 @@ impl WorkerSelectionStage {
             None,
             inputs,
             stated,
+            None::<placement::NoEncode>,
         )
     }
 
@@ -1446,6 +1459,16 @@ impl WorkerSelectionStage {
     /// request to Grand Central ([`EncodeStated`]): the placement
     /// makes that call where the engine decides, once a pass of the
     /// admission, and a classic selection never makes it.
+    ///
+    /// A gateway under a controller asks it for a request that carries an
+    /// item, here, ahead of the admission, and waits for the answer
+    /// ([`Self::ask_encode`]): the admission selects under its lock and
+    /// waits for nobody. Its first selection places the answer, as the
+    /// request arrives there, and a selection made again behind a wait for
+    /// a slot is the gateway's own. A request with no item is not asked,
+    /// nor is one pinned to a wire. Who decides is read for a request with
+    /// an item alone ([`placement::OwnPlacer::decider`]): one cell for a classic
+    /// gateway, and the controller's under an engine.
     async fn admit_encode_prefill_decode_workers(
         &self,
         model_id: &str,
@@ -1455,6 +1478,27 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         stated: impl Fn() -> EncodeStated + Sync,
     ) -> Result<(AdmittedEpdSelection, PrefillAhead), Response> {
+        // The route keeps its controller's side until the answer is placed:
+        // the ask borrows it.
+        let decider;
+        let mut answer = None;
+        if !encode_item_hashes.is_empty() && demand.wire.is_none() {
+            let own = placement::OwnPlacer(self.policy_registry.engine());
+            decider = own.decider(&self.policy_registry);
+            if let placement::Decider::Controller(asking) = &decider {
+                let ask = self.ask_encode(
+                    asking,
+                    model_id,
+                    inputs,
+                    encode_item_hashes,
+                    demand,
+                    stated(),
+                );
+                if let Some(ask) = ask {
+                    answer = Some(ask.await);
+                }
+            }
+        }
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
@@ -1467,6 +1511,7 @@ impl WorkerSelectionStage {
                     demand,
                     capacity,
                     &stated,
+                    answer.take(),
                 )
             },
             // As for a PD pair: what the prefill's answer owes its send goes
@@ -1519,6 +1564,43 @@ impl WorkerSelectionStage {
                 self.selection_failure(model_id, roles, None, MediaDemands::NONE)
             })
         })
+    }
+
+    /// Asks the controller this gateway is under for an encode request's
+    /// pair and its items' encoders: the first half of the asked placement
+    /// ([`placement::Asking::ask_pair`]), over the generation as it stands
+    /// now. What the request adds for its items is stated as the engine's
+    /// own arm states it ([`Self::encode_ask`]), and the wait that is
+    /// answered holds nothing of it: the arm states it again where the
+    /// answer is placed ([`Self::encode_by_engine`]). The three rules of
+    /// this route, the encoders' places and the gateway's vetoes cross in
+    /// no frame: each is read at that placing, and none is stated here.
+    /// Out of line and cold: a gateway under no controller holds none of it.
+    #[cold]
+    #[inline(never)]
+    fn ask_encode<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        encode_item_hashes: &[Vec<u8>],
+        demand: EpdDemands,
+        stated: EncodeStated,
+    ) -> Option<placement::AskPair<'k>> {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        let mut kept = EncodeKeys::default();
+        let encode = Self::encode_ask(&snapshot, encode_item_hashes, demand, stated, &mut kept);
+        asking.ask_pair(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            &pairs,
+            demand.wire,
+            inputs,
+            stated.stated,
+            Some(encode),
+        )
     }
 
     /// The response for a failed admission: the selection's own verdict when
@@ -3263,10 +3345,16 @@ impl WorkerSelectionStage {
     /// [`placement::select_pair`], and the classic lines assign it no
     /// encoder and ask no policy. `stated` states the request to the engine
     /// ([`EncodeStated`]): the call is made where the engine decides, and
-    /// nowhere else.
+    /// nowhere else. `answer` is the gateway's controller's, where the
+    /// route waited for one ahead of its admission
+    /// ([`Self::ask_encode`]): the engine's arm places the request by it.
     ///
     /// The generation is read here, once, and the selection runs over it
     /// ([`Self::encode_selection_over`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the encode selection's own arguments, and the answer it is handed"
+    )]
     fn placed_encode_prefill_decode_workers(
         &self,
         model_id: &str,
@@ -3275,6 +3363,7 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> EncodeStated,
+        answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         self.encode_selection_over(
@@ -3286,6 +3375,7 @@ impl WorkerSelectionStage {
             prefill_capacity,
             stated,
             None,
+            answer,
         )
     }
 
@@ -3344,6 +3434,16 @@ impl WorkerSelectionStage {
     /// the pair in the three rules' place: a worker that filter leaves out
     /// can stand in the way of a pair the classic lines place, and behind
     /// it the engine places that pair.
+    ///
+    /// `answer` is the gateway's controller's, where the route waited for
+    /// one ahead of its admission ([`Self::ask_encode`]). It answers the
+    /// first ask in the engine's place: the controller's pair and encoders
+    /// on the gateway's own objects of them, and the gateway's own engine
+    /// where the controller gave no answer in time or none of its targets
+    /// holds. A controller's shed or its queue is the request's answer: no
+    /// classic line names a gap behind it and no ask goes out once more.
+    /// The ask made once more is the gateway's own engine's always: a
+    /// controller is asked once a request.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -3359,6 +3459,7 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: EncodeStated,
+        answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
         // The three rules of this route the engine's encode pass does not
@@ -3370,43 +3471,21 @@ impl WorkerSelectionStage {
                 && prepared_decode_is_served(serving, worker)
                 && partition.met_by(worker)
         };
-        let columns = if demand.encode.hints {
-            snapshot.encode_columns(true, hinted_encode_offer)
-        } else {
-            snapshot.encode_columns(false, encode_offer)
-        };
-        let texts: Vec<String> = encode_item_hashes
-            .iter()
-            .map(|hash| hex_encode(hash))
-            .collect();
-        let keys: Vec<Identity<'_>> = texts
-            .iter()
-            .map(|text| Identity::plain(text.as_str()))
-            .collect();
-        let one = (columns.pushes && !demand.image_fanout)
-            .then(|| hex_encode(&one_key(encode_item_hashes)));
-        let mut items = EncodeItems::default();
-        items.keys = &keys;
-        items.one = one.as_deref().map(Identity::plain);
-        items.references = demand.encode.media_refs;
-        items.decode_images = demand.decode_vision;
-        let encode = placement::EncodeAsk {
-            generation: &snapshot,
-            columns,
-            items,
-            media: stated.media,
-            references: match demand.encode.pipeline {
-                PipelinePin::Any => References::None,
-                PipelinePin::Only => References::Caller,
-                PipelinePin::Never => References::Worker,
-            },
-        };
+        let mut kept = EncodeKeys::default();
+        let encode = Self::encode_ask(&snapshot, encode_item_hashes, demand, stated, &mut kept);
+        // A controller's refusal is read ahead of the placing, which takes
+        // the answer whole. The cell hands the answer to the first ask, and
+        // nothing to the one made once more: that one is the gateway's own
+        // engine's.
+        let refused = answer.as_ref().is_some_and(placement::AskedPair::refused);
+        let answer = std::cell::Cell::new(answer);
         // One ask of the engine for the pair and the items' encoders, with
-        // `rule` in the request's filter's place. It is laid into the arm at
-        // its first call, so a request the engine places pays for no call of
-        // it. The one lent to the classic lines stays a call.
+        // `rule` in the request's filter's place. It stays a call at its
+        // first use as at the one lent to the classic lines: laid into the
+        // arm, the request's maker and the assignments' list become calls
+        // of their own, and a request the engine places reads more.
         let ask = {
-            #[inline(always)]
+            #[inline(never)]
             |rule: CandidateFilter<'_>| -> Result<PlacedEpdSelection, Box<PairFailure>> {
                 let mut encoders = Vec::new();
                 let asked = PlacementInputs {
@@ -3425,7 +3504,7 @@ impl WorkerSelectionStage {
                     || stated.stated,
                     Some(encode),
                     |placement| encoders.extend_from_slice(placement.encoders.workers()),
-                    None,
+                    answer.take(),
                 )?;
                 let counted_under = self.policy_registry.side_policy_name(Side::Encode);
                 let assigned = |(item_index, worker)| {
@@ -3443,8 +3522,9 @@ impl WorkerSelectionStage {
         };
         match ask(&ruled) {
             Ok(placed) => Ok(placed),
-            // The placement's own three answers are the request's.
-            Err(failure) if placement_answers(&failure) => {
+            // The placement's own three answers are the request's, and so is
+            // its controller's refusal.
+            Err(failure) if refused || placement_answers(&failure) => {
                 Err(EpdSelectionFailure::Placement(failure))
             }
             Err(_) => self.encode_selection_over(
@@ -3456,7 +3536,58 @@ impl WorkerSelectionStage {
                 prefill_capacity,
                 || stated,
                 Some(&ask),
+                None,
             ),
+        }
+    }
+
+    /// What an encode request with items adds to its pair's request for
+    /// Grand Central ([`placement::EncodeAsk`]). One function states it for
+    /// every ask of the request: the engine's arm
+    /// ([`Self::encode_by_engine`]), and the ask of a controller ahead of
+    /// the admission ([`Self::ask_encode`]), which the arm states again
+    /// behind the wait. The ask borrows its keys' texts, and its caller
+    /// keeps them in `kept` for as long as it reads the ask
+    /// ([`EncodeKeys`]). Laid into each caller.
+    #[inline(always)]
+    fn encode_ask<'a>(
+        snapshot: &'a ModelWorkerSnapshot,
+        encode_item_hashes: &[Vec<u8>],
+        demand: EpdDemands,
+        stated: EncodeStated,
+        kept: &'a mut EncodeKeys<'a>,
+    ) -> placement::EncodeAsk<'a> {
+        let columns = if demand.encode.hints {
+            snapshot.encode_columns(true, hinted_encode_offer)
+        } else {
+            snapshot.encode_columns(false, encode_offer)
+        };
+        let EncodeKeys { texts, keys, one } = kept;
+        *texts = encode_item_hashes
+            .iter()
+            .map(|hash| hex_encode(hash))
+            .collect();
+        *keys = texts
+            .iter()
+            .map(|text| Identity::plain(text.as_str()))
+            .collect();
+        *one = (columns.pushes && !demand.image_fanout)
+            .then(|| hex_encode(&one_key(encode_item_hashes)));
+        let mut items = EncodeItems::default();
+        items.keys = keys;
+        items.one = one.as_deref().map(Identity::plain);
+        items.references = demand.encode.media_refs;
+        items.decode_images = demand.decode_vision;
+        placement::EncodeAsk {
+            generation: snapshot,
+            columns,
+            items,
+            media: stated.media,
+            references: match demand.encode.pipeline {
+                PipelinePin::Any => References::None,
+                PipelinePin::Only => References::Caller,
+                PipelinePin::Never => References::Worker,
+            },
         }
     }
 
@@ -3488,6 +3619,11 @@ impl WorkerSelectionStage {
     /// release. The answer is then no role's own: the stage judges each
     /// role.
     ///
+    /// `answer` is the gateway's controller's, where the route waited for
+    /// one ([`Self::ask_encode`]): it is handed to the engine's
+    /// arm, which a gateway under a controller always takes. A classic
+    /// request's lines read nothing of it.
+    ///
     /// Inlined by force into its two callers, where `again` is a constant:
     /// a classic request's lines hold no test of it.
     #[inline(always)]
@@ -3505,6 +3641,7 @@ impl WorkerSelectionStage {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> EncodeStated,
         again: Option<AskedAgain<'_>>,
+        answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let needs_encode = !encode_item_hashes.is_empty();
         if needs_encode && again.is_none() {
@@ -3521,6 +3658,7 @@ impl WorkerSelectionStage {
                     demand,
                     prefill_capacity,
                     stated(),
+                    answer,
                 );
             }
         }
@@ -3855,6 +3993,7 @@ impl WorkerSelectionStage {
             demand,
             prefill_capacity,
             stated,
+            None,
         )
         .map(|(assignments, prefill, decode, runtime)| {
             (
@@ -4437,6 +4576,41 @@ impl SelectionBench {
             )
             .ok()
             .map(|(encoders, prefill, ..)| (prefill, encoders.len()))
+    }
+
+    /// [`Self::place_encode`] through the stage's admission, as a request
+    /// takes it: the stage reads who decides the request ahead of the
+    /// admission, and the admission's own selection takes the prefill's
+    /// load, which is let go here. A bench's stage is under no controller
+    /// and holds no admission queue: nobody is asked, nothing waits, and the
+    /// one poll answers.
+    pub fn admit_encode(&self, items: &[Vec<u8>]) -> Option<(Arc<dyn Worker>, usize)> {
+        let demand = EpdDemands {
+            wire: None,
+            encode: MediaDemands {
+                vision: true,
+                ..MediaDemands::NONE
+            },
+            decode_vision: false,
+            image_fanout: true,
+            partition: CachePartitionDemand::default(),
+        };
+        let admitted = self.stage.admit_encode_prefill_decode_workers(
+            &self.model,
+            PlacementInputs::default(),
+            None,
+            items,
+            demand,
+            EncodeStated::default,
+        );
+        let mut admitted = std::pin::pin!(admitted);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(Ok(((encoders, prefill, ..), _ahead))) =
+            admitted.as_mut().poll(&mut context)
+        else {
+            return None;
+        };
+        Some((prefill, encoders.len()))
     }
 }
 
@@ -6976,7 +7150,7 @@ mod tests {
     }
 
     /// The gRPC wire constraint of a `runtime` worker: no media refs, any pipeline.
-    fn grpc_wire(runtime: RuntimeType) -> WireConstraint {
+    pub(super) fn grpc_wire(runtime: RuntimeType) -> WireConstraint {
         WireConstraint {
             runtime,
             connection: ConnectionMode::Grpc,
@@ -6987,7 +7161,7 @@ mod tests {
     }
 
     /// A retry context with a retained wire and no extra request constraints.
-    fn dispatch_ctx(model_id: &str, wire: WireConstraint) -> DispatchContext {
+    pub(super) fn dispatch_ctx(model_id: &str, wire: WireConstraint) -> DispatchContext {
         DispatchContext {
             root_request_id: None,
             request_id: None,
@@ -7840,7 +8014,10 @@ mod tests {
 
     /// A registry of the workers `fleet` names by port, role and EC connector,
     /// each fit for an EPD set of `model`.
-    fn ec_registry(model: &str, fleet: &[(u16, WorkerType, &str)]) -> Arc<WorkerRegistry> {
+    pub(super) fn ec_registry(
+        model: &str,
+        fleet: &[(u16, WorkerType, &str)],
+    ) -> Arc<WorkerRegistry> {
         let registry = Arc::new(WorkerRegistry::new());
         for &(port, role, connector) in fleet {
             registry
@@ -18674,3 +18851,7 @@ mod classic_encode_pair_rows;
 #[cfg(test)]
 #[expect(clippy::print_stdout, reason = "a recorder says where its sheets went")]
 mod classic_hard_demand_rows;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/under_controller.rs"]
+mod under_controller;

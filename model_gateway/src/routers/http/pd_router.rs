@@ -3112,6 +3112,7 @@ impl PDRouter {
             None,
             inputs,
             stated,
+            None::<placement::NoEncode>,
         )
     }
 

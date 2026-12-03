@@ -1059,8 +1059,10 @@ fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
 /// as it takes any pair that waits, and so does the end of its gateway.
 /// The word said behind the prefill's dispatch holds nothing: a decode
 /// issued with that prefill has its one deadline behind the prefill's end
-/// and is then released, as it was. A single's lease reads no side, so
-/// the word dispatches it, as it did.
+/// and is then released, as it was. So it is in the order a client says
+/// the words in: the word, then the prefill's dispatch and its end. The
+/// word holds no decode behind the prefill's dispatch. A single's lease
+/// reads no side, so the word dispatches it, as it did.
 #[test]
 fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
     let store = hosted(MemoryStore::new());
@@ -1097,6 +1099,26 @@ fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
     let swept = leases.expire(first + DISPATCH_TTL);
     assert_eq!(swept.len(), 1, "and no second one");
     assert_eq!(leases.get(gateway, LeaseId(3)), None);
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+
+    // The order a client says them in, to the lease's end: the word
+    // while the prefill waits, then the prefill's dispatch and its end.
+    // The decode issued beside it is never sent. The deadline the hold
+    // wrote last stands first; the pass that finds it due gives the
+    // decode its one whole deadline, and the word holds it no longer.
+    let ordered = again + Duration::from_secs(60);
+    issue_pair(leases, pair(5, p, &[d], ordered)).expect("the key is free");
+    assert!(leases.dispatched(gateway, LeaseId(5), on(Side::Encode, 0), ordered));
+    let sent = ordered + Duration::from_secs(60);
+    assert!(leases.expire(sent).is_empty(), "held through the encode");
+    assert!(leases.dispatched(gateway, LeaseId(5), on(Side::Prefill, 0), sent));
+    assert!(leases.completed(gateway, LeaseId(5), &done(Side::Prefill)));
+    let first = sent + DISPATCH_TTL;
+    assert!(leases.expire(first).is_empty(), "the side's own deadline");
+    assert_eq!(booked(&store, &[p, d]), [0, 1]);
+    let swept = leases.expire(first + DISPATCH_TTL);
+    assert_eq!(swept.len(), 1, "and no second one");
+    assert_eq!(leases.get(gateway, LeaseId(5)), None);
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 
     // A single's lease is its one lease under any side.

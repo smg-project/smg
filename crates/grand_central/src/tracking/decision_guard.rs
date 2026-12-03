@@ -810,11 +810,13 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     /// with that prefill stands on a controller's file from here while the
     /// prefill runs, and has the deadline's span from the prefill's end.
     ///
-    /// The deadline does not run for an encode request placed by its
-    /// controller's answer (`Asked::place`, under the feature `follower`):
-    /// that call says the encode side's dispatch where it takes the
-    /// answer, and the controller's file keeps the pair's lease from there
-    /// until this word, however long the encode runs.
+    /// An encode request placed by its controller's answer, where the
+    /// placement names an encoder, has the encode side's dispatch said by
+    /// that call (`Asked::place`, under the feature `follower`). A
+    /// controller that hears it inside the lease's deadline keeps the
+    /// pair's lease from there until this word, however long the encode
+    /// runs. The deadline runs as for any lease where the placement names
+    /// no encoder, and where that word reaches the controller behind it.
     pub fn dispatched(&mut self, now: Instant) {
         self.owed = self.dispatch(self.owed, self.target.id, now);
     }
