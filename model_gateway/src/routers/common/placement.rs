@@ -8015,13 +8015,21 @@ pub(crate) mod tests {
 
         fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
             // An end nobody reported states no status, and is noted by its
-            // class alone.
+            // class alone. One that states tokens is noted with the two
+            // counts behind it (`completed Ok 200 in 7 out 9`).
             let status = match outcome.status {
                 0 => String::new(),
                 status => format!(" {status}"),
             };
+            let tokens = match (outcome.tokens_in, outcome.tokens_out) {
+                (0, 0) => String::new(),
+                (tokens_in, tokens_out) => format!(" in {tokens_in} out {tokens_out}"),
+            };
             let side = self.side(lease);
-            self.note(format!("completed{side} {:?}{status}", outcome.class));
+            self.note(format!(
+                "completed{side} {:?}{status}{tokens}",
+                outcome.class
+            ));
         }
 
         fn on_released(&self, lease: &Lease, reason: ReleaseReason) {

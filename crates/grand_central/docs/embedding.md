@@ -22,6 +22,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A pick's lease books the pick's first target.
 - A single request's pick may come with no lease. The engine issues one where something under the spec in force would hear the lease's words.
 - The host takes a target, then reports its dispatch, and its completion or its release.
+- A host that tells a request's end through a handle (`RequestEnd`) states the answer's tokens once, ahead of that end: `RequestEnd::add_tokens`, or `SharedEnd::add_tokens` for one of several readers. The outcome a stage hears carries the sums. A zero says that none was stated.
 - Of a pick with no lease the host owes the engine no word. It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
 - A host that hands a single list asks the engine itself, with `Decides::decide_under`. A place alone can answer it (`Decided::Alone`): the host sends to that worker and owes the engine no word.
 - A whole answer (`Decided::Whole`) is held with `DecisionGuard::holding`. A guard has nothing to hold of a place: `DecisionGuard::decide_under` answers one as `DecisionRefused::Faulted`.

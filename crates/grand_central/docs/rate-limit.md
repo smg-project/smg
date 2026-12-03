@@ -101,7 +101,7 @@ Here each tenant may send 600 requests and two million tokens a minute. All tena
 - **One charge a request.** It falls at the request's first decision. A retry, a ticket's turn and a pair's decode charge nothing, and a shadow charges nothing. A canary's request is charged once, under its binding's admission.
 - **Each limit judges alone.** A request that an enforced limit refuses charges no limit. Any other request goes on, and it charges each limit that has room for its part. A log-only limit with no room takes nothing and counts `would-refuse`, whatever the other limits answer.
 - **A charge is kept.** A request that is shed later, or whose ticket ends, keeps its charge. The gateway's limiter keeps its own in the same way.
-- **Tokens at the decision.** A limit charges the prompt's tokens. No route reports a lease's tokens today. Until one does, a budget of tokens is a budget of prompt tokens.
+- **Tokens at the decision.** A limit charges the prompt's tokens. On main a gRPC generation's route alone reports a lease's tokens. Until a limit trues up by them, a budget of tokens is a budget of prompt tokens.
 - **Tokens at the end.** From then on a limit takes, at a lease's end, what the end reports beyond its charge: the output's tokens, and the prompt's true count. It trues up only a request that it charged. That can leave a debt, and the refill pays it.
 - **A forgotten counter is a full one.** A counter that has refilled is dropped. A limit counts 65,536 tenants at most. Past that a new tenant passes that limit uncounted, until a counter is dropped.
 - **A pushed spec.** A counter crosses it by its admission's name and its limit's place in the list, where that place keeps its `by`. A changed amount applies at once. A limit that is inserted or reordered takes the spending of its new place.
@@ -155,7 +155,7 @@ On main a route reads no shed's reason but `PolicyDeclined`, and no retry hint. 
 **Under a controller, the controller keeps one counter for every gateway.** It charges a request at the ask that it decides. A gateway's own engine counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet. So set `share` to one over the number of gateways there too. A tenant then gets two budgets at most: the controller's, and the gateways' together.
 
 - One value is new on the wire: the shed's name. The client's door keeps `admission-limit` among the names it reads, as it keeps `binding`. A door without it reads `controller`, and its gateway answers 503, as today.
-- The wire has a field for a request's tenant, size, attempt and phase, and for a lease's token counts. On main a gateway fills the size, the attempt and the phase. It fills a tenant only under a spec that reads one, and no token counts: pieces 6 and 4.
+- The wire has a field for a request's tenant, size, attempt and phase, and for a lease's token counts. On main a gateway fills the size, the attempt and the phase. It fills a tenant only under a spec that reads one: piece 6. It fills the token counts of a gRPC generation alone: piece 4.
 - A new leader starts every counter full. No counter is replicated. What a gateway decides alone reaches no controller's count. A request whose answer came late may be charged twice: at the controller, and at its gateway.
 
 ## What a gateway states
@@ -236,7 +236,7 @@ Each piece lands alone, and an item that is built says so. The first four are wh
 1. **The gateway states the tenant under a limit.** Built, but for the limit's own ask: main states it where a spec reads one, for a realtime session's set-up and a token count as well. A limit by tenant asks it too, from piece 6 on.
 2. **The gateway states each prompt's own size** under a limit of tokens: a batch's whole size, ids by their count, and the body's where a header states ids.
 3. **The gateway answers a limit's refusal.** Its routes read a shed's name and its retry hint, and send the 429. That read is one with the admission step's: a limit adds a name to it.
-4. **The routes report use.** A lease's end states its tokens in and out.
+4. **The routes report use.** A lease's end states its tokens in and out. On main the end of a gRPC generation states them. The HTTP roads, embeddings and classify, and a generation that its reader's own stop ended still state none.
 5. **The list's shape.** Built: the fields, their checks and the schema, with the admission page's rows turned. An admission that is on and states a limit is still refused.
 6. **The counter, log-only**, in a host's own process: both keys and the series. From this piece on, a limit by tenant asks a host for each request's tenant. The piece states the built counter's bytes and its table's. `enforce` is still refused.
 7. **Enforce in a host's own process.** The shed and its hint, the one charge a request, and the reason's docs and the contract's comment widened to a budget.

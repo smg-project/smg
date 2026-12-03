@@ -122,3 +122,16 @@ fn an_outcome_reported_states_its_end_and_no_measure() {
     };
     assert_eq!(reported, literal);
 }
+
+/// A completion's frame carries the outcome's two token counts as they
+/// stand: a gateway's client sends a controller the frame, and a plugin's
+/// host shows it.
+#[cfg(any(feature = "follower", feature = "controller"))]
+#[test]
+fn a_completions_frame_carries_the_outcomes_two_token_counts() {
+    let mut outcome = Outcome::reported(200, TransportClass::Ok);
+    outcome.tokens_in = 7;
+    outcome.tokens_out = 9;
+    let frame = wire::completed(LeaseId(3), &outcome);
+    assert_eq!((frame.tokens_in, frame.tokens_out), (7, 9));
+}
