@@ -678,7 +678,11 @@ def free_kv_events_endpoint(ranks: int = 1, exclude: Iterable[int | None] = ()) 
     ``exclude`` names ports a listener of this process is about to bind (the
     gRPC port, the metrics port): free while the block is drawn, they would
     pass the bind check, and the engine would then fail its bind after its
-    model loaded. A block that holds one, at any rank, is drawn again.
+    model loaded. A block that holds one, at any rank, is drawn again. Ports
+    an engine derives or picks for itself while it starts (SGLang's
+    data-parallel-attention sockets, offset from the gRPC port; a
+    distributed store's) are not named by the launch: a block that lands on
+    one is still caught at the engine's bind, which names the port.
 
     Every engine's own configuration defaults the endpoint to the same fixed
     port, so two engines on one host, or an engine started next to a publisher
