@@ -261,6 +261,20 @@ impl<'a> SourceRead<'a> for ByKeptName<'a> {
     }
 }
 
+/// A request's headers as a view's walk reads them: the headers alone, by
+/// the name the document keeps parsed and by its text where it keeps none.
+/// A view lists headers, and no name of it is an issued id's source: this
+/// read tests no name for one and holds no lent value.
+impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
+    fn by_name(&self, name: &str) -> Option<&'a [u8]> {
+        self.header(name)
+    }
+
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.header_by(name)
+    }
+}
+
 /// The headers of `spec`'s view that a request carries, each named by its
 /// place in the view's list: what `own` answers for a header's name, and
 /// else the header's value where it is text. A value that is not text is
@@ -272,8 +286,6 @@ fn shown<'a>(
     read: &'a dyn HeaderRead,
     own: impl Fn(&str) -> Option<&'a str>,
 ) -> Vec<Header<'a>> {
-    // A view lists headers alone: no name of it is an issued id's.
-    let read = ByKeptName(read, None);
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
         let value = match own(name) {
             Some(text) => text,
