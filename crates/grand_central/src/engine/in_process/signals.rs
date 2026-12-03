@@ -126,13 +126,7 @@ impl PoolMembers {
     /// keeps both for the model and the phase it was first asked for.
     #[inline]
     fn ahead_of(&self, spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
-        let find = || {
-            let engine = spec.engine();
-            let reads = engine.needs_for(model, phase).signal_cells;
-            let asked = engine.holds_labels_for(model, phase)
-                || engine.admission_for(model, phase).is_some();
-            (reads, reads || asked)
-        };
+        let find = || ahead_found(spec, model, phase);
         let (named, asked, words) = self.ahead.get_or_init(|| (model.into(), phase, find()));
         if **named == *model && *asked == phase {
             *words
@@ -140,6 +134,24 @@ impl PoolMembers {
             find()
         }
     }
+}
+
+/// The two words of a list ([`PoolMembers::ahead_of`]) as the document
+/// says them for `model` at `phase`: whether a decision reads a named
+/// signal, and whether a made single request is asked a word ahead.
+///
+/// Out of line and cold: a list asks it once, and a request of another
+/// model or phase than the list's first asks it by itself. In line, the
+/// word of an admission kept one register more on the road that reads the
+/// list's cell: three instructions a decision, counted with Callgrind.
+#[cold]
+#[inline(never)]
+fn ahead_found(spec: &AppliedSpec, model: &str, phase: Phase) -> (bool, bool) {
+    let engine = spec.engine();
+    let reads = engine.needs_for(model, phase).signal_cells;
+    let asked =
+        engine.holds_labels_for(model, phase) || engine.admission_for(model, phase).is_some();
+    (reads, reads || asked)
 }
 
 /// A request's maker as the road of a request asked a word ahead takes it

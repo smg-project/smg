@@ -602,15 +602,16 @@ impl Lines {
     /// ends here. A request may mark a line while this pass runs
     /// ([`Self::fits`]), and the pass writes neither word over a mark
     /// that set its flag. It stores a line's flag only where its own
-    /// word differs from the flag it read, by an exchange from that
-    /// value: one that fails found a mark, and the line counts as
-    /// crossed. Behind its open it reads the flags once more, and closes
-    /// the latch where one is set.
+    /// word differs from the flag it read: where the two agree it stores
+    /// nothing, so a mark laid behind that read stands. Behind its open
+    /// it reads the flags once more, and closes the latch where one is
+    /// set.
     fn latched(&self) {
         let mut crossed = false;
         for (rule, sums) in self.rules.iter().zip(&self.sums) {
-            // The flag is read ahead of the line: a mark laid behind this
-            // read is found by the exchange below.
+            // The flag is read ahead of the line: where the pass's word is
+            // the flag it read, it stores nothing, and a mark laid behind
+            // this read stands.
             let was = sums.crossed.load(Relaxed);
             let (used, limit) = self.used(rule, sums);
             let mut is = sums.workers.load(Relaxed) == 0
@@ -620,7 +621,10 @@ impl Lines {
                     used >= limit
                 };
             // Beside this pass a request alone writes the flag, and it only
-            // sets it: an exchange that fails found its mark.
+            // sets it: the exchange fails only where the pass sets a flag
+            // that a mark set first, and its arm changes nothing then. It
+            // is the guard against a later writer that clears a flag: the
+            // line counts as crossed for this pass.
             if is != was
                 && sums
                     .crossed

@@ -2186,6 +2186,11 @@ impl Loaded<'_, '_> {
                 let counted = || maker.session_counted_under();
                 let spec = &self.document.spec;
                 let lends = |shadow| maker.shadow_ring(spec, shadow);
+                // The engine's own call made the request (`late`): its
+                // decision is kept behind a placement, so the best rows of
+                // its trace are read under a document that keeps a sample
+                // or takes the issue, and under no other.
+                let unread = late.is_some() && !self.document.reads_best_rows();
                 pair::decided(
                     self,
                     &lists,
@@ -2197,12 +2202,10 @@ impl Loaded<'_, '_> {
                     sends_to,
                     counted,
                     &lends,
-                    // The engine's own call made the request (`late`): its
-                    // decision is kept behind a placement, so the best rows
-                    // of its trace are read under a document that keeps a
-                    // sample or takes the issue, and under no other. The
-                    // call says by it whether the decision is its first ask,
-                    // and names the ticket its host hands back.
+                    unread,
+                    // An admission's road reads off the call's request
+                    // whether the decision is its first ask, and the
+                    // ticket its host hands back.
                     late,
                     // Each road of the pair's entry writes the caller's
                     // room by itself.
@@ -2337,7 +2340,7 @@ impl InProcess {
                         counted,
                         &lends,
                         // Its trace is its guard's, which may hand it out.
-                        None,
+                        false,
                     )
                 }
                 _ => single::issued(own, single::over_none(own, &request), &request, now),
