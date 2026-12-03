@@ -10701,6 +10701,30 @@ impl Engine {
         })
     }
 
+    /// Whether the filters of the profile `drawn` draws for fold into the
+    /// engine's one test of a row ([`RowTests::of`]): each is a filter of
+    /// the crate, known by its type. The host of the records asks it of a
+    /// request held to places, before it writes the records at the places
+    /// alone.
+    ///
+    /// Two looks of [`Self::decide`] read every row of a list, also of one
+    /// held to places. The rule for a list a hard filter leaves nobody of
+    /// asks whether any row is over its thresholds and whether any is
+    /// doubted ([`vetoed::emptied`]). A caller that reads the first target
+    /// alone is answered by rank where every row's report is current
+    /// ([`reports_stand`]). Under such a profile a row at no place moves
+    /// neither answer. A pass that lifts a veto keeps a place only where
+    /// the place's own row carries that veto, so a look that an older row
+    /// alone answers opens a pass that keeps nobody, and that pass ends at
+    /// the stage the pass before it ended at. The ranked pass reads the
+    /// rows kept. A host's own hard filter may answer otherwise in the
+    /// rule's passes, which set the tried list aside: under a profile that
+    /// holds one, every record is written.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn folds(&self, drawn: Drawn) -> bool {
+        self.row_tests[usize::from(drawn.index)].is_some()
+    }
+
     /// [`Self::decide`] for a decision that is a draw's ([`Self::drawn_for`]
     /// said so of these facts and this pool), by a host that keeps the
     /// fixed half of its rows and writes a row's record when the decision
@@ -10721,12 +10745,16 @@ impl Engine {
     ///
     /// The host asks it of no request held to places
     /// ([`Constraints::places`]). The whole pass opens its set with the
-    /// places, so no draw answers such a request: the host writes its list
-    /// whole and asks [`Self::decide`], as it does where
-    /// [`Self::drawn_for`] says no draw. That question reads no
-    /// constraint, so the host asks this one of its own. A debug build
-    /// asserts it, and [`Self::decide_claimed`] leaves such a request
-    /// before it comes here.
+    /// places, so no draw answers such a request: the host asks
+    /// [`Self::decide`], as it does where [`Self::drawn_for`] says no
+    /// draw. That question reads no constraint, so the host asks this
+    /// one of its own. A debug build asserts it, and
+    /// [`Self::decide_claimed`] leaves such a request before it comes
+    /// here. Under a profile that draw is found for, every stage reads a
+    /// row alone, and [`Self::decide`] opens its set with the places. Its
+    /// looks at every row of the list move no answer where the profile's
+    /// filters fold into one test of a row ([`Self::folds`]): there its
+    /// host may write the records at the places alone.
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,
