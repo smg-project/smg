@@ -98,6 +98,9 @@
                 "prefix_hash"
               ]
             },
+            "prefillDpAware": { "type": ["boolean", "null"] },
+            "decodeDpAware": { "type": ["boolean", "null"] },
+            "encodeDpAware": { "type": ["boolean", "null"] },
             "encodePolicy": {
               "type": "string",
               "enum": ["", "random", "round_robin", "consistent_hashing"]

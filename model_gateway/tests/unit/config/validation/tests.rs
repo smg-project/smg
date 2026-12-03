@@ -669,7 +669,7 @@ fn runtime_worker_threads_above_the_ceiling_are_rejected_on_every_host_alike() {
 fn the_minimum_tokens_scheduler_warns_without_a_refusal() {
     let warning = dp_minimum_tokens_scheduler_scope_warning(true).expect("a warning");
     assert!(
-        warning.contains("chooses nothing for an engine that reports its data-parallel size")
+        warning.contains("chooses nothing for an engine registered as separate rank workers")
             && warning.contains("HTTP prefill-decode router"),
         "{warning}"
     );

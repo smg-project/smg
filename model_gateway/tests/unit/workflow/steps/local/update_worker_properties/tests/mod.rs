@@ -97,6 +97,7 @@ fn make_context(
         updated_workers: None,
         refresh_discovered_labels: false,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: Some(snapshot),
     };
     WorkflowContext::new(WorkflowInstanceId::new(), data)
@@ -158,6 +159,7 @@ fn make_refresh_context(
         updated_workers: None,
         refresh_discovered_labels: true,
         fresh_engine_labels: Some(fresh),
+        expanded_zmq_source: None,
         snapshot: Some(snapshot),
     };
     WorkflowContext::new(WorkflowInstanceId::new(), data)
@@ -167,6 +169,24 @@ fn make_refresh_context(
 #[track_caller]
 fn step_succeeds(result: WorkflowResult<StepResult>) {
     assert_eq!(result.unwrap(), StepResult::Success);
+}
+
+#[tokio::test]
+async fn a_connected_group_with_unchanged_labels_installs_its_ranks_in_the_policy() {
+    use smg_worker::test_support::connected_zmq_group;
+
+    use crate::workflow::steps::local::UpdatePoliciesForWorkerStep;
+    let worker = connected_zmq_group("ipc:///tmp/smg-unchanged-labels", 2);
+    let host = make_app_context(std::slice::from_ref(&worker));
+    let mut context = make_refresh_context(Arc::clone(&host), Arc::clone(&worker), HashMap::new());
+    step_succeeds(UpdateWorkerPropertiesStep.execute(&mut context).await);
+    let ranks = context.data.updated_workers.clone().unwrap();
+    assert_eq!(ranks.len(), 2);
+    assert!(context.data.expanded_zmq_source.is_some());
+    step_succeeds(UpdatePoliciesForWorkerStep.execute(&mut context).await);
+    for rank in ranks {
+        assert!(rank.completion_sink().is_some());
+    }
 }
 
 /// A gRPC decode worker over `labels`, with `discovered` on record as the
@@ -1580,6 +1600,7 @@ async fn a_refused_rank_leaves_no_partial_update_behind() {
         updated_workers: None,
         refresh_discovered_labels: false,
         fresh_engine_labels: None,
+        expanded_zmq_source: None,
         snapshot: Some(snapshot_of(
             &app_ctx,
             &[Arc::clone(&first), Arc::clone(&second)],

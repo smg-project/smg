@@ -328,6 +328,10 @@ impl WorkflowHost for AppContext {
         &self.registration_settings
     }
 
+    fn discovers_zmq_ranks(&self) -> bool {
+        !self.follows_controller()
+    }
+
     fn engine_connector(&self) -> Arc<dyn EngineConnector> {
         Arc::clone(&self.engine_connector)
     }

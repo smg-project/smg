@@ -309,6 +309,25 @@ async fn an_http_width_hint_still_requires_loads_for_every_rank() {
     }
 }
 
+/// A grouped role has no rank workers to read loads for. The engine's DP
+/// report is still available to other metadata consumers.
+#[tokio::test]
+async fn a_grouped_prefill_skips_the_rank_load_probe() {
+    let (base, reads) = engine_with_loads(StatusCode::OK, loads_of(&[0, 1])).await;
+    let mut ctx = http_context(&base, 2);
+    ctx.data.config.worker_type = WorkerType::Prefill;
+    let mut settings = registration_settings();
+    settings.dp_awareness.prefill = false;
+    ctx.data.host = Some(ProbingHost::with_settings(
+        settings,
+        ScriptedConnector::default(),
+    ));
+
+    DiscoverDpInfoStep.execute(&mut ctx).await.unwrap();
+    assert!(ctx.data.dp_info.is_none());
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}
+
 /// A ZMQ worker's shape is its spec's, with the model its labels name.
 #[tokio::test]
 async fn a_zmq_workers_shape_is_its_specs() {

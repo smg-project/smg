@@ -98,9 +98,9 @@ pub struct RouterConfig {
     pub startup_worker_runtime_type: Option<RuntimeType>,
     /// DP engines per registered endpoint unless its worker spec sets `dp_size`.
     /// A reported HTTP or gRPC width takes precedence.
-    /// For ZMQ a count above one expects that many engines on the shared socket set
-    /// and registers each rank separately. Otherwise the handshake uses the engine's
-    /// declaration and registration keeps one worker per endpoint.
+    /// For ZMQ this is the number of engines to await on the shared sockets.
+    /// With no count, the handshake awaits the declared group size (one when
+    /// omitted). A DP-aware role exposes the group's individually routable ranks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_count: Option<usize>,
     /// DP engines per registered prefill endpoint, overriding the shared count.
@@ -484,11 +484,18 @@ pub struct RouterConfig {
     /// `SMG_LOG_MM_TIMING`.
     #[serde(default)]
     pub log_mm_timing: bool,
-    /// Deprecated, accepted and ignored: every registration reads an
-    /// engine's data-parallel size and registers one worker per rank, with
-    /// this set or not. Start-up warns when it is set.
+    /// Deprecated global switch, accepted and ignored. Start-up warns when it is set.
     #[serde(default)]
     pub dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the prefill pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub prefill_dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the decode pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub decode_dp_aware: bool,
+    /// Register one worker per routable data-parallel rank for the encode pool.
+    #[serde(default = "default_role_dp_aware")]
+    pub encode_dp_aware: bool,
     #[serde(default)]
     pub dp_minimum_tokens_scheduler: bool,
     pub api_key: Option<String>,
@@ -942,6 +949,10 @@ fn default_load_monitor_interval_secs() -> u64 {
     10
 }
 
+fn default_role_dp_aware() -> bool {
+    true
+}
+
 fn default_worker_overload_protection() -> bool {
     true
 }
@@ -1376,11 +1387,8 @@ impl Default for RoutingKeyOverrideConfig {
 }
 
 /// How a request with a sticky key is placed on the engines (data-parallel
-/// ranks) of a grouped worker: one worker URL whose socket set several
-/// engines dial, as many as they declare at the handshake. A group given a
-/// count (`--engine-count` above one, or `dp_size` on its spec) is
-/// registered as one worker per engine and is not a grouped worker: there
-/// the routing policy's pick is the rank, and this setting does nothing.
+/// ranks) of a grouped worker. An endpoint exposed as rank workers is already
+/// pinned by the routing policy's choice.
 /// Routing policies see the group as one worker, and its
 /// connection otherwise sends each request to its least-loaded engine,
 /// which scatters one conversation's turns over the engines' separate
@@ -2096,6 +2104,9 @@ impl Default for RouterConfig {
             rdma_slot_ttl_s: None,
             log_mm_timing: false,
             dp_aware: false,
+            prefill_dp_aware: default_role_dp_aware(),
+            decode_dp_aware: default_role_dp_aware(),
+            encode_dp_aware: default_role_dp_aware(),
             dp_minimum_tokens_scheduler: false,
             api_key: None,
             tenant_api_keys: Vec::new(),
@@ -2512,6 +2523,17 @@ mod tests {
         let defaulted: RouterConfig = serde_json::from_value(without).unwrap();
         assert_eq!(defaulted.worker_overload_waiting_requests, Some(8));
         assert_eq!(defaulted.worker_overload_token_usage, Some(0.8));
+    }
+
+    #[test]
+    fn role_dp_awareness_defaults_to_true_in_existing_configs() {
+        let mut old = serde_json::to_value(RouterConfig::default()).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        for role in ["prefill_dp_aware", "decode_dp_aware", "encode_dp_aware"] {
+            assert_eq!(fields.remove(role), Some(serde_json::Value::Bool(true)));
+        }
+        let restored: RouterConfig = serde_json::from_value(old).unwrap();
+        assert!(restored.prefill_dp_aware && restored.decode_dp_aware && restored.encode_dp_aware);
     }
 
     #[test]

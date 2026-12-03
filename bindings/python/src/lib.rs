@@ -559,6 +559,7 @@ struct Router {
     control_plane_auth: Option<PyControlPlaneAuthConfig>,
     cors_allowed_origins: Vec<String>,
     debug_headers: bool,
+    decode_dp_aware: bool,
     decode_engine_count: Option<usize>,
     decode_expected_workers: Option<usize>,
     decode_min_ready_percent: Option<u8>,
@@ -587,6 +588,7 @@ struct Router {
     enable_rl: bool,
     enable_trace: bool,
     enable_wasm: bool,
+    encode_dp_aware: bool,
     encode_engine_count: Option<usize>,
     encode_policy: Option<PolicyType>,
     encode_selector: HashMap<String, String>,
@@ -672,6 +674,7 @@ struct Router {
     policy_spec: Option<String>,
     postgres_config: Option<PyPostgresConfig>,
     power_of_two_load_metric: String,
+    prefill_dp_aware: bool,
     prefill_engine_count: Option<usize>,
     prefill_expected_workers: Option<usize>,
     prefill_max_inflight_requests_per_worker: i32,
@@ -1576,6 +1579,9 @@ impl Router {
             .maybe_storage_hook_wasm_path(self.storage_hook_wasm_path.as_deref())
             .enable_wasm(self.enable_wasm)
             .dp_aware(self.dp_aware)
+            .prefill_dp_aware(self.prefill_dp_aware)
+            .decode_dp_aware(self.decode_dp_aware)
+            .encode_dp_aware(self.encode_dp_aware)
             .engine_metrics(self.engine_metrics)
             .pd_pairing_mode(pd_pairing_mode)
             .grouped_dp_sticky(grouped_dp_sticky)
@@ -1678,6 +1684,7 @@ impl Router {
         control_plane_auth = None,
         cors_allowed_origins = vec![],
         debug_headers = false,
+        decode_dp_aware = true,
         decode_engine_count = None,
         decode_expected_workers = None,
         decode_min_ready_percent = None,
@@ -1702,6 +1709,7 @@ impl Router {
         enable_rl = false,
         enable_trace = false,
         enable_wasm = false,
+        encode_dp_aware = true,
         encode_engine_count = None,
         encode_policy = None,
         encode_selector = HashMap::new(),
@@ -1784,6 +1792,7 @@ impl Router {
         policy_spec = None,
         postgres_config = None,
         power_of_two_load_metric = String::from("expected_wait"),
+        prefill_dp_aware = true,
         prefill_engine_count = None,
         prefill_expected_workers = None,
         prefill_max_inflight_requests_per_worker = -1,
@@ -1920,6 +1929,7 @@ impl Router {
         control_plane_auth: Option<PyControlPlaneAuthConfig>,
         cors_allowed_origins: Vec<String>,
         debug_headers: bool,
+        decode_dp_aware: bool,
         decode_engine_count: Option<usize>,
         decode_expected_workers: Option<usize>,
         decode_min_ready_percent: Option<u8>,
@@ -1944,6 +1954,7 @@ impl Router {
         enable_rl: bool,
         enable_trace: bool,
         enable_wasm: bool,
+        encode_dp_aware: bool,
         encode_engine_count: Option<usize>,
         encode_policy: Option<PolicyType>,
         encode_selector: HashMap<String, String>,
@@ -2026,6 +2037,7 @@ impl Router {
         policy_spec: Option<String>,
         postgres_config: Option<PyPostgresConfig>,
         power_of_two_load_metric: String,
+        prefill_dp_aware: bool,
         prefill_engine_count: Option<usize>,
         prefill_expected_workers: Option<usize>,
         prefill_max_inflight_requests_per_worker: i32,
@@ -2218,6 +2230,7 @@ impl Router {
             control_plane_auth,
             cors_allowed_origins,
             debug_headers,
+            decode_dp_aware,
             decode_engine_count,
             decode_expected_workers,
             decode_min_ready_percent,
@@ -2242,6 +2255,7 @@ impl Router {
             enable_rl,
             enable_trace,
             enable_wasm,
+            encode_dp_aware,
             encode_engine_count,
             encode_policy,
             encode_selector,
@@ -2324,6 +2338,7 @@ impl Router {
             policy_spec,
             postgres_config,
             power_of_two_load_metric,
+            prefill_dp_aware,
             prefill_engine_count,
             prefill_expected_workers,
             prefill_max_inflight_requests_per_worker,

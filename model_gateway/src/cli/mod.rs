@@ -315,6 +315,18 @@ struct RoutingArgs {
     #[arg(long, num_args = 0.., help_heading = "Worker Configuration")]
     worker_urls: Vec<String>,
 
+    /// Register one worker per routable prefill rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    prefill_dp_aware: bool,
+
+    /// Register one worker per routable decode rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    decode_dp_aware: bool,
+
+    /// Register one worker per routable encode rank. Set false to route to the whole group.
+    #[arg(long, action = ArgAction::Set, default_value_t = true, help_heading = "Worker Configuration")]
+    encode_dp_aware: bool,
+
     /// Max pending control-plane jobs (worker add/remove, tokenizer, MCP,
     /// WASM). Size to fleet scale so a service-discovery reconcile pass can
     /// enqueue every worker without blocking.
@@ -326,10 +338,10 @@ struct RoutingArgs {
     job_queue_concurrency: usize,
 
     /// DP engines per registered endpoint unless its worker spec sets dp_size.
-    /// On HTTP and gRPC this fills a missing width only where the worker can route
-    /// and report each rank.
-    /// A ZMQ count above one waits for that many engines and registers each rank.
-    /// With no count or a count of one, a ZMQ endpoint stays grouped.
+    /// HTTP and gRPC use the count when the engine reports no width and supports
+    /// per-rank routing. ZMQ awaits this many engines, or the group's declared
+    /// count when omitted. Each role's DP awareness controls whether its ranks
+    /// register as individual workers.
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
     engine_count: Option<usize>,
 
@@ -642,8 +654,7 @@ struct RoutingArgs {
     #[arg(long, default_value = "expected_wait", value_parser = parse_power_of_two_load_metric, help_heading = "Routing Policy")]
     power_of_two_load_metric: PowerOfTwoLoadMetric,
 
-    /// Deprecated, accepted and ignored: every registration reads an engine's
-    /// data-parallel size and registers one worker per rank (warned at start-up)
+    /// Deprecated global DP-awareness switch, accepted and ignored (warned at start-up)
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     dp_aware: bool,
 
@@ -685,14 +696,10 @@ struct RoutingArgs {
     #[arg(long, num_args = 0.., default_value = "x-smg-routing-key", value_parser = parse_routing_key_header, help_heading = "Routing Policy")]
     routing_key_headers: Vec<String>,
 
-    /// Whether, and how, a request that carries a routing key is pinned to
-    /// one engine of a grouped data-parallel worker (a ZMQ worker given no
-    /// engine count, whose socket set as many engines dial as they declare),
-    /// so a conversation keeps one engine's prefix cache. A worker given
-    /// --engine-count registers as one worker per engine, where the
-    /// routing policy picks the engine and this option does nothing. The key
-    /// is the sticky-session key: the first valid --routing-key-headers
-    /// header, or the body rid under --routing-key-override
+    /// Pin requests with a routing key to an engine of a grouped ZMQ worker,
+    /// so a conversation can reuse its prefix cache. Rank workers are already
+    /// pinned by the policy's choice. The key is the first valid
+    /// --routing-key-headers header, or the body rid under --routing-key-override.
     #[arg(
         long,
         value_enum,
@@ -705,11 +712,9 @@ struct RoutingArgs {
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     enable_igw: bool,
 
-    /// Choose a data-parallel rank per request from the ranks' reported token
-    /// loads: the HTTP prefill-decode router, for an engine registered as one
-    /// worker. An engine that reports its data-parallel size registers as one
-    /// worker per rank and the policy's pick among them is the rank choice, so
-    /// this flag chooses nothing there (warned at start-up)
+    /// Choose a data-parallel rank from its reported token load when the HTTP
+    /// prefill-decode router selects a grouped worker. Selecting a rank worker
+    /// already pins the request to that rank.
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     dp_minimum_tokens_scheduler: bool,
 
@@ -3669,6 +3674,34 @@ mod tests {
 
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.stream_body_stall_timeout_secs, 300);
+    }
+
+    #[test]
+    fn role_dp_awareness_flows_into_worker_registration() {
+        use smg_worker::worker::WorkerType;
+
+        for (flag, grouped) in [
+            ("--prefill-dp-aware", WorkerType::Prefill),
+            ("--decode-dp-aware", WorkerType::Decode),
+            ("--encode-dp-aware", WorkerType::Encode),
+        ] {
+            let router = cli_args_from(&[flag, "false"])
+                .to_router_config(vec![], vec![])
+                .unwrap();
+            let settings = router.registration_settings();
+            for role in [
+                WorkerType::Regular,
+                WorkerType::Prefill,
+                WorkerType::Decode,
+                WorkerType::Encode,
+            ] {
+                assert_eq!(
+                    settings.dp_aware_for(role),
+                    role != grouped,
+                    "{flag}, {role}"
+                );
+            }
+        }
     }
 
     /// The connection-level timeouts of the HTTP edge are router settings
