@@ -6,7 +6,9 @@
 use std::cell::Cell;
 
 use super::{
-    super::{Binding, Engine, Filter, Plan, Profile, Scorer, TieBand, WeightedScorer},
+    super::{
+        Binding, Engine, Filter, Marks, Picker, Plan, Profile, Scorer, TieBand, WeightedScorer,
+    },
     PoolRows,
 };
 use crate::{
@@ -14,7 +16,7 @@ use crate::{
         AppliedSpec, Assignment, Needs, OverloadSpec, PolicySpec, Recovery, RulePlaced,
     },
     engine::{
-        decision::{Decision, Overlap, MAX_TARGETS},
+        decision::{Decision, Overlap, Targets, MAX_TARGETS},
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{
             AffinityFacts, Candidate, Constraints, Health, Identity, PoolFacts, RequestFacts,
@@ -875,6 +877,136 @@ fn a_walk_that_counts_a_row_it_did_not_keep_is_left_to_the_whole_decision() {
         let walked = engine.decide_keyed_among(&request, &listed, &cx, true, || first_alone);
         assert!(walked.is_none(), "first alone: {first_alone}");
         assert_eq!(listed.read(), 1, "first alone: {first_alone}");
+    }
+}
+
+/// A scorer that places a keyed request by itself, on the list's first
+/// row, and answers row by row. It weighs every holder where it is told to
+/// ([`Scorer::weighs_every_holder`]).
+#[derive(Debug)]
+struct OwnsAndWeighs(bool);
+
+impl Lifecycle for OwnsAndWeighs {}
+
+impl Scorer for OwnsAndWeighs {
+    fn name(&self) -> &'static str {
+        "owns-and-weighs"
+    }
+
+    fn score(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &[u32], out: &mut [f32]) -> TieBand {
+        out.fill(1.0);
+        TieBand::NORMALIZED
+    }
+
+    fn row_wise(&self) -> bool {
+        true
+    }
+
+    fn weighs_every_holder(&self) -> bool {
+        self.0
+    }
+
+    fn owns(&self) -> bool {
+        true
+    }
+
+    fn own_by_place(
+        &self,
+        _: &RequestFacts<'_>,
+        _: usize,
+        _: &dyn Fn(WorkerId) -> Option<u32>,
+        keep: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
+        usize::from(keep(0))
+    }
+
+    fn needs(&self) -> Needs {
+        Needs {
+            ring: true,
+            ..Needs::default()
+        }
+    }
+}
+
+/// A host's picker that takes the best scores of every row, as `best`
+/// does, and says that it draws first and that the rows named join it.
+#[derive(Debug)]
+struct BestJoined;
+
+impl Lifecycle for BestJoined {}
+
+impl Picker for BestJoined {
+    fn name(&self) -> &'static str {
+        "best-joined"
+    }
+
+    fn pick(
+        &self,
+        facts: &RequestFacts<'_>,
+        candidates: &[Candidate],
+        kept: &[u32],
+        scores: &[f32],
+        band: TieBand,
+        out: &mut Targets,
+    ) {
+        Best.pick(facts, candidates, kept, scores, band, out);
+    }
+
+    fn draws_first(&self) -> bool {
+        true
+    }
+
+    fn joined_by_named(&self) -> bool {
+        true
+    }
+
+    fn takes_best(&self) -> bool {
+        true
+    }
+}
+
+/// A profile that may draw is the whole decision's, and no row is read for
+/// it here: under a picker that draws first and the rows named join,
+/// whether its scorer weighs every holder or not. Either way the profile
+/// draws for some of its requests, by tests the whole decision makes.
+/// Under `best`, which draws nothing, the same scorer's request is walked.
+#[test]
+fn a_profile_that_may_draw_is_not_walked_whatever_its_scorer_says_of_every_holder() {
+    let mut rows = pool(16, 61, 0, 0);
+    let ring = ringed(&mut rows, 61);
+    let listed = Listed::of(&rows);
+    let cx = Constraints::default();
+    let request = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(9),
+        ring: Some(&ring),
+        ring_positions: &[0],
+        ..RequestFacts::default()
+    };
+    for every in [false, true] {
+        let mut profile = profile_of("drawn", Box::new(OwnsAndWeighs(every)));
+        profile.picker = Box::new(BestJoined);
+        let engine = Engine::new(vec![profile], vec![single(None)], 1, Needs::default());
+        let draws = if every {
+            Marks::EVERY_HOLDER
+        } else {
+            Marks::DRAWS_FIRST | Marks::JOINED
+        };
+        assert_eq!(engine.marks[0].first(), draws | Marks::OWNS, "{every}");
+        listed.read();
+        let left = engine.decide_keyed(&request, &listed, &cx);
+        assert!(left.is_none(), "the word {every}: the whole decision's");
+        assert_eq!(listed.read(), 0, "the word {every}: no row is read");
+
+        let walked = profile_of("walked", Box::new(OwnsAndWeighs(every)));
+        let engine = Engine::new(vec![walked], vec![single(None)], 1, Needs::default());
+        assert_eq!(engine.marks[0].first(), Marks::OWNS, "{every}");
+        let walk = engine.decide_keyed(&request, &listed, &cx);
+        assert!(
+            walk.is_some(),
+            "the word {every}: under `best` the ring walks"
+        );
+        assert_eq!(listed.read(), 1, "the word {every}: one row");
     }
 }
 

@@ -558,8 +558,15 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
 
     let engine_of =
         |profile| Engine::new(vec![profile], vec![single_binding()], 1, Needs::default());
+    // The lookup's last word. The word asked alone answers alike
+    // ([`Engine::refuses_by_reports`]): a served decision asks that one.
+    let word = |engine: &Engine, phase| {
+        let (_, _, word) = engine.reads_for("m", phase);
+        assert_eq!(engine.refuses_by_reports("m", phase), word, "{phase:?}");
+        word
+    };
     let plain = engine_of(least_requests_profile());
-    assert!(!plain.reads_for("m", Phase::Single).2);
+    assert!(!word(&plain, Phase::Single));
     // A filter that says nothing, and a scorer that says nothing: each
     // is taken as a stage that may refuse, and its word is the
     // profile's.
@@ -577,7 +584,7 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
     let (_, shown, by_reports) = engine_of(filtered()).reads_for("m", Phase::Single);
     assert!(by_reports, "the filter's word is the profile's");
     assert!(!shown, "no plugin is shown its rows");
-    let scored = engine_of(scored).reads_for("m", Phase::Single).2;
+    let scored = word(&engine_of(scored), Phase::Single);
     assert!(scored, "the scorer's word is the profile's");
     // A decode binding with no pair carries its own profile's word.
     let decode = || Binding {
@@ -585,7 +592,7 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
         ..single_binding()
     };
     let alone = Engine::new(vec![filtered()], vec![decode()], 1, Needs::default());
-    assert!(alone.reads_for("m", Phase::Decode).2);
+    assert!(word(&alone, Phase::Decode));
     // A decode binding of a profile with no such stage stands ahead of
     // a pair binding whose decode side holds one: the decode decision
     // carries the pair's word, as it carries the pair's needs.
@@ -601,8 +608,8 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
         1,
         Needs::default(),
     );
-    assert!(!ahead.reads_for("m", Phase::Prefill).2);
-    assert!(ahead.reads_for("m", Phase::Decode).2);
+    assert!(!word(&ahead, Phase::Prefill));
+    assert!(word(&ahead, Phase::Decode));
     // An encode binding of a profile with no such stage stands ahead of
     // an `epd` binding whose encode side holds one: the encode decision
     // carries the pair's word the same way. A pair of two sides names
@@ -624,9 +631,34 @@ fn a_profile_whose_stage_may_refuse_by_reports_says_so_at_the_lookup() {
         )
     };
     let three = behind(Plan::Epd { encode: 1 });
-    assert!(three.reads_for("m", Phase::Encode).2);
-    assert!(!three.reads_for("m", Phase::Decode).2);
-    assert!(!behind(Plan::PdPair).reads_for("m", Phase::Encode).2);
+    assert!(word(&three, Phase::Encode));
+    assert!(!word(&three, Phase::Decode));
+    assert!(!word(&behind(Plan::PdPair), Phase::Encode));
+    // A shadow's stage refuses no request: under a shadow of either word,
+    // a single's or a side's of a pair, the binding's word is its live
+    // profile's, asked either way.
+    let under = |live: Profile, shadow: Profile, binding: Binding| {
+        Engine::new(vec![live, shadow], vec![binding], 1, Needs::default())
+    };
+    let single = || Binding {
+        shadow: Some(1),
+        ..single_binding()
+    };
+    let sides = || Binding {
+        shadow: Some(1),
+        decode_shadow: Some(1),
+        ..pair_binding()
+    };
+    let quiet = under(least_requests_profile(), filtered(), single());
+    assert!(!word(&quiet, Phase::Single));
+    let refusing = under(filtered(), least_requests_profile(), single());
+    assert!(word(&refusing, Phase::Single));
+    for phase in [Phase::Prefill, Phase::Decode] {
+        let quiet = under(least_requests_profile(), filtered(), sides());
+        assert!(!word(&quiet, phase), "{phase:?}");
+        let refusing = under(filtered(), least_requests_profile(), sides());
+        assert!(word(&refusing, phase), "{phase:?}");
+    }
 }
 
 /// A profile that shows its rows to a plugin says so by the engine's one

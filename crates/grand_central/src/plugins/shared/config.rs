@@ -59,20 +59,10 @@ pub struct Exposure {
     pub headers: HeaderSet,
 }
 
-/// What a stage does when its plugin cannot answer (a trap, an exhausted
-/// budget, a decline without a fallback stage, an open breaker).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Failure {
-    /// The stage steps aside: a filter keeps every row, a scorer writes a
-    /// flat score, a picker ranks by the combined scores.
-    #[default]
-    Open,
-    /// The decision sheds, naming the stage: a filter empties the pool, a
-    /// picker declines. A scorer has no shed path and writes a flat score
-    /// under either policy.
-    Closed,
-}
+/// What a stage does when its plugin cannot answer: the word a document
+/// writes of a plugin it names (`plugins.<name>.failure`), and a row's own
+/// for the stages a host builds in code. One type states both.
+pub use crate::document::spec::PluginFailure as Failure;
 
 /// When the plugin is bypassed to its fallbacks for a cool-down: this many
 /// failures (traps, invalid answers, the budget hits the plugin ran out of

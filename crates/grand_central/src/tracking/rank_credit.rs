@@ -20,8 +20,13 @@ use arc_swap::ArcSwap;
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxBuildHasher;
 
+#[cfg(feature = "in-process")]
+use crate::engine::decision::Share;
 use crate::{
-    engine::{decision::Target, view::WorkerId},
+    engine::{
+        decision::Target,
+        view::{tokens_or_text, WorkerId},
+    },
     tracking::lease::{Lease, Membership, Side},
 };
 
@@ -140,8 +145,15 @@ impl SendSize {
     /// as an estimate ([`Lease::prompt_size`]). A lease a frame's one count
     /// made states that count.
     pub(crate) const fn of(lease: &Lease) -> Self {
-        match lease.tokens {
-            0 => Self::estimated(lease.prompt_size()),
+        Self::stating(lease.tokens, lease.bytes)
+    }
+
+    /// The size of a dispatch whose request stated `tokens`, and `bytes`
+    /// of text where it stated none: what a lease states of its request
+    /// ([`Self::of`]), for a send that no lease states.
+    pub(crate) const fn stating(tokens: u32, bytes: u32) -> Self {
+        match tokens {
+            0 => Self::estimated(tokens_or_text(0, bytes)),
             tokens => Self::stated(tokens),
         }
     }
@@ -186,6 +198,9 @@ impl Dispatches {
     /// oldest. Instants mostly rise, so the newest is asked
     /// first: a dispatch no older than it is a push, and the place is
     /// searched for the one that is.
+    // In line at its callers: as a call it costs each record of a send 12
+    // instructions, counted with Callgrind.
+    #[inline(always)]
     fn hold(&mut self, at_micros: u64, size: SendSize) {
         let newest = self.0.back().map(|&(held_at, _)| held_at);
         if newest.is_some_and(|newest| newest > at_micros) {
@@ -1224,6 +1239,24 @@ type HeldSends = (Folds, [Vec<(u64, SendSize)>; DISPATCH_LANES]);
 /// one worker never share an entry.
 type RankKey = (WorkerId, u16);
 
+/// One send as a tally takes it ([`Credits::sent`]): the rank it landed
+/// on, its instant on the engine's clock and its size. A placement that
+/// owes its send under no lease states the three, as a lease's dispatch
+/// states them of its lease and its target ([`Credits::dispatched`]).
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RankSend {
+    /// The worker and the rank of it the send went to.
+    pub(super) rank: (WorkerId, u16),
+    pub(super) at_micros: u64,
+    pub(super) size: SendSize,
+    /// The share of the prompt the send's decision said that worker
+    /// holds, as a lease's dispatch states its pick's: none where the
+    /// decision stated none. A tally reads none of it: a count that
+    /// credits a send's remainder does.
+    pub(super) share: Share,
+}
+
 /// A slot of a [`RankTable`]: a rank beside its entry, or free.
 type RankSlot = Option<(RankKey, Arc<RankCredit>)>;
 
@@ -1494,18 +1527,52 @@ impl Credits {
             Side::Single | Side::Prefill | Side::Encode => (target.id, target.dp_rank),
         };
         let dispatched_micros = lease.issued_micros + u64::from(since_decision_micros);
+        let size = || SendSize::of(lease);
+        self.credit_rank(rank, dispatched_micros, size, present, credit);
+    }
+
+    /// Credits the rank `sent` landed on, with its instant and its size:
+    /// the send of a placement that holds no lease
+    /// ([`RankSend`]), credited by the function a lease's dispatch is
+    /// credited by ([`Self::dispatched`]). `present` and `credit` are that
+    /// function's.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent(
+        &self,
+        sent: RankSend,
+        present: impl FnOnce() -> bool,
+        credit: impl FnOnce(&RankCredit, u64, SendSize),
+    ) {
+        self.credit_rank(sent.rank, sent.at_micros, || sent.size, present, credit);
+    }
+
+    /// Credits `rank` with a send at `at_micros`, of the size `size`
+    /// answers where an entry takes the send: the one way a send enters a
+    /// tally, for a lease's dispatch and for the send of a placement that
+    /// holds no lease alike.
+    // In line: a lease's dispatch is this body in its own, as it was
+    // written there.
+    #[inline(always)]
+    fn credit_rank(
+        &self,
+        rank: RankKey,
+        at_micros: u64,
+        size: impl FnOnce() -> SendSize,
+        present: impl FnOnce() -> bool,
+        credit: impl FnOnce(&RankCredit, u64, SendSize),
+    ) {
         // A rank the tally knows is credited on its own entry; the first
         // dispatch to a rank enters it (another dispatch may have entered it
         // meanwhile: the entry the map holds is the one credited).
         if let Some(since) = self.tally.load().get(&rank) {
-            credit(since, dispatched_micros, SendSize::of(lease));
+            credit(since, at_micros, size());
             return;
         }
         if !present() {
             return;
         }
         if let Some(since) = self.entry(rank) {
-            credit(&since, dispatched_micros, SendSize::of(lease));
+            credit(&since, at_micros, size());
         }
     }
 

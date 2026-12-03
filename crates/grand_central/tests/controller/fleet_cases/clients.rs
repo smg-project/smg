@@ -406,8 +406,9 @@ async fn a_handle_over_a_link_ends_a_lease_its_alternate_served() {
             assert_eq!(harness.leases(GATEWAY), 1, "the controller filed the lease");
             let sent = Instant::now();
             handle.dispatched(sent);
+            // The worker answers: the wait has room for a loaded host.
             let (class, frames) = harness
-                .serve_request(served, id.to_owned())
+                .serve_request(served, id.to_owned(), ROOM)
                 .await
                 .expect("the worker answers");
             assert_eq!(class, Class::Ok);
@@ -515,35 +516,44 @@ async fn a_handle_over_a_link_is_answered_the_worker_its_request_names() {
         .expect("the case ends inside its outer bound");
 }
 
-/// A handle over a link reads the engine's own decline of a request no
-/// binding takes by its name, as the door in process names it. The
-/// controller's spec binds another model's requests alone, so an ask for
-/// the fleet's model is declined under `binding`: a host answers that no
-/// retry changes it. A shed under any other name of the controller's still
-/// reads `controller`: here the worker a request names, which the fleet
-/// does not hold.
+/// A handle over a link reads the engine's two own declines by their names,
+/// as the door in process names them. A request that names a worker the
+/// fleet does not hold is shed under `target-worker`: a host answers a shed
+/// under that name as a decline. The controller's spec then binds another
+/// model's requests alone, so an ask for the fleet's model is declined
+/// under `binding`: a host answers that no retry changes it. A shed under
+/// no name the handle keeps still reads `controller`: here a request for
+/// the model that spec binds, which no worker of the fleet serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_handle_over_a_link_reads_an_unbound_requests_decline_by_its_name() {
+async fn a_handle_over_a_link_reads_the_engines_own_declines_by_their_names() {
     use smg_grand_central::{
         engine::{
             Decision as Decided, InProcess, Request, RequestFacts, ShedReason as Why, BINDING,
+            TARGET_WORKER,
         },
         tracking::DecisionGuard,
     };
 
     const GATEWAY: &str = "fleet-unbound";
-    /// A spec that binds the requests of another model alone.
+    /// The model the second spec binds: no worker of the fleet serves it.
+    const UNSERVED: &str = "another-model";
+    /// A spec that binds the requests of that model alone.
     const ELSEWHERE: &str = r#"{
       "apiVersion": "smg.policy/v1",
       "profiles": { "work": { "filter": ["healthy"], "pick": "round-robin" } },
       "bindings": [{ "match": { "model": "another-model" }, "profile": "work" }]
     }"#;
-    /// The reason and the name of the shed one ask for the fleet's model is
-    /// answered, which names the worker `named` where it names one.
-    async fn shed(link: &Link, id: &str, named: Option<Option<u32>>) -> (Why, &'static str) {
+    /// The reason and the name of the shed one ask for `model` is answered,
+    /// which names the worker `named` where it names one.
+    async fn shed(
+        link: &Link,
+        id: &str,
+        model: &'static str,
+        named: Option<Option<u32>>,
+    ) -> (Why, &'static str) {
         let asked = Request::of(id.as_bytes(), {
             let mut facts = RequestFacts::default();
-            facts.model = MODEL;
+            facts.model = model;
             facts.budget_micros = 5_000_000;
             facts
         });
@@ -565,15 +575,17 @@ async fn a_handle_over_a_link_reads_an_unbound_requests_decline_by_its_name() {
         harness
             .apply("consistent_hashing")
             .expect("a preset of this build applies");
-        let past = shed(&link, "unbound-named", Some(Some(7))).await;
-        assert_eq!(past, (Why::NoEndpoints, "controller"));
+        let past = shed(&link, "named-past", MODEL, Some(Some(7))).await;
+        assert_eq!(past, (Why::NoEndpoints, TARGET_WORKER));
 
         let elsewhere = serde_json::from_str(ELSEWHERE).expect("a well-formed document");
         harness
             .apply_document(elsewhere)
             .expect("the spec that binds another model");
-        let unbound = shed(&link, "unbound", None).await;
+        let unbound = shed(&link, "unbound", MODEL, None).await;
         assert_eq!(unbound, (Why::PolicyDeclined, BINDING));
+        let unserved = shed(&link, "unserved", UNSERVED, None).await;
+        assert_eq!(unserved, (Why::NoEndpoints, "controller"));
         assert!(link.stands());
         drop(link);
         harness.stop().await.expect("a clean stop");

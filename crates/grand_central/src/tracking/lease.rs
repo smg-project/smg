@@ -267,8 +267,24 @@ pub enum ReleaseReason {
 /// A lease still issued past it is released as abandoned. A pair's decode
 /// side that was issued with its prefill has at least that time from the
 /// prefill's end: a whole deadline from its file's first sweep behind that
-/// end. A controller's file holds it while the prefill is dispatched.
+/// end. A controller's file holds it while the prefill is dispatched. It
+/// holds a pair's sides too while the prefill waits behind an encode its
+/// host said to be out: the pair is sent when that encode has ended.
 pub(crate) const DISPATCH_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many leases a store's file remembers behind the end their dispatch
+/// deadline gave them: the last 4,096 ends, so a dispatch said late is
+/// counted. It is the bound the crate states for a file's other lists: the
+/// sides a snapshot reads of one file, and the watched events replication
+/// keeps. Past it the oldest end leaves first. Private: no flag sets it.
+pub(crate) const REMEMBERED: usize = 4_096;
+
+/// How long a file remembers such a lease, counted from that end. It is the
+/// longest wait ahead of a send that a gateway bounds by a budget of its
+/// own: the handoff of a prepared input. Counted from the end, a send that
+/// took that whole budget still finds its lease: [`DISPATCH_TTL`] stands as
+/// slack. Private: no flag sets it.
+pub(crate) const REMEMBERED_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// What a gateway's `Dispatched` report says beside its lease.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -632,7 +648,9 @@ impl fmt::Debug for EventSet {
     }
 }
 
-#[cfg(feature = "controller")]
+// The lifecycle's words as the protocol spells them: the gateway's client
+// writes them, and so does the plugin host's view of a controller.
+#[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) mod wire;
 
 #[cfg(test)]

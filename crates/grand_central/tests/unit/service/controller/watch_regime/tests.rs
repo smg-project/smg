@@ -37,7 +37,7 @@ impl Fleet {
     fn new() -> Self {
         Self {
             objects: Objects::new(Arc::new(WorkerRegistry::new())),
-            store: MemoryStore::with_publish_window(Duration::ZERO),
+            store: MemoryStore::new(),
             reports: Vec::new(),
         }
     }

@@ -547,14 +547,26 @@ pub(crate) struct GenerateInput {
     pub(crate) stream: bool,
     pub(crate) logprobs: Option<usize>,
     pub(crate) score_ids: Vec<u32>,
+    /// The top logprobs and the ids to score as the request names them,
+    /// where `logprobs` and `score_ids` are what the worker serves of them:
+    /// what [`script::asked`] reads.
+    pub(crate) named_logprobs: Option<i64>,
+    pub(crate) named_score_ids: Vec<u32>,
     pub(crate) pin: Option<i32>,
     pub(crate) rendezvous: Rendezvous,
     pub(crate) media: Box<dyn FnOnce() -> Vec<MediaSpan> + Send>,
-    /// The fold of what the request asks beyond its prompt, for the recorded
-    /// lines of a script ([`script::ask_fold`]); read off the request only
-    /// while such lines are held.
-    pub(crate) ask: Option<u64>,
+    /// What the request asks beyond its prompt, as a recorder writes it under
+    /// `recorded.asked`: its fold keys the recorded lines of a script
+    /// ([`script::ask_fold`]), and the log says it where its prompt is
+    /// recorded asked otherwise; read off the request only while such lines
+    /// are held.
+    pub(crate) asked: Option<serde_json::Value>,
 }
+
+/// How many bytes of what a request asked the error log line of a replay
+/// miss holds: a longer ask is cut there, at a character boundary, and the
+/// line says how many bytes it leaves out.
+const ASKED_IN_LOG: usize = 2048;
 
 /// One placeholder span of a media item as the realistic engine's cache keys
 /// it: where the item's tokens sit in the prompt, and the item's identity, a
@@ -595,7 +607,7 @@ fn overrides_at_start(cfg: &Config, port: u16) -> Arc<WorkerOverrides> {
     overrides
 }
 
-/// The identity of a media item for [`GenerateInput::ask`]: what the request
+/// The identity of a media item for [`GenerateInput::asked`]: what the request
 /// states for it (a content hash), else the fold of its payload. A reference
 /// is handed in as a payload, so its URL is folded whatever its length; a
 /// statement past 200 bytes is folded too.
@@ -607,13 +619,13 @@ pub(crate) fn media_id(stated: &str, payload: &[u8]) -> String {
     }
 }
 
-/// A request's constraint for [`GenerateInput::ask`], as `{"kind", "value"}`.
+/// A request's constraint for [`GenerateInput::asked`], as `{"kind", "value"}`.
 pub(crate) fn constraint(kind: &str, value: impl Into<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({ "kind": kind, "value": value.into() })
 }
 
 /// The fields of a request that shape its answer and that most requests
-/// leave alone, as every wire carries them, for [`GenerateInput::ask`].
+/// leave alone, as every wire carries them, for [`GenerateInput::asked`].
 pub(crate) struct Shaping<'a> {
     pub(crate) min_p: f32,
     pub(crate) frequency_penalty: f32,
@@ -1124,13 +1136,25 @@ impl MockScheduler {
         // choice the request samples; the rendered prompt the gateway sends
         // beside the ids serves the answers filed under a text (read without
         // a tokenizer).
-        let scripted = script::take_ids_per_choice(
+        let ask = input.asked.as_ref().map(script::ask_fold);
+        // What this call asked stays with its worker ([`script::asked`]):
+        // kept where it takes its answers, under the lock of the take.
+        let scripted = script::take_ids_kept(
             &self.cfg,
             &self.name,
             &input.prompt_ids,
             &input.rendered,
             input.choices,
-            input.ask,
+            ask,
+            Some(&|| script::Asked {
+                request_id: input.request_id.clone(),
+                prompt_ids: input.prompt_ids.clone(),
+                choices: input.choices,
+                max_new: input.max_new,
+                stream: input.stream,
+                logprobs: input.named_logprobs,
+                score_ids: input.named_score_ids.clone(),
+            }),
         )
         .map_err(Status::failed_precondition)?;
         if let Some(answers) = scripted {
@@ -1140,6 +1164,13 @@ impl MockScheduler {
                 .into_iter()
                 .map(|answer| answer.cut_to(input.max_new).counted_on(self.cfg.grpc_wire))
                 .collect();
+            // The answers' stall, ahead of all the call sends: the head of
+            // the call waits with its first frame, and with the status of a
+            // call that fails with nothing sent.
+            let stall = Answer::stall_of(&answers);
+            if !stall.is_zero() {
+                tokio::time::sleep(stall).await;
+            }
             // A call the recorded engine failed. With nothing to send ahead
             // of the status (every choice left open, none with a chunk for
             // this request) the status answers the call, as the engine
@@ -1164,12 +1195,28 @@ impl MockScheduler {
         }
         // A recording is replayed whole: a request none of its lines answers
         // fails as a request an engine took and failed on, with the key it
-        // missed, and reads no answer of the worker's own engine.
-        if let Some(why) = input
-            .ask
-            .and_then(|ask| script::not_recorded(&input.prompt_ids, ask))
+        // missed, and reads no answer of the worker's own engine. Where the
+        // prompt is recorded asked otherwise, the log says what this request
+        // asked, to read beside `recorded.asked` of the prompt's lines; the
+        // status keeps to the key, as an ask has no size a header must hold.
+        if let Some((why, otherwise)) =
+            ask.and_then(|ask| script::not_recorded(&input.prompt_ids, ask))
         {
-            tracing::error!("{}: {why}", self.name);
+            match input.asked.filter(|_| otherwise) {
+                Some(asked) => {
+                    // The line holds the ask up to a bound of its own and,
+                    // behind a longer one, the count of the bytes it leaves
+                    // out.
+                    let asked = asked.to_string();
+                    let (shown, rest) = asked.split_at(asked.floor_char_boundary(ASKED_IN_LOG));
+                    let more = match rest.len() {
+                        0 => String::new(),
+                        bytes => format!(" (and {bytes} bytes more)"),
+                    };
+                    tracing::error!("{}: {why}; this request asked {shown}{more}", self.name);
+                }
+                None => tracing::error!("{}: {why}", self.name),
+            }
             return Err(Status::internal(why));
         }
 
@@ -1852,8 +1899,12 @@ impl Drop for ChoiceRelay {
 }
 
 /// The choices of one request, streamed one after another in index order;
-/// every poll relays every choice's engine events first, so a later choice's
+/// every poll relays the engine events of the choice being read and of each
+/// choice whose prompt still counts as pending prefill, so a later choice's
 /// prefill settles as the engine produces it while an earlier one streams.
+/// Once settled, a later choice is relayed again at its turn: its events wait
+/// in its channel and wake the stream at most once more meanwhile, by the
+/// waker its last relay left.
 struct FanOut {
     relays: Vec<ChoiceRelay>,
     /// The frame streams still to be read, in index order.
@@ -1867,12 +1918,22 @@ impl Stream for FanOut {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
+        // A choice whose prompt still counts as pending prefill is relayed
+        // first, so it settles as the engine produces its first token.
         for relay in &mut this.relays {
-            relay.pump(cx);
+            if relay.share.is_some() {
+                relay.pump(cx);
+            }
         }
         loop {
             if this.current.is_none() {
                 this.current = this.streams.pop_front();
+            }
+            // The streams taken so far are done but the current one: its
+            // relay is the last of them.
+            let reading = this.relays.len().saturating_sub(this.streams.len() + 1);
+            if let Some(relay) = this.relays.get_mut(reading) {
+                relay.pump(cx);
             }
             let Some(current) = this.current.as_mut() else {
                 return Poll::Ready(None);
@@ -2072,7 +2133,8 @@ fn submit_choice(
     let relay = ChoiceRelay {
         from_engine: Some(from_engine),
         to_frames: Some(to_frames),
-        share: Some((Arc::clone(&rank.prefill_pending), prompt_tokens)),
+        // A prompt of no tokens leaves nothing to settle.
+        share: (prompt_tokens > 0).then(|| (Arc::clone(&rank.prefill_pending), prompt_tokens)),
     };
     (relay, frames)
 }
@@ -3426,6 +3488,87 @@ mod tests {
             service.ranks[0].prefill_pending.load(Ordering::Relaxed),
             0,
             "nothing left pending"
+        );
+    }
+
+    /// A later choice whose prompt has settled stops waking the stream while
+    /// an earlier choice is read: its events wait in its channel for its turn.
+    /// Each engine pass gives every choice one token and the stream is read
+    /// dry between passes: a pass wakes it twice for the choice being read
+    /// (its engine event and its frame), and a later choice only in the first
+    /// two passes (its first token, then once by the waker that the poll which
+    /// settled it left).
+    #[test]
+    fn a_settled_later_choice_stops_waking_the_stream_until_its_turn() {
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        const TOKENS: usize = 32;
+        let mut counts = Vec::new();
+        for choices in [1usize, 4, 16] {
+            let pending = Arc::new(AtomicU64::new(choices as u64));
+            let mut engines = Vec::new();
+            let mut relays = Vec::new();
+            let mut streams = VecDeque::new();
+            for index in 0..choices {
+                let (to_relay, from_engine) = mpsc::unbounded_channel();
+                let (to_frames, frames) = mpsc::unbounded_channel();
+                relays.push(ChoiceRelay {
+                    from_engine: Some(from_engine),
+                    to_frames: Some(to_frames),
+                    share: Some((Arc::clone(&pending), 1)),
+                });
+                streams.push_back(generate_stream(frames, true, None, index as u32));
+                engines.push(to_relay);
+            }
+            let mut fan_out = FanOut {
+                relays,
+                streams,
+                current: None,
+            };
+            let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            let mut read = 0;
+            assert!(fan_out.poll_next_unpin(&mut cx).is_pending());
+            for token_id in 0..TOKENS as u32 {
+                for engine in &engines {
+                    engine
+                        .send(engine::GenEvent::Token {
+                            token_id,
+                            prompt_tokens: 1,
+                            cached_tokens: 0,
+                        })
+                        .expect("the relay reads");
+                }
+                while let Poll::Ready(Some(frame)) = fan_out.poll_next_unpin(&mut cx) {
+                    frame.expect("a chunk");
+                    read += 1;
+                }
+            }
+            assert_eq!(
+                read, TOKENS,
+                "the first choice streams each token as it comes"
+            );
+            assert_eq!(pending.load(Ordering::Relaxed), 0, "every prompt settled");
+            counts.push((choices, wakes.0.load(Ordering::Relaxed)));
+            drop(engines);
+            while let Poll::Ready(Some(_)) = fan_out.poll_next_unpin(&mut cx) {}
+            assert!(
+                fan_out.current.is_none() && fan_out.streams.is_empty(),
+                "every choice read"
+            );
+        }
+        let expected: Vec<_> = [1usize, 4, 16]
+            .into_iter()
+            .map(|choices| (choices, 2 * TOKENS + 2 * (choices - 1)))
+            .collect();
+        assert_eq!(
+            counts, expected,
+            "the wakes of the stream by its count of choices"
         );
     }
 
@@ -4862,10 +5005,12 @@ mod tests {
                         stream: true,
                         logprobs: None,
                         score_ids: Vec::new(),
+                        named_logprobs: None,
+                        named_score_ids: Vec::new(),
                         pin: None,
                         rendezvous: Rendezvous::None,
                         media: Box::new(Vec::new),
-                        ask: None,
+                        asked: None,
                     })
                     .await
                     .expect("accepted");
@@ -4915,10 +5060,12 @@ mod tests {
                     stream: true,
                     logprobs: None,
                     score_ids: Vec::new(),
+                    named_logprobs: None,
+                    named_score_ids: Vec::new(),
                     pin: None,
                     rendezvous: Rendezvous::None,
                     media: Box::new(Vec::new),
-                    ask: None,
+                    asked: None,
                 })
                 .await
                 .expect("accepted");

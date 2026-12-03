@@ -45,7 +45,8 @@ pub const TEMPLATE_PARSER: &str = "hf";
 #[serde(rename_all = "lowercase")]
 pub enum ParserChoice {
     /// The tool-call and reasoning parser crates, one parser per model family: the way back
-    /// from the default, for the whole gateway or for one request.
+    /// from the default, for the whole gateway or for one request. A model whose cards mark a
+    /// table is read by that table under either choice.
     Legacy,
     /// Symphony's tables, the default, by one precedence per model
     /// (`routers::grpc::regular::symphony::names::reads`):
@@ -608,6 +609,9 @@ pub struct RouterConfig {
     /// Path of the chat template file: must exist, be readable and not be
     /// empty at configuration validation.
     pub chat_template: Option<String>,
+    /// Allow Python chat rendering from tokenizer_path or, if unset, model_path.
+    #[serde(default)]
+    pub trust_remote_code: bool,
     /// Alias → canonical model ID map. At worker creation, every alias whose
     /// canonical ID equals the worker's model ID is added to that model's
     /// `ModelCard.aliases`. This is the configuration entry for deployments
@@ -700,6 +704,12 @@ pub struct RouterConfig {
     /// Central.
     #[serde(skip)]
     pub policy_spec: Option<PolicySpec>,
+    /// The Grand Central controller this gateway is under: the address of
+    /// the controller's gateway listener, as `host:port`. The gateway
+    /// follows the controller's worker list in place of workers of its own.
+    /// Requires Grand Central.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_address: Option<String>,
 }
 
 /// Capacity threshold for one PD role.
@@ -2105,6 +2115,7 @@ impl Default for RouterConfig {
             model_path: None,
             tokenizer_path: None,
             chat_template: None,
+            trust_remote_code: false,
             disable_tokenizer_autoload: false,
             parser: ParserChoice::default(),
             model_aliases: HashMap::new(),
@@ -2125,6 +2136,7 @@ impl Default for RouterConfig {
             grand_central: false,
             policy_spec_path: None,
             policy_spec: None,
+            grand_central_address: None,
             server_cert: None,
             server_key: None,
             server_key_path: None,

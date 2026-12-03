@@ -1446,6 +1446,32 @@ impl BasicWorker {
         self.publish_state_under(&self.runtime.load(), false);
     }
 
+    /// [`Worker::record_circuit_breaker_outcome`] for a caller whose word
+    /// must move no circuit that is open or on trial: the outcome is
+    /// recorded where the circuit stands closed, and nowhere else
+    /// ([`CircuitBreaker::record_outcome_while_closed`]). Returns whether it
+    /// was recorded.
+    ///
+    /// `breaker` is the one its caller loaded from
+    /// [`Self::circuit_breaker`], and the record goes on that one: what the
+    /// caller read of it and what it records are of one breaker. A
+    /// replacement stands with a breaker of its own until it takes its
+    /// predecessor's over, and a record on the one that goes is let go with
+    /// it.
+    ///
+    /// A record that leaves the circuit open publishes the routing state,
+    /// as the worker's own record does. Any other publishes nothing, so
+    /// the steady path takes no lock.
+    pub fn record_outcome_while_closed(&self, breaker: &CircuitBreaker, success: bool) -> bool {
+        let recorded = breaker.record_outcome_while_closed(success);
+        // This call's trip, or another thread's across it: the publish
+        // returns early where the series says circuit_open already.
+        if recorded && breaker.peek_state() == CircuitState::Open {
+            self.publish_state();
+        }
+        recorded
+    }
+
     /// Say to the manager's loop that the liveness veto moved
     /// ([`WorkerSignal::LivenessMoved`]), where the worker holds its
     /// registry's signal sender. The running state is marked at the send,

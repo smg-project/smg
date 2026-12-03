@@ -62,7 +62,7 @@ tempfile = "3.27"
 tonic-prost-build = "0.14.6"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "test-util", "time"] }
 # Mock-server harness for the abort-on-drop behavioral tests.
 tokio-stream = { version = "0.1", features = ["net"] }
 # The stock prost codec: the codec's tests write and read each frame through both.

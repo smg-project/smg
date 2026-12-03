@@ -1272,6 +1272,31 @@ fn build_item_from_oracle_row(row: &Row, si: &TableConfig) -> Result<Conversatio
 pub(super) struct OracleResponseStorage {
     store: OracleStore,
     select_base: String,
+    /// The statement of `store_response`, built once in `new` and shared by
+    /// every store and every clone of the storage.
+    store_statement: Arc<BuiltStatement>,
+}
+
+/// A statement a storage builds once from its schema, with the names of its
+/// binds in the columns' order.
+struct BuiltStatement {
+    sql: String,
+    binds: Vec<String>,
+}
+
+/// The statement of [`ResponseStorage::store_response`] under `schema`. Its
+/// columns are those [`ResponseRow::columns_and_binds`] lays for every row
+/// under every hook (the id, the logical fields the table keeps, each
+/// configured extra column with a value or without), so they are read from a
+/// blank row here and the one text serves every store.
+fn response_store_statement(schema: &SchemaConfig) -> BuiltStatement {
+    let s = &schema.responses;
+    let blank = ResponseRow::default();
+    let extra_cols = resolve_extra_column_values(s, &HashMap::new());
+    let (columns, _) = blank.columns_and_binds(s, &extra_cols);
+    let table = s.qualified_table(schema.owner.as_deref());
+    let (sql, binds) = store_response_sql(&table, &columns);
+    BuiltStatement { sql, binds }
 }
 
 /// The query behind `find_response_by_output_item`: `raw_response` holds the
@@ -1298,7 +1323,18 @@ fn find_by_output_item_sql(schema: &SchemaConfig, select_base: &str) -> Option<S
 impl OracleResponseStorage {
     pub fn new(store: OracleStore) -> Self {
         let select_base = build_response_select_base(&store.schema);
-        Self { store, select_base }
+        let store_statement = Arc::new(response_store_statement(&store.schema));
+        Self {
+            store,
+            select_base,
+            store_statement,
+        }
+    }
+
+    /// The statement of `store_response`: the one `new` built, so a store
+    /// formats no text.
+    fn store_statement(&self) -> Arc<BuiltStatement> {
+        Arc::clone(&self.store_statement)
     }
 
     pub(crate) fn init_schema(conn: &Connection, schema: &SchemaConfig) -> Result<(), String> {
@@ -1516,6 +1552,7 @@ fn identifier_filter<'a>(
 
 /// The responses row of a stored response, its JSON fields serialized once:
 /// what both writers (the store and the conditional store) bind.
+#[derive(Default)]
 struct ResponseRow {
     id: String,
     previous_response_id: Option<String>,
@@ -1631,11 +1668,33 @@ fn create_item_sql(table: &str, columns: &[&str]) -> (String, Vec<String>) {
     merge_on_id_sql(table, columns, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The statement texts `merge_on_id_sql` built on this thread: the work a
+    /// unit test counts, with the harness running each test on a thread of
+    /// its own.
+    static MERGE_TEXTS_BUILT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one statement text built on this thread.
+#[cfg(test)]
+fn count_merge_text_built() {
+    MERGE_TEXTS_BUILT.with(|count| count.set(count.get() + 1));
+}
+
+/// The statement texts this thread built so far.
+#[cfg(test)]
+fn merge_texts_built() -> u64 {
+    MERGE_TEXTS_BUILT.with(std::cell::Cell::get)
+}
+
 /// A MERGE on the first of `columns` (the id) with one named bind per column
 /// (`v1..vn`; the id's is the one-row source): a row under the id takes the
 /// other columns' values when `update_matched` and is left as it is
 /// otherwise; no row inserts one.
 fn merge_on_id_sql(table: &str, columns: &[&str], update_matched: bool) -> (String, Vec<String>) {
+    #[cfg(test)]
+    count_merge_text_built();
     let binds: Vec<String> = (1..=columns.len()).map(|i| format!("v{i}")).collect();
     let id_col = columns.first().copied().unwrap_or("id");
     let id_bind = binds.first().cloned().unwrap_or_else(|| "v1".to_string());
@@ -1841,18 +1900,17 @@ impl ResponseStorage for OracleResponseStorage {
         let return_id = response.id.clone();
         let row = ResponseRow::new(response)?;
         let schema = self.store.schema.clone();
+        let statement = self.store_statement();
         // Capture extra columns before spawn_blocking (task-locals don't propagate)
         let hook_extra = current_extra_columns().unwrap_or_default();
 
         self.store
             .execute(move |conn| {
                 let s = &schema.responses;
-                let table = s.qualified_table(schema.owner.as_deref());
                 let extra_cols = resolve_extra_column_values(s, &hook_extra);
-                let (columns, params) = row.columns_and_binds(s, &extra_cols);
+                let (_, params) = row.columns_and_binds(s, &extra_cols);
 
-                let (sql, binds) = store_response_sql(&table, &columns);
-                conn.execute_named(&sql, &named_binds(&binds, &params))
+                conn.execute_named(&statement.sql, &named_binds(&statement.binds, &params))
                     .map(|_| ())
                     .map_err(map_oracle_error)
             })

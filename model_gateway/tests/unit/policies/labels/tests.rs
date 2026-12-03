@@ -575,6 +575,43 @@ async fn trees_the_start_lent_follow_each_spec_a_label_puts_in_force() {
     assert!(Arc::ptr_eq(&trees.token_tree(MODEL), &tree));
 }
 
+/// A start whose spec reads no sent prefixes lends no tree: the first
+/// label whose spec reads them makes the trees' owner. The label leaves
+/// with its model's last worker and comes again, and the trees follow each
+/// of the three specs. Every spec of one configuration states one block
+/// size, so no follow of a label's moves the trees' page: the model's tree
+/// is the tree it was, with its prompt.
+#[tokio::test]
+async fn trees_a_label_lent_stand_while_the_label_leaves_and_comes_again() {
+    let policies = started(&round_robin());
+    let engine = policies.engine().expect("an engine");
+    let block_size = engine.spec().block_size();
+    assert!(policies.lent_trees().is_none(), "the start's spec");
+
+    policies.on_worker_added(MODEL, Some("cache_aware"));
+    let trees = policies.lent_trees().expect("the label's spec lent them");
+    assert_eq!(trees.follows(), generation(&policies));
+    assert_eq!(engine.spec().block_size(), block_size);
+    assert!(trees.pages_by(block_size), "the settings' one block size");
+    let tree = trees.token_tree(MODEL);
+    let prompt: Vec<u32> = (0..64).collect();
+    tree.insert_tokens(&prompt, "http://holder:8000");
+
+    // The label leaves, and the spec without it reads no sent prefixes.
+    policies.on_model_unserved(MODEL);
+    assert_eq!(trees.follows(), generation(&policies), "without the label");
+    assert_eq!(engine.spec().block_size(), block_size);
+    assert!(trees.pages_by(block_size));
+
+    policies.on_worker_added(MODEL, Some("cache_aware"));
+    assert_eq!(trees.follows(), generation(&policies), "the label again");
+    assert_eq!(engine.spec().block_size(), block_size);
+    assert!(trees.pages_by(block_size));
+    let again = trees.token_tree(MODEL);
+    assert!(Arc::ptr_eq(&again, &tree), "the tree it was");
+    assert_eq!(again.total_token_size(), 64, "with its prompt");
+}
+
 /// The trees are put under a label's document ahead of its apply. Where the
 /// engine refuses that apply, they are put back under the document they
 /// followed: the spec in force still sizes them. The engine refuses a spec

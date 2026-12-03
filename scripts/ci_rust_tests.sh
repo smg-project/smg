@@ -20,11 +20,10 @@
 # runs a shard only when a pull request touches a path that can change what
 # it tests (the rust-* filters of detect-changes in pr-test-rust.yml;
 # scripts/tests/test_ci_rust_tests.py checks those filters against the
-# manifests). The gateway crate's integration test binaries are dealt
-# round-robin, by name, over GATEWAY_SHARDS shards; its unit tests, binaries
-# and doc tests are a shard of their own. The radix tree's differential fuzz
-# is the heaviest test in the workspace by far and runs alone, under its own
-# timeout.
+# manifests). The gateway's integration test binaries share one Rust cache
+# restore and one build. Its unit tests and doctests run in their own shard.
+# The radix tree's differential fuzz is the heaviest test in the workspace by
+# far and runs alone, under its own timeout.
 #
 # The --features of a shard reproduce the feature set the crate's tests had
 # under the whole-workspace `cargo test` (where the gateway's dependencies
@@ -35,14 +34,10 @@ set -euo pipefail
 # call) fails the caller's assignment instead of shrinking a shard silently.
 shopt -s inherit_errexit
 
-GATEWAY_SHARDS=3
-
 # shard | path filter | extra setup (comma-separated: golden, ffmpeg, turbojpeg, postgres, wasm-fixtures, policy-guest, policy-import) | test step timeout (minutes)
 SHARDS='
 gateway-unit rust-gateway    ffmpeg                 20
-gateway-1    rust-gateway    -                      20
-gateway-2    rust-gateway    -                      20
-gateway-3    rust-gateway    -                      20
+gateway-integration rust-gateway -                 20
 bindings     rust-bindings   -                      20
 tokenizer    rust-tokenizer  -                      20
 multimodal   rust-multimodal golden,ffmpeg,turbojpeg 20
@@ -70,7 +65,7 @@ shard_row() {
 packages_of() {
     case "$1" in
         gateway-unit) echo smg smg-test-harness ;;
-        gateway-[0-9]*) echo smg ;;
+        gateway-integration) echo smg ;;
         bindings)   echo smg-python smg-golang ;;
         tokenizer)  echo llm-tokenizer ;;
         multimodal) echo llm-multimodal ;;
@@ -101,7 +96,7 @@ metadata() {
 # The shards whose commands expand the metadata (test binaries dealt by name).
 metadata_shard() {
     case "$1" in
-        gateway-[0-9]*|kv) return 0 ;;
+        gateway-integration|kv) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -118,17 +113,8 @@ for p in json.load(sys.stdin)["packages"]:
 ' "$1"
 }
 
-# `--test a --test b ...` for every n-th target of a package: shard i of n.
-# The target list is assigned before it is used, here and at the call sites:
-# a command substitution inside another command's arguments loses its exit
-# status, and a failed metadata read must fail the shard, not shrink it.
-test_selectors() {
-    local pkg=$1 index=$2 count=$3 targets
-    targets=$(test_targets "$pkg")
-    printf '%s\n' "$targets" | awk -v i="$index" -v n="$count" 'NR % n == i % n { printf " --test %s", $1 }'
-}
-
-# `--test ...` for every integration test target of a package but the ones named.
+# `--test ...` for every integration test target of a package except the ones
+# named. Assign the results before using them so a metadata error fails the shard.
 test_selectors_except() {
     local pkg=$1; shift
     local target skip targets
@@ -152,10 +138,10 @@ commands_of() {
             # down to the harness's feature set and build the gateway lib a second time.
             echo "-p smg -p smg-test-harness --lib"
             echo "-p smg --doc" ;;
-        gateway-[0-9]*)
-            local index=${shard#gateway-} selectors
-            [ "$index" -ge 1 ] && [ "$index" -le "$GATEWAY_SHARDS" ] || { echo "no gateway shard $index" >&2; exit 2; }
-            selectors=$(test_selectors smg "$index" "$GATEWAY_SHARDS")
+        gateway-integration)
+            local selectors
+            selectors=$(test_selectors_except smg)
+            [ -n "$selectors" ] || { echo "no gateway integration test targets" >&2; exit 2; }
             echo "-p smg$selectors" ;;
         bindings)
             echo "-p smg-python -p smg-golang" ;;
@@ -185,9 +171,10 @@ commands_of() {
             local selectors
             # The example controller rides the Grand Central crate's invocation: it asks for the crate's
             # `controller` feature, which this line turns on already, so nothing is built twice.
+            # `controller` is on by name for the crate's test targets that require it.
             # `worker-host` is on for the cases of the crate's worker objects and for the test targets that
             # run the stock binary, which require it.
-            echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/client,smg-grand-central/kubernetes,smg-grand-central/worker-host"
+            echo "-p kv-index -p smg-mesh -p smg-mm-rdma -p smg-grand-central -p grand-central-example --features smg-grand-central/client,smg-grand-central/controller,smg-grand-central/kubernetes,smg-grand-central/worker-host"
             # The Grand Central crate's library once more, under `discovery`: no package of the shard asks for
             # that feature, so nothing else would run the cases behind it. The line above stays as it
             # is: it runs the case of a build without the feature.
@@ -333,9 +320,9 @@ for line in sys.stdin:
     elif kind == "command":
         shard, _, cmd = rest.partition(" "); commands.setdefault(shard, []).append(cmd)
 problems = []
-# Every workspace package is tested by exactly one shard; the gateway (unit shard + round-robin
-# integration shards) and the radix tree (kv + radix-fuzz) are the two deliberate splits.
-split = {"smg": {s for s in packages if s.startswith("gateway-")}, "smg-radix-tree": {"kv", "radix-fuzz"}}
+# Every workspace package is tested by exactly one shard. The gateway and the radix tree
+# each have two dedicated shards.
+split = {"smg": {"gateway-unit", "gateway-integration"}, "smg-radix-tree": {"kv", "radix-fuzz"}}
 owners = {}
 for shard, pkgs in packages.items():
     for p in pkgs: owners.setdefault(p, set()).add(shard)
@@ -351,15 +338,14 @@ import re
 for shard, cmds in commands.items():
     used = {m for c in cmds for m in re.findall(r"-p (\S+)", c)}
     if used != set(packages[shard]): problems.append(f"{shard}: commands test {sorted(used)} but the shard lists {sorted(packages[shard])}")
-# The gateway integration shards deal every test binary once; the radix shards likewise.
-dealt = Counter(t for s, cmds in commands.items() if re.fullmatch(r"gateway-\d+", s) for c in cmds for t in re.findall(r"--test (\S+)", c))
+# The gateway integration shard runs every test binary once; the radix shards likewise.
+dealt = Counter(t for c in commands.get("gateway-integration", []) for t in re.findall(r"--test (\S+)", c))
 if dealt != Counter(gateway): problems.append(f"gateway test binaries dealt {sorted(dealt.elements())} != {sorted(gateway)}")
 if any(n != 1 for n in dealt.values()): problems.append("a gateway test binary is dealt twice")
 rdealt = Counter(t for s in ("kv", "radix-fuzz") for c in commands.get(s, []) for t in re.findall(r"--test (\S+)", c) if "smg-radix-tree" in c)
 if rdealt != Counter(radix): problems.append(f"radix test binaries dealt {sorted(rdealt.elements())} != {sorted(radix)}")
 for p in problems: print("ci_rust_tests.sh check:", p)
-gateway_shards = len(split["smg"]) - 1
-print(f"ci_rust_tests.sh check: {len(members)} packages, {len(gateway)} gateway test binaries over {gateway_shards} shards, {len(radix)} radix-tree test binaries: " + ("OK" if not problems else "FAILED"))
+print(f"ci_rust_tests.sh check: {len(members)} packages, {len(gateway)} gateway integration test binaries, {len(radix)} radix-tree test binaries: " + ("OK" if not problems else "FAILED"))
 sys.exit(1 if problems else 0)
 ' || status=$?
     return $status

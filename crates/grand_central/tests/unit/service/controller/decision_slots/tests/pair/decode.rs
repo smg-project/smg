@@ -251,42 +251,6 @@ async fn a_decode_calls_frame_counts_the_decodes_its_wires_take_and_its_cut_hash
     assert_eq!(decode_on_file(&bed, id), (LeaseState::Chosen, chosen));
 }
 
-/// A decode call can pick a decode the store's world does not list yet,
-/// as a single request's decision can pick such a worker: the worker
-/// objects follow a registration as its write lands. The side's issue
-/// books the worker's count all the same, by the slot the registration
-/// filed.
-#[tokio::test]
-async fn a_decode_calls_pick_inside_its_workers_registration_window_books_its_count() {
-    let (mut bed, _, prefill) = later_bed();
-    let (id, [chosen, other], _) = held(&mut bed).await;
-    // One more decode, written ready and never published: the build
-    // that lists it is still owed. A lease filed on the other
-    // decode leaves the new one alone with nothing in flight.
-    let key = String::from("http://late:8000");
-    let facts = WorkerFacts {
-        key: key.clone(),
-        engine: key,
-        incarnation: 1,
-        role: Role::Decode,
-        models: vec![MODEL.to_owned()],
-        dp_size: 1,
-        max_running: Some(4),
-        ..WorkerFacts::default()
-    };
-    let late = rewritten(&bed, facts);
-    let row = bed.store.row(late).expect("the row");
-    bed.reads
-        .objects
-        .connect_row(&bed.store, late, row.revision);
-    assert!(bed.store.unlisted(late), "no world lists the worker yet");
-    file(&bed.store, 1, other, bed.script.taken);
-    let answer = bed.ask(call(1, id)).await;
-    assert_eq!(pair_of(&answer).0[0], (prefill.0, Some(late.0)));
-    assert_eq!(decode_on_file(&bed, id), (LeaseState::ISSUED, late));
-    assert_eq!(booked(&bed, [prefill, chosen, other, late]), [2, 1, 1, 1]);
-}
-
 /// A decode call whose pick is no member of the store issues nothing:
 /// `Busy` with no reason, counted, and the side stands chosen on the
 /// decode its first pick named. The call's own pick is the other decode,
@@ -546,7 +510,10 @@ async fn each_refusal_of_the_call_is_a_busy_of_its_own_reason_and_moves_nothing(
     let whole = lease(&bed.ask(pair_frame(2, false)).await);
     let store = Arc::clone(&bed.store);
     let decodes = ["d0", "d1"].map(|name| {
-        let row = store.by_key(&format!("http://{name}:8000"));
+        let row = bed
+            .reads
+            .objects
+            .read_row_under(&format!("http://{name}:8000"));
         row.expect("a decode of the fleet").id
     });
     let file = |bed: &Bed| {
@@ -1115,4 +1082,85 @@ async fn a_decode_issued_and_taken_back_behind_a_reload_is_told_to_the_stage_it_
         panic!("the stage kept heard {heard:?}");
     };
     assert_eq!((issued, released), (other, other));
+}
+
+/// A decode call's side that its sessions rule keeps from the profile is
+/// filed under the word, and no stage hears its issue or its dispatch. A
+/// key's first pair claims a worker a side and sends both. The key's next
+/// pair asks its decode later, so that side stands chosen. Its decode
+/// call follows the key's pin: the rule places the side alone. Under
+/// `untold` the stage hears nothing of the side ahead of its release.
+/// Under `told`, the default, it hears the call's issue and the dispatch.
+#[tokio::test]
+async fn a_decode_calls_side_its_rule_keeps_is_issued_to_no_stage() {
+    use crate::{
+        document::RulePlaced,
+        service::controller::lifecycle::tests::{a_dispatched, a_released},
+    };
+    for kept in [RulePlaced::Untold, RulePlaced::Told] {
+        let told = Arc::new(Mutex::new(SideWords::new()));
+        let hears = Arc::clone(&told);
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .picker("worded", move || Box::new(Worded(Arc::clone(&hears))))
+            .expect("a free name");
+        let spec = ruled_pair_plan_under(&catalog, "worded", |rule| rule.rule_placed = kept);
+        let mut bed = bed(Some(spec), true, (1, 8), []);
+        let at = bed.script.taken;
+        let hand = Hand::new(GATEWAY);
+        let pair = |seed: u64, later: bool| {
+            let mut frame = phased(keyed(7, seed), proto::Phase::Prefill);
+            frame.decode_later = later;
+            frame
+        };
+        let sent = |bed: &Bed, id: u64, side: proto::Side| {
+            let frame = proto::Dispatched {
+                side: side.into(),
+                ..a_dispatched(id)
+            };
+            lifecycle::dispatched(&bed.store, &hand, &frame, at).expect("the frame reads");
+        };
+        // The key's first pair: each side claims its worker and is sent.
+        // Its two leases stand under one id.
+        let first = sides_of(&bed.ask(pair(1_001, false)).await);
+        let first = first.first().expect("a lease a side").0;
+        sent(&bed, first, proto::Side::Prefill);
+        sent(&bed, first, proto::Side::Decode);
+        // Its next pair, the decode later: the prefill goes, the decode
+        // stands chosen.
+        let id = lease_of(&bed.ask(pair(1_002, true)).await).id;
+        sent(&bed, id, proto::Side::Prefill);
+        let (state, decode) = decode_on_file(&bed, id);
+        assert_eq!(state, LeaseState::Chosen, "{kept:?}");
+        // What the stage heard so far: the first pair whole, and of the
+        // next the prefill side where the rule tells it.
+        let ahead = if kept == RulePlaced::Told { 6 } else { 4 };
+        settled(|| told.lock().len() >= ahead).await;
+        let heard = mem::take(&mut *told.lock());
+        assert_eq!(heard.len(), ahead, "{kept:?}: {heard:?}");
+
+        // The decode call states the pair's key and follows its pin.
+        let mut call = call(3, id);
+        let facts = call.facts.as_mut().expect("the case's frame has facts");
+        facts.session_key = Some(proto::Identity {
+            form: Some(proto::identity::Form::Hash(7)),
+        });
+        let answer = bed.ask(call).await;
+        let (_, sides) = pair_of(&answer);
+        assert_eq!(sides, [(id, proto::Side::Decode, 0)], "{kept:?}");
+        assert_eq!(decode_on_file(&bed, id), (LeaseState::ISSUED, decode));
+        sent(&bed, id, proto::Side::Decode);
+        let frame = proto::Released {
+            side: proto::Side::Decode.into(),
+            ..a_released(id)
+        };
+        lifecycle::released(&bed.store, &hand, &frame).expect("the frame reads");
+        let mut words = SideWords::new();
+        if kept == RulePlaced::Told {
+            words.extend([("issued", Side::Decode), ("dispatched", Side::Decode)]);
+        }
+        words.push(("released", Side::Decode));
+        settled(|| told.lock().len() >= words.len()).await;
+        assert_eq!(*told.lock(), words, "{kept:?}");
+    }
 }

@@ -34,6 +34,21 @@ use crate::{
     Declared,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`substance`] was asked about: what an element's first text costs, for a test
+    /// to count.
+    pub(crate) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `text` holds anything but whitespace: what an element's first text is asked, piece by
+/// piece. A test counts the bytes asked.
+fn substance(text: &str) -> bool {
+    #[cfg(test)]
+    ASKED.with(|asked| asked.set(asked.get() + text.len()));
+    !text.trim().is_empty()
+}
+
 /// The nesting the arguments may reach, the arguments object counted: the prefix parser's bound
 /// ([`PartialJson::DEFAULT_MAX_DEPTH`]), which the JSON syntax's judge applies, so that the
 /// fragments of a call stay a prefix that parser takes, whichever syntax wrote them. An element
@@ -108,9 +123,20 @@ enum Stage {
 #[derive(Clone, Debug)]
 struct Element {
     key: String,
+    /// What the tools declare at the element's path, asked once, when its tag opened it
+    /// ([`Assembler::ask_kind`]).
+    kind: Option<Kind>,
     shape: Shape,
     /// Children written so far, once the element is a container.
     written: u32,
+}
+
+/// An open element stands for its key in the path the tools are asked about
+/// ([`Declared::kind_at`]).
+impl AsRef<str> for Element {
+    fn as_ref(&self) -> &str {
+        &self.key
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -541,10 +567,12 @@ impl Assembler {
         self.value.clear();
         self.open.push(Element {
             key: key.to_string(),
+            kind: None,
             shape: Shape::Open,
             written: 0,
         });
         self.released = false;
+        self.ask_kind(declared);
     }
 
     /// A closing tag: it closes the innermost element when it names it; inside a leaf, or under
@@ -651,10 +679,11 @@ impl Assembler {
             Some(Shape::Leaf(_)) => self.leaf_text(text, out),
             Some(Shape::Open) => {
                 // The element's first text: whitespace alone is held, since a child tag may still
-                // follow; anything else makes the element a leaf, the whitespace part of it.
+                // follow; anything else makes the element a leaf, the whitespace part of it. What
+                // is held is whitespace alone, so this piece alone says whether substance came.
                 self.value.push_str(&text);
                 self.carried.push_str(&text);
-                if !self.value.trim().is_empty() {
+                if substance(&text) {
                     self.become_leaf(declared, out);
                 }
             }
@@ -693,15 +722,24 @@ impl Assembler {
         }
     }
 
-    /// The kind the tools declare for the innermost open element.
-    fn kind_here(&self, declared: &Declared) -> Option<Kind> {
-        let function = self.function.as_deref()?;
-        let path: Vec<&str> = self
-            .open
-            .iter()
-            .map(|element| element.key.as_str())
-            .collect();
-        declared.kind_at(function, &path)
+    /// The kind the tools declare for the innermost open element: asked once, at its tag
+    /// ([`Self::ask_kind`]), and kept with it, since an open element's path does not change.
+    fn kind_here(&self, _declared: &Declared) -> Option<Kind> {
+        self.open.last().and_then(|element| element.kind)
+    }
+
+    /// Asks the tools what they declare at the path of the element just opened, the open
+    /// elements read in place, and keeps the kind with it. A schema walk, out of line, so the
+    /// code every tag runs stays as small as it was.
+    #[inline(never)]
+    fn ask_kind(&mut self, declared: &Declared) {
+        let kind = self
+            .function
+            .as_deref()
+            .and_then(|function| declared.kind_at(function, &self.open));
+        if let Some(element) = self.open.last_mut() {
+            element.kind = kind;
+        }
     }
 
     /// A string that may be null is held while its text could still spell a null word; once it

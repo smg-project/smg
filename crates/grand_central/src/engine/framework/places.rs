@@ -1,13 +1,17 @@
 //! A request held to places of its pool.
 //!
 //! A request's host can hold it to a part of its pool: the one worker a
-//! request names, the workers that meet its route's rule. A retry's
+//! request names, the workers that meet its route's rule. The engine over
+//! worker lists holds a request so itself, to the workers that carry the
+//! labels its binding lists (`match.labels`). A retry's
 //! history is not stated so: it is the workers the request tried. The
 //! places are the request's own fact
 //! ([`Constraints::places`]) and no veto of a worker. A document chooses
-//! how a worker's health is weighed; it does not choose which workers a
-//! request can be sent to. So the rule is the engine's own, whatever a
-//! profile lists, and no health bit of a record says a narrowing.
+//! how a worker's health is weighed. Of the workers a request can be sent
+//! to it chooses by its binding's labels alone, which the engine states
+//! as places: no stage of a profile widens them. So the rule is the
+//! engine's own, whatever a profile lists, and no health bit of a record
+//! says a narrowing.
 //!
 //! Every way a decision opens a set or reads a row holds the rule, in one
 //! of three forms:
@@ -16,10 +20,15 @@
 //!   pass of a single request goes through it: the whole pass's stages,
 //!   the sessions rule and the placing assignment, the walk under a lifted
 //!   veto, each pass of the all-vetoed rule and the ranks. So the rule for
-//!   a pool whose every worker is vetoed steers among the places.
+//!   a pool whose every worker is vetoed steers among the places. The pass
+//!   that asks a profile's filters as one test of a row over a pair's side
+//!   opens with them too ([`held`]): it reads the rows at the places and no
+//!   other, and where it keeps one they are the rows the staged pass
+//!   leaves. A side that names its decode by number stays the staged
+//!   pass's, which counts the number among the rows it opens with.
 //! - **What opens a set of its own, or reads a row by its place, steps
-//!   aside** ([`stated`]): a pass that asks a profile's filters as one
-//!   test of a row, over a whole pool or over a pair's side, the draw, the
+//!   aside** ([`stated`]): the pass that asks a profile's filters as one
+//!   test of a row over a whole pool, the draw, the
 //!   draw over a pool's engines, a scorer's own walk over them, and the
 //!   keyed decision, which reads a key's pin and the workers of a ring's
 //!   walk by their places. Each says nothing of such a request, the first
@@ -84,6 +93,24 @@ pub(super) fn rows<'a>(
         held.iter()
             .filter_map(move |&at| candidates.get(at as usize)),
     )
+}
+
+/// The rows of `candidates` at the places the request is held to, each
+/// with its place in the list: what the one test of a row is asked about
+/// over a pair's side held to places. They come as a set opens with them
+/// ([`open`]): in the order their host states them, ascending, each once,
+/// and a place past the list's end names no row. No row where the
+/// request states no places.
+#[inline]
+pub(super) fn held<'a>(
+    candidates: &'a [Candidate],
+    cx: &Constraints<'a>,
+) -> impl Iterator<Item = (u32, &'a Candidate)> {
+    let places = cx.places.unwrap_or_default();
+    debug_assert_ascending(places);
+    places
+        .iter()
+        .filter_map(move |&at| Some((at, candidates.get(at as usize)?)))
 }
 
 /// Opens a decision's set over a pool of `rows` rows, into `kept`: every

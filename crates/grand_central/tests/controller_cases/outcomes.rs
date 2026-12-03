@@ -157,7 +157,6 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
         };
         ready(&holder, &store, stated).expect("a ready worker");
     }
-    store.publish_now();
 
     let mut readiness = controller.readiness();
     let addr = controller
@@ -178,8 +177,8 @@ async fn a_worker_whose_requests_keep_failing_is_held_back_by_its_breaker() {
             .into_inner();
         let hello = Hello {
             gateway_id: GATEWAY.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         let hello = GatewayFrame {

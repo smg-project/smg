@@ -21,6 +21,13 @@
 //! ([`decide_decode`]), and its pick is issued under the pair's own lease
 //! ([`issue_decode`]).
 //!
+//! A frame's model is read as the worker crate's registry reads a
+//! request's ([`generation_of`]). The wildcard a host states for a request
+//! that names no model, or whose body it does not read, names every
+//! worker: a single request's frame, a pair's and a decode call's are
+//! decided over the registry's lists of them all. Any other name is read
+//! as written, and a name nobody serves has no list.
+//!
 //! A decision runs on the store's one engine, under the document of the
 //! world it read ([`StoreSnapshot::front`]). The list's value it asks, the
 //! lease it files, the stages told that issue and its shadow's count are
@@ -70,20 +77,22 @@ use std::{
     time::Instant,
 };
 
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, UNKNOWN_MODEL_ID};
 use tracing::error;
 
 use super::{
     decision_slots::{DecisionCall, Part},
     frame_request::FrameRequest,
-    gateway_places::{Asking, GatewayPlaces, Held, Taken},
+    gateway_places::{Asking, GatewayPlaces, Held, Joins, Listed, Taken},
     lease_words::{issued_later, issuing},
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
 };
 use crate::{
     document::{spec::AppliedSpec, KeySources},
     engine::{
-        decision::{shed, Decision, Pair, Pick, ShedReason, Target, TARGET_WORKER},
+        decision::{
+            shed, Decision, DecodePlacing, Overlap, Pair, Pick, ShedReason, Target, TARGET_WORKER,
+        },
         decision_engine::{DecisionRefused, DecodeRefused},
         explain::shadow::Shadowed,
         framework::{release, EncodeItems, EncodePlaced},
@@ -98,8 +107,10 @@ use crate::{
     },
     stages::lifecycle::Lifecycle,
     store::{
-        memory::HeldPair, snapshot::StandingVeto, DecodeIssue, DecodeSide, LeaseRecord,
-        LeaseRefused, LeaseState, MemoryStore, PickRecord, StoreSnapshot,
+        memory::HeldPair,
+        snapshot::{GatewayVetoes, StandingVeto},
+        DecodeIssue, DecodeSide, LeaseRecord, LeaseRefused, LeaseState, MemoryStore, PickRecord,
+        StoreSnapshot,
     },
     tracking::lease::{Lease, LeaseId, LeaseKind, Side},
     worker_host::{reach::ListReach, Members, Objects, OpenAdmission},
@@ -109,13 +120,16 @@ use crate::{
 /// frame's lists in the engine's form, and the places its gateway may take
 /// of a single request's list or of a pair's prefills, of a pair's
 /// decodes, and of an encode request's encoders, with that request's keys
-/// in the engine's form and where its decision put its items.
+/// in the engine's form and where its decision put its items. Beside them
+/// the thread's joins of a gateway's vetoes to a list, kept from decision
+/// to decision.
 #[derive(Debug, Default)]
 pub(crate) struct FrameBuffers {
     lists: Lists,
     places: GatewayPlaces,
     decode_places: GatewayPlaces,
     encoder_places: GatewayPlaces,
+    joins: Joins,
     /// Empty between frames: an item's key borrows its frame.
     keys: Vec<Identity<'static>>,
     placed: EncodePlaced,
@@ -268,19 +282,24 @@ fn decide_at(
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
-    let (_, _, by_reports) = spec.engine().reads_for(model, phase);
+    let by_reports = spec.engine().refuses_by_reports(model, phase);
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
     let role = phase.role();
-    let FrameBuffers { lists, places, .. } = buffers;
+    let FrameBuffers {
+        lists,
+        places,
+        joins,
+        ..
+    } = buffers;
     let read = lists.of(frame);
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
     // Read once, behind the world and ahead of every read of a list or a
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
-    let generation = objects.registry().model_generation(model);
-    let (decision, said) = match generation.as_deref() {
+    let generation = generation_of(objects, model);
+    let (decision, said) = match generation.as_ref() {
         Some(generation) => {
             let lent = objects.lent(generation, role);
             // The list's value is asked under the world's document, the
@@ -288,10 +307,10 @@ fn decide_at(
             let members = front.members_of(lent);
             let records = members.records(spec, front.clock());
             let reach = objects.reach(generation, role);
-            let vetoes = world.gateway_vetoes(gateway);
-            let vetoes = vetoes.standing_among(records.by_id(), now);
+            let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
-            let decided = match taken_of(places, leaving, (reach, records), asking, vetoes) {
+            let list = (reach, records);
+            let decided = match taken_of(places, joins, leaving, list, asking, vetoes) {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
@@ -335,6 +354,21 @@ fn decide_at(
     Ok(booked(decision, said, frame, &read, true))
 }
 
+/// The generation of the workers a frame's `model` names, read as the
+/// worker crate's registry reads a request's model. A host states that
+/// crate's wildcard ([`UNKNOWN_MODEL_ID`]) for a request that names no
+/// model, and for one whose body it does not read. The wildcard names
+/// every worker, so its decision is made over the registry's lists of them
+/// all. Any other name is read as written, an alias with it, and a name
+/// nobody serves reads as none: its decision is one over no list.
+fn generation_of(objects: &Objects<Members>, model: &str) -> Option<Arc<Members>> {
+    let registry = objects.registry();
+    if model == UNKNOWN_MODEL_ID {
+        return Some(registry.global_generation());
+    }
+    registry.model_generation(model)
+}
+
 /// Counts in `own` the workers the asking gateway's wires took at the last
 /// ask of `places`. In line: one text for the two ends of a single
 /// request's decision.
@@ -351,25 +385,32 @@ fn count_undialed(places: &GatewayPlaces, own: &Part) {
 type Leaving<'a> = (&'a MemoryStore, &'a StoreSnapshot);
 
 /// What `asking` may take of one list, its `reach` and its `records`, under
-/// the gateway's standing `vetoes` ([`GatewayPlaces::taken`]). `leaving`
+/// the gateway's `vetoes` as the decision's world lends them: read at `now`
+/// through the thread's join of them to the list, kept in `joins`; the
+/// list is of the generation `of` ([`GatewayPlaces::taken_under`]). `leaving`
 /// is what a decision holds that read a write of the holder between a
 /// row's leave and its object's end: it takes the list's members alone
-/// ([`taken_of_members`]). In line: a decision that read none pays one
-/// test a taking.
+/// ([`taken_of_members`]), under the vetoes joined for it alone. In line:
+/// a decision that read none pays one test a taking.
 #[inline(always)]
 fn taken_of<'a>(
     places: &'a mut GatewayPlaces,
+    joins: &mut Joins,
     leaving: Option<Leaving<'_>>,
     (reach, records): (&ListReach, &PoolRecords),
     asking: Asking,
-    vetoes: impl Iterator<Item = StandingVeto>,
+    (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
 ) -> Taken<'a> {
     // Each place a veto or a hold states is one of `records`, and it is
     // read in `reach`.
     debug_assert_eq!(reach.workers().len(), records.len(), "one list");
+    let ids = records.by_id();
     match leaving {
-        None => places.taken(reach, asking, vetoes),
-        Some(leaving) => taken_of_members(places, leaving, (reach, records), asking, vetoes),
+        None => places.taken_under(joins, reach, asking, vetoes, Listed { of, ids }, now),
+        Some(leaving) => {
+            let vetoes = vetoes.standing_among(ids, now);
+            taken_of_members(places, leaving, (reach, records), asking, vetoes)
+        }
     }
 }
 
@@ -377,9 +418,9 @@ fn taken_of<'a>(
 /// stands between a row's leave and its object's end
 /// ([`Objects::leaving`]). Every worker of the list that is no member is
 /// held back, as by a veto no rule lifts. A member is a worker the
-/// decision's world lists, or the store's slower lookup does
-/// ([`MemoryStore::lists`]): one inside its registration window is taken
-/// as before.
+/// decision's world lists, or the store's standing world does
+/// ([`MemoryStore::lists`]): one that joined behind the decision's world
+/// is taken as before.
 ///
 /// Such a write is a removal, a key's next life, or a cut laid whole. It
 /// takes the row out, the store publishes a world with no veto on the
@@ -400,14 +441,14 @@ fn taken_of<'a>(
 /// worker under the vetoes that world holds on it.
 ///
 /// No place is stated twice: a count of the places held back reads one
-/// entry a place. A world can hold a veto on a worker it does not list,
-/// one written inside the worker's registration window. Where that
-/// worker is no member the hold states its place, and its veto is passed
-/// over. Each worker is asked once whether it is a member: the store's
-/// lookup reads what stands, and a removal's build moves it under a
-/// decision. Out of line and cold: a decision that read no such write
-/// holds no part of it. This road pays one lookup, or two, a worker of
-/// the list, and one allocation where a worker of the list is no member.
+/// entry a place. A world's run of vetoes names that world's members
+/// alone: a veto is written for a worker with a row, a row's write lists
+/// its worker in the world it publishes, and a leave takes the worker's
+/// vetoes out in the world that lists it no more. So no veto states a
+/// place the hold does, and each worker is asked once whether it is a
+/// member. Out of line and cold: a decision that read no such write holds
+/// no part of it. This road pays one lookup, or two, a worker of the
+/// list.
 #[cold]
 #[inline(never)]
 fn taken_of_members<'a>(
@@ -418,14 +459,10 @@ fn taken_of_members<'a>(
     vetoes: impl Iterator<Item = StandingVeto>,
 ) -> Taken<'a> {
     let member = |id| world.lists(id) || store.lists(id);
-    // The places of the workers that are no member, read once and ahead
-    // of the vetoes. The ids go by place: the places rise.
+    // The places of the workers that are no member. The ids go by place:
+    // the places rise.
     let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
-    let left: Vec<u32> = left.map(|(place, _)| place).collect();
-    // A veto on a worker the hold names is passed over: the hold states
-    // that place.
-    let vetoes = vetoes.filter(|veto| left.binary_search(&veto.place).is_err());
-    let hold = left.iter().map(|&place| StandingVeto { place, held: true });
+    let hold = left.map(|(place, _)| StandingVeto { place, held: true });
     places.taken(reach, asking, vetoes.chain(hold))
 }
 
@@ -767,7 +804,7 @@ fn decide_sides(
     }
     // The decode phase's word carries the pair's decode side, and the
     // encode phase's the encode side of an encode request's pair.
-    let refuses = |phase| spec.engine().reads_for(model, phase).2;
+    let refuses = |phase| spec.engine().refuses_by_reports(model, phase);
     let by_reports = [Phase::Prefill, Phase::Decode].into_iter().any(refuses)
         || (items.is_some() && refuses(Phase::Encode));
     if let Some(place) = place.filter(|_| by_reports) {
@@ -778,6 +815,7 @@ fn decide_sides(
         places,
         decode_places,
         encoder_places,
+        joins,
         placed,
         ..
     } = buffers;
@@ -788,8 +826,8 @@ fn decide_sides(
     // Read once, behind the world and ahead of every read of a list or a
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
-    let generation = objects.registry().model_generation(model);
-    let (decision, _) = match generation.as_deref() {
+    let generation = generation_of(objects, model);
+    let (decision, _) = match generation.as_ref() {
         Some(generation) => {
             // One side as the decision reads it: the list its role lends,
             // its records, and who may dial its workers.
@@ -806,19 +844,17 @@ fn decide_sides(
                 let asking = Asking::of(gateway, frame);
                 // The gateway's vetoes are one run whatever the role: each
                 // side reads it against its own list.
-                let vetoes = world.gateway_vetoes(gateway);
-                let standing = vetoes.standing_among(prefill_records.by_id(), now);
+                let vetoes = (world.gateway_vetoes(gateway), generation, now);
                 let list = (prefill_reach, prefill_records);
-                let prefills = taken_of(places, leaving, list, asking, standing);
-                let standing = vetoes.standing_among(decode_records.by_id(), now);
+                let prefills = taken_of(places, joins, leaving, list, asking, vetoes);
                 let list = (decode_reach, decode_records);
-                let decodes = taken_of(decode_places, leaving, list, asking, standing);
+                let decodes = taken_of(decode_places, joins, leaving, list, asking, vetoes);
                 // The encoders as a request with a key reads them. Any
                 // other request reads none: every place, and no veto.
                 let encoders = if keyed {
                     let (_, records, reach) = side(Role::Encode);
-                    let standing = vetoes.standing_among(records.by_id(), now);
-                    taken_of(encoder_places, leaving, (reach, records), asking, standing)
+                    let list = (reach, records);
+                    taken_of(encoder_places, joins, leaving, list, asking, vetoes)
                 } else {
                     Taken::Held(Held {
                         places: None,
@@ -1123,6 +1159,15 @@ pub(crate) fn names_decode(spec: &AppliedSpec, frame: &Checked) -> bool {
 /// The store mints its id, and writes the mark of a pair's lease where it
 /// files one.
 ///
+/// The record keeps what the pick states of its first target
+/// ([`Pick::overlap`]) where a count of sends of the decision's document
+/// credits a send's remainder: the dispatch the file tells later is lent
+/// it, and the count takes that send less what the worker holds, as under
+/// a host that holds its decisions. Under any other document it keeps
+/// none, and a dispatch is lent the pick it always was. A lease issued
+/// under a document that credits nothing is told whole, also behind a
+/// later document that credits.
+///
 /// Inline in both issues: a single's issue stays the code it was before a
 /// pair's shared the record with it.
 #[inline(always)]
@@ -1150,15 +1195,20 @@ fn record_of(
         chars: 0,
         bytes: 0,
     };
+    let stated = if front.credits_a_remainder() {
+        pick.overlap()
+    } else {
+        Overlap::NONE
+    };
     LeaseRecord {
         lease,
         gateway: taken.gateway,
         request: fingerprint(taken.request.id()),
         target: first.id,
-        picked: PickRecord::of(&pick.targets),
+        picked: PickRecord::of(&pick.targets).stating(stated),
         decode: None,
-        // A single's issue states the word of a pick its sessions rule
-        // keeps from the profile. A pair's record states none.
+        // An issue states the word of a pick its sessions rule keeps from
+        // the profile: a single's, and each side's of a pair.
         untold: false,
         term,
         issued_at: taken.now,
@@ -1191,6 +1241,10 @@ fn record_of(
 /// that word ([`LeaseRecord::untold`]), read off the decision in hand
 /// ([`lease_events::stages_hear`]). No stage hears its issue, and the store
 /// reads the word where it tells the lease's dispatch.
+///
+/// A decision is tested and filed under the world it took: a pick that
+/// world lists is filed with no further test, whatever a leave wrote
+/// since, and its lease ends as any lease ends.
 ///
 /// # Errors
 ///
@@ -1232,7 +1286,7 @@ pub(crate) fn issue(
         }
     };
     // A pick the decision's world does not list takes the slower road
-    // ([`filed_side`]): a member inside its registration window is found
+    // ([`filed_side`]): a member that joined behind that world is found
     // there, and a pick that is no member of the store is filed no lease.
     if !world.lists(first.id) {
         filed_side(store, first.id, record.term)?;
@@ -1250,11 +1304,10 @@ pub(crate) fn issue(
 }
 
 /// The test of `target`, a side of a decision's pick that the decision's
-/// world does not list, by the store's slower lookup
-/// ([`MemoryStore::lists`]): its table of joined members, then the world
-/// that stands. A member the worker objects list ahead of the decision's
-/// world, inside its registration window, is found there, and its lease
-/// books its count as any other's does. A target that lookup does not
+/// world does not list, by the store's lookup
+/// ([`MemoryStore::lists`]): the world that stands. A member that joined
+/// behind the decision's world is found there, and its lease books its
+/// count as any other's does. A target that lookup does not
 /// list either is no member of the store. The worker objects list such a
 /// target inside a removal, behind the store's write and ahead of the
 /// object's end. A decision that read the world of that write takes no
@@ -1314,6 +1367,13 @@ fn no_member(store: &MemoryStore, term: u64) -> LeaseRefused {
 /// issued, the prefill's first. `Ok` is the prefill side's lease, then the
 /// decode side's where it was issued; `None` for a shed, which files none.
 ///
+/// A side the binding's sessions rule keeps from the profile is filed under
+/// that word, as a single's pick is ([`issue`]): the prefill side's on the
+/// record ([`LeaseRecord::untold`]), the decode side's with that side
+/// ([`DecodeSide::untold`]), each read off the decision in hand
+/// ([`lease_events::stages_hear`]). No stage hears such a side's issue, and
+/// the other side of the pair is told whole.
+///
 /// A frame that states that its decode is sent later
 /// (`DecideRequest.decode_later`) files the decode side chosen: the side
 /// holds the pick's decodes and books nothing, and no stage hears of it
@@ -1363,7 +1423,13 @@ pub(crate) fn issue_pair(
     };
     let stages = world.spec().engine();
     let sized = (session, tokens);
-    let record = record_of(front, taken, term, (pick, first), Side::Prefill, sized);
+    // The stages hear of each side but one the binding's sessions rule
+    // keeps from the profile: that side is filed under the word.
+    let hears = |side| lease_events::stages_hear(decision, side);
+    let record = LeaseRecord {
+        untold: !hears(Side::Prefill),
+        ..record_of(front, taken, term, (pick, first), Side::Prefill, sized)
+    };
     let later = taken.request.decode_later();
     let side = DecodeSide {
         target: chosen.decode_id,
@@ -1377,6 +1443,7 @@ pub(crate) fn issue_pair(
         },
         tokens,
         target_index: 0,
+        untold: !hears(Side::Decode),
     };
     // Each side is tested as a single's pick is, and a side that is
     // issued on no member is refused as that one is ([`filed_side`]):
@@ -1389,7 +1456,28 @@ pub(crate) fn issue_pair(
     if !later && !world.lists(chosen.decode_id) {
         filed_side(store, chosen.decode_id, record.term)?;
     }
-    let told = |lease: &Lease| stages.on_decision_issued(lease, decision);
+    // Each side's issue is told where its own word, as filed above, says
+    // that its stages hear: the decision is asked once a side. The counts
+    // of sends take a decode side there too, ahead of the stages
+    // ([`Engine::decode_issued`]): its dispatch frame counts no more. A
+    // count enters a rank it does not know where the standing world lists
+    // the worker, so an issue behind a removal enters none.
+    let (prefill_untold, decode_untold) = (record.untold, side.untold);
+    let told = |lease: &Lease| {
+        let untold = match lease.side {
+            Side::Decode => decode_untold,
+            Side::Single | Side::Prefill | Side::Encode => prefill_untold,
+        };
+        if untold {
+            return;
+        }
+        if lease.side == Side::Decode {
+            if let Some(target) = lease_events::decode_target(decision) {
+                stages.decode_issued(lease, &target, || store.lists(target.id));
+            }
+        }
+        stages.on_decision_issued(lease, decision);
+    };
     let lease = store.issue_decided_pair(record, side, told)?;
     Ok(Some((lease, (!later).then(|| side.lease(&lease)))))
 }
@@ -1406,9 +1494,12 @@ pub(crate) fn issue_pair(
 /// key and its worker. A call that claims another decode under that key
 /// takes the key with it at its dispatch.
 ///
-/// Last in `held` comes the instant the lease was issued at. A claim the
-/// call makes for its key is dated by it, as each word of the side it
-/// issues is.
+/// Then comes the instant the lease was issued at. A claim the call makes
+/// for its key is dated by it, as each word of the side it issues is.
+///
+/// Last in `held` comes the word that first decision filed of the decode
+/// side: whether its sessions rule keeps the side from the profile. The
+/// call's decision keeps that word where it names the same decode.
 ///
 /// The decode side's list alone is the asking gateway's to take, by its
 /// reach, wires and standing vetoes: the held prefill was sent already, and
@@ -1449,7 +1540,7 @@ pub(crate) fn decide_decode(
     world: &StoreSnapshot,
     objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
-    (prefill, first, claimed, issued_micros): HeldPair,
+    (prefill, first, claimed, issued_micros, untold): HeldPair,
     buffers: &mut FrameBuffers,
     loads: &Arc<LoadSnapshot>,
     own: &Part,
@@ -1468,23 +1559,31 @@ pub(crate) fn decide_decode(
     if frame.hashes() > frame.hashes_read(spec) {
         own.hashes_cut.fetch_add(1, Ordering::Relaxed);
     }
-    let (_, _, by_reports) = spec.engine().reads_for(model, Phase::Decode);
+    let by_reports = spec.engine().refuses_by_reports(model, Phase::Decode);
     if let Some(place) = place.filter(|_| by_reports) {
         place.apply_waiting();
     }
     let FrameBuffers {
         lists,
         decode_places,
+        joins,
         ..
     } = buffers;
     let read = lists.of(frame);
     // The target the pair holds: its prefill, and the decode its first
-    // decision chose for it.
+    // decision chose for it, under that decision's word of the side. A
+    // decode decided again keeps the word where it names that decode.
+    let decode_placing = if untold {
+        DecodePlacing::RULE_UNTOLD
+    } else {
+        DecodePlacing::STAGES
+    };
     let held = Target {
         id: prefill,
         pair: first.map(|(decode_id, decode_dp_rank)| Pair {
             decode_id,
             decode_dp_rank,
+            decode_placing,
             ..Pair::default()
         }),
         ..Target::default()
@@ -1493,10 +1592,10 @@ pub(crate) fn decide_decode(
     // Read once, behind the world and ahead of every read of a list or a
     // worker below: the order [`taken_of_members`] holds a decision by.
     let leaving = objects.leaving().then_some((store, world));
-    let generation = objects.registry().model_generation(model);
+    let generation = generation_of(objects, model);
     // The decodes as the decision reads them: the list their role lends,
     // and its records.
-    let listed = generation.as_deref().map(|generation| {
+    let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
         let records = front.members_of(lent).records(spec, front.clock());
         (generation, lent, records)
@@ -1504,10 +1603,10 @@ pub(crate) fn decide_decode(
     let decision = match listed.filter(|(.., records)| !records.is_empty()) {
         Some((generation, decode, records)) => {
             let reach = objects.reach(generation, Role::Decode);
-            let vetoes = world.gateway_vetoes(gateway);
-            let vetoes = vetoes.standing_among(records.by_id(), now);
+            let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
-            let decided = match taken_of(decode_places, leaving, (reach, records), asking, vetoes) {
+            let list = (reach, records);
+            let decided = match taken_of(decode_places, joins, leaving, list, asking, vetoes) {
                 Taken::Held(decodes) => {
                     let pair = PairLists {
                         prefill: objects.lent(generation, Role::Prefill),
@@ -1605,9 +1704,12 @@ fn filed_decode(
 /// tells the engine, under one hold of the file: the decode side on the
 /// pick's first decode, under the request's session of the decode phase,
 /// booking that decode's count. The side keeps the call's own session
-/// verdict, in place of the one its first decision stated. The side's
-/// lease comes with its issue's count, for an answer that does not leave
-/// ([`MemoryStore::unissue_decode`]). `None` for a shed, which files none.
+/// verdict, in place of the one its first decision stated, and the call's
+/// own word of whether its stages hear of it ([`DecodeSide::untold`]): a
+/// side the rule keeps from the profile is filed and no stage is told.
+/// The side's lease comes with its issue's count, for an answer that does
+/// not leave ([`MemoryStore::unissue_decode`]). `None` for a shed, which
+/// files none.
 ///
 /// A pick that is no member of the store is issued nothing, as a single's
 /// is filed nothing ([`issue`]), behind the lease's own test
@@ -1645,6 +1747,7 @@ pub(crate) fn issue_decode(
         );
         return Ok(None);
     };
+    let hears = lease_events::stages_hear(decision, Side::Decode);
     let side = DecodeSide {
         target: chosen.decode_id,
         picked: PickRecord::of_decodes(&pick.targets),
@@ -1653,6 +1756,7 @@ pub(crate) fn issue_decode(
         state: LeaseState::ISSUED,
         tokens,
         target_index: 0,
+        untold: !hears,
     };
     // The decode is tested as a single's pick is. A decode that is no
     // member of the store is issued nothing, behind the lease's own test
@@ -1661,6 +1765,22 @@ pub(crate) fn issue_decode(
         filed_decode(store, taken, lease, chosen.decode_id)?;
     }
     let told = |lease: &Lease| {
+        if !hears {
+            return;
+        }
+        // The counts of sends of the engine in force take the side where
+        // its issue is told, dated as that issue is and whatever stages
+        // stand to hear it ([`Engine::decode_issued`]): its dispatch frame
+        // counts no more. A rank the count does not know is entered as a
+        // pair's first issue enters it ([`issue_pair`]).
+        if let Some(target) = lease_events::decode_target(decision) {
+            let issued = Lease {
+                issued_micros: world.micros(taken.now),
+                ..*lease
+            };
+            let counts = world.spec().engine();
+            counts.decode_issued(&issued, &target, || store.lists(target.id));
+        }
         let Some(engine) = issuing(world, lease) else {
             return;
         };

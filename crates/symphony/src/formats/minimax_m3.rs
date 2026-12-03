@@ -438,6 +438,72 @@ mod tests {
         }
     }
 
+    /// An element's first text is held while it is whitespace alone. Each piece of it is asked
+    /// once whether substance came: the bytes asked are the bytes of that text, however many
+    /// deltas bring it.
+    #[test]
+    fn each_piece_of_an_elements_first_text_is_asked_once_whether_substance_came() {
+        use crate::tagged::xml::ASKED;
+
+        let asked: Vec<usize> = [250, 2_000, 16_000]
+            .into_iter()
+            .map(|deltas| {
+                let mut pieces = vec!["</mm:think><tool_call>\n<invoke name=\"alert\"><note>"];
+                pieces.resize(1 + deltas, "\n");
+                pieces.extend(["x", "</note></invoke>\n</tool_call>"]);
+                let whole = pieces.concat();
+                let said = arguments_of(&run("", &[whole.as_str()]), 0);
+                ASKED.with(|asked| asked.set(0));
+                let events = run("", &pieces);
+                assert_eq!(arguments_of(&events, 0), said, "{deltas} deltas");
+                ASKED.with(|asked| asked.get())
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [251, 2_001, 16_001],
+            "whitespace a byte a delta, then x"
+        );
+    }
+
+    /// What the tools declare at an element is asked once, at its opening tag, and kept while
+    /// the element is open: a container's first child tag, its opening fragment and an empty
+    /// element's close read the kind kept, however the output is cut.
+    #[test]
+    fn each_elements_declared_kind_is_asked_once() {
+        use crate::declared::KINDS_ASKED;
+
+        let output = format!(
+            "</mm:think>{}",
+            separated(concat!(
+                "<tool_call>\n<invoke name=\"alert\"><name>disk</name><points>",
+                "<item><x>1</x><label>a</label></item><item><x>2</x><label>b</label></item>",
+                "</points><options><id>7</id></options><tags></tags></invoke>\n</tool_call>",
+            ))
+        );
+        let characters: Vec<&str> = output.split_inclusive(|_| true).collect();
+        for pieces in [vec![output.as_str()], characters] {
+            KINDS_ASKED.with(|asked| asked.set(0));
+            let events = run_with(tools(), "", &pieces);
+            assert_eq!(
+                arguments(&events),
+                value!({
+                    "name": "disk",
+                    "points": [{"x": 1, "label": "a"}, {"x": 2, "label": "b"}],
+                    "options": {"id": "7"},
+                    "tags": [],
+                })
+            );
+            assert_eq!(
+                KINDS_ASKED.with(|asked| asked.get()),
+                11,
+                "one ask an element: name, points, two items of x and label, options, id, tags \
+                 ({} pieces)",
+                pieces.len()
+            );
+        }
+    }
+
     #[test]
     fn the_thought_is_the_models_to_write_or_to_close_empty() {
         let events = run("", &["<mm:think>A plan.</mm:think>Hello."]);

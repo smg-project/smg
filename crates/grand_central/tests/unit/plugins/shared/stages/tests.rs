@@ -3,7 +3,7 @@ use std::sync::{
     Arc, Mutex,
 };
 
-use super::{BoundPlugin, Fallback, PluginFilter, PluginPicker, PluginScorer, Stage};
+use super::{BoundPlugin, Fallback, Loaded, PluginFilter, PluginPicker, PluginScorer, Stage};
 use crate::{
     document::spec::{Needs, PolicySpec},
     engine::{
@@ -727,16 +727,84 @@ fn a_document_naming_a_plugin_that_hears_is_built_by_every_host() {
     };
     let hearing = EventSet::of([EventKind::Signal]);
 
-    for catalog in [catalog_of(hearing), catalog_of(hearing).without_lifecycle()] {
-        let served = document()
-            .validate_in(&catalog, &[])
-            .expect("every host makes the calls");
-        assert!(served.needs_lifecycle());
-    }
+    let served = document()
+        .validate_in(&catalog_of(hearing), &[])
+        .expect("every host makes the calls");
+    assert!(served.needs_lifecycle());
     let unheard = document()
-        .validate_in(&catalog_of(EventSet::NONE).without_lifecycle(), &[])
+        .validate_in(&catalog_of(EventSet::NONE), &[])
         .expect("a plugin that hears nothing needs no call");
     assert!(!unheard.needs_lifecycle());
+}
+
+/// A loaded plugin as a catalog takes it, over [`Told`]: each place of a
+/// build binds the one plugin.
+struct Loads(Arc<Told>);
+
+impl Loaded for Loads {
+    type Bound = Told;
+
+    fn name(&self) -> &'static str {
+        "told"
+    }
+
+    fn observes(&self) -> EventSet {
+        self.0.observes
+    }
+
+    fn hold(self: &Arc<Self>) -> Box<dyn Fn() -> Arc<Told>> {
+        let plugin = Arc::clone(&self.0);
+        Box::new(move || Arc::clone(&plugin))
+    }
+}
+
+/// A plugin that a document names in its `plugins` block meets the checks
+/// that a host's own adapter meets. Every host builds a hearing plugin's
+/// scorer, one whose leases are on file among them, and the engine built
+/// says it needs the lifecycle's calls. One whose plugin hears nothing
+/// needs none. A shadow profile may name a plugin, under a binding of one
+/// profile and on a side of a pair: that side's phase then says its rows
+/// are shown.
+#[test]
+fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
+    let catalog_of = |listed: EventSet| {
+        let mut catalog = StageRegistry::builtin();
+        let loaded = Arc::new(Loads(Told::listing(listed)));
+        catalog.plugin(&loaded).expect("a free name");
+        catalog
+    };
+    let read =
+        |text: &str| -> PolicySpec { serde_json::from_str(text).expect("a well-formed document") };
+    let scored = r#"{"apiVersion":"smg.policy/v1","plugins":{"told":{}},"profiles":{"p":{"score":["told"],"pick":"best"}}}"#;
+    let hearing = EventSet::of([EventKind::Signal]);
+
+    let served = read(scored)
+        .validate_in(&catalog_of(hearing), &[])
+        .expect("every host makes the calls");
+    assert!(served.needs_lifecycle());
+    let unheard = read(scored)
+        .validate_in(&catalog_of(EventSet::NONE), &[])
+        .expect("a plugin that hears nothing needs no call");
+    assert!(!unheard.needs_lifecycle());
+
+    // The plugin's profile as the shadow of another, under a binding of
+    // one profile and then on a side of a pair.
+    let shadowed = |binding: &str| {
+        let profiles = r#"{"live":{"pick":"best"},"p":{"score":["told"],"pick":"best"}}"#;
+        let document = format!(
+            r#"{{"apiVersion":"smg.policy/v1","plugins":{{"told":{{}}}},"profiles":{profiles},"bindings":[{binding}]}}"#
+        );
+        read(&document).validate_in(&catalog_of(EventSet::NONE), &[])
+    };
+    let single = shadowed(r#"{"profile":"live","shadow":"p"}"#);
+    assert!(single.is_ok(), "{:?}", single.err());
+    let side = shadowed(
+        r#"{"plan":"pd-pair","profiles":{"prefill":"live","decode":"live"},"shadow":{"decode":"p"}}"#,
+    );
+    let side = side.expect("a side's shadow may name a plugin");
+    // The plugin is shown the decodes: a host writes that side's rows.
+    let shown = [Phase::Prefill, Phase::Decode].map(|phase| side.reads_for("m", phase).1);
+    assert_eq!(shown, [false, true]);
 }
 
 /// A plugin's scorer and a plugin's picker answer whether they keep

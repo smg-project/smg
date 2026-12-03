@@ -1,0 +1,671 @@
+//! The cases of a document's `admissions` and of a binding's `admission`:
+//! the forms a binding writes, each field at an edge of its range, the
+//! refusals the policy spec page lists and the three words the bindings of
+//! one model state alike.
+
+use serde_json::{json, Value};
+
+use super::*;
+use crate::{
+    document::spec::{tests::doc, AdmissionSpec},
+    stages::registry::StageRegistry,
+};
+
+/// The least admission as a document writes it: one line that counts
+/// sends, the longest wait, the cap and the retry range.
+fn least() -> Value {
+    json!({
+        "lines": [{ "used": { "sent.requests": 1.0 }, "capacity": 4.0 }],
+        "max_wait_ms": 1000,
+        "max_held": 8,
+        "retry_after_s": { "min": 1, "max": 2 }
+    })
+}
+
+/// The least admission with each field of `changed` written over it.
+fn admission(changed: Value) -> Value {
+    let mut written = least();
+    for (field, value) in changed.as_object().expect("an object of fields") {
+        written[field] = value.clone();
+    }
+    written
+}
+
+/// The least admission with each field of `changed` written over its one
+/// line.
+fn line(changed: Value) -> Value {
+    let mut written = least();
+    for (field, value) in changed.as_object().expect("an object of fields") {
+        written["lines"][0][field] = value.clone();
+    }
+    written
+}
+
+/// A document of two profiles, the admissions `admissions` and the
+/// bindings `bindings`, under a view that states an age limit of load
+/// reports.
+fn document(admissions: Value, bindings: Value) -> PolicySpec {
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "view": { "max_report_age_ms": 15000 },
+        "profiles": {
+            "p": { "score": ["least-load"], "pick": "best" },
+            "d": { "score": ["least-load"], "pick": "best" }
+        },
+        "admissions": admissions,
+        "bindings": bindings
+    });
+    serde_json::from_value(written).expect("a well-formed document")
+}
+
+/// A document whose one binding names the admission `held`, written as
+/// `admission`.
+fn holding(admission: Value) -> PolicySpec {
+    let binding = json!({ "profile": "p", "admission": "held" });
+    document(json!({ "held": admission }), json!([binding]))
+}
+
+/// The stock validator's refusal of `document`.
+fn refusal(document: &PolicySpec) -> SpecError {
+    document.validate().expect_err("a refused document")
+}
+
+/// The path and the value of the field `document` is refused at, where
+/// the refusal is of a field out of its range. Any other refusal answers
+/// its path and its whole sentence, which no case expects.
+fn refused_field(document: &PolicySpec) -> (String, String) {
+    match refusal(document) {
+        SpecError::BadField { path, value, .. } => (path, value),
+        other => (other.field_path(), other.to_string()),
+    }
+}
+
+/// A field's refusal, as [`refused_field`] answers it.
+fn bad(path: &str, value: &str) -> (String, String) {
+    (path.to_owned(), value.to_owned())
+}
+
+/// An admission that is off validates, named by a binding or by none, and
+/// the document writes it back as it was written: a field left out where
+/// it is the default stays out.
+#[test]
+fn an_admission_that_is_off_validates_and_is_written_back_as_written() {
+    let named = holding(least());
+    assert!(named.validate().is_ok());
+    let unnamed = document(json!({ "held": least() }), json!([{ "profile": "p" }]));
+    assert!(unnamed.validate().is_ok());
+    let held = &named.admissions["held"];
+    assert!(!held.enabled && !held.holds());
+    assert_eq!(held.mode, AdmissionMode::LogOnly);
+    assert_eq!((held.priority.min, held.priority.max), (None, Some(-1)));
+    assert_eq!(held.lines[0].pool, None);
+    assert_eq!(serde_json::to_value(held).expect("JSON"), least());
+    // Each default, written out, reads as the same admission.
+    let written = admission(json!({
+        "enabled": false,
+        "mode": "log-only",
+        "priority": { "max": -1 },
+        "share": 1.0,
+        "lines": [{ "used": { "sent.requests": 1.0 }, "capacity": 4.0, "headroom": 0.0, "reopen": 0.9 }]
+    }));
+    assert_eq!(&holding(written).admissions["held"], held);
+    let on = admission(json!({ "enabled": true, "mode": "enforce" }));
+    assert!(holding(on).admissions["held"].holds());
+    let judged = admission(json!({ "enabled": true }));
+    assert!(!holding(judged).admissions["held"].holds());
+}
+
+/// No build runs an admission yet: one that is on is refused as not in
+/// this build, behind every check of its shape. A host that states no
+/// priority band is told so at `enabled`, and a host that holds no
+/// request is told so at an `enforce`.
+#[test]
+fn an_admission_that_is_on_is_refused_by_name() {
+    let on = |mode: &str| holding(admission(json!({ "enabled": true, "mode": mode })));
+    let refused = |document: &PolicySpec, catalog: &StageRegistry| {
+        let checked = document.validate_in(catalog, &[]);
+        checked.expect_err("a refused document")
+    };
+    let lacks = |path: &str, what| SpecError::NotInBuild {
+        path: path.to_owned(),
+        what,
+    };
+    // The stock catalog states no band.
+    for mode in ["log-only", "enforce"] {
+        let told = lacks("admissions.held.enabled", ON_WITH_NO_BANDS);
+        assert_eq!(refusal(&on(mode)), told, "{mode}");
+    }
+    let bands = StageRegistry::builtin().stating_priorities();
+    let told = lacks("admissions.held.mode", ENFORCE_WITH_NO_HOLD);
+    assert_eq!(refused(&on("enforce"), &bands), told);
+    let told = lacks("admissions.held.enabled", ADMISSION_ON);
+    assert_eq!(refused(&on("log-only"), &bands), told);
+    // A fault of shape outranks what the build lacks.
+    let misshapen = holding(admission(json!({ "enabled": true, "max_held": 0 })));
+    assert_eq!(
+        refused_field(&misshapen),
+        bad("admissions.held.max_held", "0")
+    );
+}
+
+/// Under a host that states bands and holds requests, an admission in
+/// `enforce` meets this build's own lack alone.
+#[cfg(feature = "in-process")]
+#[test]
+fn an_admission_in_enforce_under_a_host_that_holds_is_not_in_this_build_yet() {
+    let holds = StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests();
+    let on = holding(admission(json!({ "enabled": true, "mode": "enforce" })));
+    assert_eq!(
+        on.validate_in(&holds, &[]).expect_err("refused"),
+        SpecError::NotInBuild {
+            path: "admissions.held.enabled".to_owned(),
+            what: ADMISSION_ON,
+        }
+    );
+}
+
+/// Each range the schema states for an admission is the validator's too:
+/// the value one step outside is refused at the field's path, and the
+/// value at the edge is taken.
+#[test]
+fn each_range_of_an_admission_is_held_at_its_edge() {
+    let five: Vec<Value> = vec![least()["lines"][0].clone(); 5];
+    let outside = [
+        (json!({ "priority": {} }), "priority", "{}"),
+        (
+            json!({ "priority": { "min": 1, "max": 0 } }),
+            "priority.min",
+            "1",
+        ),
+        (json!({ "lines": [] }), "lines", "[]"),
+        (json!({ "lines": five }), "lines", "5 lines"),
+        (json!({ "max_wait_ms": null }), "max_wait_ms", "unset"),
+        (json!({ "max_wait_ms": 0 }), "max_wait_ms", "0"),
+        (
+            json!({ "max_wait_ms": 3_600_000 }),
+            "max_wait_ms",
+            "3600000",
+        ),
+        (json!({ "max_held": null }), "max_held", "unset"),
+        (json!({ "max_held": 0 }), "max_held", "0"),
+        (json!({ "retry_after_s": null }), "retry_after_s", "unset"),
+        (json!({ "retry_after_s": {} }), "retry_after_s", "{}"),
+        (
+            json!({ "retry_after_s": { "min": 1 } }),
+            "retry_after_s",
+            "{ min: 1 }",
+        ),
+        (
+            json!({ "retry_after_s": { "max": 2 } }),
+            "retry_after_s",
+            "{ max: 2 }",
+        ),
+        (
+            json!({ "retry_after_s": { "min": 0, "max": 2 } }),
+            "retry_after_s.min",
+            "0",
+        ),
+        (
+            json!({ "retry_after_s": { "min": 1, "max": 0 } }),
+            "retry_after_s.max",
+            "0",
+        ),
+        (
+            json!({ "retry_after_s": { "min": 3, "max": 2 } }),
+            "retry_after_s.min",
+            "3",
+        ),
+        (json!({ "share": 0.0 }), "share", "0"),
+        (json!({ "share": 1.5 }), "share", "1.5"),
+    ];
+    for (changed, field, value) in outside {
+        let path = format!("admissions.held.{field}");
+        let document = holding(admission(changed.clone()));
+        assert_eq!(refused_field(&document), bad(&path, value), "{changed}");
+    }
+    // A key left out is refused by its path, as the key with nothing
+    // under it is: no field of an admission is missing where it is read.
+    for (field, value) in [
+        ("lines", "[]"),
+        ("max_wait_ms", "unset"),
+        ("max_held", "unset"),
+        ("retry_after_s", "unset"),
+    ] {
+        let mut lacking = least();
+        let fields = lacking.as_object_mut().expect("an object of fields");
+        fields.remove(field);
+        let path = format!("admissions.held.{field}");
+        let document = holding(lacking);
+        assert_eq!(refused_field(&document), bad(&path, value), "{field}");
+    }
+    let four: Vec<Value> = vec![least()["lines"][0].clone(); 4];
+    let at_the_edge = [
+        json!({ "priority": { "min": -5 } }),
+        json!({ "priority": { "min": 0, "max": 0 } }),
+        json!({ "lines": four }),
+        json!({ "max_wait_ms": 1 }),
+        json!({ "max_wait_ms": 3_599_999 }),
+        json!({ "max_held": 1 }),
+        json!({ "max_held": 65_535 }),
+        json!({ "retry_after_s": { "min": 1, "max": 1 } }),
+        json!({ "retry_after_s": { "min": 65_535, "max": 65_535 } }),
+        json!({ "share": 1.0 }),
+        json!({ "share": 0.25 }),
+    ];
+    for changed in at_the_edge {
+        let document = holding(admission(changed.clone()));
+        assert!(document.validate().is_ok(), "{changed}");
+    }
+}
+
+/// A line's fields, each at an edge. A line reads the workers of a pool:
+/// a name of a request's own value or of a candidate's is refused, and so
+/// is a `sent.` term under zero. One line of an admission at least names a
+/// `sent.` term.
+#[test]
+fn each_field_of_a_line_is_held_at_its_edge() {
+    let counted = |more: Value| {
+        let mut used = json!({ "sent.requests": 1.0 });
+        for (name, coefficient) in more.as_object().expect("terms") {
+            used[name] = coefficient.clone();
+        }
+        json!({ "used": used })
+    };
+    let outside = [
+        (json!({ "pool": "left" }), "pool", "left"),
+        (json!({ "used": {} }), "used", "{}"),
+        (
+            counted(json!({ "request.prompt_tokens": 1.0 })),
+            "used",
+            "request.prompt_tokens",
+        ),
+        (
+            counted(json!({ "candidate.in_flight": 1.0 })),
+            "used",
+            "candidate.in_flight",
+        ),
+        (
+            counted(json!({ "load.unread": 1.0 })),
+            "used",
+            "load.unread",
+        ),
+        (
+            counted(json!({ "signal.undeclared": 1.0 })),
+            "used",
+            "signal.undeclared",
+        ),
+        (
+            counted(json!({ "sent.requests": 0.0 })),
+            "used.sent.requests",
+            "0",
+        ),
+        (
+            counted(json!({ "sent.requests": -1.0 })),
+            "used.sent.requests",
+            "-1",
+        ),
+        (
+            counted(json!({ "load.queued": 0.0 })),
+            "used.load.queued",
+            "0",
+        ),
+        (json!({ "capacity": 0.0 }), "capacity", "0"),
+        (json!({ "capacity": "queued" }), "capacity", "queued"),
+        (
+            json!({ "capacity": "signal.undeclared" }),
+            "capacity",
+            "signal.undeclared",
+        ),
+        (json!({ "headroom": -0.5 }), "headroom", "-0.5"),
+        (json!({ "headroom": 1.0 }), "headroom", "1"),
+        (json!({ "reopen": 0.0 }), "reopen", "0"),
+        (json!({ "reopen": 1.5 }), "reopen", "1.5"),
+    ];
+    for (changed, field, value) in outside {
+        let path = format!("admissions.held.lines[0].{field}");
+        let document = holding(line(changed.clone()));
+        assert_eq!(refused_field(&document), bad(&path, value), "{changed}");
+    }
+    let at_the_edge = [
+        json!({ "pool": "single" }),
+        counted(json!({ "load.queued": -1.0 })),
+        counted(json!({ "sent.tokens": 0.001 })),
+        json!({ "capacity": 0.001 }),
+        json!({ "headroom": 0.0 }),
+        json!({ "headroom": 0.99 }),
+        json!({ "reopen": 1.0 }),
+        json!({ "reopen": 0.01 }),
+    ];
+    for changed in at_the_edge {
+        let document = holding(line(changed.clone()));
+        assert!(document.validate().is_ok(), "{changed}");
+    }
+    // No line counts the engine's own sends.
+    let uncounted = holding(line(json!({ "used": { "load.queued": 1.0 } })));
+    let told = bad("admissions.held.lines", "no `sent.` term");
+    assert_eq!(refused_field(&uncounted), told);
+}
+
+/// A report that grew stale closes a line's gate, so a line that reads a
+/// load report needs the view's age limit, and a line that reads a signal,
+/// in its sum or as its capacity, needs that signal's. The check is of an
+/// admission's shape: it holds for one that is off and that no binding
+/// names.
+#[test]
+fn a_line_that_reads_a_report_needs_its_age_limit() {
+    let under = |signals: Value, admissions: Value| -> PolicySpec {
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "signals": signals,
+            "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+            "admissions": admissions
+        });
+        serde_json::from_value(written).expect("a well-formed document")
+    };
+    let reads_load = line(json!({ "used": { "load.queued": 1.0, "sent.requests": 1.0 } }));
+    let no_limit = under(json!({}), json!({ "held": reads_load.clone() }));
+    assert_eq!(
+        refused_field(&no_limit),
+        bad("view.max_report_age_ms", "unset")
+    );
+    assert!(holding(reads_load).validate().is_ok());
+    let aged = json!({ "room": { "unit": "tokens", "max_age_ms": 4000 } });
+    let ageless = json!({ "room": { "unit": "tokens" } });
+    let reads = [
+        json!({ "used": { "signal.room": 1.0, "sent.requests": 1.0 } }),
+        json!({ "capacity": "signal.room" }),
+    ];
+    for read in reads {
+        let admissions = json!({ "held": line(read.clone()) });
+        let no_limit = under(ageless.clone(), admissions.clone());
+        let told = bad("signals.room.max_age_ms", "unset");
+        assert_eq!(refused_field(&no_limit), told, "{read}");
+        assert!(under(aged.clone(), admissions).validate().is_ok(), "{read}");
+    }
+}
+
+/// The list `limits` is reserved. An empty list holds no rule: it reads
+/// as the key left out, and so does the key with nothing under it, down to
+/// the document's bytes and its digest. A list that holds a rule is
+/// refused at its path.
+#[test]
+fn an_empty_list_of_limits_reads_as_left_out_and_a_rule_is_refused() {
+    let plain = holding(least());
+    let digest = plain.digest().expect("a digest").to_string();
+    let bytes = serde_json::to_string(&plain).expect("JSON");
+    for written in [json!([]), Value::Null] {
+        let empty = holding(admission(json!({ "limits": written })));
+        assert!(empty.validate().is_ok(), "{written}");
+        assert_eq!(empty.digest().expect("a digest").to_string(), digest);
+        assert_eq!(serde_json::to_string(&empty).expect("JSON"), bytes);
+    }
+    let ruled = holding(admission(json!({ "limits": [{}] })));
+    assert_eq!(
+        refusal(&ruled),
+        SpecError::Reserved {
+            path: "admissions.held.limits".to_owned(),
+            reason: RESERVED_LIMITS,
+        }
+    );
+}
+
+/// A document lists sixteen admissions at the most, and each name is
+/// written as a signal's.
+#[test]
+fn the_section_lists_sixteen_admissions_each_named_as_a_signal() {
+    let listed = |count: usize| {
+        let admissions = (0..count).map(|n| (format!("a{n}"), least()));
+        let admissions: serde_json::Map<String, Value> = admissions.collect();
+        document(Value::Object(admissions), json!([{ "profile": "p" }]))
+    };
+    assert!(listed(MAX_ADMISSIONS).validate().is_ok());
+    assert_eq!(
+        refusal(&listed(MAX_ADMISSIONS + 1)),
+        SpecError::TooManyListed {
+            path: "admissions",
+            count: 17,
+            max: 16,
+        }
+    );
+    for name in ["Held", "1st", "a-b", ""] {
+        let mut admissions = serde_json::Map::new();
+        admissions.insert(name.to_owned(), least());
+        let misnamed = document(Value::Object(admissions), json!([{ "profile": "p" }]));
+        assert_eq!(refused_field(&misnamed), bad("admissions", name), "{name}");
+    }
+}
+
+/// A binding's `admission` reads a name of the section, and the forms
+/// main reserved: `{ enabled: false }`, an empty block and the key with
+/// nothing under it each name no admission. The block switched on keeps
+/// its refusal's kind and its path, and its words name the new form. A
+/// name the section does not list is refused at the binding's
+/// `admission`, and so is the empty name.
+#[test]
+fn a_binding_writes_a_name_or_the_block_v1_reserved() {
+    let bound = |admission: Value| {
+        let binding = json!({ "profile": "p", "admission": admission });
+        document(json!({ "held": least() }), json!([binding]))
+    };
+    let reserved = Some(BindingAdmission::Reserved(AdmissionSpec::default()));
+    let forms = [
+        (json!({ "enabled": false }), reserved.clone()),
+        (json!({}), reserved),
+        (Value::Null, None),
+    ];
+    for (written, read) in forms {
+        let document = bound(written.clone());
+        assert_eq!(document.bindings[0].admission, read, "{written}");
+        assert!(document.validate().is_ok(), "{written}");
+    }
+    assert_eq!(
+        refusal(&bound(json!({ "enabled": true }))),
+        SpecError::Reserved {
+            path: "bindings[0].admission.enabled".to_owned(),
+            reason: RESERVED_ADMISSION_ON,
+        }
+    );
+    let named = bound(json!("held"));
+    let read = Some(BindingAdmission::Named("held".to_owned()));
+    assert_eq!(named.bindings[0].admission, read);
+    assert!(named.validate().is_ok());
+    for name in ["other", ""] {
+        let unlisted = bound(json!(name));
+        let told = bad("bindings[0].admission", &format!("{name:?}"));
+        assert_eq!(refused_field(&unlisted), told, "{name}");
+    }
+    // Neither a name nor a block: refused where the document is read.
+    let binding = r#"{"profile":"p","admission":5}"#;
+    let written = format!(
+        r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{"pick":"random"}}}},"bindings":[{binding}]}}"#
+    );
+    let unread = serde_json::from_str::<PolicySpec>(&written).expect_err("refused");
+    let said = unread.to_string();
+    assert!(said.contains("the name of an admission"), "{said}");
+}
+
+/// A document of today writes the bytes it wrote before the section: no
+/// `admissions` key, and the reserved block as it was written. So its
+/// digest stands, and a gateway and its controller of two releases read
+/// one digest.
+#[test]
+fn a_document_of_today_keeps_its_bytes_and_its_digest() {
+    let written = r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"pick":"random"}},"bindings":[{"match":{"model":"*"},"profile":"p","admission":{"enabled":false}}]}"#;
+    let document = doc(written);
+    assert!(document.validate().is_ok());
+    assert_eq!(
+        serde_json::to_string(&document).expect("JSON"),
+        TODAYS_BYTES
+    );
+    let digest = document.digest().expect("a digest").to_string();
+    assert_eq!(digest, TODAYS_DIGEST);
+}
+
+/// The bytes of [`a_document_of_today_keeps_its_bytes_and_its_digest`]'s
+/// document, as the release before the section wrote them.
+const TODAYS_BYTES: &str = r#"{"apiVersion":"smg.policy/v1","generation":0,"profiles":{"p":{"filter":[],"score":[],"pick":"random"}},"bindings":[{"match":{"model":"*","phase":[]},"profile":"p","admission":{"enabled":false}}]}"#;
+
+/// That document's digest, as the release before the section stated it.
+const TODAYS_DIGEST: &str =
+    "sha256:72bb2d22da5453a37eb318d326feef8fbd6819143233be7eabf17e8d1d5a52d3";
+
+/// A line reads a side of the plan of each binding that names its
+/// admission: a pair's lines name its sides, and a line that names no
+/// pool reads the one side of `single`.
+#[test]
+fn a_line_reads_a_side_of_each_plan_that_names_its_admission() {
+    let pair = json!({
+        "plan": "pd-pair",
+        "profiles": { "prefill": "p", "decode": "d" },
+        "admission": "held"
+    });
+    let single = json!({ "profile": "p", "admission": "held" });
+    let two_sides = admission(json!({ "lines": [
+        { "pool": "prefill", "used": { "sent.tokens": 1.0 }, "capacity": 200_000.0 },
+        { "pool": "decode", "used": { "load.active_kv_permille": 1.0 }, "capacity": 750.0 }
+    ]}));
+    let of_a_pair = document(json!({ "held": two_sides.clone() }), json!([pair.clone()]));
+    assert!(of_a_pair.validate().is_ok());
+    let lacks = document(json!({ "held": two_sides }), json!([single]));
+    let told = "\"held\", whose lines[0] reads the prefill pool";
+    assert_eq!(refused_field(&lacks), bad("bindings[0].admission", told));
+    let unnamed = document(json!({ "held": least() }), json!([pair]));
+    let told = "\"held\", whose lines[0] names no pool";
+    assert_eq!(refused_field(&unnamed), bad("bindings[0].admission", told));
+}
+
+/// The bindings of one plan that take requests of one model name one
+/// admission among them: each names it, or names none. Two names are
+/// refused at the later binding, with the earlier one's place. A binding
+/// that asks nothing takes each request of its model at the phases it
+/// covers, so one behind it shares a model's requests with it at another
+/// phase alone.
+#[test]
+fn the_bindings_of_one_plan_name_one_admission_among_them() {
+    let two = json!({ "first": least(), "second": least() });
+    let bound = |matcher: Value, admission: Value| json!({ "match": matcher, "profile": "p", "admission": admission });
+    let small = bound(
+        json!({ "model": "m", "prompt_tokens": { "max": 100 } }),
+        json!("first"),
+    );
+    let rest = |admission: Value| bound(json!({ "model": "m" }), admission);
+    let apart = SpecError::NotAlikeInBuild {
+        path: "bindings[1].admission".to_owned(),
+        what: SECOND_ADMISSION,
+        other: 0,
+    };
+    let both = document(two.clone(), json!([small.clone(), rest(json!("second"))]));
+    assert_eq!(refusal(&both), apart);
+    let one = document(two.clone(), json!([small.clone(), rest(json!("first"))]));
+    assert!(one.validate().is_ok());
+    let none = document(two.clone(), json!([small, rest(Value::Null)]));
+    assert!(none.validate().is_ok());
+    // The binding of `m` asks nothing: the one of every model takes no
+    // request of `m`.
+    let own = bound(json!({ "model": "m" }), json!("first"));
+    let any = bound(json!({ "model": "*" }), json!("second"));
+    assert!(document(two.clone(), json!([own, any])).validate().is_ok());
+    // It covers one phase: the one behind it takes the model's requests
+    // of the other phases.
+    let of_a_phase = bound(json!({ "model": "m", "phase": ["single"] }), json!("first"));
+    let of_the_rest = bound(json!({ "model": "m" }), json!("second"));
+    let by_phase = document(two, json!([of_a_phase, of_the_rest]));
+    assert_eq!(refusal(&by_phase), apart);
+}
+
+/// One model with a pair binding and a single binding: each names its own
+/// admission, or the single one names none. The rule of one admission is
+/// over the bindings of one plan.
+#[test]
+fn a_pair_binding_and_a_single_binding_of_one_model_each_name_their_own() {
+    let admissions = json!({
+        "pairs": admission(json!({ "lines": [
+            { "pool": "prefill", "used": { "sent.tokens": 1.0 }, "capacity": 200_000.0 }
+        ]})),
+        "singles": least()
+    });
+    let pair = json!({
+        "match": { "model": "m", "phase": ["prefill", "decode"] },
+        "plan": "pd-pair",
+        "profiles": { "prefill": "p", "decode": "d" },
+        "admission": "pairs"
+    });
+    for own in [json!("singles"), Value::Null] {
+        let single = json!({ "match": { "model": "m" }, "profile": "p", "admission": own });
+        let document = document(admissions.clone(), json!([pair.clone(), single]));
+        assert!(document.validate().is_ok(), "{own}");
+    }
+}
+
+/// The bindings of one admission that take requests of one model keep one
+/// tally of sends on each side: profiles that state another `sent_ttl_ms`
+/// are refused at the later binding.
+#[test]
+fn the_profiles_of_one_admission_keep_one_tally_a_side() {
+    let under = |later_ttl: Value| -> PolicySpec {
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "profiles": {
+                "p": { "score": ["least-load"], "pick": "best", "sent_ttl_ms": 2000 },
+                "q": { "score": ["least-load"], "pick": "best", "sent_ttl_ms": later_ttl }
+            },
+            "admissions": { "held": least() },
+            "bindings": [
+                {
+                    "match": { "model": "m", "prompt_tokens": { "max": 100 } },
+                    "profile": "p",
+                    "admission": "held"
+                },
+                { "match": { "model": "m" }, "profile": "q", "admission": "held" }
+            ]
+        });
+        serde_json::from_value(written).expect("a well-formed document")
+    };
+    assert!(under(json!(2000)).validate().is_ok());
+    assert_eq!(
+        refusal(&under(json!(3000))),
+        SpecError::NotAlikeInBuild {
+            path: "bindings[1].admission".to_owned(),
+            what: OTHER_TALLY,
+            other: 0,
+        }
+    );
+}
+
+/// The bindings of one admission that take requests of one model state
+/// the same `match.labels`: they read the same workers.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_bindings_of_one_admission_state_the_same_labels() {
+    let catalog = StageRegistry::builtin().holding_labels();
+    let under = |later: &str| -> PolicySpec {
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": { "labels": ["tier", "zone"] },
+            "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+            "admissions": { "held": least() },
+            "bindings": [
+                {
+                    "match": { "model": "m", "prompt_tokens": { "max": 100 }, "labels": ["tier"] },
+                    "profile": "p",
+                    "admission": "held"
+                },
+                { "match": { "model": "m", "labels": [later] }, "profile": "p", "admission": "held" }
+            ]
+        });
+        serde_json::from_value(written).expect("a well-formed document")
+    };
+    assert!(under("tier").validate_in(&catalog, &[]).is_ok());
+    assert_eq!(
+        under("zone")
+            .validate_in(&catalog, &[])
+            .expect_err("refused"),
+        SpecError::NotAlikeInBuild {
+            path: "bindings[1].admission".to_owned(),
+            what: OTHER_LABELS,
+            other: 0,
+        }
+    );
+}

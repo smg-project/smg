@@ -96,6 +96,24 @@ impl SessionSides {
 }
 
 impl SessionRule {
+    /// Whether a request that states no key of the rule is the rule's to
+    /// place. No rule of this build places one: a rule pins a key and
+    /// counts a key's requests, and a document that asks a rule to issue a
+    /// session id is refused by that field's name. A rule that issued one
+    /// would answer yes here, on its own data. The engine asks this one
+    /// question where one pick decides a request with no key ahead of its
+    /// making (`Engine::one_pick`): under a rule that answered yes, such a
+    /// request is made and decided whole.
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::unused_self,
+        reason = "the rule's own question: a rule that issues a session id answers it by its fields"
+    )]
+    pub(crate) const fn places_a_request_with_no_key(&self) -> bool {
+        false
+    }
+
     /// The first sweep at or after `idle_ends`, the end of a key's idle time,
     /// under the interval `sweep_micros`: the instant the key is forgotten.
     /// Sweeps fall on its multiples on the decision clock, whichever pass
@@ -1955,6 +1973,25 @@ impl SessionTable {
             Some(entry) if entry.expires_at_micros > now_micros => entry.pins,
             _ => [WorkerId(0); 2],
         }
+    }
+
+    /// What an operator's read tells of `key` at `now_micros`: the pins a
+    /// decision at that instant finds ([`Self::pins_at`]), and how long
+    /// ago a decision last read the key, in microseconds. None where the
+    /// key holds no pin there: a key the table does not hold, one past its
+    /// end, and one whose two slots are empty. Nothing is written, as at
+    /// [`Self::pins_at`]: the key's idle time is not renewed, no entry is
+    /// made and no sweep runs. One hold of the key's shard, for one lookup.
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn told_at(&self, key: Session, now_micros: u64) -> Option<(SessionPins, u64)> {
+        let key = key.get();
+        let shard = self.shard(key).lock();
+        let entry = shard.get(&key)?;
+        let pinned = entry.expires_at_micros > now_micros && entry.pins != [WorkerId(0); 2];
+        pinned.then(|| {
+            let idle = now_micros.saturating_sub(entry.touched_at_micros);
+            (entry.pins, idle)
+        })
     }
 
     /// The pins of `key` for a decision at `now_micros` that follows one of

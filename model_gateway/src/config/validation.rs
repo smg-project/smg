@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use axum::http::{HeaderName, HeaderValue, Uri};
+use axum::http::{uri::Authority, HeaderName, HeaderValue, Uri};
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_worker::identity::url_door::listed_worker_url_refusal;
@@ -2008,8 +2008,117 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// The refusals of a controller's address (`--grand-central-address`)
+    /// that could not be followed as it was given. The gateway decides over
+    /// the list it follows with its own engine, so the address needs Grand
+    /// Central on, in a mode that places by a routing policy. The
+    /// controller supplies the workers, so the address stands beside no
+    /// worker URL and no discovery provider. The crate's client builds on
+    /// Linux and macOS, so the address is refused on any other target. The
+    /// validator holds a configuration to them, and so can a start that is
+    /// handed a configuration it never validated.
+    pub(crate) fn validate_grand_central_address(config: &RouterConfig) -> ConfigResult<()> {
+        let Some(address) = &config.grand_central_address else {
+            return Ok(());
+        };
+        let refuse = |reason: &str| {
+            Err(ConfigError::invalid_value(
+                "grand_central_address",
+                address,
+                reason,
+            ))
+        };
+        if !config.grand_central {
+            return refuse(
+                "a gateway under a controller decides with Grand Central: set --grand-central on",
+            );
+        }
+        if !config.engine_decides() {
+            return refuse(&format!(
+                "mode = {} places its requests by no routing policy: such a gateway goes under no controller",
+                config.mode_type()
+            ));
+        }
+        if cfg!(not(any(target_os = "linux", target_os = "macos"))) {
+            return refuse("a controller is followed on Linux and macOS alone");
+        }
+        let shaped = address.parse::<Authority>().is_ok_and(|authority| {
+            !address.contains('@')
+                && url::Host::parse(authority.host()).is_ok()
+                && authority.port_u16().is_some_and(|port| port != 0)
+        });
+        if !shaped {
+            return refuse(
+                "the address is host:port, with a port from 1 to 65535 and brackets around an IPv6 address",
+            );
+        }
+        if config.mode.worker_count() != 0 {
+            return refuse(
+                "the controller supplies the workers: remove --worker-urls, --encode, --prefill and --decode",
+            );
+        }
+        if config.discovery.is_some() {
+            return refuse(
+                "the controller supplies the workers: remove --service-discovery and --discovery-provider",
+            );
+        }
+        Ok(())
+    }
+
+    /// The warning for the settings stated beside a controller's address
+    /// (`--grand-central-address`) that reach no followed worker, each by
+    /// its name in the configuration; `None` with no address, and where
+    /// each of them is as a configuration that states nothing has it. The
+    /// controller probes and polls the workers it tells, so this gateway's
+    /// health, load and overload settings act on none of them, nor do its
+    /// stall and stale bounds. Its wedge bound (`worker_wedge_secs`) is not
+    /// listed: the stages of a prefill and decode pair read it at each
+    /// request. The breaker's settings are not listed either: a followed
+    /// worker's breaker takes them, the off switch among them. A followed
+    /// worker is dialed with no client certificate of this gateway and is
+    /// sent no key of it. The certificate is listed, and the warning
+    /// says that it reaches no followed worker, never that it does nothing.
+    /// The key (`api_key`) is not listed: it guards this gateway's own
+    /// routes too, so a gateway that keeps its routes behind a key would be
+    /// warned at every start. The warning's last sentence says both facts
+    /// wherever a listed setting is named. A setting that starts to reach a
+    /// followed worker leaves this list. Pure over the configuration so the
+    /// rule is testable; start-up logs it with the configuration's other
+    /// warnings.
+    pub(crate) fn grand_central_address_scope_warning(config: &RouterConfig) -> Option<String> {
+        // The name of each listed field that `$said` holds otherwise than
+        // `$stock` does, in the order of the list.
+        macro_rules! stated {
+            ($said:ident, $stock:ident: $($($field:ident).+)*) => {
+                [$(($said.$($field).+ != $stock.$($field).+).then_some(stringify!($($field).+))),*]
+            };
+        }
+        config.grand_central_address.as_ref()?;
+        let stock = RouterConfig::default();
+        let stated = stated!(config, stock:
+            health_check.failure_threshold health_check.success_threshold health_check.timeout_secs
+            health_check.check_interval_secs health_check.endpoint health_check.disable_health_check
+            health_check.remove_unhealthy_workers health_check.drain_settle_secs
+            load_monitor_interval_secs load_monitor_interval_ms disable_load_monitoring
+            engine_metrics worker_stall_secs worker_stale_secs
+            worker_overload_protection worker_overload_waiting_requests worker_overload_token_usage
+            worker_overload_shed client_identity
+        );
+        let stated: Vec<&str> = stated.into_iter().flatten().collect();
+        (!stated.is_empty()).then(|| {
+            format!(
+                "under grand_central_address (--grand-central-address) these settings reach no \
+                 followed worker: {}. The controller probes and polls its workers. A followed \
+                 worker is dialed with no client certificate (--client-cert-path) and no key \
+                 (--api-key) of this gateway; the key still guards the gateway's own routes",
+                stated.join(", ")
+            )
+        })
+    }
+
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         Self::validate_policy_document(config)?;
+        Self::validate_grand_central_address(config)?;
 
         let has_service_discovery = config.discovery.is_some();
         let invalid_decode_policy = match &config.mode {
@@ -2054,3 +2163,7 @@ impl ConfigValidator {
 #[cfg(test)]
 #[path = "../../tests/unit/config/validation/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/validation/grand_central_address.rs"]
+mod grand_central_address;

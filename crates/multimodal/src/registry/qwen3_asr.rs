@@ -116,23 +116,32 @@ pub mod transcription {
         }
     }
 
+    /// One pass over `text` that drops every `<|token|>` whose token is not
+    /// empty and holds no `|`. The first closer at or after an opener's body is
+    /// found once and reused by every later opener whose body does not pass
+    /// it, so a pass reads the text once.
     fn strip_chatml_like_tokens(text: &str) -> String {
-        let mut remaining = text;
         let mut output = String::with_capacity(text.len());
-        while let Some(start) = remaining.find("<|") {
-            output.push_str(&remaining[..start]);
-            let candidate = &remaining[start + 2..];
-            if let Some(end) = candidate.find("|>") {
-                let token = &candidate[..end];
-                if !token.is_empty() && !token.contains('|') {
-                    remaining = &candidate[end + 2..];
-                    continue;
-                }
+        let mut read = 0;
+        // Where the last search for a closer ended: at a closer, or at the end
+        // of the text where the rest holds none.
+        let mut closer = 0;
+        while let Some(found) = text[read..].find("<|") {
+            let start = read + found;
+            output.push_str(&text[read..start]);
+            let body = start + 2;
+            if closer < body {
+                closer = text[body..].find("|>").map_or(text.len(), |at| body + at);
             }
-            output.push_str("<|");
-            remaining = candidate;
+            let token = &text[body..closer];
+            if closer < text.len() && !token.is_empty() && !token.contains('|') {
+                read = closer + 2;
+            } else {
+                output.push_str("<|");
+                read = body;
+            }
         }
-        output.push_str(remaining);
+        output.push_str(&text[read..]);
         output
     }
 
@@ -249,6 +258,95 @@ pub mod transcription {
             let adversarial = format!("{}{}", "<|a".repeat(depth), "|>".repeat(depth));
             assert!(adversarial.len() <= MAX_PROMPT_BYTES);
             assert_eq!(sanitize_prompt(adversarial).unwrap(), "");
+        }
+
+        /// The pass as it stood while every opener searched its own closer: the
+        /// answers a pass must keep.
+        fn strip_by_a_search_an_opener(text: &str) -> String {
+            let mut remaining = text;
+            let mut output = String::with_capacity(text.len());
+            while let Some(start) = remaining.find("<|") {
+                output.push_str(&remaining[..start]);
+                let candidate = &remaining[start + 2..];
+                if let Some(end) = candidate.find("|>") {
+                    let token = &candidate[..end];
+                    if !token.is_empty() && !token.contains('|') {
+                        remaining = &candidate[end + 2..];
+                        continue;
+                    }
+                }
+                output.push_str("<|");
+                remaining = candidate;
+            }
+            output.push_str(remaining);
+            output
+        }
+
+        fn clean_by_a_search_an_opener(mut text: String) -> String {
+            loop {
+                let cleaned = strip_by_a_search_an_opener(&text).replace(ASR_TEXT_TAG, "");
+                if cleaned == text {
+                    return text;
+                }
+                text = cleaned;
+            }
+        }
+
+        fn assert_cleans_alike(text: &str) {
+            assert_eq!(
+                strip_chatml_like_tokens(text),
+                strip_by_a_search_an_opener(text),
+                "one pass over {text:?}"
+            );
+            assert_eq!(
+                sanitize_prompt(text.to_string()).unwrap(),
+                clean_by_a_search_an_opener(text.to_string()),
+                "the fixpoint of {text:?}"
+            );
+        }
+
+        #[test]
+        fn a_pass_that_keeps_the_closer_cleans_as_a_search_an_opener_did() {
+            // Every text of up to eight of the four bytes a control token is made of.
+            for len in 0..=8_u32 {
+                for code in 0..4_usize.pow(len) {
+                    let text: String = (0..len)
+                        .map(|place| match (code >> (2 * place)) & 3 {
+                            0 => '<',
+                            1 => '|',
+                            2 => '>',
+                            _ => 'a',
+                        })
+                        .collect();
+                    assert_cleans_alike(&text);
+                }
+            }
+
+            // Longer texts of mixed pieces: the tag, a two-byte letter, halves of a token.
+            let pieces = [
+                "<|",
+                "|>",
+                "a",
+                "|",
+                "<",
+                ">",
+                ASR_TEXT_TAG,
+                "\u{e9}",
+                "<|a",
+                "b|>",
+            ];
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            for _ in 0..2_000 {
+                let mut text = String::new();
+                for _ in 0..40 {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let pick = usize::try_from(state >> 33).unwrap_or(0) % pieces.len();
+                    text.push_str(pieces.get(pick).copied().unwrap_or_default());
+                }
+                assert_cleans_alike(&text);
+            }
         }
 
         #[test]

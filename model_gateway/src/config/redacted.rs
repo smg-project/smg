@@ -126,6 +126,7 @@ const PLAIN: &[&str] = &[
     "model_path",
     "tokenizer_path",
     "chat_template",
+    "trust_remote_code",
     "model_aliases",
     "disable_tokenizer_autoload",
     "parser",
@@ -139,6 +140,7 @@ const PLAIN: &[&str] = &[
     "storage_hook_wasm_path",
     "grand_central",
     "policy_spec_path",
+    "grand_central_address",
 ];
 
 /// The fields `redacted` rewrites before they leave, as the classification

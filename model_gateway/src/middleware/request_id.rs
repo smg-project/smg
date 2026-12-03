@@ -49,7 +49,7 @@ use axum::{
     response::Response,
 };
 use pin_project_lite::pin_project;
-use rand::RngExt;
+use rand::{Rng, RngExt};
 // Re-export RequestId from auth crate for backward compatibility
 pub use smg_auth::RequestId;
 use tower::{Layer, Service};
@@ -60,6 +60,16 @@ use super::messages_errors::wants_messages_envelope;
 const REQUEST_ID_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 /// The random characters after the prefix of a fresh id.
 const RANDOM_PART_LEN: usize = 24;
+/// The bits a character takes from a random draw: a slice whose value indexes
+/// `REQUEST_ID_CHARS` picks that character and a slice past it is passed over,
+/// so every character a slice picks is an even draw.
+const CHAR_DRAW_BITS: u32 = 6;
+const CHAR_DRAW_MASK: u64 = (1 << CHAR_DRAW_BITS) - 1;
+const _: () = assert!(REQUEST_ID_CHARS.len() <= 1 << CHAR_DRAW_BITS);
+/// The 64-bit draws whose slices fill a fresh id; the rare id they leave short
+/// takes each place left by one range sample.
+const SLICE_DRAWS: usize = 3;
+const _: () = assert!(SLICE_DRAWS * (u64::BITS / CHAR_DRAW_BITS) as usize >= RANDOM_PART_LEN);
 /// The response header that echoes the id the gateway chose: parsed once,
 /// so putting it on a response copies a reference to its text, not the text.
 static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -83,7 +93,11 @@ pub(crate) static OWN_REQUEST_ID: HeaderName = HeaderName::from_static("x-smg-re
 /// keeps a sample of its decisions (`own_request_id_layer` in `server.rs`):
 /// the engine reads a host's id of a request only where it keeps a
 /// decision. That choice is made once, where the applications are built. A
-/// policy spec put in force later on the running engine does not move it.
+/// policy spec a worker's label puts in force later on the running engine
+/// does not move it. A controller's pushed spec can start a sample and end
+/// one. So under a controller the server's layer calls this for a request
+/// that crosses it while the spec in force keeps a sample, and for no
+/// other (`pushed_request_id_layer` in `server.rs`).
 pub(crate) fn restate(mut request: Request) -> Request {
     let id = request
         .extensions()
@@ -139,15 +153,39 @@ pub(super) fn generate_request_id(path: &str) -> String {
 
     // The random part in OpenAI's form, written after the prefix into the one
     // String the id is: its exact capacity up front, no second buffer and no
-    // growth on the way. Byte indexing (O(1)) instead of chars().nth() (O(n)).
-    let mut rng = rand::rng();
+    // growth on the way.
     let mut id = String::with_capacity(prefix.len() + RANDOM_PART_LEN);
     id.push_str(prefix);
-    for _ in 0..RANDOM_PART_LEN {
-        let idx = rng.random_range(0..REQUEST_ID_CHARS.len());
-        id.push(REQUEST_ID_CHARS[idx] as char);
-    }
+    push_random_part(&mut id, &mut rand::rng());
     id
+}
+
+/// Push the `RANDOM_PART_LEN` random characters of a fresh id onto `id`: those
+/// the slices of `SLICE_DRAWS` draws pick, then one range sample a place left.
+fn push_random_part(id: &mut String, rng: &mut impl Rng) {
+    let end = id.len() + RANDOM_PART_LEN;
+    for _ in 0..SLICE_DRAWS {
+        push_slices(id, end, rng.next_u64());
+    }
+    while id.len() < end {
+        id.push(char::from(
+            REQUEST_ID_CHARS[rng.random_range(0..REQUEST_ID_CHARS.len())],
+        ));
+    }
+}
+
+/// Push the characters the `CHAR_DRAW_BITS` slices of `draw` pick, from its
+/// low bits up, onto `id` until it is `end` bytes long.
+fn push_slices(id: &mut String, end: usize, mut draw: u64) {
+    for _ in 0..u64::BITS / CHAR_DRAW_BITS {
+        if id.len() == end {
+            return;
+        }
+        if let Some(&c) = REQUEST_ID_CHARS.get((draw & CHAR_DRAW_MASK) as usize) {
+            id.push(char::from(c));
+        }
+        draw >>= CHAR_DRAW_BITS;
+    }
 }
 
 /// Tower Layer for request ID middleware

@@ -78,6 +78,13 @@ impl ViewLists {
 
     /// Whether these lists can leave a worker outside them: they name an
     /// engine family or a zone. Label selectors alone leave none outside.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a controller's scrape counts the rows outside the lists"
+        )
+    )]
     #[must_use]
     pub(crate) fn names_a_family_or_zone(&self) -> bool {
         !self.zones.is_empty() || self.names_a_family()
@@ -86,6 +93,13 @@ impl ViewLists {
     /// Whether these lists name an engine family. A list of families that
     /// holds no entry leaves no worker outside it, whatever the worker
     /// names: a caller that reads a worker's family at a cost asks first.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a controller's scrape counts the rows outside the lists"
+        )
+    )]
     #[must_use]
     pub(crate) fn names_a_family(&self) -> bool {
         !self.engines.is_empty()
@@ -110,6 +124,13 @@ impl ViewLists {
     /// Whether a worker's engine family and its zone stand outside these
     /// lists, the family first: the worker names one, and its list holds
     /// entries and not that one. No label is read.
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a controller's scrape counts the rows outside the lists"
+        )
+    )]
     #[must_use]
     pub(crate) fn outside(&self, engine: &str, zone: Option<&str>) -> (bool, bool) {
         (self.engine(engine).1, self.zone(zone).1)

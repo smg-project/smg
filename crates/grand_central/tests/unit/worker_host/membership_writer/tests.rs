@@ -76,6 +76,7 @@ macro_rules! over_the_table {
     };
 }
 
+mod engine_id;
 mod expectations;
 mod lives;
 mod ranks;
@@ -295,6 +296,21 @@ pub(crate) trait Rows: MembershipWriter {
         expect: Precondition,
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused>;
+
+    /// The row under `id` as the door's store states it: a door over a
+    /// store alone reads the store's table, a holder's door reads its
+    /// holder's facts with the status the log told. One body of checks
+    /// runs at both doors and reads at each a row as the store's table
+    /// stated it. A reader reached through a trait object carries no
+    /// caller's line, so no rule by a line's text could part the checks.
+    fn read(&self, id: WorkerId) -> Option<WorkerRow>;
+
+    /// The row under the registration key `url`, as [`Self::read`] reads
+    /// one.
+    fn read_under(&self, url: &str) -> Option<WorkerRow>;
+
+    /// Every row with the epoch it stands at, by registration key.
+    fn read_all(&self) -> (u64, Vec<WorkerRow>);
 }
 
 impl Rows for StoreDoor {
@@ -305,6 +321,18 @@ impl Rows for StoreDoor {
         rows: &[Stated<'_>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         lay(self, maker, expect, rows)
+    }
+
+    fn read(&self, id: WorkerId) -> Option<WorkerRow> {
+        self.store.row(id)
+    }
+
+    fn read_under(&self, url: &str) -> Option<WorkerRow> {
+        self.store.by_key(url)
+    }
+
+    fn read_all(&self) -> (u64, Vec<WorkerRow>) {
+        self.store.all_rows()
     }
 }
 

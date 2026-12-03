@@ -6,8 +6,8 @@ use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    is_default, BindingSpec, ExplainSpec, IndexSpec, PlansSpec, PolicySpec, ProfileSpec,
-    SignalSpec, SpecError, ViewSpec,
+    is_default, Admission, BindingSpec, ExplainSpec, IndexSpec, NamedPlugin, PlansSpec, PolicySpec,
+    ProfileSpec, SignalSpec, SpecError, ViewSpec,
 };
 
 impl PolicySpec {
@@ -34,7 +34,9 @@ impl PolicySpec {
             view,
             index,
             signals,
+            plugins,
             profiles,
+            admissions,
             plans,
             bindings,
             explain,
@@ -45,7 +47,9 @@ impl PolicySpec {
             view,
             index,
             signals,
+            plugins,
             profiles,
+            admissions,
             plans,
             bindings,
             explain,
@@ -68,7 +72,11 @@ struct Lineless<'a> {
     index: &'a BTreeMap<String, IndexSpec>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     signals: &'a BTreeMap<String, SignalSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    plugins: &'a BTreeMap<String, NamedPlugin>,
     profiles: &'a BTreeMap<String, ProfileSpec>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    admissions: &'a BTreeMap<String, Admission>,
     #[serde(skip_serializing_if = "is_default::<PlansSpec>")]
     plans: &'a PlansSpec,
     bindings: &'a [BindingSpec],

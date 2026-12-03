@@ -549,8 +549,8 @@ impl Replica {
                 .into_inner();
         let hello = Hello {
             gateway_id: gateway.to_owned(),
-            protocol_min: 1,
-            protocol_max: 1,
+            protocol_min: 2,
+            protocol_max: 2,
             ..Hello::default()
         };
         frames

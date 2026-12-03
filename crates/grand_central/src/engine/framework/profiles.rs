@@ -60,6 +60,31 @@ impl Engine {
                 *needs = needs.or(every);
             }
         }
+        #[cfg(feature = "in-process")]
+        {
+            self.names_any = true;
+        }
+    }
+
+    /// Whether a binding of the document lets a request name the profile
+    /// that decides it ([`Self::allow_override`]): the build's mark, one
+    /// read. Under a document where none does, a name is ignored whichever
+    /// binding takes its request, and the call that takes a name looks no
+    /// binding up for it.
+    #[cfg(feature = "in-process")]
+    #[inline]
+    pub(crate) const fn names_any(&self) -> bool {
+        self.names_any
+    }
+
+    /// Whether a request of the binding at `at`, in the spec's order, may
+    /// name the profile that decides it ([`Self::allow_override`]). The
+    /// binding's own word: it stands where no profile is one the binding
+    /// could take.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn lets_name(&self, at: u32) -> bool {
+        let entry = self.bindings.get(at as usize);
+        entry.is_some_and(|entry| entry.override_allowed)
     }
 
     /// The needs of every profile of the document, and their marks: what a

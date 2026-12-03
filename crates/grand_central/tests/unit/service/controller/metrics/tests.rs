@@ -1,16 +1,27 @@
 use std::{sync::Arc, time::Duration};
 
+use metrics_exporter_prometheus::PrometheusBuilder;
+use smg_worker::{
+    metrics::writers::{describe_series, Metrics as WorkerSeries},
+    metrics_labels::{CB_FAILURE, CB_SUCCESS},
+    worker::WorkerType,
+};
+
 use super::{
-    Generations, LoadTotals, Metrics, StoreStats, MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP,
-    POLICY_FAULTS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_RESTORES_ASKED_TOTAL,
+    Generations, LoadTotals, MemoryStore, Metrics, ProbeTotals, Scraped, StoreStats,
+    MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, POLICY_SHADOW_DECISIONS_HELP,
+    POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_RESTORES_ASKED_TOTAL,
     REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_GENERATION, START_TIME_SECONDS, STATE,
+    WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
+    document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
+    engine::{decision::ShadowKind, explain::shadow::Shadowed},
     service::controller::{
         decision_slots::DecideStats,
         readiness::{Sample, State},
     },
-    store::{EngineFaults, OutsideLists},
+    store::EngineFaults,
 };
 
 impl Metrics {
@@ -221,6 +232,103 @@ fn the_load_counters_render_the_monitors_counts() {
     }
 }
 
+/// A worker type and result join the render at their first probe, and
+/// their number only grows. The load counters beside them stand at 0 from
+/// the start.
+#[test]
+fn a_probes_series_joins_the_render_at_its_first_count_and_only_grows() {
+    let metrics = Metrics::new();
+    let render = |totals: &LoadTotals| {
+        metrics.render(
+            || State::Leader,
+            totals,
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    };
+    let rendered = render(&LoadTotals::default());
+    assert!(
+        !rendered.contains(WORKER_HEALTH_CHECKS_TOTAL),
+        "no probe counted yet:\n{rendered}"
+    );
+
+    let prefill = ProbeTotals::slot(WorkerType::Prefill);
+    let mut totals = LoadTotals::default();
+    totals.probes.counts[prefill] = [2, 5];
+    let failed = "smg_worker_health_checks_total{worker_type=\"prefill\",result=\"failure\"}";
+    let passed = "smg_worker_health_checks_total{worker_type=\"prefill\",result=\"success\"}";
+    for _ in 0..2 {
+        let rendered = render(&totals);
+        assert!(rendered.contains(&format!("{failed} 2\n")), "{rendered}");
+        assert!(rendered.contains(&format!("{passed} 5\n")), "{rendered}");
+        assert!(
+            !rendered.contains("worker_type=\"regular\""),
+            "a type that never counted renders no series:\n{rendered}"
+        );
+    }
+
+    totals.probes.counts[prefill] = [2, 6];
+    totals.probes.counts[ProbeTotals::slot(WorkerType::Regular)] = [0, 1];
+    let rendered = render(&totals);
+    assert!(rendered.contains(&format!("{failed} 2\n")), "{rendered}");
+    assert!(rendered.contains(&format!("{passed} 6\n")), "{rendered}");
+    assert!(
+        rendered.contains(
+            "smg_worker_health_checks_total{worker_type=\"regular\",result=\"success\"} 1\n"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("worker_type=\"regular\",result=\"failure\""),
+        "a result that never counted renders no series:\n{rendered}"
+    );
+}
+
+/// The series is the worker crate's own to the letter: its name, its
+/// description, its type and its labels in their order. The case holds
+/// the render against that crate's own write of each worker type and
+/// result, on a recorder of the case's.
+#[test]
+fn the_probes_series_reads_as_the_worker_crates_own_write() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    metrics::with_local_recorder(&recorder, || {
+        describe_series();
+        for worker_type in ProbeTotals::TYPES {
+            for result in [CB_FAILURE, CB_SUCCESS] {
+                WorkerSeries::record_worker_health_check(worker_type.as_str(), result);
+            }
+        }
+    });
+    let totals = LoadTotals {
+        probes: ProbeTotals {
+            counts: [[1; 2]; 4],
+        },
+        ..LoadTotals::default()
+    };
+    let rendered = Metrics::new().render(
+        || State::Leader,
+        &totals,
+        &DecideStats::default(),
+        StoreStats::default,
+    );
+    let of = |text: &str| {
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|line| line.contains(WORKER_HEALTH_CHECKS_TOTAL))
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        lines
+    };
+    let own = of(&recorder.handle().render());
+    assert_eq!(
+        own.len(),
+        10,
+        "a description, a type and eight series: {own:?}"
+    );
+    assert_eq!(of(&rendered), own);
+}
+
 #[test]
 fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
     use std::sync::atomic::Ordering;
@@ -351,13 +459,13 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
     assert!(rendered.contains("smg_grand_central_lifecycle_faults_total 0"));
     assert!(rendered.contains("# HELP smg_grand_central_members_outside_list "));
 
-    let counts = StoreStats {
-        outside: OutsideLists {
-            engines: 2,
-            zones: 5,
+    let counts = Scraped {
+        store: StoreStats {
+            lifecycle_faults: 4,
+            engine_faults: EngineFaults::default(),
         },
-        lifecycle_faults: 4,
-        engine_faults: EngineFaults::default(),
+        outside: [2, 5],
+        shadows: None,
     };
     let rendered = metrics.render(
         || State::Leader,
@@ -611,4 +719,154 @@ fn a_scrape_tells_the_restores_this_replica_asked_of_its_leader() {
         StoreStats::default,
     );
     assert!(rendered.contains("# TYPE smg_grand_central_replication_restores_asked_total counter"));
+}
+
+/// The `random` preset as generation `generation`, with a twin of its
+/// profile named as its binding's shadow.
+pub(in crate::service::controller) fn shadowed(generation: u64) -> AppliedSpec {
+    let mut document = PolicySpec::preset("random").expect("a preset of this build");
+    let twin = document.profiles.values().next().cloned();
+    let twin = twin.expect("the preset's profile");
+    document.profiles.insert("twin".into(), twin);
+    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.generation = generation;
+    AppliedSpec::validate(&document).expect("the document validates")
+}
+
+/// Counts `times` shadow decisions of `kind` beside single requests of
+/// the first binding, under the document `store` holds: what a deciding
+/// thread counts behind a decision whose lease it filed.
+pub(in crate::service::controller) fn count_shadows(
+    store: &MemoryStore,
+    kind: ShadowKind,
+    times: u64,
+) {
+    store.deciding(|world| {
+        for _ in 0..times {
+            let said = Shadowed {
+                binding: 0,
+                kind,
+                first: None,
+            };
+            world.front().count_shadow(Some(said));
+        }
+    });
+}
+
+/// One scrape of `metrics` over `store`'s engine: its text, and the shadow
+/// series of the first binding's single requests in the order of the
+/// kinds, `None` for a kind that has no series. The series are read by the
+/// text a gateway's endpoint shows them under.
+fn shadow_series(metrics: &Metrics, store: &MemoryStore) -> (String, [Option<u64>; 4]) {
+    let rendered = metrics.render(
+        || State::Leader,
+        &LoadTotals::default(),
+        &DecideStats::default(),
+        || Scraped {
+            shadows: Some(store),
+            ..Scraped::default()
+        },
+    );
+    let kinds = ["agreed", "other-target", "other-outcome", "skipped"].map(|kind| {
+        let series = format!(
+            "smg_policy_shadow_decisions_total{{binding=\"0\",side=\"single\",kind=\"{kind}\"}} "
+        );
+        let line = rendered.lines().find(|line| line.starts_with(&series))?;
+        line.rsplit(' ').next()?.parse().ok()
+    });
+    (rendered, kinds)
+}
+
+/// A served controller's shadow decisions render as the family a gateway
+/// that embeds the engine publishes: its name, its labels and their
+/// texts, and the engine's description. A document that names no shadow
+/// has no series. Each kind of a binding that names one has its series
+/// from the first scrape under its document, at zero. A scrape adds what
+/// each count grew by since the scrape before, and one with nothing
+/// counted between adds nothing. A scrape that reads no store's engine
+/// leaves the series where they stood.
+#[test]
+fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
+    let (metrics, store) = (Metrics::new(), MemoryStore::new());
+    let mut unshadowed = PolicySpec::preset("random").expect("a preset of this build");
+    unshadowed.generation = 1;
+    let unshadowed = AppliedSpec::validate(&unshadowed).expect("the document validates");
+    store.apply(unshadowed).expect("above the unbound start");
+    let (rendered, kinds) = shadow_series(&metrics, &store);
+    assert_eq!(kinds, [None; 4], "no binding names a shadow");
+    assert!(!rendered.contains("smg_policy_shadow_decisions_total{"));
+
+    store.apply(shadowed(2)).expect("a later generation");
+    let (rendered, kinds) = shadow_series(&metrics, &store);
+    assert_eq!(kinds, [Some(0); 4], "a zero series from the first scrape");
+    assert_eq!(
+        POLICY_SHADOW_DECISIONS_TOTAL,
+        "smg_policy_shadow_decisions_total"
+    );
+    let help = format!("# HELP smg_policy_shadow_decisions_total {POLICY_SHADOW_DECISIONS_HELP}\n");
+    assert!(rendered.contains(&help), "{rendered}");
+    assert!(rendered.contains("# TYPE smg_policy_shadow_decisions_total counter"));
+    let series = |rendered: &str| {
+        let family = |line: &&str| line.starts_with("smg_policy_shadow_decisions_total{");
+        rendered.lines().filter(family).count()
+    };
+    assert_eq!(series(&rendered), 4, "one side of one binding");
+
+    count_shadows(&store, ShadowKind::OtherTarget, 3);
+    count_shadows(&store, ShadowKind::Agreed, 1);
+    let read = |metrics: &Metrics| shadow_series(metrics, &store).1;
+    assert_eq!(read(&metrics), [Some(1), Some(3), Some(0), Some(0)]);
+    assert_eq!(
+        read(&metrics),
+        [Some(1), Some(3), Some(0), Some(0)],
+        "a second scrape adds nothing"
+    );
+    count_shadows(&store, ShadowKind::Skipped, 2);
+    assert_eq!(read(&metrics), [Some(1), Some(3), Some(0), Some(2)]);
+
+    let rendered = metrics.render(
+        || State::Leader,
+        &LoadTotals::default(),
+        &DecideStats::default(),
+        StoreStats::default,
+    );
+    assert_eq!(series(&rendered), 4, "the series stand");
+    let skipped =
+        "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"skipped\"} 2";
+    assert!(rendered.contains(skipped), "{rendered}");
+}
+
+/// A policy document put in force later starts its shadow counts at zero.
+/// The series never fall: at the first scrape under the new document they
+/// stand where they stood. A count of the new document is added whole,
+/// though it reads under the one the scrape before read of the old
+/// document. What the old document counted behind its last scrape is in
+/// no series. Two controllers' recorders in one process keep their own
+/// series.
+#[test]
+fn a_shadow_count_under_a_later_document_is_added_whole_and_no_series_falls() {
+    let (metrics, store) = (Metrics::new(), MemoryStore::new());
+    store.apply(shadowed(1)).expect("above the unbound start");
+    let read = |metrics: &Metrics| shadow_series(metrics, &store).1;
+    count_shadows(&store, ShadowKind::OtherTarget, 5);
+    assert_eq!(read(&metrics), [Some(0), Some(5), Some(0), Some(0)]);
+
+    count_shadows(&store, ShadowKind::OtherTarget, 4);
+    store.apply(shadowed(2)).expect("a later generation");
+    assert_eq!(
+        read(&metrics),
+        [Some(0), Some(5), Some(0), Some(0)],
+        "the four counted behind the last scrape of the old document are in no series"
+    );
+    count_shadows(&store, ShadowKind::OtherTarget, 1);
+    count_shadows(&store, ShadowKind::OtherOutcome, 2);
+    assert_eq!(read(&metrics), [Some(0), Some(6), Some(2), Some(0)]);
+    assert_eq!(read(&metrics), [Some(0), Some(6), Some(2), Some(0)]);
+
+    let other = Metrics::new();
+    assert_eq!(
+        read(&other),
+        [Some(0), Some(1), Some(2), Some(0)],
+        "another recorder reads the document's counts from its own start"
+    );
 }

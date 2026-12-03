@@ -20,7 +20,8 @@
 //! cell named `held` holds every conversation whole, each for one worker,
 //! and the head for every worker, ahead of the list's first request
 //! ([`held`]): it names a turn its conversation's worker and holders of
-//! the head beside it.
+//! the head beside it. Under `--holders N` it holds the head alone, for
+//! the list's first `N` workers: a turn is named those workers alone.
 //!
 //! A caller makes its prompts before its first turn, about half a kilobyte
 //! a decision, so such a cell is run with a stated `--decisions`, and stops
@@ -84,7 +85,7 @@ impl PromptEntry for Turn<'_> {
 /// A caller's conversations, made before its first turn: each one's full
 /// prompt, as token ids and as the block hashes its host states. A turn
 /// borrows the first tokens of one.
-struct Said {
+pub(super) struct Said {
     tokens: Vec<u32>,
     hashes: Vec<PromptHashes>,
 }
@@ -95,7 +96,7 @@ impl Said {
     /// caller's reach, so no two conversations hold the same block there.
     /// The ids fit: the run was held to that ahead of its callers
     /// ([`fits`]).
-    fn by(engine: &InProcess, caller: u64, turns: u64) -> Self {
+    pub(super) fn by(engine: &InProcess, caller: u64, turns: u64) -> Self {
         let conversations = turns.div_ceil(TURNS);
         let first = HEAD as u64 + caller * ids_of(turns);
         let mut last = first as u32 - 1;
@@ -115,7 +116,7 @@ impl Said {
 
     /// The prompt of the caller's turn `at`, and whether the turn carries a
     /// conversation on: a conversation's first turn does not.
-    fn turn(&self, at: u64) -> (Turn<'_>, bool) {
+    pub(super) fn turn(&self, at: u64) -> (Turn<'_>, bool) {
         let (conversation, step) = ((at / TURNS) as usize, (at % TURNS) as usize);
         let prompt = Turn {
             tokens: &self.tokens[conversation * FULL..][..BEGINS + step * GROWS],
@@ -177,10 +178,19 @@ pub(super) fn lends(engine: &InProcess) {
 /// What the cell named `held` stores in its host's index for a run's
 /// callers, ahead of the list's first request ([`indexed::hold`]): each
 /// caller's conversations whole, one worker a conversation, round the list,
-/// then the head alone for a worker no conversation reached.
+/// then the head alone for a worker no conversation reached. Under
+/// `--holders N` it stores the head alone, for the list's first `N`
+/// workers: every turn is then named those `N` workers.
 pub(super) fn held(run: &Run, engine: &InProcess) {
     let block = engine.spec().block_size().max(1) as usize;
     assert!(block <= HEAD, "the head the prompts share holds a block");
+    let head: Vec<u32> = (0..HEAD as u32).collect();
+    if run.holders > 0 {
+        for place in 0..run.holders.min(run.workers) {
+            indexed::hold(place, &head);
+        }
+        return;
+    }
     let mut place = 0;
     for caller in 0..run.callers as u64 {
         let said = Said::by(engine, caller, CALLER_WARM + run.decisions);
@@ -189,7 +199,6 @@ pub(super) fn held(run: &Run, engine: &InProcess) {
             place += 1;
         }
     }
-    let head: Vec<u32> = (0..HEAD as u32).collect();
     for place in 0..run.workers {
         indexed::hold(place, &head);
     }

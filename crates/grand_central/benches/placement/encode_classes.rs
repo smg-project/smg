@@ -127,7 +127,6 @@ fn row_of(facts: WorkerFacts, revision: u64, admitted_at: Instant) -> WorkerRow 
 fn written_again(store: &MemoryStore, epoch: u64, row: WorkerRow) {
     let refreshed = MembershipChange::Relabelled { id: row.id };
     store.follow(Position::default(), epoch, refreshed, Some(row));
-    store.publish_now();
 }
 
 /// The store stands at the epoch the bench counted: each write landed.
@@ -145,7 +144,6 @@ fn store_of(fleet: &[WorkerFacts]) -> MemoryStore {
         store.follow(Position::default(), epoch, registered, Some(row));
     }
     landed(&store, fleet.len() as u64);
-    store.publish_now();
     // The first row's pool: its own model's, where a fleet holds several.
     if let Some(first) = fleet.first() {
         let model = first.models.first().map_or(MODEL, String::as_str);
@@ -155,7 +153,7 @@ fn store_of(fleet: &[WorkerFacts]) -> MemoryStore {
         let ids: Vec<_> = pool
             .map(|facts| identity(&facts.key, facts.incarnation))
             .collect();
-        filled::filled(&store, &ids, model);
+        filled::filled(&ids, model);
     }
     store
 }

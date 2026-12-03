@@ -279,6 +279,204 @@ fn sse_tracker_discards_an_event_the_stream_ends_without_its_blank_line() {
     );
 }
 
+/// However the chunk ends fall, a stream reads as it does one byte a chunk:
+/// a line or an event that lies whole in a chunk goes by the same rules as
+/// one a chunk end cuts.
+#[test]
+fn sse_tracker_reads_a_stream_the_same_however_it_is_chunked() {
+    let chat = |input_tokens, output_tokens| {
+        UsageOutcome::Reported(ReportedUsage {
+            input_tokens,
+            output_tokens,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    };
+    let cases = [
+        // LF, CRLF and CR line ends; the last usage wins.
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\r\n\r\n",
+                "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\r\r",
+                "data: [DONE]\n\n",
+            ),
+            chat(10, 2),
+        ),
+        // A comment and other fields around a `data:` field with no space.
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            ": keep-alive\n\nevent: message\nid: 7\ndata:{\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\nretry: 5\n\n",
+            chat(3, 4),
+        ),
+        // One event over data lines, the first and the last of them empty.
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            "data:\ndata: {\"usage\":{\"prompt_tokens\":5,\ndata: \"completion_tokens\":6}}\ndata:\n\n",
+            chat(5, 6),
+        ),
+        // Two data lines of one event are joined: two whole frames do not
+        // parse as one, so the usage before them stands.
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            concat!(
+                "data: {\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":8}}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n",
+                "data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":2}}\n\n",
+            ),
+            chat(7, 8),
+        ),
+        // An event the stream ends without its blank line is discarded.
+        (
+            CHAT_COMPLETIONS_ROUTE,
+            concat!(
+                "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":9}}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n",
+            ),
+            chat(9, 9),
+        ),
+        (
+            RESPONSES_ROUTE,
+            concat!(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"usage\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"usage\":{\"input_tokens\":40,\"output_tokens\":9,\"input_tokens_details\":{\"cached_tokens\":32}}}}\n\n",
+            ),
+            UsageOutcome::Reported(ReportedUsage {
+                input_tokens: 40,
+                output_tokens: 9,
+                cached_tokens: Some(32),
+                cache_write_tokens: None,
+            }),
+        ),
+        (
+            MESSAGES_ROUTE,
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                "event: content_block_delta\r\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\r\n\r\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":null,\"output_tokens\":14}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+            UsageOutcome::Reported(ReportedUsage {
+                input_tokens: 130,
+                output_tokens: 14,
+                cached_tokens: Some(100),
+                cache_write_tokens: Some(10),
+            }),
+        ),
+    ];
+    for (route, stream, expected) in cases {
+        let bytes = stream.as_bytes();
+        let mut bytewise = SseUsageTracker::new(route);
+        for byte in bytes.chunks(1) {
+            bytewise.feed(byte);
+        }
+        assert_eq!(
+            bytewise.finish_clean(),
+            expected,
+            "one byte a chunk: {stream:?}"
+        );
+
+        for cut in 0..bytes.len() {
+            let mut split = SseUsageTracker::new(route);
+            split.feed(&bytes[..cut]);
+            split.feed(&bytes[cut..]);
+            assert_eq!(split.finish_clean(), expected, "cut at {cut}: {stream:?}");
+        }
+    }
+}
+
+/// An event is dropped whole when a line of it or its joined data passes the
+/// bound, wherever the chunk ends fall, and the event behind it is read.
+#[test]
+fn sse_tracker_drops_a_whole_event_over_a_bound_however_it_is_chunked() {
+    let usage = |output_tokens: u64| {
+        format!(
+            "data: {{\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":{output_tokens}}}}}\n"
+        )
+    };
+    let filler = |bytes: usize| format!("data: {}\n", "x".repeat(bytes));
+    let over = MAX_SSE_USAGE_EVENT_BYTES + 64;
+    let half = MAX_SSE_USAGE_EVENT_BYTES / 2 + 64;
+    let dropped_events = [
+        // A line over the bound, then a data line of the same event.
+        [filler(over), usage(2)].concat(),
+        // A data line, then a line of the same event over the bound.
+        [usage(3), filler(over)].concat(),
+        // Lines under the bound whose joined data passes it.
+        [filler(half), filler(half), usage(4)].concat(),
+        [usage(5), filler(half), filler(half)].concat(),
+    ];
+    for event in dropped_events {
+        let alone = format!("{event}\n");
+        let followed = format!("{event}\n{}\n", usage(9));
+        for (stream, expected) in [
+            (&alone, UsageOutcome::Unreported),
+            (
+                &followed,
+                UsageOutcome::Reported(ReportedUsage {
+                    input_tokens: 1,
+                    output_tokens: 9,
+                    cached_tokens: None,
+                    cache_write_tokens: None,
+                }),
+            ),
+        ] {
+            let bytes = stream.as_bytes();
+            for cut in [0, 3, bytes.len() / 2, bytes.len() - 1] {
+                let mut tracker = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+                tracker.feed(&bytes[..cut]);
+                tracker.feed(&bytes[cut..]);
+                assert_eq!(
+                    tracker.finish_clean(),
+                    expected,
+                    "cut at {cut} of {}",
+                    bytes.len()
+                );
+            }
+        }
+    }
+}
+
+/// A stream whose events lie whole in their chunks costs the tracker no
+/// memory: nothing outlives its chunk, so neither buffer is ever allocated.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn sse_tracker_allocates_nothing_for_events_that_lie_whole_in_their_chunks() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let chat = "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n";
+    let responses = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n";
+    let messages = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n";
+    for (route, event) in [
+        (CHAT_COMPLETIONS_ROUTE, chat),
+        (RESPONSES_ROUTE, responses),
+        (MESSAGES_ROUTE, messages),
+    ] {
+        let two_events = event.repeat(2);
+        let mut tracker = SseUsageTracker::new(route);
+        let allocated = bytes_allocated_during(|| {
+            for _ in 0..64 {
+                tracker.feed(event.as_bytes());
+                tracker.feed(two_events.as_bytes());
+            }
+        });
+        assert_eq!(
+            (
+                allocated,
+                tracker.line_buf.capacity(),
+                tracker.event_data.capacity()
+            ),
+            (0, 0, 0),
+            "{route}: bytes allocated over 192 events, then the bytes the line buffer and the event buffer hold"
+        );
+    }
+}
+
 #[test]
 fn tenant_usage_target_renders_prometheus_series_cleanly() {
     let rendered = render_with_recorder(|| {

@@ -31,6 +31,7 @@ impl Discovery {
             host,
             fence,
             _jobs: None,
+            signals: None,
         }
     }
 }
@@ -175,7 +176,7 @@ impl Bed {
         };
         let objects = self.workers.objects();
         objects.upsert(&self.store, facts, Registrant::Control)?;
-        self.store.by_key(url)
+        objects.read_row_under(url)
     }
 
     async fn stop(&mut self) -> Result<(), Box<dyn Error>> {
@@ -225,16 +226,19 @@ async fn a_leading_controller_registers_what_its_source_names_and_removes_what_i
     let discovery = controller.discovery.as_ref().expect("configured discovery");
     assert!(Arc::ptr_eq(&discovery.fence, &controller.fence()));
     assert!(discovery.host.jobs().is_some(), "the bind hands no queue");
-    let store = controller.store();
+    let workers = controller.workers();
 
     let (stop, stopped) = oneshot::channel();
     let serve = controller.serve(async {
         let _ = stopped.await;
     });
     let passes = async {
-        let found = until(SERVED, || store.by_key(&url)).await;
+        let found = until(SERVED, || workers.read_row_under(&url)).await;
         let dropped = file.publish(&[]);
-        let gone = until(SERVED, || store.by_key(&url).is_none().then_some(())).await;
+        let gone = until(SERVED, || {
+            workers.read_row_under(&url).is_none().then_some(())
+        })
+        .await;
         let _ = stop.send(());
         (found, dropped, gone)
     };
@@ -319,7 +323,7 @@ async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
         Some(Credential::for_test(KEY)),
     )?);
     let controller = Controller::bind(config).await?;
-    let store = controller.store();
+    let _store = controller.store();
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
@@ -327,7 +331,7 @@ async fn a_leading_controller_calls_a_found_worker_with_its_worker_key(
         let _ = stopped.await;
     });
     let passes = async {
-        let found = until(SERVED, || store.by_key(&url)).await;
+        let found = until(SERVED, || objects.read_row_under(&url)).await;
         let _ = stop.send(());
         found
     };
@@ -359,7 +363,7 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
     let mut config = valid();
     config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
     let controller = Controller::bind(config).await?;
-    let store = controller.store();
+    let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
     let serve = controller.serve(async {
@@ -369,7 +373,7 @@ async fn a_controller_with_no_worker_key_registers_no_worker_that_asks_for_one(
         let asked = until(SERVED, || (refused() > 0).then_some(())).await;
         // The registration's later reads are refused as its first was.
         time::sleep(PASS).await;
-        let row = store.by_key(&url);
+        let row = objects.read_row_under(&url);
         let _ = stop.send(());
         (asked, row)
     };
@@ -865,7 +869,7 @@ async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
     let settings = DiscoverySettings::new(file.settings(), None, None)?;
     config.discovery = Some(settings.dialing_with(dial));
     let controller = Controller::bind(config).await?;
-    let store = controller.store();
+    let _store = controller.store();
     let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
@@ -873,7 +877,7 @@ async fn a_leading_controller_dials_a_found_worker_with_its_client_identity(
         let _ = stopped.await;
     });
     let passes = async {
-        let found = until(SERVED, || store.by_key(&url)).await;
+        let found = until(SERVED, || objects.read_row_under(&url)).await;
         // The row's object dials its worker by itself here.
         let object = found
             .as_ref()
@@ -913,7 +917,7 @@ async fn a_controller_with_no_client_certificate_registers_no_worker_behind_mutu
     let settings = DiscoverySettings::new(file.settings(), None, None)?;
     config.discovery = Some(settings.dialing_with(dial));
     let controller = Controller::bind(config).await?;
-    let store = controller.store();
+    let objects = controller.workers.holder();
 
     let (stop, stopped) = oneshot::channel();
     let serve = controller.serve(async {
@@ -922,7 +926,7 @@ async fn a_controller_with_no_client_certificate_registers_no_worker_behind_mutu
     let passes = async {
         // Two passes of the source, and the registration's first dial.
         time::sleep(PASS * 2).await;
-        let row = store.by_key(&url);
+        let row = objects.read_row_under(&url);
         let _ = stop.send(());
         row
     };
@@ -951,5 +955,114 @@ async fn a_client_identity_that_is_no_pem_is_refused_at_the_bind() -> Result<(),
     let refused = refused.expect("the bind took an identity that is no PEM");
     let text = refused.to_string();
     assert!(text.contains("--client-cert-path"), "{text}");
+    Ok(())
+}
+
+/// A controller over `file`'s source that leads, served on `gateway`
+/// where one is given, in `served` until its stop is sent: the address of
+/// its gateway listener, its store and its stop.
+#[cfg(feature = "follower")]
+async fn leading_over(
+    file: &ManifestFile,
+    gateway: Option<std::net::SocketAddr>,
+    served: &mut JoinSet<()>,
+) -> Result<(std::net::SocketAddr, Arc<MemoryStore>, oneshot::Sender<()>), Box<dyn Error>> {
+    use crate::service::controller::{Scope, State};
+
+    let mut config = valid();
+    if let (Some(address), Some(listener)) = (gateway, config.listeners.first_mut()) {
+        listener.addr = address;
+    }
+    config.discovery = Some(DiscoverySettings::new(file.settings(), None, None)?);
+    let mut controller = Controller::bind(config).await?;
+    controller.identity_as_told("gateway")?;
+    let address = controller.addresses().of(Scope::Gateway);
+    let address = address.ok_or("no gateway listener")?;
+    let store = controller.store();
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel();
+    served.spawn(async move {
+        let ended = controller.serve(async {
+            let _ = stopped.await;
+        });
+        ended.await.expect("the serve");
+    });
+    assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+    Ok((address, store, stop))
+}
+
+/// A controller that starts again hands its gateways ready rows, and no
+/// list short of them. A gateway's keeper follows a controller over a
+/// source that names one engine, and the worker's row is ready at its
+/// registration's end, with its checks on. The controller stops, and
+/// another run starts on its address with an empty store, over a source
+/// that names no worker yet. The keeper resumes there from the first
+/// run's place and is held: the new run's list is unproven. The source
+/// then names the engine. The new run registers it, reads its rows
+/// proven for the settle time and tells the keeper to start again, and
+/// the keeper takes that list in one turn: the worker's row of that run,
+/// under another id, ready too. No read of the keeper's store between
+/// the two runs finds the worker's row gone or unready. Neither row
+/// waits for a probe's second pass, which comes one check interval
+/// behind a registration: 60 seconds by default.
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_controller_that_starts_again_hands_its_gateways_ready_rows() -> Result<(), Box<dyn Error>>
+{
+    use smg_worker::registry::WorkerRegistry;
+
+    use crate::{
+        service::worker_follower::{LinkKeeper, WorkerFollowerSettings},
+        store::WorkerStatus,
+    };
+
+    let (url, _engine_stop, _engine) = grpc_engine("served").await;
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish(&[url.as_str()])?;
+    let mut served = JoinSet::new();
+    let (address, _, stop) = leading_over(&file, None, &mut served).await?;
+
+    let followed = Arc::new(MemoryStore::new());
+    let objects = Arc::new(Objects::<Members>::new(Arc::new(WorkerRegistry::new())));
+    let settings = WorkerFollowerSettings::of(address.to_string(), None, "gateway-a".to_owned());
+    let keeper = LinkKeeper::start(settings, Arc::clone(&followed), Arc::clone(&objects), || {});
+    let ready = || {
+        let row = objects.told_row_under(&followed, &url);
+        row.filter(|row| row.status == WorkerStatus::Ready)
+    };
+    let first = until(SERVED, ready).await;
+    let first = first.ok_or("the first run's row was not ready in time")?;
+    assert!(first.facts.health.probes, "its checks are on");
+
+    let _ = stop.send(());
+    let ended = time::timeout(WAIT, served.join_next()).await?;
+    ended.ok_or("no served controller")??;
+    file.publish(&[])?;
+    let (_, run, stop) = leading_over(&file, Some(address), &mut served).await?;
+    // Each read from here finds the worker's row, ready, or is counted.
+    let mut gaps = 0;
+    let mut kept = || {
+        let row = ready();
+        gaps += usize::from(row.is_none());
+        row
+    };
+    // The keeper's resumed watch is the first that the new run holds:
+    // from there that run decides nothing.
+    let held = until(SERVED, || {
+        kept();
+        run.decides_nothing(Instant::now()).then_some(())
+    })
+    .await;
+    file.publish(&[url.as_str()])?;
+    let second = until(SERVED, || kept().filter(|row| row.id != first.id)).await;
+    keeper.stop().await;
+    let _ = stop.send(());
+    let ended = time::timeout(WAIT, served.join_next()).await?;
+    ended.ok_or("no served controller")??;
+    held.ok_or("the second run did not hold the keeper's watch in time")?;
+    let second = second.ok_or("the second run's row was not ready in time")?;
+    assert_eq!(second.facts.key, url);
+    assert_eq!(gaps, 0, "a read found the worker's row gone or unready");
+    assert!(!run.decides_nothing(Instant::now()), "the list is proven");
     Ok(())
 }

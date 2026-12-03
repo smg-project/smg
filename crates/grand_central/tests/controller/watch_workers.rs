@@ -5,7 +5,8 @@
 //! after it in the log's order, each the event the door answered at the
 //! place it answered it. It resumes after the last event it took, and where
 //! no log holds that place under its term it is told to start again, never
-//! skipped ahead.
+//! skipped ahead. A leader that took its first lead over no row holds that
+//! word, and the watch with it, until the list it leads is proven.
 //!
 //! No stub server: the client is the generated one and the server is the
 //! binary. Both listeners are ones their operator named, and every call
@@ -95,11 +96,35 @@ async fn opened(
 
 /// The stream's next event, which the case expects within ten seconds.
 async fn next(stream: &mut Streaming<proto::WorkerEvent>) -> proto::WorkerEvent {
-    tokio::time::timeout(Duration::from_secs(10), stream.message())
+    told_within(stream, Duration::from_secs(10)).await
+}
+
+/// The stream's next event, which the case expects within `bound`.
+async fn told_within(
+    stream: &mut Streaming<proto::WorkerEvent>,
+    bound: Duration,
+) -> proto::WorkerEvent {
+    tokio::time::timeout(bound, stream.message())
         .await
-        .expect("an event within ten seconds")
+        .expect("an event within the bound")
         .expect("an event, not a status")
         .expect("the stream is open")
+}
+
+/// How long the case listens to a watch that it expects its leader to
+/// hold.
+const HELD: Duration = Duration::from_millis(500);
+
+/// What a held watch waits at most for its leader's list to be proven:
+/// five seconds with no row and no status written, the leader's look
+/// behind them, and room for a loaded host.
+const PROVEN: Duration = Duration::from_secs(30);
+
+/// The stream tells nothing for [`HELD`]: its leader holds it, open and
+/// silent.
+async fn silent(stream: &mut Streaming<proto::WorkerEvent>) {
+    let told = tokio::time::timeout(HELD, stream.message()).await;
+    assert!(told.is_err(), "a held watch tells nothing: {told:?}");
 }
 
 /// A checked worker nobody dials: it stays pending.
@@ -358,17 +383,14 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
     );
 
     // A place the log does not hold: another term at the position, or a
-    // position past the head. One word under no position, then the end.
+    // position past the head. This leader took its first lead over no row
+    // and its fleet waits for a verdict nobody gives, so the list it leads
+    // is unproven. It holds such a watch, open and silent: the watcher
+    // followed another run, and keeps the list it holds.
     let head = told.last().expect("a fleet").seq;
     for lost in [after(taken.seq, term + 1), after(head + 1_000, term)] {
         let mut stream = opened(&mut gateway, "gateway-b", lost).await;
-        let word = next(&mut stream).await;
-        assert!(
-            matches!(word.event, Some(Event::SnapshotRequired(_))),
-            "{word:?}"
-        );
-        assert_eq!((word.seq, word.term), (0, 0));
-        assert_eq!(stream.message().await.expect("a clean end"), None);
+        silent(&mut stream).await;
     }
 
     // A request this build cannot serve is refused by its field's name.
@@ -413,17 +435,15 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         .await
         .expect("the follower leads");
 
-    // The new leader's log is its own. The place the watcher took under the
-    // old term is not held there: it is told to start again, and the fleet
-    // it then learns is what is registered with this leader (a standby's
-    // copy of the rows is replication's step).
+    // The new leader's log is its own, and its store holds no row: a
+    // standby's copy of the rows is replication's step. The place the
+    // watcher took under the old term is not held there, and the list this
+    // leader leads is unproven. So the watch is held, and its watcher
+    // keeps the fleet it learned. A watch that asks for a snapshot is
+    // never held: it learns what is registered with this leader.
     let mut gateway = client(replicas[follower].gateway).await;
-    let mut stream = opened(&mut gateway, "gateway-a", after(taken.seq, term)).await;
-    let word = next(&mut stream).await;
-    assert!(
-        matches!(word.event, Some(Event::SnapshotRequired(_))),
-        "{word:?}"
-    );
+    let mut held = opened(&mut gateway, "gateway-a", after(taken.seq, term)).await;
+    silent(&mut held).await;
     let mut stream = opened(&mut gateway, "gateway-a", all()).await;
     let page = next(&mut stream).await;
     assert_eq!(
@@ -434,4 +454,26 @@ async fn a_watcher_learns_the_fleet_in_the_logs_order_and_resumes_by_its_place()
         }))
     );
     assert_eq!(page.term, promoted.info.term);
+
+    // An operator registers a worker whose checks are off: its row is
+    // ready from its registration. The list is proven once no row and no
+    // status has been written for five seconds, and the held watcher is
+    // told to start again: one word under no position, then the end.
+    let mut operator = client(replicas[follower].control).await;
+    let mut unchecked = spec("http://127.0.0.1:9/engine-unchecked", "model-a");
+    unchecked.health_policy = Some(proto::HealthPolicy {
+        disabled: true,
+        ..Default::default()
+    });
+    operator
+        .register_worker(add(unchecked))
+        .await
+        .expect("registered");
+    let word = told_within(&mut held, PROVEN).await;
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+    assert_eq!((word.seq, word.term), (0, 0));
+    assert_eq!(held.message().await.expect("a clean end"), None);
 }

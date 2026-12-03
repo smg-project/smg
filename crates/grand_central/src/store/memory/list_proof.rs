@@ -1,0 +1,141 @@
+//! Whether a leader's list of workers is proven (design 10.3).
+//!
+//! A replica that takes its first lead over a store with no row leads a
+//! list nobody has proven: its registrations are still to come, and a row
+//! may wait for its verdict. A gateway that followed the run before holds
+//! a list that was proven then, and is better served by it until the new
+//! one is proven. One word says where the list stands, and it goes one
+//! way:
+//!
+//! - **Unproven**, from that take ([`MemoryStore::lead_taken`]) and for
+//!   [`UNPROVEN_FOR`] at most. A first take over a row that a leader
+//!   before it registered leaves the list proven: a standby holds its
+//!   leader's rows and their statuses. A later take turns nothing: a lead
+//!   given up and taken again keeps the word and its first bound.
+//! - **Holding**, from the first watch the leader holds for the word
+//!   ([`MemoryStore::holds_watch`]): its watcher resumed from a place of
+//!   another history, so it holds a list. From there the leader decides
+//!   nothing ([`MemoryStore::decides_nothing`]) until the list is proven: a
+//!   held watch that is cut and opened again finds the word as it left it.
+//! - **Proven**, for good: by the proof ([`MemoryStore::list_proof`], which
+//!   the watch's feed reads), or by the bound. Every reader holds the word
+//!   to the bound itself, so none waits on a task.
+//!
+//! One atomic holds the word. Where the list is proven a reader pays one
+//! load of it.
+
+use std::{
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
+};
+
+use super::MemoryStore;
+use crate::store::WorkerStatus;
+
+/// How long a list stays unproven at most, from the take that began it.
+///
+/// A row is proven by its second passed probe, one check interval behind
+/// its first: 60 seconds by a row's default policy, and 5 more a probe. A
+/// large fleet registers over seconds. Twice the default interval holds
+/// both. A list that is not proven by then, for a row that never passes or
+/// for no row at all, is told as it stands: no worker holds a gateway
+/// longer. No option sets it.
+const UNPROVEN_FOR: Duration = Duration::from_secs(120);
+
+/// No take yet: the word's default.
+const UNBORN: u64 = 0;
+
+/// The list is proven, for good.
+const PROVEN: u64 = 1;
+
+/// The low bit of an unproven word: the leader holds a watch for it. The
+/// bits above it are the bound, in the store's clock. An unproven word is
+/// above [`PROVEN`] whatever this bit says.
+const HOLDING: u64 = 1;
+
+impl MemoryStore {
+    /// This replica takes the lead at `now`: the elector's word, said
+    /// ahead of the term's rise ([`Self::set_term`]).
+    ///
+    /// The replica's first take bears the word, by the rows its store
+    /// holds then. Over no row the list is unproven, until
+    /// [`UNPROVEN_FOR`] behind `now`. No row is written under a term ahead
+    /// of its rise, so a row that stands at the first take is one a leader
+    /// before this one registered, and the store holds it by that leader's
+    /// log: the list is proven.
+    ///
+    /// A later take turns nothing. A leader gives its lead up and takes it
+    /// again where a gateway states a term floor above its term, and where
+    /// a renewal came late: that proves no row. The word stays unproven
+    /// under its first bound, and a row that stands at such a take may be
+    /// this replica's own, of a fleet half registered.
+    pub(crate) fn lead_taken(&self, now: Instant) {
+        let until = self.micros(now + UNPROVEN_FOR) << 1;
+        let empty = self.workers.lock().rows.is_empty();
+        let born = if empty { until } else { PROVEN };
+        let _ = self
+            .list_word
+            .compare_exchange(UNBORN, born, Relaxed, Relaxed);
+    }
+
+    /// Whether the list is unproven at `now`: no proof has turned the word,
+    /// and its bound has not passed.
+    pub(crate) fn list_unproven(&self, now: Instant) -> bool {
+        let word = self.list_word.load(Relaxed);
+        word > PROVEN && self.micros(now) < word >> 1
+    }
+
+    /// Whether the word owes a look: it was born unproven and no look has
+    /// turned it, whatever the clock reads. The feed's task looks for as
+    /// long. A bound that passed between two of its turns ends no look, so
+    /// the look that finds it passed is made, and its wake reaches a
+    /// stream that read the hold ahead of the bound.
+    pub(crate) fn list_owes_a_look(&self) -> bool {
+        self.list_word.load(Relaxed) > PROVEN
+    }
+
+    /// Whether a leader holds a watch at `now` that resumes from a place
+    /// of another history: the list is unproven. The first watch held so
+    /// turns the word to holding, where it stays until the list is proven.
+    /// A watch that resumes from a place the leader's own log passed is
+    /// never asked here: it turns no word.
+    pub(crate) fn holds_watch(&self, now: Instant) -> bool {
+        if !self.list_unproven(now) {
+            return false;
+        }
+        // A word that turned to proven in between stands: the bit is that
+        // word's own.
+        self.list_word.fetch_or(HOLDING, Relaxed);
+        true
+    }
+
+    /// Whether the leader decides nothing at `now`: it held a watch for an
+    /// unproven list, and the list is unproven still. One load where the
+    /// list is proven.
+    pub(crate) fn decides_nothing(&self, now: Instant) -> bool {
+        let word = self.list_word.load(Relaxed);
+        word > PROVEN && word & HOLDING != 0 && self.micros(now) < word >> 1
+    }
+
+    /// The store's epoch where the rows read proven: a row stands, and none
+    /// reads pending. A list of no row proves nothing: its registrations
+    /// are still to come. The epoch moves at every write of a row and of a
+    /// status, so a reader that finds it unmoved for a time knows that no
+    /// registration and no verdict landed in it.
+    pub(crate) fn list_proof(&self) -> Option<u64> {
+        let workers = self.workers.lock();
+        let mut rows = workers.rows.values();
+        let proven =
+            !workers.rows.is_empty() && rows.all(|row| row.status() != WorkerStatus::Pending);
+        proven.then_some(workers.epoch)
+    }
+
+    /// The list is proven, for good.
+    pub(crate) fn list_proven(&self) {
+        self.list_word.store(PROVEN, Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/store/memory/list_proof/tests.rs"]
+mod tests;

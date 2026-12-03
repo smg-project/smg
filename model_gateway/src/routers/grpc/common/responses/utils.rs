@@ -80,10 +80,9 @@ pub(crate) fn cut_call<'a>(
 /// read on the calls' function-shaped arguments) leaves the response incomplete with no stated
 /// reason; `cancelled` is the gateway's own finish for a stream stopped before its end (the
 /// client left a stored stream), `cancelled` with no reason. Every
-/// builder of a Responses object reads its status here: the non-streaming conversions,
-/// regular and Harmony, the stored object of a regular streamed turn, and the emitter for its
-/// terminal event and stored object under the finish it holds, whether chat chunks or a
-/// Harmony stream gave it.
+/// builder of a Responses object reads its status here: the non-streaming conversion,
+/// the stored object of a regular streamed turn, and the emitter for its
+/// terminal event and stored object under the finish it holds.
 pub(crate) fn response_status(
     finish_reason: Option<&str>,
     cut_call: bool,
@@ -114,15 +113,6 @@ pub(crate) fn tool_call_limit(max_tool_calls: Option<usize>) -> usize {
 /// `tool_call_limit`) less them.
 pub(crate) fn tool_call_allowance(max_tool_calls: Option<usize>, executed: usize) -> usize {
     tool_call_limit(max_tool_calls).saturating_sub(executed)
-}
-
-/// Whether a Harmony loop generation is past the loop's safety net. The call
-/// limit (see `tool_call_limit`) already bounds the loop, since every turn
-/// that continues it runs at least one server call, so the net allows that
-/// many generations plus the one that answers on the last result; the final
-/// turn after the request's cap is always the last generation and is exempt.
-pub(crate) fn iteration_exceeds_safety_limit(iteration_count: usize, final_turn: bool) -> bool {
-    iteration_count > DEFAULT_MAX_ITERATIONS + 1 && !final_turn
 }
 
 /// Adds one model call's usage to a response's total. Usage is per model
@@ -210,11 +200,9 @@ pub(crate) async fn ensure_mcp_connection(
 
     // Check for builtin tools that MAY have MCP routing configured.
     //
-    // `ImageGeneration` is included here because gpt-oss via the
-    // harmony pipeline, and Qwen/Llama via the regular pipeline, both
-    // dispatch hosted `image_generation` calls through the same MCP
-    // routing path — the only difference is how the tool is advertised in
-    // the prompt. Without this arm, the short-circuit below would return
+    // `ImageGeneration` is included here because every model dispatches
+    // hosted `image_generation` calls through the same MCP routing path.
+    // Without this arm, the short-circuit below would return
     // `(false, Vec::new())`, the MCP loop would never be entered, and the
     // registered `image_generation` MCP server would receive zero
     // dispatches.
@@ -302,14 +290,8 @@ pub(crate) fn validate_worker_availability(
 /// Extract function tools from ResponseTools
 ///
 /// This utility consolidates the logic for extracting tools with schemas from ResponseTools.
-/// It's used by both Harmony and Regular routers for different purposes:
-///
-/// - **Harmony router**: Extracts function tools because MCP tools are exposed to the model as
-///   function tools (via `convert_mcp_tools_to_response_tools()`), and those are used to
-///   generate structural constraints in the Harmony preparation stage.
-///
-/// - **Regular router**: Extracts function tools during the initial conversion from
-///   ResponsesRequest to ChatCompletionRequest. MCP tools are merged later by the tool loop.
+/// The regular router extracts function tools during the initial conversion from
+/// ResponsesRequest to ChatCompletionRequest. MCP tools are merged later by the tool loop.
 ///
 /// Custom tools (`{"type": "custom"}`) are downgraded to function tools with a
 /// single `input: string` parameter; `chat_to_responses` maps the calls back.
@@ -408,6 +390,29 @@ pub(crate) fn custom_tool_names(
         }
     }
     names
+}
+
+/// Whether `name` is a declared custom tool: a top-level one by its own name,
+/// a namespace member by the namespace and the member joined by a dot. It
+/// answers as `custom_tool_names(..).contains(name)` does, read from the
+/// declared tools in place: a namespace is compared once and no name is built.
+pub(crate) fn is_custom_tool_name(response_tools: Option<&[ResponseTool]>, name: &str) -> bool {
+    response_tools
+        .unwrap_or_default()
+        .iter()
+        .any(|tool| match tool {
+            ResponseTool::Custom(ct) => ct.name == name,
+            ResponseTool::Namespace(namespace) => {
+                name.strip_prefix(namespace.name.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|member| {
+                        namespace.tools.iter().any(
+                            |tool| matches!(tool, NamespaceTool::Custom(ct) if ct.name == member),
+                        )
+                    })
+            }
+            _ => false,
+        })
 }
 
 /// Version tag for the opaque `reasoning.encrypted_content` payload.
@@ -616,7 +621,7 @@ pub(crate) fn stored_foreground(request: &ResponsesRequest) -> bool {
 /// response has nothing to fail: those answer `Ok`.
 ///
 /// Common helper function to avoid duplication across sync and streaming paths
-/// in both harmony and regular responses implementations. The record is
+/// of the Responses implementation. The record is
 /// scoped to the caller's `tenant`.
 pub(crate) async fn persist_response_if_needed(
     conversation_storage: Arc<dyn ConversationStorage>,
@@ -668,10 +673,8 @@ pub(crate) async fn persist_response_if_needed(
     // is retried: once it landed, the conversation linking runs once (as
     // before), so a retry can neither store the record twice nor link the
     // items twice. A foreground response is written once, as before: its
-    // client is waiting for the answer. A background stream attached through
-    // the Harmony paths receives its terminal event after this persist, so
-    // during a store outage that event can wait for up to the window; the
-    // regular streaming paths emit it first.
+    // client is waiting for the answer. The streaming paths emit a background
+    // stream's terminal event before this persist.
     let every = background::STATUS_WATCH;
     let deadline = tokio::time::Instant::now() + background::terminal_write_window(every);
     let mut attempts = 0u32;

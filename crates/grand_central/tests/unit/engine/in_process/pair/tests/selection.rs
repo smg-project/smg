@@ -662,6 +662,87 @@ fn a_pair_that_scores_by_load_reads_the_reports_its_host_hands() {
     }
 }
 
+/// Two pairs decided with no send between them take two decodes. The
+/// counts of sends take a pair's decode where its issue is told, so the
+/// second decision reads the first one's decode a request heavier. A
+/// route makes a decode's guard at the selection and sends the decode
+/// behind its prefill's answer. The pairs decided meanwhile read that
+/// pick, as the classic policy's do: it credits its winner inside the
+/// pick (`model_gateway/src/policies/least_load.rs:1127-1160`, at main
+/// `57e5dd111`).
+///
+/// Both decisions read one snapshot, sampled ahead of them
+/// ([`two_light_decodes`]). The prefill's send is counted at its
+/// dispatch, so both pairs take the idle prefill.
+#[test]
+fn a_second_pair_decided_ahead_of_the_firsts_decode_send_takes_another_decode() {
+    for seed in 0..16 {
+        let (host, classes) = of_presets("least_load", "least_load");
+        let loads = two_light_decodes();
+        // Both decisions stand behind the snapshot's sample: no report ends
+        // the first one's send.
+        let now = Instant::now() + Duration::from_millis(10);
+        let asks = host.asks_by(&classes, (seed, false), Some(Arc::clone(&loads)));
+        let first = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
+            .expect("a decision");
+        assert_eq!(host.picked(first.decision()), (2, 1), "seed {seed}");
+        // No send is said: the first pair's prefill has not answered.
+        let asks = host.asks_by(&classes, (seed + 64, false), Some(Arc::clone(&loads)));
+        let second = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now)
+            .expect("a decision");
+        assert_eq!(host.picked(second.decision()), (2, 3), "seed {seed}");
+    }
+}
+
+/// One snapshot of the workers' reports. The third prefill and the second
+/// decode report an empty queue, and the fourth decode one token in its
+/// queue. Every other worker waits on a long queue.
+fn two_light_decodes() -> Arc<LoadSnapshot> {
+    let mut loads = reports(2, 1);
+    for (url, load) in &mut loads {
+        if url == "grpc://decode-3:9000" {
+            *load = one_rank_load(1, 0.1, 1_000.0);
+        }
+    }
+    LoadSnapshot::from_loads_for_test(loads)
+}
+
+/// A decode asked again behind its prefill is counted where that call's
+/// issue is told, and its dispatch adds nothing. Two pairs state a later
+/// decode, and the first one's call takes the decode with the empty
+/// queue. The second pair's call comes ahead of that decode's send. It
+/// reads that decode a request heavier, and takes the decode with one
+/// token in its queue.
+///
+/// The first decode's dispatch is then said. Each of the two decodes
+/// holds one send, so a third pair's call takes the first again.
+#[test]
+fn a_decode_call_ahead_of_the_last_calls_send_takes_another_decode() {
+    for seed in 0..16 {
+        let (host, classes) = of_presets("least_load", "least_load");
+        let loads = two_light_decodes();
+        // Every call stands behind the snapshot's sample: no report ends a
+        // send.
+        let now = Instant::now() + Duration::from_millis(10);
+        // A pair whose prefill was sent, and the decode its call takes.
+        let called = |seed: u64| {
+            let asks = host.asks_by(&classes, (seed, true), Some(Arc::clone(&loads)));
+            let guard = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now);
+            let mut guard = guard.expect("a decision");
+            guard.dispatched(now);
+            let again = *guard.decide_decode_under(&asks, now).expect("a decision");
+            (guard, host.picked(&again).1)
+        };
+        let (mut first, decode) = called(seed);
+        assert_eq!(decode, 1, "seed {seed}");
+        let (_second, decode) = called(seed + 64);
+        assert_eq!(decode, 3, "seed {seed}: ahead of the first decode's send");
+        first.dispatched_decode(now);
+        let (_third, decode) = called(seed + 128);
+        assert_eq!(decode, 1, "seed {seed}: the dispatch adds nothing");
+    }
+}
+
 /// The snapshot reaches a side that scores by load beside a side that
 /// reads no report. With round robin prefills the decode whose queue is
 /// empty is picked at every seed, and with round robin decodes the
@@ -1014,6 +1095,7 @@ fn each_gateway_pairs_its_reachable_decodes_by_the_full_lists_table() {
 
         BUFFERS.with_borrow(|buffers| {
             let written: Vec<_> = buffers.rows[1]
+                .rows()
                 .iter()
                 .map(|row| (row.id, row.pair_class))
                 .collect();
@@ -1437,7 +1519,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     // and its list as a single request's rule does.
     let told = |records: &PoolRecords, (places, stalled, held): Stated<'_>| {
         for start in starts {
-            for unmet in [None, Some(UnmetDemand::Vision)] {
+            for unmet in [None, Some(Unmet::Demand(UnmetDemand::Vision))] {
                 let stated = Beside {
                     places,
                     stalled,
@@ -1465,7 +1547,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                 let mut ruled = Vec::new();
                 let rule = match single::held_in(records, cx, &mut ruled) {
                     Ok(cx) => (cx.places, None),
-                    Err(unmet) => (places, Some(unmet)),
+                    Err(unmet) => (places, Some(Unmet::Demand(unmet))),
                 };
                 let mut kept = start.to_vec();
                 let side = stated.meeting(records, part, &mut kept);
@@ -1581,7 +1663,11 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         };
         let mut kept = vec![MARK];
         let side = stated.meeting(records, part, &mut kept);
-        let handed = (side.places, side.unmet);
+        let demand = side.unmet.map(|unmet| match unmet {
+            Unmet::Demand(demand) => demand,
+            other => panic!("a demand alone was judged: {other:?}"),
+        });
+        let handed = (side.places, demand);
         assert_eq!(handed, (back, unmet), "{places:?}, {part:?}");
         assert_eq!(kept, list, "{places:?}, {part:?}");
     }

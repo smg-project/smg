@@ -440,7 +440,9 @@ pub async fn list_conversation_items(
 
     // A page of the rows the caller may read: a row the item's own rule
     // refuses is read past, a further page of the store at a time, so the
-    // paging fields below describe the rows in `data`.
+    // paging fields below describe the rows in `data`. The store says with
+    // each read whether its list ended behind it, and the walk reads no
+    // further page of a list that ended.
     let mut after = after.map(String::from);
     let mut visible = Vec::new();
     let mut read = limit;
@@ -450,16 +452,19 @@ pub async fn list_conversation_items(
             order,
             after: after.take(),
         };
-        let page = match item_storage.list_items(&conversation_id, params).await {
+        let (page, ended) = match item_storage.list_page(&conversation_id, params).await {
             Ok(page) => page,
             Err(e) => break Err(e),
         };
         let last_page = page.len() < read;
         after = page.last().map(|item| item.id.0.clone());
         visible.extend(page.into_iter().filter(|item| item.is_visible_to(tenant)));
-        if last_page || visible.len() >= limit {
+        if last_page || ended || visible.len() >= limit {
+            // Nothing follows the page where the store's list ended behind
+            // this read and the page holds every row of it the caller may read.
+            let ended = ended && visible.len() <= limit;
             visible.truncate(limit);
-            break Ok(visible);
+            break Ok((visible, ended));
         }
         // The refused rows may be another caller's: a further page is at
         // least a default page, so a small `limit` does not pay a store read
@@ -468,8 +473,10 @@ pub async fn list_conversation_items(
     };
 
     match listed {
-        Ok(items) => {
-            let has_more = items.len() == limit;
+        Ok((items, ended)) => {
+            // A full page says an item follows unless the store said its list
+            // ended there; a page short of `limit` says none does.
+            let has_more = items.len() == limit && !ended;
             let first_id = items.first().map(|item| item.id.0.clone());
             let last_id = items.last().map(|item| item.id.0.clone());
             // The item objects as the public API lists them: each item's own
@@ -1239,6 +1246,8 @@ pub fn conversation_to_json(conversation: &Conversation) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use serde_json::Value;
     use smg_data_connector::{
         MemoryConfig, MemoryConversationItemStorage, MemoryConversationStorage,
@@ -1515,6 +1524,426 @@ mod tests {
         )
         .await;
         assert_eq!(adopted.status(), StatusCode::OK);
+    }
+
+    /// A page says `has_more` only while an item follows it: the page that
+    /// holds a list's last items ends the walk, full or not.
+    #[tokio::test]
+    async fn a_full_page_with_nothing_behind_it_ends_the_list() {
+        let conversations: Arc<dyn ConversationStorage> =
+            Arc::new(MemoryConversationStorage::new());
+        let items: Arc<dyn ConversationItemStorage> =
+            Arc::new(MemoryConversationItemStorage::new());
+        let created = json_of(
+            create_conversation(
+                &conversations,
+                &items,
+                None,
+                json!({"items": [
+                    {"type": "message", "role": "user", "content": "first"},
+                    {"type": "message", "role": "assistant", "content": "second"}
+                ]}),
+            )
+            .await,
+        )
+        .await;
+        let id = created["id"].as_str().unwrap();
+
+        let mut after: Option<String> = None;
+        for (limit, text, has_more) in [(1, Some("first"), true), (1, Some("second"), false)] {
+            let page = json_of(
+                list_conversation_items(
+                    &conversations,
+                    &items,
+                    None,
+                    id,
+                    Some(limit),
+                    Some("asc"),
+                    after.as_deref(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(page["data"].as_array().map(Vec::len), Some(limit), "{page}");
+            assert_eq!(
+                page["data"][0]["content"][0]["text"].as_str(),
+                text,
+                "{page}"
+            );
+            assert_eq!(page["last_id"], page["data"][0]["id"], "{page}");
+            assert_eq!(page["has_more"], has_more, "limit {limit}: {page}");
+            after = page["last_id"].as_str().map(String::from);
+        }
+    }
+
+    /// A limit of 0 over a list that holds no item says nothing follows; over
+    /// a list that holds one it says that items follow.
+    #[tokio::test]
+    async fn a_limit_of_zero_says_items_follow_only_where_one_does() {
+        let conversations: Arc<dyn ConversationStorage> =
+            Arc::new(MemoryConversationStorage::new());
+        let items: Arc<dyn ConversationItemStorage> =
+            Arc::new(MemoryConversationItemStorage::new());
+        for (body, has_more) in [
+            (json!({}), false),
+            (
+                json!({"items": [{"type": "message", "role": "user", "content": "first"}]}),
+                true,
+            ),
+        ] {
+            let created =
+                json_of(create_conversation(&conversations, &items, None, body).await).await;
+            let id = created["id"].as_str().unwrap();
+            let page = json_of(
+                list_conversation_items(&conversations, &items, None, id, Some(0), None, None)
+                    .await,
+            )
+            .await;
+            assert_eq!(page["data"].as_array().map(Vec::len), Some(0), "{page}");
+            assert_eq!(page["has_more"], has_more, "{page}");
+        }
+    }
+
+    type Stored<T> = Result<T, smg_data_connector::ConversationItemStorageError>;
+
+    /// The in-memory store with deletes racing a listing: before each list
+    /// read `at` names (counted from 1) it deletes the row that read names as
+    /// its cursor. It counts its list reads and keeps the largest count one
+    /// asked.
+    struct DropsTheCursor {
+        inner: MemoryConversationItemStorage,
+        at: std::sync::OnceLock<Vec<usize>>,
+        reads: AtomicUsize,
+        asked: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ConversationItemStorage for DropsTheCursor {
+        async fn create_item(&self, item: NewConversationItem) -> Stored<ConversationItem> {
+            self.inner.create_item(item).await
+        }
+
+        async fn link_item(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+            added_at: chrono::DateTime<chrono::Utc>,
+        ) -> Stored<()> {
+            self.inner
+                .link_item(conversation_id, item_id, added_at)
+                .await
+        }
+
+        async fn list_items(
+            &self,
+            conversation_id: &ConversationId,
+            params: ListParams,
+        ) -> Stored<Vec<ConversationItem>> {
+            let read = self.reads.fetch_add(1, Ordering::Relaxed) + 1;
+            self.asked.fetch_max(params.limit, Ordering::Relaxed);
+            if self.at.get().is_some_and(|at| at.contains(&read)) {
+                if let Some(after) = params.after.as_deref() {
+                    self.inner
+                        .delete_item(conversation_id, &ConversationItemId::from(after))
+                        .await?;
+                }
+            }
+            self.inner.list_items(conversation_id, params).await
+        }
+
+        async fn get_item(&self, item_id: &ConversationItemId) -> Stored<Option<ConversationItem>> {
+            self.inner.get_item(item_id).await
+        }
+
+        async fn is_item_linked(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+        ) -> Stored<bool> {
+            self.inner.is_item_linked(conversation_id, item_id).await
+        }
+
+        async fn delete_item(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+        ) -> Stored<()> {
+            self.inner.delete_item(conversation_id, item_id).await
+        }
+    }
+
+    /// A conversation of tenant b that lists, newest first, the rows of
+    /// `layout`: `Some(text)` a row of tenant b, `None` a row of tenant a.
+    /// With it: the stores and the ids of the rows, newest first.
+    async fn a_conversation_laid_as(
+        layout: &[Option<&str>],
+    ) -> (
+        Arc<dyn ConversationStorage>,
+        Arc<DropsTheCursor>,
+        String,
+        Vec<String>,
+    ) {
+        let conversations: Arc<dyn ConversationStorage> =
+            Arc::new(MemoryConversationStorage::new());
+        let store = Arc::new(DropsTheCursor {
+            inner: MemoryConversationItemStorage::new(),
+            at: std::sync::OnceLock::new(),
+            reads: AtomicUsize::new(0),
+            asked: AtomicUsize::new(0),
+        });
+        let items: Arc<dyn ConversationItemStorage> = store.clone();
+        let mut convs = Vec::new();
+        for tenant in [A, B, B] {
+            let created =
+                json_of(create_conversation(&conversations, &items, tenant, json!({})).await).await;
+            convs.push(created["id"].as_str().unwrap().to_string());
+        }
+        // Every row is created in a conversation of its own tenant, a batch
+        // at a time.
+        let mut ids = vec![String::new(); layout.len()];
+        for (tenant, scratch, own) in [(A, &convs[0], false), (B, &convs[1], true)] {
+            let places: Vec<usize> = (0..layout.len())
+                .filter(|&i| layout[i].is_some() == own)
+                .collect();
+            for batch in places.chunks(MAX_ITEMS_PER_REQUEST) {
+                let messages: Vec<Value> = batch
+                    .iter()
+                    .map(|&i| {
+                        json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": layout[i].unwrap_or("refused")
+                        })
+                    })
+                    .collect();
+                let added = json_of(
+                    create_conversation_items(
+                        &conversations,
+                        &items,
+                        tenant,
+                        scratch,
+                        json!({"items": messages}),
+                    )
+                    .await,
+                )
+                .await;
+                let data = added["data"].as_array().unwrap();
+                assert_eq!(data.len(), batch.len(), "{added}");
+                for (&i, item) in batch.iter().zip(data) {
+                    ids[i] = item["id"].as_str().unwrap().to_string();
+                }
+            }
+        }
+        // Linked into the third conversation a millisecond apart, the first
+        // row of the layout the newest.
+        let base = chrono::Utc::now();
+        let links: Vec<(ConversationItemId, chrono::DateTime<chrono::Utc>)> = (0..layout.len())
+            .map(|i| {
+                (
+                    ConversationItemId::from(ids[i].as_str()),
+                    base + chrono::Duration::milliseconds((layout.len() - i) as i64),
+                )
+            })
+            .collect();
+        let conv = convs.swap_remove(2);
+        items
+            .link_items(&ConversationId::from(conv.as_str()), &links)
+            .await
+            .unwrap();
+        (conversations, store, conv, ids)
+    }
+
+    /// A walk past refused rows ends at its short read, or at the read the
+    /// store said its list ended behind, and makes no read behind it, so a
+    /// delete that would stand before such a read meets none; the store reads
+    /// are counted. A walk whose cursor row is deleted between
+    /// its two reads lists from the head of the store again and repeats a
+    /// row: no read is added to tell it.
+    #[tokio::test]
+    async fn a_walk_past_refused_rows_ends_at_its_short_read() {
+        let refused = |rows| std::iter::repeat_n(None, rows);
+        // The caller's cursor out of the reach of a read from the head.
+        let mut deep: Vec<Option<&str>> = std::iter::repeat_n(Some("o"), 101).collect();
+        deep.extend([Some("x"), Some("u1")]);
+        deep.extend(refused(5));
+        deep.extend([Some("u2"), Some("u3"), None]);
+        let mut short: Vec<Option<&str>> = vec![Some("v1")];
+        short.extend(refused(5));
+        short.extend([Some("t1"), Some("t2"), None]);
+        let mut more: Vec<Option<&str>> = vec![Some("v1")];
+        more.extend(refused(5));
+        more.extend([Some("t1"), Some("t2"), Some("t3"), None]);
+        // A full first page that holds a refused row and the whole list.
+        let whole = [Some("v1"), None, Some("t1")];
+        // The layout, the limit, the row of the caller's cursor, the reads a
+        // delete stands before, then the rows listed, whether rows follow
+        // and the store reads.
+        type Case<'a> = (
+            &'a [Option<&'a str>],
+            usize,
+            Option<usize>,
+            &'a [usize],
+            &'a [&'a str],
+            bool,
+            usize,
+        );
+        let cases: [Case; 7] = [
+            // A page the walk fills with the last rows the caller may read.
+            (&short, 3, None, &[], &["v1", "t1", "t2"], false, 2),
+            (&deep, 5, Some(101), &[3], &["u1", "u2", "u3"], false, 2),
+            (
+                &more,
+                5,
+                None,
+                &[3, 5, 7],
+                &["v1", "t1", "t2", "t3"],
+                false,
+                2,
+            ),
+            (&short, 5, None, &[], &["v1", "t1", "t2"], false, 2),
+            (&short, 5, None, &[2], &["v1", "v1", "t1", "t2"], false, 2),
+            (&more, 2, None, &[], &["v1", "t1"], true, 2),
+            // The store said its list ended behind the first read: no second.
+            (&whole, 3, None, &[], &["v1", "t1"], false, 1),
+        ];
+        for (layout, limit, own, at, texts, follows, reads) in cases {
+            let (conversations, store, conv, ids) = a_conversation_laid_as(layout).await;
+            let items: Arc<dyn ConversationItemStorage> = store.clone();
+            store.reads.store(0, Ordering::Relaxed);
+            store.at.set(at.to_vec()).unwrap();
+            let after = own.map(|row| ids[row].as_str());
+            let page = json_of(
+                list_conversation_items(&conversations, &items, B, &conv, Some(limit), None, after)
+                    .await,
+            )
+            .await;
+            let listed: Vec<&str> = page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["content"][0]["text"].as_str())
+                .collect();
+            assert_eq!(
+                (
+                    listed.as_slice(),
+                    page["has_more"].as_bool(),
+                    store.reads.load(Ordering::Relaxed)
+                ),
+                (texts, Some(follows), reads),
+                "limit {limit} after row {own:?} deletes before reads {at:?}: {page}"
+            );
+        }
+    }
+
+    /// A limit no page can hold is read as it stands: the store is asked the
+    /// caller's own limit and no row beyond it. A store that binds its count
+    /// signed would bring none, and at `usize::MAX` the sum would overflow.
+    #[tokio::test]
+    async fn a_limit_no_page_can_hold_is_read_as_it_stands() {
+        for limit in [isize::MAX.unsigned_abs(), usize::MAX] {
+            let (conversations, store, conv, _) =
+                a_conversation_laid_as(&[Some("v1"), None, Some("v2")]).await;
+            let items: Arc<dyn ConversationItemStorage> = store.clone();
+            store.asked.store(0, Ordering::Relaxed);
+            let page = json_of(
+                list_conversation_items(&conversations, &items, B, &conv, Some(limit), None, None)
+                    .await,
+            )
+            .await;
+            assert_eq!(page["data"].as_array().map(Vec::len), Some(2), "{page}");
+            assert_eq!(page["has_more"], false, "limit {limit}: {page}");
+            assert_eq!(store.asked.load(Ordering::Relaxed), limit, "{page}");
+        }
+    }
+
+    /// The in-memory store as a store that cannot tell where its list ends:
+    /// its page read lists the rows asked and never says the list ended.
+    struct NeverSaysEnded(MemoryConversationItemStorage);
+
+    #[async_trait::async_trait]
+    impl ConversationItemStorage for NeverSaysEnded {
+        async fn create_item(&self, item: NewConversationItem) -> Stored<ConversationItem> {
+            self.0.create_item(item).await
+        }
+
+        async fn link_item(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+            added_at: chrono::DateTime<chrono::Utc>,
+        ) -> Stored<()> {
+            self.0.link_item(conversation_id, item_id, added_at).await
+        }
+
+        async fn list_items(
+            &self,
+            conversation_id: &ConversationId,
+            params: ListParams,
+        ) -> Stored<Vec<ConversationItem>> {
+            self.0.list_items(conversation_id, params).await
+        }
+
+        async fn list_page(
+            &self,
+            conversation_id: &ConversationId,
+            params: ListParams,
+        ) -> Stored<(Vec<ConversationItem>, bool)> {
+            Ok((self.0.list_items(conversation_id, params).await?, false))
+        }
+
+        async fn get_item(&self, item_id: &ConversationItemId) -> Stored<Option<ConversationItem>> {
+            self.0.get_item(item_id).await
+        }
+
+        async fn is_item_linked(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+        ) -> Stored<bool> {
+            self.0.is_item_linked(conversation_id, item_id).await
+        }
+
+        async fn delete_item(
+            &self,
+            conversation_id: &ConversationId,
+            item_id: &ConversationItemId,
+        ) -> Stored<()> {
+            self.0.delete_item(conversation_id, item_id).await
+        }
+    }
+
+    /// The route takes the store's word for the end of a list: over a store
+    /// whose page read never says the list ended, a full page says that items
+    /// follow, the last one too, and a page short of its limit says none does.
+    #[tokio::test]
+    async fn a_full_page_says_items_follow_where_the_store_does_not_say_its_list_ended() {
+        let conversations: Arc<dyn ConversationStorage> =
+            Arc::new(MemoryConversationStorage::new());
+        let items: Arc<dyn ConversationItemStorage> =
+            Arc::new(NeverSaysEnded(MemoryConversationItemStorage::new()));
+        let created = json_of(
+            create_conversation(
+                &conversations,
+                &items,
+                None,
+                json!({"items": [
+                    {"type": "message", "role": "user", "content": "first"},
+                    {"type": "message", "role": "assistant", "content": "second"}
+                ]}),
+            )
+            .await,
+        )
+        .await;
+        let id = created["id"].as_str().unwrap();
+        for (limit, rows, has_more) in [(2, 2, true), (3, 2, false)] {
+            let page = json_of(
+                list_conversation_items(&conversations, &items, None, id, Some(limit), None, None)
+                    .await,
+            )
+            .await;
+            assert_eq!(page["data"].as_array().map(Vec::len), Some(rows), "{page}");
+            assert_eq!(page["has_more"], has_more, "limit {limit}: {page}");
+        }
     }
 
     /// A batch refused after its first item (an unknown reference, an

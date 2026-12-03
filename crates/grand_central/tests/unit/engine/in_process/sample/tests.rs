@@ -156,6 +156,43 @@ fn a_kept_place_is_the_pick_as_it_was_taken() {
     );
 }
 
+/// A ruled request that was held to the workers its route's rule takes
+/// is one pick among them, and is kept as that pick: every second such
+/// request over three workers with the first refused leaves a record that
+/// names the worker the request was placed on alone, a worker the rule
+/// takes. The answer is still a place: no lease takes an id.
+#[test]
+fn a_request_held_to_its_rules_workers_is_kept_as_the_pick_it_was() {
+    let engine = hosted(&sampling("round_robin", 2));
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+    for n in 0..8 {
+        let id = format!("r-{n}");
+        let request = PlaceRequest {
+            request_id: Some(id.as_str()),
+            admits: Some(&admits),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let placement = engine.place(&request).expect("a placement");
+        assert_ne!(placement.id(), refused, "request {n}");
+        let record = engine.explained(id.as_bytes());
+        assert_eq!(record.is_some(), n % 2 == 1, "request {n}");
+        let Some(record) = record else { continue };
+        let pick = record.decision.pick().expect("a pick");
+        assert_eq!(pick.targets.len(), 1, "the worker at the place alone");
+        let target = pick.targets.first().expect("the target");
+        assert_eq!(target.id, placement.id(), "request {n}");
+        assert_eq!(pick.trace.survivors.get(), None, "no survivor counted");
+    }
+    assert_eq!(
+        engine.leases.0.load(Ordering::Relaxed),
+        LeaseId::OWN,
+        "no id taken"
+    );
+}
+
 /// A place kept for a caller that states an instant is dated at that
 /// instant, not at the moment it is kept. A host that took its request a
 /// millisecond ago hands that instant, and the record of the place holds it.
@@ -520,6 +557,39 @@ fn a_noted_place_is_kept_as_it_was_noted() {
     for turn in turns.windows(2) {
         assert_eq!(turn[1], (turn[0] + 1) % 4, "one turn a request");
     }
+}
+
+/// Under a document a count of sends of which takes a word on a lease, a
+/// ruled request that was held to the workers its route's rule takes is
+/// noted as a plain one is: the decision its lease is issued for names the
+/// one worker picked, and the request is placed on it. Over three workers
+/// with the first refused, six such requests go to the two others turn
+/// about, and each one's record names its worker alone.
+#[test]
+fn a_request_held_to_its_rules_workers_is_noted_as_the_pick_it_was() {
+    let engine = hosted(&noting(1));
+    let beside = engine.in_force().hears_leases_of(SessionVerdict::None);
+    assert!(beside, "a count takes a word");
+    let list = pool(3);
+    let members = PublishedList::new(Arc::clone(&list));
+    let refused = worker_id(list[0].as_ref());
+    let admits = |worker: &dyn Worker| worker_id(worker) != refused;
+    let request = PlaceRequest {
+        request_id: Some("request"),
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    let mut turns = Vec::new();
+    for _ in 0..6 {
+        let placement = engine.place(&request).expect("a placement");
+        let record = engine.explained(b"request").expect("the pick is kept");
+        let pick = record.decision.pick().expect("a pick");
+        assert_eq!(pick.targets.len(), 1, "the worker picked alone");
+        let target = pick.targets.first().expect("the target");
+        assert_eq!(target.id, placement.id());
+        turns.push(target.position);
+    }
+    assert_eq!(turns, [2, 1, 2, 1, 2, 1], "turn about");
 }
 
 /// Under a document that keeps a sample and whose session table alone takes

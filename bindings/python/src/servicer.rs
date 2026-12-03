@@ -21,7 +21,9 @@ use std::{
 
 use bytes::Bytes;
 use engine_servicer::{
-    sglang::encoder::{EncoderMediaItem, EncoderModality, EncoderServer},
+    sglang::encoder::{
+        EncoderConfig, EncoderMediaItem, EncoderMemory, EncoderModality, EncoderServer,
+    },
     BoxFuture, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
     EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, MediaError,
     MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, ProcessedMedia, ServicerConfig,
@@ -35,7 +37,7 @@ use engine_servicer::{
 use llm_multimodal::{jpeg_turbo::TurboJpegPolicy, MediaErrorCode, Modality};
 use prost::Message;
 use pyo3::{
-    exceptions::{PyRuntimeError, PyTimeoutError, PyValueError},
+    exceptions::{PyMemoryError, PyRuntimeError, PyTimeoutError, PyValueError},
     prelude::*,
     types::{PyBytes, PyDict},
 };
@@ -552,7 +554,8 @@ impl MediaProcessor for SmgMediaProcessor {
                         code: code.as_str(),
                         message,
                     },
-                    WorkerMediaError::Internal(message) => MediaError::Internal(message),
+                    WorkerMediaError::ResourceExhausted(message)
+                    | WorkerMediaError::Internal(message) => MediaError::Internal(message),
                 })?;
             Ok(ProcessedMedia {
                 prompt_token_ids: output.prompt_token_ids,
@@ -592,6 +595,7 @@ fn worker_media_error_to_status(error: WorkerMediaError) -> tonic::Status {
     match error {
         WorkerMediaError::Invalid(message) => tonic::Status::invalid_argument(message),
         WorkerMediaError::Internal(message) => tonic::Status::internal(message),
+        WorkerMediaError::ResourceExhausted(message) => tonic::Status::resource_exhausted(message),
         WorkerMediaError::Media {
             fault,
             code,
@@ -2100,6 +2104,12 @@ fn encoder_items_to_worker_items(
         .collect()
 }
 
+/// Keeps a native CPU buffer charged until its Python owners drop the reservation.
+#[pyclass(name = "EncoderCpuMemory")]
+struct PyEncoderMemory {
+    _memory: Arc<EncoderMemory>,
+}
+
 /// Native encoder control shares the existing servicer runtime and Rust media pipeline.
 #[pyclass(name = "ManagedEncoderServer")]
 pub struct PyManagedEncoderServer {
@@ -2121,6 +2131,8 @@ impl PyManagedEncoderServer {
             EncoderArtifact, EncoderPayload, EncoderProcessor, NativeBatchMeta, ShmGuard,
         };
         let native = native_media_options(&options, "managed-encoder")?;
+        let mut config: EncoderConfig = serde_json::from_str(&config_json)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
         if max_artifact_bytes == 0
             || native.max_inflight == 0
             || native.max_inflight > tokio::sync::Semaphore::MAX_PERMITS
@@ -2146,15 +2158,39 @@ impl PyManagedEncoderServer {
                     .map_err(|error| PyValueError::new_err(format!("{error:#}")))?,
             );
             drop(runtime);
+            if let Some(bytes) = &mut config.max_cpu_work_bytes {
+                *bytes = bytes
+                    .checked_sub(pipeline.host_cache_capacity_bytes())
+                    .filter(|&available| available > 0)
+                    .ok_or_else(|| {
+                        PyValueError::new_err(
+                            "managed E CPU budget cannot fit its host caches and work",
+                        )
+                    })?;
+            }
+            let tp_size = config.capabilities.tp_size as usize;
             let process: EncoderProcessor = Arc::new(
-                move |modality: EncoderModality, encoder_items: Vec<EncoderMediaItem>| {
+                move |modality: EncoderModality,
+                      encoder_items: Vec<EncoderMediaItem>,
+                      memory: Arc<EncoderMemory>| {
                     let pipeline = pipeline.clone();
                     Box::pin(async move {
                         let items = encoder_items_to_worker_items(modality, encoder_items)?;
-                        let compact = pipeline
-                            .process_sglang_encoder_compact(items, max_artifact_bytes)
+                        let preproc_memory = memory.clone();
+                        let (compact, live_bytes) = pipeline
+                            .process_sglang_encoder_compact(
+                                items,
+                                max_artifact_bytes,
+                                tp_size,
+                                move |bytes| {
+                                    preproc_memory
+                                        .reserve(bytes)
+                                        .map_err(|status| status.message().to_owned())
+                                },
+                            )
                             .await
                             .map_err(worker_media_error_to_status)?;
+                        memory.reserve_handoff(live_bytes)?;
                         let (shm_name, shm_nbytes, shm_guard) = match compact.shm_guard {
                             Some(guard) => {
                                 let (name, path, nbytes) = guard.into_parts();
@@ -2197,7 +2233,7 @@ impl PyManagedEncoderServer {
                     })
                 },
             );
-            EncoderServer::start(&config_json, process)
+            EncoderServer::start(config, process)
                 .map(|server| Self { server })
                 .map_err(to_py_err)
         })
@@ -2207,6 +2243,14 @@ impl PyManagedEncoderServer {
     fn drain(&self) {
         self.server.drain();
     }
+    /// Charge native host bytes against the same work budget as Rust preprocessing.
+    fn reserve_cpu_bytes(&self, bytes: usize) -> PyResult<PyEncoderMemory> {
+        self.server
+            .reserve_cpu_bytes(bytes)
+            .map(|memory| PyEncoderMemory { _memory: memory })
+            .map_err(|status| PyMemoryError::new_err(status.message().to_owned()))
+    }
+
     /// Count encoder owners that still lack a native release receipt.
     fn active(&self) -> usize {
         self.server.active()

@@ -5,8 +5,7 @@
 //! time to first token and its generation duration at the prefill dispatch,
 //! as the chat stream does, and records the PD first-token pair at the first
 //! decode token: the chat, Messages, completions (single and batched) and
-//! generate streams, and the openai-harmony pipeline's chat and Responses
-//! streams.
+//! generate streams.
 //! Each case drives the route's `PrefillDecode` arm over scripted sides whose
 //! dispatch instants lie a known time before the stream, under a thread-local
 //! Prometheus recorder, and reads the rendered families.
@@ -21,7 +20,7 @@ use std::{future::Future, time::Duration};
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
 };
-use smg_grpc_client::vllm_engine::{proto, proto::generate_response::Response as GenerationEvent};
+use smg_grpc_client::vllm_engine::proto;
 use tokio::task::JoinHandle;
 
 use super::{
@@ -36,11 +35,7 @@ use crate::{
     observability::metrics::{
         test_support::render_with_recorder, DISPATCH_WAIT_AFTER_BODY_SECONDS, DISPATCH_WAIT_SECONDS,
     },
-    routers::grpc::{
-        common::responses::streaming::ResponseStreamEventEmitter,
-        context::ExecutionResult,
-        harmony::{try_harmony_encoding, HarmonyStreamingProcessor},
-    },
+    routers::grpc::context::ExecutionResult,
 };
 
 const MODEL: &str = "pd-anchor-test";
@@ -131,35 +126,6 @@ async fn pd_result(
 /// completion.
 fn text_frames() -> Vec<proto::GenerateResponse> {
     vec![chunk(0, "hi"), complete(0, "stop")]
-}
-
-/// The decode side's frames of one openai-harmony turn: the final channel's
-/// text in one chunk, then the completion.
-fn harmony_frames() -> Vec<proto::GenerateResponse> {
-    let token_ids = try_harmony_encoding()
-        .expect("harmony encoding")
-        .tokenizer()
-        .encode_with_special_tokens("<|channel|>final<|message|>Hello<|return|>");
-    vec![
-        proto::GenerateResponse {
-            response: Some(GenerationEvent::Chunk(proto::GenerateStreamChunk {
-                index: 0,
-                completion_tokens: token_ids.len() as u32,
-                token_ids: token_ids.clone(),
-                ..Default::default()
-            })),
-        },
-        proto::GenerateResponse {
-            response: Some(GenerationEvent::Complete(proto::GenerateComplete {
-                index: 0,
-                finish_reason: "stop".to_string(),
-                prompt_tokens: 1,
-                completion_tokens: token_ids.len() as u32,
-                output_ids: token_ids,
-                ..Default::default()
-            })),
-        },
-    ]
 }
 
 fn chat_request() -> ChatCompletionRequest {
@@ -495,106 +461,6 @@ fn a_pd_generate_stream_anchors_at_the_prefill_dispatch() {
     });
     assert_stream_anchor(&rendered, "generate", metrics_labels::ENDPOINT_GENERATE);
     assert_pd_pair(&rendered, "generate", 1.0, PREFILL_OFFSET);
-}
-
-/// The openai-harmony pipeline's chat stream.
-#[test]
-fn a_pd_harmony_chat_stream_anchors_at_the_prefill_dispatch() {
-    let rendered = render_after(|| async {
-        let (result, servers) = pd_result(harmony_frames(), PREFILL_OFFSET).await;
-        let entered = entered_before(dispatched_at(&result));
-        let response = Arc::new(HarmonyStreamingProcessor::new())
-            .process_streaming_chat_response(
-                result,
-                Arc::new(chat_request()),
-                dispatch(),
-                Vec::new(),
-                None,
-                None,
-                source(metrics_labels::ENDPOINT_CHAT),
-            )
-            .entered(entered)
-            .await;
-        read_to_end(response).await;
-        servers
-    });
-    assert_stream_anchor(&rendered, "harmony chat", metrics_labels::ENDPOINT_CHAT);
-    assert_pd_pair(&rendered, "harmony chat", 1.0, PREFILL_OFFSET);
-}
-
-/// The openai-harmony pipeline's Responses iteration records no stream timing
-/// of its own; through a pair it records the PD first-token pair at its first
-/// decode frame. With no time to first token there is no dispatch wait either,
-/// though the iteration runs under an entry stamp.
-#[test]
-fn a_pd_harmony_responses_iteration_records_the_pd_pair_at_its_first_decode_frame() {
-    let rendered = render_after(|| async {
-        let (result, servers) = pd_result(harmony_frames(), PREFILL_OFFSET).await;
-        let entered = entered_before(dispatched_at(&result));
-        let mut emitter =
-            ResponseStreamEventEmitter::new("resp_pd-anchor".to_string(), MODEL.to_string(), 1);
-        let (tx, mut rx) = sse_channel();
-        // The events are read as they come, so the processor never waits on
-        // the channel.
-        let drain = async { while rx.recv().await.is_some() {} };
-        let iteration = async {
-            let result = HarmonyStreamingProcessor::process_responses_iteration_stream(
-                result,
-                &mut emitter,
-                &tx,
-                None,
-                None,
-                &[],
-                None,
-            )
-            .await;
-            drop(tx);
-            result
-        };
-        let (iteration, ()) = tokio::join!(iteration.entered(entered), drain);
-        iteration.expect("the streamed iteration");
-        servers
-    });
-    assert_pd_pair(&rendered, "harmony responses", 1.0, PREFILL_OFFSET);
-    for family in ["smg_router_ttft_seconds", DISPATCH_WAIT_SECONDS] {
-        assert_eq!(
-            sample(&rendered, family, "count", "endpoint="),
-            None,
-            "{family}:\n{rendered}"
-        );
-    }
-}
-
-/// A Single RPC can have its first chunk buffered when the stream starts.
-#[test]
-fn a_single_harmony_chat_stream_anchors_at_dispatch() {
-    let rendered = render_after(|| async {
-        let (stream, server) = scripted_stream(harmony_frames(), "0").await;
-        let dispatch_start = pd_timing(PREFILL_OFFSET).prefill_start;
-        let entered = entered_before(dispatch_start);
-        let response = Arc::new(HarmonyStreamingProcessor::new())
-            .process_streaming_chat_response(
-                ExecutionResult::Single {
-                    stream,
-                    dispatch_start,
-                },
-                Arc::new(chat_request()),
-                dispatch(),
-                Vec::new(),
-                None,
-                None,
-                source(metrics_labels::ENDPOINT_CHAT),
-            )
-            .entered(entered)
-            .await;
-        read_to_end(response).await;
-        vec![server]
-    });
-    assert_stream_anchor(
-        &rendered,
-        "single harmony chat",
-        metrics_labels::ENDPOINT_CHAT,
-    );
 }
 
 /// The earliest dispatch belongs to the second prompt, not the first one.

@@ -645,13 +645,21 @@ impl Bed {
                 None,
                 wire,
                 &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
             ) {
                 Ok(worker) => worker,
                 Err(miss) => {
                     assert!(placed.is_empty(), "a request placed once is placed again");
-                    let refusal = self
-                        .stage
-                        .context_selection_failure(MODEL, wire, media, context, miss);
+                    let refusal = self.stage.context_selection_failure(
+                        MODEL,
+                        wire,
+                        media,
+                        CachePartitionDemand::default(),
+                        context,
+                        miss,
+                    );
                     return refused(refusal).await;
                 }
             };

@@ -1031,6 +1031,14 @@ impl Deciding {
     /// asked again ends its earlier lease there too, whatever becomes of
     /// its own decision. The two are words few requests say, behind one
     /// test.
+    ///
+    /// A leader that holds a watch for an unproven list decides nothing
+    /// ([`MemoryStore::decides_nothing`]): the watcher's host keeps the
+    /// list of the run before, and this replica's rows name none of it. The
+    /// request is answered `Busy` with no reason, as under no document,
+    /// and its host decides over the list it kept. It is said behind the
+    /// two words above, so their counts hold every request a leader took,
+    /// and ahead of the budget.
     fn judged<'a>(
         &self,
         request: &'a Checked,
@@ -1038,7 +1046,12 @@ impl Deciding {
         received: Instant,
         now: Instant,
     ) -> Result<(u64, DecisionCall<'a, Checked>), Reason> {
-        let Reads { lead, counts, .. } = &self.reads;
+        let Reads {
+            store,
+            lead,
+            counts,
+            ..
+        } = &self.reads;
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
         if request.says_more() {
             if request.has_text() {
@@ -1054,6 +1067,9 @@ impl Deciding {
                     None => self.asked_again(request, gateway),
                 }
             }
+        }
+        if store.decides_nothing(now) {
+            return Err(Reason::Unspecified);
         }
         let taken = DecisionCall::at(request, gateway, received, now);
         Ok((term, taken.ok_or(Reason::BudgetGoneOnArrival)?))

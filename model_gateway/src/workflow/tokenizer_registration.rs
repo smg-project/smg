@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
+    chat_template::ChatTemplateLoadError,
     factory,
     registry::{LoadOutcome, TokenizerRegistry},
     traits::Tokenizer,
@@ -383,8 +384,18 @@ async fn load_tokenizer(
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let base_tokenizer = match load_from_source(source, chat_template).await {
+    let config = &app_context.router_config;
+    // A registration may supply its own source. Only the source selected
+    // by the startup configuration can execute checkpoint code.
+    let trust_remote_code = config.trust_remote_code
+        && config
+            .tokenizer_path
+            .as_deref()
+            .or(config.model_path.as_deref())
+            == Some(source);
+    let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
         Ok(tok) => tok,
+        Err(error) if error.is::<ChatTemplateLoadError>() => return Err(error.to_string()),
         Err(local_err) => {
             debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
@@ -411,14 +422,15 @@ async fn load_tokenizer(
 async fn load_from_source(
     source: &str,
     chat_template: Option<&str>,
+    trust_remote_code: bool,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
         move || FilesRead::of(&source, chat_template.as_deref())
     };
-    tokenizer_shares::shares()
+    tokenizer_shares::shares(trust_remote_code)
         .load(read, || {
-            factory::create_tokenizer_async_with_chat_template(source, chat_template)
+            factory::create_registered_tokenizer(source, chat_template, trust_remote_code)
         })
         .await
 }
@@ -498,6 +510,7 @@ fn load_tokenizer_from_bundle(
         let tokenizer =
             factory::create_tokenizer_with_chat_template(&tokenizer_path, chat_template_path)
                 .map_err(|e| format!("tokenizer load failed: {e}"))?;
+        factory::note_worker_bundle(&*tokenizer, tokenizer_dir);
 
         let mm_config = try_load_multimodal_config(tokenizer_dir);
 

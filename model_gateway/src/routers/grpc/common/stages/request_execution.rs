@@ -50,7 +50,7 @@ use crate::{
         },
         error,
         grpc::{
-            backend_client::BackendClient,
+            backend_client::{BackendClient, EncodeDispatchFailure},
             common::stages::{
                 dispatch_metadata::weight_version_of,
                 encode::{EncodeDispatchPlan, PreparedInputJob, PreparedInputPlan},
@@ -68,7 +68,7 @@ use crate::{
             utils::{
                 account_pd_side_failure,
                 stream_failure::UpstreamClass,
-                tonic_ext::{TonicResultExt, TonicStatusExt},
+                tonic_ext::{is_receive_bound_refusal, TonicResultExt, TonicStatusExt},
             },
         },
     },
@@ -1347,8 +1347,17 @@ async fn prepare_epd_attempt(
 }
 
 /// The watch on an EPD request's encode dispatch: `None` until a send has
-/// failed, then the first failure's words (see [`launch_encode_dispatch`]).
-pub(crate) type EncodeWatch = watch::Receiver<Option<String>>;
+/// failed, then the first failure (see [`launch_encode_dispatch`] and
+/// [`launch_prepared_encode`]).
+pub(crate) type EncodeWatch = watch::Receiver<Option<EncodeDispatchFailure>>;
+
+/// Short grace window to let an already-failing encode RPC publish its typed
+/// status before surfacing a cascading prefill or layout-export failure.
+const ENCODE_FAILURE_GRACE: Duration = Duration::from_millis(150);
+
+/// Status message emitted locally by [`attach_decode_layout`] when the prefill
+/// side fails before exporting a prepared layout.
+const PREPARED_LAYOUT_EXPORT_FAILED: &str = "P layout export failed";
 
 /// The watch on an EPD request's encode dispatch as the parallel dispatch
 /// races it beside both sides (see [`dispatch_pd_sides`]), with what the
@@ -1359,6 +1368,21 @@ struct EncodeRace {
     worker: Arc<dyn Worker>,
     connection: &'static str,
     request_id: String,
+}
+
+impl EncodeRace {
+    /// Build the prefill side's verdict for an encode failure in the dispatch phase.
+    fn verdict(&self, failure: &EncodeDispatchFailure) -> tonic::Status {
+        encode_failure_verdict(&self.worker, &self.request_id, failure, "dispatch")
+    }
+
+    /// Wait briefly for an already-failing encode dispatch and return its
+    /// dispatch-phase verdict when one lands.
+    async fn failed_verdict(&mut self) -> Option<tonic::Status> {
+        await_encode_failure_grace(&mut self.watch)
+            .await
+            .map(|failure| self.verdict(&failure))
+    }
 }
 
 /// Launch a rendezvous plan's encode jobs beside the prefill/decode pair and
@@ -1396,14 +1420,14 @@ pub(super) fn launch_encode_dispatch(encode_dispatch: EncodeDispatchPlan) -> Opt
     // Each send's outcome as it lands, a panicked task counted as a failed
     // send: one refused encoder is published while its siblings still run.
     let outcomes = sends.map(|join_res| match join_res {
-        Ok(outcome) => outcome,
+        Ok(outcome) => outcome.map_err(EncodeDispatchFailure::Transport),
         Err(join_err) => {
             error!(
                 function = "execute_epd_dispatch",
                 error = %join_err,
                 "Encode dispatch task panicked after EPD dispatch"
             );
-            Err(join_err.to_string())
+            Err(EncodeDispatchFailure::Transport(join_err.to_string()))
         }
     });
     let (failed_tx, failed_rx) = watch::channel(None);
@@ -1418,7 +1442,7 @@ pub(super) fn launch_encode_dispatch(encode_dispatch: EncodeDispatchPlan) -> Opt
     reason = "the request watches own the encoder RPC"
 )]
 fn launch_prepared_encode(
-    send: impl Future<Output = Result<(), String>> + Send + 'static,
+    send: impl Future<Output = Result<(), EncodeDispatchFailure>> + Send + 'static,
 ) -> EncodeWatch {
     let (failed, watch) = watch::channel(None);
     tokio::spawn(async move {
@@ -1437,8 +1461,8 @@ fn launch_prepared_encode(
 /// watch. Once nothing holds it the request is over: the supervisor goes,
 /// and the sends still in flight are dropped with `outcomes`.
 async fn supervise_encode_sends(
-    mut outcomes: impl Stream<Item = Result<(), String>> + Unpin,
-    failed: watch::Sender<Option<String>>,
+    mut outcomes: impl Stream<Item = Result<(), EncodeDispatchFailure>> + Unpin,
+    failed: watch::Sender<Option<EncodeDispatchFailure>>,
 ) {
     while let Some(outcome) = tokio::select! {
         () = failed.closed() => None,
@@ -1463,21 +1487,47 @@ async fn supervise_encode_sends(
     }
 }
 
-/// Wait for the encode dispatch `watch` to report a failure, and give its
-/// words. Pending for good without a watch, and once the supervisor has
-/// gone without a failure (every job was taken).
-async fn encode_dispatch_failed(watch: Option<&mut EncodeWatch>) -> String {
+/// Wait for the encode dispatch `watch` to report a failure, returning `None`
+/// once the supervisor finishes without a failure.
+async fn next_encode_failure(watch: &mut EncodeWatch) -> Option<EncodeDispatchFailure> {
+    loop {
+        if let Some(failure) = watch.borrow_and_update().clone() {
+            return Some(failure);
+        }
+        if watch.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// Wait for the encode dispatch `watch` to report a failure, and return it.
+/// Pending for good without a watch, and once the supervisor has gone without
+/// a failure (every job was taken).
+async fn encode_dispatch_failed(watch: Option<&mut EncodeWatch>) -> EncodeDispatchFailure {
     let Some(watch) = watch else {
         return std::future::pending().await;
     };
-    loop {
-        if let Some(failure) = &*watch.borrow_and_update() {
-            return failure.clone();
-        }
-        if watch.changed().await.is_err() {
-            return std::future::pending().await;
-        }
+    match next_encode_failure(watch).await {
+        Some(failure) => failure,
+        None => std::future::pending().await,
     }
+}
+
+/// Check if `watch` already holds an encode failure; if not and the encoder
+/// supervisor is still running, wait up to [`ENCODE_FAILURE_GRACE`] for an
+/// in-flight encode failure (such as one that triggered `notify_forget` on P).
+/// Returns `None` immediately once the supervisor finishes without a failure.
+async fn await_encode_failure_grace(watch: &mut EncodeWatch) -> Option<EncodeDispatchFailure> {
+    tokio::time::timeout(ENCODE_FAILURE_GRACE, next_encode_failure(watch))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether a decode failure is the local cascade from [`attach_decode_layout`]
+/// observing that the prefill side failed before exporting a prepared layout.
+fn is_prepared_layout_export_cancelled(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Cancelled && status.message() == PREPARED_LAYOUT_EXPORT_FAILED
 }
 
 /// Dispatch one backend request per batched prompt concurrently, preserving
@@ -2302,7 +2352,7 @@ pub(crate) async fn attach_decode_layout(
     let bytes = tokio::time::timeout_at(deadline, rx)
         .await
         .map_err(|_| tonic::Status::deadline_exceeded("prepared layout expired"))?
-        .map_err(|_| tonic::Status::cancelled("P layout export failed"))?;
+        .map_err(|_| tonic::Status::cancelled(PREPARED_LAYOUT_EXPORT_FAILED))?;
     decode.attach_prepared_layout(bytes, deadline)
 }
 
@@ -2609,7 +2659,7 @@ async fn dispatch_pd_sides(
         Witnessed(bool),
         /// The request's encode dispatch failed: the prefill side is given
         /// up on, whatever either side has answered.
-        EncodeFailed(String),
+        EncodeFailed(EncodeDispatchFailure),
     }
 
     // At most one of these is `Some` at the top of the loop: the second
@@ -2656,8 +2706,7 @@ async fn dispatch_pd_sides(
                 let Some(race) = encode.take() else {
                     continue;
                 };
-                let error =
-                    encode_failure_verdict(&race.worker, &race.request_id, &failure, "dispatch");
+                let error = race.verdict(&failure);
                 // The prefill side is given up on: a call still pending is
                 // retired off the request path (its clock stops with the
                 // watch, see `dispatch_prefill_within`; its room is aborted
@@ -2691,6 +2740,41 @@ async fn dispatch_pd_sides(
                 }
             }
             DispatchStep::Alone(side, error) => {
+                // When Prefill fails (or Decode fails locally because Prefill did
+                // not export a prepared layout), an encoder failure that triggered
+                // `notify_forget` may still be racing in flight. Give it a short
+                // grace window so the encoder's typed client/media status wins
+                // deterministically over Prefill/Decode's cascading abort.
+                let prefer_encode = side == PdSide::Prefill
+                    || (side == PdSide::Decode && is_prepared_layout_export_cancelled(&error));
+                if prefer_encode {
+                    if let Some(mut race) = encode.take() {
+                        if let Some(verdict) = race.failed_verdict().await {
+                            if side == PdSide::Decode {
+                                if prefill_result.take().is_none() {
+                                    retire_pd_side(
+                                        PdSide::Prefill,
+                                        race.connection,
+                                        Arc::clone(&race.worker),
+                                        prefill,
+                                        Retirement::Silent,
+                                    );
+                                }
+                                return PdDispatchOutcome::FailedFirst {
+                                    side: PdSide::Prefill,
+                                    error: verdict,
+                                    partner: Box::pin(std::future::ready(Err(error))),
+                                };
+                            }
+                            drop(prefill_result.take());
+                            return PdDispatchOutcome::FailedFirst {
+                                side: PdSide::Prefill,
+                                error: verdict,
+                                partner: decode,
+                            };
+                        }
+                    }
+                }
                 let partner = match side {
                     PdSide::Prefill => decode,
                     PdSide::Decode => prefill,
@@ -2701,12 +2785,41 @@ async fn dispatch_pd_sides(
                     partner,
                 };
             }
-            DispatchStep::Prefill(result) => match decode_result.take() {
-                Some(decode) => return PdDispatchOutcome::Both(result, decode),
+            DispatchStep::Prefill(mut result) => match decode_result.take() {
+                Some(decode) => {
+                    if result.is_err() {
+                        if let Some(mut race) = encode.take() {
+                            if let Some(verdict) = race.failed_verdict().await {
+                                result = Err(verdict);
+                            }
+                        }
+                    }
+                    return PdDispatchOutcome::Both(result, decode);
+                }
                 None => prefill_result = Some(result),
             },
             DispatchStep::Decode(result) => match prefill_result.take() {
-                Some(prefill) => return PdDispatchOutcome::Both(prefill, result),
+                Some(prefill_answer) => {
+                    // When Prefill opened its stream headers (`Ok`) and then
+                    // failed without exporting a layout, Decode's local
+                    // cancellation may arrive before `prefill_failed_ahead`.
+                    if result
+                        .as_ref()
+                        .is_err_and(is_prepared_layout_export_cancelled)
+                    {
+                        if let Some(mut race) = encode.take() {
+                            if let Some(verdict) = race.failed_verdict().await {
+                                drop(prefill_answer);
+                                return PdDispatchOutcome::FailedFirst {
+                                    side: PdSide::Prefill,
+                                    error: verdict,
+                                    partner: Box::pin(std::future::ready(result)),
+                                };
+                            }
+                        }
+                    }
+                    return PdDispatchOutcome::Both(prefill_answer, result);
+                }
                 None => decode_result = Some(result),
             },
         }
@@ -2750,7 +2863,7 @@ fn pd_side_error(
     workers: &WorkerSelection,
 ) -> Response {
     if side == PdSide::Prefill && is_encode_dispatch_failure(error) {
-        return encode_dispatch_failure_response();
+        return encode_dispatch_failure_response_for(error);
     }
     if side == PdSide::Prefill && is_prefill_silence(error) {
         if let Some(prefill) = workers.prefill_worker() {
@@ -3128,18 +3241,42 @@ pub(crate) fn is_prefill_silence(status: &tonic::Status) -> bool {
 /// The words a prefill side's verdict for a failed encode dispatch begins with.
 const ENCODE_DISPATCH_FAILED_MESSAGE: &str = "the request's encode dispatch failed";
 
+/// Internal trailer attached to a typed encoder `tonic::Status` when it is
+/// surfaced as the prefill side's encode-dispatch verdict. Keeps the encoder's
+/// status code, message, and media trailers intact while marking the verdict
+/// for [`is_encode_dispatch_failure`] so neither prefill nor decode is charged.
+const ENCODE_VERDICT_METADATA_KEY: &str = "x-smg-encode-verdict";
+
+/// Whether an encoder worker's gRPC status represents a request/media fault
+/// that should be surfaced to the client with its own HTTP status and error
+/// code rather than collapsed into a generic 502 `encode_dispatch_failed`.
+fn is_client_media_encode_status(status: &tonic::Status) -> bool {
+    if status.media_fault().is_some() {
+        return true;
+    }
+    !is_transport_failure(status)
+        && !is_receive_bound_refusal(status)
+        && status.http_status() == http::StatusCode::BAD_REQUEST
+}
+
 /// The verdict on a prefill side whose request's encode dispatch failed, in
 /// `phase` (the phases of [`prefill_side_silent`]): the embedding the side
 /// waits for at its rendezvous is not coming, so the side is given up on
 /// at once instead of at its silence bound. One WARN naming the worker,
 /// the request and the encode's failure; nothing is charged to the prefill
 /// worker, which never got to answer (see [`record_pd_dispatch_outcomes`]).
-/// The attempt fails here and is not replayed (see
-/// [`encode_dispatch_failure_response`]).
+///
+/// When the encoder returned a typed client/media gRPC status (such as
+/// `smg-media-fault`, `media_too_large`, `invalid_multimodal_request`, or
+/// `INVALID_ARGUMENT`), that status and its trailers are preserved with
+/// [`ENCODE_VERDICT_METADATA_KEY`] so [`encode_dispatch_failure_response_for`]
+/// answers with the media/client error instead of a generic 502.
+/// Genuine encoder transport/infra/internal failures keep the generic
+/// [`ENCODE_DISPATCH_FAILED_MESSAGE`] verdict (502).
 fn encode_failure_verdict(
     worker: &Arc<dyn Worker>,
     request_id: &str,
-    failure: &str,
+    failure: &EncodeDispatchFailure,
     phase: &'static str,
 ) -> tonic::Status {
     warn!(
@@ -3150,6 +3287,16 @@ fn encode_failure_verdict(
         error = %failure,
         "PD prefill side given up on: the request's encode dispatch failed, so its embedding is not coming"
     );
+    if let EncodeDispatchFailure::Status(status) = failure {
+        if is_client_media_encode_status(status) {
+            let mut verdict = (**status).clone();
+            verdict.metadata_mut().insert(
+                ENCODE_VERDICT_METADATA_KEY,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+            return verdict;
+        }
+    }
     tonic::Status::failed_precondition(format!(
         "{ENCODE_DISPATCH_FAILED_MESSAGE} ({phase}): {failure}"
     ))
@@ -3157,8 +3304,28 @@ fn encode_failure_verdict(
 
 /// Whether `status` is a prefill side's verdict for a failed encode dispatch.
 pub(crate) fn is_encode_dispatch_failure(status: &tonic::Status) -> bool {
-    status.code() == tonic::Code::FailedPrecondition
-        && status.message().starts_with(ENCODE_DISPATCH_FAILED_MESSAGE)
+    status.metadata().contains_key(ENCODE_VERDICT_METADATA_KEY)
+        || (status.code() == tonic::Code::FailedPrecondition
+            && status.message().starts_with(ENCODE_DISPATCH_FAILED_MESSAGE))
+}
+
+/// The client answer for a failed encode dispatch: when `status` carries a
+/// typed client/media verdict preserved from the encoder worker (marked by
+/// [`ENCODE_VERDICT_METADATA_KEY`]), answer with that media/client HTTP status
+/// and error code instead of collapsing it into a generic 502; otherwise answer
+/// with the fixed 502 `encode_dispatch_failed` response. All encode-dispatch
+/// answers are final for the retry layer.
+fn encode_dispatch_failure_response_for(status: &tonic::Status) -> Response {
+    if status.metadata().contains_key(ENCODE_VERDICT_METADATA_KEY) {
+        let mut response = if let Some(fault) = status.media_fault() {
+            status.to_http_error(status.media_code().as_str(), status.media_message(fault))
+        } else {
+            status.to_http_error("invalid_request", status.client_message().to_string())
+        };
+        mark_non_retryable(&mut response);
+        return response;
+    }
+    encode_dispatch_failure_response()
 }
 
 /// The client answer for a failed encode dispatch: a 502 under its own
@@ -3335,6 +3502,49 @@ pub(crate) fn prefill_silence_response(
     response
 }
 
+/// How late the timer of a side's silence bound may be polled before the
+/// round it ended is void (see [`void_round`]).
+const LATE_POLL_TOLERANCE: Duration = Duration::from_millis(250);
+
+/// Until when a side waits on, unjudged, when the timer of its silence
+/// bound was polled later than `deadline` by more than
+/// [`LATE_POLL_TOLERANCE`]: the router itself did not run across the
+/// deadline, so the round says nothing about the worker, whose answer may
+/// sit unread. Nothing is judged and nothing is charged: the side waits on
+/// for the lateness, where an answer that sat unread ends the wait at once.
+/// `voided` is what the void rounds of this wait have added so far: they add
+/// up to one `bound` at most, so a worker that is silent gets its verdict
+/// at most one `bound` later, however late the router's timers stay. `None`
+/// when the timer was polled on time, or the wait has spent that `bound`:
+/// the round is judged. The clock is read behind an elapsed timer alone; a
+/// void round is told in one DEBUG line with the request, the worker and
+/// the lateness.
+pub(crate) fn void_round(
+    deadline: Instant,
+    bound: Duration,
+    voided: &mut Duration,
+    worker: &Arc<dyn Worker>,
+    request_id: &str,
+) -> Option<Instant> {
+    let now = Instant::now();
+    let late = now.saturating_duration_since(deadline);
+    if late <= LATE_POLL_TOLERANCE {
+        return None;
+    }
+    let more = late.min(bound.saturating_sub(*voided));
+    if more.is_zero() {
+        return None;
+    }
+    *voided += more;
+    debug!(
+        request_id = %request_id,
+        worker = worker.redacted_url(),
+        late_ms = u64::try_from(late.as_millis()).unwrap_or(u64::MAX),
+        "a silence round is void: its timer was polled late"
+    );
+    Some(now + more)
+}
+
 /// One check of a prefill side past its deadline, in `phase`: how much
 /// longer it waits (see [`liveness::prefill_side_reprieve`]), or the
 /// verdict that takes its place. Once its worker has answered nothing
@@ -3403,7 +3613,8 @@ fn judge_prefill_side(
 /// request's other encode sends alive past the request (see
 /// [`supervise_encode_sends`]). The first-response phase races the watch
 /// again ([`first_prefill_response_within`], through its own
-/// [`PrefillWait`]).
+/// [`PrefillWait`]). In both phases a round whose timer was polled late is
+/// void and judges nothing (see [`void_round`]).
 pub(crate) async fn dispatch_prefill_within(
     wait: PrefillWait,
     mut dispatch: SideDispatch,
@@ -3423,6 +3634,7 @@ pub(crate) async fn dispatch_prefill_within(
         return dispatch.await;
     };
     let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
     loop {
         let timed = tokio::select! {
             biased;
@@ -3439,6 +3651,10 @@ pub(crate) async fn dispatch_prefill_within(
         };
         if let Ok(result) = timed {
             return result;
+        }
+        if let Some(later) = void_round(deadline, bound.bound, &mut voided, &worker, &request_id) {
+            deadline = later;
+            continue;
         }
         match judge_prefill_side(
             &worker,
@@ -3496,19 +3712,31 @@ pub(crate) async fn first_prefill_response_within(
         let Some(watch) = encode.as_mut() else {
             return Ok(FirstItem::Response);
         };
-        return tokio::select! {
+        let first = tokio::select! {
             biased;
             failure = encode_dispatch_failed(Some(watch)) => {
-                Err(encode_failure_verdict(worker, request_id, &failure, "first_response"))
+                return Err(encode_failure_verdict(worker, request_id, &failure, "first_response"));
             }
-            first = stream.first_response() => Ok(first),
+            first = stream.first_response() => first,
         };
+        if matches!(first, FirstItem::Failure) {
+            if let Some(failure) = await_encode_failure_grace(watch).await {
+                return Err(encode_failure_verdict(
+                    worker,
+                    request_id,
+                    &failure,
+                    "first_response",
+                ));
+            }
+        }
+        return Ok(first);
     };
     let partner_worker = partner.as_ref().map(|(partner, _)| *partner);
     let mut decode = partner
         .map(|(_, decode)| decode)
         .filter(|decode| !decode.holds_item_ahead());
     let mut deadline = bound.deadline;
+    let mut voided = Duration::ZERO;
     loop {
         tokio::select! {
             biased;
@@ -3526,9 +3754,25 @@ pub(crate) async fn first_prefill_response_within(
             }
             first = stream.first_response_within(deadline) => {
                 if let Ok(first) = first {
+                    if matches!(first, FirstItem::Failure) {
+                        if let Some(watch) = encode.as_mut() {
+                            if let Some(failure) = await_encode_failure_grace(watch).await {
+                                return Err(encode_failure_verdict(
+                                    worker,
+                                    request_id,
+                                    &failure,
+                                    "first_response",
+                                ));
+                            }
+                        }
+                    }
                     return Ok(first);
                 }
             }
+        }
+        if let Some(later) = void_round(deadline, bound.bound, &mut voided, worker, request_id) {
+            deadline = later;
+            continue;
         }
         let more = judge_prefill_side(
             worker,
@@ -3570,7 +3814,43 @@ pub(crate) mod tests {
     };
 
     /// A boxed encode send, as the supervisor's tests build them.
-    type EncodeSend = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+    type EncodeSend = Pin<Box<dyn Future<Output = Result<(), EncodeDispatchFailure>> + Send>>;
+
+    /// The void rounds of one wait add up to one bound at most: late polls
+    /// are void until the wait has spent it, and the late poll after that is
+    /// judged, as a poll on time is.
+    #[test]
+    fn the_void_rounds_of_one_wait_add_up_to_one_bound() {
+        let bound = Duration::from_secs(1);
+        let late = Duration::from_millis(400);
+        let polled_late = || {
+            Instant::now()
+                .checked_sub(late)
+                .expect("an instant 400 ms back")
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prefill:30000")
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(ConnectionMode::Grpc)
+                .build(),
+        );
+        let mut voided = Duration::ZERO;
+        let mut rounds = 0;
+        while let Some(later) = void_round(polled_late(), bound, &mut voided, &worker, "request") {
+            assert!(later > Instant::now(), "a void round waits on");
+            rounds += 1;
+            assert!(rounds <= 3, "one bound of void rounds, then a verdict");
+        }
+        assert_eq!(voided, bound, "the void rounds add up to the bound");
+        assert!(rounds >= 2, "400 ms of lateness a round: {rounds} rounds");
+
+        let mut unspent = Duration::ZERO;
+        assert_eq!(
+            void_round(Instant::now(), bound, &mut unspent, &worker, "request"),
+            None
+        );
+        assert_eq!(unspent, Duration::ZERO, "a poll on time is judged");
+    }
 
     /// A decode side retired because its prefill fell silent is not charged
     /// for failing late: the handoff it waited for never came, and the
@@ -4463,18 +4743,21 @@ pub(crate) mod tests {
 
     /// A watch on an encode dispatch, with the sender its failure is
     /// published on.
-    fn encode_watch() -> (EncodeWatch, watch::Sender<Option<String>>) {
+    fn encode_watch() -> (EncodeWatch, watch::Sender<Option<EncodeDispatchFailure>>) {
         let (failed_tx, failed_rx) = watch::channel(None);
         (failed_rx, failed_tx)
     }
 
     /// The encode dispatch failing `after` a while: its failure published on
     /// `failed_tx` (joined with the wait under test; nothing is spawned).
-    async fn encode_fails_after(after: Duration, failed_tx: watch::Sender<Option<String>>) {
+    async fn encode_fails_after(
+        after: Duration,
+        failed_tx: watch::Sender<Option<EncodeDispatchFailure>>,
+    ) {
         tokio::time::sleep(after).await;
-        let _ = failed_tx.send(Some(
+        let _ = failed_tx.send(Some(EncodeDispatchFailure::Transport(
             "connect to encode worker grpc://encode:30002 failed: connection refused".to_string(),
-        ));
+        )));
     }
 
     /// The request's encode dispatch fails while both sides still dispatch,
@@ -4623,10 +4906,10 @@ pub(crate) mod tests {
         let (failed_tx, mut failed_rx) = watch::channel(None);
         let outcomes: FuturesUnordered<EncodeSend> = FuturesUnordered::new();
         outcomes.push(Box::pin(async {
-            Err(
+            Err(EncodeDispatchFailure::Transport(
                 "connect to encode worker grpc://encode:30002 failed: connection refused"
                     .to_string(),
-            )
+            ))
         }));
         outcomes.push(Box::pin(std::future::pending()));
         let (first, ()) = tokio::join!(
@@ -4643,7 +4926,7 @@ pub(crate) mod tests {
             },
         );
         let first = first.expect("published before the pending sibling ends");
-        assert!(first.contains("connection refused"), "{first}");
+        assert!(first.to_string().contains("connection refused"), "{first}");
     }
 
     /// An encode dispatch that was taken (the supervisor goes without a
@@ -4705,7 +4988,9 @@ pub(crate) mod tests {
             "in flight before the failure"
         );
         supervisor
-            .send(Some("encode worker refused".to_string()))
+            .send(Some(EncodeDispatchFailure::Transport(
+                "encode worker refused".to_string(),
+            )))
             .expect("the dispatch holds the watch");
         tokio::time::advance(Duration::from_secs(30)).await;
         assert!(
@@ -5016,7 +5301,314 @@ pub(crate) mod tests {
             elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(1),
             "the replay's wait ends at the first attempt's encode failure: {elapsed:?}"
         );
-        assert!(failure.contains("connection refused"), "{failure}");
+        assert!(
+            failure.to_string().contains("connection refused"),
+            "{failure}"
+        );
+    }
+
+    /// Build a typed client media fault status from an encoder worker.
+    fn encoder_media_fault(
+        fault: smg_grpc_client::WorkerMediaFault,
+        code: &'static str,
+        message: &str,
+    ) -> EncodeDispatchFailure {
+        let base = match fault {
+            smg_grpc_client::WorkerMediaFault::Client => tonic::Status::invalid_argument(message),
+            smg_grpc_client::WorkerMediaFault::Transient => tonic::Status::unavailable(message),
+        };
+        let status = smg_grpc_client::stamp_media_code(fault.stamp(base), code);
+        EncodeDispatchFailure::Status(Box::new(status))
+    }
+
+    /// Typed client/media gRPC statuses returned by a managed encoder worker are
+    /// surfaced with their own HTTP status and error code (non-retryable, uncharged
+    /// to P/D), while genuine encoder internal/unavailable/transport failures stay
+    /// 502 `encode_dispatch_failed`.
+    #[tokio::test]
+    async fn encoder_client_media_verdicts_preserve_status_while_infra_stays_502() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+
+        // 1. Client media fault -> 400 with the media error code.
+        let client_fault = encoder_media_fault(
+            smg_grpc_client::WorkerMediaFault::Client,
+            "invalid_multimodal_request",
+            "Video preprocessing failed: expected aspect ratio < 200:1",
+        );
+        let verdict = encode_failure_verdict(&prefill, "req-client", &client_fault, "dispatch");
+        assert!(is_encode_dispatch_failure(&verdict), "{verdict:?}");
+        let resp = pd_side_error(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            &verdict,
+            &workers,
+        );
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|v| v.to_str().ok()),
+            Some("invalid_multimodal_request")
+        );
+        assert!(!is_retryable_response(&resp));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("expected aspect ratio < 200:1"),
+            "{body:?}"
+        );
+
+        // 2. Transient media origin fault -> 502 with `media_fetch_failed` and
+        // clean remote-host message (never `encode_dispatch_failed` or internal URL).
+        let transient_fault = encoder_media_fault(
+            smg_grpc_client::WorkerMediaFault::Transient,
+            "media_fetch_failed",
+            "dns lookup failed for https://origin.invalid/a.png",
+        );
+        let verdict =
+            encode_failure_verdict(&prefill, "req-transient", &transient_fault, "dispatch");
+        assert!(is_encode_dispatch_failure(&verdict), "{verdict:?}");
+        let resp = pd_side_error(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            &verdict,
+            &workers,
+        );
+        assert_eq!(resp.status(), http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            resp.headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|v| v.to_str().ok()),
+            Some("media_fetch_failed")
+        );
+        assert!(!is_retryable_response(&resp));
+
+        // 3. Plain INVALID_ARGUMENT (e.g. item count/budget validation) -> 400.
+        let invalid = EncodeDispatchFailure::Status(Box::new(tonic::Status::invalid_argument(
+            "too many images: 20 > 10",
+        )));
+        let verdict = encode_failure_verdict(&prefill, "req-invalid", &invalid, "dispatch");
+        assert!(is_encode_dispatch_failure(&verdict), "{verdict:?}");
+        let resp = pd_side_error(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            &verdict,
+            &workers,
+        );
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|v| v.to_str().ok()),
+            Some("invalid_request")
+        );
+        assert!(!is_retryable_response(&resp));
+
+        // 4. Genuine encoder server/infra error -> 502 `encode_dispatch_failed`.
+        for infra in [
+            EncodeDispatchFailure::Status(Box::new(tonic::Status::internal("cuda oom"))),
+            EncodeDispatchFailure::Status(Box::new(tonic::Status::unavailable("shutting down"))),
+            EncodeDispatchFailure::Transport("connection refused".into()),
+        ] {
+            let verdict = encode_failure_verdict(&prefill, "req-infra", &infra, "dispatch");
+            assert!(is_encode_dispatch_failure(&verdict), "{verdict:?}");
+            let resp = pd_side_error(
+                PdSide::Prefill,
+                metrics_labels::CONNECTION_GRPC,
+                &verdict,
+                &workers,
+            );
+            assert_eq!(resp.status(), http::StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                resp.headers()
+                    .get(error::HEADER_X_SMG_ERROR_CODE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("encode_dispatch_failed")
+            );
+            assert!(!is_retryable_response(&resp));
+        }
+    }
+
+    /// When Prefill fails first with a cascading abort (e.g. 500 from encoder
+    /// `notify_forget`), the grace window lets the encoder's in-flight typed
+    /// client/media error win deterministically instead of surfacing a 500.
+    #[tokio::test(start_paused = true)]
+    async fn prefill_cascading_abort_waits_briefly_for_typed_encode_failure() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let (watch, failed_tx) = encode_watch();
+        let prefill_abort: SideDispatch = Box::pin(async {
+            Err(tonic::Status::internal(
+                "Failed to register receive URL with encoder: 404",
+            ))
+        });
+        let (outcome, ()) = tokio::join!(
+            dispatch_pd_sides(
+                prefill_abort,
+                never_answers(),
+                None,
+                Some(encode_race(&prefill, watch)),
+            ),
+            async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let _ = failed_tx.send(Some(encoder_media_fault(
+                    smg_grpc_client::WorkerMediaFault::Client,
+                    "invalid_multimodal_request",
+                    "image decode error: invalid PNG",
+                )));
+            }
+        );
+        let PdDispatchOutcome::FailedFirst { side, error, .. } = outcome else {
+            panic!("expected FailedFirst with encoder verdict");
+        };
+        assert_eq!(side, PdSide::Prefill);
+        assert!(is_encode_dispatch_failure(&error), "{error:?}");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let resp = pd_side_error(
+            PdSide::Prefill,
+            metrics_labels::CONNECTION_GRPC,
+            &error,
+            &workers,
+        );
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get(error::HEADER_X_SMG_ERROR_CODE)
+                .and_then(|v| v.to_str().ok()),
+            Some("invalid_multimodal_request")
+        );
+    }
+
+    /// When Decode fails locally with `P layout export failed` (either before or
+    /// after Prefill opened stream headers), the grace window lets the encoder's
+    /// typed media fault win so neither Decode nor Prefill surfaces a spurious 502/500.
+    #[tokio::test(start_paused = true)]
+    async fn decode_layout_export_cancel_waits_for_typed_encode_failure() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+
+        for prefill_opened_stream in [false, true] {
+            let (watch, failed_tx) = encode_watch();
+            let prefill_call: SideDispatch = if prefill_opened_stream {
+                Box::pin(async { Ok(ProtoStream::Fanout(FanoutStream::new(Vec::new()))) })
+            } else {
+                never_answers()
+            };
+            let decode_cancel: SideDispatch = Box::pin(async move {
+                if prefill_opened_stream {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(tonic::Status::cancelled("P layout export failed"))
+            });
+            let (outcome, ()) = tokio::join!(
+                dispatch_pd_sides(
+                    prefill_call,
+                    decode_cancel,
+                    None,
+                    Some(encode_race(&prefill, watch)),
+                ),
+                async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = failed_tx.send(Some(encoder_media_fault(
+                        smg_grpc_client::WorkerMediaFault::Client,
+                        "media_too_large",
+                        "video exceeds size cap",
+                    )));
+                }
+            );
+            let PdDispatchOutcome::FailedFirst { side, error, .. } = outcome else {
+                panic!(
+                    "expected FailedFirst with encoder verdict (opened={prefill_opened_stream})"
+                );
+            };
+            assert_eq!(side, PdSide::Prefill);
+            assert!(is_encode_dispatch_failure(&error), "{error:?}");
+            let resp = pd_side_error(
+                PdSide::Prefill,
+                metrics_labels::CONNECTION_GRPC,
+                &error,
+                &workers,
+            );
+            assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST);
+            assert_eq!(
+                resp.headers()
+                    .get(error::HEADER_X_SMG_ERROR_CODE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("media_too_large")
+            );
+        }
+    }
+
+    /// When Prefill fails on its own after the encoder supervisor already
+    /// finished cleanly, the grace helper returns immediately without waiting
+    /// out `ENCODE_FAILURE_GRACE`.
+    #[tokio::test(start_paused = true)]
+    async fn prefill_failure_after_clean_encode_returns_without_grace_delay() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        let (watch, failed_tx) = encode_watch();
+        drop(failed_tx); // supervisor completed with Ok
+        let started = tokio::time::Instant::now();
+        let prefill_err: SideDispatch = Box::pin(async { Err(tonic::Status::internal("boom")) });
+        let outcome = dispatch_pd_sides(
+            prefill_err,
+            never_answers(),
+            None,
+            Some(encode_race(&prefill, watch)),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_millis(10));
+        let PdDispatchOutcome::FailedFirst { side, error, .. } = outcome else {
+            panic!("expected prefill error");
+        };
+        assert_eq!(side, PdSide::Prefill);
+        assert!(!is_encode_dispatch_failure(&error));
+        assert_eq!(error.code(), tonic::Code::Internal);
+    }
+
+    /// When Prefill's first stream item is `FirstItem::Failure` while the
+    /// encoder's typed client/media fault is arriving, `first_prefill_response_within`
+    /// surfaces the encoder's verdict (with or without a silence bound) rather than
+    /// leaving Prefill's cascading 500.
+    #[tokio::test]
+    async fn first_prefill_failure_waits_for_typed_encode_failure() {
+        let workers = tokenspeed_pair();
+        let prefill = Arc::clone(workers.prefill_worker().expect("a pair"));
+        for bound in [Some(three_second_bound()), None] {
+            let (watch, failed_tx) = encode_watch();
+            let (stream, _server) = scripted_stream(Vec::new(), "13").await;
+            let mut stream = stream.tracked_prefill_side_booked(
+                Arc::clone(&prefill),
+                PrefillTicket::book(&prefill, 256),
+            );
+            let (result, ()) = tokio::join!(
+                first_prefill_response_within(
+                    &mut stream,
+                    PrefillWait {
+                        bound,
+                        encode: Some(watch),
+                    },
+                    Some(&prefill),
+                    None,
+                    metrics_labels::CONNECTION_GRPC,
+                    "chatcmpl-first-failure-race",
+                    256,
+                ),
+                async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let _ = failed_tx.send(Some(encoder_media_fault(
+                        smg_grpc_client::WorkerMediaFault::Client,
+                        "invalid_multimodal_request",
+                        "corrupt image payload",
+                    )));
+                }
+            );
+            let status = result.expect_err("expected encoder verdict");
+            assert!(is_encode_dispatch_failure(&status), "{status:?}");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        }
     }
 
     /// A text-only EPD request has no encode dispatch to watch, on its first
@@ -6218,6 +6810,7 @@ pub(crate) mod tests {
                 None,
                 inputs,
                 Stated::nothing,
+                None,
             );
             let pair = pair.expect("the pair is placed");
             WorkerSelection::Disaggregated {
@@ -6390,8 +6983,8 @@ pub(crate) mod tests {
     #[test]
     /// Preserve vLLM reference requests when constructing the pixel-free decode request.
     fn clone_without_mm_pixels_keeps_vllm_media_refs() {
-        // The clone keeps the references; on the sequential path they are
-        // replaced by the prefill side's identity before decode is sent.
+        // The clone keeps the references: an identity-only decode side falls
+        // back to them when the prefill side returns no identity.
         let refs = vllm::MediaRefs {
             items: vec![vllm::MediaRef {
                 modality: smg_grpc_client::common_proto::Modality::Image as i32,
@@ -6413,6 +7006,62 @@ pub(crate) mod tests {
         };
         assert_eq!(decode.media_refs, Some(refs));
         assert!(decode.mm_inputs.is_none());
+    }
+
+    /// The clone for a side whose references another side's answer replaces
+    /// leaves them, and the pixels, on the original: the clone has neither,
+    /// and keeps the rest of the request (its prompt ids and the batch's
+    /// identity among it).
+    #[test]
+    fn clone_without_mm_pixels_or_media_refs_leaves_both_on_the_original() {
+        let mut request = media_refs_request("pd-refs-out", 1);
+        // A hashed batch, so the clone keeps its identity and the check of
+        // the pixels reads that batch rather than its absence.
+        if let ProtoGenerateRequest::Vllm(req) = &mut request {
+            req.mm_inputs = Some(vllm::MultimodalInputs {
+                pixel_values: Some(vllm::TensorData {
+                    shape: vec![1, 3],
+                    dtype: "float32".to_string(),
+                    payload: Some(vllm::tensor_data::Payload::Inline(vec![0; 12].into())),
+                }),
+                mm_hashes: vec!["h1".to_string()],
+                mm_placeholders: vec![vllm::PlaceholderRange {
+                    offset: 2,
+                    length: 1,
+                }],
+                ..Default::default()
+            });
+        }
+        let clone = request.clone_without_mm_pixels_or_media_refs();
+        let ProtoGenerateRequest::Vllm(original) = request else {
+            panic!("expected vLLM request");
+        };
+        let ProtoGenerateRequest::Vllm(side) = clone else {
+            panic!("expected vLLM clone");
+        };
+        assert_eq!(
+            original.media_refs.map(|refs| refs.items.len()),
+            Some(1),
+            "the original keeps its references"
+        );
+        assert!(
+            original
+                .mm_inputs
+                .is_some_and(|mm| mm.pixel_values.is_some()),
+            "and its pixels"
+        );
+        assert!(side.media_refs.is_none(), "the clone carries no references");
+        let side_mm = side
+            .mm_inputs
+            .as_ref()
+            .expect("the clone keeps the batch's identity");
+        assert!(side_mm.pixel_values.is_none(), "but not its pixels");
+        assert_eq!(side_mm.mm_hashes, vec!["h1".to_string()]);
+        let Some(vllm::generate_request::Input::Tokenized(tokenized)) = &side.input else {
+            panic!("the clone stays tokenized");
+        };
+        assert_eq!(tokenized.input_ids, vec![7, 8, 9]);
+        assert_eq!(side.request_id, "pd-refs-out");
     }
 
     /// Build a reference request for the PD clone and routing regression tests.

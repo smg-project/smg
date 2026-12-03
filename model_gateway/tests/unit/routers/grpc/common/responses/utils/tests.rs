@@ -791,26 +791,6 @@ fn a_call_whose_arguments_are_no_json_value_is_incomplete_whatever_the_finish() 
 }
 
 #[test]
-fn the_safety_net_allows_the_limits_generations_and_the_answer_on_the_last_result() {
-    assert!(!iteration_exceeds_safety_limit(
-        DEFAULT_MAX_ITERATIONS,
-        false
-    ));
-    assert!(!iteration_exceeds_safety_limit(
-        DEFAULT_MAX_ITERATIONS + 1,
-        false
-    ));
-    assert!(iteration_exceeds_safety_limit(
-        DEFAULT_MAX_ITERATIONS + 2,
-        false
-    ));
-    assert!(!iteration_exceeds_safety_limit(
-        DEFAULT_MAX_ITERATIONS + 2,
-        true
-    ));
-}
-
-#[test]
 fn a_responses_usage_is_the_sum_of_its_model_calls() {
     let counts = |usage: &ResponseUsage| {
         (
@@ -889,4 +869,57 @@ fn custom_tool_input_extracts_input_or_preserves_raw_arguments() {
     );
     assert_eq!(custom_tool_input("*** Begin Patch"), "*** Begin Patch");
     assert_eq!(custom_tool_input(""), "");
+}
+
+/// The ask for one name answers as the set of custom names does: a top-level
+/// custom tool by its own name, a custom member by its namespaced name, and
+/// no other name.
+#[test]
+fn one_custom_tool_name_is_asked_as_the_set_of_names_answers() {
+    let request: ResponsesRequest = serde_json::from_value(json!({
+        "model": "test-model",
+        "input": "run it",
+        "tools": [
+            {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}},
+            {"type": "custom", "name": "emit"},
+            {"type": "custom", "name": "shell.literal"},
+            {"type": "namespace", "name": "shell", "description": "Shell tools", "tools": [
+                {"type": "custom", "name": "run"},
+                {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+            ]},
+            {"type": "namespace", "name": "shell.deep", "description": "Dotted name", "tools": [
+                {"type": "custom", "name": "run"}
+            ]}
+        ]
+    }))
+    .unwrap();
+    let tools = request.tools.as_deref();
+    let names = custom_tool_names(tools);
+    assert_eq!(names.len(), 4, "{names:?}");
+
+    for name in [
+        "emit",
+        "shell.literal",
+        "shell.run",
+        "shell.deep.run",
+        "shell.lookup",
+        "shell.deep.lookup",
+        "lookup",
+        "run",
+        "shell",
+        "shell.",
+        "shell.deep",
+        ".run",
+        "shellrun",
+        "shell.run.",
+        "emit.run",
+        "",
+    ] {
+        assert_eq!(
+            is_custom_tool_name(tools, name),
+            names.contains(name),
+            "{name:?}"
+        );
+    }
+    assert!(!is_custom_tool_name(None, "emit"));
 }

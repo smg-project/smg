@@ -67,11 +67,13 @@ impl Replica {
             .objects
             .upsert(&self.store, record, Registrant::Control);
         let id = written.expect("the store takes the record").id();
-        let revision = self.store.row(id).expect("the record").revision;
+        let revision = self.objects.read_row(id).expect("the record").revision;
         self.objects.connect_row(&self.store, id, revision);
-        let status = self.store.row(id).map(|record| record.status);
+        let status = self
+            .objects
+            .told_row(&self.store, id)
+            .map(|record| record.status);
         assert_eq!(status, Some(WorkerStatus::Ready), "the worker is ready");
-        self.store.publish_now();
     }
 
     /// Waits for `holds`, which `what` names.

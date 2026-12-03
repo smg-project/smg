@@ -202,6 +202,17 @@ pub fn is_canonical_serving_tenant_key(key: &str) -> bool {
     false
 }
 
+/// Whether `key` is of the form a request resolves to by the tenant header
+/// alone (`header:<id>`). The serving path builds that form only where
+/// `tenant_resolution.trust_tenant_header` is set, so a start check that
+/// reads keys an operator wrote refuses one of this form while the header
+/// is not trusted: the rate limit's file and a policy spec's
+/// `match.tenant` ask this one test.
+#[must_use]
+pub fn is_header_tenant_key(key: &str) -> bool {
+    key.starts_with("header:")
+}
+
 #[inline]
 #[must_use]
 pub fn authenticated_tenant_key_from_sha256(hash: [u8; 32]) -> TenantKey {

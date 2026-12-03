@@ -3,9 +3,12 @@
 //! a model alone answers, and what a document that states no such field
 //! keeps.
 
-use super::super::{Engine, InTheWay, NotAlone, Place};
+use super::{
+    super::{Engine, InTheWay, NotAlone, Place},
+    HoldersNamed,
+};
 use crate::{
-    document::spec::{PolicySpec, SpecError},
+    document::spec::{PolicySpec, ProfileSpec, SpecError},
     engine::{
         decision::{Decision, ShedReason, BINDING},
         view::{
@@ -16,6 +19,8 @@ use crate::{
     },
     stages::registry::StageRegistry,
 };
+
+mod pairs;
 
 /// A document of the three profiles `first`, `second` and `third`, in
 /// that order of their names, under `bindings`. `first` reads load
@@ -240,6 +245,51 @@ fn a_binding_takes_the_requests_whose_priority_lies_in_its_bounds() {
         assert_eq!(profile_of(&engine, &facts), profile, "{priority}");
     }
     assert_eq!(profile_of(&engine, &RequestFacts::default()), None);
+}
+
+/// A host reads a request's caller only where a binding asks it: the
+/// engine says whether one matches by a tenant and whether one matches by
+/// a priority band, each apart, on any binding of the document. A document
+/// that states neither field says no twice, one that matches by a prompt
+/// size among them. A canary that names its requests by their tenants
+/// reads the tenant as a match by it does, and a canary by a share reads
+/// neither.
+#[test]
+fn the_engine_says_which_facts_of_a_caller_a_binding_asks() {
+    for (bindings, asks) in [
+        (
+            r#"{"match":{"model":"*"},"profile":"first"}"#,
+            (false, false),
+        ),
+        (BY_SIZE, (false, false)),
+        (
+            r#"{"match":{"model":"*"},"profile":"first",
+                "canary":{"profile":"third","tenants":["acme"]}}"#,
+            (true, false),
+        ),
+        (
+            r#"{"match":{"model":"*"},"profile":"first",
+                "canary":{"profile":"third","percent":5}}"#,
+            (false, false),
+        ),
+        (
+            r#"{"match":{"tenant":"acme"},"profile":"first"}"#,
+            (true, false),
+        ),
+        (
+            r#"{"match":{"priority":{"min":1}},"profile":"first"}"#,
+            (false, true),
+        ),
+        (
+            r#"{"match":{"model":"chat-*","priority":{"min":1}},"profile":"first"},
+               {"match":{"model":"*","tenant":"acme"},"profile":"second"},
+               {"match":{"model":"*"},"profile":"third"}"#,
+            (true, true),
+        ),
+    ] {
+        let engine = engine_stating(bindings);
+        assert_eq!(engine.asks_of_callers(), asks, "{bindings}");
+    }
 }
 
 /// The headers `x-other` and `x-tier`, in that order, in the view of a
@@ -516,11 +566,17 @@ fn a_document_that_states_no_request_field_keeps_its_lookup() {
 
 /// What this build lacks beside a binding that matches by a fact of the
 /// request is refused by its own path, on whichever binding states it: a
-/// plan of several sides, a routing key, a sessions rule, a shadow and a
-/// canary, and a profile that reads who holds a prompt or a hash ring.
-/// Each of the four request fields is such a match, a tenant and a band
-/// under a host that states them. A document that states no request field
-/// takes each of them as before.
+/// routing key and a shadow, and a profile that reads a hash ring. Each of
+/// the four request fields is such a match, a tenant and a band under a
+/// host that states them. A document that states no request field takes
+/// each of them as before. A canary is taken beside such a match. One of
+/// one profile under a pair's plan is still refused by the canary's own
+/// word. A pair's that names its sides is refused by its own path too: by
+/// the canary's own word where the catalog does not take it, and as a
+/// pair's canary beside such a match where it does. A sessions rule is
+/// taken beside such a match over a catalog that says its host keys a
+/// request by the request's own binding, and refused by its path over any
+/// other. A plan of several sides has its own cases ([`pairs`]).
 #[test]
 fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first"}"#;
@@ -531,11 +587,6 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
     let beside = |binding: &str| refused(&format!("{sized},{binding}"));
     for (binding, path, what) in [
         (
-            r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"}}"#,
-            "bindings[1].plan",
-            "a plan of several sides in a document that matches by a fact of the request",
-        ),
-        (
             r#"{"profile":"second","routing_key":{"sources":[{"header":"x-routing-key"}]}}"#,
             "bindings[1].routing_key",
             "a routing key in a document that matches by a fact of the request",
@@ -545,17 +596,34 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
             "bindings[1].shadow",
             "a shadow in a document that matches by a fact of the request",
         ),
-        (
-            r#"{"profile":"second","canary":{"profile":"third","percent":5}}"#,
-            "bindings[1].canary",
-            "a canary in a document that matches by a fact of the request",
-        ),
     ] {
         assert_eq!(beside(binding), (path.to_owned(), what), "{binding}");
         assert!(document(binding).validate().is_ok(), "{binding}");
     }
-    // A canary under a pair's plan beside the size is refused by the
-    // canary's own word, the first one noted of its binding.
+    // A canary is taken beside a request match, on a binding that asks
+    // nothing and on the one that asks: the engine asks it of a request
+    // where the decision finds the request's binding.
+    let taken = |bindings: &str| document(bindings).validate().map(|_| ());
+    let canary = r#"{"profile":"second","canary":{"profile":"third","percent":5}}"#;
+    assert_eq!(taken(&format!("{sized},{canary}")), Ok(()));
+    let asking = concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
+        r#""canary":{"profile":"third","percent":5}},{"profile":"second"}"#
+    );
+    assert_eq!(taken(asking), Ok(()));
+    // A list keeps the second word of such a model, on whichever of its
+    // bindings the canary stands: each request of it asks the canary of
+    // its own binding.
+    #[cfg(feature = "in-process")]
+    for bindings in [format!("{sized},{canary}"), asking.to_owned()] {
+        let engine = document(&bindings).validate();
+        let engine = engine.expect("the document validates");
+        let at = engine.binding_position("m", Phase::Single);
+        let word = engine.list_word_at(at, "m", Phase::Single);
+        assert_eq!(word, Some(Engine::SECOND_BY_REQUEST), "{bindings}");
+    }
+    // A canary of one profile under a pair's plan beside the size is
+    // refused by the canary's own word, the first one noted of its binding.
     let paired = concat!(
         r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
         r#""canary":{"profile":"third","percent":5}}"#
@@ -564,7 +632,33 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         beside(paired),
         (
             "bindings[1].canary".to_owned(),
-            "a canary under a pair plan"
+            "a canary of one profile under a pair plan"
+        )
+    );
+    // A pair's canary that names its sides is taken under `pd-pair` over a
+    // catalog that says a later decode's word. Beside the size it is
+    // refused by its own path: there as a pair's canary beside a request
+    // match, and by its own word elsewhere.
+    let sided = concat!(
+        r#"{"plan":"pd-pair","profiles":{"prefill":"second","decode":"second"},"#,
+        r#""canary":{"profiles":{"decode":"third"},"percent":5}}"#
+    );
+    let says = StageRegistry::builtin().following_first_decisions();
+    assert!(document(sided).validate_in(&says, &[]).is_ok());
+    let over = document(&format!("{sized},{sided}")).validate_in(&says, &[]);
+    let beside_a_match = SpecError::NotInBuild {
+        path: "bindings[1].canary".to_owned(),
+        what: concat!(
+            "a canary on a binding of the pd-pair plan in a document that matches by a fact of ",
+            "the request"
+        ),
+    };
+    assert_eq!(over.err(), Some(beside_a_match));
+    assert_eq!(
+        beside(sided),
+        (
+            "bindings[1].canary".to_owned(),
+            "a canary under the pd-pair plan"
         )
     );
     // By whichever of the four fields the document matches.
@@ -592,15 +686,45 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         document.view.headers = vec!["x-session-id".to_owned()];
         document
     };
+    // A sessions rule beside a request match, on a binding that asks
+    // nothing and on the one that asks. A host that does not say it keys
+    // a request by the request's own binding may key it by its model
+    // alone, and would pin no request of a model whose first binding
+    // asks. So the stock catalog refuses the rule, by the path of the
+    // binding that states it, and a catalog that says the word takes it.
+    // The stock catalog takes the rule in a document that states no
+    // request field.
     let sessions = r#"{"profile":"second","sessions":{"sticky_header":"x-session-id"}}"#;
+    let asking = concat!(
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"first","#,
+        r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"second"}"#
+    );
+    let by_binding = StageRegistry::builtin().keying_by_binding();
+    for (bindings, path) in [
+        (format!("{sized},{sessions}"), "bindings[1].sessions"),
+        (asking.to_owned(), "bindings[0].sessions"),
+    ] {
+        let taken = ruled(&bindings).validate_in(&by_binding, &[]);
+        assert!(taken.is_ok(), "{bindings}");
+        assert_eq!(
+            ruled(&bindings).validate().err(),
+            Some(SpecError::NotInBuild {
+                path: path.to_owned(),
+                what: "a sessions rule in a document that matches by a fact of the request",
+            }),
+            "{bindings}"
+        );
+    }
+    let refused = ruled(asking).validate().err();
     assert_eq!(
-        ruled(&format!("{sized},{sessions}")).validate().err(),
-        Some(SpecError::NotInBuild {
-            path: "bindings[1].sessions".to_owned(),
-            what: "a sessions rule in a document that matches by a fact of the request",
-        })
+        refused.map(|refusal| refusal.to_string()).as_deref(),
+        Some(concat!(
+            "bindings[0].sessions: a sessions rule in a document that matches by a fact of ",
+            "the request is not in this build"
+        ))
     );
     assert!(ruled(sessions).validate().is_ok());
+    assert!(ruled(sessions).validate_in(&by_binding, &[]).is_ok());
 
     // A profile that reads a hash ring, bound or not.
     let mut ring = document(sized);
@@ -611,7 +735,481 @@ fn what_is_not_built_beside_a_request_match_is_refused_by_its_path() {
         ring.validate().err(),
         Some(SpecError::NotInBuild {
             path: "profiles.ring".to_owned(),
-            what: "a stage that reads who holds a prompt, or a hash ring, in a document that matches by a fact of the request",
+            what: "a hash ring in a document that matches by a fact of the request",
         })
     );
+}
+
+/// The profile of the `cache_aware` preset: its stages read who holds a
+/// prompt.
+fn aware() -> ProfileSpec {
+    let preset = PolicySpec::preset("cache_aware").expect("a built-in preset");
+    let mut profiles = preset.profiles.into_values();
+    profiles.next().expect("its profile")
+}
+
+/// A document that matches by a fact of the request holds its profiles
+/// that read who holds a prompt by model: a host keeps one table of a
+/// list's holders, read by one profile's words. Two bindings that one
+/// model's requests can take name two such profiles only where the two
+/// are named alike. Where they are not, the later binding is refused, by
+/// the field the document names its profile in. Bindings whose models
+/// share none hold a profile each, and so do two that a binding between
+/// them keeps every request from reaching both. A profile no binding
+/// names counts for no model. A document that states no request field is
+/// never asked. Two that are named alike are held to one test of a row
+/// under any cap and to one accounting time, and stand under the key's
+/// mark both or neither. The refusal stands ahead of what a model's pair
+/// bindings are held to.
+#[test]
+fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
+    const SECOND: &str = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
+    // `alike` is `held` less its last scorer, which reads no holder.
+    // `apart` holds a naming to another test of a row: one filter of
+    // `held`'s alone. `unruled` is `held` less its first scorer, the
+    // warm-up slice: the same filters, and no ruling of the warming rows.
+    let with = |bindings: &str| {
+        let mut document = document(bindings);
+        let mut alike = aware();
+        assert!(alike.score.pop().is_some());
+        let mut apart = aware();
+        assert!(apart.filter.len() > 1);
+        apart.filter.truncate(1);
+        let mut unruled = aware();
+        unruled.score.remove(0);
+        for (name, profile) in [
+            ("held", aware()),
+            ("alike", alike),
+            ("apart", apart),
+            ("unruled", unruled),
+        ] {
+            document.profiles.insert(name.to_owned(), profile);
+        }
+        document.validate().map(|_| ())
+    };
+    let refused = |at: usize, field: &str| {
+        Err(SpecError::NotInBuild {
+            path: format!("bindings[{at}].{field}"),
+            what: SECOND,
+        })
+    };
+    let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"held"}"#;
+    let then = |later: &str| with(&format!("{sized},{later}"));
+
+    // The three are in the document, and no binding names two of them.
+    assert_eq!(with(sized), Ok(()));
+    assert_eq!(then(r#"{"match":{"model":"m"},"profile":"first"}"#), Ok(()));
+    // One model's requests take both, and the two are named alike.
+    assert_eq!(then(r#"{"match":{"model":"m"},"profile":"alike"}"#), Ok(()));
+    // Not alike: the later binding, by the field that names its profile.
+    for (later, field) in [
+        (r#"{"match":{"model":"m"},"profile":"apart"}"#, "profile"),
+        (r#"{"match":{"model":"m"},"profile":"unruled"}"#, "profile"),
+        (
+            r#"{"match":{"model":"m"},"profiles":{"single":"apart"}}"#,
+            "profiles.single",
+        ),
+        (r#"{"match":{"model":"*"},"profile":"apart"}"#, "profile"),
+        (
+            r#"{"match":{"model":"m","prompt_tokens":{"min":9}},"profile":"apart"}"#,
+            "profile",
+        ),
+    ] {
+        assert_eq!(then(later), refused(1, field), "{later}");
+    }
+    // One profile under both bindings is one naming.
+    assert_eq!(then(r#"{"match":{"model":"m"},"profile":"held"}"#), Ok(()));
+    // A binding between the two that asks nothing takes each request of
+    // the models it names. Where it names every model of one of the two,
+    // no request reaches both, and the later one stands.
+    let of_m = r#"{"match":{"model":"m"},"profile":"apart"}"#;
+    let of_any = r#"{"match":{"model":"*"},"profile":"apart"}"#;
+    for (between, later) in [
+        (r#"{"match":{"model":"m"},"profile":"first"}"#, of_m),
+        (r#"{"match":{"model":"*"},"profile":"first"}"#, of_m),
+        (r#"{"match":{"model":"m"},"profile":"first"}"#, of_any),
+    ] {
+        let taken = then(&format!("{between},{later}"));
+        assert_eq!(taken, Ok(()), "{between},{later}");
+    }
+    // One that covers another phase, or names not every model of either,
+    // leaves requests that reach both: the later one is refused.
+    for between in [
+        r#"{"match":{"model":"m","phase":["encode"]},"profile":"first"}"#,
+        r#"{"match":{"model":"m-*"},"profile":"first"}"#,
+    ] {
+        let shared = then(&format!("{between},{of_any}"));
+        assert_eq!(shared, refused(2, "profile"), "{between}");
+    }
+    // The refusal stands ahead of what a model's pair bindings are held
+    // to: a document that states both faults is refused as not in this
+    // build, and one that states the pairs' alone as not alike.
+    let pairs = concat!(
+        r#"{"match":{"model":"p","prompt_tokens":{"min":9}},"plan":"pd-pair","#,
+        r#""profiles":{"prefill":"second","decode":"third"}},"#,
+        r#"{"match":{"model":"p"},"plan":"pd-pair","#,
+        r#""profiles":{"prefill":"second","decode":"first"}}"#
+    );
+    assert_eq!(then(&format!("{of_m},{pairs}")), refused(1, "profile"));
+    let alone = with(pairs);
+    assert!(
+        matches!(alone, Err(SpecError::NotAlikeInBuild { other: 0, .. })),
+        "{alone:?}"
+    );
+    // Models that share none: each keeps its own table.
+    for later in [
+        r#"{"match":{"model":"n"},"profile":"apart"}"#,
+        r#"{"match":{"model":"n-*"},"profile":"apart"}"#,
+    ] {
+        assert_eq!(then(later), Ok(()), "{later}");
+    }
+    // Phases that share none.
+    let phased =
+        r#"{"match":{"model":"m","phase":["single"],"prompt_tokens":{"min":1}},"profile":"held"}"#;
+    let encode = r#"{"match":{"model":"m","phase":["encode"]},"profile":"apart"}"#;
+    assert_eq!(with(&format!("{phased},{encode}")), Ok(()));
+    // The earlier binding asks nothing: no request of its model reaches
+    // the later one.
+    let unasked = concat!(
+        r#"{"match":{"model":"m"},"profile":"held"},"#,
+        r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"apart"}"#
+    );
+    assert_eq!(with(unasked), Ok(()));
+    // A document that states no request field holds as many as it writes.
+    let plain = concat!(
+        r#"{"match":{"model":"m","phase":["single"]},"profile":"held"},"#,
+        r#"{"match":{"model":"m"},"profile":"apart"}"#
+    );
+    assert_eq!(with(plain), Ok(()));
+
+    // Two profiles that take no sample are named every holder, and no cap
+    // fills. A host may hold a naming to its profile's test of a row
+    // under any cap, so the two are held to one test there too.
+    let whole = |filters: &str, scorers: &str| -> ProfileSpec {
+        let text = format!(r#"{{"filter":[{filters}],"score":[{scorers}],"pick":"best"}}"#);
+        serde_json::from_str(&text).expect("a profile")
+    };
+    let both = r#""healthy","not-tried""#;
+    let timed = |ms: u32| format!(r#"{{"prefix-affinity":{{"accounting_ttl_ms":{ms}}}}}"#);
+    let uncapped = |first: &str, later: &str| {
+        let sized = format!(
+            r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"profile":"{first}"}}"#
+        );
+        let later = format!(r#"{{"match":{{"model":"m"}},"profile":"{later}"}}"#);
+        let mut document = document(&format!("{sized},{later}"));
+        for (name, profile) in [
+            ("whole", whole(both, r#""prefix-affinity""#)),
+            (
+                "whole-too",
+                whole(both, r#""prefix-affinity","least-load""#),
+            ),
+            ("narrow", whole(r#""healthy""#, r#""prefix-affinity""#)),
+            ("timed", whole(both, &timed(200))),
+            (
+                "timed-too",
+                whole(both, &format!(r#"{},"least-load""#, timed(200))),
+            ),
+            ("timed-longer", whole(both, &timed(300))),
+        ] {
+            document.profiles.insert(name.to_owned(), profile);
+        }
+        document.validate()
+    };
+    let engine = uncapped("whole", "whole-too").expect("the document validates");
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    assert_eq!(
+        uncapped("whole", "narrow").map(|_| ()),
+        refused(1, "profile")
+    );
+    // The accounting time is a word of the naming: the validator hands
+    // each profile's own, as it tells the engine behind the build.
+    assert_eq!(uncapped("timed", "timed-too").map(|_| ()), Ok(()));
+    assert_eq!(
+        uncapped("timed", "timed-longer").map(|_| ()),
+        refused(1, "profile")
+    );
+
+    // Two profiles that draw a sample are named the sample's rows. What a
+    // stage weighs its rows by is no word of the naming: a weight, the
+    // match threshold, the spill gate, the slice's share, another scorer
+    // that answers row by row. What turns the naming is: the sample's
+    // size, a stage that weighs every holder, a gate that reads every
+    // row, the source of the holders and the ruling of the warming rows.
+    let drawn = |slice: &str, prefix: &str, gate: &str, last: &str, sample: u32| {
+        let score = format!(
+            r#"{{"warmup-slice":{{{slice}}}}},{{"prefix-affinity":{{{prefix}}}}},{{"kv-pressure":{{{gate}}}}},"{last}""#
+        );
+        let pick = format!(r#"{{"best":{{"sample":{sample}}}}}"#);
+        let text = format!(r#"{{"filter":[{both}],"score":[{score}],"pick":{pick}}}"#);
+        serde_json::from_str::<ProfileSpec>(&text).expect("a profile")
+    };
+    let sampled = |first: &str, later: &str| {
+        let sized = format!(
+            r#"{{"match":{{"model":"m","prompt_tokens":{{"min":1}}}},"profile":"{first}"}}"#
+        );
+        let later = format!(r#"{{"match":{{"model":"m"}},"profile":"{later}"}}"#);
+        let mut document = document(&format!("{sized},{later}"));
+        let slice = r#""weight":2.0,"share":0.5,"divert_every":4,"miss_share":0.2"#;
+        let prefix = concat!(
+            r#""weight":3.0,"threshold":0.5,"#,
+            r#""spill":{"abs":8,"rel":2.0,"prefix_margin_tokens":64}"#
+        );
+        for (name, profile) in [
+            ("drawn", drawn("", "", "", "least-load", 16)),
+            ("weighed", drawn(slice, prefix, "", "least-requests", 16)),
+            (
+                "tempered",
+                drawn("", r#""temperature":0.5"#, "", "least-load", 16),
+            ),
+            ("decayed", drawn("", r#""decay":0.5"#, "", "least-load", 16)),
+            ("narrower", drawn("", "", "", "least-load", 8)),
+            (
+                "indexed",
+                drawn("", r#""source":"index""#, "", "least-load", 16),
+            ),
+            ("younger", drawn(r#""secs":30"#, "", "", "least-load", 16)),
+            ("gated", drawn("", "", r#""spread":0.5"#, "least-load", 16)),
+            (
+                "timed-plain",
+                drawn("", r#""accounting_ttl_ms":200"#, "", "least-load", 16),
+            ),
+            (
+                "timed-tempered",
+                drawn(
+                    "",
+                    r#""accounting_ttl_ms":200,"temperature":0.5"#,
+                    "",
+                    "least-load",
+                    16,
+                ),
+            ),
+        ] {
+            document.profiles.insert(name.to_owned(), profile);
+        }
+        document.validate()
+    };
+    let engine = sampled("drawn", "weighed").expect("the document validates");
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), 16);
+    // Each of the two weighs every holder, one by a temperature and one
+    // by a decay: both are named every holder.
+    let engine = sampled("tempered", "decayed").expect("the document validates");
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    // So does each of two under one accounting time, whatever temperature
+    // either writes.
+    let engine = sampled("timed-plain", "timed-tempered").expect("the document validates");
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    for later in [
+        "tempered", "decayed", "narrower", "indexed", "younger", "gated",
+    ] {
+        let apart = sampled("drawn", later).map(|_| ());
+        assert_eq!(apart, refused(1, "profile"), "{later}");
+    }
+
+    // A rule of the document is a stage of its own, asked by a call: no
+    // two profiles that hold one are known to refuse the same rows. One
+    // such profile under both bindings is still one naming.
+    let ruled = |later: &str| {
+        let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"ruled"}"#;
+        let later = format!(r#"{{"match":{{"model":"m"}},"profile":"{later}"}}"#);
+        let mut document = document(&format!("{sized},{later}"));
+        let rule = r#"{"has-room":{"used":{"candidate.in_flight":1},"capacity":8}}"#;
+        let mut ruled = aware();
+        ruled
+            .filter
+            .push(serde_json::from_str(rule).expect("a rule"));
+        for name in ["ruled", "ruled-too"] {
+            document.profiles.insert(name.to_owned(), ruled.clone());
+        }
+        document.validate().map(|_| ())
+    };
+    assert_eq!(ruled("ruled"), Ok(()));
+    assert_eq!(ruled("ruled-too"), refused(1, "profile"));
+
+    // The key's mark is a part of the test, and no document reaches it
+    // beside a request field. The words are made here by hand, as the
+    // validator makes them: two profiles named alike stand with both
+    // under the mark or neither, and under one accounting time.
+    let built = {
+        let later = r#"{"match":{"model":"m"},"profile":"alike"}"#;
+        let mut document = document(&format!("{sized},{later}"));
+        let mut alike = aware();
+        assert!(alike.score.pop().is_some());
+        document.profiles.insert("held".to_owned(), aware());
+        document.profiles.insert("alike".to_owned(), alike);
+        document.validate().expect("the document validates")
+    };
+    let named = |name: &str, within: u32, keyed: bool| {
+        let mut profiles = built.profiles().iter();
+        let profile = profiles.find(|profile| profile.name == name);
+        HoldersNamed::of(profile.expect("a profile of the document"), within, keyed)
+    };
+    let held = |within: u32, keyed: bool| named("held", within, keyed);
+    assert!(held(0, false).alike(&named("alike", 0, false)));
+    assert!(
+        !held(0, true).alike(&named("alike", 0, false)),
+        "one marked"
+    );
+    assert!(held(0, true).alike(&named("alike", 0, true)), "both marked");
+    assert!(
+        !held(9, false).alike(&named("alike", 0, false)),
+        "one timed"
+    );
+}
+
+/// A canary's profile counts for no model in that walk: the engine takes
+/// a canary only where its profile reads the rows named for its own
+/// binding's profile. So a canary that reads who holds a prompt stands
+/// beside a second binding of its model whose profile reads them too,
+/// where the three are named alike, and the model's list is named by the
+/// first taker's words. A canary held to another test of a row is
+/// refused by the canary's own path.
+#[test]
+fn a_canary_that_reads_the_holders_stands_beside_a_second_binding_named_alike() {
+    let with = |canary: &str| {
+        let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"held""#;
+        let canary = format!(r#""canary":{{"profile":"{canary}","percent":5}}"#);
+        let rest = r#"{"match":{"model":"m"},"profile":"alike"}"#;
+        let mut document = document(&format!("{sized},{canary}}},{rest}"));
+        let mut alike = aware();
+        assert!(alike.score.pop().is_some());
+        let mut apart = aware();
+        apart.filter.truncate(1);
+        for (name, profile) in [
+            ("held", aware()),
+            ("alike", alike.clone()),
+            ("zz-alike", alike),
+            ("apart", apart),
+        ] {
+            document.profiles.insert(name.to_owned(), profile);
+        }
+        document.validate()
+    };
+    let engine = with("zz-alike").expect("the document validates");
+    let mut alone = document(r#"{"match":{"model":"*"},"profile":"held"}"#);
+    alone.profiles.insert("held".to_owned(), aware());
+    let alone = alone.validate().expect("the document validates");
+    let cap = alone.affinity_rows_cap("m", Phase::Single);
+    assert_ne!(cap, 0);
+    assert!(engine.binding("m", Phase::Single).is_none());
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), cap);
+    assert_eq!(
+        engine.warm_up_rule_for("m", Phase::Single),
+        alone.warm_up_rule_for("m", Phase::Single)
+    );
+    assert_eq!(
+        with("apart").err(),
+        Some(SpecError::NotInBuild {
+            path: "bindings[0].canary.profile".to_owned(),
+            what: "a canary profile that reads affinity rows of its own",
+        })
+    );
+}
+
+/// The holders' questions a host asks of a model alone answer by the one
+/// profile of the document that reads who holds a prompt, where a binding
+/// the model's requests can take names it: the host reads one table of a
+/// list's holders by that profile's cap and ruling. A request is named its
+/// holders where the profile that decides it reads them, and no other
+/// request of the model is. A model none of whose bindings names that
+/// profile has no holders' profile, and none of its requests is named any.
+#[test]
+fn the_holders_of_a_matched_model_are_asked_of_its_one_profile_that_reads_them() {
+    let bound = |bindings: &str| {
+        let mut document = document(bindings);
+        document.profiles.insert("held".to_owned(), aware());
+        document.validate().expect("the document validates")
+    };
+    let engine = bound(
+        r#"{"match":{"model":"chat-*","prompt_tokens":{"max":99}},"profile":"second"},
+           {"match":{"model":"chat-*","prompt_tokens":{"min":4096}},"profile":"held"},
+           {"match":{"model":"chat-*"},"profile":"second"},
+           {"match":{"model":"embed-*","prompt_tokens":{"min":1}},"profile":"second"},
+           {"match":{"model":"*"},"profile":"held"}"#,
+    );
+    // The same profile where one binding takes a model's every request.
+    let alone = bound(r#"{"match":{"model":"*"},"profile":"held"}"#);
+    let (cap, rule) = (
+        alone.affinity_rows_cap("m", Phase::Single),
+        alone.warm_up_rule_for("m", Phase::Single),
+    );
+    assert_ne!(cap, 0);
+
+    assert!(engine.binding("chat-1", Phase::Single).is_none());
+    assert_eq!(engine.affinity_rows_cap("chat-1", Phase::Single), cap);
+    assert_eq!(engine.warm_up_rule_for("chat-1", Phase::Single), rule);
+    assert!(engine.needs_for("chat-1", Phase::Single).affinity);
+    // A model whose requests fall to the last binding whatever they state.
+    assert_eq!(engine.affinity_rows_cap("other", Phase::Single), cap);
+    // No binding a request of this model can take names the profile: the
+    // one behind its last is never reached.
+    let embed = bound(
+        r#"{"match":{"model":"embed-*","prompt_tokens":{"min":1}},"profile":"second"},
+           {"match":{"model":"embed-*"},"profile":"third"},
+           {"match":{"model":"*"},"profile":"held"}"#,
+    );
+    assert_eq!(embed.affinity_rows_cap("embed-1", Phase::Single), 0);
+    assert_eq!(embed.warm_up_rule_for("embed-1", Phase::Single), None);
+    assert!(!embed.needs_for("embed-1", Phase::Single).affinity);
+    assert!(embed.needs_for_phase(Phase::Single).affinity);
+
+    let named = |engine: &Engine, model: &'static str, tokens: u32| {
+        engine.names_holders(&RequestFacts {
+            model,
+            prompt_tokens: tokens,
+            ..RequestFacts::default()
+        })
+    };
+    for (model, tokens, holders) in [
+        ("chat-1", 4096, true),
+        ("chat-1", 4095, false),
+        ("chat-1", 99, false),
+        ("chat-1", 0, false),
+        ("embed-1", 4096, false),
+        // The size zero falls past the binding that asks one token.
+        ("embed-1", 0, true),
+        ("other", 0, true),
+    ] {
+        assert_eq!(named(&engine, model, tokens), holders, "{model} {tokens}");
+    }
+    assert!(!named(&embed, "embed-1", 4096) && !named(&embed, "embed-1", 0));
+    assert!(named(&embed, "other", 0));
+
+    // A host asks the request's word of the lists of a model whose first
+    // binding asks a fact of the request, where a binding its requests
+    // can take names the holders' profile, and of no other list: a model
+    // one binding takes whole is named its holders by its list's table.
+    let by_request = |engine: &Engine, model| engine.names_by_request(model, Phase::Single);
+    assert!(by_request(&engine, "chat-1") && by_request(&engine, "embed-1"));
+    assert!(!by_request(&engine, "other") && !by_request(&embed, "embed-1"));
+    // A list keeps that word of such a model in its shadow word's place.
+    #[cfg(feature = "in-process")]
+    {
+        let word = |engine: &Engine, model| {
+            engine.list_word_at(
+                engine.binding_position(model, Phase::Single),
+                model,
+                Phase::Single,
+            )
+        };
+        assert_eq!(word(&engine, "chat-1"), Some(Engine::BY_REQUEST));
+        assert_eq!(word(&engine, "embed-1"), Some(Engine::BY_REQUEST));
+        assert_eq!(word(&engine, "other"), None);
+        assert_eq!(word(&embed, "embed-1"), None);
+    }
+
+    // Under a document that states no request field no list asks the
+    // request's word. It answers by the request's own profile all the
+    // same. A document no profile of which reads the holders names none.
+    let plain = bound(
+        r#"{"match":{"model":"chat-*"},"profile":"held"},
+           {"match":{"model":"*"},"profile":"third"}"#,
+    );
+    assert!(!by_request(&plain, "chat-1") && !by_request(&plain, "embed-1"));
+    assert!(named(&plain, "chat-1", 0) && !named(&plain, "embed-1", 0));
+    assert!(!named(&engine_of(BY_SIZE), "chat-1", 4096));
+    assert!(!named(
+        &bound(r#"{"match":{"model":"*"},"profile":"third"}"#),
+        "m",
+        0
+    ));
 }

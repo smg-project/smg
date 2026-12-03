@@ -856,6 +856,28 @@ mod tests {
         Params::from_config(&image_config(), false).unwrap()
     }
 
+    /// The resize filter follows the `resample` key: the checkpoint's 3,
+    /// and a config without the key, keep bicubic; another value takes its
+    /// own filter.
+    #[test]
+    fn the_resize_filter_follows_the_resample_key() {
+        let filter = |resample: Option<u64>| {
+            let mut config: serde_json::Value = serde_json::from_str(IMAGE_CONFIG).unwrap();
+            let fields = config.as_object_mut().unwrap();
+            match resample {
+                Some(value) => fields.insert("resample".to_string(), value.into()),
+                None => fields.remove("resample"),
+            };
+            let config = PreProcessorConfig::from_json(&config.to_string()).unwrap();
+            Pixels::from_config(&config).unwrap().filter
+        };
+
+        assert_eq!(filter(Some(3)), FilterType::CatmullRom);
+        assert_eq!(filter(None), FilterType::CatmullRom);
+        assert_eq!(filter(Some(2)), FilterType::Triangle);
+        assert_eq!(filter(Some(0)), FilterType::Nearest);
+    }
+
     fn solid(width: u32, height: u32, color: [u8; 3]) -> DynamicImage {
         DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb(color)))
     }

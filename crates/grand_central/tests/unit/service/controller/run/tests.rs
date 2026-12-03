@@ -88,6 +88,20 @@ fn the_discovery_flags_reach_the_configuration() {
         configured,
         config(&disaggregated).expect("another set of roles")
     );
+    // The gateway's three startup timing flags: each one stated makes
+    // another configuration, and a gateway's default stated makes the same.
+    for (flag, default) in [
+        ("--worker-startup-timeout-secs", "1800"),
+        ("--worker-startup-delay", "0"),
+        ("--worker-startup-check-interval", "30"),
+    ] {
+        let timed = [&args[..], &[flag, "7"]].concat();
+        let other = config(&timed).expect("a stated startup timing");
+        assert_ne!(configured, other, "{flag}");
+        let stock = [&args[..], &[flag, default]].concat();
+        let same = config(&stock).expect("the default, stated");
+        assert_eq!(configured, same, "{flag}");
+    }
     assert!(config(&[]).expect("the defaults").discovery.is_none());
     assert!(matches!(
         config(&["--discovery-provider", "file"]),
@@ -720,48 +734,31 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
 }
 
 /// The controller's file of leases keeps each side's own session
-/// verdict of a pair. So its own start takes a spec file that binds a
-/// sessions rule under the pair plan, as it takes the same file with
-/// no rule.
+/// verdict of a pair, and each side's own word of what its rule placed.
+/// So its own start takes a spec file that binds a sessions rule under
+/// the pair plan, one that keeps what it places from the profile among
+/// them, as it takes the same file with no rule.
 #[tokio::test]
 async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("policy.yaml");
     let pair = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n";
     let rule = "    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n";
+    let untold = format!("{rule}      rule_placed: untold\n");
     let start = |document: String| {
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
         let stages = StageRegistry::builtin();
         bind(config, stages, &[], SpecSource::File(path.clone()))
     };
-    for document in [pair.to_string(), format!("{pair}{rule}")] {
+    for document in [
+        pair.to_string(),
+        format!("{pair}{rule}"),
+        format!("{pair}{untold}"),
+    ] {
         let started = start(document).await;
         let controller = started.expect("a pair starts, under a rule and under none");
         assert_eq!(controller.store().snapshot().spec().generation(), 1);
-    }
-}
-
-/// The controller tells a lease's words off its file, which keeps no
-/// word of a pair's side. So its own start refuses a spec file whose
-/// sessions rule keeps what it places from the profile, under the pair
-/// plan, by that field's name: a refusal the stages that need the
-/// lifecycle's calls no longer share.
-#[tokio::test]
-async fn a_spec_file_whose_rule_keeps_a_pairs_side_from_its_profile_refuses_the_start() {
-    let dir = tempfile::tempdir().expect("a directory");
-    let path = dir.path().join("policy.yaml");
-    let document = "apiVersion: smg.policy/v1\nview:\n  headers: [x-session-id]\nprofiles:\n  q:\n    pick: random\nbindings:\n  - plan: pd-pair\n    profiles:\n      prefill: q\n      decode: q\n    sessions:\n      sticky_header: x-session-id\n      inflight_cap: 65535\n      rule_placed: untold\n";
-    std::fs::write(&path, document).expect("the file");
-    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-    let source = SpecSource::File(path.clone());
-    match bind(config, StageRegistry::builtin(), &[], source).await {
-        Err(Error::SpecFile {
-            source: SpecRejected::Invalid(SpecError::BadSessions { index, name, .. }),
-            ..
-        }) => assert_eq!((index, name), (0, "rule_placed")),
-        Err(other) => panic!("the start was refused as {other}"),
-        Ok(_) => panic!("a file of leases keeps no word of a pair's side"),
     }
 }
 
@@ -842,6 +839,42 @@ async fn a_listener_named_as_told_is_one_the_flags_mount() {
 fn the_command_line_refuses_what_it_cannot_read() {
     assert!(refuses(&["--gateway-listen", "nowhere"]));
     assert!(refuses(&["--log-level", "loud"]));
+}
+
+/// What a start sets once says the recorder's word: a worker's gauge builds
+/// its key ahead of it and keeps its handle behind it. The word is the
+/// process's, so the case runs itself again as a process of its own, and no
+/// other case of this binary runs behind the word.
+#[test]
+fn what_a_start_sets_once_says_the_recorders_word() {
+    use std::{env, process::Command};
+
+    use smg_worker::metrics::handles::keep_handles;
+
+    const NAME: &str =
+        "service::controller::run::tests::what_a_start_sets_once_says_the_recorders_word";
+    const ALONE: &str = "SMG_GRAND_CENTRAL_START_ALONE";
+
+    if env::var_os(ALONE).is_none() {
+        let this = env::current_exe().expect("this executable");
+        let child = Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the start's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        // One case ran there: a name that runs none passes too.
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
+    assert!(!keep_handles(), "a gauge builds its key ahead of the start");
+    super::set_once(&parse(&[]));
+    assert!(keep_handles(), "the start says the recorder's word");
 }
 
 /// A blocking call that has not returned does not hold the run's end:
@@ -1211,6 +1244,68 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
         ),
         Err(other) => panic!("the file was refused as {other}"),
         Ok(_) => panic!("the file's document does not run"),
+    }
+}
+
+/// A start ends on the refusal's words where its document states a pair's
+/// plan beside a match on a fact of the request. A controller finds a
+/// pair's binding by its model alone, and the catalog its bind keeps says
+/// so: neither a spec store whose newest generation is such a document nor
+/// a spec file that holds one starts. The same pair starts with no such
+/// match, and the match starts over bindings of one profile.
+#[tokio::test]
+async fn a_pairs_plan_beside_a_match_on_the_request_ends_the_start() {
+    const WORDS: &str = "bindings[0].plan: a plan of several sides in a document that matches by a fact of the request is not in this build";
+    let dir = tempfile::tempdir().expect("a directory");
+    let head =
+        "apiVersion: smg.policy/v1\nprofiles:\n  p:\n    pick: random\n  q:\n    pick: random\nbindings:\n";
+    let long = "  - match:\n      prompt_tokens:\n        min: 4096\n";
+    let pair = "plan: pd-pair\n    profiles:\n      prefill: p\n      decode: q\n";
+    let paired = format!("{head}{long}    {pair}  - {pair}");
+    let start = |source: SpecSource| {
+        let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+        bind(config, StageRegistry::builtin(), &[], source)
+    };
+
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).expect("the directory");
+    std::fs::write(store.join("00000000000000000004.yaml"), &paired).expect("the file");
+    match start(SpecSource::Store(store.clone())).await {
+        Err(
+            refused @ Error::SpecStore {
+                source: StoreRefused::Rejected { generation: 4, .. },
+                ..
+            },
+        ) => assert_eq!(
+            refused.to_string(),
+            format!("the spec store {}: generation 4: {WORDS}", store.display())
+        ),
+        Err(other) => panic!("the store was refused as {other}"),
+        Ok(_) => panic!("the store's newest generation does not run"),
+    }
+    let file = dir.path().join("spec.yaml");
+    std::fs::write(&file, &paired).expect("the file");
+    match start(SpecSource::File(file.clone())).await {
+        Err(
+            refused @ Error::SpecFile {
+                source: SpecRejected::Invalid(SpecError::NotInBuild { .. }),
+                ..
+            },
+        ) => assert_eq!(
+            refused.to_string(),
+            format!("the spec file {}: {WORDS}", file.display())
+        ),
+        Err(other) => panic!("the file was refused as {other}"),
+        Ok(_) => panic!("the file's document does not run"),
+    }
+
+    for served in [
+        format!("{head}  - {pair}"),
+        format!("{head}{long}    profile: p\n  - profile: q\n"),
+    ] {
+        std::fs::write(&file, &served).expect("the file");
+        let started = start(SpecSource::File(file.clone())).await;
+        assert!(started.is_ok(), "{served}: {:?}", started.err());
     }
 }
 

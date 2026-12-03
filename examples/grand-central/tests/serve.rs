@@ -11,15 +11,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_grand_central::{
-    service::{
-        client::{Answer, Client},
-        proto::{
-            self, decision, grand_central_client::GrandCentralClient,
-            register_worker_request::Mode, worker_event,
-        },
+use smg_grand_central::service::{
+    client::{Answer, Client},
+    proto::{
+        self, decision, grand_central_client::GrandCentralClient, register_worker_request::Mode,
+        worker_event,
     },
-    store::PUBLISH_WINDOW,
 };
 use smg_grpc_client::{vllm_engine::AbortOnDropStream, vllm_proto, VllmEngineClient};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
@@ -455,8 +452,6 @@ async fn the_started_binary_decides_by_its_document_over_the_fleet_its_door_was_
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // A record the store was handed steers within one publication window.
-    tokio::time::sleep(PUBLISH_WINDOW).await;
     // The gateway's side is the crate's reference client: it says Hello on
     // a session and asks on a decide stream, one ask at a time.
     let mut gateway = Client::connect(&format!("http://{}", started.gateway), GATEWAY)

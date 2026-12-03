@@ -1088,6 +1088,9 @@ async fn scripted_request(
         num_cached_tokens: answer.cached_tokens,
         ..Default::default()
     };
+    if !answer.stall.is_zero() {
+        tokio::time::sleep(answer.stall).await;
+    }
     for (n, frame) in frames.into_iter().enumerate() {
         if n > 0 && !answer.delay.is_zero() {
             tokio::time::sleep(answer.delay).await;
@@ -1685,8 +1688,10 @@ mod tests {
 
     /// A rank of a role declares it in its handshake, with its request types
     /// and, for a prefill, the bootstrap port it binds (numbered after the
-    /// gRPC workers), and a prefill rank answers the prompt side alone: the
-    /// decode side of the pair has the prompt and generates.
+    /// gRPC workers), and a prefill rank answers the prompt side alone, ahead
+    /// of the script: the decode side of the pair has the prompt and
+    /// generates, so an answer queued for the rank stays queued and a prompt
+    /// counts as no hit and no miss.
     #[tokio::test]
     async fn a_prefill_rank_declares_its_role_binds_its_bootstrap_port_and_answers_the_prompt_side_alone(
     ) {
@@ -1703,17 +1708,21 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
+        // An index no other test's rank takes (the script store is
+        // process-wide and keyed by the rank's name), small enough that the
+        // base port below fits under any unprivileged port.
+        let index: u16 = 219;
         let mut cfg = test_config();
         cfg.role = Some(Role::Prefill);
         // Two gRPC workers (none spawned here) hold the first two ports: the
-        // rank's port is numbered after them.
+        // rank's port is numbered after them, by its index.
         cfg.grpc_count = 2;
-        cfg.bootstrap_base_port = Some(bootstrap_port - 2);
+        cfg.bootstrap_base_port = Some(bootstrap_port - 2 - index);
         #[expect(
             clippy::disallowed_methods,
             reason = "serve loops until the test drops its handles"
         )]
-        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), 0));
+        let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
 
         let transport = connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
             .await
@@ -1735,6 +1744,14 @@ mod tests {
         let mut byte = [0u8; 1];
         assert_eq!(probe.read(&mut byte).await.expect("the acceptor closes"), 0);
 
+        // An answer queued for the rank: a prefill rank answers ahead of the
+        // script, as a prefill worker of the gRPC and HTTP wires does.
+        let name = format!("zmq:{index}");
+        let scripted = Answer::parse(&serde_json::json!({"output_ids": [7, 8, 9]}))
+            .expect("a scripted answer");
+        let queued = script::enqueue(&name, vec![scripted]).expect("the rank is known");
+        assert_eq!(queued["queued"].as_u64(), Some(1), "{queued}");
+
         let mut stream = client
             .submit(EngineCoreRequest {
                 request_id: "p1".to_string(),
@@ -1743,11 +1760,61 @@ mod tests {
             })
             .await
             .expect("submit");
-        let first = stream.next().await.expect("an output").expect("output ok");
-        assert!(first.finished(), "the prompt side's completion: {first:?}");
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("an answer in ten seconds")
+            .expect("an output")
+            .expect("output ok");
+        assert_eq!(
+            first.finish_reason,
+            Some(EngineCoreFinishReason::Stop),
+            "the prompt side's completion: {first:?}"
+        );
         assert!(
             first.new_token_ids.is_empty(),
             "no output tokens: {first:?}"
+        );
+        let state = script::status(&name).expect("the rank is known");
+        assert_eq!(
+            (
+                state["queued"].as_u64(),
+                state["hits"].as_u64(),
+                state["misses"].as_u64()
+            ),
+            (Some(1), Some(0), Some(0)),
+            "the answer stays queued and counts as no hit: {state}"
+        );
+
+        // With the queue emptied and the store still active, a lookup on the
+        // prefill path would count a miss.
+        script::clear(&name).expect("the rank is known");
+        let mut second = client
+            .submit(EngineCoreRequest {
+                request_id: "p2".to_string(),
+                prompt_token_ids: Some(vec![4, 5, 6]),
+                ..Default::default()
+            })
+            .await
+            .expect("submit");
+        let again = tokio::time::timeout(Duration::from_secs(10), second.next())
+            .await
+            .expect("an answer in ten seconds")
+            .expect("an output")
+            .expect("output ok");
+        assert_eq!(
+            again.finish_reason,
+            Some(EngineCoreFinishReason::Stop),
+            "the prompt side's completion: {again:?}"
+        );
+        let state = script::status(&name).expect("the rank is known");
+        assert_eq!(
+            (
+                state["queued"].as_u64(),
+                state["hits"].as_u64(),
+                state["misses"].as_u64()
+            ),
+            (Some(0), Some(0), Some(0)),
+            "an empty queue counts no miss on a prefill rank: {state}"
         );
     }
 

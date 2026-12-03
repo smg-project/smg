@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "PolicySpec",
-  "description": "The policy specification, version `smg.policy/v1`: what the host builds\ninto the view, the per-model index settings, the signals its stages\nread, the profiles with their stages, the plans' rules and the ordered\nbindings. An unknown field at any level is refused by name. The JSON\nschema generated from these types does not hold every rule of\nvalidation: a binding can pass the schema while it names a profile the\ndocument never declares, so a document the schema admits can still be\nrefused.",
+  "description": "The policy specification, version `smg.policy/v1`: what the host builds\ninto the view, the per-model index settings, the signals its stages\nread, the plugins its profiles name, the profiles with their stages, the\nplans' rules and the ordered bindings. An unknown field at any level is\nrefused by name. The JSON\nschema generated from these types does not hold every rule of\nvalidation: a binding can pass the schema while it names a profile the\ndocument never declares, so a document the schema admits can still be\nrefused.",
   "type": "object",
   "properties": {
     "apiVersion": {
@@ -41,6 +41,13 @@
         "pattern": "^[a-z][a-z0-9_]{0,62}$"
       }
     },
+    "plugins": {
+      "description": "The plugins the document's profiles name, by the name each was\nloaded under in this process. A profile names a plugin as it names\na stage, at one place: under `filter`, `score` or `pick`, and the\nplace says which stage the plugin serves. A name no loaded plugin\nbears is refused, and so is an entry no profile names.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/NamedPlugin"
+      }
+    },
     "profiles": {
       "description": "From 1 to 65535 profiles by name, each name of at least one character.",
       "type": "object",
@@ -51,6 +58,17 @@
       "maxProperties": 65535,
       "propertyNames": {
         "minLength": 1
+      }
+    },
+    "admissions": {
+      "description": "The admissions the document's bindings name, by name: a name is\nwritten as a signal's. At most 16. One name is one hold.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Admission"
+      },
+      "maxProperties": 16,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,62}$"
       }
     },
     "plans": {
@@ -261,6 +279,32 @@
           "description": "The mean of the ranks' values.",
           "type": "string",
           "const": "mean"
+        }
+      ]
+    },
+    "NamedPlugin": {
+      "description": "One plugin the document names: a plugin its process holds loaded. The\nentry states no source: a document loads no code and dials no address.",
+      "type": "object",
+      "properties": {
+        "failure": {
+          "description": "What the plugin's stage does when the plugin cannot answer. Absent:\n`open`. `closed` holds for a filter or a picker: it is refused for a\nplugin that a profile names as a scorer.",
+          "$ref": "#/$defs/PluginFailure"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PluginFailure": {
+      "description": "What a stage does when its plugin cannot answer (a trap, an exhausted\nbudget, a decline without a fallback stage, an open breaker).",
+      "oneOf": [
+        {
+          "description": "The stage steps aside: a filter keeps every row, a scorer writes a\nflat score, a picker ranks by the combined scores.",
+          "type": "string",
+          "const": "open"
+        },
+        {
+          "description": "The decision sheds, naming the stage: a filter empties the pool, a\npicker declines. A scorer has no shed path and writes a flat score\nunder either policy.",
+          "type": "string",
+          "const": "closed"
         }
       ]
     },
@@ -694,7 +738,7 @@
           "maximum": 1.0
         },
         "decay": {
-          "description": "The decay of the overlap by the candidate's waiting backlog; at or\nabove zero (default 0, off).",
+          "description": "The decay of a holder's match by its waiting backlog; at or above\nzero (default 0, off). The match is divided by `1 + decay * x`:\n`x` is the holder's waiting uncached tokens above the least among\nthe holders that report, in blocks, over the request's blocks.",
           "type": [
             "number",
             "null"
@@ -723,7 +767,7 @@
           ]
         },
         "accounting_ttl_ms": {
-          "description": "How long an optimistic dispatch booking lives before the engine\nreports it, in milliseconds (default 0, off).",
+          "description": "How long a request the profile sent names its worker as a holder\nof the request's prefix before the engine reports the blocks, in\nmilliseconds (default 0, off). Read under `source: merged` and a\ntree index, for a model whose index of cache events holds a block.",
           "type": [
             "integer",
             "null"
@@ -759,7 +803,7 @@
           "const": "predictor"
         },
         {
-          "description": "Each worker by what it has: its cache events where it publishes\nthem, and the prefixes sent to it where it does not. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map can be named by that map alone. Of the\nothers, a request hashed by its text can read the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block can be read from\nthe index alone. A request whose host names its holders itself is\nread by that naming alone, and by no map.\nUnder an index of the kind `tree`, the in-process engine reads its\nown record of sent prefixes for a single request only where the\nrequest's profile is handed a whole column. Where it names any\nother single request its rows, it names sent prefixes only from a\ntree its host lends, by the entry the host names for the request:\nwith no tree lent, or no entry named, it names none.",
+          "description": "Each worker by what is held of it: its cache events where the\nmodel's index holds a block for it, and the prefixes sent to it\nwhere the index holds none. That is for a\nrequest no placement map names: under a hash index a single request\nwhose host lends its map can be named by that map alone. Of the\nothers, a request hashed by its text can read the prefixes sent to every\nworker, since cache events are token blocks, and a single request\nof token ids under a model whose index holds a block can be read from\nthe index alone. A request whose host names its holders itself is\nread by that naming alone, and by no map.\nUnder an index of the kind `tree`, the in-process engine reads its\nown record of sent prefixes for a single request only where the\nrequest's profile is handed a whole column. Where it names any\nother single request its rows, it names sent prefixes only from a\ntree its host lends, by the entry the host names for the request:\nwith no tree lent, or no entry named, it names none. A side of a\npair is read worker by worker, as the first sentence says, unless\nit is decided inside a token tree its host lends for the side's\nphase: that tree then names the side's holders, and the record of\nsent prefixes is neither read nor written for the side.",
           "type": "string",
           "const": "merged"
         }
@@ -797,7 +841,7 @@
           "minimum": 0
         },
         "uncached_credit": {
-          "description": "Credit a hit with its uncached remainder only (default false).",
+          "description": "Count a send to a worker that holds the request's head at the\nprompt it has left to prefill (default false). The profile's tally\nof sends counts the send's tokens less the tokens its decision says\nthe worker holds, never under the mean prefill of the profile's\n`least-load` and never over the whole prompt. A decode's send, a\nsend that states no size and a send whose decision states no\nholding count whole.",
           "type": [
             "boolean",
             "null"
@@ -962,7 +1006,7 @@
           "exclusiveMinimum": 0
         },
         "prefix_tokens": {
-          "description": "The depth in tokens at which a request with no routing key is keyed\nby its prefix through the last whole block at or under the depth, so at\nleast one block of the view's block size and at most the blocks a\nrequest carries. Under the view's `boundaries` a request that reaches\none is keyed there instead, at the deepest it reaches. The depth is\nchecked in the view's token blocks and read in the blocks a request\nwas hashed by. A host that hashes a text request by windows of the\nblock size times four bytes gives it the checked depth in windows,\nas a token request has it in blocks. Under a block size\nan engine published above the depth a request has no key. Where\nthe request's caller lends its ring no block is read: the request\nis keyed at the token, at each boundary it reaches or else at the\ndepth, a shorter request whole, and a text at four characters a\ntoken. A routing key the request's own id handed (a `rid` source)\nleads no prompt under this form: it names the session alone, and\nthe request is keyed by its prefix as one with no routing key. A\ngateway's frame states to a controller where the key came from.\nThe frame of a host older than that field states nothing, and\nunder it the id's key places as any other. Absent, a request with\nno routing key has none.",
+          "description": "The depth in tokens at which a request with no routing key is keyed\nby its prefix through the last whole block at or under the depth, so at\nleast one block of the view's block size and at most the blocks a\nrequest carries. Under the view's `boundaries` a request that reaches\none is keyed there instead, at the deepest it reaches. The depth is\nchecked in the view's token blocks and read in the blocks a request\nwas hashed by. A host that hashes a text request by windows of the\nblock size times four bytes gives it the checked depth in windows,\nas a token request has it in blocks. Under a block size\nan engine published above the depth a request has no key. Where\nthe request's caller lends its ring no block is read: the request\nis keyed at the token, at each boundary it reaches or else at the\ndepth, a shorter request whole, and a text at four characters a\ntoken. The check of a host whose catalog says it lends its ring\nholds the depth and each of the view's boundaries under such a ring\nto no block where that ring places the profile: every ring of the\nprofile is cut at this one depth, and no binding names the profile as\na shadow. A routing key the request's own id handed (a `rid` source)\nleads no prompt under this form: it names the session alone, and\nthe request is keyed by its prefix as one with no routing key. A\ngateway's frame states to a controller where the key came from.\nThe frame of a host older than that field states nothing, and\nunder it the id's key places as any other. Absent, a request with\nno routing key has none.",
           "type": [
             "integer",
             "null"
@@ -1271,6 +1315,188 @@
         "temperature"
       ]
     },
+    "Admission": {
+      "description": "An admission of a document's `admissions`: one hold, which its\nbindings name. It keeps one cap in a host, and one order and its lines'\nsums for each model. An admission that is off, and one that no binding\nnames, is checked for its shape and does nothing.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "The switch v1 reserved (default `false`).",
+          "type": "boolean"
+        },
+        "mode": {
+          "description": "Whether the admission holds, or judges and counts alone (default\n`log-only`).",
+          "$ref": "#/$defs/AdmissionMode"
+        },
+        "priority": {
+          "description": "The bands the admission may hold: `min` and `max`, both inclusive\n(default `{ max: -1 }`, every band under 0).",
+          "$ref": "#/$defs/Bounds_for_int32"
+        },
+        "lines": {
+          "description": "The pressure lines: at most 4. An admission with no line is\nrefused.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AdmissionLine"
+          },
+          "maxItems": 4
+        },
+        "max_wait_ms": {
+          "description": "The longest a ticket waits, from its request's first decision, in\nmilliseconds: from 1 to 3599999. An admission that leaves it out is\nrefused.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1,
+          "maximum": 3599999
+        },
+        "max_held": {
+          "description": "The most tickets the admission holds in one host: from 1 to 65535.\nAn admission that leaves it out is refused.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "retry_after_s": {
+          "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. An\nadmission that leaves it out is refused.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Bounds_for_uint16"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "share": {
+          "description": "The part of a line's room one host may use, where several hosts\ndecide alone: above 0, at most 1 (default 1).",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        },
+        "limits": {
+          "description": "Reserved for a rate limit: a list that holds a rule is refused. An\nempty list reads as the key left out.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "AdmissionMode": {
+      "description": "How an admission treats a request of a band it may hold.",
+      "oneOf": [
+        {
+          "description": "The admission judges each request and counts what it would hold.",
+          "type": "string",
+          "const": "log-only"
+        },
+        {
+          "description": "The admission also holds.",
+          "type": "string",
+          "const": "enforce"
+        }
+      ]
+    },
+    "Bounds_for_int32": {
+      "description": "A closed range with one or both bounds.",
+      "type": "object",
+      "properties": {
+        "min": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AdmissionLine": {
+      "description": "One pressure line of an admission: what one side's pool holds against\nwhat it can hold. The line's limit is the capacity less the headroom,\nsummed over the pool's workers. A crossed line clears where the pool's\nuse is back at `reopen` of that limit.",
+      "type": "object",
+      "properties": {
+        "pool": {
+          "description": "The side whose pool the line reads: a side of the plan of each\nbinding that names the admission. Left out, it is the one side of\n`single`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "used": {
+          "description": "What the pool holds: named values and their coefficients, summed\nas `has-room` sums them. No value of a request or of a candidate\nis read, no coefficient is zero, and none is under zero on a\n`sent.` term.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double",
+            "not": {
+              "const": 0
+            }
+          },
+          "minProperties": 1
+        },
+        "capacity": {
+          "description": "One worker's capacity in the units of `used`: a number above zero,\nor a signal the document declares, written `signal.<name>`.",
+          "$ref": "#/$defs/Capacity"
+        },
+        "headroom": {
+          "description": "The share of the capacity kept free: from 0 to under 1.",
+          "type": "number",
+          "format": "double",
+          "minimum": 0,
+          "exclusiveMaximum": 1
+        },
+        "reopen": {
+          "description": "The share of the limit at which a crossed line clears: above 0, at\nmost 1 (default 0.9).",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0,
+          "maximum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "used",
+        "capacity"
+      ]
+    },
+    "Bounds_for_uint16": {
+      "description": "A closed range with one or both bounds.",
+      "type": "object",
+      "properties": {
+        "min": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        }
+      },
+      "additionalProperties": false
+    },
     "PlansSpec": {
       "description": "The plans' rules, by plan name.",
       "type": "object",
@@ -1428,14 +1654,14 @@
           ]
         },
         "override": {
-          "description": "Whether a request may name the profile that decides it (default\n`locked`). `allowed` is the `single` plan's.",
+          "description": "Whether a request may name the profile that decides it (default\n`locked`). One name speaks for both sides of a pair.",
           "$ref": "#/$defs/Override"
         },
         "admission": {
-          "description": "Fairness admission; reserved in v1.",
+          "description": "The admission that may hold the binding's requests: the name of an\nadmission the document lists under `admissions`. The block v1\nreserved is still read: `{ enabled: false }` names no admission,\nand `{ enabled: true }` is refused.",
           "anyOf": [
             {
-              "$ref": "#/$defs/AdmissionSpec"
+              "$ref": "#/$defs/BindingAdmission"
             },
             {
               "type": "null"
@@ -1524,27 +1750,6 @@
         "decode",
         "encode"
       ]
-    },
-    "Bounds_for_int32": {
-      "description": "A closed range with one or both bounds.",
-      "type": "object",
-      "properties": {
-        "min": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int32"
-        },
-        "max": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "int32"
-        }
-      },
-      "additionalProperties": false
     },
     "HeaderMatch": {
       "description": "A request header among `view.headers`: present, or holding one of the\nvalues.",
@@ -1754,7 +1959,7 @@
           "default": "original"
         },
         "rule_placed": {
-          "description": "Whether a request this rule placed alone is the profile's own\n(default `told`). Under `untold` no stage hears that request's\nissue or its dispatch, it is none of the profile's sends, and\nnothing takes its prompt: not the engine's record of sent\nprefixes, not a lent tree, not a lent placement map. The\nsession table still hears its dispatch,\nand the stages its completion and its release. Under the `pd-pair`\nplan each side of a pair follows the word on its own: a side the\nrule placed alone is kept from that side's profile, beside a side\nthe stages placed, which is told. A controller keeps the word on\nthe lease it files for a single request, and tells such a request\noff its file by it all the same. Its file keeps no word of a pair's\nside: a controller takes `told` alone under the `pd-pair` plan.",
+          "description": "Whether a request this rule placed alone is the profile's own\n(default `told`). Under `untold` no stage hears that request's\nissue or its dispatch, it is none of the profile's sends, and\nnothing takes its prompt: not the engine's record of sent\nprefixes, not a lent tree, not a lent placement map. The\nsession table still hears its dispatch,\nand the stages its completion and its release. Under the `pd-pair`\nplan each side of a pair follows the word on its own: a side the\nrule placed alone is kept from that side's profile, beside a side\nthe stages placed, which is told. A controller keeps the word on\nthe lease it files, a single request's and each side's of a pair,\nand tells such a request off its file by it all the same.",
           "$ref": "#/$defs/RulePlaced"
         },
         "sides": {
@@ -1842,12 +2047,19 @@
       ]
     },
     "CanarySpec": {
-      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. This build decides\na `percent` of a binding of one profile, and refuses every other\ncanary by its path.",
+      "description": "A second profile deciding a share of the binding's requests, the\ndeciding profile named in the decision's trace. Exactly one of\n`percent`, `tenants` and `header` chooses the share. Its profiles are\nnamed as its binding's own are: under the `single` plan by `profile`, or\nby `profiles` with the key `single`, and by side under a plan of several\nsides. This build decides the canary of a binding of one profile, and a\n`pd-pair` binding's in a host's own process, and refuses every other\ncanary by its path.",
       "type": "object",
       "properties": {
         "profile": {
-          "description": "The profile deciding the canary's share.",
+          "description": "The profile deciding the canary's share under the `single` plan,\nwhere `profiles` does not name it. Empty otherwise.",
           "type": "string"
+        },
+        "profiles": {
+          "description": "The profiles deciding the canary's share, as a binding's own\n`profiles` names them: by side under a plan of several sides, and\nby the key `single` under the `single` plan. A side left out is\ndecided by the binding's profile for that side.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "percent": {
           "description": "A share in a hundred, 1 to 100: of the binding's routing keys, and\nof its requests that carry none. A key's requests all fall on one\nside while the share stands.",
@@ -1860,15 +2072,16 @@
           "maximum": 100
         },
         "tenants": {
-          "description": "The tenants whose requests the canary decides.",
+          "description": "The tenants whose requests the canary decides, each by its id. A\nhost that states no request's tenant refuses the field.",
           "type": "array",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "uniqueItems": true
         },
         "header": {
-          "description": "A request header that selects the canary.",
+          "description": "A request header that selects the canary: a header of the view's\nlist, carried with one of the values, or carried at all where no\nvalue is named.",
           "anyOf": [
             {
               "$ref": "#/$defs/HeaderMatch"
@@ -1879,16 +2092,13 @@
           ]
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "profile"
-      ]
+      "additionalProperties": false
     },
     "Override": {
       "description": "Whether a request may name the profile that decides it, in place of the\nbinding's own.",
       "oneOf": [
         {
-          "description": "A request that names a profile of the document is decided by it.\nUnder the `single` plan alone.",
+          "description": "A request that names a profile of the document is decided by it:\non both sides of a pair, whose encode side stays the binding's.",
           "type": "string",
           "const": "allowed"
         },
@@ -1899,8 +2109,21 @@
         }
       ]
     },
+    "BindingAdmission": {
+      "description": "What a binding's `admission` reads: the name of an admission the\ndocument lists under `admissions`, or the block v1 reserved. The key\nwith nothing under it names none.",
+      "anyOf": [
+        {
+          "description": "The name of an admission of the document.",
+          "type": "string"
+        },
+        {
+          "description": "The block v1 reserved: a switch that stays off.",
+          "$ref": "#/$defs/AdmissionSpec"
+        }
+      ]
+    },
     "AdmissionSpec": {
-      "description": "Fairness admission on the binding; reserved in v1 and off.",
+      "description": "The block v1 reserved on a binding: a switch that stays off. A binding\nnames an admission of the document's `admissions` instead. With\n`enabled: false` the block names no admission, and `enabled: true` is\nrefused.",
       "type": "object",
       "properties": {
         "enabled": {

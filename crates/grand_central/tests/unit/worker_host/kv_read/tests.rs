@@ -67,7 +67,7 @@ impl Bed {
 
     /// The row `id` leaves, and the holder is told.
     fn leaves(&self, id: WorkerId) {
-        let row = self.store.row(id).expect("the row stands");
+        let row = self.objects.read_row(id).expect("the row stands");
         let removed = self.objects.remove(&self.store, id, row.revision);
         assert!(removed.is_some());
     }

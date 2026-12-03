@@ -2,6 +2,8 @@
 //! surface, one connection for any of the four dialects of [`ZmqDialect`],
 //! plus the connect entry points and metadata reads.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
@@ -27,7 +29,7 @@ use engine_zmq_client::{
         vllm::{request::EngineCoreRequest, sampling::EngineCoreSamplingParams, VllmProtocol},
         EngineLoad, EngineProtocol,
     },
-    ConnectedEngine, EngineCount, StartupBudget,
+    ConnectedEngine, EngineCount, LoadSignal, StartupBudget,
 };
 use futures::StreamExt;
 use llm_tokenizer::traits::Tokenizer;
@@ -125,6 +127,32 @@ pub enum ZmqDialect {
     Sglang,
     /// TensorRT-LLM's LLM API, behind the shim that performs the handshake.
     Trtllm,
+}
+
+impl ZmqDialect {
+    /// The dialect the ZMQ lane speaks to an engine of `runtime`, or none
+    /// for a runtime with no ZMQ engine adapter.
+    pub fn for_runtime(runtime: RuntimeType) -> Option<Self> {
+        match runtime {
+            // vLLM EngineCore is the default ZMQ wire; an unspecified runtime
+            // maps to it for backward compatibility (see `detect_backend`).
+            RuntimeType::Vllm | RuntimeType::Unspecified => Some(Self::Vllm),
+            RuntimeType::TokenSpeed => Some(Self::TokenSpeed),
+            RuntimeType::Sglang => Some(Self::Sglang),
+            RuntimeType::Trtllm => Some(Self::Trtllm),
+            _ => None,
+        }
+    }
+
+    /// The prefix-cache partition fields that this dialect's translation gives
+    /// to the engine, comma-separated. `None` means no field.
+    pub fn cache_partition_fields(self) -> Option<&'static str> {
+        match self {
+            Self::Vllm => Some("cache_salt"),
+            Self::Sglang => Some("cache_salt,extra_key"),
+            Self::TokenSpeed | Self::Trtllm => None,
+        }
+    }
 }
 
 /// The connected client for a [`ZmqDialect`]. All share the transport and
@@ -235,6 +263,10 @@ pub(crate) struct ZmqConnectionMeta {
     /// ([`TokenSpeedHandshakes::declared`]): on the TokenSpeed wire, whose
     /// generate path and load report alone ask it.
     tokenspeed: TokenSpeedHandshakes,
+    /// Engines the search of [`ZmqEngineClient::rank_load`] compared: read
+    /// by the tests alone.
+    #[cfg(test)]
+    engines_compared: AtomicUsize,
 }
 
 /// Bind the SMG-side ZMQ sockets and complete the handshake with the
@@ -652,20 +684,12 @@ impl ZmqEngineClient {
         // Resolve the dialect before the handshake: no silent fallback for a
         // runtime with no ZMQ engine adapter, and no such engine ever dials in,
         // so the handshake would just block for the full timeout.
-        let dialect = match runtime {
-            // vLLM EngineCore is the default ZMQ wire; an unspecified runtime
-            // maps to it for backward compatibility (see `detect_backend`).
-            RuntimeType::Vllm | RuntimeType::Unspecified => ZmqDialect::Vllm,
-            RuntimeType::TokenSpeed => ZmqDialect::TokenSpeed,
-            RuntimeType::Sglang => ZmqDialect::Sglang,
-            RuntimeType::Trtllm => ZmqDialect::Trtllm,
-            other => {
-                return Err(format!(
-                    "ZMQ direct backend has no engine implementation for runtime \
-                     {other}; only vllm, tokenspeed, sglang and trtllm are supported"
-                )
-                .into())
-            }
+        let Some(dialect) = ZmqDialect::for_runtime(runtime) else {
+            return Err(format!(
+                "ZMQ direct backend has no engine implementation for runtime \
+                 {runtime}; only vllm, tokenspeed, sglang and trtllm are supported"
+            )
+            .into());
         };
 
         let transport = connect_handshake(
@@ -724,6 +748,8 @@ impl ZmqEngineClient {
                 request_timeout: OnceLock::new(),
                 per_image,
                 tokenspeed,
+                #[cfg(test)]
+                engines_compared: AtomicUsize::new(0),
             }),
         };
         // Every wire bounds a prompt by the window the engine reported
@@ -2011,6 +2037,18 @@ impl ZmqEngineClient {
         }
     }
 
+    /// Tell `signal` at every write that may move this client's load figures
+    /// (the ZMQ client's `signal_loads`): a reader that pushes them waits on
+    /// it instead of polling.
+    pub fn signal_loads(&self, signal: LoadSignal) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.signal_loads(signal),
+            ZmqBackend::TokenSpeed(client) => client.signal_loads(signal),
+            ZmqBackend::Sglang(client) => client.signal_loads(signal),
+            ZmqBackend::Trtllm(client) => client.signal_loads(signal),
+        }
+    }
+
     /// Prompt tokens of the in-flight requests without a first output yet
     /// (the ZMQ client's `prefill_pending_tokens`).
     pub fn prefill_pending_tokens(&self) -> u64 {
@@ -2054,7 +2092,7 @@ impl ZmqEngineClient {
         let loads: Vec<SchedulerLoadSnapshot> = self
             .engines()
             .iter()
-            .filter_map(|engine| self.rank_load(engine.engine_id.engine_index()?))
+            .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
             .collect();
         WorkerLoadResponse {
             timestamp: String::new(),
@@ -2073,7 +2111,11 @@ impl ZmqEngineClient {
         let ZmqBackend::TokenSpeed(_) = &self.backend else {
             return self.get_loads();
         };
-        let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| self.rank_load(index));
+        // The rank table was read off the engines of this connection: every
+        // index it holds is a connected engine's.
+        let loads = loads_by_rank(&self.meta.tokenspeed.ranks, |index| {
+            self.reported_load(index)
+        });
         WorkerLoadResponse {
             timestamp: String::new(),
             dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
@@ -2089,11 +2131,23 @@ impl ZmqEngineClient {
     pub fn rank_load(&self, dp_rank: u32) -> Option<SchedulerLoadSnapshot> {
         self.engines()
             .iter()
-            .any(|engine| engine.engine_id.engine_index() == Some(dp_rank))
-            .then(|| self.engine_load(dp_rank))
+            .any(|engine| {
+                #[cfg(test)]
+                self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
+                engine.engine_id.engine_index() == Some(dp_rank)
+            })
+            .then(|| self.reported_load(dp_rank))
             .flatten()
+    }
+
+    /// The entry of the engine at `engine_index`, `None` until it has
+    /// reported: for a caller that holds the index of a connected engine,
+    /// which [`rank_load`](Self::rank_load) finds out by a search of the
+    /// engines.
+    fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
+        self.engine_load(engine_index)
             .map(|load| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(dp_rank).unwrap_or(i32::MAX),
+                dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
                 num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
                 num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
                 token_usage: load.kv_cache_usage,
@@ -2195,6 +2249,10 @@ impl ZmqEngineClient {
             ZmqBackend::Vllm(_) => ZmqServerInfo::Vllm(Box::new(vllm::GetServerInfoResponse {
                 data_parallel_size: i32::try_from(data_parallel_size).unwrap_or(i32::MAX),
                 server_type: "vllm".to_string(),
+                cache_partition_fields: ZmqDialect::Vllm
+                    .cache_partition_fields()
+                    .unwrap_or_default()
+                    .to_string(),
                 ..Default::default()
             })),
             // TokenSpeed's server-info proto carries no data-parallel size or
@@ -3444,6 +3502,43 @@ mod tests {
         );
     }
 
+    /// Each runtime's dialect names the cache partition fields that its
+    /// translation gives to the engine. A runtime with no dialect names none.
+    #[test]
+    fn each_dialect_names_the_cache_partition_fields_it_forwards() {
+        for (runtime, fields) in [
+            (RuntimeType::Vllm, Some("cache_salt")),
+            (RuntimeType::Unspecified, Some("cache_salt")),
+            (RuntimeType::Sglang, Some("cache_salt,extra_key")),
+            (RuntimeType::TokenSpeed, None),
+            (RuntimeType::Trtllm, None),
+            (RuntimeType::Mlx, None),
+        ] {
+            assert_eq!(
+                ZmqDialect::for_runtime(runtime).and_then(ZmqDialect::cache_partition_fields),
+                fields,
+                "{runtime}"
+            );
+        }
+    }
+
+    /// The vLLM lane gives `cache_salt` to the engine, so its server info
+    /// gives the worker the `cache_partition_fields` label.
+    #[tokio::test]
+    async fn a_direct_zmq_vllm_worker_advertises_the_cache_partition_fields() {
+        use smg_grpc_client::engine_labels::ServerInfo;
+
+        let (client, _engine, _dir) = connected_pair(RuntimeType::Vllm).await;
+        let ZmqServerInfo::Vllm(info) = client.server_info() else {
+            panic!("expected vLLM server info");
+        };
+        let labels = ServerInfo::Vllm(info).to_labels();
+        assert_eq!(
+            labels.get("cache_partition_fields").map(String::as_str),
+            Some("cache_salt")
+        );
+    }
+
     /// `count` mock ranks behind one vLLM-dialect client, kept alive so they
     /// can answer utility calls.
     async fn connected_ranks(dir: &Path, count: usize) -> (ZmqEngineClient, Vec<MockEngine>) {
@@ -3515,6 +3610,120 @@ mod tests {
             engine.expect("mock engine");
         }
         client.expect("adapter connect")
+    }
+
+    /// A load read of every engine takes each load by its engine's index and
+    /// searches the engine list for none of them, by the list and by rank
+    /// alike; the read of one rank alone still searches it. The entries and
+    /// their order are those of the list and of the rank table.
+    #[tokio::test]
+    async fn a_load_read_of_every_engine_searches_the_engine_list_for_none() {
+        use engine_zmq_client::{
+            codec::encode_msgpack, protocol::tokenspeed::output::BatchTokenIDOutSlim,
+        };
+
+        let mut compared_by_both_reads = Vec::new();
+        for count in [2_u32, 8, 32] {
+            let dir = tempfile::tempdir().unwrap();
+            let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+            let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            // The ranks dial in against their indices, so the two reads
+            // differ in their order.
+            let ranks = (0..count).map(|index| {
+                connect_to_frontend(
+                    &handshake,
+                    EngineId::from_engine_index(index),
+                    EngineCoreReadyResponse {
+                        data_parallel_rank: count - 1 - index,
+                        ..default_ready_response()
+                    },
+                )
+            });
+            let (client, engines) = tokio::join!(
+                ZmqEngineClient::connect(
+                    &handshake,
+                    &input,
+                    &output,
+                    count as usize,
+                    "org/repo".to_string(),
+                    EosTokenIds::default(),
+                    RuntimeType::TokenSpeed,
+                    Duration::from_secs(10)
+                ),
+                futures::future::join_all(ranks),
+            );
+            let client = client.expect("adapter connect");
+            // Every engine reports a load that names it.
+            let mut engines: Vec<MockEngine> = engines
+                .into_iter()
+                .map(|engine| engine.expect("mock engine"))
+                .collect();
+            for (index, engine) in (0..count).zip(&mut engines) {
+                let report = BatchTokenIDOutSlim {
+                    engine_index: index,
+                    num_running: u64::from(index) + 1,
+                    kv_total_pages: 1,
+                    ..Default::default()
+                };
+                engine
+                    .send_output(vec![bytes::Bytes::from(encode_msgpack(&report).unwrap())])
+                    .await
+                    .unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while (0..count).any(|index| client.engine_load(index).is_none()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("every load report arrives");
+
+            let running_of = |index: u32| i32::try_from(index).unwrap() + 1;
+            let entries = |read: WorkerLoadResponse| -> Vec<(i32, i32)> {
+                assert_eq!(read.dp_rank_count, i32::try_from(count).unwrap());
+                read.loads
+                    .iter()
+                    .map(|load| (load.dp_rank, load.num_running_reqs))
+                    .collect()
+            };
+            let compared = || client.meta.engines_compared.swap(0, Ordering::Relaxed);
+            compared();
+            // By the list: an entry an engine, numbered by its index.
+            let listed: Vec<u32> = client
+                .engines()
+                .iter()
+                .filter_map(|engine| engine.engine_id.engine_index())
+                .collect();
+            assert_eq!(
+                entries(client.get_loads()),
+                listed
+                    .iter()
+                    .map(|&index| (i32::try_from(index).unwrap(), running_of(index)))
+                    .collect::<Vec<_>>(),
+                "{count} engines by the list"
+            );
+            // By rank: a rank's entry is the load of the engine that declared it.
+            assert_eq!(
+                entries(client.get_loads_by_rank()),
+                (0..count)
+                    .map(|rank| (i32::try_from(rank).unwrap(), running_of(count - 1 - rank)))
+                    .collect::<Vec<_>>(),
+                "{count} engines by rank"
+            );
+            compared_by_both_reads.push((count, compared()));
+
+            // One rank alone: the last engine of the list is found behind
+            // every other, and an index no engine holds behind all of them.
+            let last = *listed.last().unwrap();
+            assert_eq!(
+                client.rank_load(last).map(|load| load.num_running_reqs),
+                Some(running_of(last))
+            );
+            assert_eq!(compared(), listed.len(), "{count} engines, the last");
+            assert!(client.rank_load(count).is_none());
+            assert_eq!(compared(), listed.len(), "{count} engines, no engine");
+        }
+        assert_eq!(compared_by_both_reads, [(2, 0), (8, 0), (32, 0)]);
     }
 
     /// The handshake's role string, typed once: no role, `null` and an empty

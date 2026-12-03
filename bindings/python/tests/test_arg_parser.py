@@ -991,6 +991,7 @@ class TestParseRouterArgs:
                 "--router-tenant-rate-limit-enabled",
                 "--router-tenant-rate-limit-config",
                 "/etc/smg/rate-limit.yaml",
+                "--router-tenant-token-metrics-enabled",
             ]
         )
 
@@ -1000,6 +1001,7 @@ class TestParseRouterArgs:
         assert router_args.tenant_api_keys == [("team-red", "secret-red")]
         assert router_args.tenant_rate_limit_enabled is True
         assert router_args.tenant_rate_limit_config == "/etc/smg/rate-limit.yaml"
+        assert router_args.tenant_token_metrics_enabled is True
 
     def test_prefixed_disable_overload_protection_flag(self):
         """The --router-prefixed disable flag reaches the same field."""
@@ -2794,6 +2796,23 @@ class TestGrandCentral:
         keywords = _rust_router_kwargs(grand_central="on", policy_spec="routing.yaml")
         assert keywords["grand_central"] == "on"
         assert keywords["policy_spec"] == "routing.yaml"
+
+    def test_a_controllers_address_is_unset_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_address is None
+        assert _rust_router_kwargs()["grand_central_address"] is None
+
+    def test_a_controllers_address_survives_parsing(self):
+        address = "controller:30100"
+        parsed = parse_router_args(["--grand-central-address", address])
+        assert parsed.grand_central_address == address
+        prefixed = _prefixed(["--router-grand-central-address", address])
+        assert prefixed.grand_central_address == address
+
+    def test_a_controllers_address_reaches_the_native_constructor(self):
+        address = "controller:30100"
+        keywords = _rust_router_kwargs(grand_central="on", grand_central_address=address)
+        assert keywords["grand_central_address"] == address
 
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None

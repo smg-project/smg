@@ -33,12 +33,15 @@ fn a_pairs_record_stands_until_its_decode_side_completes() {
     assert!(leases.get(gateway, LeaseId(5)).is_none());
 }
 
-/// A pair's record states no word of a request kept from its profile: the
-/// door that files a pair clears it, as it writes the pair's mark, so both
-/// sides of a pair are told whatever a caller wrote. A single's record
-/// keeps the word as it was filed.
+/// A pair's record keeps the word of a request kept from its profile as
+/// its caller wrote it: the record's own for the prefill side, and the
+/// decode side's with that side. The door that files a pair writes the
+/// pair's mark and clears neither word, in any of their four states. A
+/// single's record keeps the word as it was filed. The pick the file lends
+/// with a word of the decode side states both: its own for the prefill
+/// side, and its pair's for the decode side.
 #[test]
-fn the_door_that_files_a_pair_clears_the_word_of_a_kept_request() {
+fn the_door_that_files_a_pair_keeps_each_sides_word_of_a_kept_request() {
     let store = hosted(MemoryStore::new());
     let [p, d] = ["p", "d"].map(|name| ready(&store, &format!("http://{name}:1")));
     let leases: &MemoryStore = &store;
@@ -49,14 +52,31 @@ fn the_door_that_files_a_pair_clears_the_word_of_a_kept_request() {
         ..booking(gateway, 1, p, now)
     };
     leases.issue(kept).expect("free");
-    let (record, decode) = pair(2, p, &[d], now);
-    let kept = LeaseRecord {
-        untold: true,
-        ..record
-    };
-    issue_pair(leases, (kept, decode)).expect("free");
-    let word = |id| leases.get(gateway, LeaseId(id)).expect("on file").untold;
-    assert_eq!((word(1), word(2)), (true, false));
+    let single = leases.get(gateway, LeaseId(1)).expect("on file");
+    assert!(single.untold, "a single's word");
+    let states = [[false, false], [true, false], [false, true], [true, true]];
+    for (id, untold) in (2..).zip(states) {
+        let (record, decode) = pair(id, p, &[d], now);
+        let record = LeaseRecord {
+            untold: untold[0],
+            ..record
+        };
+        let decode = DecodeSide {
+            untold: untold[1],
+            ..decode
+        };
+        issue_pair(leases, (record, decode)).expect("free");
+        let filed = leases.sides(gateway, LeaseId(id)).expect("on file");
+        let side = filed.decode.expect("a pair's decode side");
+        assert_eq!([filed.record.untold, side.untold], untold);
+        let sent = Said::Dispatched(on(Side::Decode, 0), now);
+        let mut lent = Vec::new();
+        filed.with_held_pair(sent, |held, _| {
+            let pick = held.decision.pick().expect("a pick is lent");
+            lent.push([pick.untold(), pick.decode_untold()]);
+        });
+        assert_eq!(lent, [untold]);
+    }
 }
 
 /// Where each side of the pair's lease under `id` stands.
@@ -949,6 +969,144 @@ fn a_decode_side_has_a_whole_deadline_behind_its_prefills_end() {
     assert_eq!(booked(&store, &[p, d]), [0, 1]);
 }
 
+/// A pair whose request's encode was said to be out stands at its dispatch
+/// deadline while its prefill waits, whatever its decode's state: with the
+/// decode issued beside the prefill, and with the decode chosen. It stands
+/// at a later issue and at the store's own sweep, a minute behind the word
+/// and ten: no end is told of it, and each side keeps its count. A pair
+/// that says no such word ends at its deadline, as it did. The prefill's
+/// dispatch finds its lease booked however long the encode ran, and a
+/// decode issued with it then stands behind it as behind any prefill.
+#[test]
+fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let leases: &MemoryStore = &store;
+    let (gateway, now) = (GatewayId(1), Instant::now());
+    leases.set_term(1);
+    // The first pair's decode is issued beside its prefill, and the
+    // second's stands chosen: each says its encode out. The third pair
+    // says nothing. Each has a second to its dispatch.
+    issue_pair(leases, pair(1, p, &[d], now)).expect("the key is free");
+    let (mut second, decode) = chosen_pair(2, p, &[d], now);
+    second.dispatch_deadline = now + Duration::from_secs(1);
+    issue_pair(leases, (second, decode)).expect("the key is free");
+    issue_pair(leases, pair(3, p, &[d], now)).expect("the key is free");
+    for id in [1, 2] {
+        assert!(leases.dispatched(gateway, LeaseId(id), on(Side::Encode, 0), now));
+    }
+    // The word moves no side and no count.
+    let waiting = Some((LeaseState::ISSUED, LeaseState::ISSUED));
+    let chosen = Some((LeaseState::ISSUED, LeaseState::Chosen));
+    assert_eq!((sides(&store, 1), sides(&store, 2)), (waiting, chosen));
+    assert_eq!(booked(&store, &[p, d]), [3, 2]);
+
+    // An issue past the deadline ends the pair that said nothing, and no
+    // other: the two that wait behind their encode stand, with their
+    // counts, a span behind that pass.
+    let later = now + Duration::from_secs(2);
+    store.tell_through(heard);
+    drop(told_sides());
+    store
+        .issue_decided(booking(gateway, 0, p, later), |_| ())
+        .expect("minted under the store's term");
+    let told = told_sides();
+    assert!(!told.is_empty(), "the pair that said nothing ends");
+    let third = |(found, _): &(Sides, Said)| found.record.lease.id == LeaseId(3);
+    assert!(told.iter().all(third), "and no other");
+    assert_eq!(leases.get(gateway, LeaseId(3)), None);
+    assert_eq!((sides(&store, 1), sides(&store, 2)), (waiting, chosen));
+    assert_eq!(booked(&store, &[p, d]), [3, 1]);
+    let deadline = |id| {
+        leases
+            .get(gateway, LeaseId(id))
+            .map(|filed| filed.dispatch_deadline)
+    };
+    let next = Some(later + DISPATCH_TTL);
+    assert_eq!((deadline(1), deadline(2)), (next, next));
+    // The store's own sweep asks both at that deadline and holds them too:
+    // it ends the single's lease alone. So it does a minute behind the
+    // word, and ten.
+    let swept = leases.expire(later + DISPATCH_TTL);
+    let ended: Vec<_> = swept.iter().map(|found| found.record.target).collect();
+    assert_eq!(ended, [p], "the single's lease, issued at the first pass");
+    for behind in [60, 600] {
+        let at = now + Duration::from_secs(behind);
+        assert!(leases.expire(at).is_empty(), "{behind} seconds behind");
+        assert_eq!((sides(&store, 1), sides(&store, 2)), (waiting, chosen));
+        let next = Some(at + DISPATCH_TTL);
+        assert_eq!((deadline(1), deadline(2)), (next, next));
+    }
+    assert_eq!(booked(&store, &[p, d]), [2, 1]);
+
+    // Each pair is sent ten minutes behind its issue: the prefill's
+    // dispatch finds its lease booked. The first pair's decode, issued
+    // beside its prefill, stands behind it as behind any dispatched
+    // prefill, and the second's stands chosen under no deadline.
+    let sent = now + Duration::from_secs(601);
+    for id in [1, 2] {
+        assert!(leases.dispatched(gateway, LeaseId(id), on(Side::Prefill, 0), sent));
+    }
+    let dispatched = LeaseState::Dispatched { at: sent };
+    assert_eq!(sides(&store, 1), Some((dispatched, LeaseState::ISSUED)));
+    assert_eq!(sides(&store, 2), Some((dispatched, LeaseState::Chosen)));
+    assert!(leases.expire(sent + DISPATCH_TTL * 3).is_empty());
+    assert_eq!(booked(&store, &[p, d]), [2, 1]);
+}
+
+/// The hold of a pair whose encode is out ends with the pair's own words
+/// and no other. A release takes the lease off the file with both counts,
+/// as it takes any pair that waits, and so does the end of its gateway.
+/// The word said behind the prefill's dispatch holds nothing: a decode
+/// issued with that prefill has its one deadline behind the prefill's end
+/// and is then released, as it was. A single's lease reads no side, so
+/// the word dispatches it, as it did.
+#[test]
+fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let leases: &MemoryStore = &store;
+    let (gateway, now) = (GatewayId(1), Instant::now());
+    leases.set_term(1);
+    issue_pair(leases, pair(1, p, &[d], now)).expect("the key is free");
+    issue_pair(leases, chosen_pair(2, p, &[d], now)).expect("the key is free");
+    for id in [1, 2] {
+        assert!(leases.dispatched(gateway, LeaseId(id), on(Side::Encode, 0), now));
+    }
+    let later = now + Duration::from_secs(60);
+    assert!(leases.expire(later).is_empty());
+    assert_eq!(booked(&store, &[p, d]), [2, 1]);
+    // The first pair's host gives the request up: its encode failed.
+    let abandoned = ReleaseReason::Abandoned;
+    assert!(leases.released(gateway, LeaseId(1), None, abandoned));
+    assert_eq!(leases.get(gateway, LeaseId(1)), None);
+    assert_eq!(booked(&store, &[p, d]), [1, 0]);
+    // The second pair's gateway is gone past its grace.
+    assert_eq!(leases.drop_gateways(&[gateway]), [1]);
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+    assert!(leases.expire(later + DISPATCH_TTL).is_empty());
+
+    // Behind the prefill's dispatch the word holds nothing.
+    let again = later + Duration::from_secs(60);
+    issue_pair(leases, pair(3, p, &[d], again)).expect("the key is free");
+    assert!(leases.dispatched(gateway, LeaseId(3), on(Side::Prefill, 0), again));
+    assert!(leases.dispatched(gateway, LeaseId(3), on(Side::Encode, 0), again));
+    assert!(leases.completed(gateway, LeaseId(3), &done(Side::Prefill)));
+    let first = again + Duration::from_secs(1);
+    assert!(leases.expire(first).is_empty(), "the side's own deadline");
+    let swept = leases.expire(first + DISPATCH_TTL);
+    assert_eq!(swept.len(), 1, "and no second one");
+    assert_eq!(leases.get(gateway, LeaseId(3)), None);
+    assert_eq!(booked(&store, &[p, d]), [0, 0]);
+
+    // A single's lease is its one lease under any side.
+    let single = booking(gateway, 4, p, again);
+    leases.issue(single).expect("the key is free");
+    assert!(leases.dispatched(gateway, LeaseId(4), on(Side::Encode, 0), again));
+    let filed = leases.get(gateway, LeaseId(4)).map(|filed| filed.state);
+    assert_eq!(filed, Some(LeaseState::Dispatched { at: again }));
+}
+
 /// The pair a decode call reads ahead of its decision is the lease's own:
 /// its prefill's worker, then the worker and the rank of the decode its
 /// first decision chose for the target the prefill's dispatch took, the
@@ -1011,7 +1169,7 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
         let held = store.held_pair(owner, LeaseId(id));
         assert!(store.unlocked(), "the turn is given back");
         assert_eq!(file(), before, "the read moves nothing");
-        held.map(|(prefill, decode, _, issued)| (prefill, decode, issued))
+        held.map(|(prefill, decode, _, issued, _)| (prefill, decode, issued))
     };
     // No prefill was sent yet.
     assert_eq!(held(gateway, 1), Err(PrefillNotHeld));

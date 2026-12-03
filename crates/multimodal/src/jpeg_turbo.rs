@@ -304,16 +304,26 @@ mod neon {
 /// is dispatched by `multiversion`; the clone for a core without AVX2 is the
 /// pixel formula. No `unsafe` of its own: the words move through `bytemuck`
 /// casts of exact-size arrays.
+///
+/// A build with AVX2 on for all of its code runs the pixel formula and calls
+/// no kernel: `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
 mod avx2 {
     use core::arch::x86_64::{
         __m128i, _mm_add_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi16,
         _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
     };
 
-    use multiversion::{multiversion, target::match_target};
+    use multiversion::multiversion;
 
-    use crate::vision::rgb_runs::avx2::{interleave16, place};
+    use crate::vision::rgb_runs::avx2::{interleave16, kernel_or_plain, place};
 
     /// The leading whole blocks of sixteen CMYK pixels of `buf` (`4 * n`
     /// bytes) converted in place to RGB at `3i`; returns the pixels done, the
@@ -328,10 +338,7 @@ mod avx2 {
 
     #[multiversion(targets("x86_64+avx2"))]
     fn convert_blocks(buf: &mut [u8]) -> usize {
-        match_target! {
-            "x86_64+avx2" => convert_blocks_avx2(buf),
-            _ => super::convert_pixels(buf, 0),
-        }
+        kernel_or_plain!(convert_blocks_avx2(buf), super::convert_pixels(buf, 0))
     }
 
     /// The masks that gather plane `p` of sixteen four-byte pixels from the
@@ -555,6 +562,15 @@ fn segment(bytes: &[u8], wanted: impl Fn(u8) -> bool) -> Option<(u8, &[u8], usiz
             }
         }
     }
+}
+
+/// The part of a JPEG before its entropy-coded data: the bytes up to the end
+/// of the first scan header, by [`segment`]'s walk. Every table, the frame
+/// header and the metadata a reader of the header wants stand in it. None
+/// where the walk meets no scan header.
+pub(crate) fn header_part(bytes: &[u8]) -> Option<&[u8]> {
+    let (_, _, end) = segment(bytes, |marker| marker == 0xDA)?;
+    bytes.get(..end)
 }
 
 /// Whether `marker` opens a frame header: SOF0 to SOF15, less DHT, JPG and
@@ -895,7 +911,10 @@ pub fn decode_jpeg_rgb(bytes: &[u8]) -> Option<DynamicImage> {
                 return None;
             }
         };
-        let mut buf = buffer_pool::take(nbytes);
+        // A frame under the pool's floor is kept between requests like the
+        // longer ones (`take_kept`): the library writes every byte of it on
+        // the same road, so nothing in it has to be zero.
+        let mut buf = buffer_pool::take_kept(nbytes);
         // The frame's last row carries a sentinel into the call: the library
         // writes the frame top to bottom, so the row is overwritten only when
         // the write reached the end of the frame (`kept` below).
@@ -1053,7 +1072,7 @@ mod tests {
         .expect("fixture")
     }
 
-    fn fnv1a(bytes: &[u8]) -> u64 {
+    pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
         bytes.iter().fold(0xcbf29ce484222325_u64, |h, &b| {
             (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
         })
@@ -2047,6 +2066,43 @@ mod buffer_pool_tests {
                 second.as_bytes() == reference.as_slice(),
                 "the pixels differ on the reused buffer"
             );
+        });
+    }
+
+    /// A frame under the pool's floor is a pooled buffer too: the decode of a
+    /// 100x100 image (30,000 bytes) takes the lowest class, the next decode
+    /// takes the buffer the first one returned, and both hold the pixels the
+    /// frame held when it was allocated zeroed for its request (their
+    /// FNV-1a 64 hash, read before the decode took a kept buffer).
+    #[test]
+    fn a_frame_under_the_floor_is_decoded_into_a_kept_buffer_with_the_same_pixels() {
+        if !turbojpeg_or_skip("the small pooled decode test") {
+            return;
+        }
+        static MINE: BufferPool = BufferPool::new();
+        buffer_pool::with_pool(&MINE, || {
+            let bytes = std::fs::read(format!(
+                "{}/tests/fixtures/images/small.jpg",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .expect("fixture");
+            let first = decode_jpeg_rgb(&bytes).expect("decoded");
+            assert_eq!(first.as_bytes().len(), 30_000);
+            assert_eq!(tests::fnv1a(first.as_bytes()), 0x4ee5fa805d60fea5);
+            let address = first.as_bytes().as_ptr();
+            buffer_pool::recycle_image(first);
+            assert_eq!(
+                MINE.held(),
+                buffer_pool::SMALLEST,
+                "the small frame's buffer is back in the lowest class"
+            );
+            let second = decode_jpeg_rgb(&bytes).expect("decoded");
+            assert_eq!(
+                second.as_bytes().as_ptr(),
+                address,
+                "the second decode took the first's buffer"
+            );
+            assert_eq!(tests::fnv1a(second.as_bytes()), 0x4ee5fa805d60fea5);
         });
     }
 

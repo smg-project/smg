@@ -1,5 +1,6 @@
 //! What a registration or removal workflow's steps do, done on the registry's
-//! events for a worker with no workflow here: one imported from a mesh peer.
+//! events for a worker with no workflow here: one imported from a mesh peer,
+//! or one a controller's worker list told (`--grand-central-address`).
 
 use std::sync::Arc;
 
@@ -84,8 +85,17 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     });
 }
 
-/// Submits the tokenizer job a local registration's step would. A worker of
-/// local origin is left to that step, which runs right after its event.
+/// Whether no workflow here registered the worker: a mesh peer's import, and
+/// every worker of a gateway under a controller, whose list alone writes the
+/// registry.
+fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
+    context.follows_controller()
+        || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
+}
+
+/// Submits the tokenizer job a local registration's step would, for a worker
+/// no workflow registered here. Any other worker is left to that step, which
+/// runs right after its event.
 async fn load_tokenizer_of_import(
     context: &AppContext,
     worker_id: &WorkerId,
@@ -93,7 +103,7 @@ async fn load_tokenizer_of_import(
 ) {
     let model_id = worker.model_id();
     if !worker.connection_mode().uses_grpc_pipeline()
-        || context.worker_registry.origin_of(worker_id) != Some(WorkerOrigin::Mesh)
+        || !registered_by_no_workflow(context, worker_id)
         || context.tokenizer_registry.contains(model_id)
     {
         return;

@@ -8,9 +8,10 @@
 //! the queues on every release, capacity growth and starvation tick.
 
 use std::{
-    cmp::Reverse,
-    collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -23,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::{
-    inflight::InflightHandle,
+    inflight::{AdmissionOrder, InflightHandle},
     queue::{ClassQueue, FifoClassQueue, Waiter},
     slots::SlotPool,
     Class, ClassRuntimeConfig, SchedulerSettings,
@@ -81,7 +82,15 @@ pub enum RejectionReason {
 pub struct PriorityScheduler {
     slot_pool: SlotPool,
     class_queues: [Arc<dyn ClassQueue>; 4],
-    inflight_registry: RwLock<HashMap<RequestId, Arc<InflightHandle>>>,
+    /// The requests in flight, each class in the order it admitted them.
+    /// Only [`Self::find_preemption_victim`] reads it.
+    inflight_registry: RwLock<[AdmissionOrder; 4]>,
+    /// Per class, the in-flight requests still counted as ahead of their
+    /// first byte. Never below the preemptible handles of that class in the
+    /// registry: a handle is counted before it is inserted and leaves the
+    /// count only once it can no longer be chosen as a victim. It lets
+    /// [`Self::find_preemption_victim`] answer "none" without a walk.
+    ahead_of_first_byte: [AtomicU32; 4],
     /// Arc so the dispatcher task can await on it without holding a strong
     /// reference to the scheduler. On scheduler `Drop` we fire `notify_one`
     /// so the dispatcher wakes, observes the failed `Weak::upgrade`, and
@@ -136,7 +145,8 @@ impl PriorityScheduler {
         Ok(Arc::new(Self {
             slot_pool: SlotPool::new(capacity, desired),
             class_queues,
-            inflight_registry: RwLock::new(HashMap::new()),
+            inflight_registry: RwLock::new(Class::ALL.map(|_| AdmissionOrder::new())),
+            ahead_of_first_byte: Default::default(),
             release_notify: Arc::new(Notify::new()),
             class_config,
             reserved_floor,
@@ -164,12 +174,14 @@ impl PriorityScheduler {
     /// Caller already acquired a slot via the pool.
     fn register_inflight(self: &Arc<Self>, class: Class, request_id: RequestId) -> SchedulerPermit {
         let handle = Arc::new(InflightHandle::new(class, request_id));
-        self.inflight_registry
-            .write()
-            .insert(handle.request_id().clone(), Arc::clone(&handle));
+        // Counted before the registry shows it, so the count never reads
+        // below the preemptible handles a walk could find.
+        self.ahead_of_first_byte[class as usize].fetch_add(1, Ordering::AcqRel);
+        let place = self.inflight_registry.write()[class as usize].push(Arc::clone(&handle));
         SchedulerPermit {
             scheduler: Arc::clone(self),
             handle,
+            place,
         }
     }
 
@@ -223,6 +235,7 @@ impl PriorityScheduler {
                 // fall through to enqueue. A successful mark therefore does
                 // not guarantee this preemptor benefits.
                 if victim.try_mark_preempted() {
+                    self.leave_ahead_count(&victim);
                     info!(
                         victim_id = %victim.request_id().0,
                         victim_class = ?victim.class(),
@@ -253,30 +266,30 @@ impl PriorityScheduler {
         }
 
         // Slow path: enqueue and wait. The waiter holds a child cancel
-        // token of the caller's `cancel` so the queue's
-        // `drop_cancelled_head` GC sees the cancellation regardless of
-        // which select arm fires below — client cancel propagates via
-        // the parent, queue timeout fires the child explicitly.
+        // token of the caller's `cancel`: a client cancel marks it at
+        // once, so the dispatcher's `drop_cancelled_head` can drop it at
+        // the head before the guard below takes it out with `leave`.
         let (tx, rx) = oneshot::channel::<SchedulerPermit>();
         let waiter_cancel = cancel.child_token();
         let waiter = Waiter::new(class, waiter_cancel.clone(), request_id, tx);
-        if self.class_queues[class as usize]
-            .try_enqueue(waiter)
-            .is_err()
-        {
+        let queue: &dyn ClassQueue = &*self.class_queues[class as usize];
+        let Ok(ticket) = queue.try_enqueue(waiter) else {
             return AdmitOutcome::Rejected(RejectionReason::QueueFull);
-        }
+        };
         let enqueued_at = Instant::now();
         // The client may go away while we are queued: nothing fires `cancel`
         // (the middleware cannot see a disconnect before the handler runs),
         // the response future is dropped and this future with it. The guard
         // records that exit (the wait, the `client_cancelled` outcome) and
-        // reaps the waiter; without it an abandoned wait left no trace in
-        // any counter, only in the queue-depth gauge until the dispatcher
-        // found the closed receiver.
+        // takes the waiter out of its queue; without it an abandoned wait
+        // left no trace in any counter, only in the queue-depth gauge until
+        // the dispatcher found the closed receiver.
         let mut queued = QueuedWait {
             class,
             enqueued_at,
+            queue,
+            ticket,
+            admitted: false,
             waiter_cancel: waiter_cancel.clone(),
             release_notify: Arc::clone(&self.release_notify),
             outcome_reached: false,
@@ -303,19 +316,31 @@ impl PriorityScheduler {
             () = cancel.cancelled() => AdmitOutcome::Rejected(RejectionReason::ClientCancelled),
         };
         queued.outcome_reached = true;
+        queued.admitted = matches!(outcome, AdmitOutcome::Admitted(_));
         super::metrics::record_queue_wait(class, enqueued_at.elapsed());
-        // The guard's drop marks the waiter cancelled and kicks the
-        // dispatcher, on this path as on the abandoned one.
+        // The guard's drop takes a waiter that was not admitted out of its
+        // queue, marks it cancelled and kicks the dispatcher, on this path
+        // as on the abandoned one.
         drop(queued);
         outcome
     }
 
     /// Remove a handle from the registry, release its slot, and notify
     /// the dispatcher. Called from [`SchedulerPermit`]'s `Drop`.
-    fn release_inflight(&self, handle: &InflightHandle) {
-        self.inflight_registry.write().remove(handle.request_id());
+    fn release_inflight(&self, handle: &InflightHandle, place: usize) {
+        self.inflight_registry.write()[handle.class() as usize].remove(place, handle);
+        self.leave_ahead_count(handle);
         self.slot_pool.release(handle.class());
         self.release_notify.notify_one();
+    }
+
+    /// Take `handle` out of its class's count of requests ahead of their
+    /// first byte. The first-byte mark, a preemption and the release all
+    /// call this; the handle answers `true` to the first of them alone.
+    fn leave_ahead_count(&self, handle: &InflightHandle) {
+        if handle.leave_ahead_count() {
+            self.ahead_of_first_byte[handle.class() as usize].fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Test-only in-flight count for a class. Lets sibling-module tests
@@ -333,19 +358,39 @@ impl PriorityScheduler {
     /// pre-TTFT (`is_preemptible`). Among those, prefer the **lowest
     /// class** (cheapest to cancel) and, within that class, the
     /// **most-recently-admitted** request (least upstream work wasted).
-    /// `Reverse(class)` makes the lowest class sort highest under
-    /// `max_by_key`; `admitted_at` then breaks ties toward the newest.
+    /// The registry keeps each class in admission order, so the walk takes
+    /// the classes from the lowest, reads a class from its newest request
+    /// and stops at the first one that is eligible. A request it passes on
+    /// the way (past its first byte, or already preempted) can never be
+    /// eligible again and leaves the order there, so no later walk passes
+    /// it a second time.
     ///
-    /// Read-locks the registry only; never mutates. Callers gate this on
+    /// Write-locks the registry for that. Callers gate this on
     /// `class_config[class].can_preempt`, so it runs only on the
     /// contention path for a preempt-capable class — never the hot path.
     fn find_preemption_victim(&self, waiter_class: Class) -> Option<Arc<InflightHandle>> {
-        self.inflight_registry
-            .read()
-            .values()
-            .filter(|h| h.class() < waiter_class && h.is_preemptible())
-            .max_by_key(|h| (Reverse(h.class()), h.admitted_at()))
-            .cloned()
+        // A class that holds no request ahead of its first byte could only
+        // answer `None`, one step per request it has in flight.
+        let ahead = |class: &Class| {
+            *class < waiter_class
+                && self.ahead_of_first_byte[*class as usize].load(Ordering::Acquire) > 0
+        };
+        if !Class::ALL.iter().any(ahead) {
+            return None;
+        }
+        let mut registry = self.inflight_registry.write();
+        Class::ALL
+            .iter()
+            .filter(|class| ahead(class))
+            .find_map(|class| {
+                registry[*class as usize]
+                    .newest_kept(|handle| {
+                        #[cfg(test)]
+                        victim_walk::step();
+                        handle.is_preemptible()
+                    })
+                    .cloned()
+            })
     }
 
     /// Poll the slot pool for up to `budget` for a slot to free under
@@ -728,28 +773,35 @@ impl PriorityScheduler {
     }
 }
 
-/// A queued admission's exit guard. On every exit it marks the waiter
-/// cancelled so the queue's `drop_cancelled_head` reaps it (harmless if the
-/// waiter was already popped: the token has no other readers) and kicks the
-/// dispatcher so head GC runs promptly (without this, a `queue_size = 1`
-/// queue could reject the *next* admit as QueueFull for up to one periodic
-/// tick even though the head waiter is gone). When no outcome was reached,
-/// the future was dropped while queued (the client disconnected): the wait
-/// and the `client_cancelled` outcome are recorded here, since the caller
-/// never sees a result to record.
-struct QueuedWait {
+/// A queued admission's exit guard. On every exit without an admission it
+/// takes the waiter out of its queue, wherever it stands, so the queue's
+/// depth, its limit check and its gauge stop counting it at once (a waiter
+/// that stayed counted until it reached the head let the queue reject the
+/// *next* admit as QueueFull against waiters that were gone). On every exit
+/// it also marks the waiter cancelled (harmless if the waiter was already
+/// popped: the token has no other readers) and kicks the dispatcher. When
+/// no outcome was reached, the future was dropped while queued (the client
+/// disconnected): the wait and the `client_cancelled` outcome are recorded
+/// here, since the caller never sees a result to record.
+struct QueuedWait<'a> {
     class: Class,
     enqueued_at: Instant,
+    queue: &'a dyn ClassQueue,
+    ticket: u64,
+    admitted: bool,
     waiter_cancel: CancellationToken,
     release_notify: Arc<Notify>,
     outcome_reached: bool,
 }
 
-impl Drop for QueuedWait {
+impl Drop for QueuedWait<'_> {
     fn drop(&mut self) {
         if !self.outcome_reached {
             super::metrics::record_queue_wait(self.class, self.enqueued_at.elapsed());
             super::metrics::record_admit(self.class, super::metrics::outcome::CLIENT_CANCELLED);
+        }
+        if !self.admitted {
+            self.queue.leave(self.ticket);
         }
         self.waiter_cancel.cancel();
         self.release_notify.notify_one();
@@ -824,6 +876,8 @@ fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue> 
 pub struct SchedulerPermit {
     scheduler: Arc<PriorityScheduler>,
     handle: Arc<InflightHandle>,
+    /// Where the registry holds `handle` within its class.
+    place: usize,
 }
 
 impl SchedulerPermit {
@@ -840,7 +894,11 @@ impl SchedulerPermit {
     /// elapsed in millis, clamped by the handle to `[1, u64::MAX - 1]`.
     pub fn try_mark_first_byte(&self) -> bool {
         let now_ms = self.handle.admitted_at().elapsed().as_millis() as u64;
-        self.handle.try_mark_first_byte(now_ms)
+        let marked = self.handle.try_mark_first_byte(now_ms);
+        if marked {
+            self.scheduler.leave_ahead_count(&self.handle);
+        }
+        marked
     }
 
     /// Clone of the scheduler-owned cancel token for this request. The
@@ -865,7 +923,7 @@ impl std::fmt::Debug for SchedulerPermit {
 
 impl Drop for SchedulerPermit {
     fn drop(&mut self) {
-        self.scheduler.release_inflight(&self.handle);
+        self.scheduler.release_inflight(&self.handle, self.place);
     }
 }
 
@@ -875,6 +933,26 @@ impl Drop for SchedulerPermit {
 impl Permit for SchedulerPermit {
     fn first_data_frame(&mut self) -> bool {
         self.try_mark_first_byte()
+    }
+}
+
+/// Counts, on the calling thread, the handles
+/// [`PriorityScheduler::find_preemption_victim`] inspects, so a test pins
+/// the cost of its walk without a clock.
+#[cfg(test)]
+mod victim_walk {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn step() {
+        STEPS.with(|steps| steps.set(steps.get() + 1));
+    }
+
+    pub(super) fn take() -> u64 {
+        STEPS.with(|steps| steps.replace(0))
     }
 }
 

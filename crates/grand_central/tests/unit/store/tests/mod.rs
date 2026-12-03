@@ -42,9 +42,10 @@ mod counts;
 mod deciders;
 mod gateways;
 mod host_count;
+mod late;
 mod leases;
 mod pairs;
-mod pins;
+pub(crate) mod pins;
 mod snapshots;
 mod turn;
 mod workers;
@@ -63,7 +64,6 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
 
 fn ready(store: &MemoryStore, key: &str) -> WorkerId {
     let id = store.upsert(facts(key, 1)).id();
-    store.publish_now();
     let revision = store.row(id).expect("the row").revision;
     store
         .set_status(id, WorkerStatus::Ready, revision)
@@ -275,6 +275,7 @@ fn decode_side(target: WorkerId) -> DecodeSide {
         state: LeaseState::ISSUED,
         tokens: 0,
         target_index: 0,
+        untold: false,
     }
 }
 

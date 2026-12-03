@@ -12,6 +12,7 @@ use super::*;
 mod backends;
 mod fence;
 mod lost_records;
+mod named_leave;
 mod transitions;
 mod uncertain_writes;
 

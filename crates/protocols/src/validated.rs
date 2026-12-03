@@ -254,12 +254,15 @@ fn deserialize_detail(message: &str) -> (Option<Cow<'_, str>>, &str) {
         Some((head, mut reason)) if is_path(head) => {
             // A reader that read a buffered value itself (an item's message,
             // a message's part) puts the path it tracked in front of the
-            // reason, under serde's: the two fold into one path.
+            // reason, under serde's: the two fold into one path, extended in
+            // place.
             let mut path = Cow::Borrowed(head);
             while !opens_a_reason(reason) {
                 match reason.split_once(": ") {
                     Some((inner, rest)) if is_path(inner) => {
-                        path = Cow::Owned(format!("{path}.{inner}"));
+                        let folded = path.to_mut();
+                        folded.push('.');
+                        folded.push_str(inner);
                         reason = rest;
                     }
                     _ => break,
@@ -1076,40 +1079,120 @@ where
         // request's 2,652 allocation calls, measured 2026-10-21.) Any other
         // content type goes to axum's extractor as a whole, which decides what
         // it accepts and how it refuses.
-        let Json(mut data) = if has_plain_json_content_type(&req) {
+        let data = if has_plain_json_content_type(&req) {
             let bytes = Bytes::from_request(req, state)
                 .await
                 .map_err(|err| json_rejection(JsonRejection::from(err)))?;
-            // The body is checked as text once, as a whole: a parse from bytes
-            // checks every key and every string on its own.
-            let direct = std::str::from_utf8(&bytes).ok().and_then(|text| {
-                crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok()
-            });
-            match direct {
-                Some(data) => Json(data),
-                None => Json::<T>::from_bytes(&bytes).map_err(json_rejection)?,
+            // A body long enough to hold this thread for milliseconds is
+            // read on the blocking pool; every other one here, as before.
+            if bytes.len() >= PARSE_OFFLOAD_MIN_BYTES {
+                return read_on_pool(bytes).await;
             }
+            typed(&bytes)?
         } else {
-            Json::<T>::from_request(req, state)
+            let Json(data) = Json::<T>::from_request(req, state)
                 .await
-                .map_err(json_rejection)?
+                .map_err(json_rejection)?;
+            data
         };
+        checked(data)
+    }
+}
 
-        // Normalize the request (apply defaults based on other fields)
-        data.normalize();
+/// The least body, in bytes, that is parsed on the blocking pool.
+///
+/// A parse holds the thread it runs on for the body's length: 0.24 ns per
+/// byte of plain text and 0.80 ns per byte where the text holds an escape
+/// every 20 bytes (a chat body of one long message, release build, measured
+/// 2026-12-01). A runtime thread that parses 16 MiB answers nothing else for
+/// 4 to 14 ms, and the body limit is far above that. The pool's round trip
+/// costs the request 15 us at 16 KiB (four times the parse), 31 to 34 us at
+/// 1 MiB (4 to 14 percent) and 84 to 273 us at 16 MiB (2 percent): a body
+/// under this bound holds its thread for 7 ms at most and never pays the
+/// trip; from the bound on the trip is a few percent of the parse it moves.
+#[cfg(feature = "axum")]
+const PARSE_OFFLOAD_MIN_BYTES: usize = 8 * 1024 * 1024;
 
-        // Then, automatically validate the data
-        data.validate().map_err(|validation_errors| {
-            let (param, code) = first_violation(&validation_errors);
-            rejection(
-                StatusCode::BAD_REQUEST,
-                &code,
-                param,
-                message_of(&validation_errors),
-            )
-        })?;
+/// Bounds how many bodies are parsed on the blocking pool at once, to the
+/// host's parallelism: the pool itself grows to hundreds of threads, and a
+/// burst of long bodies parsed all at once would take the CPU from the
+/// runtime threads the offload frees.
+#[cfg(feature = "axum")]
+fn parse_permits() -> &'static tokio::sync::Semaphore {
+    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    PERMITS.get_or_init(|| {
+        let jobs = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        tokio::sync::Semaphore::new(jobs)
+    })
+}
 
-        Ok(ValidatedJson(data))
+/// A body under the plain JSON content type, parsed as `T`.
+#[cfg(feature = "axum")]
+fn typed<T: DeserializeOwned + 'static>(bytes: &[u8]) -> Result<T, Response> {
+    // The body is checked as text once, as a whole: a parse from bytes
+    // checks every key and every string on its own.
+    let direct = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| crate::kind_read::direct::<T, _>(|| serde_json::from_str::<T>(text)).ok());
+    match direct {
+        Some(data) => Ok(data),
+        None => Json::<T>::from_bytes(bytes)
+            .map(|Json(data)| data)
+            .map_err(json_rejection),
+    }
+}
+
+/// A parsed body, normalized and then validated.
+#[cfg(feature = "axum")]
+fn checked<T: Validate + Normalizable>(mut data: T) -> Result<ValidatedJson<T>, Response> {
+    // Normalize the request (apply defaults based on other fields)
+    data.normalize();
+
+    // Then, automatically validate the data
+    data.validate().map_err(|validation_errors| {
+        let (param, code) = first_violation(&validation_errors);
+        rejection(
+            StatusCode::BAD_REQUEST,
+            &code,
+            param,
+            message_of(&validation_errors),
+        )
+    })?;
+
+    Ok(ValidatedJson(data))
+}
+
+/// [`typed`] and [`checked`] of a body of [`PARSE_OFFLOAD_MIN_BYTES`] or
+/// more, as one job on the blocking pool behind one of the [`parse_permits`]:
+/// the request's task waits for the job and the runtime thread serves other
+/// requests meanwhile. The job reads the body's own bytes, shared by count.
+/// The permit rides in the job, so a request dropped while it waits still
+/// counts its running parse against the bound. The job runs inside the span
+/// the request's task is in, so a line the read logs (a normalize that
+/// warns) names its request as a read in place does. A parse that panics
+/// goes on unwinding in the request's task, where a parse in place would
+/// have raised it; a job the pool ends before it ran (a runtime that shuts
+/// down) is read in place.
+#[cfg(feature = "axum")]
+async fn read_on_pool<T>(bytes: Bytes) -> Result<ValidatedJson<T>, Response>
+where
+    T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+{
+    // The semaphore is never closed, so a permit is always handed.
+    let permit = parse_permits().acquire().await.ok();
+    let shared = bytes.clone();
+    let span = tracing::Span::current();
+    let job = tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        let _permit = permit;
+        typed::<T>(&shared).and_then(checked)
+    });
+    match job.await {
+        Ok(read) => read,
+        Err(failed) => match failed.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => typed::<T>(&bytes).and_then(checked),
+        },
     }
 }
 
@@ -3499,5 +3582,420 @@ mod path_tests {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
         assert!(content_type.starts_with("text/plain"), "{content_type}");
+    }
+}
+
+#[cfg(all(test, feature = "axum"))]
+mod pool_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde::Deserialize;
+
+    use super::*;
+
+    /// A body type that records the thread it was parsed on and the thread
+    /// it was normalized on.
+    #[derive(Debug, Deserialize, Validate)]
+    struct ReadOn {
+        #[serde(deserialize_with = "this_thread")]
+        parsed: Option<std::thread::ThreadId>,
+        #[serde(skip)]
+        normalized: Option<std::thread::ThreadId>,
+        #[validate(length(max = 3))]
+        tag: String,
+        pad: String,
+    }
+
+    fn this_thread<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<std::thread::ThreadId>, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Some(std::thread::current().id()))
+    }
+
+    impl Normalizable for ReadOn {
+        fn normalize(&mut self) {
+            self.normalized = Some(std::thread::current().id());
+        }
+    }
+
+    /// A JSON object of `len` bytes: the fields of `head`, then a pad that
+    /// fills the rest.
+    fn padded(head: &str, len: usize) -> String {
+        let open = format!(r#"{{{head},"pad":""#);
+        let pad = "a".repeat(len - open.len() - 2);
+        format!(r#"{open}{pad}"}}"#)
+    }
+
+    async fn read_on(body: String) -> Result<ReadOn, (StatusCode, Vec<u8>)> {
+        read_as(body).await
+    }
+
+    async fn read_as<T>(body: String) -> Result<T, (StatusCode, Vec<u8>)>
+    where
+        T: DeserializeOwned + Validate + Normalizable + Send + 'static,
+    {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+        match ValidatedJson::<T>::from_request(request, &()).await {
+            Ok(ValidatedJson(read)) => Ok(read),
+            Err(response) => {
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                Err((status, bytes.to_vec()))
+            }
+        }
+    }
+
+    /// A body under [`PARSE_OFFLOAD_MIN_BYTES`] is parsed, normalized and
+    /// validated on the thread that runs the request; a body of that length
+    /// is read by one job on the blocking pool. Both answer the same: the
+    /// value, and the refusal of a wrong type and of a failed validation.
+    #[tokio::test]
+    async fn a_body_is_read_on_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
+        let here = std::thread::current().id();
+        let (under, at) = (PARSE_OFFLOAD_MIN_BYTES - 1, PARSE_OFFLOAD_MIN_BYTES);
+        let valid = r#""parsed":0,"tag":"ok""#;
+
+        let Ok(read) = read_on(padded(valid, under)).await else {
+            panic!("a body under the bound is read");
+        };
+        assert_eq!((read.parsed, read.normalized), (Some(here), Some(here)));
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", under - valid.len() - 11)
+        );
+
+        let Ok(read) = read_on(padded(valid, at)).await else {
+            panic!("a body at the bound is read");
+        };
+        assert!(read.parsed.is_some_and(|thread| thread != here));
+        assert_eq!(read.normalized, read.parsed, "one job reads the body");
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", at - valid.len() - 11)
+        );
+
+        for refused in [r#""parsed":0,"tag":7"#, r#""parsed":0,"tag":"long""#] {
+            let (Err(in_place), Err(pooled)) = (
+                read_on(padded(refused, under)).await,
+                read_on(padded(refused, at)).await,
+            ) else {
+                panic!("{refused} is refused on both sides of the bound");
+            };
+            assert_eq!(in_place.0, StatusCode::BAD_REQUEST, "{refused}");
+            assert_eq!(in_place, pooled, "{refused}");
+        }
+    }
+
+    /// A body type that reads, from inside its parse, how many of the
+    /// [`parse_permits`] are free.
+    #[derive(Debug, Deserialize, Validate)]
+    struct FreePermits {
+        #[serde(deserialize_with = "free_permits")]
+        free: usize,
+        pad: String,
+    }
+
+    fn free_permits<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(parse_permits().available_permits())
+    }
+
+    impl Normalizable for FreePermits {}
+
+    /// The cases that take permits of the one parse semaphore of the process
+    /// run one at a time: two that each took all permits but one would wait
+    /// for each other.
+    static PERMIT_CASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A read on the blocking pool holds one of the [`parse_permits`] for as
+    /// long as it runs: with all but one of them taken, the job reads none
+    /// free from inside its parse.
+    #[tokio::test]
+    async fn a_read_on_the_blocking_pool_holds_a_permit_while_it_runs() {
+        let _alone = PERMIT_CASES.lock().await;
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let Ok(others) = u32::try_from(all - 1) else {
+            panic!("the permits are counted in 32 bits");
+        };
+        let Ok(_others) = parse_permits().acquire_many(others).await else {
+            panic!("the permits are never closed");
+        };
+        let head = r#""free":7"#;
+        let Ok(read) = read_as::<FreePermits>(padded(head, PARSE_OFFLOAD_MIN_BYTES)).await else {
+            panic!("a body at the bound is read");
+        };
+        assert_eq!(read.free, 0, "the job holds the one permit left");
+        assert_eq!(read.pad.len(), PARSE_OFFLOAD_MIN_BYTES - head.len() - 11);
+    }
+
+    /// A body at the bound waits for a permit: with every permit taken no
+    /// job reads it. The pool of the case has one thread, so its empty job
+    /// ends behind every job handed to the pool before it.
+    #[test]
+    fn a_body_at_the_bound_waits_while_every_permit_is_taken() {
+        let _alone = PERMIT_CASES.blocking_lock();
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+        else {
+            panic!("a runtime is built");
+        };
+        runtime.block_on(async {
+            let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+            let Ok(all) = u32::try_from(all) else {
+                panic!("the permits are counted in 32 bits");
+            };
+            let Ok(taken) = parse_permits().acquire_many(all).await else {
+                panic!("the permits are never closed");
+            };
+            let head = r#""free":7"#;
+            let mut read = std::pin::pin!(read_as::<FreePermits>(padded(
+                head,
+                PARSE_OFFLOAD_MIN_BYTES
+            )));
+            for _ in 0..2 {
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(read.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "no job reads the body while every permit is taken");
+                assert!(tokio::task::spawn_blocking(|| ()).await.is_ok());
+            }
+            drop(taken);
+            let Ok(read) = read.await else {
+                panic!("a body at the bound is read once a permit is free");
+            };
+            assert_eq!(read.pad.len(), PARSE_OFFLOAD_MIN_BYTES - head.len() - 11);
+        });
+    }
+
+    /// Set by the parse of [`Parked`] when it begins, and by the case when it
+    /// lets that parse go.
+    static PARKED_BEGAN: AtomicBool = AtomicBool::new(false);
+    static PARKED_GOES: AtomicBool = AtomicBool::new(false);
+
+    /// Parks the parse that reads it until the case lets it go, ten seconds
+    /// at most.
+    fn parked<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        PARKED_BEGAN.store(true, Ordering::SeqCst);
+        let waits = std::time::Instant::now();
+        while !PARKED_GOES.load(Ordering::SeqCst)
+            && waits.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(true)
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    #[expect(dead_code, reason = "the case drops the read before it answers")]
+    struct Parked {
+        #[serde(deserialize_with = "parked")]
+        parked: bool,
+        pad: String,
+    }
+
+    impl Normalizable for Parked {}
+
+    /// The permit of a read rides in its job: a request dropped while the
+    /// pool parses its body counts that parse against the bound until the
+    /// parse ends. The bound is read behind the drop and judged once the
+    /// parse is let go, so a regression fails the case and parks no thread.
+    #[tokio::test]
+    async fn a_request_dropped_while_its_body_is_parsed_holds_its_permit_until_the_parse_ends() {
+        let _alone = PERMIT_CASES.lock().await;
+        let all = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+        let Ok(others) = u32::try_from(all - 1) else {
+            panic!("the permits are counted in 32 bits");
+        };
+        let Ok(_others) = parse_permits().acquire_many(others).await else {
+            panic!("the permits are never closed");
+        };
+        let began = {
+            let mut read = std::pin::pin!(read_as::<Parked>(padded(
+                r#""parked":0"#,
+                PARSE_OFFLOAD_MIN_BYTES
+            )));
+            // The polls hand the body to the pool, where its parse parks at
+            // the first field.
+            let waits = std::time::Instant::now();
+            while !PARKED_BEGAN.load(Ordering::SeqCst)
+                && waits.elapsed() < std::time::Duration::from_secs(10)
+            {
+                let pending = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(
+                        std::future::Future::poll(read.as_mut(), cx).is_pending(),
+                    )
+                })
+                .await;
+                assert!(pending, "the read waits for its parked parse");
+                tokio::task::yield_now().await;
+            }
+            PARKED_BEGAN.load(Ordering::SeqCst)
+        };
+        // The request is gone while its parse still runs.
+        let free_behind_the_drop = parse_permits().available_permits();
+        PARKED_GOES.store(true, Ordering::SeqCst);
+        assert!(began, "the parse began");
+        assert_eq!(
+            free_behind_the_drop, 0,
+            "the permit came back before the parse ended"
+        );
+    }
+
+    /// Set by the probe of the stall case when the runtime thread runs it.
+    static PROBE_ANSWERED: AtomicBool = AtomicBool::new(false);
+
+    /// Reads, from inside the parse, whether the probe is answered: the
+    /// parse waits for it up to two seconds.
+    fn probe_answered<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        let waits = std::time::Instant::now();
+        while !PROBE_ANSWERED.load(Ordering::SeqCst)
+            && waits.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(PROBE_ANSWERED.load(Ordering::SeqCst))
+    }
+
+    #[derive(Debug, Deserialize, Validate)]
+    struct Stalls {
+        #[serde(deserialize_with = "probe_answered")]
+        answered: bool,
+        pad: String,
+    }
+
+    impl Normalizable for Stalls {}
+
+    /// On one runtime thread, a second future (the probe, where a served
+    /// gateway holds a second request) runs while a route parses a long
+    /// body: the parse does not hold the thread. The body goes through the
+    /// route's handler, as a served request does.
+    #[tokio::test]
+    async fn a_probe_is_answered_while_a_route_parses_a_long_body_on_one_runtime_thread() {
+        async fn route(ValidatedJson(body): ValidatedJson<Stalls>) -> String {
+            format!("{} {}", body.answered, body.pad.len())
+        }
+
+        let body = padded(r#""answered":0"#, PARSE_OFFLOAD_MIN_BYTES);
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap_or_default();
+        axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+        let probe = async { PROBE_ANSWERED.store(true, Ordering::SeqCst) };
+        let (response, ()) = tokio::join!(axum::handler::Handler::call(route, request, ()), probe);
+        let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        assert_eq!(
+            String::from_utf8_lossy(&answer),
+            format!("true {}", PARSE_OFFLOAD_MIN_BYTES - 23),
+            "the probe waited for the parse"
+        );
+    }
+
+    /// A body type whose normalize panics; the panic's message names the
+    /// thread it was raised on.
+    #[derive(Deserialize, Validate)]
+    struct Panics {
+        pad: String,
+    }
+
+    impl Normalizable for Panics {
+        fn normalize(&mut self) {
+            std::panic::resume_unwind(Box::new(format!(
+                "the read of {} bytes of pad panics on {:?}",
+                self.pad.len(),
+                std::thread::current().id()
+            )));
+        }
+    }
+
+    /// A read that panics ends the task that asked for it with its own panic
+    /// on both sides of [`PARSE_OFFLOAD_MIN_BYTES`]: raised on the blocking
+    /// pool, it goes on unwinding where a read in place raises it.
+    #[test]
+    fn a_read_that_panics_unwinds_in_the_task_that_asked_on_both_sides_of_the_bound() {
+        let here = std::thread::current().id();
+        for (len, pooled) in [
+            (PARSE_OFFLOAD_MIN_BYTES - 1, false),
+            (PARSE_OFFLOAD_MIN_BYTES, true),
+        ] {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                panic!("a runtime is built");
+            };
+            let pad = len - r#"{"pad":""}"#.len();
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"pad":"{}"}}"#, "a".repeat(pad))))
+                .unwrap_or_default();
+            axum::extract::DefaultBodyLimit::max(2 * PARSE_OFFLOAD_MIN_BYTES).apply(&mut request);
+            let Err(raised) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime
+                    .block_on(ValidatedJson::<Panics>::from_request(request, &()))
+                    .is_ok()
+            })) else {
+                panic!("a read of {len} bytes that panics ends its task");
+            };
+            let message = raised.downcast_ref::<String>().map_or("", String::as_str);
+            let in_place = format!("the read of {pad} bytes of pad panics on {here:?}");
+            assert!(
+                message.starts_with(&format!("the read of {pad} bytes of pad panics on ")),
+                "{len} bytes: {message}"
+            );
+            assert_eq!(message != in_place, pooled, "{len} bytes: {message}");
+        }
+    }
+
+    /// A body whose job the blocking pool ends before it ran (a runtime that
+    /// shuts down) is read in place: parsed, normalized and validated on the
+    /// thread that runs the request, to the value of a body under the bound.
+    #[test]
+    fn a_body_the_pool_never_ran_is_read_in_place() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
+        let (Ok(ended), Ok(serves)) = (runtime(), runtime()) else {
+            panic!("two runtimes are built");
+        };
+        let pool_of_the_ended = ended.handle().clone();
+        drop(ended);
+        let here = std::thread::current().id();
+        let valid = r#""parsed":0,"tag":"ok""#;
+        let read = serves.block_on(async {
+            let _entered = pool_of_the_ended.enter();
+            read_on(padded(valid, PARSE_OFFLOAD_MIN_BYTES)).await
+        });
+        let Ok(read) = read else {
+            panic!("a body the pool never ran is read");
+        };
+        assert_eq!((read.parsed, read.normalized), (Some(here), Some(here)));
+        assert_eq!(
+            (read.tag.as_str(), read.pad.len()),
+            ("ok", PARSE_OFFLOAD_MIN_BYTES - valid.len() - 11)
+        );
     }
 }

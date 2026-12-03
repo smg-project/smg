@@ -26,7 +26,7 @@ impl Replica {
     fn new() -> Self {
         Self {
             objects: Arc::new(Objects::new(Arc::new(WorkerRegistry::new()))),
-            store: MemoryStore::with_publish_window(Duration::ZERO),
+            store: MemoryStore::new(),
         }
     }
 
@@ -35,9 +35,8 @@ impl Replica {
     fn add(&self, facts: WorkerFacts) -> (WorkerId, Arc<dyn Worker>) {
         let written = self.objects.upsert(&self.store, facts, Registrant::Control);
         let id = written.expect("the store takes the write").id();
-        let stored = self.store.row(id).expect("the registered record");
+        let stored = self.objects.read_row(id).expect("the registered record");
         self.objects.connect_row(&self.store, id, stored.revision);
-        self.store.publish_now();
         let registry = self.objects.registry();
         let object = registry.get_by_url(&stored.facts.key);
         (id, object.expect("an object"))

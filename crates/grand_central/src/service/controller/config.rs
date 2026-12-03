@@ -319,11 +319,7 @@ impl Config {
         if self.controller_id.is_empty() {
             return Err(ConfigError::EmptyControllerId);
         }
-        if !self
-            .controller_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        {
+        if !id_formed(&self.controller_id) {
             return Err(ConfigError::MalformedControllerId(
                 self.controller_id.clone(),
             ));
@@ -547,6 +543,16 @@ fn ends_in_a_number(host: &str) -> bool {
         .or_else(|| last.strip_prefix("0X"))
         .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
     hexadecimal || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `id` has a controller id's form: its characters are letters,
+/// digits, `.`, `_` and `-`.
+///
+/// One rule is read in two places. [`Config::validate`] holds a replica's
+/// own id to it, and a `StepDown` holds the successor it names to it.
+pub(crate) fn id_formed(id: &str) -> bool {
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// A controller setting refused by name.

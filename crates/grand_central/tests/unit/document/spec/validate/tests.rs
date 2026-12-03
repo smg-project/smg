@@ -8,19 +8,16 @@ use crate::{
 /// a pair, under a cap or under none. A cap under the pair makes the
 /// document's engine read a worker's count of a key's requests, the
 /// schema's default cap as one that is written. A rule that keeps what
-/// it places from the profile runs under a pair in the build of a host
-/// that holds its decisions, where each side of a pick states its own
-/// word. In the build of a host whose leases are on file it is refused
-/// by that field's name, and the refusal says why: that host tells a
-/// lease's words off a file, which keeps no word of a pair's side.
+/// it places from the profile runs under a pair in the build of either
+/// host. A host that makes the lifecycle's calls by the decision in its
+/// own hand tells each side by the pick it holds, where each side states
+/// its own word. One that tells a lease's words off a file of leases
+/// tells each side by the word its file keeps for that side.
 ///
 /// Under `epd` the rule runs on the pair's two sides, under either word,
-/// in the build of a host that holds its decisions. A cap makes the
-/// document's engine read a key's count as under a pair. The build of a
-/// host whose leases are on file takes the rule that tells its stages,
-/// with a cap or with none. It refuses the one that keeps what it places
-/// from the profile, by that field's name, and its reason names the `epd`
-/// plan.
+/// in the build of either host: an encode request's pair is filed as a
+/// pair's is. A cap makes the document's engine read a key's count as
+/// under a pair.
 ///
 /// A gateway's sticky map places each role of a pair under that role's
 /// own key, and hands its policy no request it placed
@@ -50,7 +47,7 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
     }
     let untold = r#"{"sticky_header":"x-session-id","inflight_cap":65535,"rule_placed":"untold"}"#;
     assert_eq!(under("pd-pair", pair, untold), None);
-    let some = StageRegistry::builtin().without_lifecycle();
+    let some = StageRegistry::builtin();
     let on_file = |sessions: &str| {
         spec_with_binding(&format!(
             r#"{{"plan":"pd-pair","profiles":{pair},"sessions":{sessions}}}"#
@@ -59,22 +56,7 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
         .err()
     };
     assert_eq!(on_file(uncapped), None, "a rule that tells its stages");
-    let refused = on_file(untold);
-    assert_eq!(
-        refused,
-        Some(SpecError::BadSessions {
-            index: 0,
-            name: "rule_placed",
-            reason: UNTOLD_ON_FILE,
-        })
-    );
-    assert_eq!(
-        refused.map(|err| err.to_string()),
-        Some(format!(
-            "binding 0: sessions rule_placed is not {UNTOLD_ON_FILE}"
-        ))
-    );
-    assert!(UNTOLD_ON_FILE.ends_with("a file of leases keeps no side's word"));
+    assert_eq!(on_file(untold), None, "a rule that keeps what it places");
     // The single plan takes each of the three, under either host.
     for rule in [uncapped, untold, r#"{"sticky_header":"x-session-id"}"#] {
         let single = spec_with_binding(&format!(r#"{{"profile":"q","sessions":{rule}}}"#));
@@ -101,30 +83,10 @@ fn a_sessions_rule_runs_under_a_pair_and_under_epd_by_its_hosts_calls() {
         "a rule that tells its stages"
     );
     assert_eq!(epd_on_file(capped), Ok(true), "a cap reads the count");
-    let refused = epd_on_file(untold).err();
     assert_eq!(
-        refused,
-        Some(SpecError::BadSessions {
-            index: 0,
-            name: "rule_placed",
-            reason: UNTOLD_ON_FILE_EPD,
-        })
-    );
-    let path = refused.as_ref().map(SpecError::field_path);
-    assert_eq!(path.as_deref(), Some("bindings[0].sessions.rule_placed"));
-    // Each plan's refusal as an operator reads it: the pair's words stand
-    // as they stood, and the other names its own plan.
-    assert_eq!(
-        refused.map(|err| err.to_string()),
-        Some(
-            "binding 0: sessions rule_placed is not `told` under the epd plan in this build: \
-             a file of leases keeps no side's word"
-                .to_string()
-        )
-    );
-    assert_eq!(
-        UNTOLD_ON_FILE,
-        "`told` under the pd-pair plan in this build: a file of leases keeps no side's word"
+        epd_on_file(untold),
+        Ok(false),
+        "a rule that keeps what it places"
     );
     let counts =
         |sessions: &str| built("epd", epd, sessions).map(|built| built.needs().session_in_flight);
@@ -327,6 +289,22 @@ fn a_sessions_rule_names_the_sides_of_a_pair_it_covers() {
         };
         let refused = bound(binding, &named(sides)).validate().err();
         assert_eq!(refused, Some(lacking), "{sides}");
+    }
+    // A canary's profile of a side is held to the same, by its own path,
+    // over a catalog that takes a pair's canary. Under a rule that covers
+    // the side it stands.
+    let says = StageRegistry::builtin().following_first_decisions();
+    for (sides, side) in [(r#"["decode"]"#, "prefill"), (r#"["prefill"]"#, "decode")] {
+        let canary = format!(r#""canary":{{"profiles":{{"{side}":"sticky"}},"percent":5}}"#);
+        let binding = format!("{plain},{canary}");
+        let lacking = SpecError::NotInBuild {
+            path: format!("bindings[0].canary.profiles.{side}"),
+            what: BY_RULE_ON_A_SIDE_LEFT_OUT,
+        };
+        let refused = bound(&binding, &named(sides)).validate_in(&says, &[]);
+        assert_eq!(refused.err(), Some(lacking), "{sides}");
+        let covered = bound(&binding, "").validate_in(&says, &[]);
+        assert_eq!(covered.err(), None, "{side}");
     }
     assert_eq!(
         BY_RULE_ON_A_SIDE_LEFT_OUT,

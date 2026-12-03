@@ -710,7 +710,7 @@ fn ruled_pair_plan_with(set: impl FnOnce(&mut SessionsSpec)) -> AppliedSpec {
         serde_json::from_str(document).expect("a document of this build");
     let rule = document.bindings[0].sessions.as_mut();
     set(rule.expect("the pair's rule"));
-    staged(&document, &StageRegistry::builtin().without_lifecycle())
+    staged(&document, &StageRegistry::builtin())
 }
 
 /// A decode call the rule places on another decode than its pair's first

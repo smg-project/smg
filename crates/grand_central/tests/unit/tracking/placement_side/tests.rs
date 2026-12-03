@@ -226,9 +226,18 @@ fn placed(
         .whole()
         .expect("a whole decision");
     assert_eq!(said_later, later);
-    Placement::taken(engine.loaded(), decided, later, now, 0, worker, decode)
-        .expect("a placement")
-        .kept()
+    Placement::taken(
+        engine.loaded(),
+        &decided,
+        later,
+        now,
+        0,
+        worker,
+        decode,
+        |_| Default::default(),
+    )
+    .expect("a placement")
+    .kept()
 }
 
 /// A ready worker of `worker_type` at an address of `name`.
@@ -1469,5 +1478,87 @@ fn a_sides_handles_report_from_two_threads() {
         let status = one_end(&host).status;
         assert!([200 + round, 300 + round].contains(&status), "{status}");
         assert_eq!(host.words().len(), 3, "round {round}");
+    }
+}
+
+/// A placement that tells its controller each side's end
+/// ([`Placement::tells`]) shares itself with the handles on its sides'
+/// ends under a document that takes no end, and under no lease: a pair of
+/// it shares its one placement. The outcome a handle reported is what the
+/// controller is told, once, and the stage hears what it hears of a host
+/// that reports nothing. The placement owes each end until its side ends,
+/// with an outcome or with none: a side dropped with nothing reported
+/// tells nothing, and is owed no more.
+#[cfg(feature = "follower")]
+#[tokio::test(start_paused = true)]
+async fn the_sides_of_a_placement_that_tells_report_and_owe_until_their_ends() {
+    use std::pin::pin;
+
+    use tokio::time::timeout;
+    use tokio_stream::StreamExt as _;
+
+    use crate::service::{
+        client::tests::{poll, Peer},
+        proto::gateway_frame::Frame,
+    };
+
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let rows = [Some(WorkerId(7)), Some(WorkerId(9))];
+    for leased in [true, false] {
+        let mut host = None;
+        without_an_end(|| host = Some(Host::of_pairs()));
+        let host = host.expect("a host whose stage takes no end");
+        let mut placement = if leased {
+            let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+            placed(host.engine, &host.workers, host.lists(&classes), false)
+        } else {
+            let [prefill, decode] = host.workers.each_ref().map(Arc::clone);
+            let mut alone = Placement::alone(prefill, "prefill");
+            alone.decode = Some(decode);
+            alone
+        };
+        assert_eq!(placement.owes_events(), leased);
+        placement.tells(&peer.link, host.engine, rows);
+        assert!(placement.owes_events(), "an end its controller is told");
+        let (mut prefill, decode) = placement.sides();
+        let mut decode = decode.expect("a pair's decode side");
+        // The pair's one placement, read here once both its sides are gone.
+        let pair = match &decode.kept {
+            Kept::Told(told) => match &told.lock().of {
+                Of::Shared(pair) => Arc::clone(pair),
+                Of::Whole(_) => panic!("a pair that tells shares its one placement"),
+            },
+            Kept::Own(_) => panic!("a side that tells shares it with its handles"),
+        };
+        host.words();
+        prefill.sent();
+        decode.sent();
+        let end = prefill.side_end();
+        end.reported(read(503, TransportClass::ServerError));
+        drop(prefill);
+        assert!(
+            poll(pin!(peer.reports.next())).is_pending(),
+            "a handle stands"
+        );
+        drop(end);
+        // A bounded wait: an end that is never told fails the case here.
+        let said = timeout(Duration::from_secs(5), peer.reports.next()).await;
+        let said = said.expect("the prefill's end is told in time");
+        let Some(Frame::Completed(first)) = said.and_then(|report| report.frame) else {
+            panic!("the prefill's end, told: leased {leased}");
+        };
+        assert_eq!((first.served, first.status), (7, 503));
+        assert!(owes(&decode), "the decode's end is owed");
+        drop(decode);
+        let none = poll(pin!(peer.reports.next())).is_pending();
+        assert!(none, "an end with no outcome tells nothing");
+        assert!(!pair.lock().placement.owes_events(), "every side ended");
+        let heard: &[(&'static str, Side)] = if leased {
+            &[("sent", P), ("sent", D)]
+        } else {
+            &[]
+        };
+        assert_eq!(host.words(), *heard);
     }
 }

@@ -465,6 +465,9 @@ class RouterArgs:
     epd_disaggregation: bool = False  # Enable Encode-Prefill-Decode disaggregated mode
     eviction_interval_secs: int = 120
     grand_central: str = "off"
+    # The gateway listener (HOST:PORT) of the Grand Central controller this
+    # gateway is under; it then follows the controller's worker list
+    grand_central_address: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -597,8 +600,9 @@ class RouterArgs:
     # Kubernetes Pod label containing the worker's prefill/decode pairing protocol
     pairing_protocol_label: str = "smg.ai/pairing-protocol"
     # Which parser reads a chat completion's reasoning and tool calls: Symphony ("symphony",
-    # the default) for the models its registry knows, or the per-model parsers ("legacy"); a
-    # request's X-SMG-Parser header overrides it
+    # the default) for the models its registry knows, or the per-model parsers ("legacy"; a
+    # model whose cards mark a table is read by that table under either choice); a request's
+    # X-SMG-Parser header overrides it
     parser: str = "symphony"
     # Seconds a PD dispatch waits for a slot in the decode engine's running
     # window before shedding; 0 sheds immediately
@@ -746,6 +750,7 @@ class RouterArgs:
     tokenizer_cache_l1_max_memory: int = 50 * 1024 * 1024  # 50MB
     tokenizer_path: str | None = None
     tool_call_parser: str | None = None
+    trust_remote_code: bool = False
     # Tenant resolution: trust an upstream tenant header (tenant_header_name names it)
     trust_tenant_header: bool = False
     upstream_http2: bool = False
@@ -1041,6 +1046,23 @@ class RouterArgs:
                 f" Under a provider backend alone (such as --{prefix}backend openai, without"
                 f" --{prefix}enable-igw) the gateway places by no routing policy: on without a"
                 " policy document moves nothing there, and the start says so once."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-address",
+            metavar="HOST:PORT",
+            default=RouterArgs.grand_central_address,
+            help=(
+                "Put this gateway under a Grand Central controller: the address of the"
+                " controller's gateway listener. The controller supplies the workers. The"
+                " gateway follows its worker list, and registers, discovers and health-checks"
+                " no worker of its own and polls no load. The controller decides a request's"
+                " worker on the routes that ask it (crates/grand_central/docs/service.md lists"
+                " them). The gateway's own engine places every other request over that list."
+                " On those routes it also decides a request when it has no session with the"
+                " controller, no answer in time or no target it can send to."
+                f" Needs --{prefix}grand-central on and Linux or macOS, and is"
+                " refused beside worker URLs, a discovery provider or a mesh."
             ),
         )
         routing_group.add_argument(
@@ -2281,8 +2303,8 @@ class RouterArgs:
             action="store_true",
             default=False,
             help=(
-                "Report worker-reported token usage by authenticated tenant on HTTP"
-                " workers (smg_tenant_tokens_total and"
+                "Report worker-reported token usage by authenticated tenant on regular"
+                " HTTP workers (smg_tenant_tokens_total and"
                 " smg_tenant_token_usage_outcomes_total). Only configured"
                 " tenant_api_keys tenants are labelled."
             ),
@@ -2792,6 +2814,12 @@ class RouterArgs:
             help="Chat template path (optional): an existing, non-empty template file",
         )
         tokenizer_group.add_argument(
+            f"--{prefix}trust-remote-code",
+            action="store_true",
+            default=RouterArgs.trust_remote_code,
+            help="Allow Python chat rendering from --tokenizer-path or, if unset, --model-path",
+        )
+        tokenizer_group.add_argument(
             f"--{prefix}disable-tokenizer-autoload",
             action="store_true",
             default=RouterArgs.disable_tokenizer_autoload,
@@ -2804,7 +2832,8 @@ class RouterArgs:
             default=RouterArgs.parser,
             choices=["legacy", "symphony"],
             help="Which parser reads a chat completion's reasoning and tool calls: Symphony "
-            "(symphony, the default) or the per-model parsers (legacy). With Symphony, a model's "
+            "(symphony, the default) or the per-model parsers (legacy); a model whose cards mark "
+            "a table is read by it under either choice. With Symphony, a model's "
             "worker labels decide, "
             "else --tool-call-parser and --reasoning-parser, else Symphony's registry for a model it knows "
             "(a reasoning name alone that a table answers to comes after the registry): "

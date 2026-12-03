@@ -882,12 +882,7 @@ fn a_kind_this_build_has_no_name_for_stands_and_clears_like_the_others() {
 /// What the published world's veto reader hands `gateway` of the worker
 /// at `now`: whether a hold stands on it, and whether a veto does.
 fn bits(store: &MemoryStore, gateway: GatewayId, worker: WorkerId, now: Instant) -> (bool, bool) {
-    // A registration is in force at its window's publication: the case
-    // asks for one.
-    store.publish_now();
     let world = store.snapshot();
-    let listed = store.row(worker).is_some() && !store.unlisted(worker);
-    assert!(listed, "the worker is published");
     let vetoes = world.gateway_vetoes(gateway);
     let veto = vetoes.standing_among(&[(worker, 0)], now).next();
     veto.map_or((false, false), |veto| (veto.held, true))
@@ -963,6 +958,11 @@ fn a_veto_on_a_worker_with_no_row_is_dropped_and_nothing_of_it_is_kept() {
     assert_eq!(gateways.kept(A), 0);
     // Its clear finds nothing to lift.
     assert_eq!(seat.veto(unheld, BREAKER, None, t0), Vetoed::Shown);
+    // A `Hello` that lists the worker keeps nothing of it either.
+    let list = [(unheld, BREAKER, t0 + 5 * S)];
+    assert_eq!(seat.restore(&list, t0), 0);
+    assert!(!store.vetoed(A, unheld, t0));
+    assert_eq!(gateways.kept(A), 0);
 }
 
 /// A veto is about a worker's row and leaves with it: a worker removed
@@ -1460,4 +1460,146 @@ fn a_list_holds_a_workers_ceiling_of_kinds_and_no_more() {
     assert!(!over_kinds(list(kinds).chain(list(kinds))));
     let other = (1..=kinds).map(|kind| (WorkerId(2), kind));
     assert!(!over_kinds(list(kinds).chain(other)));
+}
+
+/// The take's rule holds at an operator's snapshot too. A snapshot that is
+/// the first read after a take tells a gone gateway whose old period is
+/// over, its silence counted from that read. A second snapshot under the
+/// same term moves nothing, and the sweep keeps the period the first one
+/// started.
+#[test]
+fn a_snapshot_right_after_a_take_tells_a_gone_gateway_from_the_take() {
+    let (mut elector, _store, gateways, t0) = leading(GRACE);
+    welcomed(&gateways, A, "gateway-a", TERM, t0).end(t0);
+    assert!(elector.release().expect("the release"));
+    assert_eq!(gateways.sweep(t0 + GRACE), 0);
+
+    let retaken = t0 + 3 * GRACE;
+    assert_eq!(
+        elector.tick(retaken).expect("the take"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    let told = |now: Instant| {
+        let seen = gateways.seen(now);
+        seen.iter()
+            .map(|row| (row.gateway, row.gone))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        told(retaken),
+        [(A, Some(retaken))],
+        "the period starts at the read"
+    );
+    assert_eq!(
+        told(retaken + S),
+        [(A, Some(retaken))],
+        "a second read moves nothing"
+    );
+    assert_eq!(gateways.sweep(retaken + GRACE - MS), 0);
+    assert_eq!(gateways.sweep(retaken + GRACE), 1);
+    assert!(gateways.seen(retaken + GRACE).is_empty());
+}
+
+/// The hold of the table's lock by an operator's snapshot, counted: one
+/// read of every row ([`Gateways::seen`]). The table holds 64, 1,024 and
+/// 4,096 gateways, with names and zones of a usual length and at their
+/// longest. Each shape runs back to back, and then with a walk over
+/// 256 MiB ahead of each read. The walk puts the table out of the caches,
+/// as a session's last touch a while ago leaves it.
+///
+/// Then the first read behind a take is counted, at the ceiling with every
+/// gateway gone: the take's rule starts each period again in that hold.
+#[test]
+#[ignore = "a measurement for the Numbers table, run by name"]
+fn the_hold_of_the_tables_lock_by_a_snapshot_measured() {
+    use std::io::Write as _;
+
+    const PASSES: usize = 25;
+    let mut out = std::io::stdout();
+    let ballast = vec![1_u8; 256 << 20];
+    for (label, name, zone) in [("usual", 32, 16), ("longest", 253, 256)] {
+        for held in [64_u64, 1_024, 4_096] {
+            let (_elector, _store, gateways, t0) = ceiled(GRACE, 4_096);
+            let zone = "z".repeat(zone);
+            let seats: Vec<_> = (0..held)
+                .map(|n| {
+                    let seat =
+                        gateways.welcome(GatewayId(n + 1), &format!("{n:0>name$}"), TERM, t0);
+                    let seat = seat.expect("under the table's ceiling");
+                    seat.said(3, &zone);
+                    seat
+                })
+                .collect();
+            for walked in [false, true] {
+                let mut holds: Vec<Duration> = (0..PASSES)
+                    .map(|_| {
+                        if walked {
+                            let lines = ballast.iter().step_by(64);
+                            let sum: u64 = lines.map(|byte| u64::from(*byte)).sum();
+                            std::hint::black_box(sum);
+                        }
+                        let since = Instant::now();
+                        let seen = gateways.seen(t0);
+                        let hold = since.elapsed();
+                        assert_eq!(seen.len(), seats.len());
+                        hold
+                    })
+                    .collect();
+                holds.sort_unstable();
+                let (median, longest) = (holds[PASSES / 2], holds[PASSES - 1]);
+                let caches = if walked { "out of" } else { "in" };
+                writeln!(
+                    out,
+                    "{held} gateways, {label} names, {caches} the caches: median {} us, longest {} us",
+                    median.as_micros(),
+                    longest.as_micros()
+                )
+                .expect("stdout");
+            }
+        }
+    }
+    // The first read behind a take, the table at its ceiling and every
+    // gateway gone: the take's rule starts each period again in the hold.
+    for (label, name, zone) in [("usual", 32, 16), ("longest", 253, 256)] {
+        let (mut elector, _store, gateways, t0) = ceiled(GRACE, 4_096);
+        let zone = "z".repeat(zone);
+        for n in 0..4_096_u64 {
+            let seat = gateways.welcome(GatewayId(n + 1), &format!("{n:0>name$}"), TERM, t0);
+            let seat = seat.expect("under the table's ceiling");
+            seat.said(3, &zone);
+            seat.end(t0);
+        }
+        let mut takes = 0_u32;
+        for walked in [false, true] {
+            let mut holds: Vec<Duration> = (0..PASSES)
+                .map(|_| {
+                    takes += 1;
+                    let now = t0 + takes * 3 * GRACE;
+                    assert!(elector.release().expect("the release"));
+                    let taken = elector.tick(now).expect("the take");
+                    assert!(matches!(taken, TickOutcome::Acquired { .. }), "{taken:?}");
+                    if walked {
+                        let lines = ballast.iter().step_by(64);
+                        let sum: u64 = lines.map(|byte| u64::from(*byte)).sum();
+                        std::hint::black_box(sum);
+                    }
+                    let since = Instant::now();
+                    let seen = gateways.seen(now);
+                    let hold = since.elapsed();
+                    assert_eq!(seen.len(), 4_096);
+                    hold
+                })
+                .collect();
+            holds.sort_unstable();
+            let (median, longest) = (holds[PASSES / 2], holds[PASSES - 1]);
+            let caches = if walked { "out of" } else { "in" };
+            writeln!(
+                out,
+                "4096 gateways gone, {label} names, the first read behind a take, {caches} the caches: median {} us, longest {} us",
+                median.as_micros(),
+                longest.as_micros()
+            )
+            .expect("stdout");
+        }
+    }
 }

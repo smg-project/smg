@@ -6,8 +6,8 @@ use crate::{
     minimax_resize::sglang_dimensions,
     types::RgbFrameRef,
     vision::{
-        processor::{VideoClipOptions, VisionPreProcessor},
-        transforms::{resize_bicubic_pil_rgb, TransformError},
+        processor::{reserve_video_buffer, VideoBuffer, VideoClipOptions, VisionPreProcessor},
+        transforms::{resize_bicubic_pil_rgb, ClipBicubic, TransformError},
     },
 };
 
@@ -58,18 +58,45 @@ impl MiniMaxM3VisionProcessor {
         } else {
             (stage_h, stage_w)
         };
+        let output_frames = out_w.saturating_mul(out_h).saturating_mul(frames.len());
+        // Only the current frame's first resize can overlap the materialized output frames.
+        let intermediate = if (stage_w, stage_h) == (out_w, out_h) {
+            0
+        } else {
+            stage_w.saturating_mul(stage_h)
+        };
+        reserve_video_buffer(VideoBuffer::ScratchBytes(
+            output_frames.saturating_add(intermediate).saturating_mul(3),
+        ))?;
+        // The kernels of both resizes are built once for the frames of a clip
+        // of two or more; a clip of one frame, and a frame the kernels do not
+        // take, go through the one-off call, as before.
+        let (stage, grid) = (
+            (stage_w as u32, stage_h as u32),
+            (out_w as u32, out_h as u32),
+        );
+        let regrid = self.inner.resizes() && (stage_w != out_w || stage_h != out_h);
+        let to_stage = ClipBicubic::pil(frames.len(), (width, height), stage);
+        let to_grid = if regrid {
+            ClipBicubic::pil(frames.len(), stage, grid)
+        } else {
+            None
+        };
+        let resize =
+            |shared: &Option<ClipBicubic>, data: &[u8], from: (u32, u32), to: (u32, u32)| {
+                shared
+                    .as_ref()
+                    .and_then(|kernels| kernels.resize_image(from.0, from.1, data))
+                    .map_or_else(
+                        || resize_bicubic_pil_rgb(data, from.0, from.1, to.0, to.1),
+                        Ok,
+                    )
+            };
         let mut resized = Vec::with_capacity(frames.len());
         for frame in frames {
-            let mut pixels =
-                resize_bicubic_pil_rgb(frame.data, width, height, stage_w as u32, stage_h as u32)?;
-            if self.inner.resizes() && (stage_w != out_w || stage_h != out_h) {
-                pixels = resize_bicubic_pil_rgb(
-                    pixels.as_raw(),
-                    stage_w as u32,
-                    stage_h as u32,
-                    out_w as u32,
-                    out_h as u32,
-                )?;
+            let mut pixels = resize(&to_stage, frame.data, (width, height), stage)?;
+            if regrid {
+                pixels = resize(&to_grid, pixels.as_raw(), stage, grid)?;
             }
             resized.push(pixels);
         }

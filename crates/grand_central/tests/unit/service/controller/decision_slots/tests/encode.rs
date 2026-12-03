@@ -267,3 +267,264 @@ async fn a_served_frame_with_items_is_not_decided_alone_under_a_plan_that_pairs_
     assert_eq!(bed.store.live(GATEWAY), 1, "nothing more is filed");
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
 }
+
+/// An encode request whose gateway awaits its item's encode ahead of the
+/// pair's send says the pair's dispatch behind the time its lease has for
+/// one. The deadline's sweep ends both sides and gives their counts back.
+/// The late dispatch files the pair's lease again: the controller counts
+/// the request on both of its workers while it runs, and each side's end
+/// is a lease's end.
+#[tokio::test]
+async fn an_encode_requests_pair_sent_behind_its_dispatch_deadline_is_counted_while_it_runs() {
+    use std::time::Duration;
+
+    use super::{settled, Hand};
+    use crate::{
+        service::controller::lifecycle::{
+            self,
+            tests::{a_completed, a_dispatched, completed},
+        },
+        tracking::lease::DISPATCH_TTL,
+    };
+    let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
+    let member =
+        |name: &str, role| member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+    let p = member("ep0", Role::Prefill);
+    let d = member("ed0", Role::Decode);
+    member("ee0", Role::Encode);
+    let answer = bed
+        .ask(frame_of(ENCODED, 1, 1, WireModes::NONE, None))
+        .await;
+    let (_, sides) = pair_of(&answer);
+    let id = sides.first().expect("a lease a side").0;
+    assert_eq!(booked(&bed, [p, d]), [1, 1]);
+
+    // No dispatch is said inside the lease's time: the sweep ends the
+    // pair, where the pair's decider rests.
+    let end = bed.script.taken + DISPATCH_TTL + Duration::from_secs(1);
+    settled(|| {
+        drop(bed.store.expire(end));
+        bed.store.live(GATEWAY) == 0
+    })
+    .await;
+    assert_eq!(
+        booked(&bed, [p, d]),
+        [0, 0],
+        "the end gave both counts back"
+    );
+
+    // The pair is sent at last, the prefill's first.
+    let (hand, late) = (Hand::new(GATEWAY), end + Duration::from_secs(30));
+    for side in [proto::Side::Prefill, proto::Side::Decode] {
+        let frame = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(id)
+        };
+        lifecycle::dispatched(&bed.store, &hand, &frame, late).expect("the frame reads");
+    }
+    settled(|| booked(&bed, [p, d]) == [1, 1]).await;
+    assert_eq!(bed.store.live(GATEWAY), 1, "the pair is on file again");
+
+    for (side, served) in [(proto::Side::Prefill, p), (proto::Side::Decode, d)] {
+        let frame = proto::Completed {
+            side: side.into(),
+            ..a_completed(id, served)
+        };
+        completed(&bed.store, &hand, &frame).expect("the frame reads");
+    }
+    settled(|| booked(&bed, [p, d]) == [0, 0]).await;
+    assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
+}
+
+/// An encode request whose gateway says its encode out, as the crate's
+/// client says it where it places the request by the controller's answer,
+/// keeps its pair's lease while the encode runs. The deadline's sweep
+/// passes the lease a second past its time and ten minutes behind its
+/// issue and ends neither side: the controller counts the request on both
+/// of its workers all the while. The pair is sent at last, and each
+/// side's end is a lease's end.
+#[tokio::test]
+async fn an_encode_request_whose_encode_is_out_is_counted_through_its_encode() {
+    use std::time::Duration;
+
+    use super::{settled, Hand};
+    use crate::{
+        service::controller::lifecycle::{
+            self,
+            tests::{a_completed, a_dispatched, completed},
+        },
+        tracking::lease::{LeaseId, DISPATCH_TTL},
+    };
+    let mut bed = bed(Some(encode_plan()), true, (2, 8), []);
+    let member =
+        |name: &str, role| member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+    let p = member("ep0", Role::Prefill);
+    let d = member("ed0", Role::Decode);
+    member("ee0", Role::Encode);
+    let answer = bed
+        .ask(frame_of(ENCODED, 1, 1, WireModes::NONE, None))
+        .await;
+    let (_, sides) = pair_of(&answer);
+    let id = sides.first().expect("a lease a side").0;
+    assert_eq!(booked(&bed, [p, d]), [1, 1]);
+
+    // The gateway takes the answer inside the lease's time, and says the
+    // encode side's dispatch there.
+    let hand = Hand::new(GATEWAY);
+    let out = proto::Dispatched {
+        side: proto::Side::Encode.into(),
+        ..a_dispatched(id)
+    };
+    let taken = bed.script.taken + Duration::from_secs(1);
+    lifecycle::dispatched(&bed.store, &hand, &out, taken).expect("the frame reads");
+
+    // The encode outlasts the lease's time, and runs ten minutes: each
+    // sweep passes the lease, writes its deadline a span on and ends
+    // nothing, where the pair's decider rests.
+    let deadline = || {
+        let filed = bed.store.get(GATEWAY, LeaseId(id));
+        filed.map(|filed| filed.dispatch_deadline)
+    };
+    for behind in [
+        DISPATCH_TTL + Duration::from_secs(1),
+        Duration::from_secs(600),
+    ] {
+        let at = bed.script.taken + behind;
+        settled(|| {
+            drop(bed.store.expire(at));
+            deadline() == Some(at + DISPATCH_TTL)
+        })
+        .await;
+        assert_eq!(bed.store.live(GATEWAY), 1, "the pair stands on file");
+        assert_eq!(booked(&bed, [p, d]), [1, 1], "with both its counts");
+    }
+
+    // The pair is sent at last, the prefill's first, and ends.
+    let late = bed.script.taken + Duration::from_secs(601);
+    for side in [proto::Side::Prefill, proto::Side::Decode] {
+        let frame = proto::Dispatched {
+            side: side.into(),
+            ..a_dispatched(id)
+        };
+        lifecycle::dispatched(&bed.store, &hand, &frame, late).expect("the frame reads");
+    }
+    for (side, served) in [(proto::Side::Prefill, p), (proto::Side::Decode, d)] {
+        let frame = proto::Completed {
+            side: side.into(),
+            ..a_completed(id, served)
+        };
+        completed(&bed.store, &hand, &frame).expect("the frame reads");
+    }
+    settled(|| booked(&bed, [p, d]) == [0, 0]).await;
+    assert_eq!(bed.store.live(GATEWAY), 0, "each side's end is a lease's");
+}
+
+/// An encode request's pair is filed as a pair's is, each side under its
+/// own word: under `epd` too the service tells no stage the issue or the
+/// dispatch of a side its sessions rule keeps from the profile. A key's
+/// first encode request is each side's profile's to place, and the stage
+/// hears both issues and both dispatches. The key's next request follows
+/// its pin on both sides. Under `untold` the stage hears nothing of it
+/// ahead of its release. Under `told`, the default, it hears each word.
+#[tokio::test]
+async fn a_served_encode_requests_side_its_rule_keeps_is_issued_to_no_stage() {
+    use std::sync::Arc;
+
+    use parking_lot::Mutex;
+
+    use super::{
+        pair::{SideWords, Worded},
+        settled, Hand,
+    };
+    use crate::{
+        document::{Assignment, RulePlaced},
+        service::controller::lifecycle::{
+            self,
+            tests::{a_dispatched, a_released},
+        },
+        tracking::lease::Side,
+    };
+    let both = [Side::Prefill, Side::Decode];
+    for kept in [RulePlaced::Untold, RulePlaced::Told] {
+        let told = Arc::new(Mutex::new(SideWords::new()));
+        let hears = Arc::clone(&told);
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .picker("worded", move || Box::new(Worded(Arc::clone(&hears))))
+            .expect("a free name");
+        let document = r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "view": { "headers": ["x-session-id"] },
+          "profiles": {
+            "encoders": { "filter": ["healthy"], "pick": "random" },
+            "sides": { "filter": ["healthy"], "pick": "worded" }
+          },
+          "bindings": [
+            { "plan": "epd",
+              "profiles": { "encode": "encoders", "prefill": "sides", "decode": "sides" },
+              "sessions": { "sticky_header": "x-session-id", "inflight_cap": 65535 } }
+          ]
+        }"#;
+        let mut document: PolicySpec = serde_json::from_str(document).expect("a document");
+        let rule = document.bindings[0].sessions.as_mut();
+        let rule = rule.expect("the plan's rule");
+        (rule.assignment, rule.rule_placed) = (Assignment::Delegate, kept);
+        let digest = document.digest().expect("the document digests");
+        let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
+            .expect("the catalog holds the stage");
+        let mut bed = bed(Some(spec), true, (2, 8), []);
+        for (name, role) in [
+            ("ep0", Role::Prefill),
+            ("ed0", Role::Decode),
+            ("ee0", Role::Encode),
+        ] {
+            member_of(&bed.store, &bed.reads.objects, ENCODED, name, role, PUSHING);
+        }
+        let at = bed.script.taken;
+        let hand = Hand::new(GATEWAY);
+        let keyed = |n: u8| {
+            let mut frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
+            let facts = frame.facts.as_mut().expect("the case's frame has facts");
+            facts.session_key = Some(proto::Identity {
+                form: Some(proto::identity::Form::Hash(7)),
+            });
+            frame
+        };
+        let sent = |bed: &super::Bed, id: u64| {
+            for side in [proto::Side::Prefill, proto::Side::Decode] {
+                let frame = proto::Dispatched {
+                    side: side.into(),
+                    ..a_dispatched(id)
+                };
+                lifecycle::dispatched(&bed.store, &hand, &frame, at).expect("the frame reads");
+            }
+        };
+        // A pair's two leases stand under one id.
+        let id_of = |answer: &proto::DecideAnswer| {
+            let (_, sides) = pair_of(answer);
+            sides.first().expect("a lease a side").0
+        };
+        let first = id_of(&bed.ask(keyed(1)).await);
+        sent(&bed, first);
+        let whole = ["issued", "dispatched"];
+        let whole = whole
+            .into_iter()
+            .flat_map(|word| both.map(|side| (word, side)));
+        let whole: SideWords = whole.collect();
+        settled(|| told.lock().len() >= whole.len()).await;
+        assert_eq!(*told.lock(), whole, "{kept:?}: a new key");
+        told.lock().clear();
+
+        let id = id_of(&bed.ask(keyed(2)).await);
+        sent(&bed, id);
+        lifecycle::released(&bed.store, &hand, &a_released(id)).expect("the frame reads");
+        let mut words = SideWords::new();
+        if kept == RulePlaced::Told {
+            words.extend(whole);
+        }
+        words.extend(both.map(|side| ("released", side)));
+        settled(|| told.lock().len() >= words.len()).await;
+        assert_eq!(*told.lock(), words, "{kept:?}");
+    }
+}

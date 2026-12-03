@@ -10,7 +10,11 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use mock_worker::config::SchedulerWire;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+};
 use tonic::transport::server::{Router, TcpIncoming};
 
 /// A mock engine serving `model_id` on a loopback port, as its URL and its
@@ -87,8 +91,12 @@ pub(crate) async fn serve_on_loopback(router: Router) -> (SocketAddr, JoinHandle
 /// `router` served on `listener`, a socket the caller bound, until `stopped`
 /// resolves (its sender sends or is dropped), as the server task: a worker
 /// that goes away in the case. The task then stops listening, closes every
-/// connection it serves with a GOAWAY and ends once they are closed, so on a
-/// port that stays reserved after it the next dial is refused.
+/// connection it serves with a GOAWAY and ends once they are closed and the
+/// port refuses a dial, so on a port that stays reserved after it the next
+/// dial is refused. The listening socket can outlive the task's own
+/// descriptor: a child process the test executable starts holds a copy of it
+/// from its fork to its exec, and a dial that copy takes is reset. The task
+/// waits such a copy out.
 #[expect(
     clippy::disallowed_methods,
     reason = "bounded test fixture; the task ends at the caller's signal or with the test"
@@ -98,6 +106,9 @@ pub(crate) fn serve_until(
     listener: TcpListener,
     stopped: oneshot::Receiver<()>,
 ) -> JoinHandle<()> {
+    let address = listener
+        .local_addr()
+        .expect("the address of the test's engine server");
     tokio::spawn(async move {
         router
             .serve_with_incoming_shutdown(
@@ -108,5 +119,8 @@ pub(crate) fn serve_until(
             )
             .await
             .expect("the test's engine server");
+        while TcpStream::connect(address).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     })
 }

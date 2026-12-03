@@ -41,9 +41,11 @@ use crate::{
     tracking::lease::{EventSet, Lease, LeaseId, Side},
 };
 
+mod labels;
 mod prepared_input;
 mod rested;
 mod signals;
+mod trees;
 
 /// A host's reads of its own admission, as two tests of a place: whether
 /// the prefill there has capacity, then whether the decode there has a room.
@@ -349,7 +351,7 @@ impl Host {
                     true
                 };
                 let sides = lists.asked(own);
-                lists.decide_over(
+                lists.decide_over::<false>(
                     own,
                     sides,
                     None,
@@ -358,6 +360,7 @@ impl Host {
                     &mut request,
                     items,
                     placed,
+                    |_| None,
                     |_| true,
                     noted,
                     SessionCountedUnder::default,
@@ -1796,9 +1799,9 @@ fn places_that_name_no_worker_shed_an_encode_request_as_they_shed_its_pair() {
 /// veto on the prefill there, with a hold or without, moves the prefill
 /// alone: the decode and the encoder at that place still take the request.
 /// A veto on the decode there moves the decode alone. Where the engine
-/// admits a part of the prefills for the items, the mask is numbered with
-/// the workers admitted: the third prefill is the second of the two an
-/// encoder can hand to, and masking it leaves the first. A side masked
+/// admits a part of the prefills for the items, the mask is read as its
+/// host numbered it: masking the third prefill leaves the first, the
+/// other one an encoder can hand to. A side masked
 /// whole is paired by the pair's default, which lifts the liveness veto
 /// and never takes a place a hold stands on: under a hold on every place
 /// of a side no pair is made, and what was placed is emptied.
@@ -1859,7 +1862,7 @@ fn an_encode_requests_pair_reads_each_sides_vetoes() {
     assert_eq!(gap(&decision), Some("healthy"));
 
     // The second prefill's class holds no encoder: the engine admits the
-    // first and the third, and numbers the mask with them.
+    // first and the third, and reads the mask by the host's own numbers.
     let mut host = Host::of(3, 1, 1);
     let said = (&[of(1)][..], &[1, 2, 1][..]);
     for (masked, left) in [(2, 0), (0, 2)] {
@@ -1880,8 +1883,9 @@ fn an_encode_requests_pair_reads_each_sides_vetoes() {
 /// no veto the pair and the encoder are of that place. A veto on the
 /// encoder there, with a hold or without, moves the key alone: the pair
 /// stays. A place past the list's end masks nothing. The encode side lifts
-/// no veto: with every encoder masked the request is shed under the encode
-/// side's stage, as with no encoder ready, and what was placed is emptied.
+/// no such veto: with every encoder masked the request is shed under the
+/// encode side's stage, as with no encoder ready, and what was placed is
+/// emptied.
 #[test]
 fn an_encode_requests_encoders_read_their_own_lists_vetoes() {
     let mut host = Host::of(2, 2, 2);
@@ -2563,11 +2567,10 @@ impl Filter for ReadsCounts {
 /// under either entry.
 ///
 /// The classic gateway's sticky map reads the count for the role it pins,
-/// under the key's own text, and never for an encoder
-/// (`model_gateway/src/policies/registry.rs:796`, `:810`; an item's policy
-/// is asked directly,
-/// `model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2780`).
-/// The lines are main's at `9b72a221d`.
+/// under the key's own text, and never for an encoder (`select_sticky` in
+/// `model_gateway/src/policies/registry.rs`; an item's policy is asked
+/// directly, `assign_encode_workers` in
+/// `model_gateway/src/routers/grpc/common/stages/worker_selection.rs`).
 #[test]
 fn an_encode_requests_sides_read_their_keys_count_and_its_encoders_none() {
     let counts = Counts::default();
@@ -3824,9 +3827,9 @@ fn an_encode_profiles_stage_is_asked_what_it_needs_at_the_build_alone() {
 /// no item rests its two lists and an encode request of the same model
 /// does not: two words over the same two lists
 /// ([`Engine::rows_stand_under`](crate::engine::framework::Engine)).
-/// Nothing a decision wrote at rest stands for the next one. An encode
-/// request decided on the same thread behind such a pair reads every
-/// worker object, and its rows carry the counts.
+/// No row a decision wrote at rest stands for one that reads its workers.
+/// An encode request decided on the same thread behind such a pair reads
+/// every worker object, and its rows carry the counts.
 #[test]
 fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
     let side = "round_robin";
@@ -3847,7 +3850,11 @@ fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
         BUFFERS.with_borrow(|buffers| {
             let read = |rows: &[Candidate]| rows.iter().map(|row| row.in_flight).sum::<u32>();
             let [prefills, decodes] = &buffers.rows;
-            [read(prefills), read(decodes), read(&buffers.encoders)]
+            [
+                read(prefills.rows()),
+                read(decodes.rows()),
+                read(&buffers.encoders),
+            ]
         })
     };
     for _ in 0..2 {

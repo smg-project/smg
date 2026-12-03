@@ -106,9 +106,13 @@ impl Bed {
     fn new(policy: &str, assignment: &str, workers: &[WorkerState]) -> Self {
         let config = match policy {
             "random" => PolicyConfig::Random,
+            "round_robin" => PolicyConfig::RoundRobin,
             "power_of_two" => PolicyConfig::PowerOfTwo {
                 load_metric: PowerOfTwoLoadMetric::default(),
             },
+            // The flags' defaults, with no eviction task: a row runs far
+            // inside any idle time.
+            "cache_aware" => PolicyConfig::cache_aware(0.3, 64, 1.5, 0, 67_108_864),
             other => panic!("no policy {other}"),
         };
         let assignment_mode = match assignment {
@@ -539,6 +543,66 @@ fn rows() -> Vec<Row> {
                 Step::Up(2),
                 held("k1", &[2, 0, 0]),
                 keyed("k1"),
+            ],
+        ),
+        // A request with no key under `delegate`, beside a key that is
+        // pinned: the policy's own pick, as with the override off. No pin
+        // decides it and it pins nothing. Round robin hands a request with
+        // no key and a key seen first the turns of one rotation, and a
+        // request that follows its pin takes none: from a fresh registry
+        // the rotation starts at the list's first worker.
+        sequence_row(
+            "sticky-delegate-round-robin-turns-one-rotation-for-no-key-and-for-a-new-key",
+            "round_robin",
+            "delegate",
+            loaded(&[0, 0, 0]),
+            vec![
+                keyless(),
+                keyed("k1"),
+                keyless(),
+                keyed("k2"),
+                keyless(),
+                keyed("k3"),
+                keyless(),
+                keyed("k1"),
+                keyless(),
+            ],
+        ),
+        drawn_row(
+            "sticky-delegate-a-request-with-no-key-is-the-policy-s-draw-beside-a-pinned-key",
+            "random",
+            "delegate",
+            loaded(&[9, 0, 3]),
+            vec![keyed("k1"), keyless()],
+        ),
+        sequence_row(
+            "sticky-delegate-a-request-with-no-key-is-the-policy-s-pick-beside-a-pinned-key",
+            "power_of_two",
+            "delegate",
+            loaded(&[5, 0]),
+            vec![
+                keyed("k1"),
+                Step::Loads(vec![0, 5]),
+                keyless(),
+                keyed("k1"),
+                keyless(),
+                Step::Loads(vec![5, 0]),
+                keyless(),
+            ],
+        ),
+        // Cache-aware with no prompt stated: no worker holds a prefix of
+        // the request, so the policy places it by the requests in flight.
+        sequence_row(
+            "sticky-delegate-cache-aware-places-a-request-with-no-key-beside-a-pinned-key",
+            "cache_aware",
+            "delegate",
+            loaded(&[5, 0, 3]),
+            vec![
+                keyed("k1"),
+                Step::Loads(vec![0, 5, 3]),
+                keyless(),
+                keyed("k1"),
+                keyless(),
             ],
         ),
     ]

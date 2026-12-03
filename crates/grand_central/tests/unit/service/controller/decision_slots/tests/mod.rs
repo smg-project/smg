@@ -295,7 +295,6 @@ pub(crate) fn written_ready(
     let written = objects.upsert(store, facts, Registrant::Control);
     let written = written.expect("the store takes the write");
     let id = written.id();
-    store.publish_now();
     if matches!(
         written,
         MembershipChange::Registered { .. } | MembershipChange::Replaced { .. }
@@ -367,12 +366,25 @@ pub(crate) fn fleet(
 fn bed(
     spec: Option<AppliedSpec>,
     leads: bool,
-    (deciders, depth): (usize, usize),
+    slots: (usize, usize),
     steps: impl IntoIterator<Item = Step>,
 ) -> Bed {
     // The bed's store journals to a log of its own, as a replica's does:
     // the reader of who leads stands over that log.
-    let (store, feed) = journaled_at(&LeasePlace::Process, 0, deciders);
+    let journaled = journaled_at(&LeasePlace::Process, 0, slots.0);
+    bed_over(journaled, spec, leads, slots, steps)
+}
+
+/// [`bed`] over a journaled store the case made for its count of
+/// deciders, as the case left it: the fleet is written behind what the
+/// case did there.
+fn bed_over(
+    (store, feed): (Arc<MemoryStore>, Feed),
+    spec: Option<AppliedSpec>,
+    leads: bool,
+    (deciders, depth): (usize, usize),
+    steps: impl IntoIterator<Item = Step>,
+) -> Bed {
     let objects = holder(&store);
     let (workers, _sides) = fleet(&store, &objects);
     if let Some(spec) = spec {
@@ -728,7 +740,7 @@ async fn a_worker_whose_object_leaves_ready_is_passed_by_at_the_next_decision() 
     let (store, objects) = (Arc::clone(&bed.store), Arc::clone(&bed.reads.objects));
     let set = |worker: WorkerId, status: WorkerStatus| {
         if status == WorkerStatus::Draining {
-            let row = store.row(worker).expect("the row");
+            let row = objects.read_row(worker).expect("the row");
             assert!(objects.drain_row(&store, worker, row.revision));
         } else {
             stand(&objects, &store, worker, status);
@@ -949,7 +961,7 @@ async fn sent_one_prefix() -> (Bed, WorkerId, WorkerFacts) {
     let mut bed = bed(Some(keyed_cache_aware(1)), true, (1, 8), []);
     let sent = picked(&bed.ask(hashed(1, 100)).await);
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = bed.store.row(sent).expect("the row");
+    let row = bed.reads.objects.read_row(sent).expect("the row");
     (bed, sent, row.facts)
 }
 
@@ -982,8 +994,8 @@ async fn a_worker_that_left_behind_an_apply_is_named_for_no_prefix_it_held_befor
     let next = keyed_cache_aware(2);
     bed.store.apply(next).expect("a later generation");
     assert_eq!(sent_prefixes(&bed), Some(vec![sent]));
-    let row = bed.store.row(sent).expect("the row");
-    bed.store.remove(sent, row.revision).expect("removed");
+    let row = bed.reads.objects.read_row(sent).expect("the row");
+    bed.store.remove_handed(row).expect("removed");
     assert_eq!(
         sent_prefixes(&bed),
         Some(Vec::new()),
@@ -1387,8 +1399,8 @@ async fn a_models_requests_are_decided_by_one_decider_in_the_order_they_were_han
 /// removal of a worker a world listed leaves between its store's write and
 /// its object's end.
 fn row_taken_out(bed: &Bed, worker: WorkerId) {
-    let row = bed.store.row(worker).expect("the row");
-    bed.store.remove(worker, row.revision).expect("removed");
+    let row = bed.reads.objects.read_row(worker).expect("the row");
+    bed.store.remove_handed(row).expect("removed");
     let listed = bed.store.snapshot().lists(worker);
     assert!(!listed, "the world lists it");
     assert!(!bed.store.lists(worker), "the table lists it");
@@ -1398,7 +1410,7 @@ fn row_taken_out(bed: &Bed, worker: WorkerId) {
 
 /// The bed's one worker of `role`: its fleet holds one a side.
 fn side_of(bed: &Bed, role: Role) -> WorkerId {
-    let (_, rows) = bed.store.all_rows();
+    let (_, rows) = bed.reads.objects.all_rows(&bed.store);
     let row = rows.iter().find(|row| row.facts.role == role);
     row.expect("the fleet holds one worker a side").id
 }
@@ -1459,7 +1471,7 @@ fn sides_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u32)> {
 /// objects count it.
 fn booked<const N: usize>(bed: &Bed, workers: [WorkerId; N]) -> [usize; N] {
     workers.map(|id| {
-        let row = bed.store.row(id).expect("the row");
+        let row = bed.reads.objects.read_row(id).expect("the row");
         let object = bed.reads.objects.registry().get_by_url(&row.facts.key);
         object.expect("its object").load()
     })
@@ -1643,7 +1655,6 @@ async fn a_worker_told_out_of_rotation_is_passed_over_with_no_publication() {
     for out in [WorkerStatus::NotReady, WorkerStatus::Draining] {
         let mut bed = bed(Some(preset("round_robin", 1)), true, (1, 8), []);
         let stays = bed.workers[0];
-        assert_eq!(bed.store.publish_due(), None, "no build waits");
         let published = bed.store.publications();
         for other in [bed.workers[1], bed.workers[2]] {
             set_status(&bed, other, out);

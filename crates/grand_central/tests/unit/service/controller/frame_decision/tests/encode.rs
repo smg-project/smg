@@ -166,7 +166,7 @@ fn an_encode_request_is_decided_for_its_pair_and_for_each_items_encoder() {
 /// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2680-2693`
 /// on main cb9aca544), and its push plan refuses a second encoder
 /// (`model_gateway/src/routers/grpc/common/stages/encode.rs:328-333`).
-#[cfg(feature = "client")]
+#[cfg(feature = "follower")]
 #[test]
 fn a_one_key_with_no_form_crosses_a_link_as_one_placement() {
     use crate::{
@@ -406,7 +406,7 @@ fn an_encode_requests_pick_is_filed_its_pairs_leases_and_none_for_an_encoder() {
     // What the leases on file book on each worker, as its object counts it.
     let booked = || {
         [p, d, e].map(|id| {
-            let row = store.row(id).expect("the row");
+            let row = objects.read_row(id).expect("the row");
             let object = objects.registry().get_by_url(&row.facts.key);
             object.expect("its object").load()
         })
@@ -471,7 +471,7 @@ fn a_frame_with_items_under_a_plan_with_no_encode_side_is_declined_by_its_bindin
 /// mode's default, it is a random one.
 #[test]
 fn a_picker_by_assignment_places_an_encode_requests_pair_under_no_rule() {
-    let catalog = StageRegistry::builtin().without_lifecycle();
+    let catalog = StageRegistry::builtin();
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     let plan = encode_plan_in(&catalog, 1, ["random", "manual", "manual"]);

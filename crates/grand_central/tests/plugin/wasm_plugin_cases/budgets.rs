@@ -11,7 +11,8 @@ use smg_grand_central::{
 };
 use smg_grand_central::{
     engine::{
-        Constraints, Decision, PairPools, PoolFacts, Profile, Scratch, WeightedScorer, WorkerId,
+        Constraints, Decision, Engine, PairPools, PoolFacts, Profile, Scratch, WeightedScorer,
+        WorkerId,
     },
     plugins::{
         shared::OpenDecisions,
@@ -21,12 +22,13 @@ use smg_grand_central::{
 };
 
 use crate::{
-    bound_clock, decide, decide_until_open, excused, facts, four, held_counts_are_made_again, load,
-    load_slow, loaded, made_again, no_hold, off_cpu_since, pair_engine, plugin_engine,
-    plugin_profile, pool, runtime, said, single_engine, spec,
+    bound_clock, decide, decide_until_open, decide_with, excused, facts, four,
+    held_counts_are_made_again, load, load_slow, loaded, made_again, no_hold, off_cpu_since,
+    pair_engine, plugin_engine, plugin_profile, pool, runtime, said, shadowed_engine,
+    single_engine, spec,
     support::wasm_guest::{self as guest, mode},
-    the_close_rebuilt, the_neighbour_stays, timed, tried, FRAME_MICROS, SLOW_CALIBRATION,
-    SLOW_FRAME_MICROS, TRIES,
+    the_close_rebuilt, the_neighbour_stays, timed, tried, FRAME_MICROS, INIT_FRAME,
+    SLOW_CALIBRATION, SLOW_FRAME_MICROS, TRIES, UNTIMED_BUDGET_MICROS,
 };
 
 /// The request's budget bounds the decision, not each call: a call finds the
@@ -1140,6 +1142,211 @@ fn an_init_the_remainder_clamps_is_the_decisions_budget_spent_and_the_close_rebu
         "the clamp drew the whole remainder: the neighbour's open finds it spent: {n:?}"
     );
     true
+}
+
+/// Case (e) under a shadow. A shadow profile's plugin is asked only of a
+/// request that has one frame left for each of its plugin stages, beside
+/// the millisecond every shadow leaves, and its scope opens under what is
+/// left less that millisecond. A cold slot's `init` is one more call under
+/// that budget: the remainder clamps it, so no ask of a shadow's outlasts
+/// what the shadow was handed. Here the shadow profile holds one plugin
+/// stage, its picker. The plugin's frame is two hundred microseconds and
+/// its `init` costs far more. Under a budget a microsecond short of the
+/// floor and that frame the engine declines the shadow under
+/// `shadow-frames` and the plugin is not asked: no count of it moves and
+/// its slot stays cold. Under the floor and the frame the shadow is asked,
+/// and the clamped `init` is the decision's budget spent, never a failure.
+/// The request waits behind the shadow's close too. So that close makes no
+/// instance again where the budget does not hold the whole init frame: the
+/// slot stays cold, and each shadow runs one `init`, the clamped one.
+/// Behind the shadows a live decision of the same thread spends its budget
+/// the same way, and its close makes the instance again under the full
+/// frame, as with no shadow before it.
+/// The same plugin in three stages of a shadow profile is declined a
+/// microsecond under three frames beside the floor: one frame a stage.
+#[test]
+fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed() {
+    tried(a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_shadows_cold_slot_runs_its_init_under_the_budget_the_shadow_was_handed_in_a_try(
+    made: u32,
+) -> bool {
+    const CASE: &str = "a shadow's cold slot";
+    // The floor of every shadow, and the plugin's own frame.
+    const FLOOR: u32 = 1_000;
+    const FRAME: u32 = 200;
+    // The host's warnings are kept from here on: a rebuild that fails says why.
+    said();
+    let runtime = runtime();
+    let mut heavy = spec(
+        "shadowed-heavy-init",
+        guest::record_guest(),
+        mode::BURN_IN_INIT,
+    );
+    heavy.budget_micros = FRAME;
+    let heavy = loaded(&runtime, heavy);
+    let live = || Profile::of("live".into(), Box::new(Best));
+    // One plugin stage, the picker: the engine holds one frame a stage.
+    let picker = Box::new(WasmPicker::new(heavy.bind(), None));
+    let engine = &shadowed_engine(live(), Profile::of("shadow".into(), picker));
+    let staged = &shadowed_engine(live(), plugin_profile(&heavy, None, None, None));
+    let shadow_under = |engine: &Engine, budget_micros: u32, seed: u64| {
+        let mut request = facts(seed);
+        request.budget_micros = budget_micros;
+        let (rows, cx) = (pool(4), Constraints::default());
+        let mut scratch = Scratch::new();
+        let live = engine.decide_keeping(&request, &four(), &rows, &cx, &mut scratch);
+        assert!(
+            matches!(live, Decision::Pick(_)),
+            "the live profile decides"
+        );
+        let shadow = engine.shadow(&request, &four(), &rows, &cx, &mut scratch);
+        shadow.expect("the binding names a shadow")
+    };
+    let counts = |plugin: &Plugin| {
+        let s = plugin.stats();
+        (s.budget_spent, s.lazy_instantiations, s.answered)
+    };
+
+    heavy.forget_instance();
+    let before = counts(&heavy);
+    // One stage a microsecond short of its frame, and three stages a
+    // microsecond short of three.
+    for (engine, short) in [(engine, FLOOR + FRAME - 1), (staged, FLOOR + 3 * FRAME - 1)] {
+        let declined = shadow_under(engine, short, 1);
+        assert!(
+            matches!(&declined, Decision::Shed(shed) if shed.emptied_by == "shadow-frames"),
+            "{CASE}: a budget short of the frames is declined: {declined:?}"
+        );
+        assert_eq!(counts(&heavy), before, "the plugin is not asked");
+        assert!(!heavy.is_warm(), "no open, no rebuild");
+    }
+
+    let stood = heavy.stats().instantiations;
+    for seed in 1..=5 {
+        heavy.forget_instance();
+        let decision = shadow_under(engine, FLOOR + FRAME, seed);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "the fallbacks decide"
+        );
+        assert!(
+            !heavy.is_warm(),
+            "{CASE}: short of the init frame a shadow's close makes no instance again"
+        );
+    }
+    let s = heavy.stats();
+    assert_eq!(
+        (s.budget_spent, s.breaker_opens, s.fuel_exhausted, s.traps),
+        (5, 0, 0, 0),
+        "a clamped init is the decision's budget spent, never a failure: {s:?}"
+    );
+    assert_eq!(
+        (s.instantiations - stood, s.lazy_instantiations),
+        (5, 0),
+        "one init a shadow, the clamped one, and none at its close: {s:?}"
+    );
+
+    // Behind the shadows the thread is a live decision's again.
+    let picker = Box::new(WasmPicker::new(heavy.bind(), None));
+    let alone = single_engine(Profile::of("live-heavy".into(), picker));
+    let mut request = facts(6);
+    request.budget_micros = FRAME;
+    let (rows, cx) = (pool(4), Constraints::default());
+    let (wall, cpu) = (std::time::Instant::now(), bound_clock());
+    let decision = alone.decide(&request, &four(), &rows, &cx, &mut Scratch::new());
+    let held = off_cpu_since(wall, cpu);
+    assert!(
+        matches!(decision, Decision::Pick(_)),
+        "the fallback decides"
+    );
+    if !the_close_rebuilt(CASE, &heavy, held, made) {
+        return false;
+    }
+    let s = heavy.stats();
+    assert_eq!(
+        (s.budget_spent, s.lazy_instantiations),
+        (6, 1),
+        "a live decision's close makes the instance again: {s:?}"
+    );
+    true
+}
+
+/// A shadow's call that drops its plugin's instance. The request waits
+/// behind the shadow's close, so that close makes the instance again only
+/// where the budget still holds the whole init frame. A live decision's
+/// close makes it again under that frame whatever is left. Here the
+/// plugin's filter traps, in three shadows and a live decision of one
+/// thread. Under the untimed budget the shadow's close makes the instance
+/// again. Under half the init frame it leaves the slot cold, and no
+/// instance is made. Behind the two a live decision under that half frame
+/// has its slot made again at its close: a shadow's run leaves no mark on
+/// its thread.
+#[test]
+fn a_shadows_close_makes_a_dropped_instance_again_only_where_the_init_frame_is_left() {
+    tried(a_shadows_close_makes_a_dropped_instance_again_in_a_try);
+}
+
+/// One try of the case above, told its number: whether it stood.
+fn a_shadows_close_makes_a_dropped_instance_again_in_a_try(made: u32) -> bool {
+    const CASE: &str = "a shadow's dropped instance";
+    // The host's warnings are kept from here on: a rebuild that fails says why.
+    said();
+    let half = u32::try_from(INIT_FRAME.as_micros() / 2).expect("a frame in microseconds");
+    let runtime = runtime();
+    let traps = spec("shadowed-trap", guest::record_guest(), mode::TRAP_IN_FILTER);
+    let traps = loaded(&runtime, traps);
+    let live = Profile::of("live".into(), Box::new(Best));
+    let engine = shadowed_engine(live, plugin_profile(&traps, None, None, None));
+    let shadow_under = |budget_micros: u32, seed: u64| {
+        let mut request = facts(seed);
+        request.budget_micros = budget_micros;
+        let (rows, cx) = (pool(4), Constraints::default());
+        let mut scratch = Scratch::new();
+        let _ = engine.decide_keeping(&request, &four(), &rows, &cx, &mut scratch);
+        let shadow = engine.shadow(&request, &four(), &rows, &cx, &mut scratch);
+        shadow.expect("the binding names a shadow");
+    };
+    let counts = |plugin: &Plugin| {
+        let s = plugin.stats();
+        (s.traps, s.instantiations, s.lazy_instantiations)
+    };
+
+    // The budget holds the init frame: the close makes the instance again.
+    let before = counts(&traps);
+    let (wall, cpu) = (std::time::Instant::now(), bound_clock());
+    shadow_under(UNTIMED_BUDGET_MICROS, 1);
+    if !the_close_rebuilt(CASE, &traps, off_cpu_since(wall, cpu), made) {
+        return false;
+    }
+    let wide = counts(&traps);
+    assert_eq!(
+        (wide.0 - before.0, wide.1 - before.1, wide.2 - before.2),
+        (1, 1, 1),
+        "the filter trapped, and the close made one instance"
+    );
+
+    // Half the init frame: the slot stays cold, and no instance is made.
+    shadow_under(half, 2);
+    let short = counts(&traps);
+    assert!(
+        !traps.is_warm(),
+        "{CASE}: short of the init frame the close leaves the slot cold"
+    );
+    assert_eq!(
+        (short.0 - wide.0, short.1 - wide.1, short.2 - wide.2),
+        (1, 0, 0),
+        "the filter trapped, and no instance was made"
+    );
+
+    // A live decision behind them, under the same half frame.
+    let mut request = facts(3);
+    request.budget_micros = half;
+    let (wall, cpu) = (std::time::Instant::now(), bound_clock());
+    let _ = decide_with(&plugin_engine(&traps), &pool(4), &request);
+    the_close_rebuilt(CASE, &traps, off_cpu_since(wall, cpu), made)
 }
 
 /// Under an operator frame below the budget, the charge is per call. A

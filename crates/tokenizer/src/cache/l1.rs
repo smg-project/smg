@@ -24,7 +24,7 @@
 //! Result: tokenize(prefix) + tokenize(suffix) == tokenize(prefix + suffix)
 
 use std::{
-    mem::size_of,
+    mem::{size_of, size_of_val},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -35,18 +35,23 @@ use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use anyhow::anyhow;
 use blake3;
 use dashmap::DashMap;
+use rayon::prelude::*;
 
 use super::{activity::L1, sampler::Sampler};
-use crate::traits::{Encoder, Encoding, TokenIdType};
+use crate::{
+    native::NativeEncoder,
+    traits::{Encoder, Encoding, TokenIdType},
+};
 
 /// Hash type for cache keys
 type Blake3Hash = [u8; 32];
 
 /// A boundary of an input: the byte offset right after a special token, the
-/// blake3 digest of `add_special_tokens || input[..end]`, and which special
-/// token ends there (an index into [`SpecialTokenBoundaries`]). Computed once
-/// per lookup and reused by the insert side, so a miss neither re-scans for
-/// boundaries nor re-hashes prefixes.
+/// key of `add_special_tokens` and `input[..end]` (a chain of blake3 digests,
+/// see `L1Cache::boundary_seeds`), and which special token ends there (an
+/// index into [`SpecialTokenBoundaries`]). Computed once per lookup and
+/// reused by the insert side, so a miss neither re-scans for boundaries nor
+/// re-hashes prefixes.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Seed {
     pub(super) end: usize,
@@ -373,9 +378,16 @@ struct CachedPrefix {
     /// Last access timestamp (for LRU eviction), stored through the entry's
     /// shared reference: an atomic needs no box and no exclusive access.
     last_accessed: AtomicU64,
-    /// Size in bytes (for memory tracking during eviction)
+    /// What the entry is charged against the budget: the bytes of its ids
+    /// and [`ENTRY_OVERHEAD`].
     size_bytes: usize,
 }
+
+/// What an entry keeps beside the ids of its prefix: its key in its shard and
+/// in the admission index, the entry itself and the two counts in front of the
+/// shared ids. The slack of the shard tables and of the index is left out.
+const ENTRY_OVERHEAD: usize =
+    2 * size_of::<Blake3Hash>() + size_of::<CachedPrefix>() + 2 * size_of::<usize>();
 
 /// What `add_special_tokens` adds around a text's own ids: the ids the
 /// tokenizer's post-processor puts in front of them (a BOS) and after them
@@ -432,14 +444,15 @@ impl SpecialTokenFrame {
 /// L1 cache implementation with special-token-boundary prefix matching
 pub struct L1Cache {
     /// Sharded maps for concurrent access
-    /// Key: Blake3 hash of bytes[0..boundary]
+    /// Key: the chained blake3 key of a boundary (see `Self::boundary_seeds`)
     /// Value: Cached token IDs for that prefix
     shards: Vec<Arc<DashMap<Blake3Hash, CachedPrefix>>>,
     /// The key of every entry, for uniform eviction sampling. Also the lock
     /// that serializes admission, eviction and clear; busy writers skip caching.
     admission: Mutex<Vec<Blake3Hash>>,
-    /// Maximum retained-entry charge (boundary bytes plus token bytes).
-    /// Excludes map/Arc overhead and allocations still held by readers.
+    /// Maximum charge of the retained entries: for each entry the bytes of
+    /// its ids and [`ENTRY_OVERHEAD`]. Excludes the slack of the containers
+    /// and evicted ids still held by readers.
     max_memory: usize,
     /// Current memory usage estimate
     current_memory: AtomicU64,
@@ -474,9 +487,17 @@ impl L1Cache {
         }
     }
 
-    /// Compute the seed list for `input`: the blake3 digest of
-    /// `add_special_tokens || input[..boundary]` at every special token boundary,
-    /// built with one incremental O(N) hashing pass.
+    /// Compute the seed list for `input`: a key at every special token
+    /// boundary, in one O(N) pass. The text between two boundaries is hashed
+    /// once: the key of a boundary is the keyed blake3 digest of its own
+    /// segment under the key before it; the first key is the digest of
+    /// `add_special_tokens`. So a key names the flag and every segment up to
+    /// its boundary: two inputs share a key where they share that prefix and
+    /// its boundaries (every chunk and every parent node of the segment's
+    /// digest starts from the key before, the plain digest from a constant).
+    /// One running digest ended at every boundary names the same prefix, and
+    /// each end merges the tree hashed so far: its cost grows with the
+    /// logarithm of that length.
     ///
     /// The two values of `add_special_tokens` seed distinct keys; the entries
     /// hold the text's own ids either way (the frame the flag adds is applied
@@ -487,23 +508,67 @@ impl L1Cache {
         add_special_tokens: bool,
     ) -> PrefixSeeds {
         let boundaries = special_tokens.find(input);
+        if boundaries.is_empty() {
+            return Vec::new();
+        }
 
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&[add_special_tokens as u8]);
+        let mut key = *blake3::hash(&[add_special_tokens as u8]).as_bytes();
         let mut seeds = Vec::with_capacity(boundaries.len());
         let mut last_pos = 0;
         let bytes = input.as_bytes();
         for &(boundary_pos, special) in &boundaries {
-            hasher.update(&bytes[last_pos..boundary_pos]);
-            // `finalize(&self)` borrows — no need to clone the hasher to keep updating it.
+            key = *blake3::keyed_hash(&key, &bytes[last_pos..boundary_pos]).as_bytes();
             seeds.push(Seed {
                 end: boundary_pos,
-                digest: *hasher.finalize().as_bytes(),
+                digest: key,
                 special,
             });
             last_pos = boundary_pos;
         }
         seeds
+    }
+
+    /// The matcher of an entry point that encodes, with the seeds it stores
+    /// under. The matcher splits where the encoder splices exactly
+    /// ([`SpecialTokenBoundaries::for_encoder`]), while
+    /// [`Self::longest_prefix_match`] has no encoder and walks every special
+    /// token. A key names every boundary before its own, so where the encoder
+    /// drops a token the keys are chained over the boundaries the lookup
+    /// walks, and a seed stays at each one the encoder splices at: the lookup
+    /// finds what these entry points stored.
+    fn seeds_for_encoder<E: Encoder + ?Sized>(
+        input: &str,
+        tokenizer: &E,
+        special_tokens: &[&str],
+        add_special_tokens: bool,
+    ) -> (SpecialTokenBoundaries, PrefixSeeds) {
+        let splices =
+            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
+        if SpecialTokenBoundaries::distinct(special_tokens).len() == splices.strings.len() {
+            // No token dropped: the lookup's matcher finds the same boundaries.
+            let seeds = Self::boundary_seeds(input, &splices, add_special_tokens);
+            return (splices, seeds);
+        }
+        let mut exact = splices.find(input).into_iter().peekable();
+        if exact.peek().is_none() {
+            return (splices, Vec::new());
+        }
+        // Each boundary of `splices` is one of `lookup` too: a dropped token
+        // that can take a kept token's place in a match is a pattern of both
+        // matchers, and one that cannot changes no match of the kept tokens.
+        let lookup = SpecialTokenBoundaries::new(special_tokens);
+        let seeds: PrefixSeeds = Self::boundary_seeds(input, &lookup, add_special_tokens)
+            .into_iter()
+            .filter_map(|walked| {
+                let (_, special) = exact.next_if(|&(end, _)| end == walked.end)?;
+                Some(Seed { special, ..walked })
+            })
+            .collect();
+        debug_assert!(
+            exact.peek().is_none(),
+            "a boundary the lookup does not walk"
+        );
+        (splices, seeds)
     }
 
     /// Try to find the longest prefix match at special token boundaries
@@ -512,6 +577,10 @@ impl L1Cache {
     /// Uses pre-computed tokens cached during insertion.
     /// Returns the shared `Arc<[TokenIdType]>` directly — the caller splices suffix
     /// tokens into an exact-capacity buffer instead of cloning the cached prefix.
+    ///
+    /// A key names the boundaries before its own: a prefix is found under the
+    /// `special_tokens` it was stored with, and under another list only where
+    /// both give the same boundaries up to its end.
     pub fn longest_prefix_match(
         &self,
         input: &str,
@@ -582,9 +651,8 @@ impl L1Cache {
         special_tokens: &[&str],
         add_special_tokens: bool,
     ) -> anyhow::Result<()> {
-        let special_tokens =
-            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
-        let seeds = Self::boundary_seeds(input, &special_tokens, add_special_tokens);
+        let (special_tokens, seeds) =
+            Self::seeds_for_encoder(input, tokenizer, special_tokens, add_special_tokens);
 
         if seeds.is_empty() {
             return Ok(());
@@ -615,9 +683,8 @@ impl L1Cache {
         } else {
             None
         };
-        let special_tokens =
-            SpecialTokenBoundaries::for_encoder::<_, &str, _>(special_tokens, &[], tokenizer);
-        let seeds = Self::boundary_seeds(input, &special_tokens, add_special_tokens);
+        let (special_tokens, seeds) =
+            Self::seeds_for_encoder(input, tokenizer, special_tokens, add_special_tokens);
         self.populate_with_seeds(
             input,
             &seeds,
@@ -683,29 +750,58 @@ impl L1Cache {
         let mut running_tokens: Vec<TokenIdType> =
             frame.map_or_else(Vec::new, |frame| frame.prepended().to_vec());
         let head = running_tokens.len();
-        let mut last: Option<Seed> = None;
         let mut prefix_lengths = Vec::with_capacity(seeds.len());
-        for &seed in seeds {
-            // The first segment is the start of the input; every later segment
-            // is encoded after the special token that ends the boundary before
-            // it, as it is in the whole text.
-            match last {
-                None => {
-                    let segment = tokenizer.encode(&input[..seed.end], false)?;
-                    running_tokens.extend_from_slice(segment.token_ids());
+        // The first segment is the start of the input; every later segment
+        // is encoded after the special token that ends the boundary before
+        // it, as it is in the whole text.
+        let segment_into =
+            |at: usize, seed: &Seed, out: &mut Vec<TokenIdType>| -> anyhow::Result<()> {
+                match at.checked_sub(1).and_then(|before| seeds.get(before)) {
+                    None => {
+                        let segment = tokenizer.encode(&input[..seed.end], false)?;
+                        out.extend_from_slice(segment.token_ids());
+                        Ok(())
+                    }
+                    Some(before) => {
+                        special_tokens.encode_segment_into(before, input, seed.end, tokenizer, out)
+                    }
                 }
-                Some(before) => special_tokens.encode_segment_into(
-                    &before,
-                    input,
-                    seed.end,
-                    tokenizer,
-                    &mut running_tokens,
-                )?,
+            };
+        // Each segment is encoded by itself, so the order they are encoded in
+        // changes no id: where the plain encoder would take the pool for the
+        // text (its rule: the size, and a pool of more than one thread) the
+        // segments are encoded on the pool and joined in order. One after
+        // the other a miss encodes a long conversation on one thread,
+        // whatever the pool.
+        let on_pool = seeds.len() > 1
+            && seeds
+                .last()
+                .is_some_and(|last| NativeEncoder::worth_the_pool(&input[..last.end]));
+        if on_pool {
+            // Gathered in order first, so that the first segment that fails
+            // is the error returned, as in the loop. Every segment is encoded
+            // before an error is looked at: unlike the loop, a failure saves
+            // none of the work on the segments behind it.
+            let segments = seeds
+                .par_iter()
+                .enumerate()
+                .map(|(at, seed)| {
+                    let mut ids = Vec::new();
+                    segment_into(at, seed, &mut ids).map(|()| ids)
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            running_tokens.reserve(segments.iter().map(Vec::len).sum());
+            for ids in &segments {
+                running_tokens.extend_from_slice(ids);
+                prefix_lengths.push(running_tokens.len());
             }
-
-            prefix_lengths.push(running_tokens.len());
-
-            last = Some(seed);
+        } else {
+            for (at, seed) in seeds.iter().enumerate() {
+                segment_into(at, seed, &mut running_tokens)?;
+                prefix_lengths.push(running_tokens.len());
+            }
         }
 
         // Wait for exact segment splicing before admitting any prefix. Copying
@@ -721,7 +817,7 @@ impl L1Cache {
                 || at + 1 == seeds.len()
             {
                 previous = Some(length);
-                self.insert_prefix(seed.digest, seed.end, &running_tokens[head..end]);
+                self.insert_prefix(seed.digest, &running_tokens[head..end]);
             }
         }
 
@@ -734,16 +830,11 @@ impl L1Cache {
         self.fallbacks.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Cache one cumulative prefix ending at `boundary_pos`, only if it fits.
+    /// Cache one cumulative prefix under the hash of its text, only if it fits.
     /// Admission never waits for another writer. Reserve space before copying
     /// tokens; lookups may keep evicted Arcs alive outside this retained budget.
-    pub(super) fn insert_prefix(
-        &self,
-        hash_bytes: Blake3Hash,
-        boundary_pos: usize,
-        tokens: &[TokenIdType],
-    ) {
-        self.insert_prefix_with(hash_bytes, boundary_pos, tokens, Recency::Fresh);
+    pub(super) fn insert_prefix(&self, hash_bytes: Blake3Hash, tokens: &[TokenIdType]) {
+        self.insert_prefix_with(hash_bytes, tokens, Recency::Fresh);
     }
 
     /// Like [`Self::insert_prefix`], for a prefix one request speculates
@@ -753,13 +844,8 @@ impl L1Cache {
     /// budget (the room for one is still made before it exists, from whatever
     /// the sampler finds then); the first lookup or insert that meets it again
     /// makes it as fresh as any.
-    pub(super) fn insert_prefix_speculative(
-        &self,
-        hash_bytes: Blake3Hash,
-        boundary_pos: usize,
-        tokens: &[TokenIdType],
-    ) {
-        self.insert_prefix_with(hash_bytes, boundary_pos, tokens, Recency::Stale);
+    pub(super) fn insert_prefix_speculative(&self, hash_bytes: Blake3Hash, tokens: &[TokenIdType]) {
+        self.insert_prefix_with(hash_bytes, tokens, Recency::Stale);
     }
 
     /// The next access timestamp: above [`STALE`] from the first one on.
@@ -772,20 +858,10 @@ impl L1Cache {
         key[0] as usize % NUM_SHARDS
     }
 
-    fn insert_prefix_with(
-        &self,
-        hash_bytes: Blake3Hash,
-        boundary_pos: usize,
-        tokens: &[TokenIdType],
-        recency: Recency,
-    ) {
-        let Some(size_bytes) = tokens
-            .len()
-            .checked_mul(size_of::<TokenIdType>())
-            .and_then(|bytes| boundary_pos.checked_add(bytes))
-        else {
-            return;
-        };
+    fn insert_prefix_with(&self, hash_bytes: Blake3Hash, tokens: &[TokenIdType], recency: Recency) {
+        // The charge is what the entry keeps. The text the prefix covers is
+        // hashed and never stored, so its length is no part of it.
+        let size_bytes = size_of_val(tokens) + ENTRY_OVERHEAD;
         if self.max_memory == 0 || size_bytes > self.max_memory {
             return;
         }
@@ -921,8 +997,10 @@ pub struct L1CacheStats {
     /// hits or misses they started as.
     pub fallbacks: u64,
     pub entries: usize,
-    /// Retained-entry charge, bounded by the configured limit. This estimate
-    /// excludes container overhead and evicted tokens still held by readers.
+    /// What the retained entries are charged, bounded by the configured
+    /// limit: the bytes of each entry's ids and a fixed per-entry overhead.
+    /// It leaves out the slack of the containers and evicted ids a reader
+    /// still holds.
     pub memory_bytes: usize,
     pub hit_rate: f64,
 }
@@ -931,7 +1009,7 @@ pub struct L1CacheStats {
 mod tests {
     use super::{
         super::test_encoders::{SplittingEncoder, Tail},
-        SpecialTokenBoundaries, SpecialTokenFrame,
+        SpecialTokenBoundaries, SpecialTokenFrame, ENTRY_OVERHEAD,
     };
     use crate::*;
 
@@ -941,18 +1019,18 @@ mod tests {
         // cache this small); the middle one is a speculation. The fourth needs
         // the room of one, and it is the speculation that goes.
         let tokens = [7u32; 100];
-        let size = 10 + tokens.len() * size_of::<TokenIdType>();
+        let size = size_of_val(&tokens) + ENTRY_OVERHEAD;
         let cache = L1Cache::new(3 * size);
         let hash = |first: u8| {
             let mut hash = [0u8; 32];
             hash[0] = first;
             hash
         };
-        cache.insert_prefix(hash(0), 10, &tokens);
-        cache.insert_prefix_speculative(hash(1), 10, &tokens);
-        cache.insert_prefix(hash(2), 10, &tokens);
+        cache.insert_prefix(hash(0), &tokens);
+        cache.insert_prefix_speculative(hash(1), &tokens);
+        cache.insert_prefix(hash(2), &tokens);
         assert_eq!(cache.len(), 3);
-        cache.insert_prefix(hash(3), 10, &tokens);
+        cache.insert_prefix(hash(3), &tokens);
         assert_eq!(cache.len(), 3);
         assert!(
             cache.shards[1].get(&hash(1)).is_none(),
@@ -966,9 +1044,9 @@ mod tests {
         }
         // A speculation an insert meets again is as fresh as any: the next
         // eviction takes an older matched entry instead.
-        cache.insert_prefix_speculative(hash(4), 10, &tokens);
-        cache.insert_prefix(hash(4), 10, &tokens);
-        cache.insert_prefix(hash(5), 10, &tokens);
+        cache.insert_prefix_speculative(hash(4), &tokens);
+        cache.insert_prefix(hash(4), &tokens);
+        cache.insert_prefix(hash(5), &tokens);
         assert!(
             cache.shards[4].get(&hash(4)).is_some(),
             "the met speculation stays"
@@ -984,7 +1062,7 @@ mod tests {
         // sampler that reads each shard's first entry takes whatever sits
         // there, and an old entry behind it is never a candidate.
         let tokens = [7u32; 100];
-        let size = 10 + tokens.len() * size_of::<TokenIdType>();
+        let size = size_of_val(&tokens) + ENTRY_OVERHEAD;
         let cache = L1Cache::new(256 * size);
         let key = |shard: u8, k: u8| {
             let mut key = [0u8; 32];
@@ -994,13 +1072,13 @@ mod tests {
         };
         for k in 0..16u8 {
             for shard in 0..16u8 {
-                cache.insert_prefix(key(shard, k), 10, &tokens);
+                cache.insert_prefix(key(shard, k), &tokens);
             }
         }
         assert_eq!(cache.len(), 256);
         for k in 16..20u8 {
             for shard in 0..16u8 {
-                cache.insert_prefix(key(shard, k), 10, &tokens);
+                cache.insert_prefix(key(shard, k), &tokens);
             }
         }
         assert_eq!(
@@ -1030,19 +1108,22 @@ mod tests {
     /// Oversized prefixes must be rejected without displacing useful entries.
     #[test]
     fn budget_rejects_oversized_prefix() {
-        let cache = L1Cache::new(128);
-        cache.insert_prefix([1; 32], 8, &[1; 8]);
-        cache.insert_prefix([2; 32], 100, &[2; 100]);
+        // An entry is charged the bytes of its ids and the fixed overhead,
+        // whatever the length of the text its prefix covers.
+        let small = size_of::<[TokenIdType; 8]>() + ENTRY_OVERHEAD;
+        let cache = L1Cache::new(small + 128);
+        cache.insert_prefix([1; 32], &[1; 8]);
+        cache.insert_prefix([2; 32], &[2; 100]);
         assert_eq!(cache.stats().entries, 1);
-        assert_eq!(cache.stats().memory_bytes, 40);
+        assert_eq!(cache.stats().memory_bytes, small);
     }
 
     /// A disabled cache must retain no entries, including empty prefixes.
     #[test]
     fn budget_zero_retains_nothing() {
         let cache = L1Cache::new(0);
-        cache.insert_prefix([1; 32], 1, &[1]);
-        cache.insert_prefix([2; 32], 0, &[]);
+        cache.insert_prefix([1; 32], &[1]);
+        cache.insert_prefix([2; 32], &[]);
         assert!(cache.is_empty());
         assert_eq!(cache.stats().memory_bytes, 0);
     }
@@ -1069,7 +1150,7 @@ mod tests {
     fn budget_busy_writer_skips_insertion() {
         let cache = L1Cache::new(1024);
         let _guard = cache.admission.lock().unwrap();
-        cache.insert_prefix([0; 32], 4, &[1; 4]);
+        cache.insert_prefix([0; 32], &[1; 4]);
         assert!(cache.is_empty());
     }
 
@@ -1088,7 +1169,7 @@ mod tests {
                     for i in 0..1000u32 {
                         let mut key = [worker; 32];
                         key[1..5].copy_from_slice(&i.to_le_bytes());
-                        cache.insert_prefix(key, 128, &[1; 128]);
+                        cache.insert_prefix(key, &[1; 128]);
                         assert!(cache.stats().memory_bytes <= 4096);
                     }
                 });
@@ -1118,11 +1199,12 @@ mod tests {
     /// Eviction releases cache accounting, while a reader can still own its Arc.
     #[test]
     fn budget_evicted_reader_keeps_valid_tokens() {
-        let cache = L1Cache::new(40);
-        cache.insert_prefix([1; 32], 8, &[1; 8]);
+        let entry = size_of::<[TokenIdType; 8]>() + ENTRY_OVERHEAD;
+        let cache = L1Cache::new(entry);
+        cache.insert_prefix([1; 32], &[1; 8]);
         let held = cache.shards[1].get(&[1; 32]).unwrap().tokens.clone();
-        cache.insert_prefix([2; 32], 8, &[2; 8]);
-        assert_eq!(cache.stats().memory_bytes, 40);
+        cache.insert_prefix([2; 32], &[2; 8]);
+        assert_eq!(cache.stats().memory_bytes, entry);
         assert_eq!(&*held, &[1; 8]);
         cache.clear();
         assert_eq!(cache.stats().memory_bytes, 0);
@@ -1394,6 +1476,70 @@ mod tests {
         );
     }
 
+    /// The keys of `input` under `flag`, in the order of its boundaries.
+    fn keys_of(input: &str, flag: bool) -> Vec<(usize, super::Blake3Hash)> {
+        let boundaries = SpecialTokenBoundaries::new(&["<|im_start|>", "<|im_end|>"]);
+        L1Cache::boundary_seeds(input, &boundaries, flag)
+            .iter()
+            .map(|seed| (seed.end, seed.digest))
+            .collect()
+    }
+
+    /// The key of a boundary is the keyed digest of its own segment under
+    /// the key before it, the first from the digest of the flag: a boundary
+    /// hashes its own segment and never the prefix again.
+    #[test]
+    fn a_boundary_key_is_the_digest_of_its_segment_keyed_by_the_key_before() {
+        let input = "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|>tail";
+        for flag in [false, true] {
+            let keys = keys_of(input, flag);
+            let ends: Vec<usize> = keys.iter().map(|&(end, _)| end).collect();
+            assert_eq!(ends, [12, 31, 43, 59]);
+            let mut expected = *blake3::hash(&[flag as u8]).as_bytes();
+            let mut last = 0;
+            for (end, key) in keys {
+                let mut keyed = blake3::Hasher::new_keyed(&expected);
+                keyed.update(&input.as_bytes()[last..end]);
+                expected = *keyed.finalize().as_bytes();
+                assert_eq!(key, expected, "the key of the boundary at {end}");
+                last = end;
+            }
+        }
+    }
+
+    /// A key names every segment up to its boundary, not its own segment
+    /// alone: behind two heads that differ, a segment both inputs hold
+    /// gets two keys, and so do two segments in the other order.
+    #[test]
+    fn a_key_names_the_whole_prefix_of_its_boundary() {
+        let same = "<|im_start|>same<|im_end|>";
+        let one = keys_of(&format!("<|im_start|>a<|im_end|>{same}tail"), false);
+        let other = keys_of(&format!("<|im_start|>b<|im_end|>{same}tail"), false);
+        assert_eq!((one.len(), other.len()), (4, 4));
+        // The first boundary ends the same text in both; every later one
+        // ends a prefix that differs, the two that end the shared segment too.
+        assert_eq!(one[0], other[0]);
+        for (at, (ours, theirs)) in one.iter().zip(&other).enumerate().skip(1) {
+            assert_eq!(ours.0, theirs.0);
+            assert_ne!(ours.1, theirs.1, "the key of boundary {at}");
+        }
+
+        let turned = keys_of(&format!("{same}<|im_start|>a<|im_end|>tail"), false);
+        assert_eq!(
+            turned.last().map(|&(end, _)| end),
+            one.last().map(|&(end, _)| end)
+        );
+        assert_ne!(turned.last(), one.last());
+
+        // The flag separates every key of one input.
+        let flagged = keys_of(&format!("<|im_start|>a<|im_end|>{same}tail"), true);
+        assert_eq!(flagged.len(), 4);
+        assert!(one
+            .iter()
+            .zip(&flagged)
+            .all(|(plain, marked)| plain.1 != marked.1));
+    }
+
     #[test]
     fn test_add_special_tokens_separates_keys() {
         let cache = L1Cache::new(1024 * 1024);
@@ -1640,6 +1786,92 @@ mod tests {
         assert_eq!(ends(matcher.find("a</think>b /think c")), vec![17]);
     }
 
+    /// The entry points that encode split where the encoder splices exactly;
+    /// the lookup has no encoder and walks every special token. A key names
+    /// every boundary before its own, so a prefix stored behind a token the
+    /// encoder dropped is found only where both sides chain over the same
+    /// boundaries: behind `<w>`, which is plain text to the encoder's matcher,
+    /// and behind `</think>`, which it matches to hide the `/think` inside.
+    #[test]
+    fn a_lookup_finds_a_prefix_stored_behind_a_token_the_encoder_dropped() {
+        let rows: [(&dyn Encoder, &[&str], &str, usize); 2] = [
+            (
+                &WholeWordSpecial,
+                &["<w>", "<|im_end|>"],
+                "ab<w>cd<|im_end|>ef",
+                17,
+            ),
+            (
+                &ThinkTokensEndOnly,
+                &["/think", "</think>"],
+                "a</think>b /think c",
+                17,
+            ),
+        ];
+        for (encoder, specials, input, end) in rows {
+            let prefix = encoder.encode(&input[..end], false).unwrap();
+            let whole = encoder.encode(input, false).unwrap();
+
+            let inserted = L1Cache::new(1 << 20);
+            inserted
+                .insert_at_boundaries(input, encoder, specials, false)
+                .unwrap();
+            let populated = L1Cache::new(1 << 20);
+            let encoding = populated
+                .populate_and_encode(input, encoder, specials, false)
+                .unwrap();
+            assert_eq!(encoding.token_ids(), whole.token_ids(), "{input:?}");
+
+            for (stored_by, cache) in [
+                ("insert_at_boundaries", inserted),
+                ("populate_and_encode", populated),
+            ] {
+                assert_eq!(cache.len(), 1, "{stored_by} of {input:?}");
+                let (tokens, offset) = cache
+                    .longest_prefix_match(input, specials, false)
+                    .unwrap_or_else(|| panic!("{stored_by} of {input:?}: the prefix is found"));
+                assert_eq!(offset, end, "{stored_by} of {input:?}");
+                assert_eq!(&tokens[..], prefix.token_ids(), "{stored_by} of {input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_encoder_that_splices_at_no_listed_token_stores_nothing() {
+        let cache = L1Cache::new(1 << 20);
+        cache
+            .insert_at_boundaries("ab<w>cd", &WholeWordSpecial, &["<w>"], false)
+            .unwrap();
+        assert!(cache.is_empty());
+        assert!(cache
+            .longest_prefix_match("ab<w>cd", &["<w>"], false)
+            .is_none());
+    }
+
+    /// A key names the boundaries before its own, so it names the special
+    /// tokens that made them: a lookup that lists one more token finds a
+    /// stored prefix up to the first place that token occurs, not behind it.
+    #[test]
+    fn a_lookup_listing_another_special_token_matches_up_to_its_first_occurrence() {
+        let cache = L1Cache::new(1 << 20);
+        let stored_with = ["<|im_end|>"];
+        let first = "a<|im_end|>b";
+        let both = "a<|im_end|>b|c<|im_end|>d";
+        for input in [first, both] {
+            cache
+                .insert_at_boundaries(input, &WholeWordSpecial, &stored_with, false)
+                .unwrap();
+        }
+        let offset_under = |specials: &[&str]| {
+            cache
+                .longest_prefix_match(both, specials, false)
+                .map(|(_, offset)| offset)
+        };
+        assert_eq!(offset_under(&stored_with), Some(24));
+        // `|` occurs once on its own, between the two stored boundaries.
+        assert_eq!(offset_under(&["<|im_end|>", "|"]), Some(11));
+    }
+
     #[test]
     fn an_added_token_ending_with_the_start_of_a_special_token_hides_it() {
         let matcher = SpecialTokenBoundaries::for_encoder(
@@ -1873,11 +2105,18 @@ mod tests {
     }
 
     /// Tight budgets reject large checkpoints without replacing a useful small one.
+    /// The tight budget is the charge of the two smallest entries (the one id
+    /// before the first boundary, stored once per flag). The next checkpoint,
+    /// one whole turn of 34 ids, is charged more than the whole budget, so it
+    /// is refused and evicts neither of them.
     #[test]
     fn cold_admission_tight_budget_keeps_shared_prefix() {
         let tokenizer = bos_tokenizer();
-        let input = format!("{}tail", "<|im_start|>abcdefgh<|im_end|>".repeat(4096));
-        for budget in [0, 1, 32, 4096, 8 * 1024 * 1024] {
+        // One id per special token and one per byte: 34 ids a turn.
+        let turn = format!("<|im_start|>{}<|im_end|>", "abcdefgh".repeat(4));
+        let input = format!("{}tail", turn.repeat(4096));
+        let tight = 2 * (size_of::<TokenIdType>() + ENTRY_OVERHEAD);
+        for budget in [0, 1, tight, 4096, 8 * 1024 * 1024] {
             let cache = L1Cache::new(budget);
             for flag in [false, true] {
                 let got = cache
@@ -1895,8 +2134,9 @@ mod tests {
                 .map(|s| s.iter().map(|e| e.size_bytes).sum::<usize>())
                 .sum();
             assert_eq!(cache.stats().memory_bytes, retained);
-            if budget == 32 {
+            if budget == tight {
                 assert_eq!(cache.len(), 2);
+                assert_eq!(cache.stats().memory_bytes, tight);
                 assert!(cache
                     .longest_prefix_match("<|im_start|>different", &SPECIALS, false)
                     .is_some());

@@ -75,7 +75,7 @@ A *stage* is one filter, scorer or picker. The [stages page](docs/stages.md) has
 | `least-requests` | The fewest requests in flight. | None |
 | `fewest-sessions` | The fewest sessions with a request in flight. | None |
 | `session-affinity` | The worker the request's session is pinned to. | None |
-| `prefix-affinity` | The deepest holders of the prompt's prefix, within its spill and pressure rules. Under `temperature`, holders drawn by depth. | `threshold`, `temperature`, `source`, `spill` |
+| `prefix-affinity` | The deepest holders of the prompt's prefix, within its spill and pressure rules. Under `decay`, a backlog takes from a holder's depth. Under `temperature`, holders drawn by depth. | `threshold`, `decay`, `temperature`, `source`, `spill` |
 | `kv-pressure` | No worker. It sets the KV pressure limits that the affinity stages read. | `spread`, `ceiling` |
 | `warmup-slice` | Young or thin-cache workers, for a share of the cache misses. Some single requests warm nobody: see [`warmup-slice`](docs/stages.md#warmup-slice). | `secs`, `share`, `blocks`, `thin_ratio`, `divert_every`, `miss_share` |
 | `bucket` | The worker that owns the prompt's size range, at prefill. | `abs_threshold`, `rel_threshold`, `adjust_interval_s` |
@@ -135,6 +135,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 - Register each worker with the `RegisterWorker` call on the control listener.
 - Ask for a worker with `Session` and `Decide` on the gateway listener.
 - The service checks a changed policy spec before it replaces the running one.
+- An SMG gateway under the service places its pair router's token count itself. [The service page](docs/service.md#a-gateway-that-calls-the-service) says why.
 
 [The controller's wire test](tests/controller_cases/decisions.rs) shows registration and the decision stream end to end. The service page lists every [flag](docs/service.md#start-the-service) and every [call](docs/service.md#a-gateway-that-calls-the-service).
 
@@ -162,8 +163,8 @@ Each preset has one profile, the same three filters and a binding for every mode
 A host can add stages of its own in three ways:
 
 - **A Rust stage.** Implement `Filter`, `Scorer` or `Picker` and register it in the host's stage catalog. See [Register a Rust stage](docs/extending.md#register-a-rust-stage) and the [example program](../../examples/grand-central).
-- **A WebAssembly component.** Compile a component for the `smg:policy` package and load it in the host. See [Load a WebAssembly component](docs/extending.md#load-a-webassembly-component) and the [WIT file](contracts/smg-policy.wit).
-- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto).
+- **A WebAssembly component.** Compile a component for the `smg:policy` package and load it in the host. See [Load a WebAssembly component](docs/extending.md#load-a-webassembly-component) and the [WIT file](contracts/smg-policy.wit). A policy spec can name a loaded component: see [Name a plugin in a spec](docs/extending.md#name-a-plugin-in-a-spec).
+- **A gRPC plugin.** Implement the `PolicyPlugin` service and let the host call it. See [Call a gRPC plugin](docs/extending.md#call-a-grpc-plugin) and the [service contract](contracts/policy_plugin.proto). A policy spec can name a loaded plugin of either kind.
 
 ## Reference
 
@@ -181,15 +182,20 @@ A host can add stages of its own in three ways:
 
 ## Not built yet
 
-- An SMG gateway that asks a standalone service for its decisions.
-- A binding that matches on labels.
-- A match on a prompt size, a header, a tenant or a priority beside six things. A spec with one is refused if it also has a pair plan, a sessions rule, a routing key, a shadow, `override: allowed` or a canary.
-- Such a match beside a `prefix-affinity`, `warmup-slice` or `consistent-hash` scorer.
-- A binding that matches on a tenant or a priority in an SMG gateway or the standalone service. Both refuse the field, and the engine takes it from a host that states that fact.
-- `admission` on a binding.
+- An SMG gateway that asks a standalone service for an encode request, or for a gRPC pair's later decode. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription, a pair and a pair's later decode.
+- An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt.
+- An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
+- A worker named by a number for a pair under a labelled binding, where the decode's side alone reads the number. The request is declined under `target-worker`.
+- A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.
+- A pair plan beside such a match, outside one case. A `pd-pair` binding can match on a prompt size, a header, a tenant or a priority where the engine runs in its host's own process. The `epd` plan, the standalone service and `override: allowed` on a pair's binding stay refused.
+- A decode profile chosen by the request. The `pd-pair` bindings that can take one model's requests name one decode profile, one `overload` block and the same labels. They differ in the rest of `match`, in the prefill profile and in `sessions`.
+- Two profiles with `prefix-affinity` or `warmup-slice` for one model's requests beside such a match, where the two read rows of their own. Two that read the same rows are taken, and so is one a model. A pair's side cannot name one.
+- An admission that is on. A spec lists `admissions` and a binding names one, and each is checked for its shape. No build holds a request yet.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` beyond a share of a `single` binding's requests: by tenants or a header, on a pair, or in the standalone service.
-- A `canary` beside a shadow on its binding, or in a spec that matches on a prompt size, a header, a tenant or a priority.
-- A policy spec field that sets up a plugin. Host code sets up every plugin.
+- A `canary` under `epd`.
+- A pair's `canary` in the standalone service. A host takes it where its catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`). An SMG gateway says so. The standalone service takes that word off every catalog, and refuses a spec that writes one.
+- A pair's `canary` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
+- A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
+- A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 
 The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).

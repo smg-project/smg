@@ -16,8 +16,9 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use common::counting_alloc::{calls, Counting};
 use llm_tokenizer::{
+    cache::L1Cache,
     chat_template::ChatTemplateParams,
-    traits::{Encoder, PromptEncoding, Tokenizer},
+    traits::{Encoder, Encoding, PromptEncoding, Tokenizer},
     CacheConfig, CachedTokenizer, HuggingFaceTokenizer, Sequence, StopRules, StopSequenceConfig,
     StopSequenceDecoder, TiktokenTokenizer,
 };
@@ -455,6 +456,64 @@ fn a_prefix_cache_entry_costs_its_shared_ids_and_an_eviction_round_nothing() {
     );
 }
 
+/// Every byte its own id, in one block whatever the length of the text and
+/// the pool it is encoded on, so what a miss allocates beyond it is the
+/// prefix cache's own.
+struct OneBlockBytes;
+
+impl Encoder for OneBlockBytes {
+    fn encode(&self, input: &str, _add_special_tokens: bool) -> anyhow::Result<Encoding> {
+        Ok(Encoding::Plain(input.bytes().map(u32::from).collect()))
+    }
+
+    fn encode_batch(
+        &self,
+        inputs: &[&str],
+        add_special_tokens: bool,
+    ) -> anyhow::Result<Vec<Encoding>> {
+        inputs
+            .iter()
+            .map(|input| self.encode(input, add_special_tokens))
+            .collect()
+    }
+}
+
+#[test]
+fn a_long_miss_with_one_boundary_allocates_what_a_short_one_does() {
+    // What a first request with `bytes` bytes in front of its one boundary
+    // allocates, on a prefix cache of its own with room for it.
+    let miss = |bytes: usize| {
+        let text = "a".repeat(bytes) + "|next";
+        let cache = L1Cache::new(1 << 30);
+        let (encoding, allocated) = allocations_during(|| {
+            cache
+                .populate_and_encode(&text, &OneBlockBytes, &["|"], false)
+                .expect("the miss encodes")
+        });
+        assert_eq!(encoding.token_ids().len(), text.len());
+        assert_eq!(cache.len(), 1, "one boundary seeds one prefix entry");
+        allocated
+    };
+    // A megabyte is far above the size the plain encoder takes a pool for and
+    // a kilobyte far below it; the pool has two threads, so the size alone
+    // decides. The first miss reads what is lazy and is not counted.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("a pool of two threads");
+    let (short, long) = pool.install(|| {
+        miss(1 << 10);
+        (miss(1 << 10), miss(1 << 20))
+    });
+    assert_eq!(
+        long, short,
+        "a miss with one boundary allocated {long} times with a megabyte in front of the boundary \
+         and {short} times with a kilobyte: one segment has nothing to share with a pool, so its \
+         ids go straight into the ids the miss returns, as they do below the pool's size; a \
+         vector of its own for the segment and a join of one move the long miss up by two or more"
+    );
+}
+
 /// A request's stop rules: four stop strings and two stop token ids, as an
 /// agent's request carries them.
 fn stop_config() -> StopSequenceConfig {
@@ -806,4 +865,72 @@ fn a_token_more_costs_the_load_of_a_rank_file_no_allocator_call() {
         many < few + 200,
         "a load of 200 tokens more makes {many} allocator calls against {few}"
     );
+}
+
+/// A tokenizer over `tokens` words that no table reads, with one more word
+/// far past the others where `gap` is set: a word model behind a `Fuse`
+/// decoder built in memory, or, where `from_file` is set, a byte-pair model
+/// behind a bare `ByteFallback` decoder loaded from a file (the folder is
+/// returned to keep the file).
+fn untabled(
+    tokens: u32,
+    gap: bool,
+    from_file: bool,
+) -> (Option<tempfile::TempDir>, Arc<dyn Tokenizer>) {
+    let mut vocab: serde_json::Map<String, serde_json::Value> = (0..tokens)
+        .map(|id| (format!("w{id}"), id.into()))
+        .collect();
+    if gap {
+        vocab.insert("far".to_owned(), (tokens + 1_000).into());
+    }
+    let (model, decoder) = if from_file {
+        (
+            serde_json::json!({"type": "BPE", "vocab": vocab, "merges": []}),
+            serde_json::json!({"type": "ByteFallback"}),
+        )
+    } else {
+        (
+            serde_json::json!({"type": "WordLevel", "unk_token": "w0", "vocab": vocab}),
+            serde_json::json!({"type": "Fuse"}),
+        )
+    };
+    let definition = serde_json::json!({
+        "version": "1.0", "added_tokens": [], "model": model, "decoder": decoder
+    });
+    let definition = serde_json::to_vec(&definition).expect("the definition");
+    if from_file {
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let file = dir.path().join("tokenizer.json");
+        std::fs::write(&file, definition).expect("the file");
+        let file = file.to_str().expect("a path");
+        let tokenizer = HuggingFaceTokenizer::from_file(file).expect("the load");
+        (Some(dir), Arc::new(tokenizer))
+    } else {
+        let native = HfTokenizer::from_bytes(definition).expect("the tokenizer");
+        (None, Arc::new(HuggingFaceTokenizer::from_tokenizer(native)))
+    }
+}
+
+#[test]
+fn the_first_step_over_a_vocabulary_no_table_reads_copies_none_of_it() {
+    // The first step of a tokenizer's first stream asks whether the model
+    // has a token for its id. A copy of the vocabulary, for its largest id
+    // or for a set of its ids, makes an allocator call for every token's
+    // text: 4,096 here. The step asks the model for the one id instead,
+    // with and without a gap among the ids, built in memory and loaded from
+    // a file.
+    const TOKENS: u32 = 4_096;
+    for (gap, from_file) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (_dir, tokenizer) = untabled(TOKENS, gap, from_file);
+        let mut decoder = StopSequenceDecoder::new(tokenizer, StopSequenceConfig::default(), true);
+        let (step, calls) = allocations_during(|| decoder.process_token(1));
+        assert!(
+            step.is_ok(),
+            "gap={gap} from_file={from_file}: the first step"
+        );
+        assert!(
+            calls < TOKENS as usize / 8,
+            "gap={gap} from_file={from_file}: the first step made {calls} allocator calls"
+        );
+    }
 }

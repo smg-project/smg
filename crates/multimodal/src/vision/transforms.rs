@@ -350,6 +350,18 @@ pub(crate) fn extend_planes_by_table(out: &mut Vec<f32>, rgb: &[u8], table: &[[f
     out.extend(pixels.iter().map(|pixel| blue[usize::from(pixel[2])]));
 }
 
+/// Storage for the three planes of `pixels` pixels read from `raw`. Where
+/// `raw` holds exactly those pixels the deinterleave kernels write every
+/// float of the planes, so the buffer is taken as it was given back, with no
+/// fill; bytes of any other length keep the zero-filled take.
+fn planar_storage(raw: &[u8], pixels: usize) -> Vec<f32> {
+    if raw.len() == 3 * pixels {
+        scratch::take_f32_for_whole_write(3 * pixels)
+    } else {
+        scratch::take_f32(3 * pixels)
+    }
+}
+
 /// Build a [C, H, W] f32 tensor from interleaved RGB bytes with per-channel
 /// `scale` and `bias`: `output[c][i] = raw[i*3 + c] * scale[c] + bias[c]`.
 fn build_planar_tensor(
@@ -361,7 +373,7 @@ fn build_planar_tensor(
 ) -> Array3<f32> {
     let pixels = h * w;
     // Pooled: this large per-image buffer is the data plane's hottest allocation.
-    let mut data = scratch::take_f32(3 * pixels);
+    let mut data = planar_storage(raw, pixels);
     let (r_plane, rest) = data.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
 
@@ -383,7 +395,7 @@ fn build_planar_tensor_by_table(
     table: &[[f32; 256]; 3],
 ) -> Array3<f32> {
     let pixels = h * w;
-    let mut data = scratch::take_f32(3 * pixels);
+    let mut data = planar_storage(raw, pixels);
     let (r_plane, rest) = data.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
 
@@ -3670,7 +3682,13 @@ fn pil_resample_both<const C: usize>(
 /// Pillow-exact BICUBIC resize (RGB8), matching
 /// `PIL.Image.resize(.., BICUBIC)`.
 pub fn resize_bicubic_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Bicubic)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bicubic,
+        Buffers::Fresh,
+    )
 }
 
 /// `image` as RGB8 (read where it stands when it already is), resized the
@@ -3680,16 +3698,15 @@ fn resize_pil_image(
     out_w: u32,
     out_h: u32,
     filter: PilResizeFilter,
+    buffers: Buffers,
 ) -> DynamicImage {
     let (in_w, in_h, rgb) = rgb_bytes(image);
-    let output = resize_pil_bytes::<3>(
+    let output = resize_pil_bytes_in::<3>(
         &rgb,
-        in_w as u32,
-        in_h as u32,
-        out_w,
-        out_h,
-        filter,
-        KernelQuantization::Pillow,
+        (in_w as u32, in_h as u32),
+        (out_w, out_h),
+        (filter, KernelQuantization::Pillow),
+        buffers,
     );
     #[expect(
         clippy::expect_used,
@@ -3851,7 +3868,13 @@ fn mul_div_255(value: u8, alpha: u8) -> u8 {
 /// Pillow-exact LANCZOS resize (RGB8), matching
 /// `PIL.Image.resize(.., LANCZOS)`.
 pub fn resize_lanczos_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Lanczos)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Lanczos,
+        Buffers::Fresh,
+    )
 }
 
 /// Pillow-exact BILINEAR resize (RGB8), matching
@@ -3861,7 +3884,30 @@ pub fn resize_lanczos_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dynam
 /// interpolation, and so what an image processor that resizes the decoded
 /// image before converting it to a tensor runs.
 pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Bilinear)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bilinear,
+        Buffers::Fresh,
+    )
+}
+
+/// [`resize_bilinear_pil`] with the result and the passes' band buffers
+/// taken from the crate's pool, for a caller that offers the image back to
+/// the pool once it has read it.
+pub(crate) fn resize_bilinear_pil_pooled(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> DynamicImage {
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bilinear,
+        Buffers::Pooled,
+    )
 }
 
 /// `data` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled to
@@ -4081,6 +4127,101 @@ pub fn resize_bicubic_torch_aa_rgb(
             "failed to build torch bicubic RGB image for {out_w}x{out_h}"
         ))
     })
+}
+
+/// The kernels a BICUBIC resize of RGB bytes builds for one source and target
+/// size, kept for the frames of a clip: every frame of that size runs the
+/// passes over the one set, where the one-off call computes the taps of
+/// each axis that changes again. The same taps through the same passes, so a
+/// frame's bytes are the one-off call's.
+pub(crate) struct ClipBicubic {
+    source: (usize, usize),
+    target: (usize, usize),
+    width: Option<FixedKernel>,
+    height: Option<FixedKernel>,
+}
+
+impl ClipBicubic {
+    /// The kernels of [`resize_bicubic_pil_rgb`] for a clip of `frames` frames.
+    pub(crate) fn pil(frames: usize, source: (u32, u32), target: (u32, u32)) -> Option<Self> {
+        Self::new(frames, source, target, KernelQuantization::Pillow)
+    }
+
+    /// The kernels of [`resize_bicubic_torch_aa_rgb`] for a clip of `frames`
+    /// frames; `None` on a target whose rows are `torch_resample`'s, which
+    /// build their own.
+    pub(crate) fn torch_aa(frames: usize, source: (u32, u32), target: (u32, u32)) -> Option<Self> {
+        if cfg!(target_arch = "x86_64") {
+            Self::new(frames, source, target, KernelQuantization::TorchUint8)
+        } else {
+            None
+        }
+    }
+
+    /// `None` for a clip of one frame, which has nothing to share and takes
+    /// the one-off call, and where that call builds no kernel: no side
+    /// changes, or one is empty.
+    fn new(
+        frames: usize,
+        source: (u32, u32),
+        target: (u32, u32),
+        quantization: KernelQuantization,
+    ) -> Option<Self> {
+        let source = (source.0 as usize, source.1 as usize);
+        let target = (target.0 as usize, target.1 as usize);
+        let empty = [source.0, source.1, target.0, target.1].contains(&0);
+        let kernel = |from: usize, to: usize| {
+            let filter = PilResizeFilter::Bicubic;
+            (from != to).then(|| FixedKernel::new(from, to, filter, quantization))
+        };
+        (frames > 1 && !empty && source != target).then(|| Self {
+            source,
+            target,
+            width: kernel(source.0, target.0),
+            height: kernel(source.1, target.1),
+        })
+    }
+
+    /// Whether a `width` x `height` frame is of the size the set was built for.
+    pub(crate) fn takes(&self, width: u32, height: u32) -> bool {
+        (width as usize, height as usize) == self.source
+    }
+
+    /// `data`, the RGB bytes of a `width` x `height` frame, resized; `None`
+    /// for a frame the set was not built for, which the one-off call takes.
+    pub(crate) fn resize(&self, width: u32, height: u32, data: &[u8]) -> Option<Vec<u8>> {
+        let ((in_w, in_h), (out_w, out_h)) = (self.source, self.target);
+        let expected = in_w.saturating_mul(in_h).saturating_mul(3);
+        if !self.takes(width, height) || data.len() != expected {
+            return None;
+        }
+        let (band, fresh) = (PIL_BAND_BYTES, Buffers::Fresh);
+        match (&self.width, &self.height) {
+            (Some(width), Some(height)) => Some(pil_resample_both::<3>(
+                data,
+                self.source,
+                self.target,
+                width,
+                height,
+                band,
+                fresh,
+            )),
+            (Some(width), None) => Some(pil_resample_horizontal::<3>(
+                data, in_h, in_w, out_w, width, fresh,
+            )),
+            (None, Some(height)) => {
+                Some(pil_resample_vertical::<3>(data, out_h, in_w, height, fresh))
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// [`Self::resize`]'s bytes as an image of the target size.
+    pub(crate) fn resize_image(&self, width: u32, height: u32, data: &[u8]) -> Option<RgbImage> {
+        let (out_w, out_h) = (self.target.0 as u32, self.target.1 as u32);
+        let bytes = self.resize(width, height, data)?;
+        RgbImage::from_raw(out_w, out_h, bytes)
+    }
 }
 
 /// The torchvision `uint8` LANCZOS resize (`interpolate(.., mode="lanczos",
@@ -4492,55 +4633,96 @@ pub(crate) fn resize_bicubic_torch_aa_f32(
     out_w: u32,
     out_h: u32,
 ) -> Result<Vec<f32>> {
-    resize_bicubic_torch_aa_f32_strips(data, width, height, out_w, out_h, out_h as usize, |_| ())
+    torch_bicubic_source(data, width as usize, height as usize)?;
+    TorchAaBicubicWeights::new(width, height, out_w, out_h)?.resize(data)
 }
 
-/// [`resize_bicubic_torch_aa_f32`] with its output a strip at a time: the
-/// rows are written into one buffer of `strip` rows, and `full` reads that
-/// buffer each time its rows are done. A `strip` that does not divide `out_h`
-/// is refused. The buffer is returned; it is the whole output when `strip` is
-/// `out_h`.
-pub(crate) fn resize_bicubic_torch_aa_f32_strips(
-    data: &[u8],
-    width: u32,
-    height: u32,
-    out_w: u32,
-    out_h: u32,
-    strip: usize,
-    full: impl FnMut(&[f32]),
-) -> Result<Vec<f32>> {
-    let (in_w, in_h, out_w, out_h) = (
-        width as usize,
-        height as usize,
-        out_w as usize,
-        out_h as usize,
-    );
-    if data.len() != in_w.saturating_mul(in_h).saturating_mul(3) {
+/// The weights of both axes of [`resize_bicubic_torch_aa_f32`] from one size
+/// to another. They depend on the two sizes alone, so the frames of a clip,
+/// which share one size, are resized on one set of weights.
+pub(crate) struct TorchAaBicubicWeights {
+    source: (usize, usize),
+    out_h: usize,
+    x: (Vec<(usize, usize)>, Vec<Vec<f32>>),
+    y: (Vec<(usize, usize)>, Vec<Vec<f32>>),
+}
+
+impl TorchAaBicubicWeights {
+    /// The weights of a resize of `width x height` to `out_w x out_h`. An
+    /// empty size is refused.
+    pub(crate) fn new(width: u32, height: u32, out_w: u32, out_h: u32) -> Result<Self> {
+        if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
+            return Err(TransformError::ShapeError(format!(
+                "torch bicubic RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
+            )));
+        }
+        let (in_w, in_h, out_w, out_h) = (
+            width as usize,
+            height as usize,
+            out_w as usize,
+            out_h as usize,
+        );
+        Ok(Self {
+            source: (in_w, in_h),
+            out_h,
+            x: torch_aa_weights(in_w, out_w, TorchAaFilter::Bicubic),
+            y: torch_aa_weights(in_h, out_h, TorchAaFilter::Bicubic),
+        })
+    }
+
+    /// [`resize_bicubic_torch_aa_f32`] of `data` on these weights.
+    pub(crate) fn resize(&self, data: &[u8]) -> Result<Vec<f32>> {
+        self.resize_strips(data, self.out_h, |_| ())
+    }
+
+    /// [`Self::resize`] with its output a strip at a time: the rows are
+    /// written into one buffer of `strip` rows, and `full` reads that buffer
+    /// each time its rows are done. A `strip` that does not divide the output
+    /// height is refused. The buffer is returned; it is the whole output when
+    /// `strip` is the output height.
+    pub(crate) fn resize_strips(
+        &self,
+        data: &[u8],
+        strip: usize,
+        full: impl FnMut(&[f32]),
+    ) -> Result<Vec<f32>> {
+        let ((in_w, in_h), out_h) = (self.source, self.out_h);
+        torch_bicubic_source(data, in_w, in_h)?;
+        if strip == 0 || out_h % strip != 0 {
+            return Err(TransformError::ShapeError(format!(
+                "torch bicubic strip of {strip} rows must divide the output height {out_h}"
+            )));
+        }
+        let x = TorchAaAxis {
+            bounds: &self.x.0,
+            weights: &self.x.1,
+        };
+        let y = TorchAaAxis {
+            bounds: &self.y.0,
+            weights: &self.y.1,
+        };
+        Ok(torch_aa_resize(
+            data,
+            in_w,
+            &x,
+            y,
+            |_, byte| f32::from(byte),
+            strip,
+            full,
+        ))
+    }
+}
+
+/// Refuses `data` unless it holds `width x height` interleaved RGB bytes.
+fn torch_bicubic_source(data: &[u8], width: usize, height: usize) -> Result<()> {
+    if data.len() != width.saturating_mul(height).saturating_mul(3) {
         return Err(TransformError::ShapeError(format!(
             "torch bicubic RGB source has {} bytes, expected {} for {width}x{height}",
             data.len(),
-            in_w * in_h * 3
+            width * height * 3
         )));
     }
-    if in_w == 0 || in_h == 0 || out_w == 0 || out_h == 0 {
-        return Err(TransformError::ShapeError(format!(
-            "torch bicubic RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
-        )));
-    }
-    if strip == 0 || out_h % strip != 0 {
-        return Err(TransformError::ShapeError(format!(
-            "torch bicubic strip of {strip} rows must divide the output height {out_h}"
-        )));
-    }
-    Ok(torch_aa_resize(
-        data,
-        (in_w, in_h),
-        (out_w, out_h),
-        TorchAaFilter::Bicubic,
-        |_, byte| f32::from(byte),
-        strip,
-        full,
-    ))
+    Ok(())
 }
 
 /// `torch.nn.functional.interpolate(mode="bilinear", antialias=True)` on the
@@ -4578,49 +4760,50 @@ pub(crate) fn resize_bilinear_torch_aa_normalized(
             "torch bilinear RGB resize {width}x{height} -> {out_w}x{out_h} must be non-empty"
         )));
     }
+    let (x_bounds, x_weights) = torch_aa_weights(in_w, out_w, TorchAaFilter::Bilinear);
+    let (y_bounds, y_weights) = torch_aa_weights(in_h, out_h, TorchAaFilter::Bilinear);
+    let x = TorchAaAxis {
+        bounds: &x_bounds,
+        weights: &x_weights,
+    };
+    let y = TorchAaAxis {
+        bounds: &y_bounds,
+        weights: &y_weights,
+    };
     Ok(torch_aa_resize(
         data,
-        (in_w, in_h),
-        (out_w, out_h),
-        TorchAaFilter::Bilinear,
+        in_w,
+        &x,
+        y,
         |channel, byte| table[channel][usize::from(byte)],
         out_h,
         |_| (),
     ))
 }
 
-/// The weights of both axes and the passes of torch's antialiased resize over
-/// `data` (`in_w` x `in_h` interleaved RGB bytes, each read through `sample`
-/// as the float the reference's tensor holds), on the fused multiply-add body
-/// where the processor has the instruction.
+/// The passes of torch's antialiased resize over `data` (rows of `in_w`
+/// interleaved RGB bytes, each read through `sample` as the float the
+/// reference's tensor holds) on the weights of both axes, on the fused
+/// multiply-add body where the processor has the instruction.
 fn torch_aa_resize(
     data: &[u8],
-    (in_w, in_h): (usize, usize),
-    (out_w, out_h): (usize, usize),
-    filter: TorchAaFilter,
+    in_w: usize,
+    x: &TorchAaAxis<'_>,
+    y: TorchAaAxis<'_>,
     sample: impl Fn(usize, u8) -> f32 + Copy,
     strip: usize,
     full: impl FnMut(&[f32]),
 ) -> Vec<f32> {
-    let (x_bounds, x_weights) = torch_aa_weights(in_w, out_w, filter);
-    let (y_bounds, y_weights) = torch_aa_weights(in_h, out_h, filter);
-    let x = TorchAaAxis {
-        bounds: &x_bounds,
-        weights: &x_weights,
-    };
     let mut y = TorchAaRows {
-        axis: TorchAaAxis {
-            bounds: &y_bounds,
-            weights: &y_weights,
-        },
+        axis: y,
         strip,
         full,
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(out) = torch_aa_passes_with_fma(data, in_w, &x, &mut y, sample) {
+    if let Some(out) = torch_aa_passes_with_fma(data, in_w, x, &mut y, sample) {
         return out;
     }
-    torch_aa_passes(data, in_w, &x, &mut y, sample)
+    torch_aa_passes(data, in_w, x, &mut y, sample)
 }
 
 /// One axis of the torch-style resize: per output sample the first source
@@ -5233,7 +5416,9 @@ fn torch_cubic_passes(
 ) -> Array3<f32> {
     let channels = tensor.shape()[0];
     let (out_h, out_w) = (y_axis.len(), x_axis.len());
-    let mut out = scratch::take_f32(channels * out_h * out_w);
+    // Every value is written below: the planes, their rows and the values of
+    // a row are exact chunks, each zipped with an axis of its own length.
+    let mut out = scratch::take_f32_for_whole_write(channels * out_h * out_w);
     for (channel, plane) in out.chunks_exact_mut(out_h * out_w).enumerate() {
         let source = tensor.index_axis(ndarray::Axis(0), channel);
         for ((rows, row_weights), out_row) in y_axis.iter().zip(plane.chunks_exact_mut(out_w)) {
@@ -7825,8 +8010,9 @@ mod tests {
 
     #[test]
     fn a_torch_bicubic_strip_that_does_not_divide_the_height_is_refused() {
+        let weights = TorchAaBicubicWeights::new(4, 4, 2, 4).unwrap();
         for strip in [0, 3] {
-            let got = resize_bicubic_torch_aa_f32_strips(&[0; 48], 4, 4, 2, 4, strip, |_| ());
+            let got = weights.resize_strips(&[0; 48], strip, |_| ());
             assert!(
                 matches!(got, Err(TransformError::ShapeError(_))),
                 "a strip of {strip} rows"
@@ -8142,5 +8328,221 @@ mod tests {
             translucent.as_raw(),
             "an unchanged size is a copy of the input"
         );
+    }
+
+    /// A clip's kernels against the one-off calls, frame by frame: the same
+    /// bytes for every frame of the set's size, both axes or one, down and
+    /// up, under either quantization, and no answer for a frame or a resize
+    /// the one-off call keeps.
+    #[test]
+    fn a_clip_s_kernels_write_the_bytes_of_the_one_off_resize() {
+        let frame = |(width, height): (u32, u32), seed: usize| -> Vec<u8> {
+            (0..width as usize * height as usize * 3)
+                .map(|i| ((i * 31 + seed * 97) % 251) as u8)
+                .collect()
+        };
+        let sizes = [
+            ((97, 61), (40, 36)),
+            ((40, 36), (97, 61)),
+            ((64, 48), (30, 100)),
+            ((97, 61), (97, 36)),
+            ((97, 61), (40, 61)),
+        ];
+        for (source, target) in sizes {
+            let (w, h, out_w, out_h) = (source.0, source.1, target.0, target.1);
+            assert!(ClipBicubic::pil(1, source, target).is_none(), "one frame");
+            assert!(
+                ClipBicubic::torch_aa(1, source, target).is_none(),
+                "one frame"
+            );
+            let torch = ClipBicubic::torch_aa(2, source, target);
+            assert_eq!(torch.is_some(), cfg!(target_arch = "x86_64"));
+            let pil = ClipBicubic::pil(2, source, target).unwrap();
+            let odd = frame((w + 1, h), 0);
+            assert!(pil.resize(w + 1, h, &odd).is_none(), "another size");
+            assert!(pil.resize(w, h, &odd).is_none(), "another length");
+            for seed in 0..3 {
+                let data = frame(source, seed);
+                let one_off = resize_bicubic_pil_rgb(&data, w, h, out_w, out_h).unwrap();
+                let shared = pil.resize_image(w, h, &data).map(RgbImage::into_raw);
+                assert_eq!(shared, Some(one_off.into_raw()), "{source:?} {target:?}");
+                let one_off = resize_bicubic_torch_aa_rgb(&data, w, h, out_w, out_h).unwrap();
+                if let Some(torch) = &torch {
+                    let shared = torch.resize(w, h, &data);
+                    assert_eq!(shared, Some(one_off.into_raw()), "{source:?} {target:?}");
+                }
+            }
+        }
+        let kept = [
+            ((97, 61), (97, 61)),
+            ((97, 61), (0, 36)),
+            ((0, 61), (40, 36)),
+        ];
+        for (source, target) in kept {
+            assert!(ClipBicubic::pil(2, source, target).is_none(), "{source:?}");
+            assert!(
+                ClipBicubic::torch_aa(2, source, target).is_none(),
+                "{source:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod whole_write_tests {
+    //! The takes without a fill: a kept buffer full of a marker is planted
+    //! ahead of each taker, and no marker may survive in what the taker
+    //! hands on.
+    use ndarray::Array3;
+
+    use super::{
+        build_planar_tensor, build_planar_tensor_by_table, planar_storage, torch_cubic_passes,
+    };
+    use crate::vision::scratch;
+
+    /// Plant ONE kept buffer on this thread: room for `cap` floats, every one
+    /// a NaN (a value no taker computes from finite input), given back at the
+    /// length `given`. Returns the address of its storage.
+    fn plant(cap: usize, given: usize) -> *const f32 {
+        // A take first: a thread keeps buffers only once it has taken one.
+        let mut buffer = scratch::take_f32(cap);
+        buffer.fill(f32::NAN);
+        buffer.truncate(given);
+        let at = buffer.as_ptr();
+        scratch::give_f32(buffer);
+        at
+    }
+
+    /// The three shapes of a kept buffer for an ask of `len` floats: at the
+    /// length of the ask, longer, and shorter with the room for it.
+    fn shapes(len: usize) -> [(usize, usize); 3] {
+        [(len, len), (len + 13, len + 13), (len, len / 2)]
+    }
+
+    fn check(what: &str, at: *const f32, marked: &Array3<f32>, clean: &Array3<f32>) {
+        assert_eq!(
+            marked.as_ptr(),
+            at,
+            "{what}: the taker took the planted buffer"
+        );
+        assert!(
+            marked.iter().all(|value| !value.is_nan()),
+            "{what}: a marker survived"
+        );
+        assert_eq!(marked.dim(), clean.dim(), "{what}");
+        assert!(
+            marked
+                .iter()
+                .zip(clean.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{what}: differs from the run on storage this thread never kept"
+        );
+    }
+
+    fn bytes(w: usize, h: usize) -> Vec<u8> {
+        (0..3 * w * h).map(|i| (i * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn the_planar_tensor_overwrites_every_float_of_a_kept_buffer() {
+        let (scale, bias) = ([1.0 / 255.0, 0.5 / 255.0, 2.0 / 255.0], [-0.5, 0.25, 0.0]);
+        for (w, h) in [(1, 1), (7, 5), (333, 221), (1031, 769)] {
+            let raw = bytes(w, h);
+            for (cap, given) in shapes(3 * w * h) {
+                let at = plant(cap, given);
+                let marked = build_planar_tensor(&raw, w, h, scale, bias);
+                let clean = build_planar_tensor(&raw, w, h, scale, bias);
+                check(&format!("{w}x{h} kept {cap}/{given}"), at, &marked, &clean);
+            }
+        }
+    }
+
+    #[test]
+    fn the_planar_tensor_by_table_overwrites_every_float_of_a_kept_buffer() {
+        let mut table = [[0.0_f32; 256]; 3];
+        for (channel, row) in table.iter_mut().enumerate() {
+            for (byte, value) in row.iter_mut().enumerate() {
+                *value = byte as f32 / 255.0 - channel as f32;
+            }
+        }
+        for (w, h) in [(1, 1), (7, 5), (333, 221), (1031, 769)] {
+            let raw = bytes(w, h);
+            for (cap, given) in shapes(3 * w * h) {
+                let at = plant(cap, given);
+                let marked = build_planar_tensor_by_table(&raw, w, h, &table);
+                let clean = build_planar_tensor_by_table(&raw, w, h, &table);
+                check(
+                    &format!("table {w}x{h} kept {cap}/{given}"),
+                    at,
+                    &marked,
+                    &clean,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_float_resize_overwrites_every_float_of_a_kept_buffer() {
+        // Four clamped taps an output position, as the cubic axis has them.
+        let axis = |source: usize, out: usize| -> Vec<([usize; 4], [f32; 4])> {
+            (0..out)
+                .map(|i| {
+                    let at = i * source / out;
+                    let tap = |k: usize| (at + k).saturating_sub(1).min(source - 1);
+                    ([tap(0), tap(1), tap(2), tap(3)], [-0.07, 0.6, 0.55, -0.08])
+                })
+                .collect()
+        };
+        for (in_w, in_h, out_w, out_h) in [
+            (4, 4, 1, 1),
+            (9, 7, 13, 5),
+            (31, 17, 67, 41),
+            (40, 30, 337, 251),
+        ] {
+            let tensor = Array3::from_shape_fn((3, in_h, in_w), |(c, y, x)| {
+                (c * 100 + y * 10 + x) as f32 / 7.0
+            });
+            let (x_axis, y_axis) = (axis(in_w, out_w), axis(in_h, out_h));
+            for (cap, given) in shapes(3 * out_w * out_h) {
+                let at = plant(cap, given);
+                let marked = torch_cubic_passes(&tensor, &x_axis, &y_axis);
+                let clean = torch_cubic_passes(&tensor, &x_axis, &y_axis);
+                check(
+                    &format!("resize to {out_w}x{out_h} kept {cap}/{given}"),
+                    at,
+                    &marked,
+                    &clean,
+                );
+            }
+        }
+    }
+
+    /// The control of the three cases above, and the guard of the planar
+    /// builders: the take hands the kept floats on as they are, so only a
+    /// taker that writes every value may use it; bytes that are not exactly
+    /// the planes keep the zero fill.
+    #[test]
+    fn the_planar_storage_fills_only_where_the_bytes_are_not_the_planes() {
+        let pixels = 35;
+        let bytes = vec![0_u8; 3 * pixels + 1];
+        let at = plant(3 * pixels, 3 * pixels);
+        let kept = planar_storage(&bytes[..3 * pixels], pixels);
+        assert_eq!(kept.as_ptr(), at);
+        assert_eq!(kept.len(), 3 * pixels);
+        assert!(
+            kept.iter().all(|value| value.is_nan()),
+            "the kept floats come through"
+        );
+        scratch::give_f32(kept);
+        for len in [3 * pixels - 1, 0, 3 * pixels + 1] {
+            plant(3 * pixels, 3 * pixels);
+            let filled = planar_storage(&bytes[..len], pixels);
+            assert_eq!(filled.len(), 3 * pixels);
+            assert!(
+                filled.iter().all(|value| *value == 0.0),
+                "{len} bytes keep the zero fill"
+            );
+            scratch::give_f32(filled);
+        }
     }
 }

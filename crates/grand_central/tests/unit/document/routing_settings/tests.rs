@@ -15,18 +15,25 @@ use crate::{
 
 mod given_document;
 mod labels;
+mod left_out;
+mod lent_rings;
 mod many_routers;
 mod overload;
 mod pair_mode;
 mod policy_settings;
 mod ring_depths;
 mod routing_key_override;
+mod short_rings;
 
 /// The settings of a gateway that sets none, as its configuration
 /// defaults them. The document they mean is the `random` preset.
 fn defaults() -> RoutingSettings {
     RoutingSettings::default()
 }
+
+/// The stock catalog's word, as a case hands it to the settings' writer:
+/// a host that lends no ring.
+const LENDS_NO_RING: bool = false;
 
 /// The cache-aware policy with these five settings, and every other at
 /// the value a gateway's configuration file gets where it leaves the
@@ -738,8 +745,8 @@ fn many_routers_name_the_side_the_override_places_beside_a_side_that_reads_the_k
 /// routers is held to its own blocks for the rule. A policy that names a
 /// size beside a prefix ring leaves both bindings at that size where the
 /// controller's check takes the document: blocks of 48 tokens beside a
-/// ring of 256, and blocks of 8 beside a ring of 8, which the pair's own
-/// document holds no block for. The ring is the decode side's, beside a
+/// ring of 256, and blocks of 8 beside a ring of 8, the size the pair's
+/// own document names for that ring. The ring is the decode side's, beside a
 /// prefill side the override places or one that reads the key itself, or
 /// it is the main policy's. A gateway of one router holds each ring to
 /// the depth its key ends at: it plans the pair alone beside blocks of
@@ -813,11 +820,14 @@ fn many_routers_keep_the_documents_one_block_size_under_the_override() {
         let silent = off.policy_document().expect("the document with no rule");
         assert_eq!(silent.view.block_size, size, "{blocks}");
     }
-    // The pair's own document counts the ring of 8 tokens in the size a
-    // silent document counts in, and the check refuses it: held to its
-    // own blocks, that ring would cost the gateway its start.
+    // The pair's own document names the size its ring of 8 tokens counts
+    // in, the ring's depth, and the check takes it: held to its own
+    // blocks, that ring keeps the gateway its start.
     let own = pair_alone(&many_routers(sized(8, 8))).expect("the pair's own document");
-    assert!(validated(&own).is_err());
+    assert_eq!(
+        (own.view.block_size, validated(&own).err()),
+        (Some(8), None)
+    );
 
     let lost = sized(512, 256);
     let alone = pair_alone(&lost);
@@ -1164,19 +1174,19 @@ fn before_three_sides(settings: &RoutingSettings) -> Result<PolicySpec, RoutingS
         let (mode, main) = (&settings.mode, &settings.policy);
         let overridden = settings.routing_key_override.enabled;
         let checked = encode_mode || override_lands(mode, main, overridden, settings.enable_igw);
-        match written(settings, both) {
+        match written(settings, both, LENDS_NO_RING) {
             Err(RoutingSettingsError::UnsupportedSetting { .. }) => {}
             Ok(both) if checked && both.validate().is_err() => {}
             said => return said,
         }
     }
-    written(settings, presets(settings)?)
+    written(settings, presets(settings)?, LENDS_NO_RING)
 }
 
 /// The pair's own document alone, as `presets` plans it: what a pair
 /// mode says where its main policy's single binding has no document.
 fn pair_alone(config: &RoutingSettings) -> Result<PolicySpec, RoutingSettingsError> {
-    presets(config).and_then(|planned| written(config, planned))
+    presets(config).and_then(|planned| written(config, planned, LENDS_NO_RING))
 }
 
 /// A document of two families: `pairs`, a pair's own document, bound over
@@ -1267,12 +1277,14 @@ fn one_router_and_the_encode_mode_say_the_document_they_said() {
 /// policy that reads a setting no document says.
 #[test]
 fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
+    // A ring of more blocks than a request carries: 257 of the default
+    // size. The settings name no size for it, and the check refuses it.
     let mut ring = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count, ..
     } = &mut ring
     {
-        *prefix_token_count = 15;
+        *prefix_token_count = 4112;
     }
     let manual_side = many_routers(RoutingSettings {
         mode: pair_mode(
@@ -1293,7 +1305,11 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
     let three = |settings: &RoutingSettings| {
         let plan = three_sided(&settings.mode, &settings.policy, settings.enable_igw);
         let plan = plan.expect("the plan's presets");
-        written(settings, plan.expect("a plan of three sides"))
+        written(
+            settings,
+            plan.expect("a plan of three sides"),
+            LENDS_NO_RING,
+        )
     };
     for settings in [&unchecked, &manual_side] {
         let checked = three(settings).expect("a written document");
@@ -1301,7 +1317,7 @@ fn many_routers_keep_the_plan_they_had_where_three_sides_have_no_document() {
     }
 
     for (setting, settings) in [
-        ("a main ring under one block", &unchecked),
+        ("a main ring past the blocks a request carries", &unchecked),
         ("that ring behind one manual side of a pair", &manual_side),
     ] {
         let said = settings.policy_document();
@@ -1379,7 +1395,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
     // The stock controller checks a document in a catalog whose leases
     // are on file. It takes each plan of three sides below: the manual
     // policy's rule tells its stages.
-    let served = StageRegistry::builtin().without_lifecycle();
+    let served = StageRegistry::builtin();
     let on_file = |document: &PolicySpec| document.validate_in(&served, &[]).err();
 
     // A pair mode of many routers: the document it said under two
@@ -1527,7 +1543,7 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
             Err(RoutingSettingsError::UnsupportedSetting {
                 setting: "routing_key_override.enabled",
                 value: "true".to_string(),
-                reason: "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule",
+                reason: "the sticky sessions' rule and the manual policy's rule would stand on the two sides of one pair, and a binding holds one rule: run the manual policy on both sides, run consistent_hashing in its place, or switch the override off",
             }),
             "{:?}",
             settings.mode
@@ -1634,23 +1650,24 @@ fn many_routers_plan_one_family_where_the_other_has_no_document() {
     unnamed.mode = ModeSettings::Regular;
     assert_eq!(refusal(&unnamed).0, "routing_key_override.headers");
 
-    // A main prefix ring of fifteen tokens holds no whole block, and the
-    // controller's check refuses its profile. Beside sides that read the
-    // key themselves such a gateway said the pair's own document before
-    // the override's rule had one under many routers, and it keeps it.
-    let mut shallow = at_flag_defaults("prefix_hash");
+    // A main prefix ring of 4,112 tokens holds more blocks than a request
+    // carries, and the controller's check refuses its profile. Beside
+    // sides that read the key themselves such a gateway said the pair's
+    // own document before the override's rule had one under many routers,
+    // and it keeps it.
+    let mut uncarried = at_flag_defaults("prefix_hash");
     if let PolicySettings::PrefixHash {
         prefix_token_count, ..
-    } = &mut shallow
+    } = &mut uncarried
     {
-        *prefix_token_count = 15;
+        *prefix_token_count = 4112;
     }
     let mut kept = many_routers(RoutingSettings {
         mode: pair_mode(
             Some(PolicySettings::ConsistentHashing),
             Some(PolicySettings::ConsistentHashing),
         ),
-        ..config(shallow)
+        ..config(uncarried)
     });
     kept.routing_key_override.enabled = true;
     let pairs_alone = pair_alone(&kept);
@@ -1716,13 +1733,17 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
 
     // A main policy the controller's check refuses is no document of
     // the single family: a prefix ring the view carries no block for
-    // (its depth under one block or past the blocks a request carries,
-    // or a boundary under one block), or a cache-aware setting the
-    // build does not run. The mode's own document stands there too, the
-    // controller takes it, and a single request has no side under it.
+    // (its depth past the blocks a request carries, or a boundary under
+    // one block). The mode's own document stands there too, the
+    // controller takes it, and a single request has no side under it. A
+    // ring under one block is no such policy: the settings name the size
+    // it counts in, unless a boundary would then count more blocks than a
+    // request carries.
     let mut mains = Vec::new();
     for (depth, boundaries, alone) in [
-        (15, vec![], true),
+        (15, vec![], false),
+        (8, vec![], false),
+        (8, vec![4096], true),
         (16, vec![], false),
         (4111, vec![], false),
         (4112, vec![], true),
@@ -1740,14 +1761,17 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         }
         mains.push((named, main, alone));
     }
-    // A selection temperature is a setting the build runs: the check
-    // takes it, as it takes a policy that sets none.
+    // A selection temperature, an overlap decay, an accounting time and
+    // the uncached credit are settings the build runs, the credit beside
+    // a hash index too: the check takes each, as it takes a policy that
+    // sets none.
     for (setting, alone) in [
         ("", false),
-        ("overlap_decay", true),
+        ("overlap_decay", false),
         ("selection_temperature", false),
-        ("selection_accounting_ttl_ms", true),
-        ("balance_uncached_credit", true),
+        ("selection_accounting_ttl_ms", false),
+        ("balance_uncached_credit", false),
+        ("the credit beside a hash index", false),
     ] {
         let mut main = at_flag_defaults("cache_aware");
         if let PolicySettings::CacheAware {
@@ -1755,6 +1779,8 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
             selection_temperature,
             selection_accounting_ttl_ms,
             balance_uncached_credit,
+            cache_index,
+            cache_boundaries,
             ..
         } = &mut main
         {
@@ -1763,6 +1789,11 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
                 "selection_temperature" => *selection_temperature = 0.05,
                 "selection_accounting_ttl_ms" => *selection_accounting_ttl_ms = 200,
                 "balance_uncached_credit" => *balance_uncached_credit = true,
+                "the credit beside a hash index" => {
+                    *balance_uncached_credit = true;
+                    *cache_index = IndexKind::Hash;
+                    *cache_boundaries = vec![512, 2048];
+                }
                 _ => {}
             }
         }
@@ -1826,7 +1857,8 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
                         ..config(at_flag_defaults(main))
                     });
                     swept.routing_key_override.enabled = sticky;
-                    let alone = presets(&swept).and_then(|planned| written(&swept, planned));
+                    let alone =
+                        presets(&swept).and_then(|planned| written(&swept, planned, LENDS_NO_RING));
                     let said = swept.policy_document();
                     let (Ok(one), Ok(both)) = (&alone, &said) else {
                         assert_eq!(said, alone, "{named}");

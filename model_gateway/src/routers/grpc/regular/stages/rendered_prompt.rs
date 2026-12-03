@@ -32,14 +32,16 @@ pub(crate) struct RenderedPrompt {
 }
 
 /// Tokenize the rendered `text` as `prompt_encoding` says and process the
-/// request's `media`, when it carries any. `wire_pools` are the pools the
+/// request's `media`, when it carries any. The text is lent to the encode
+/// (`utils::encode_blocking`) and is the caller's again once this returns,
+/// unless the encode's pool failed. `wire_pools` are the pools the
 /// pipeline's mode selects from, for the multimodal wire dtype; `stage`
 /// names the caller in the log lines. A plan a worker processes itself pins
 /// `ctx.state.media_refs_pipeline` and comes back as the references.
 pub(crate) async fn prepare_rendered_prompt(
     ctx: &mut RequestContext,
     tokenizer: &Arc<dyn Tokenizer>,
-    text: &str,
+    text: &mut String,
     prompt_encoding: PromptEncoding,
     media: Option<MediaContext>,
     wire_pools: &'static [RoutingPool],
@@ -152,31 +154,20 @@ pub(crate) async fn prepare_rendered_prompt(
                     mm_components.pixels_go_to,
                 )?;
             }
-            // The dtype every worker the selection can pick reads image
+            // Resolved over the pools of this pipeline's mode, the pools the
+            // pixels can reach, as the selection draws them, in one walk:
+            // the dtype every worker the selection can pick reads image
             // pixels in, when they agree (and the one-pass write is not
             // switched off, `SMG_MM_ONE_PASS_WIRE=0`): the preprocessor
             // then writes it directly; otherwise `None`, and the write
-            // happens at assembly. Resolved over the pools of this
-            // pipeline's mode, the pools the pixels can reach, as the
-            // selection draws them.
-            let image_wire_dtype = multimodal::mm_shared_image_wire_dtype_over(
-                &ctx.components.worker_registry,
-                model_id,
-                wire_pools,
-            );
-            // The byte bound the pixels must fit before any image is decoded,
-            // where every worker the selection can pick takes them inline in
-            // the gateway's own Generate message; none where any may take
-            // them beside it (an SHM handle, the RDMA lane, a TRT-LLM
-            // worker's file bytes, a ZMQ wire), and the framing itself answers.
-            let image_wire_cap = multimodal::mm_image_wire_cap_over(
-                &ctx.components.worker_registry,
-                model_id,
-                wire_pools,
-            );
-            // The frames decode under the destination engine's own
-            // transparency rule, resolved over the same pools as the dtype.
-            let transparency = multimodal::engine_transparency_policy(
+            // happens at assembly. The byte bound the pixels must fit before
+            // any image is decoded, where every worker the selection can pick
+            // takes them inline in the gateway's own Generate message; none
+            // where any may take them beside it (an SHM handle, the RDMA
+            // lane, a TRT-LLM worker's file bytes, a ZMQ wire), and the
+            // framing itself answers. The destination engine's own
+            // transparency rule, which the frames decode under.
+            let wire = multimodal::mm_image_wire_facts_over(
                 &ctx.components.worker_registry,
                 model_id,
                 wire_pools,
@@ -193,9 +184,9 @@ pub(crate) async fn prepare_rendered_prompt(
                 &mm_components,
                 &tokenizer_id,
                 &tokenizer_source,
-                image_wire_dtype,
-                image_wire_cap,
-                transparency,
+                wire.dtype,
+                wire.cap,
+                wire.transparency,
                 encoder_budget,
             )
             .await

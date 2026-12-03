@@ -3,6 +3,10 @@
 //! snapshot may be asked, and its streams with a scripted leader.
 
 use super::*;
+use crate::service::controller::{
+    election::tests::Said,
+    service::{names_successor, not_leader},
+};
 
 #[test]
 fn the_lag_is_the_age_of_the_last_applied_frame() {
@@ -177,6 +181,33 @@ fn a_forgotten_frame_reads_as_none_and_tells_a_turn() {
     // The next frame is a first frame.
     writer.applied(now);
     assert_eq!(*turns.borrow(), 3);
+}
+
+/// A forget keeps the instant it takes for its one reader: the seed of this
+/// replica's probes at a take, which runs ahead of that take's forget or
+/// behind it. The sync reads none of it.
+#[test]
+fn a_forgotten_frame_still_says_when_a_leader_was_last_heard() {
+    let (writer, lag) = Lag::new(Duration::from_secs(1));
+    assert_eq!(lag.heard(), None, "no frame yet");
+    // Whole microseconds past the lag's origin: the lag keeps no less.
+    let first = lag.origin + Duration::from_secs(5);
+    writer.applied(first);
+    assert_eq!(lag.heard(), Some(first), "ahead of the forget");
+    writer.forget();
+    assert_eq!(
+        (lag.read(first), lag.heard()),
+        (None, Some(first)),
+        "behind the forget the sync reads no frame, and the seed reads its instant"
+    );
+    // The next leader's frame is the later word, and stays it behind its
+    // own forget. A forget of nothing takes nothing.
+    let next = first + Duration::from_secs(2);
+    writer.applied(next);
+    assert_eq!(lag.heard(), Some(next));
+    writer.forget();
+    writer.forget();
+    assert_eq!(lag.heard(), Some(next));
 }
 
 #[test]
@@ -751,7 +782,7 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
 #[tokio::test]
 async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
     a_page_and_one(&leader.0);
@@ -786,9 +817,10 @@ async fn a_resync_is_the_leaders_snapshot_in_parts_on_the_stream_it_holds() {
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
     assert_eq!(standby.follower.place(), leader.1.head());
-    assert_eq!(held(&own.0), held(&leader.0));
-    // The holder the replica decides over counts an object a row.
-    assert_eq!(standby.shared.objects.len(), own.0.all_rows().1.len());
+    assert_eq!(held_by(&standby.follower), held(&leader.0));
+    // The holder the replica decides over counts an object for each
+    // row its leader holds.
+    assert_eq!(standby.shared.objects.len(), leader.0.all_rows().1.len());
     let lag = standby.shared.sync(Instant::now()).map(|(age, _)| age);
     assert!(lag.is_some(), "a restore is a frame applied");
     // One stream and no other call: the snapshot rode it. The leader's
@@ -808,7 +840,7 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
     };
 
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     let leader = led();
     let leading = door(&leader);
     leading
@@ -833,7 +865,7 @@ async fn a_resync_lands_the_generation_its_snapshots_first_part_states() {
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
-    assert_eq!(held(&own.0), held(&leader.0));
+    assert_eq!(held_by(&standby.follower), held(&leader.0));
     let following = &standby.shared.generations;
     assert_eq!(
         spec_document(following.document(0).expect("held")),
@@ -849,13 +881,13 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     };
 
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     // The standby follows a leader's first writes.
     let leader = led();
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    let before = held(&own.0);
+    let before = held_by(&standby.follower);
     // The leader moves on and takes a document. Its snapshot is two parts,
     // and the first states its generation, as a leader's first part does.
     a_page_and_one(&leader.0);
@@ -940,7 +972,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
         let why = ended.why.unwrap_or_default();
         assert!(why.contains(said), "{what}: {why}");
         assert_eq!(standby.follower.place(), place, "{what}");
-        assert_eq!(held(&own.0), before, "{what}");
+        assert_eq!(held_by(&standby.follower), before, "{what}");
         // The first part stated a generation: none of it is held.
         assert_eq!(following.standing_sent(), None, "{what}");
     }
@@ -960,7 +992,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Lease, true));
-    assert_eq!(held(&own.0), held(&leader.0));
+    assert_eq!(held_by(&standby.follower), held(&leader.0));
     assert_eq!(
         spec_document(following.document(0).expect("held")),
         spec_document(leading.document(0).expect("held"))
@@ -975,7 +1007,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
 #[tokio::test]
 async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     // The standby follows a leader's first writes, and the leader moves
     // on: its snapshot is two parts, and the first two events its log
     // holds past the standby's place are ones that land there.
@@ -983,7 +1015,7 @@ async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    let before = held(&own.0);
+    let before = held_by(&standby.follower);
     a_page_and_one(&leader.0);
     let parts = snapshot(&leader, now);
     assert_eq!(parts.len(), 2);
@@ -1069,7 +1101,7 @@ async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path
         assert_eq!((ended.next, ended.applied), (Next::Wait, landed), "{what}");
         assert_eq!(ended.why.as_deref(), Some(said), "{what}");
         assert_eq!(standby.follower.place(), place, "{what}");
-        assert_eq!(held(&own.0), before, "{what}");
+        assert_eq!(held_by(&standby.follower), before, "{what}");
     }
 }
 
@@ -1358,14 +1390,14 @@ async fn a_restore_ends_the_ask_and_the_next_hello_names_the_place_restored() {
 #[tokio::test]
 async fn a_snapshot_the_log_does_not_follow_is_left_and_the_lease_read_again() {
     let mut bed = Bed::new().await;
-    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let (_elector, standing, standby, _own) = standing_by_over(&bed, FIVE);
     // The standby followed a leader into term 9.
     let leader = led();
     leader.0.set_term(9);
     let now = Instant::now();
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
-    let before = held(&own.0);
+    let before = held_by(&standby.follower);
     // A replica that still believes it leads term 1 restores it.
     let parts = snapshot(&led(), now);
     standing.send_replace(bed.holds("leader-1", 9));
@@ -1387,7 +1419,7 @@ async fn a_snapshot_the_log_does_not_follow_is_left_and_the_lease_read_again() {
         "{why}"
     );
     assert_eq!(standby.follower.place(), place);
-    assert_eq!(held(&own.0), before);
+    assert_eq!(held_by(&standby.follower), before);
 }
 
 #[tokio::test]
@@ -1447,6 +1479,84 @@ async fn the_loop_leaves_a_stream_once_the_lease_names_another_leader_or_this_re
     standing.send_replace(own);
     let dialed = timeout(Duration::from_millis(300), bed.streams.recv()).await;
     assert!(dialed.is_err(), "a leader dials nobody");
+    stop.send_replace(true);
+    let ended = timeout(FIVE, running.join_next()).await;
+    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+}
+
+/// What the election saw: nobody named, under `term`.
+fn nobody(term: u64) -> ElectionObservation {
+    ElectionObservation {
+        holder: String::new(),
+        term,
+        looked: true,
+    }
+}
+
+/// A lease that names nobody under the stream's own term ends no stream:
+/// the leader does. The election's standing reads four sights so: the
+/// leader's release, a record gone, a look of this replica that failed and
+/// a term read under the highest. A frame of the leader lands behind the
+/// sight. The name of the successor it left for is read at the stream's
+/// end: a step of the election can read the release ahead of that end.
+///
+/// The election's own cases hold the other half: a real thread leaves
+/// that standing at each sight. They are
+/// `a_look_that_fails_names_nobody_until_one_lands`,
+/// `a_lease_whose_term_fell_names_nobody_under_the_highest_term_seen` and
+/// `a_record_lost_under_a_live_holder_is_taken_only_after_its_duration`.
+#[tokio::test]
+async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_its_leaders_end() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (door, said) = Said::door();
+    standby.shared.told_through(door);
+    // The standby stands past a leader's first writes, under term 1.
+    let leader = led();
+    follow(&standby.follower, &leader.1, Instant::now());
+    let place = standby.follower.place();
+    let (stop, stopped) = watch::channel(false);
+    standing.send_replace(bed.holds("leader-1", 1));
+    let mut running = JoinSet::new();
+    running.spawn(standby.run(stopped));
+    let mut opened = bed.opened().await;
+    assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+    standing.send_replace(nobody(1));
+    // The stream stands: an event of the leader lands behind that sight
+    // and is acknowledged.
+    leader.0.upsert(facts("http://b:8000", 1));
+    let written = entries(&leader.1, place);
+    opened.says(batch(&written[0])).await;
+    let seq = written[0].at.seq;
+    let ack = Frame::Ack(proto::ReplicationAck { seq });
+    assert_eq!(opened.frame().await, Some(ack));
+    // The leader ends the stream behind its release's write, with the
+    // name: the election is told.
+    let left = Status::aborted("this replica no longer leads term 1");
+    let end = names_successor(&left, "standby-0".to_owned());
+    opened.refuses(end).await;
+    assert_eq!(opened.frame().await, None, "the leader's end is read");
+    assert_eq!(said.names(), [true]);
+    stop.send_replace(true);
+    let ended = timeout(FIVE, running.join_next()).await;
+    assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+}
+
+/// Nobody named under another term is no sight of the stream's leader
+/// under its own: a release a candidate raised, or a term said above the
+/// record. The stream is left at once, as at another holder's name.
+#[tokio::test]
+async fn a_lease_that_names_nobody_under_another_term_ends_the_stream() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (stop, stopped) = watch::channel(false);
+    standing.send_replace(bed.holds("leader-1", 1));
+    let mut running = JoinSet::new();
+    running.spawn(standby.run(stopped));
+    let mut opened = bed.opened().await;
+    assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+    standing.send_replace(nobody(2));
+    assert_eq!(opened.frame().await, None, "the stream is left");
     stop.send_replace(true);
     let ended = timeout(FIVE, running.join_next()).await;
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
@@ -1744,4 +1854,39 @@ async fn a_streak_of_streams_that_applied_nothing_is_said_once_and_again_after_o
     stop.send_replace(true);
     let ended = timeout(FIVE, running.join_next()).await;
     assert!(matches!(ended, Ok(Some(Ok(())))), "the stop ends the loop");
+}
+
+/// A leader that left for a named successor says the name at the end of a
+/// stream that stood. The standby tells its election whether the name is
+/// its own. An end with no detail says nothing, as the end a leader of an
+/// earlier build sends, and neither does a detail that names nobody.
+#[tokio::test]
+async fn a_stream_that_ends_with_a_successors_name_says_it_to_the_election() {
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby) = standing_by(&bed, FIVE);
+    let (door, said) = Said::door();
+    standby.shared.told_through(door);
+    standing.send_replace(bed.holds("leader-1", 7));
+    let leader = standby.shared.leader_elsewhere();
+    let words = "this replica no longer leads term 7";
+    let left = Status::aborted(words);
+    for (end, says) in [
+        (names_successor(&left, "standby-0".to_owned()), vec![true]),
+        (names_successor(&left, "standby-1".to_owned()), vec![false]),
+        (left.clone(), Vec::new()),
+        (not_leader(Code::Aborted, words, String::new()), Vec::new()),
+    ] {
+        let applied = AtomicBool::new(false);
+        let script = async {
+            let mut opened = bed.opened().await;
+            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+            opened.says(proto::ReplicationBatch::default()).await;
+            opened.refuses(end).await;
+        };
+        let (ended, ()) = tokio::join!(standby.stream(&leader, &applied), script);
+        assert_eq!(ended.next, Next::Lease);
+        let why = format!("Aborted: {words}");
+        assert_eq!(ended.why.as_deref(), Some(why.as_str()));
+        assert_eq!(said.names(), says);
+    }
 }

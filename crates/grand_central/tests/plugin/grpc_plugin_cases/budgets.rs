@@ -10,8 +10,8 @@ use std::{
 
 use smg_grand_central::{
     engine::{
-        Candidate, Constraints, Decision, Filter, Picker, Profile, RequestFacts, Scorer,
-        ShedReason, Targets, TieBand, WeightedScorer,
+        Candidate, Constraints, Decision, DecisionScope, Filter, Picker, Profile, RequestFacts,
+        Scorer, ShedReason, Targets, TieBand, WeightedScorer,
     },
     plugins::{
         grpc::{GrpcFilter, GrpcScorer, Plugin, Runtime},
@@ -85,6 +85,23 @@ fn a_missed_deadline_under_the_plugins_own_bound_is_one_failure_of_its_decision(
         (0, 0, 1),
         "the miss is the plugin's failure: {stats:?}"
     );
+}
+
+/// A bound plugin states its frame to the engine, which asks a shadow
+/// profile's plugin only of a request that has that frame left: the frame
+/// its row states, and the default one where the row states none.
+#[test]
+fn a_bound_plugin_states_the_frame_its_row_states_or_the_default_one() {
+    let runtime = runtime();
+    let served = TestPlugin::serve();
+    let stated = load(&runtime, &served, "framed");
+    assert_eq!(DecisionScope::frame_micros(&*stated.bind()), BUDGET_MICROS);
+    let served = TestPlugin::serve();
+    let mut unset = spec(&served, "unframed");
+    unset.budget_micros = 0;
+    let unset = Plugin::load(&runtime, unset).expect("the plugin loads");
+    let default = FrameBudget::DEFAULT_MICROS;
+    assert_eq!(DecisionScope::frame_micros(&*unset.bind()), default);
 }
 
 /// A plugin that states no budget takes the default frame, under a request

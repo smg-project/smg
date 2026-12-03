@@ -15,9 +15,9 @@ use tokio::{
 
 use super::{super::lead::tests::lasting, *};
 use crate::{
-    engine::view::{WireModes, WorkerId},
+    engine::view::{Role, WireModes, WorkerId},
     service::{
-        controller::{worker_objects::FoundDial, Config},
+        controller::{standby::LagWriter, worker_objects::FoundDial, Config},
         elector::{ElectError, Elector},
     },
     store::{
@@ -31,6 +31,9 @@ const C: &str = "grpc://c:9000";
 
 /// The check interval of every row here, the shortest an object counts.
 const INTERVAL: Duration = Duration::from_secs(1);
+
+/// The check interval of a row whose grid a case reads.
+const MINUTE: Duration = Duration::from_secs(60);
 
 /// A row of a gRPC worker under `key`: probed once an interval, readied
 /// by one passed probe and taken out by `failures` failed ones.
@@ -53,6 +56,14 @@ fn facts(key: &str, failures: u32) -> WorkerFacts {
     }
 }
 
+/// [`facts`] of a row probed once in `interval` and taken out by one failed
+/// probe.
+fn probed_each(key: &str, interval: Duration) -> WorkerFacts {
+    let mut facts = facts(key, 1);
+    facts.health.check_interval_ms = u32::try_from(interval.as_millis()).expect("a short interval");
+    facts
+}
+
 /// What the engine answers a health call.
 fn says(healthy: bool) -> HealthAnswer {
     HealthAnswer {
@@ -71,6 +82,9 @@ struct Replica {
     connector: Arc<ScriptedConnector>,
     elector: Elector,
     prober: Arc<Prober>,
+    /// The one writer of the lag the prober reads, as the replica's standby
+    /// holds it.
+    heard: LagWriter,
     role: watch::Sender<Option<u64>>,
     stop: watch::Sender<bool>,
     task: JoinSet<()>,
@@ -93,7 +107,8 @@ impl Replica {
             FoundDial::default(),
         ));
         let elector = Elector::alone("replica", lasting())?;
-        let prober = Arc::new(Prober::new(Arc::clone(&workers), elector.fence()));
+        let (heard, lag) = Lag::new(INTERVAL);
+        let prober = Arc::new(Prober::new(Arc::clone(&workers), elector.fence(), lag));
         let (role, led) = watch::channel(None);
         let (stop, stopped) = watch::channel(false);
         let mut task = JoinSet::new();
@@ -108,10 +123,23 @@ impl Replica {
             connector,
             elector,
             prober,
+            heard,
             role,
             stop,
             task,
         })
+    }
+
+    /// Lays the rows of `told`, another replica, as a standby holds them
+    /// behind its leader's snapshot: each ready, and admitted at the
+    /// instant `admitted` says of its key.
+    fn restored_from(&self, told: &Self, admitted: impl Fn(&str) -> Instant) -> bool {
+        let mut cut = told.workers.holder().checkpoint(&told.store);
+        for row in &mut cut.rows {
+            row.status = WorkerStatus::Ready;
+            row.admitted_at = admitted(&row.facts.key);
+        }
+        self.workers.holder().restore_from(&self.store, cut)
     }
 
     /// Writes the row of `facts` through the holder, as a registration
@@ -137,7 +165,10 @@ impl Replica {
     }
 
     fn status(&self, row: WorkerId) -> Option<WorkerStatus> {
-        self.store.row(row).map(|row| row.status)
+        self.workers
+            .holder()
+            .told_row(&self.store, row)
+            .map(|row| row.status)
     }
 
     /// The object of `row` with its id in the registry.
@@ -162,6 +193,12 @@ impl Replica {
     ) -> Option<ProbeAnswer> {
         let (id, worker) = self.object(row)?;
         Some(adapter.probe_outcome(&id, passed, worker.revision(), worker.status()))
+    }
+
+    /// The probes counted under `worker_type`, as the prober's reader
+    /// gives them: failed, then passed.
+    fn counted(&self, worker_type: WorkerType) -> [u64; 2] {
+        (self.prober.counts())().counts[ProbeTotals::slot(worker_type)]
     }
 
     /// Tells the stop: whether the prober's task ended clean.
@@ -255,6 +292,68 @@ async fn a_standby_probes_nothing() {
     time::sleep(INTERVAL * 3).await;
     assert_eq!(replica.connector.connects(), 0, "a standby dialed");
     assert_eq!(replica.status(row), Some(WorkerStatus::Pending));
+    assert_eq!(
+        (replica.prober.counts())(),
+        ProbeTotals::default(),
+        "a standby counted a probe"
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+/// Each completed probe counts once, under the worker type of the object
+/// probed and by its result, as the worker crate's own series counts it.
+#[tokio::test(start_paused = true)]
+async fn a_probe_counts_under_its_objects_type_and_its_result() {
+    let mut replica = Replica::new().expect("a replica");
+    replica.lead().expect("a term");
+    let regular = replica.register(facts(A, 3));
+    let decode = replica.register(WorkerFacts {
+        role: Role::Decode,
+        ..facts(B, 3)
+    });
+    let ready = |row| replica.status(row) == Some(WorkerStatus::Ready);
+    assert!(comes(|| ready(regular) && ready(decode)).await);
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 1]);
+    assert_eq!(replica.counted(WorkerType::Decode), [0, 1]);
+    assert_eq!(replica.counted(WorkerType::Prefill), [0, 0]);
+
+    replica.engine.set_health(Ok(says(false)));
+    time::sleep(INTERVAL + INTERVAL / 2).await;
+    assert_eq!(replica.counted(WorkerType::Regular), [1, 1]);
+    assert_eq!(replica.counted(WorkerType::Decode), [1, 1]);
+    assert_eq!(
+        replica.counted(WorkerType::Prefill),
+        [0, 0],
+        "a type with no object counts nothing"
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+/// An outcome that comes back behind its term's end is counted and not
+/// written: the worker crate counts a probe whatever its sink answers.
+#[tokio::test(start_paused = true)]
+async fn an_outcome_behind_its_terms_end_is_counted() {
+    let mut replica = Replica::new().expect("a replica");
+    let row = replica.register(facts(A, 1));
+    let term = replica.take().expect("a term");
+    // The term's sink with a word of the case's own: the replica's word
+    // names no term, so no loop probes beside the outcome below.
+    let (word, led) = watch::channel(Some(term));
+    let lead: Arc<dyn Lead> = Arc::new(ElectedLead::new(replica.elector.fence(), led));
+    let sink = replica.prober.counted(lead, term);
+    let (id, worker) = replica.object(row).expect("the row's object");
+
+    word.send_replace(None);
+    assert_eq!(
+        sink.probe_outcome(&id, false, worker.revision(), worker.status()),
+        ProbeAnswer::Stale
+    );
+    assert_eq!(replica.status(row), Some(WorkerStatus::Pending));
+    assert_eq!(
+        replica.counted(WorkerType::Regular),
+        [1, 0],
+        "a stale outcome counts"
+    );
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
@@ -322,12 +421,14 @@ async fn an_outcome_behind_its_terms_end_is_not_written() {
         }),
         "under its term the adapter writes"
     );
-    let stood = replica.store.row(row).expect("the row");
+    let stood = replica
+        .workers
+        .holder()
+        .told_row(&replica.store, row)
+        .expect("the row");
     let stands = |replica: &Replica| {
-        replica
-            .store
-            .row(row)
-            .is_some_and(|row| (row.status, row.revision) == (stood.status, stood.revision))
+        let told = replica.store.told_status(row, stood.revision);
+        told == Some(stood.status)
     };
 
     word.send_replace(None);
@@ -443,4 +544,170 @@ async fn a_closed_word_ends_the_probes_and_the_task_stays_until_the_stop() {
         assert_eq!(replica.status(b), Some(WorkerStatus::Pending));
         assert!(replica.stopped().await, "the task ends at the stop");
     }
+}
+
+/// Whether `row` stands ready at `replica`.
+fn ready(replica: &Replica, row: WorkerId) -> bool {
+    replica.status(row) == Some(WorkerStatus::Ready)
+}
+
+/// A standby's take keeps each row's probe times. The standby heard its
+/// leader's last frame 3 s ahead of its take, and that take's forget ran
+/// ahead of the seed. A row whose point fell in those 3 s was probed by no
+/// loop, and is probed at the take. A row whose last point its leader
+/// served is probed at its next point, 30 s behind the take and not a
+/// minute.
+#[tokio::test(start_paused = true)]
+async fn a_take_probes_at_once_a_row_whose_point_found_no_loop_and_each_other_at_its_next() {
+    let start = clock();
+    let at = |secs| start + Duration::from_secs(secs);
+    let leader = Replica::new().expect("a leader");
+    let mut replica = Replica::new().expect("a replica");
+    let missed = leader.register(probed_each(A, MINUTE));
+    let served = leader.register(probed_each(B, MINUTE));
+    // A's points stand at 38 s and 98 s, B's at 10 s and 70 s.
+    let admitted = |key: &str| if key == A { at(38) } else { at(10) };
+    assert!(replica.restored_from(&leader, admitted));
+    replica.engine.set_health(Ok(says(false)));
+
+    time::sleep(Duration::from_secs(100)).await;
+    assert_eq!(replica.connector.connects(), 0, "a standby dialed");
+    replica.heard.applied(at(97));
+    replica.heard.forget();
+    replica.lead().expect("a term");
+
+    assert!(
+        comes(|| replica.status(missed) == Some(WorkerStatus::NotReady)).await,
+        "the row whose point fell behind its leader's last frame is probed at the take"
+    );
+    assert!(ready(&replica, served));
+    time::sleep(Duration::from_secs(29)).await;
+    assert!(
+        ready(&replica, served),
+        "a row whose last point was served is probed ahead of its next point"
+    );
+    time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        replica.status(served),
+        Some(WorkerStatus::NotReady),
+        "a row is probed at its next point, 30 s behind the take"
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+/// A replica that leads again under a new term reads the grid as a new
+/// leader does, from its own last loop's end: it heard no leader between
+/// its two terms. Its rows were admitted at its first term's start. The
+/// row probed once a minute has a point between the two terms, and is
+/// probed at the take. The row probed once in 110 s has none, and is
+/// probed at its next point.
+#[tokio::test(start_paused = true)]
+async fn a_replica_that_leads_again_reads_the_grid_from_its_last_loops_end() {
+    let mut replica = Replica::new().expect("a replica");
+    let first = replica.lead().expect("the first term");
+    let minute = replica.register(probed_each(A, MINUTE));
+    let longer = replica.register(probed_each(B, Duration::from_secs(110)));
+    assert!(comes(|| ready(&replica, minute) && ready(&replica, longer)).await);
+
+    time::sleep(Duration::from_secs(50)).await;
+    assert!(replica.elector.release().expect("a release"));
+    replica.role.send_replace(None);
+    replica.engine.set_health(Ok(says(false)));
+    time::sleep(Duration::from_secs(50)).await;
+    assert!(
+        ready(&replica, minute) && ready(&replica, longer),
+        "a row was probed behind the term's end"
+    );
+
+    assert!(replica.lead().expect("the second term") > first);
+    assert!(
+        comes(|| replica.status(minute) == Some(WorkerStatus::NotReady)).await,
+        "the row whose point fell between the two terms is probed at the take"
+    );
+    assert!(ready(&replica, longer));
+    time::sleep(Duration::from_secs(9)).await;
+    assert!(
+        ready(&replica, longer),
+        "a row with no point between the terms is probed ahead of its next point"
+    );
+    time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        replica.status(longer),
+        Some(WorkerStatus::NotReady),
+        "a row is probed at its next point, 10 s behind the take"
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+/// A replica that takes having heard no leader and led no term knows of
+/// no loop before its own. It arms a row that carries a verdict one
+/// interval behind the take, as before: the row's own next point, two
+/// seconds sooner, is not read.
+#[tokio::test(start_paused = true)]
+async fn a_first_take_that_heard_no_leader_probes_a_ready_row_one_interval_out() {
+    let start = clock();
+    let leader = Replica::new().expect("a leader");
+    let mut replica = Replica::new().expect("a replica");
+    let row = leader.register(probed_each(A, MINUTE));
+    // The row's points stand at 38 s, 98 s and 158 s.
+    assert!(replica.restored_from(&leader, |_| start + Duration::from_secs(38)));
+    replica.engine.set_health(Ok(says(false)));
+    time::sleep(Duration::from_secs(100)).await;
+    replica.lead().expect("a term");
+
+    time::sleep(Duration::from_secs(59)).await;
+    assert!(
+        ready(&replica, row),
+        "a replica that knows of no loop before its own read the row's grid"
+    );
+    time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(replica.status(row), Some(WorkerStatus::NotReady));
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+/// The grid's arithmetic, a row probed once a minute. A row waits for its
+/// next point. It is due at once where its last point fell at or behind
+/// the last instant a loop served, and so is a row admitted behind that
+/// instant. An interval of nothing has no grid.
+#[test]
+fn a_rows_first_probe_waits_for_its_next_point_or_is_due_where_its_last_found_no_loop() {
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let wait = |millis| Some(Duration::from_millis(millis));
+    // Admitted at 50 s: the row's points stand at 110 s and 170 s.
+    let due = |now, served| first_due(at(now), at(served), at(50_000), MINUTE);
+    assert_eq!(due(150_000, 120_000), wait(20_000), "a point a loop served");
+    assert_eq!(due(150_000, 110_001), wait(20_000));
+    assert_eq!(due(150_000, 110_000), wait(0), "a point at that instant");
+    assert_eq!(
+        due(150_000, 109_999),
+        wait(0),
+        "a point behind that instant"
+    );
+    assert_eq!(due(170_000, 169_000), wait(0), "a point that falls now");
+    assert_eq!(due(80_000, 40_000), wait(0), "a row admitted behind it");
+    assert_eq!(
+        due(40_000, 30_000),
+        wait(0),
+        "a row admitted ahead of the clock"
+    );
+    assert_eq!(
+        first_due(at(150_000), at(120_000), at(50_000), Duration::ZERO),
+        None
+    );
+}
+
+/// How many rows a change of leader probes at once: the rows whose point
+/// fell while no loop served. Sixty rows probed once a minute, admitted a
+/// second apart, and 3 s behind the last served instant: three of them.
+#[test]
+fn three_seconds_with_no_loop_make_up_one_row_in_twenty_of_a_minutes_grid() {
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let (now, served) = (at(600_000), at(597_000));
+    let at_once = |second: &u64| {
+        let admitted = at(second * 1_000 + 500);
+        first_due(now, served, admitted, MINUTE) == Some(Duration::ZERO)
+    };
+    assert_eq!((0..60).filter(at_once).count(), 3);
 }

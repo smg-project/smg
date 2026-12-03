@@ -1,3 +1,7 @@
+//! These cases read each frame back as the controller reads it: a build
+//! that holds the controller runs them.
+#![cfg(feature = "controller")]
+
 use std::time::{Duration, Instant};
 
 use super::{decided_asking, encode_request, frame, placed, request, Asks, Unread};
@@ -659,11 +663,13 @@ fn a_shed_keeps_its_reason_and_pacing_and_a_queue_keeps_its_ticket() {
 }
 
 /// A shed keeps the stage a demand sheds its pool under, each by its name:
-/// a host answers by it, as it does in process. Any other stage is the
-/// controller's document's own and reads `controller`, and so does a text
-/// that only looks like a demand's stage.
+/// a host answers by it, as it does in process. A stage of the
+/// controller's own document reads `controller`. So does a text that only
+/// looks like a kept name, a demand's stage or one of the engine's two own
+/// (the cases behind this one hold those two by name), and so does the
+/// engine's third public name, which no frame brings a controller to say.
 #[test]
-fn a_shed_keeps_a_demands_stage_and_reads_any_other_as_the_controllers() {
+fn a_shed_keeps_a_demands_stage_and_reads_a_documents_stage_as_the_controllers() {
     use crate::engine::demands::UnmetDemand;
 
     let now = Instant::now();
@@ -695,11 +701,15 @@ fn a_shed_keeps_a_demands_stage_and_reads_any_other_as_the_controllers() {
     assert_eq!(read("context-window"), "context-window");
     for other in [
         "not-overloaded",
-        "target-worker",
         "none",
         "",
         "Context-Window",
         "context-window ",
+        "Binding",
+        "binding ",
+        "Target-Worker",
+        "target-worker ",
+        decision::PROFILE_OVERRIDE,
     ] {
         assert_eq!(read(other), "controller", "{other:?}");
     }
@@ -729,6 +739,35 @@ fn a_shed_keeps_the_engines_decline_of_an_unbound_request() {
         (read.reason, read.emptied_by, read.side),
         (ShedReason::PolicyDeclined, decision::BINDING, None)
     );
+}
+
+/// A shed keeps the name the engine sheds a request under where the worker
+/// it names cannot take it ([`decision::TARGET_WORKER`]), under either
+/// reason the engine gives: no endpoint where the number reaches no row,
+/// and a decline where it stands beside no places. A host answers a shed
+/// under the name as a decline whatever its reason, as it does in process,
+/// and no stage of a document bears the name.
+#[test]
+fn a_shed_keeps_the_name_a_named_worker_is_shed_under() {
+    for reason in [ShedReason::NoEndpoints, ShedReason::PolicyDeclined] {
+        let named = Shed {
+            reason,
+            emptied_by: decision::TARGET_WORKER,
+            retry_after_secs: 0,
+            wait_allowed: false,
+            side: None,
+            trace: trace(Survivors::counted(0)),
+        };
+        let wire = told(Decision::Shed(named), None);
+        let read = match decided(&wire, Instant::now()).expect("a shed").decision {
+            Decision::Shed(shed) => shed,
+            other => panic!("a shed, got {other:?}"),
+        };
+        assert_eq!(
+            (read.reason, read.emptied_by),
+            (reason, decision::TARGET_WORKER)
+        );
+    }
 }
 
 /// A shed made ahead of every profile goes out with the mark over a
@@ -932,9 +971,11 @@ fn encoder(id: u64, dp_rank: u32) -> proto::Target {
 }
 
 /// The encoders an answer names are read onto the host's room in the
-/// keys' order, each by its worker and its rank, at position 0. The
-/// one key's encoder is read alone, and the room says so, also where
-/// the request's one key has no form. A decision
+/// keys' order, each by its worker and its rank, at position 0. An
+/// answer by chunks names fewer encoders than keys, and the room names
+/// the run of items each takes. The one key's encoder is read alone,
+/// and the room says so, also where the request's one key has no form.
+/// A decision
 /// that picks nothing places nothing, whatever stands beside it, and a
 /// pick of a request with no key wants no encoder. Each read empties
 /// what the room held.
@@ -959,6 +1000,15 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
     };
     placed(Some(&each), &picked, &items, &mut room).expect("an encoder a key");
     assert_eq!(room.encoders(), [named(9, 2), named(4, 0), named(9, 1)]);
+    assert!(!room.one());
+
+    let chunks = proto::EncodePlaced {
+        encoders: vec![encoder(9, 2), encoder(4, 0)],
+        one: false,
+    };
+    placed(Some(&chunks), &picked, &items, &mut room).expect("an encoder a chunk");
+    let runs: Vec<_> = room.runs(keys.len()).collect();
+    assert_eq!(runs, [(&named(9, 2), 0..2), (&named(4, 0), 2..3)]);
     assert!(!room.one());
 
     let one = proto::EncodePlaced {
@@ -995,7 +1045,8 @@ fn an_answers_encoders_are_read_in_the_keys_order() {
 }
 
 /// By the contract the encoders are one where the answer says so, else
-/// one a key, and an encoder names no pair. An answer that says
+/// no more than the keys: one a key or one a chunk of keys. An encoder
+/// names no pair. An answer that says
 /// otherwise is named by its field and leaves the room empty, also
 /// where the room held an earlier answer's encoders. So are a pick
 /// that names no encoder for its keys, and an answer that says the one
@@ -1031,7 +1082,6 @@ fn an_answer_whose_encoders_do_not_fit_its_request_is_unreadable() {
     };
     let cases = [
         (None, items, "encode"),
-        (Some(told(&[9], false)), items, "encode.encoders"),
         (Some(told(&[9, 4, 7], false)), items, "encode.encoders"),
         (Some(told(&[], false)), items, "encode.encoders"),
         (Some(told(&[9, 4], true)), items, "encode.encoders"),

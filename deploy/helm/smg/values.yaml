@@ -32,6 +32,19 @@ router:
   #    --policy choices; values.schema.json lists them).
   policy: cache_aware
 
+  # -- The address of a Grand Central controller's gateway listener, as
+  #    host:port. "" (the default) leaves the router on its own. With an
+  #    address the router goes under that controller: the chart passes
+  #    --grand-central on and --grand-central-address, the gateway follows
+  #    the controller's worker list and its engine runs the policy spec the
+  #    controller pushes. The controller supplies the workers, so the gateway
+  #    refuses the address at its start beside worker URLs (workerUrls, the
+  #    role workers, the chart's workers), a discovery provider or the mesh.
+  #    The release's own controller is reached at
+  #    <fullname>-grand-central:<grandCentral.ports.gateway> (README, Grand
+  #    Central).
+  grandCentralAddress: ""
+
   # -- Disaggregated serving: the roles the gateway's --pd-disaggregation and
   #    --epd-disaggregation take. mode "" (the default) is a regular fleet, "pd"
   #    prefill and decode workers, "epd" encode, prefill and decode workers. The
@@ -390,10 +403,11 @@ router:
   reasoningParser: ""
   toolCallParser: ""
   # -- Which parser reads a chat completion's reasoning and tool calls: "symphony"
-  #    (one table per model family) or "legacy" (the older per-model parsers). Empty
-  #    renders no --parser, so the image's own default applies (Symphony from the
-  #    release after 1.13.0 on, the older parsers on 1.13.0). A set value needs an
-  #    image of 1.13.0 or later and applies to gRPC and ZMQ workers only.
+  #    (one table per model family) or "legacy" (the older per-model parsers; a
+  #    model whose cards mark a table is read by that table under either choice).
+  #    Empty renders no --parser, so the image's own default applies (Symphony from
+  #    the release after 1.13.0 on, the older parsers on 1.13.0). A set value needs
+  #    an image of 1.13.0 or later and applies to gRPC and ZMQ workers only.
   parser: ""
 
 # =============================================================================
@@ -401,7 +415,8 @@ router:
 # =============================================================================
 # The standalone Grand Central (smg-grand-central): a Deployment of its
 # own beside the router, with its Service. Off by default. The controller
-# runs on its own today: nothing in this chart points the router at it.
+# runs on its own until router.grandCentralAddress names it: nothing else
+# in this chart points the router at it.
 # A null removes a value's default. With the controller on, the schema
 # refuses a null for every value below whose default is not empty, so none
 # is left to the cluster's or the controller's own default. The security
@@ -807,8 +822,7 @@ grafana:
 #     p99 above five seconds for ten minutes means queues are building in
 #     front of the engines (set it to the SLO once there is one). The family
 #     holds the gRPC router's streamed answers alone: the HTTP router records
-#     none, a collected answer records no first token (nor does a streamed
-#     Responses answer on the Harmony pipeline), so a deployment on the HTTP
+#     none and a collected answer records no first token, so a deployment on the HTTP
 #     router or whose clients do not stream has an empty alert.
 #   noHealthyWorkerFor 1m: nothing can be served; one minute rides out the
 #     overlap of a rolling restart. The alert also fires when the gateway has

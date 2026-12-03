@@ -35,7 +35,8 @@ fn the_decode_asked_again_is_decided_over_the_held_prefills_partners() {
         &mut Scratch::default(),
     );
     assert_eq!(picked(&again), (1, 102));
-    let decode = issue_decode(pair.spec.engine(), &facts, &again, &lease, 9_500);
+    let engine = pair.spec.engine();
+    let decode = issue_decode(engine, engine, &facts, &again, &lease, 9_500);
     let decode = decode.expect("the decode side's lease");
     assert_eq!(
         (decode.id, decode.side, decode.booked, decode.session),
@@ -182,7 +183,7 @@ fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
     assert_eq!(host.picked(&again).0, 1);
     assert_eq!(asked.0.take(), [1]);
     // The thread's buffer holds the one prefill record written.
-    let written = BUFFERS.with(|buffers| buffers.borrow().rows[0].len());
+    let written = BUFFERS.with(|buffers| buffers.borrow().rows[0].rows().len());
     assert_eq!(written, 1);
 }
 

@@ -743,6 +743,20 @@ struct RoutingArgs {
     )]
     grand_central: String,
 
+    /// Put this gateway under a Grand Central controller: the address of
+    /// the controller's gateway listener. The controller supplies the
+    /// workers. The gateway follows its worker list, and registers,
+    /// discovers and health-checks no worker of its own and polls no load.
+    /// The controller decides a request's worker on the routes that ask it
+    /// (crates/grand_central/docs/service.md lists them). The gateway's own
+    /// engine places every other request over that list. On those routes it
+    /// also decides a request when it has no session with the controller, no
+    /// answer in time or no target it can send to. Needs --grand-central on
+    /// and Linux or macOS, and is refused beside worker URLs, a discovery
+    /// provider or a mesh
+    #[arg(long, value_name = "HOST:PORT", help_heading = "Routing Policy")]
+    grand_central_address: Option<String>,
+
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
     /// setting, the overload switch and shed flag, the warm-up and pairing
@@ -1257,8 +1271,8 @@ struct ServingArgs {
     #[arg(long, num_args = 0.., help_heading = "Prometheus Metrics")]
     prometheus_duration_buckets: Vec<f64>,
 
-    /// Report worker-reported token usage by authenticated tenant on HTTP
-    /// workers (`smg_tenant_tokens_total` and
+    /// Report worker-reported token usage by authenticated tenant on regular
+    /// HTTP workers (`smg_tenant_tokens_total` and
     /// `smg_tenant_token_usage_outcomes_total`). Only configured
     /// `tenant_api_keys` tenants are labelled.
     #[arg(long, default_value_t = false, help_heading = "Prometheus Metrics")]
@@ -1634,6 +1648,10 @@ struct ModelArgs {
     #[arg(long, help_heading = "Tokenizer")]
     chat_template: Option<String>,
 
+    /// Allow Python chat rendering from --tokenizer-path or, if unset, --model-path
+    #[arg(long, help_heading = "Tokenizer")]
+    trust_remote_code: bool,
+
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
     disable_tokenizer_autoload: bool,
@@ -1686,7 +1704,8 @@ struct ModelArgs {
     tool_call_parser: Option<String>,
 
     /// Which parser reads a chat completion's reasoning and tool calls:
-    /// Symphony (the default) or the per-model parsers (legacy). With
+    /// Symphony (the default) or the per-model parsers (legacy); a model
+    /// whose cards mark a table is read by it under either choice. With
     /// Symphony, a model's worker labels decide, else --tool-call-parser and
     /// --reasoning-parser, else Symphony's registry for a model it knows (a
     /// reasoning name alone that a table answers to comes after the
@@ -2354,8 +2373,9 @@ mod tests {
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 8] = [
+    const BESIDE_A_DOCUMENT: [&str; 9] = [
         "grand_central",
+        "grand_central_address",
         "policy_spec",
         "print_policy_spec",
         "dp_aware",

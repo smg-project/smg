@@ -191,22 +191,26 @@ impl Bed {
         Self { router, workers }
     }
 
+    /// The route's selection for a transcription of the pool's model by the
+    /// gateway's own placer, behind attempts that were sent to `tried`. The
+    /// request's routing derives nothing.
+    fn select(&self, tried: &[String]) -> Result<placement::Placed, Response> {
+        let own = super::own_placer(&self.router);
+        let inputs = PlacementInputs {
+            tried,
+            ..Default::default()
+        };
+        self.router
+            .select_transcription_worker(own, None, MODEL, inputs)
+    }
+
     /// The route's answer to a transcription of the pool's model: the
     /// workers its selection placed the request on over the rounds, or its
     /// refusal.
     fn answer(&self) -> Answer {
-        let routing = RoutingDerivatives {
-            tokens: None,
-            text: None,
-            rid_key: None,
-            cache_namespace: None,
-        };
         let mut places = BTreeSet::new();
         for _ in 0..ROUNDS * self.workers.len().max(1) {
-            match self
-                .router
-                .select_transcription_worker(None, MODEL, &routing, None, None, &[])
-            {
+            match self.select(&[]) {
                 Ok(worker) => {
                     let at = self
                         .workers
@@ -353,16 +357,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
     // reads the route's own words.
     let bed = Bed::of(ONE, false, Placer::Classic).await;
     Refusing::Nobody.single_on(&bed.router.policy_registry);
-    let routing = RoutingDerivatives {
-        tokens: None,
-        text: None,
-        rid_key: None,
-        cache_namespace: None,
-    };
-    let refusal = bed
-        .router
-        .select_transcription_worker(None, MODEL, &routing, None, None, &[])
-        .expect_err("no worker passes the filter");
+    let refusal = bed.select(&[]).expect_err("no worker passes the filter");
     assert_eq!(
         placement::refusal_reason(&refusal),
         Some("Grand Central shed the request under nobody")
@@ -386,8 +381,7 @@ async fn a_transcription_is_answered_by_the_engines_word() {
         refusing.single_on(&bed.router.policy_registry);
         let tried = [bed.workers[0].base_url().to_string()];
         let refusal = bed
-            .router
-            .select_transcription_worker(None, MODEL, &routing, None, None, &tried)
+            .select(&tried)
             .expect_err("the engine places no worker for a later attempt");
         assert_eq!(
             (
@@ -496,12 +490,6 @@ async fn a_transcription_on_a_rank_worker_reaches_its_engine_with_no_rank() {
 /// takes every other turn and lands on two workers. In a rotation of its
 /// own it would walk all four.
 fn kinds_spread(bed: &Bed) -> (usize, usize) {
-    let routing = RoutingDerivatives {
-        tokens: None,
-        text: None,
-        rid_key: None,
-        cache_namespace: None,
-    };
     let at = |url: &str| {
         bed.workers
             .iter()
@@ -510,22 +498,9 @@ fn kinds_spread(bed: &Bed) -> (usize, usize) {
     };
     let (mut chats, mut forms) = (BTreeSet::new(), BTreeSet::new());
     for _ in 0..4 {
-        let placed = bed.router.select_worker_for_model(
-            MODEL,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            &[],
-            placement::Stated::nothing,
-        );
+        let placed = super::select_for(&bed.router, MODEL, None);
         chats.insert(at(placed.expect("a free pool places").url()));
-        let placed = bed
-            .router
-            .select_transcription_worker(None, MODEL, &routing, None, None, &[]);
+        let placed = bed.select(&[]);
         forms.insert(at(placed.expect("a free pool places").url()));
     }
     (chats.len(), forms.len())

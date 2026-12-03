@@ -16,6 +16,7 @@ This page says what a decision books and what the service refuses. It also cover
 - A decision takes its engine and the asking gateway's vetoes from one published world. It reads the worker list the worker objects' registry publishes.
 - A world holds each gateway's vetoes whole, by worker. A veto holds its worker back under every model the worker serves, and under one it takes later.
 - So a veto holds on a worker that list names ahead of the world, and for a decision in flight across a write that gives the worker one more model.
+- A deciding thread of a controller remembers, in a bounded table, which of a gateway's vetoes are on a list's workers, until those vetoes change or the list does. A request whose thread holds that join reads no veto on a worker of another list.
 - A new generation builds fresh stages for each profile it does not keep. [What a new spec keeps](#what-a-new-spec-keeps) has the rule.
 - On a controller and under `InProcess`, a lease's later words go as a rule to the stages the spec in force kept from the lease's own spec. [What a stateful stage hears](extending.md#what-a-stateful-stage-hears) says which words a stage is told.
 - Under those two hosts a stage built since hears nothing of that lease, and as a rule a stage not kept hears no more.
@@ -27,7 +28,8 @@ This page says what a decision books and what the service refuses. It also cover
 - `shed_when_all_vetoed: true` keeps overload in force and can still lift liveness alone.
 - Draining, not-ready and breaker holds stay refused by the health check.
 - In a host's own process a pair's first decision takes both halves of that fallback, over its prefills and its decodes. A decode asked again behind its prefill takes both too.
-- The encoders of an `epd` decision shed without it. Under the stock filters, for want of an open encoder they shed as saturated where the overload veto left none open under `shed_when_all_vetoed: true`. Else that shed names a missing endpoint, under `encoders` or a narrower name.
+- The encoders of an `epd` decision take the overload half alone. Where the overload veto left no encoder open, the encode profile places the items among the encoders over their thresholds. Under `shed_when_all_vetoed: true` they shed as saturated there.
+- An encoder under a liveness doubt takes no item. Any other want of an open encoder is a missing endpoint, under `encoders` or a narrower name. That holds where a hard filter listed behind the veto refuses an encoder the veto kept.
 
 **What is a shed.**
 
@@ -54,6 +56,10 @@ This page says what a decision books and what the service refuses. It also cover
 | The credits of a decide stream | 128 |
 | The decide streams of a gateway | 256 |
 | The wait for `Hello` | 5 seconds |
+| The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
+| The wait for all the pages of a `Hello` | 30 seconds |
+| The leases a `Hello` counts for its pages | 65,536, held until the last page in 6 MiB |
+| The pins a `Hello` counts for its pages | 65,536, none of them kept |
 | A gateway's grace after a disconnect | 10 seconds |
 | The gateways in the table | 4,096 |
 | The vetoes of a gateway | 4,096, and 8 kinds a worker |
@@ -61,14 +67,22 @@ This page says what a decision books and what the service refuses. It also cover
 | A watch page | 128 rows and 2 MiB of row data |
 | The model IDs of a watch or a snapshot | 128 |
 | The snapshots that wait | 32 |
+| The lease rows of a snapshot | 3,000, and 1 MiB |
+| The sides a snapshot reads of one file of leases | 4,096 |
+| The leases one hold of a file reads for those a `Hello`'s pages omit | 4,096 |
+| The leases one file remembers behind their dispatch deadline | 4,096, in under 2 MiB |
+| How long a file remembers such a lease | 120 seconds from the deadline's end |
+| The gateway rows of a snapshot | 512 KiB |
 | The watched events kept for replication | 4,096 |
 | The snapshot restores a leader holds at once | 4 |
 
-**What three of the numbers bound.**
+**What five of the numbers bound.**
 
 - A gateway's decide streams are counted at each replica.
 - A gateway's grace runs up to 20 seconds while a session it replaced still runs. A new leadership term starts it anew.
 - A watch page's first row passes at any size.
+- A file remembers a lease that its dispatch deadline gave up whole. The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first. [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
+- A controller keeps one file of leases for each deciding thread.
 
 ### The decide stream
 
@@ -87,13 +101,14 @@ This page says what a decision books and what the service refuses. It also cover
 - Five are a request's own: `queue_depth`, `no_credit`, `budget_gone_on_arrival`, `not_leader` and `unspecified`.
 - The five cover a full shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
+- `unspecified` also answers every request of a leader that holds a watch for its unproven worker list: see [`WatchWorkers`](service.md#what-each-call-does).
 - `unspecified` also answers a side issued on a worker whose slot neither the decision's world nor the store's own lookup names. The side gets no lease.
 - That holds where no other reason ends the decision. A lost term, a spent budget and a decode call's lease that refuses the call can each end it first.
 - Four more answer a decode call its lease refuses: `decode_no_lease`, `decode_not_chosen`, `decode_prefill_not_held` and `decode_stands`.
 
 ### A gateway's session
 
-- The session expects `Hello` as its first frame, with a matching principal and protocol 1 or 2 in range.
+- The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range. A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
 - A gateway can keep one current session.
 - A `Hello` veto count must match the list. A `Hello` is refused with over 4,096 vetoes listed, spent ones among them, with a veto of kind 0, or with over 8 live kinds on one worker.
 - A later veto frame ends the session where its kind is 0, or where it would stand a ninth kind on a worker or a gateway's 4,097th veto.
@@ -118,12 +133,28 @@ This page says what a decision books and what the service refuses. It also cover
 ### Watches and snapshots
 
 - `WatchWorkers` can require a fresh snapshot when history no longer matches. It ends a stalled watch when polling resumes after 30 seconds.
-- `GetSnapshot` can cap the worker rows returned. A cap of 0 lifts the count alone: the rows' bytes stay bound, but for a first row, which passes at any size. It takes one snapshot at a time.
+- `GetSnapshot` can cap the worker rows returned, and the health and the loads slices tell of the same workers under the same cap. It takes one snapshot at a time.
+- Its cap of 0 lifts the count alone. The bytes of a worker's row, its health row and its sample stay bound together, but for a first worker, which passes at any size.
 - As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
 - A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
-- It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them. It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads and the spec. An empty list asks for every slice, and is refused the same way.
+- It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
+- It refuses a slice this build does not serve as `UNIMPLEMENTED`. It serves the workers, their health, their loads, the sessions a call asks, the leases, the spec, the cache index's summary and the gateways. An empty list asks for every slice, and is refused the same way.
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
-- It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
+- It refuses identifiers in clear as `UNIMPLEMENTED`.
+- It refuses the sessions slice asked with no session key as `INVALID_ARGUMENT`, and session keys stated with that slice not asked. It refuses a list over 128 keys, and a key of 0.
+- It refuses the spec slice as `UNIMPLEMENTED` where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
+- The sessions slice of `GetSnapshot` tells where the keys asked are pinned, and never the whole table. A key tells two rows at most, its preferred worker first, and none where it holds no pin.
+- A call that asks the sessions holds one shard of the session table for one lookup a key. A decision of a key in that shard waits for that lookup. The read renews no key and makes none.
+- The leases slice of `GetSnapshot` keeps bounds of its own: 3,000 rows and 1 MiB, the longest on file first, whatever cap is asked.
+- A call that asks the leases reads each deciding thread's file of leases in one pass. A decision that meets the pass waits for it: under a millisecond as measured. Nothing asks the slice on a timer.
+- The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.
+- Each call reads a longer file from the table's start, in the table's order, which is no order of age. The rows are then the longest of the part read: a side in the rest is not told, however long it waits.
+- The gateways slice of `GetSnapshot` tells each gateway the controller holds, by name, under the cap and 512 KiB. It tells every gateway whatever models are asked.
+- A gateway row's zone reads empty where the `Hello` stated one over 256 bytes. Its `leases` counts the gateway's leases with a side in flight on file at this replica: a pair's lease is one.
+- Each deciding thread's file keeps that count as its leases are filed and end. A call that asks the gateways reads no lease: it holds each file for one lookup a gateway it tells, 4,096 gateways a hold at most. Nothing asks the slice on a timer.
+- The count is whole whatever a file holds, and sets no `truncated`. A decision that meets a hold waits for it. A stream can also wait for the slice at its open, and at its first request under a new term.
+- The cache index's summary of `GetSnapshot` is five counts, whatever cap is asked, and never sets `truncated`. With models named it sums their indexes alone, each row under its first model. The counts are read a row at a time: they are not one instant's.
+- A call that asks the summary holds the KV tables' lock for one copy of the rows' ids, then for one lookup a row. A request under a policy spec that reads a block can wait for that copy: under a millisecond as measured. Nothing asks it on a timer.
 - `Explain` refuses a decision ID or an incomplete key, and returns `NOT_FOUND` on a miss.
 
 ### Replication
@@ -145,6 +176,11 @@ A gateway asks the stock controller for decisions on a stream. A pick carries a 
 
 - As a rule a side that no dispatch names within five seconds is given up.
 - A pair's decode side that was issued with its prefill is held while that prefill is dispatched. Once the prefill has ended, the side has at least five seconds to be dispatched.
+- A pair whose gateway says that the request's encode is out is held while its prefill waits. It is held until the prefill's dispatch, a release, or the end of the gateway. The crate's client says so for an encode request that its controller placed.
+- A lease given up whole is remembered for 120 seconds: a single's, or a pair's with neither side sent or ended. A dispatch said in that time files it again, for a pair its prefill's dispatch.
+- Each side that waited then books its worker again, and the request is counted until its end.
+- Past 120 seconds, or behind 4,096 newer leases given up on the same file, a dispatch names no lease. The request then runs uncounted: no count of requests in flight reads it, and its end reaches no circuit breaker and no stage.
+- A release or a completion that names a remembered lease finds none, and the lease is remembered no more.
 
 A stream can end with requests unanswered. Two rules keep one lease standing for one request.
 
@@ -174,6 +210,40 @@ Two counters tell what happened, on the admin listener's `/metrics`:
 - `stream_gone` counts an answer whose stream had ended before the answer reached its queue, or with the answer still in that queue.
 - After a stream's end a repeat can read `none`: the stream gave the lease up, or the first ask was never decided. That is no error.
 - A marked request counts under neither label where its mark is not read. Among the cases: a frame the checks refuse, a replica that does not lead, raw prompt text, and a `Busy` answered before a decider takes it.
+
+## When a gateway meets a new leader
+
+A leader keeps its leases in memory, and no standby follows them. A replica that takes the lead holds none of them. A gateway tells it the requests it still holds, on the pages behind its `Hello` (`HelloPage` in [`contracts`](../contracts)).
+
+- A `Hello` on protocol 3 that counts a lease or a pin owes its pages, and its `Welcome` follows the last. Any other frame in a page's place ends the stream.
+- Each page comes within the `Hello`'s 5 seconds of the frame before it, and all of them within 30 seconds of the `Hello`. A stream that still owes a page at either end is closed with `DEADLINE_EXCEEDED`.
+- The controller restores each single lease a page lists: one under an id a controller minted, on a worker it lists at the rank the page names. `Welcome.leases_restored` counts them.
+- A replica that does not lead reads no page. It answers `NotLeader` where a page is owed.
+- A lease the page says was dispatched is filed at once. It books its worker, and its end is counted and reaches the circuit breaker. No later lease of the pages lets it go ahead of that.
+- A lease that still waits for its dispatch is filed by its own `Dispatched` frame. Until then its file remembers it, under the two bounds of [a late dispatch](#when-a-gateway-loses-its-stream): 120 seconds, and the file's last 4,096. Such leases take places of the file's own.
+- A leader that did not issue a waiting lease holds the one worker its page names, as the first target of the lease's pick. A `Dispatched` frame at index 0 files the lease, and one at another index files nothing.
+- So a gateway lists a waiting lease on the first target of its pick: the one a `Dispatched` frame names by index 0.
+- A listed lease the controller holds already stays as it is held, and no stage hears of it. A gateway that says `Hello` again to the leader that issued its leases changes none.
+- Such a lease counts as restored, whatever worker of those the controller lists at that rank its page names. One whose page names a worker it does not list stays as held and is not counted.
+- One exception: a lease the controller holds as waiting, where the page says it was dispatched, is dispatched on the target of its pick that the page names. It waits a whole new dispatch deadline for that. Where its pick holds no such target it stays as held.
+- The leader that issued a lease can remember its whole pick behind the lease's dispatch deadline. The lease is then filed on the target of that pick that the page names. A page that names a worker the remembered pick does not hold restores nothing.
+- Of the gateway's single leases that its pages do not list, each that was dispatched is released as expired. One that waits for its dispatch is left to its five seconds, and a pair's lease stays.
+- That read takes each deciding thread's file in holds of 4,096 leases, and lets the file go between two. A file that changes between two holds can keep a lease the pages omit: it stays until its end, or until its gateway leaves.
+
+**What a restored lease carries.**
+
+- Its id, its worker and rank, its request's id, its session key and the tokens its request stated.
+- Its pick is that one worker. The pick's other targets are not on a page.
+- It is dated at the restore, whatever age its page states, and stands under the spec in force then.
+- It states nothing of what its decision did with a session key. It counts for its key's requests in flight, and the session table takes no word of it.
+- A page says no more of its request: no tenant, no profile, and nothing a stage kept of its decision.
+- No stage of this controller decided it. The stages hear its issue and its dispatch at the restore, as they hear any lease's. A count of sends keeps the dispatch for its time limit from there, and `bucket` books the stated tokens on its worker.
+
+**What is not restored yet.**
+
+- A session's pin, idle or of a request in flight. Behind a change of leader a session is placed anew at its next request.
+- A pair's two sides, a chosen decode side, an encode request's lease and a lease the gateway's own engine minted.
+- The reference client sends no page. A gateway that follows a controller through this crate restores nothing yet.
 
 ## Updating a spec
 
@@ -211,16 +281,38 @@ Two counters tell what happened, on the admin listener's `/metrics`:
 ### The three calls
 
 - `ApplyPolicySpec` requires a mode. Use `yaml` or `json` for the spec's format.
-- `DRY_RUN` on either source checks the candidate under that source's rules. `ENFORCE` writes only under a store.
+- `DRY_RUN` on either source checks the candidate under that source's rules. `ENFORCE` and `AUDIT` write only under a store.
 - Both can take the current `expected_digest` as a guard.
 - A verdict can include before and after needs, or one issue with a field path when one applies.
-- `AUDIT` is unserved.
+- `AUDIT` runs the spec it is handed as shadows of the standing one: see [An audit](#an-audit).
 - `GetPolicySpec` returns this replica's standing spec, or a generation by number if held. It returns `NOT_FOUND` when none is held.
 - A controller with no spec source and no spec held serves none of the three calls: each returns `UNIMPLEMENTED`. A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, the other two where it leads.
 - `RollbackPolicySpec` under a store reapplies a named retained generation using a new number. A rollback to the spec that stands changes nothing.
-- Enforce and rollback under a file return `read_only` before the spec is validated.
+- Enforce, audit and rollback under a file return `read_only` before the spec is validated.
 - Each dry-run and write queue has room for up to 32 waiting.
 - Both use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
+
+### An audit
+
+- `AUDIT` hands over a spec that serves no request. Its profiles run as [shadows](policy-spec.md#a-shadow-profile) beside the standing spec's bindings.
+- The controller composes one spec of the two and applies it as the next generation. It is the standing spec, with each audited profile copied in under `audit/` and its own name.
+- A binding of the audited spec stands at its standing binding's place. It states that binding's fields as they stand and differs in its profiles alone.
+- A spec that writes no binding is read as one binding of its one profile, as the validator reads it.
+- The two specs state every other block alike: `view`, `index`, `signals`, `admissions`, `plans`, `explain`, and each `plugins` entry both name. A `plugins` entry is added where a copied profile names it.
+- A binding takes a shadow where its audited profile states something else than its standing one. A pair names its shadows by side, and its encode side takes none.
+- A profile the audited spec states unlike the standing one, or adds, is one a binding names for its live decisions. One that no binding names so, or that a canary or a shadow names, refuses the audit by its name.
+- An audit that would change anything else is refused, by the first path that differs. So is one that differs in no profile, and one that is due beside a shadow the standing binding names itself.
+- The composed spec passes the validator as every spec does. What a shadow cannot do in a build, an audit cannot.
+- The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
+- `GetPolicySpec` answers those bytes with the mode `AUDIT`, under their own digest. They hold no comment and no layout of the standing spec's.
+- The status says `AUDIT` while the audit stands. An `ENFORCE` ends it. A second `AUDIT` replaces it and holds nothing of the first.
+- The same audit sent again changes nothing, whether its spec writes no `generation`, the standing one or the next.
+- A rollback to an audited generation runs it again as an audit. A start reads the mark off the newest file.
+- No spec handed to a host's door writes a profile under `audit/`. A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
+- A gateway that follows is pushed the composed spec. One that refuses it keeps its spec, and the audit then runs at the controller alone.
+- An audit's agreement is read in the shadow counts, by the standing binding's place.
+- Not built: an audit under a file, so none on a controller with standbys, and a dry run of an audit. `DRY_RUN` checks a spec as an enforce's.
+- A pair's audit counts nothing through a served controller, which asks no pair side's shadow. Zeros there are no agreement.
 
 ### In a host's process
 
@@ -230,6 +322,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - `apply` takes the host's spec as bytes, YAML or JSON. It checks the spec over the host's catalog and denied headers, and runs it.
 - A changed spec that leaves `generation` out runs as the next generation, by the rule of [Generation numbers](#generation-numbers). One that states a higher number runs under that number.
 - `dry_run` checks a spec and applies nothing.
+- A catalog can carry the host's own judge of a spec (`StageRegistry::judged_by`). Both calls ask it ahead of the check, and refuse in its words what it refuses. [A host's own check of a spec](extending.md#a-hosts-own-check-of-a-spec) has its rules.
 - A refused apply counts once in `apply_counts`, and a dry run counts nothing.
 - `document::operator::MAX_DOCUMENT_BYTES` is the 128 KiB bound, and `Format::named` reads `yaml` or `json`.
 - `standing` reads the generation that runs, and `apply_counts` the applies. `status` can read that generation too.
@@ -296,8 +389,12 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 
 - A worker list's cell keeps one value for each spec that asked the list, until the host publishes the list again. A read passes the values made ahead of its spec's: as a rule the newest spec's read passes the older ones.
 - A dispatch can be said behind a new spec for a decision made under an earlier one. Where that decision holds a lease, every tally of sends in force counts it once, whether the tally stands since that spec or was built since.
-- A decision that holds no lease tells no dispatch. A spec that takes no word of a lease gives none. A spec whose session table alone takes that word gives none to a single request the table has no word for, nor to a pair with no session key.
-- A pair whose request states a later decode holds its lease under either spec. A tally that a later spec brings does not count a decision with no lease, and a later pick that reads the tally is made without that send.
+- A pair's decode is counted where its side is issued, by every tally in force then. Its dispatch enters no tally, and a tally built since holds that send only where it carried over.
+- A decision that holds no lease tells no dispatch, but for a placement that owes its send.
+- A spec that takes no word of a lease gives none. A spec whose session table alone takes that word gives none to a single request the table has no word for, nor to a pair with no session key.
+- `InProcess::place` can give a single request no lease where tallies of sends alone take that word: its placement owes its send. Every tally of sends in force counts that send once, a tally built since too.
+- A tally that credits a remainder counts what is left of an owed send, by what the send's decision said the worker holds.
+- A pair whose request states a later decode holds its lease under either spec. A tally that a later spec brings does not count a decision with no lease and no send owed. A later pick that reads the tally is made without that send.
 - A dispatch told while an apply is under way can miss a tally that apply builds new.
 - No tally counts the dispatch of a pick that a sessions rule keeps from the profile (`rule_placed: untold`).
 - The session table can still hear that dispatch.
@@ -313,6 +410,9 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 - A profile keeps its stages where its name and its block are the same in both specs, and so are the spec's `signals` and its `view`.
 - One difference of the `view` keeps them too: another header list. No stage is built from that list.
 - A stage that reads a header by a place its host wrote is kept as it stands: it reads that place of the new list.
+- A profile that names a plugin keeps its stages where the plugin's entry under `plugins` is the same in both specs too. A changed entry builds anew the profiles that name its plugin, and no other.
+- A plugin hears a lease's words through one stage: its first `score` or `pick` place, with the profiles taken in name order.
+- Where an apply builds that stage anew, the new stage of the plugin's name hears on: the plugin hears a lease issued before the apply to its end. A kept profile that names the plugin elsewhere forwards none.
 
 **A profile built anew.**
 
@@ -342,6 +442,7 @@ A row folds what stands past 8,192 entries: its newest sends keep an entry each,
 
 - The keep stands between two specs validated over the stock stage table. It also stands over one `StageRegistry` of the host's own as it stood at both validations.
 - A host that builds its table anew for each spec keeps nothing.
+- A host's judge on a table (`StageRegistry::judged_by`) builds no stage. The keep stands over a judged table as over the same table with no judge.
 - A stage that a validation built for a kept profile is let go at the call.
 
 ### A replaced spec
@@ -402,3 +503,5 @@ bindings:
 ```text
 bindings[0].match.tenant: the tenant matcher is not in this build
 ```
+
+The second refusal is the validator's over a catalog whose host does not state a request's tenant. The standalone service states the tenant and takes this spec. An SMG gateway states it too, and refuses `acme` as none of its tenant keys: see [the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band).

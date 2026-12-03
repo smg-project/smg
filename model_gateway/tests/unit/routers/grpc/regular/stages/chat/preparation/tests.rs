@@ -448,3 +448,171 @@ async fn an_empty_tools_list_is_planned_as_the_request_without_a_tools_message()
         ]
     );
 }
+
+/// What the template's prepared set keeps for its forced calls reaches the
+/// constraint only where the constraint reads the very list the template
+/// rendered: a choice that narrows the tools asks a tag of another list.
+#[test]
+fn a_sets_kept_calls_reach_a_constraint_over_the_rendered_list_alone() {
+    use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+    let _serial = PREPARED_TOOLS_SERIAL.lock().unwrap();
+    let handed = |choice: Value| {
+        let request = request(json!({
+            "model": "kept-calls",
+            "messages": [user()],
+            "tools": [tool("handed_first"), tool("handed_second")],
+            "tool_choice": choice,
+        }));
+        let rendered = utils::request_as_rendered(&request);
+        let listed = rendered.tools.as_deref().expect("rendered tools");
+        prepare_tools(listed).expect("prepared");
+        let kept = forced_calls(listed).expect("the template's preparation kept the set");
+        let callable = request.callable_tools_for(ProviderProfile::for_model(&request.model));
+        kept_for_callable(Some(&kept), Some(listed), &callable).is_some()
+    };
+    assert!(handed(json!("required")), "every tool: the rendered list");
+    assert!(
+        !handed(json!({"type": "function", "function": {"name": "handed_first"}})),
+        "a named function: every tool rendered, one callable"
+    );
+    assert!(
+        !handed(
+            json!({"type": "allowed_tools", "mode": "required", "tools": [
+                {"type": "function", "name": "handed_first"}
+            ]})
+        ),
+        "allowed tools: the subset rendered and the subset callable are two lists"
+    );
+}
+
+/// The stage hands the constraint what the prepared set of the tools the
+/// template rendered keeps for forced calls: of two requests that force a
+/// call over one list the first builds the constraint and keeps it, and the
+/// second keeps nothing more: both are given the same constraint and the set
+/// keeps one behind each. A named function is forced over one tool of that
+/// list, not over the list: behind them, two requests that name one function
+/// each are given a constraint of their own, and the set keeps nothing more.
+#[test]
+fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_the_template_rendered() {
+    use std::sync::Arc;
+
+    use llm_tokenizer::{traits::Tokenizer, HuggingFaceTokenizer, TokenizerRegistry};
+
+    use crate::{
+        config::ParserChoice,
+        routers::{
+            common::snapshot::WorkerRegistry,
+            grpc::{
+                context::PreparationOutput,
+                regular::{stages::testing::components_over, symphony},
+                utils::{forced_calls, PREPARED_TOOLS_SERIAL},
+            },
+        },
+    };
+
+    const MODEL: &str = "Qwen/Qwen3-8B";
+    let checkpoint = tempfile::tempdir().unwrap();
+    let tokenizer_path = checkpoint.path().join("tokenizer.json");
+    std::fs::write(
+        &tokenizer_path,
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("tokenizer_config.json"),
+        json!({"chat_template": "{% for m in messages %}{{ m['content'] }} {% endfor %}"})
+            .to_string(),
+    )
+    .unwrap();
+    let tokenizer: Arc<dyn Tokenizer> =
+        Arc::new(HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap());
+    let asking = |choice: Value| {
+        Arc::new(request(json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [tool("stage_kept_chat_search"), tool("stage_kept_chat_fetch")],
+            "tool_choice": choice,
+        })))
+    };
+    let named = |name: &str| asking(json!({"type": "function", "function": {"name": name}}));
+    let required = asking(json!("required"));
+    // Two requests that force a call over every tool, then one for each
+    // named function: the template renders the same list for all four.
+    let rounds = [
+        Arc::clone(&required),
+        Arc::clone(&required),
+        named("stage_kept_chat_search"),
+        named("stage_kept_chat_fetch"),
+    ];
+    let rendered = utils::request_as_rendered(&required);
+    let listed = rendered.tools.as_deref().expect("rendered tools");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // The table is the process's, so its tests run one at a time: the test
+    // holds the lock around the runtime, not inside the stage's future.
+    let _serial = PREPARED_TOOLS_SERIAL
+        .lock()
+        .expect("the table's tests run one at a time");
+    let behind_each = runtime.block_on(async {
+        let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+        tokenizer_registry
+            .load(MODEL, MODEL, "test", || async move { Ok(tokenizer) })
+            .await
+            .unwrap();
+        let components = components_over(
+            tokenizer_registry,
+            Arc::new(WorkerRegistry::new()),
+            ParserChoice::Symphony,
+        );
+        let mut behind_each = Vec::new();
+        for asked in &rounds {
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(asked), None, MODEL.into(), components.clone());
+            ChatPreparationStage::new(&[])
+                .prepare(&mut ctx)
+                .await
+                .unwrap_or_else(|response| panic!("refused: {}", response.status()));
+            let Some(PreparationOutput::Chat {
+                tool_constraints, ..
+            }) = ctx.state.preparation.take()
+            else {
+                panic!("no chat preparation");
+            };
+            assert!(
+                matches!(tool_constraints, Ok(symphony::Prepared::Constraint { .. })),
+                "{tool_constraints:?}"
+            );
+            let kept = forced_calls(listed).map_or(0, |calls| calls.kept().len());
+            behind_each.push((format!("{tool_constraints:?}"), kept));
+        }
+        behind_each
+    });
+    let [required_first, required_second, named_first, named_second] = behind_each.as_slice()
+    else {
+        panic!("four requests");
+    };
+    assert_eq!(
+        (required_first.1, required_second.1),
+        (1, 1),
+        "the first request builds the constraint and keeps it, the second keeps nothing more"
+    );
+    assert_eq!(
+        required_first.0, required_second.0,
+        "both are given the same constraint"
+    );
+    assert_ne!(
+        named_first.0, named_second.0,
+        "each named function is given its own constraint"
+    );
+    assert_eq!(
+        (named_first.1, named_second.1),
+        (1, 1),
+        "a named function keeps nothing with the rendered list's set"
+    );
+}

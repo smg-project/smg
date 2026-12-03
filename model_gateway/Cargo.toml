@@ -150,7 +150,6 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 rustc-hash = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 openssl = "0.10.81"
-openai-harmony = "0.0.8"
 arc-swap = "1.9.1"
 once_cell = "1.21.4"
 sha2 = "0.11"
@@ -330,3 +329,18 @@ workspace = true
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dependencies]
 tikv-jemallocator = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats"] }
+
+# The Grand Central crate's client, for a gateway under a controller
+# (`--grand-central-address`): the task that follows the controller's worker
+# list. The client builds on the controller's own runtime, which builds on
+# Linux and macOS. Those two take it, and a controller's address is refused
+# at the start elsewhere.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+smg-grand-central = { workspace = true, features = ["follower"] }
+
+# The crate's controller, for this crate's own test targets on those two
+# targets: the cases of a gateway under a controller serve one for the
+# follower to dial. `follower` builds no part of it: this line names the
+# cases' own need.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+smg-grand-central = { workspace = true, features = ["controller"] }

@@ -11,7 +11,6 @@ use axum::{
     response::Response,
 };
 use futures::{future::Either, FutureExt};
-use openai_protocol::common::CachePartition;
 use parking_lot::Mutex;
 use smg_grand_central::{
     engine::{EncodeItems, Identity, InProcess, MediaCounts, References},
@@ -28,17 +27,17 @@ use smg_worker::{
 use tracing::{debug, error, warn};
 
 use super::{
+    cache_partition::{self, CachePartitionDemand},
     context_length::{output_budget, pair_context_length},
     helpers,
     pd_protocol::{EncodeHandoff, PdProtocol},
     ContextRequirements,
 };
+#[cfg(test)]
+use crate::observability::log_throttle::KeyedLogThrottle;
 use crate::{
-    middleware::{tenant_resolution::AcceptedAt, ReportedRefusal, SHED_RETRY_AFTER_SECS},
-    observability::{
-        log_throttle::KeyedLogThrottle,
-        metrics::{metrics_labels, Metrics},
-    },
+    middleware::{tenant_resolution::AcceptedAt, SHED_RETRY_AFTER_SECS},
+    observability::metrics::{metrics_labels, Metrics},
     policies::{
         hash_ring::HashRing, policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy,
         PolicyRegistry, SelectWorkerInfo, Side, WorkerRole,
@@ -97,9 +96,8 @@ type AdmittedPdPair = (Arc<dyn Worker>, Placed, RuntimeType);
 const ACCEPTS_MEDIA_REFS: CandidateFilter<'static> = &accepts_media_refs;
 
 /// Why an EPD selection produced nothing: a full Prefill pool, unsupported
-/// media references, several encode items for a prepared-input pair where
-/// Grand Central places the gateway's requests, or a failure judged per
-/// role afterwards by [`WorkerSelectionStage::selection_failure`].
+/// media references, or a failure judged per role afterwards by
+/// [`WorkerSelectionStage::selection_failure`].
 enum EpdSelectionFailure {
     Unavailable,
     Placement(Box<PairFailure>),
@@ -110,10 +108,8 @@ enum EpdSelectionFailure {
     /// The references carry per-item hints and no push encoder that would
     /// take them applies hints.
     HintsNotApplied,
-    /// Grand Central places the gateway's requests, and it places one
-    /// item on an encoder that hands a prepared input on: a request that
-    /// carries several encode items for such a pair is not served.
-    EncodeUnderGrandCentral,
+    /// No pair gives the request's cache partition fields to its engines.
+    CachePartitionUnsupported(CachePartitionDemand),
 }
 
 impl PrefillCandidateError for EpdSelectionFailure {
@@ -129,6 +125,8 @@ impl PrefillCandidateError for EpdSelectionFailure {
 enum PdSelectionFailure {
     Placement(Box<PairFailure>),
     NoVisionCapablePrefill,
+    /// No pair gives the request's cache partition fields to its engines.
+    CachePartitionUnsupported(CachePartitionDemand),
     Context(Box<Response>),
 }
 
@@ -157,6 +155,13 @@ type EncodePrefillDecodeWorkerSelection = (
 /// decode each as a [`Placed`], which that side's load guard is made from.
 type PlacedEpdSelection = (Vec<EncodeWorkerAssignment>, Placed, Placed, RuntimeType);
 
+/// Grand Central's ask of an encode request with items, to make again with
+/// another filter in the request's filter's place: its arm lends it to the
+/// classic lines it calls behind a miss
+/// ([`WorkerSelectionStage::encode_by_engine`]).
+type AskedAgain<'a> =
+    &'a dyn for<'f> Fn(CandidateFilter<'f>) -> Result<PlacedEpdSelection, Box<PairFailure>>;
+
 /// An EPD selection the Prefill admission seated, its pair as
 /// [`AdmittedPdPair`] holds one.
 type AdmittedEpdSelection = (
@@ -170,22 +175,6 @@ type AdmittedEpdSelection = (
 /// selection because it had already waited longer than the queue timeout
 /// inside the gateway.
 pub(crate) const SELECTION_QUEUE_TIMEOUT_ERROR_CODE: &str = "selection_queue_timeout";
-
-/// Client-visible, gateway-owned code for a request refused because it
-/// carries several media items for encode workers that hand a prepared
-/// input on ([`EncodeHandoff::PreparedInput`]) and the gateway places its
-/// requests by Grand Central (`--grand-central on`), which places one item
-/// on such an encoder and spreads none.
-pub(crate) const ENCODE_UNDER_GRAND_CENTRAL_CODE: &str = "encode_under_grand_central";
-
-/// The lines of that refusal, a model at a time under the refusal lines'
-/// own allowance: a client that sends one such request sends the next
-/// alike.
-static ENCODE_UNDER_GRAND_CENTRAL_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
-    placement::REFUSAL_LINES_PER_SECOND,
-    Duration::from_secs(1),
-    placement::REFUSAL_LOG_MODELS,
-);
 
 /// What an encode request states for Grand Central alone: what its
 /// pair states ([`placement::Stated`]), and the media it carries, by count.
@@ -263,8 +252,10 @@ impl WorkerSelectionStage {
     /// requests that waited minutes to workers that are not overloaded at all,
     /// so neither the overload shed nor the admission queue ever answers.
     /// Checked again after the prefill admission wait of a PD or EPD request,
-    /// which can outlast the bound. Terminal for the retry layer, like every
-    /// shed, with the same back-off hint as the admission queue's refusals.
+    /// which can outlast the bound, and after a regular request's wait for
+    /// its controller's answer, which can carry it past the bound. Terminal
+    /// for the retry layer, like every shed, with the same back-off hint as
+    /// the admission queue's refusals.
     fn refuse_if_expired(&self, ctx: &RequestContext, accepted: Instant) -> Option<Response> {
         let timeout = self.queue_timeout?;
         let waited = waited_past_timeout(accepted, AcceptedAt::clock_now(), timeout)?;
@@ -446,6 +437,9 @@ struct SelectionInputs<'a> {
     /// the side of the pipeline pin the plan carries) from the inputs and
     /// their vision demands from `PairDemands` in the pair selection.
     media: MediaDemands,
+    /// The cache partition fields the request carries: each worker that
+    /// builds or runs it must give them to its engine.
+    partition: CachePartitionDemand,
     wire: Option<WireConstraint>,
     model_id: &'a str,
 }
@@ -488,13 +482,20 @@ impl<'a> SelectionInputs<'a> {
         // (`decode_side_needs_vision`).
         let refs_stripped_decode =
             stage.refs_stripped_decode(media_refs, language_model_reads_grids);
+        // The fields that the gRPC wire forwards split affinity, as on the
+        // HTTP path. Names match the engine's KV-event namespace. Internal
+        // LoRA IDs stay isolated too, but cannot match name-keyed events
+        // without a name mapping.
+        let forwarded = cache_partition::request_partition(&input.request_type);
+        let partition = CachePartitionDemand::of(&forwarded);
         let demand = PairDemands::new(
             stage.prefill_side_needs_vision(needs_vision),
             stage.decode_side_needs_vision(&input.request_type, intermediate, media_refs),
         )
         .with_media_refs(media_refs, media_refs_pipeline, media_refs_hints)
         .with_refs_stripped_decode(refs_stripped_decode)
-        .with_context(context_requirements);
+        .with_context(context_requirements)
+        .with_partition(partition);
 
         let text = prep.routing_text();
 
@@ -513,16 +514,7 @@ impl<'a> SelectionInputs<'a> {
             || stage
                 .policy_registry
                 .any_policy_needs_request_text_with_tokens(headers);
-        // Only LoRA selection is forwarded; salts and extra_key still are
-        // not, so they must not split affinity on the tokenized wire. Names
-        // match the engine's KV-event namespace. Internal IDs stay isolated
-        // too, but cannot match name-keyed events without a name mapping.
-        let lora_adapter = input.request_type.lora_adapter();
-        let cache_namespace = CacheNamespace::derive(&CachePartition {
-            cache_salt: None,
-            extra_key: None,
-            lora_path: lora_adapter,
-        });
+        let cache_namespace = CacheNamespace::derive(&forwarded);
         let media = MediaDemands {
             media_refs,
             vision: needs_vision,
@@ -561,6 +553,7 @@ impl<'a> SelectionInputs<'a> {
             keep_text,
             cache_namespace,
             media,
+            partition,
             wire,
             model_id,
         }
@@ -593,6 +586,7 @@ impl<'a> SelectionInputs<'a> {
             needs_vision: self.needs_vision,
             decode_needs_vision: self.demand.decode,
             language_model_reads_grids: self.language_model_reads_grids,
+            cache_partition: self.partition,
         }
     }
 
@@ -649,36 +643,116 @@ impl WorkerSelectionStage {
         ctx.state.routing_snapshot = Some(inputs.snapshot());
 
         // The mode's pick runs here and not in a future of its own: the
-        // regular mode awaits nothing.
+        // regular mode awaits its controller's answer alone, where it asks.
         let model_id = inputs.model_id;
         let media = inputs.media;
+        let partition = inputs.partition;
         let context_requirements = inputs.context_requirements;
         let wire = inputs.wire;
         let accepts_refs = |worker: &dyn Worker| media.accepts_refs(worker);
+        let meets_partition = |worker: &dyn Worker| partition.met_by(worker);
         let placement = inputs.placement(inputs.media_refs.then_some(&accepts_refs));
         let sticky_key = ctx.state.sticky_key.as_deref();
+        // The request's caller, for Grand Central alone: a first selection
+        // states it off the request's input, where the engine decides. The
+        // call rides with two references. A single request and a pair
+        // state their caller by this one call.
+        let (policies, input) = (&self.policy_registry, &ctx.input);
+        let caller = move || {
+            let (headers, meta) = (&input.headers, &input.tenant_request_meta);
+            let stated = placement::Stated::nothing();
+            let callers = policies.callers();
+            callers.states(stated, headers.as_ref(), meta.as_ref())
+        };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
-                match self.select_regular(
-                    model_id,
-                    context_requirements,
-                    media,
-                    None,
-                    inputs.text,
-                    inputs.tokens(),
-                    inputs.headers,
-                    inputs.rid_key.as_deref(),
-                    inputs.rid,
-                    inputs.cache_namespace,
-                    wire,
-                    &[],
-                ) {
+                let admits = partition
+                    .any()
+                    .then_some(&meets_partition as CandidateFilter<'_>);
+                // The registry's engine is read once, as the selection read
+                // it. A gateway that started none is under no controller: it
+                // reaches its selection at once and hands a literal none.
+                let own = placement::OwnPlacer(self.policy_registry.engine());
+                let selected = if own.0.is_none() {
+                    self.select_regular(
+                        model_id,
+                        context_requirements,
+                        media,
+                        admits,
+                        inputs.text,
+                        inputs.tokens(),
+                        inputs.headers,
+                        inputs.rid_key.as_deref(),
+                        inputs.rid,
+                        inputs.cache_namespace,
+                        wire,
+                        &[],
+                        caller,
+                        own,
+                        None,
+                    )
+                } else {
+                    let decider = own.decider(&self.policy_registry);
+                    let answer = match &decider {
+                        // Under a controller a request pinned to no wire is
+                        // asked, by its plain facts and no rule of this
+                        // stage: no rule crosses in a frame. The ask states
+                        // the request's caller, as the selection behind the
+                        // wait does. The `let` ends every borrow the ask
+                        // took of the request ahead of the wait.
+                        placement::Decider::Controller(asking) if wire.is_none() => {
+                            let ask = asking.ask(
+                                &self.worker_registry,
+                                model_id,
+                                RoutingPool::GrpcPipelineRegular,
+                                None,
+                                &inputs.placement(None),
+                                caller().limited(context_requirements.output_tokens()),
+                            );
+                            let answer = ask.await;
+                            // The wait can carry the request past the queue
+                            // bound: it is refused as one held past it. An
+                            // answer falls here, and its lease is given up.
+                            let expired = accepted.and_then(|at| self.refuse_if_expired(ctx, at));
+                            if let Some(refused) = expired {
+                                return Err(refused);
+                            }
+                            Some(answer)
+                        }
+                        // Under no controller, and for a request pinned to
+                        // a wire (`select_regular` says why), nobody is
+                        // asked.
+                        _ => None,
+                    };
+                    // The one selection, handed the answer: it holds the
+                    // answer to the stage's rules over the pool as it
+                    // stands behind the wait.
+                    self.select_regular(
+                        model_id,
+                        context_requirements,
+                        media,
+                        admits,
+                        inputs.text,
+                        inputs.tokens(),
+                        inputs.headers,
+                        inputs.rid_key.as_deref(),
+                        inputs.rid,
+                        inputs.cache_namespace,
+                        wire,
+                        &[],
+                        caller,
+                        own,
+                        answer,
+                    )
+                };
+                match selected {
                     Ok(w) => (WorkerSelection::Single { worker: w }, None),
                     Err(miss) => {
                         return Err(self.context_selection_failure(
                             model_id,
                             wire,
                             media,
+                            partition,
                             context_requirements,
                             miss,
                         ));
@@ -698,8 +772,8 @@ impl WorkerSelectionStage {
                             media,
                             inputs.demand,
                             // A first selection states the budget its
-                            // demand holds, and nothing again.
-                            placement::Stated::nothing,
+                            // demand holds, and the request's caller.
+                            caller,
                         ),
                     )
                     .await?;
@@ -746,6 +820,7 @@ impl WorkerSelectionStage {
                                 encode: media,
                                 decode_vision: inputs.demand.decode,
                                 image_fanout: ctx.state.image_anchor.is_some(),
+                                partition,
                             },
                             // This mode captures no context requirements, so
                             // this call reads the budget off the body, and
@@ -825,6 +900,7 @@ impl WorkerSelectionStage {
                 return Err(err.into_response());
             }
         }
+        ensure_selection_meets_partition(&workers, partition, model_id)?;
 
         ctx.state.workers = Some(workers);
         Ok(())
@@ -906,13 +982,24 @@ impl WorkerSelectionStage {
         // that decision.
         let ledger = &ctx.ledger;
         let decided_on = ctx.constraint_decided_on;
+        let partition = ctx.routing.cache_partition;
         let admits = |worker: &dyn Worker| {
             ledger.admits(worker)
                 && decided_on.is_none_or(|decoding| decoding.decides_alike(worker))
+                && partition.met_by(worker)
         };
 
         let workers = match self.mode {
             WorkerSelectionMode::Regular => {
+                // The request's caller, stated to Grand Central again off
+                // the meta the build kept, under the spec in force at this
+                // attempt. The placement makes this call only where the
+                // engine decides.
+                let (policies, caller) = (&self.policy_registry, ctx.caller.as_ref());
+                let restated = move || {
+                    let stated = placement::Stated::nothing();
+                    policies.callers().states(stated, headers, caller)
+                };
                 match self.select_regular(
                     model_id,
                     context_requirements,
@@ -926,6 +1013,11 @@ impl WorkerSelectionStage {
                     cache_namespace,
                     wire,
                     &ctx.tried,
+                    restated,
+                    // A retry is pinned to its retained plan's wire, and
+                    // the gateway's own placer decides it: nobody is asked.
+                    placement::OwnPlacer(self.policy_registry.engine()),
+                    None,
                 ) {
                     Ok(w) => WorkerSelection::Single { worker: w },
                     Err(miss) => {
@@ -933,6 +1025,7 @@ impl WorkerSelectionStage {
                             model_id,
                             wire,
                             media,
+                            partition,
                             context_requirements,
                             miss,
                         ))
@@ -951,18 +1044,25 @@ impl WorkerSelectionStage {
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
                 };
-                // What the attempt before stated to Grand Central, as
-                // its decode's answer kept it. The body dropped at the
-                // build, and the encode mode's snapshot keeps no budget.
+                // What the attempt before stated to Grand Central of its
+                // body, as its decode's answer kept it. The body dropped at
+                // the build, and the encode mode's snapshot keeps no budget.
+                // A pair's caller is stated again off the meta the build
+                // kept, under the spec in force at this attempt, as a
+                // single retry states it. An encode request states none.
                 // The placement makes this call only where the engine
-                // decides and the snapshot holds no budget. The call takes
-                // its one reference by value.
+                // decides, and lays the demand's budget over it where it
+                // holds one. The call takes its references by value.
                 let before = &ctx.workers;
+                let policies = &self.policy_registry;
+                let pair = self.mode == WorkerSelectionMode::PrefillDecode;
+                let caller = ctx.caller.as_ref().filter(|_| pair);
                 let restated = move || {
-                    before
+                    let kept = before
                         .as_ref()
                         .and_then(WorkerSelection::decode)
-                        .map_or_else(placement::Stated::nothing, Placed::stated)
+                        .map_or_else(placement::Stated::nothing, Placed::stated);
+                    policies.callers().states(kept, headers, caller)
                 };
                 let (pair, guard) = self
                     .admit_pd_pair(
@@ -983,7 +1083,8 @@ impl WorkerSelectionStage {
                         )
                         .with_media_refs(media_refs, ctx.wire.pipeline, ctx.wire.hints)
                         .with_refs_stripped_decode(media.refs_stripped_decode)
-                        .with_context(context_requirements),
+                        .with_context(context_requirements)
+                        .with_partition(partition),
                         restated,
                     )
                     .await?;
@@ -991,6 +1092,7 @@ impl WorkerSelectionStage {
                 disaggregated(pair)
             }
         };
+        ensure_selection_meets_partition(&workers, partition, model_id)?;
 
         ctx.workers = Some(workers);
         Ok(())
@@ -1056,7 +1158,10 @@ impl WorkerSelectionStage {
                 request.wire,
                 refs_stripped_decode,
             );
-            if !alike || !request.ledger.admits(worker) {
+            if !alike
+                || !request.ledger.admits(worker)
+                || !request.routing.cache_partition.met_by(worker)
+            {
                 return false;
             }
             if same_worker(first.worker(), worker) {
@@ -1173,12 +1278,29 @@ impl WorkerSelectionStage {
     /// queued request commits to a worker only once it is admitted. The
     /// prefill's load is held ahead of its send ([`PrefillAhead`]): the
     /// dispatch says the send where the prefill goes out.
-    /// `restated` is what a retry states again to Grand Central
-    /// ([`placement::Stated`]) where `demand` holds no budget: the
+    /// `restated` is what the request states to Grand Central
+    /// ([`placement::Stated`]) beside the budget `demand` holds: the
     /// placement makes that call where the engine decides, and a classic
-    /// selection never makes it. A first selection hands
-    /// [`placement::Stated::nothing`], a function that is no data: its
-    /// admission holds and passes what it did before it took a call.
+    /// selection never makes it. A first selection hands the call that
+    /// states the request's caller, which rides with two references. A
+    /// retry hands what its first answer kept of the body, and states a
+    /// pair's caller again under the spec in force at that attempt.
+    ///
+    /// Under a controller a pair pinned to no wire is asked ahead of the
+    /// admission ([`Self::ask_pd_pair`]), and the wait is awaited here,
+    /// under no lock of the admission. The admission's first pass places
+    /// the answer ([`Self::placed_pd_pair_asked`]), as the pair arrives
+    /// there: a pair that waits for a prefill's slot is the gateway's own.
+    /// A retry and a first attempt its route pins are asked of nobody, as
+    /// a single request's are. A pair nobody is asked for takes the
+    /// admission as it stood, behind one read of who decides
+    /// ([`Self::pair_decider`]).
+    ///
+    /// A first selection's wait stands inside the budget its queue bound
+    /// leaves it ([`Self::admit_selection_within_budget`]): the bound cuts
+    /// the wait, and is read again behind the admission. An answer that
+    /// comes behind a cut wait is a late decision: no worker is read for
+    /// it, and the link gives its lease back.
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair selection's own arguments, and a retry's call"
@@ -1193,17 +1315,123 @@ impl WorkerSelectionStage {
         demand: PairDemands,
         restated: impl Fn() -> placement::Stated + Send + Copy,
     ) -> Result<(AdmittedPdPair, PrefillAhead), Response> {
+        // Who decides is read ahead of the admission and held to its end:
+        // an answer borrows its asking.
+        let decider = self.pair_decider(wire);
+        let asked = if let Some(placement::Decider::Controller(asking)) = &decider {
+            let stated = demand.stated(restated);
+            match self.ask_pd_pair(asking, model_id, inputs, stated) {
+                Some(ask) => Some((ask.await, stated)),
+                None => None,
+            }
+        } else {
+            None
+        };
         // The selection borrows what this admission holds, as it did before
         // it took a call, and takes the call itself by value: a first
-        // selection's is a function item, which is no data in it.
+        // selection's holds two references.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
+        let admitted = match asked {
+            // A pair nobody was asked for: the admission as it stood.
+            None => {
+                self.acquire_pd_pair(sticky_key, move |capacity| {
+                    stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated)
+                })
+                .await
+            }
+            // The admission's first pass places the answer. A pair that
+            // waits for a slot is the gateway's own: every later pass runs
+            // the selection as it stood.
+            Some(held) => {
+                let mut held = Some(held);
+                self.acquire_pd_pair(sticky_key, move |capacity| match held.take() {
+                    Some((answer, stated)) => stage.placed_pd_pair_asked(
+                        model, *inputs, *wire, capacity, *demand, stated, answer,
+                    ),
+                    None => {
+                        stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated)
+                    }
+                })
+                .await
+            }
+        };
+        admitted.map_err(|error| {
+            Self::acquire_failure(model_id, error, |failure| {
+                self.pd_selection_failure(model_id, failure, media)
+            })
+        })
+    }
+
+    /// Who decides a pair's first selection, read once ahead of its
+    /// admission: the gateway's controller where the gateway runs an engine
+    /// and stands under a controller, and the pair is pinned to no wire
+    /// ([`placement::OwnPlacer::decider`]). `None` for a gateway that
+    /// started no engine, which is under no controller, and for a pair
+    /// pinned to a wire, which is asked of nobody: neither reads who
+    /// decides. The registry's engine is read here once more than the
+    /// selection reads it: what a pair nobody is asked for pays.
+    #[inline(always)]
+    fn pair_decider(&self, wire: Option<WireConstraint>) -> Option<placement::Decider> {
+        let own = placement::OwnPlacer(self.policy_registry.engine());
+        (own.0.is_some() && wire.is_none()).then(|| own.decider(&self.policy_registry))
+    }
+
+    /// The ask of a pair's two workers where a controller decides
+    /// ([`placement::Asking::ask_pair`]): over the pair index of the
+    /// model's snapshot as it stands now, pinned to no wire, by the
+    /// request's plain facts. No rule of this stage crosses in a frame,
+    /// and the ask goes out ahead of the selection's own narrowing: the
+    /// admission's selection holds the answer to each, over the lists as
+    /// they stand behind the wait. `None` where the index pairs nothing.
+    ///
+    /// Out of line and cold: a pair that no controller is asked for runs
+    /// none of it.
+    #[cold]
+    #[inline(never)]
+    fn ask_pd_pair<'k>(
+        &self,
+        asking: &'k placement::Asking,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        stated: placement::Stated,
+    ) -> Option<placement::AskPair<'k>> {
+        let snapshot = self.worker_registry.get_routing_snapshot(model_id);
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        asking.ask_pair(
+            &self.worker_registry,
+            &self.policy_registry,
+            model_id,
+            &pairs,
+            None,
+            inputs,
+            stated,
+        )
+    }
+
+    /// The prefill admission of one pair selection ([`acquire_prefill`]),
+    /// as both arms of [`Self::admit_pd_pair`] call it: `select` runs at
+    /// the queue's head. Nothing is awaited here: the admission's own
+    /// future is answered.
+    fn acquire_pd_pair<'a, S>(
+        &'a self,
+        sticky_key: Option<&'a str>,
+        select: S,
+    ) -> impl Future<
+        Output = Result<(AdmittedPdPair, PrefillAhead), PrefillAcquireError<PdSelectionFailure>>,
+    > + Send
+           + 'a
+    where
+        S: for<'c> FnMut(
+                Option<&PrefillSelectionContext<'c>>,
+            ) -> Result<PlacedPdPair, PdSelectionFailure>
+            + Send
+            + 'a,
+    {
         acquire_prefill(
             self.prefill_admission.as_deref(),
             sticky_key,
             |(prefill, _, _): &PlacedPdPair| prefill,
-            move |capacity| {
-                stage.placed_pd_pair(model, *inputs, *wire, capacity, *demand, restated)
-            },
+            select,
             // The prefill's worker goes on behind its load, and what its
             // answer owes its send goes with that load. The dispatch makes
             // the decode's guard from its answer.
@@ -1212,12 +1440,6 @@ impl WorkerSelectionStage {
                 ((prefill, decode, runtime), unsent)
             },
         )
-        .await
-        .map_err(|error| {
-            Self::acquire_failure(model_id, error, |failure| {
-                self.pd_selection_failure(model_id, failure, media)
-            })
-        })
     }
 
     /// EPD counterpart of [`Self::admit_pd_pair`]. `stated` states the
@@ -1281,8 +1503,8 @@ impl WorkerSelectionStage {
                     EpdSelectionFailure::DecodeVisionUnsupported => {
                         return self.vision_refusal(model_id, "decode workers")
                     }
-                    EpdSelectionFailure::EncodeUnderGrandCentral => {
-                        return self.encode_under_grand_central(model_id)
+                    EpdSelectionFailure::CachePartitionUnsupported(partition) => {
+                        return partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
                     }
                     EpdSelectionFailure::Unavailable => {}
                 }
@@ -1502,9 +1724,22 @@ struct PairDemands {
     /// only the pairs whose workers apply them
     /// ([`multimodal::worker_applies_hints`]), as they count the pin's.
     hints: bool,
+    /// The cache partition fields the request carries, which both sides
+    /// must give to their engines.
+    partition: CachePartitionDemand,
 }
 
 impl PairDemands {
+    /// What a pair states of its request to Grand Central
+    /// ([`placement::Stated`]): what `restated` answers, which holds the
+    /// request's caller, under the budget this demand holds where it holds
+    /// one, which is the body's. The selection states it where the engine
+    /// decides, and the ask of a controller states the same.
+    #[inline(always)]
+    fn stated(&self, restated: impl FnOnce() -> placement::Stated) -> placement::Stated {
+        restated().limited(self.context.output_tokens())
+    }
+
     /// The demand of a request that carries pixel media (`pixel_media`, see
     /// [`multimodal::request_needs_vision`]) and whose decode side needs the encoder
     /// (`decode`, see [`decode_needs_vision`]).
@@ -1517,6 +1752,7 @@ impl PairDemands {
             pipeline: PipelinePin::Any,
             refs_stripped_decode: false,
             hints: false,
+            partition: CachePartitionDemand::default(),
         }
     }
 
@@ -1560,6 +1796,11 @@ impl PairDemands {
     /// Context bounds shared by both token-processing sides, never the encoder.
     fn with_context(self, context: ContextRequirements) -> Self {
         Self { context, ..self }
+    }
+
+    /// The cache partition fields of the request, for both sides.
+    fn with_partition(self, partition: CachePartitionDemand) -> Self {
+        Self { partition, ..self }
     }
 
     /// The demand on the side `worker` serves.
@@ -1837,6 +2078,25 @@ fn selection_runtime(workers: &WorkerSelection) -> RuntimeType {
     }
 }
 
+/// Refuse a selection with a worker that does not give the request's cache
+/// partition fields to its engine. Each selection path filters by the same
+/// rule. This check is a backstop for a later path that skips the filter.
+/// A field must never reach a worker that drops it.
+fn ensure_selection_meets_partition(
+    workers: &WorkerSelection,
+    partition: CachePartitionDemand,
+    model_id: &str,
+) -> Result<(), Response> {
+    if workers
+        .workers()
+        .all(|worker| partition.met_by(worker.as_ref()))
+    {
+        Ok(())
+    } else {
+        Err(partition.refusal(model_id, "selected workers"))
+    }
+}
+
 impl WorkerSelectionStage {
     /// The regular pool's workers on `wire` that take `media`, as the wire
     /// reads it, healthy or not.
@@ -1861,21 +2121,29 @@ impl WorkerSelectionStage {
 
     /// Judge capacity over the same wire and media candidates, before health.
     /// A sufficiently large but unavailable worker never yields a false 400.
-    /// A request's own 400, for its media or its context, keeps its rank
-    /// ahead of what the placement said of the miss (`miss`), which is
-    /// judged with the fitting workers ([`placement::miss_failure`]).
+    /// A pool with capable workers but none that gives the request's cache
+    /// partition fields to its engine is the request's own 400.
+    /// A request's own 400, for its media, its cache partition or its
+    /// context, keeps its rank ahead of what the placement said of the miss
+    /// (`miss`), which is judged with the fitting workers
+    /// ([`placement::miss_failure`]).
     fn context_selection_failure(
         &self,
         model_id: &str,
         wire: Option<WireConstraint>,
         media: MediaDemands,
+        partition: CachePartitionDemand,
         context: ContextRequirements,
         miss: placement::SingleMiss,
     ) -> Response {
         let media = media.with_wire(wire);
-        let capable = self.capable_regular(model_id, wire, media);
+        let mut capable = self.capable_regular(model_id, wire, media);
         if capable.is_empty() {
             return self.selection_failure(model_id, &[WorkerType::Regular], wire, media);
+        }
+        capable.retain(|worker| partition.met_by(worker.as_ref()));
+        if capable.is_empty() {
+            return partition.refusal(model_id, "workers");
         }
         if let Some(refusal) = unheld_by(&capable, context, model_id) {
             return refusal;
@@ -2223,6 +2491,9 @@ impl WorkerSelectionStage {
             PdSelectionFailure::NoVisionCapablePrefill => {
                 self.vision_refusal(model_id, "prefill workers")
             }
+            PdSelectionFailure::CachePartitionUnsupported(partition) => {
+                partition.refusal(model_id, "prefill/decode pairs that meet the other demands")
+            }
         }
     }
 
@@ -2247,42 +2518,6 @@ impl WorkerSelectionStage {
                  its servicer does not carry media to it)"
             ),
         )
-    }
-
-    /// The gateway places its requests by Grand Central
-    /// (`--grand-central on`), which places one item on an encoder that
-    /// hands a prepared input on ([`EncodeHandoff::PreparedInput`]) and
-    /// spreads none: a request that carries several media items is not
-    /// served where the stage's classic lines send it to a pair such
-    /// encoders serve ([`Self::encode_selection_over`]). A 501, as the
-    /// gateway answers a kind of request that one of its routes does not
-    /// serve. A 501 is terminal for the retry layer by status, and on a
-    /// fleet of that one handoff no retry changes this answer. Its
-    /// line is written under the refusal lines' allowance, and the answer
-    /// is marked as reported ([`ReportedRefusal`]): the pipeline and the
-    /// access log write their own lines for it at debug, and none above.
-    fn encode_under_grand_central(&self, model_id: &str) -> Response {
-        if let Some(admitted) = ENCODE_UNDER_GRAND_CENTRAL_LOG.admit(model_id) {
-            warn!(
-                function = "WorkerSelectionStage::execute",
-                mode = ?self.mode,
-                model_id = %model_id,
-                code = ENCODE_UNDER_GRAND_CENTRAL_CODE,
-                suppressed = admitted.suppressed,
-                "Refused a request that carries several media items for prepared-input encode workers: Grand Central places one item on them"
-            );
-        }
-        let mut refusal = error::not_implemented(
-            ENCODE_UNDER_GRAND_CENTRAL_CODE,
-            format!(
-                "model '{model_id}' takes a request's media on prepared-input encode workers, and \
-                 this gateway runs with --grand-central on, which places one media item a request \
-                 on such workers and spreads no more yet: send one item a request, or send the \
-                 request to a gateway that runs with --grand-central off"
-            ),
-        );
-        refusal.extensions_mut().insert(ReportedRefusal);
-        refusal
     }
 
     /// The response for a failed pair placement. The verdict was judged from
@@ -2397,7 +2632,33 @@ impl WorkerSelectionStage {
     /// the attempt's own predicate: a retry's ledger and decoding rule; a
     /// first attempt has none. With no predicate, no media demand and a
     /// request every window holds, no filter is handed and the selection
-    /// runs over the pool as drawn.
+    /// runs over the pool as drawn. `restated` is what the request states
+    /// to Grand Central beside the budget its demand holds: its caller,
+    /// read off the request's input at a first attempt and off the meta
+    /// the build kept at a retry. The placement makes that call where the
+    /// engine decides, and a classic selection never makes it.
+    ///
+    /// `own` is the gateway's own placer, with the registry's engine as
+    /// the caller read it: the engine is read once a request. `answer` is
+    /// what the gateway's controller answered for the attempt, where the
+    /// caller asked it ([`placement::Asking::ask`]). The selection then
+    /// places the request by that answer, under the same filter and over
+    /// the pool as it stands now, and falls to the gateway's own engine
+    /// where the answer names no worker that holds. A caller that asked
+    /// nobody hands a literal none.
+    ///
+    /// Only a request pinned to no wire is asked. A pin is a number the
+    /// gateway gives each worker of its own lists, for the worker's runtime
+    /// and transport. A controller meets a pin only for a row whose
+    /// registration stated that number, so it would refuse a request the
+    /// gateway can place. A retry, which is pinned to its retained plan's
+    /// wire, and a first attempt its route pins stay the gateway's own to
+    /// place.
+    ///
+    /// Laid into each caller by force, which knows where it calls whether
+    /// it holds an engine and an answer: a caller that holds neither runs
+    /// the classic selection with no test of either.
+    #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
         reason = "selection threads every routing input the policy consumes"
@@ -2416,6 +2677,9 @@ impl WorkerSelectionStage {
         cache_namespace: Option<CacheNamespace>,
         wire: Option<WireConstraint>,
         tried: &[String],
+        restated: impl FnOnce() -> placement::Stated,
+        own: placement::OwnPlacer,
+        answer: Option<placement::AskedSingle<'_>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         // What the pool's windows leave of the demand narrows the candidates.
@@ -2445,12 +2709,15 @@ impl WorkerSelectionStage {
             wire,
             candidate_filter,
             tried,
-            move || placement::Stated::of_limit(context.output_tokens()),
+            move || restated().limited(context.output_tokens()),
+            own,
+            answer,
         )
     }
 
     /// A first attempt's selection over a snapshot drawn here, under the
-    /// caller's own filter: the entry of the cases.
+    /// caller's own filter, by the gateway's own placer: the entry of the
+    /// cases.
     #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
@@ -2480,6 +2747,8 @@ impl WorkerSelectionStage {
             candidate_filter,
             &[],
             placement::Stated::nothing,
+            placement::OwnPlacer(self.policy_registry.engine()),
+            None,
         )
         .ok()
         .map(Placed::into_worker)
@@ -2492,6 +2761,10 @@ impl WorkerSelectionStage {
     /// `PlacementInputs::tried`); a first attempt has none. `stated` states
     /// what Grand Central alone reads of the request, and is called
     /// where the engine decides and nowhere else ([`placement::Stated`]).
+    /// `own` and `answer` are [`Self::select_regular`]'s, handed on to the
+    /// placer's own selection ([`placement::OwnPlacer::select_single_of`]).
+    /// Laid into its callers by force, as that selection is.
+    #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
         reason = "selection threads every routing input the policy consumes"
@@ -2510,6 +2783,8 @@ impl WorkerSelectionStage {
         candidate_filter: Option<CandidateFilter<'_>>,
         tried: &[String],
         stated: impl FnOnce() -> placement::Stated,
+        own: placement::OwnPlacer,
+        answer: Option<placement::AskedSingle<'_>>,
     ) -> Result<Placed, placement::SingleMiss> {
         // A retry pins the retained wire, and with it the media pin, the
         // pipeline pin and the hint demand, on top of whatever the caller
@@ -2528,7 +2803,7 @@ impl WorkerSelectionStage {
         // accepts either transport (not HTTP). A retry pins the retained wire.
         // A filter every worker passes costs the selection nothing: it keeps
         // the snapshot as it drew it, with its name on the way to the policy.
-        placement::select_single_of(
+        own.select_single_of(
             &self.worker_registry,
             &self.policy_registry,
             model_id,
@@ -2546,6 +2821,7 @@ impl WorkerSelectionStage {
                 tried,
             },
             stated,
+            answer,
         )
     }
 
@@ -2626,8 +2902,8 @@ impl WorkerSelectionStage {
     ///
     /// Each worker is answered as the placement answers it ([`Placed`]):
     /// the route makes that side's load guard from it. Grand Central
-    /// is told the budget `demand` holds, which is the body's, and where it
-    /// holds none what `restated` answers (see [`Self::admit_pd_pair`]).
+    /// is told what `restated` answers (see [`Self::admit_pd_pair`]), under
+    /// the budget `demand` holds where it holds one, which is the body's.
     ///
     /// Out of line, as it stood before it took that call: built into the
     /// admission's selection, as a function over a call would be, it made
@@ -2641,6 +2917,72 @@ impl WorkerSelectionStage {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         demand: PairDemands,
         restated: impl FnOnce() -> placement::Stated,
+    ) -> Result<PlacedPdPair, PdSelectionFailure> {
+        // A pair no answer is held for: the one body with a literal none,
+        // which is the code this function was.
+        self.pd_pair_placed(
+            model_id,
+            inputs,
+            wire,
+            prefill_capacity,
+            demand,
+            move || demand.stated(restated),
+            None,
+        )
+    }
+
+    /// [`Self::placed_pd_pair`] by the controller's answer the admission
+    /// holds for the pair ([`placement::AskedPair`]): the placement places
+    /// the pair by it, over the same narrowed lists
+    /// ([`placement::select_pair`]). `stated` is what the ask stated of the
+    /// request, and the placement states it again. A pair the narrowing
+    /// refuses keeps that refusal: the answer is dropped unplaced, which
+    /// gives its lease up. A function of its own, out of line: a pair no
+    /// controller answered runs none of it.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, and the controller's answer"
+    )]
+    fn placed_pd_pair_asked(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        demand: PairDemands,
+        stated: placement::Stated,
+        answer: placement::AskedPair<'_>,
+    ) -> Result<PlacedPdPair, PdSelectionFailure> {
+        self.pd_pair_placed(
+            model_id,
+            inputs,
+            wire,
+            prefill_capacity,
+            demand,
+            move || stated,
+            Some(answer),
+        )
+    }
+
+    /// The one body of [`Self::placed_pd_pair`] and
+    /// [`Self::placed_pd_pair_asked`], built into each. `stated` states the
+    /// request to Grand Central, and `answer` is the controller's answer
+    /// where one is held: a literal in both callers, so neither tests it.
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair selection's own arguments, its stated call and the controller's answer"
+    )]
+    fn pd_pair_placed(
+        &self,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        wire: Option<WireConstraint>,
+        prefill_capacity: Option<&PrefillSelectionContext<'_>>,
+        demand: PairDemands,
+        stated: impl FnOnce() -> placement::Stated,
+        answer: Option<placement::AskedPair<'_>>,
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
         // One snapshot answers both: the pair index, and what the windows
         // of its two pools leave of the context demand. Both pools derive
@@ -2671,10 +3013,8 @@ impl WorkerSelectionStage {
                 wire,
                 prefill_capacity,
                 inputs,
-                move || match demand.context.output_tokens() {
-                    None => restated(),
-                    budget => placement::Stated::of_limit(budget),
-                },
+                stated,
+                answer,
             )
         })?;
         Ok((pair.prefill, pair.decode, pair.runtime))
@@ -2750,8 +3090,26 @@ impl WorkerSelectionStage {
         {
             return Err(PdSelectionFailure::NoVisionCapablePrefill);
         }
+        // Both sides must give the request's cache partition fields to their
+        // engines. The pair must also meet the prefill vision demand above.
+        // When pairs exist but none meets both, the answer is a 400. A 503
+        // would make the client retry for ever.
+        let partition = demand.partition;
+        let takes_refs_and_vision = |worker: &dyn Worker| {
+            takes_refs(worker) && (!demand.prefill || prefill_vision_capable(worker))
+        };
+        if partition.any()
+            && pair_admitted_by(pairs, wire, &takes_refs_and_vision)
+            && !pair_admitted_by(pairs, wire, &|worker: &dyn Worker| {
+                takes_refs_and_vision(worker) && partition.met_by(worker)
+            })
+        {
+            return Err(PdSelectionFailure::CachePartitionUnsupported(partition));
+        }
         let caller = inputs.candidate_filter;
-        let admitted = move |worker: &dyn Worker| caller.is_none_or(|accepts| accepts(worker));
+        let admitted = move |worker: &dyn Worker| {
+            caller.is_none_or(|accepts| accepts(worker)) && partition.met_by(worker)
+        };
         let with_vision = move |worker: &dyn Worker| {
             (!demand.on(worker) || vision_capable(worker)) && admitted(worker)
         };
@@ -2783,9 +3141,11 @@ impl WorkerSelectionStage {
         // Membership's answer and the media demand's, never the attempt's
         // exclusions (the ledger): a tried fallback pair still counts, as the
         // context refusal judges by it too. A MoRI-IO decode is no fallback:
-        // the dispatch refuses it.
+        // the dispatch refuses it. A side that does not give the request's
+        // cache partition fields to its engine is no fallback either.
         let fallback_side = |worker: &dyn Worker| {
             takes_refs(worker)
+                && partition.met_by(worker)
                 && match worker.worker_type() {
                     WorkerType::Prefill => {
                         prefill_vision_capable(worker) && returns_identity(worker)
@@ -2828,6 +3188,8 @@ impl WorkerSelectionStage {
             Some(&fallback_candidate)
         } else if demand.prefill {
             Some(&prefill_with_vision)
+        } else if partition.any() {
+            Some(&admitted)
         } else {
             inputs.candidate_filter
         };
@@ -2838,6 +3200,7 @@ impl WorkerSelectionStage {
         // pairs and those with the encoder alike.
         let side_takes_media = |worker: &dyn Worker| {
             takes_refs(worker)
+                && partition.met_by(worker)
                 && (!demand.prefill || prefill_vision_capable(worker))
                 && (fallback_paired
                     || !require_decode_vision
@@ -2922,7 +3285,7 @@ impl WorkerSelectionStage {
             demand,
             prefill_capacity,
             stated,
-            false,
+            None,
         )
     }
 
@@ -2942,24 +3305,31 @@ impl WorkerSelectionStage {
     /// is lent places the item where that policy's walk does. The one key
     /// of a fleet that pushes is stated the same way for a request that is
     /// no fan-out ([`one_key`]): the engine reads it for a pair whose
-    /// encoders push, and for no other. The request states two rules of
+    /// encoders push, and for no other. The request states three rules of
     /// its route, which the arm puts in its filter's place: a decode states
-    /// its runtime ([`states_runtime`]), and a decode whose runtime hands a
+    /// its runtime ([`states_runtime`]), a decode whose runtime hands a
     /// prepared input on is one an encoder serves
-    /// ([`prepared_decode_is_served`]). The engine's encode pass holds the
-    /// pair to the rest of what the classic rule holds it to.
+    /// ([`prepared_decode_is_served`]), and each side of the pair gives the
+    /// request's cache partition fields to its engine. The engine's encode
+    /// pass holds the pair to the rest of what the classic rule holds it to.
     ///
-    /// An item's encoder is counted as a classic encode selection counts
-    /// it: once a placed key, under the name the settings give the encode
-    /// side ([`PolicyRegistry::side_policy_name`]). The engine's placement
+    /// The engine names an encoder a placed key: an item's, the one key's,
+    /// or a chunk's where it spreads several items of a prepared input.
+    /// The chunks' encoders come in the order the classic spread hands its
+    /// own on ([`assign_prepared_encode_workers`]), and the route cuts the
+    /// items among them. An encoder is counted as a classic encode
+    /// selection counts it: once a placed key, under the name the settings
+    /// give the encode side ([`PolicyRegistry::side_policy_name`]). The
+    /// engine's placement
     /// names no label of the profile that placed an encoder, so under a
     /// supplied spec whose encode profile is another policy the count
     /// still names the settings' one.
     ///
     /// Three misses are the placement's own to answer
-    /// ([`placement::pair_and_encoders_by_engine`]). Prefills all at the
-    /// admission limit answer as a pair's do, and the route waits. A policy
-    /// spec that binds the model no plan with an encode side is the
+    /// ([`placement::pair_and_encoders_by_engine`]), and one test names
+    /// them ([`placement_answers`]). Prefills all at the admission limit
+    /// answer as a pair's do, and the route waits. A policy spec that binds
+    /// the model no plan with an encode side is the
     /// engine's word on the spec and no state of the fleet: the request is
     /// refused with the 501 of an unbound plan
     /// ([`placement::no_plan_bound`]), which no classic line answers. The
@@ -2967,10 +3337,13 @@ impl WorkerSelectionStage {
     /// number it refuses, or one that reaches nobody, is a miss the classic
     /// lines answer. A decision the engine refused is the gateway's own
     /// fault: the request is refused with the 500 a pair's route answers
-    /// ([`placement::decision_failed`]). Any other miss is answered by the
+    /// ([`placement::decision_failed`]). Any other miss goes to the
     /// classic lines themselves ([`Self::encode_selection_over`]). They
-    /// name the gap as they name it for a classic request, and refuse by
-    /// name a request of several items whose pair takes a prepared input.
+    /// name the gap as they name it for a classic request. Where they name
+    /// none, they make this arm's ask once more with their own filter of
+    /// the pair in the three rules' place: a worker that filter leaves out
+    /// can stand in the way of a pair the classic lines place, and behind
+    /// it the engine places that pair.
     #[inline(never)]
     #[expect(
         clippy::too_many_arguments,
@@ -2988,15 +3361,14 @@ impl WorkerSelectionStage {
         stated: EncodeStated,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
-        // The two rules of this route the engine's encode pass does not
+        // The three rules of this route the engine's encode pass does not
         // hold a pair to, in the request's filter's place.
         let serving = snapshot.pool(RoutingPool::GrpcEncode);
+        let partition = demand.partition;
         let ruled = |worker: &dyn Worker| {
-            states_runtime(worker) && prepared_decode_is_served(serving, worker)
-        };
-        let asked = PlacementInputs {
-            candidate_filter: Some(&ruled),
-            ..inputs
+            states_runtime(worker)
+                && prepared_decode_is_served(serving, worker)
+                && partition.met_by(worker)
         };
         let columns = if demand.encode.hints {
             snapshot.encode_columns(true, hinted_encode_offer)
@@ -3029,22 +3401,32 @@ impl WorkerSelectionStage {
                 PipelinePin::Never => References::Worker,
             },
         };
-        let mut encoders = Vec::new();
-        let placed = placement::pair_and_encoders_by_engine(
-            engine,
-            &self.worker_registry,
-            &self.policy_registry,
-            model_id,
-            &pairs,
-            demand.wire,
-            prefill_capacity,
-            asked,
-            || stated.stated,
-            Some(encode),
-            |placement| encoders.extend_from_slice(placement.encoders.workers()),
-        );
-        match placed {
-            Ok(pair) => {
+        // One ask of the engine for the pair and the items' encoders, with
+        // `rule` in the request's filter's place. It is laid into the arm at
+        // its first call, so a request the engine places pays for no call of
+        // it. The one lent to the classic lines stays a call.
+        let ask = {
+            #[inline(always)]
+            |rule: CandidateFilter<'_>| -> Result<PlacedEpdSelection, Box<PairFailure>> {
+                let mut encoders = Vec::new();
+                let asked = PlacementInputs {
+                    candidate_filter: Some(rule),
+                    ..inputs
+                };
+                let pair = placement::pair_and_encoders_by_engine(
+                    engine,
+                    &self.worker_registry,
+                    &self.policy_registry,
+                    model_id,
+                    &pairs,
+                    demand.wire,
+                    prefill_capacity,
+                    asked,
+                    || stated.stated,
+                    Some(encode),
+                    |placement| encoders.extend_from_slice(placement.encoders.workers()),
+                    None,
+                )?;
                 let counted_under = self.policy_registry.side_policy_name(Side::Encode);
                 let assigned = |(item_index, worker)| {
                     Metrics::record_worker_selection(
@@ -3058,28 +3440,22 @@ impl WorkerSelectionStage {
                 let assignments = encoders.into_iter().enumerate().map(assigned).collect();
                 Ok((assignments, pair.prefill, pair.decode, pair.runtime))
             }
-            // The placement's own three answers: the wait at the prefills'
-            // limit, and the spec's verdict and a decision the engine
-            // refused, which no pool explains.
-            Err(failure)
-                if matches!(
-                    failure.verdict,
-                    PlacementFailure::PrefillAtCapacity
-                        | PlacementFailure::NoPlanBound(_)
-                        | PlacementFailure::DecisionFailed(_)
-                ) =>
-            {
+        };
+        match ask(&ruled) {
+            Ok(placed) => Ok(placed),
+            // The placement's own three answers are the request's.
+            Err(failure) if placement_answers(&failure) => {
                 Err(EpdSelectionFailure::Placement(failure))
             }
             Err(_) => self.encode_selection_over(
-                snapshot,
+                Arc::clone(&snapshot),
                 model_id,
                 inputs,
                 encode_item_hashes,
                 demand,
                 prefill_capacity,
                 || stated,
-                true,
+                Some(&ask),
             ),
         }
     }
@@ -3094,21 +3470,25 @@ impl WorkerSelectionStage {
     /// items are spread over distinct encoders, a chunk of items each
     /// ([`assign_prepared_encode_workers`]).
     ///
-    /// `missed` says Grand Central was asked and placed nobody for the
-    /// request: its arm calls these lines with it. They ask the engine for
-    /// no encoder again, run as far as their pair and assign no encoder.
-    /// They name the gap as they name it for a classic request. Where they
-    /// name none they ask for the pair alone, as they ask for a classic
+    /// `again` is lent where Grand Central was asked and placed nobody for
+    /// the request: its arm calls these lines with its own ask
+    /// ([`AskedAgain`]). They run as far as their pair and assign no
+    /// encoder. They name the gap as they name it for a classic request.
+    /// Where they name none, the engine is asked the request once more with
+    /// their filter of the pair in the place of the arm's three rules, and
+    /// what it places is the answer. The placement's own answers are that
+    /// ask's too, as they are the first's ([`placement_answers`]), but for
+    /// the wait at the prefills' limit: that wait is a fact of the lists,
+    /// and the pair alone says it again. Any other failure of the ask is
+    /// dropped, and they ask for the pair alone, as they ask for a classic
     /// request's ahead of its encoders: the engine places that pair, by one
-    /// more call ([`placement::select_pair`]). The pair's own failure is
-    /// the answer. A pair that is placed is let go, which the engine hears
-    /// as a release. Where its runtime hands a prepared input on
-    /// ([`EncodeHandoff::PreparedInput`]) the engine places one item and
-    /// spreads none, and a request that carries several is refused by name
-    /// ([`EpdSelectionFailure::EncodeUnderGrandCentral`]). For any other
-    /// request the answer is no role's own: the stage judges each role.
+    /// more call ([`placement::select_pair`]). A failure of the pair is
+    /// said again by that call, under the same filter, and it is the
+    /// answer. A pair that is placed is let go, which the engine hears as a
+    /// release. The answer is then no role's own: the stage judges each
+    /// role.
     ///
-    /// Inlined by force into its two callers, where `missed` is a constant:
+    /// Inlined by force into its two callers, where `again` is a constant:
     /// a classic request's lines hold no test of it.
     #[inline(always)]
     #[expect(
@@ -3124,10 +3504,10 @@ impl WorkerSelectionStage {
         demand: EpdDemands,
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         stated: impl FnOnce() -> EncodeStated,
-        missed: bool,
+        again: Option<AskedAgain<'_>>,
     ) -> Result<PlacedEpdSelection, EpdSelectionFailure> {
         let needs_encode = !encode_item_hashes.is_empty();
-        if needs_encode && !missed {
+        if needs_encode && again.is_none() {
             if let Some(engine) = self.policy_registry.engine() {
                 // The arm puts the rules of this route in the request's
                 // filter's place itself, as the lines below put their own
@@ -3183,6 +3563,52 @@ impl WorkerSelectionStage {
                 .collect();
             encode_overload_lifted = !available_encode.is_empty();
         }
+        // References go to E only; P consumes EC and D consumes KV. Diagnose
+        // permanent constraints against membership, not transient health.
+        let compatible = |encoder: &Arc<dyn Worker>, worker: &dyn Worker| {
+            let runtime = worker.metadata().spec.runtime_type;
+            encoder.metadata().spec.runtime_type == runtime
+                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
+                    || prepared_input::compatible(encoder.as_ref(), worker))
+                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::Push)
+                    || worker.worker_type() != &WorkerType::Prefill
+                    || ec_pair(encoder.as_ref(), worker))
+        };
+        let registered_ec = |worker: &dyn Worker| {
+            !needs_encode
+                || registered_encode
+                    .iter()
+                    .any(|e| capable(e) && compatible(e, worker))
+        };
+        let decode_vision = |worker: &dyn Worker| {
+            worker.metadata().spec.runtime_type != RuntimeType::Vllm
+                || worker.worker_type() != &WorkerType::Decode
+                || vision_capable(worker)
+        };
+        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
+        let ec_pair_exists = pair_admitted_by(&pairs, demand.wire, &registered_ec);
+        // The encoders take no cache partition field; the pair takes them all.
+        // The pair must also take the encoder's output and meet the decode
+        // vision demand. A pair that lacks the fields is a fact of membership.
+        // An encoder that is down is not. So this check runs before encoder
+        // health. It waits for a pair that the EC and vision checks below pass.
+        // With no encoder registered, no pair takes an encoder's output yet.
+        // The fields are still a fact of membership, so it judges every pair.
+        let partition = demand.partition;
+        let fed = |worker: &dyn Worker| registered_encode.is_empty() || registered_ec(worker);
+        let applies = |worker: &dyn Worker| fed(worker) && partition.met_by(worker);
+        if partition.any()
+            && pair_admitted_by(&pairs, demand.wire, &fed)
+            && (!demand.decode_vision
+                || pair_admitted_by(&pairs, demand.wire, &|worker| {
+                    fed(worker) && decode_vision(worker)
+                }))
+            && !pair_admitted_by(&pairs, demand.wire, &|worker| {
+                applies(worker) && (!demand.decode_vision || decode_vision(worker))
+            })
+        {
+            return Err(EpdSelectionFailure::CachePartitionUnsupported(partition));
+        }
         if needs_encode && available_encode.is_empty() {
             // Only membership can prove a permanent configuration gap.
             return Err(if registered_encode.iter().any(capable) {
@@ -3223,30 +3649,6 @@ impl WorkerSelectionStage {
                 EpdSelectionFailure::Unavailable
             });
         }
-        // References go to E only; P consumes EC and D consumes KV. Diagnose
-        // permanent constraints against membership, not transient health.
-        let compatible = |encoder: &Arc<dyn Worker>, worker: &dyn Worker| {
-            let runtime = worker.metadata().spec.runtime_type;
-            encoder.metadata().spec.runtime_type == runtime
-                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::PreparedInput)
-                    || prepared_input::compatible(encoder.as_ref(), worker))
-                && (PdProtocol::encode_handoff(runtime) != Some(EncodeHandoff::Push)
-                    || worker.worker_type() != &WorkerType::Prefill
-                    || ec_pair(encoder.as_ref(), worker))
-        };
-        let registered_ec = |worker: &dyn Worker| {
-            !needs_encode
-                || registered_encode
-                    .iter()
-                    .any(|e| capable(e) && compatible(e, worker))
-        };
-        let decode_vision = |worker: &dyn Worker| {
-            worker.metadata().spec.runtime_type != RuntimeType::Vllm
-                || worker.worker_type() != &WorkerType::Decode
-                || vision_capable(worker)
-        };
-        let pairs = snapshot.pd_pairs(PdWire::Grpc, self.policy_registry.pd_pairing_mode());
-        let ec_pair_exists = pair_admitted_by(&pairs, demand.wire, &registered_ec);
         if !ec_pair_exists && pair_admitted_by(&pairs, demand.wire, &|_| true) {
             // A route the hint demand alone rules out is the hint's refusal:
             // an encoder that would pair takes the references but applies no
@@ -3266,11 +3668,10 @@ impl WorkerSelectionStage {
             }
             return Err(EpdSelectionFailure::EcIncompatible);
         }
-        // The pairs are walked for this answer only where a line below reads it:
-        // the refusal reads it under the decode's vision demand, the preference
-        // under a media reference with vision.
-        let vision_pair_exists = (demand.decode_vision
-            || (demand.encode.media_refs && demand.encode.vision))
+        // The pairs are walked for this answer only where the line below reads
+        // it: the refusal, under the decode's vision demand. The preference
+        // walks the pairs that apply the request's fields itself.
+        let vision_pair_exists = demand.decode_vision
             && pair_admitted_by(&pairs, demand.wire, &|worker| {
                 registered_ec(worker) && decode_vision(worker)
             });
@@ -3280,10 +3681,16 @@ impl WorkerSelectionStage {
         // Unknown reference identities may be grid-free. Prefer a vision D
         // when registered, but retain the stripped-hash path otherwise; the
         // post-encode dispatch check rejects actual grids before sending P/D.
+        // Only a pair that applies the request's fields counts.
         let prefer_vision = demand.decode_vision
-            || (demand.encode.media_refs && demand.encode.vision && vision_pair_exists);
+            || (demand.encode.media_refs
+                && demand.encode.vision
+                && pair_admitted_by(&pairs, demand.wire, &|worker| {
+                    applies(worker) && decode_vision(worker)
+                }));
         let eligible_for = |encoders: &[Arc<dyn Worker>], worker: &dyn Worker| {
             (!prefer_vision || decode_vision(worker))
+                && partition.met_by(worker)
                 && (!needs_encode || encoders.iter().any(|e| compatible(e, worker)))
         };
         let mut fallback_encode = Vec::new();
@@ -3306,14 +3713,32 @@ impl WorkerSelectionStage {
                 .cloned()
                 .collect();
         }
-        // A request that asks neither a vision decoder nor an encoder admits
-        // every worker: that is read once here, not once a worker.
-        let any_worker = !prefer_vision && !needs_encode;
+        // A request that asks no vision decoder, no encoder and no cache
+        // partition field admits every worker: that is read once here, not
+        // once a worker.
+        let any_worker = !prefer_vision && !needs_encode && !partition.any();
         let eligible = |worker: &dyn Worker| {
             any_worker
                 || eligible_for(&available_encode, worker)
                 || (!fallback_encode.is_empty() && eligible_for(&fallback_encode, worker))
         };
+        // The engine placed nobody under the arm's three rules, and these
+        // lines named no gap: it is asked once more under their own filter.
+        if let Some(ask) = again {
+            match ask(&eligible) {
+                Ok(placed) => return Ok(placed),
+                // The placement's own answers are this ask's as they are
+                // the first's, but for the wait at the prefills' limit. No
+                // pool explains the other two, and the pair alone, asked
+                // below, is no encode request and would not say them again.
+                Err(failure) if placement_answers(&failure) && !failure.is_at_capacity() => {
+                    return Err(EpdSelectionFailure::Placement(failure));
+                }
+                // Any other failure is dropped, that wait among them: the
+                // pair alone says it again, under the same filter.
+                Err(_) => {}
+            }
+        }
         let pair = placement::select_pair(
             &self.worker_registry,
             &self.policy_registry,
@@ -3330,21 +3755,13 @@ impl WorkerSelectionStage {
             // request that carries no item, and of one the engine placed
             // nobody for.
             || stated().stated,
+            None,
         )
         .map_err(EpdSelectionFailure::Placement)?;
-        if missed {
+        if again.is_some() {
             // The engine placed nobody for the items, and no policy of
-            // these lines places them: the pair is let go. The engine
-            // spreads no items over the encoders of a pair that takes a
-            // prepared input, and that pair's request of several items is
-            // refused by name.
-            let several = encode_item_hashes.len() > 1
-                && PdProtocol::encode_handoff(pair.runtime) == Some(EncodeHandoff::PreparedInput);
-            return Err(if several {
-                EpdSelectionFailure::EncodeUnderGrandCentral
-            } else {
-                EpdSelectionFailure::Unavailable
-            });
+            // these lines places them: the pair is let go.
+            return Err(EpdSelectionFailure::Unavailable);
         }
         let handoff = PdProtocol::encode_handoff(pair.runtime);
         // The encoders that pair with the chosen prefill side: its runtime,
@@ -3457,6 +3874,8 @@ struct EpdDemands {
     encode: MediaDemands,
     decode_vision: bool,
     image_fanout: bool,
+    /// The cache partition fields the request carries, for the pair.
+    partition: CachePartitionDemand,
 }
 
 /// A configured connector must explicitly support the selected E/P role.
@@ -3688,6 +4107,23 @@ fn one_key(item_hashes: &[Vec<u8>]) -> Vec<u8> {
     hash.finalize().as_bytes().to_vec()
 }
 
+/// Whether a miss of Grand Central's ask of an encode request with items is
+/// the placement's own to answer
+/// ([`placement::pair_and_encoders_by_engine`]): the wait at the prefills'
+/// limit, and the spec's verdict and a decision the engine refused, which
+/// no pool explains. The arm's first ask hands on each of the three
+/// ([`WorkerSelectionStage::encode_by_engine`]). The ask made again behind
+/// a miss hands on the two that no pool explains
+/// ([`WorkerSelectionStage::encode_selection_over`]).
+fn placement_answers(failure: &PairFailure) -> bool {
+    matches!(
+        failure.verdict,
+        PlacementFailure::PrefillAtCapacity
+            | PlacementFailure::NoPlanBound(_)
+            | PlacementFailure::DecisionFailed(_)
+    )
+}
+
 /// The first rule of the encode route that Grand Central is stated for a
 /// request with items: a decode states its runtime.
 ///
@@ -3761,7 +4197,7 @@ fn prepared_contract(worker: &dyn Worker) -> Option<String> {
 /// The words of a contract as one text: each word behind its length, so no
 /// word runs into the next and two lists of words are one text only where
 /// they are word for word the same.
-fn contract_text(words: [&String; 4]) -> String {
+fn contract_text(words: [&str; 4]) -> String {
     use std::fmt::Write as _;
 
     let mut text = String::new();
@@ -3925,33 +4361,51 @@ impl SelectionBench {
     /// One regular placement of a request carrying `tokens`, as the stage
     /// runs a first attempt's.
     pub fn place(&self, tokens: Option<&[u32]>) -> Option<Arc<dyn Worker>> {
+        // The selection is laid into this entry, as into the stage's turn,
+        // which hands it values it read from a request. What the selection
+        // tests of a request goes through `black_box` here: read by the
+        // compiler, it would fold away tests a request runs.
+        let (media, admits, wire) = std::hint::black_box((MediaDemands::NONE, None, None));
         self.stage
             .select_regular(
                 &self.model,
                 self.context,
-                MediaDemands::NONE,
-                None,
+                media,
+                admits,
                 None,
                 tokens,
                 None,
                 None,
                 None,
                 None,
-                None,
+                wire,
                 &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(self.stage.policy_registry.engine()),
+                None,
             )
             .ok()
             .map(Placed::into_worker)
     }
 
     /// One pair placement of a request carrying `tokens`, as the stage runs
-    /// a first attempt's: the prefill and the decode paired with it.
+    /// a first attempt's: the prefill and the decode paired with it. The
+    /// turn's own read stands ahead of the selection, as the pair's
+    /// admission makes it (`WorkerSelectionStage::pair_decider`): who
+    /// decides, under an engine alone. A gateway a bench builds stands
+    /// under no controller, so nobody is asked.
     pub fn place_pair(&self, tokens: Option<&[u32]>) -> Option<(Arc<dyn Worker>, Arc<dyn Worker>)> {
         let inputs = PlacementInputs {
             tokens,
             ..Default::default()
         };
         let demand = PairDemands::default().with_context(self.context);
+        // The wire goes through `black_box`: read by the compiler, it would
+        // fold away the test a request's admission runs.
+        let decider = self.stage.pair_decider(std::hint::black_box(None));
+        if let Some(placement::Decider::Controller(_)) = decider {
+            return None;
+        }
         self.stage
             .select_pd_pair(&self.model, inputs, None, None, demand)
             .ok()
@@ -3971,6 +4425,7 @@ impl SelectionBench {
             },
             decode_vision: false,
             image_fanout: true,
+            partition: CachePartitionDemand::default(),
         };
         self.stage
             .select_encode_prefill_decode_workers(
@@ -3986,9 +4441,18 @@ impl SelectionBench {
 }
 
 #[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/callers.rs"]
+mod callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
+mod pair_callers;
+
+#[cfg(test)]
 mod tests {
     mod hints;
     mod lora;
+    mod partition;
     mod rank;
 
     use std::{
@@ -4044,7 +4508,7 @@ mod tests {
             .and_then(|value| value.to_str().ok())
     }
 
-    fn register_pd_workers(
+    pub(super) fn register_pd_workers(
         registry: &WorkerRegistry,
         model_id: &str,
         n: usize,
@@ -4719,6 +5183,9 @@ mod tests {
             Err(PdSelectionFailure::NoVisionCapablePrefill) => {
                 panic!("a request no island holds is a 400 at selection, not a vision refusal")
             }
+            Err(PdSelectionFailure::CachePartitionUnsupported(_)) => {
+                panic!("a request with no cache partition field is not refused for one")
+            }
         }
 
         let (prefill, decode, _) = stage
@@ -5047,8 +5514,1022 @@ mod tests {
                 None,
                 None,
                 &[],
+                placement::Stated::nothing,
+                placement::OwnPlacer(stage.policy_registry.engine()),
+                None,
             )
             .expect("a worker")
+    }
+
+    /// The regular stage of a gateway under a controller, on the two targets
+    /// that build a controller's client. Each case runs the stage's own
+    /// entry, so the read of who decides a request is the stage's.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod under_controller {
+        use std::sync::mpsc;
+
+        use smg_grand_central::{
+            document::PolicySpec,
+            engine::{Role, WireModes},
+            service::controller::{Controller, Scope, State},
+            store::{HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+            worker_host::{Members, Objects},
+        };
+        use tokio::sync::oneshot;
+
+        use super::*;
+        use crate::{
+            app_context::{
+                worker_follower_tests::{
+                    binding_the_tenant_alone, controller_config, gateway_following, link,
+                    tell_over, until, MODEL, PUSHED,
+                },
+                AppContext,
+            },
+            middleware::TenantRequestMeta,
+            tenant::TenantKey,
+        };
+
+        /// [`controller_holding`] the second of the follower's pushed specs.
+        async fn controller_with_a_spec() -> (Controller, tempfile::NamedTempFile) {
+            controller_holding(PUSHED[1]).await
+        }
+
+        /// A controller for these cases: bound, taking identities as told,
+        /// and holding `spec`. The file it read the spec from is answered
+        /// with it.
+        async fn controller_holding(spec: &str) -> (Controller, tempfile::NamedTempFile) {
+            let file = tempfile::NamedTempFile::new().expect("a spec file");
+            std::fs::write(file.path(), spec).expect("the spec is written");
+            let mut controller = Controller::bind(controller_config())
+                .await
+                .expect("the controller binds");
+            controller
+                .identity_as_told("gateway")
+                .expect("a listener of the configuration");
+            controller
+                .spec_file(file.path())
+                .await
+                .expect("the controller takes the file's spec");
+            (controller, file)
+        }
+
+        /// The regular stage over the registries of `app`.
+        fn stage_of(app: &AppContext) -> WorkerSelectionStage {
+            WorkerSelectionStage::new(
+                Arc::clone(&app.worker_registry),
+                Arc::clone(&app.policy_registry),
+                WorkerSelectionMode::Regular,
+                None,
+            )
+        }
+
+        /// The context of the generate request `body` states for [`MODEL`],
+        /// over the registry of `app`, tokenized: what the stage's turn
+        /// reads of a request.
+        fn ctx_of(app: &AppContext, body: serde_json::Value) -> RequestContext {
+            let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), None, body);
+            ctx.input.model_id = MODEL.to_string();
+            ctx
+        }
+
+        /// A generate request's context, pinned to no wire.
+        fn generate_ctx(app: &AppContext) -> RequestContext {
+            ctx_of(app, serde_json::json!({"model": MODEL, "text": "Hello"}))
+        }
+
+        /// Tells the controller a gRPC worker at `url` that serves
+        /// [`MODEL`] and states `engine_kind`, made ready there as a
+        /// registration makes one. The follower's own fixture states no
+        /// engine kind. Neither states a wire number, as a registrant that
+        /// is no gateway states none.
+        fn tell_engine(
+            holder: &Objects<Members>,
+            store: &Arc<MemoryStore>,
+            url: &str,
+            engine_kind: &str,
+        ) {
+            let stated = WorkerFacts {
+                key: url.to_owned(),
+                engine: url.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                models: vec![MODEL.to_owned()],
+                dp_size: 1,
+                wire_modes: WireModes::GRPC,
+                engine_kind: engine_kind.to_owned(),
+                health: HealthPolicy {
+                    probes: false,
+                    ..HealthPolicy::default()
+                },
+                ..WorkerFacts::default()
+            };
+            let id = holder
+                .upsert(store, stated, Registrant::Control)
+                .expect("the controller's store takes the row")
+                .id();
+            let revision = holder.read_row(id).expect("the row stands").revision;
+            holder.connect_row(store, id, revision);
+        }
+
+        /// The single worker a turn of the stage selected.
+        fn selected(workers: Option<WorkerSelection>) -> Placed {
+            match workers {
+                Some(WorkerSelection::Single { worker }) => worker,
+                _ => panic!("a single worker"),
+            }
+        }
+
+        /// Whether a turn of the stage counted a selection under the policy
+        /// value `controller`, in the series `counted` renders. A
+        /// controller's placement is counted there, and one the gateway's
+        /// own engine decides under the name of its own policy. Whether a
+        /// placement tells its end says nothing of who placed it: a request
+        /// the gateway's engine decides behind an ask tells the controller
+        /// its end too.
+        fn counted_for_the_controller(
+            counted: &metrics_exporter_prometheus::PrometheusHandle,
+        ) -> bool {
+            let counted = counted.render();
+            let mut selections = counted
+                .lines()
+                .filter(|line| line.starts_with("smg_worker_selection_total{"));
+            selections.any(|line| line.contains("policy=\"controller\""))
+        }
+
+        /// A gateway under a controller asks it for a gRPC single request's
+        /// worker, in the stage's own turn. The controller's decision
+        /// places the request on the gateway's own object of the worker,
+        /// and the stage counts that selection under the policy value
+        /// `controller`. Once the controller is gone the link is cut:
+        /// nothing is asked, and the gateway's own engine decides the next
+        /// request over the list it followed. The case's turns run on one
+        /// thread under a recorder of its own, so the count it reads is the
+        /// case's alone.
+        #[test]
+        fn a_gateway_under_a_controller_asks_it_for_a_grpc_single_requests_worker() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(asked_then_left_alone(&counted));
+            });
+        }
+
+        /// The turns of the case above, under its recorder.
+        async fn asked_then_left_alone(counted: &metrics_exporter_prometheus::PrometheusHandle) {
+            const URL: &str = "grpc://127.0.0.1:8391";
+            let (controller, _spec) = controller_with_a_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+
+                // The controller decides, and its answer names the followed
+                // worker. An answer that comes behind the wait leaves its
+                // request to the gateway's own engine, which is no fault:
+                // the case asks again, so no assertion needs an answer
+                // inside the wait. The first turn the series counts for
+                // the controller is the one its answer placed.
+                let asked = async {
+                    loop {
+                        let mut ctx = generate_ctx(&app);
+                        stage
+                            .execute(&mut ctx)
+                            .await
+                            .expect("a worker for the model");
+                        let placed = selected(ctx.state.workers.take());
+                        assert_eq!(placed.url(), URL);
+                        if counted_for_the_controller(counted) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), asked)
+                    .await
+                    .expect("a placement of the controller's");
+
+                // The controller stops: the session ends, and the gateway
+                // decides by itself over the list it followed.
+                stop.send(()).expect("the controller still serves");
+                until("the session's end", || !link(&app).stands()).await;
+                let mut ctx = generate_ctx(&app);
+                stage
+                    .execute(&mut ctx)
+                    .await
+                    .expect("a worker for the model");
+                let placed = selected(ctx.state.workers.take());
+                assert_eq!(placed.url(), URL);
+                assert!(!placed.tells_end());
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The stage's ask states the request's caller, as its selection
+        /// behind the wait does. The controller's spec binds the tenant
+        /// `auth:acme` alone. So the controller's own answer places that
+        /// tenant's request: a frame that stated no caller is bound to
+        /// nothing there, and the stage would answer by that. Another
+        /// tenant's request is bound to nothing, whoever decides. The
+        /// case's turns run on one thread under a recorder of its own, as
+        /// the first case's do.
+        #[test]
+        fn a_grpc_single_request_asked_of_a_controller_states_its_caller() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(asked_as_its_caller(&counted));
+            });
+        }
+
+        /// The turns of the case above, under its recorder.
+        async fn asked_as_its_caller(counted: &metrics_exporter_prometheus::PrometheusHandle) {
+            const URL: &str = "grpc://127.0.0.1:8396";
+            let spec = binding_the_tenant_alone("auth:acme");
+            let (controller, _spec) = controller_holding(&spec).await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+                let caller = |tenant: &str| TenantRequestMeta::new(TenantKey::new(tenant));
+                let ctx_of = |tenant: &str| {
+                    let mut ctx = generate_ctx(&app);
+                    ctx.input.tenant_request_meta = Some(caller(tenant));
+                    ctx
+                };
+                // The gateway's own engine takes the controller's spec, and
+                // its requests state a tenant from then on.
+                let acme = caller("auth:acme");
+                until("the spec that binds the tenant", || {
+                    let callers = app.policy_registry.callers();
+                    let stated = callers.states(placement::Stated::nothing(), None, Some(&acme));
+                    stated.tenant != 0
+                })
+                .await;
+
+                // The tenant's request is placed, whoever decides. The first
+                // turn the series counts for the controller is one its own
+                // answer placed, by the tenant the ask's frame stated.
+                let asked = async {
+                    loop {
+                        let mut ctx = ctx_of("auth:acme");
+                        stage
+                            .execute(&mut ctx)
+                            .await
+                            .expect("a worker for the tenant's request");
+                        assert_eq!(selected(ctx.state.workers.take()).url(), URL);
+                        if counted_for_the_controller(counted) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), asked)
+                    .await
+                    .expect("a placement of the controller's");
+
+                let mut ctx = ctx_of("auth:other");
+                let unbound = stage
+                    .execute(&mut ctx)
+                    .await
+                    .expect_err("no binding takes another tenant's request");
+                assert_eq!(unbound.status(), StatusCode::NOT_IMPLEMENTED);
+                assert!(ctx.state.workers.is_none());
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A retry of a gRPC single request is the gateway's own to place
+        /// under a controller too. A retry is pinned to its retained plan's
+        /// wire, and this controller's row states no wire number, as a row
+        /// no gateway registered states none: asked, the controller refuses
+        /// the pinned request, and the retry answers 503. So the
+        /// re-selection asks nobody: each retry lands on the followed
+        /// worker by the gateway's own engine, whose placement tells no end
+        /// under this spec.
+        #[tokio::test]
+        async fn a_grpc_retry_pinned_to_its_wire_is_the_gateways_own_under_a_controller() {
+            const URL: &str = "grpc://127.0.0.1:8393";
+            let (controller, _spec) = controller_with_a_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+                // The retained plan's wire is the followed worker's own.
+                let pool = app
+                    .worker_registry
+                    .get_routing_pool(MODEL, RoutingPool::GrpcPipelineRegular);
+                let followed = pool.iter().next().expect("the followed worker");
+                let wire = grpc_wire(followed.metadata().spec.runtime_type);
+
+                // Twenty retries: were one asked, the controller's refusal
+                // would be its answer wherever it came inside the wait.
+                for _ in 0..20 {
+                    let mut ctx = dispatch_ctx(MODEL, wire);
+                    stage
+                        .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                        .await
+                        .expect("a worker for the retry");
+                    let placed = selected(ctx.workers.take());
+                    assert_eq!(placed.url(), URL);
+                    assert!(!placed.tells_end());
+                }
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A first attempt its route pins to a wire is the gateway's own to
+        /// place under a controller too. A request that names an adapter is
+        /// pinned to the one runtime and transport that takes adapters, and
+        /// this controller's row states no wire number: asked, the
+        /// controller refuses the pinned request. So the stage's turn asks
+        /// nobody for it: each request lands on the followed worker, which
+        /// is on that wire, by the gateway's own engine.
+        #[tokio::test]
+        async fn a_grpc_first_attempt_pinned_to_a_wire_is_the_gateways_own_under_a_controller() {
+            const URL: &str = "grpc://127.0.0.1:8394";
+            let (controller, _spec) = controller_with_a_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_engine(&holder, &store, URL, "sglang");
+                let app = gateway_following(address, URL).await;
+                let stage = stage_of(&app);
+
+                for _ in 0..20 {
+                    let body = serde_json::json!({
+                        "model": MODEL,
+                        "text": "Hello",
+                        "lora_path": "an-adapter",
+                    });
+                    let mut ctx = ctx_of(&app, body);
+                    stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect("a worker for the pinned request");
+                    let placed = selected(ctx.state.workers.take());
+                    assert_eq!(placed.url(), URL);
+                    assert!(!placed.tells_end());
+                }
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A controller's shed is a gRPC single request's answer too. The
+        /// controller holds a spec and no worker of the model, and the
+        /// gateway holds a ready gRPC worker its controller was never told.
+        /// The stage answers a request the controller sheds inside the wait
+        /// 503, as it answers a shed of its own engine's: the gateway's own
+        /// engine, which would place that worker, is not asked. A request
+        /// whose answer came behind the wait is decided here and takes that
+        /// worker, so the case asks until one is shed, a thousand requests
+        /// at most. A stage that asked nobody would decide each request in
+        /// no time, and a loop with no end would never hand the turn back
+        /// to the clock that bounds it.
+        #[tokio::test]
+        async fn a_controllers_shed_is_a_grpc_single_requests_answer() {
+            const OWN: &str = "grpc://127.0.0.1:8392";
+            let (controller, _spec) = controller_with_a_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let config = crate::config::RouterConfig {
+                    grand_central: true,
+                    grand_central_address: Some(address.to_string()),
+                    ..crate::config::RouterConfig::default()
+                };
+                let app = AppContext::from_config(config, 60, None, None)
+                    .await
+                    .expect("the gateway starts");
+                until("the session with the controller", || link(&app).stands()).await;
+                let own = regular_worker(OWN, MODEL, UNLABELED);
+                own.set_status(openai_protocol::worker::WorkerStatus::Ready);
+                app.worker_registry
+                    .register(own)
+                    .expect("the gateway's registry takes the worker");
+                let stage = stage_of(&app);
+
+                let shed = async {
+                    for _ in 0..1_000 {
+                        let mut ctx = generate_ctx(&app);
+                        match stage.execute(&mut ctx).await {
+                            Err(refusal) => {
+                                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+                                return;
+                            }
+                            // An answer behind the wait: decided here.
+                            Ok(()) => {
+                                assert_eq!(selected(ctx.state.workers.take()).url(), OWN);
+                            }
+                        }
+                    }
+                    panic!("the controller shed none of a thousand requests");
+                };
+                tokio::time::timeout(Duration::from_secs(10), shed)
+                    .await
+                    .expect("a shed of the controller's");
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The wait for a controller's answer counts against the queue
+        /// bound. The controller here hangs, so a request waits the whole
+        /// wait, and the bound ends half-way through it: the request
+        /// reaches the stage inside the bound and leaves the wait past it.
+        /// The stage refuses it as one held past the bound, 503 under the
+        /// bound's own code, and selects no worker. With no check behind
+        /// the wait the gateway's own engine would place it on the
+        /// followed worker.
+        ///
+        /// The controller is served on a thread of its own, which the case
+        /// holds still while it asks. A turn refused in less than the wait
+        /// was refused at the stage's entry, its thread kept from the
+        /// entry for longer than the bound: the case asks again.
+        #[tokio::test]
+        async fn a_request_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
+            const URL: &str = "grpc://127.0.0.1:8395";
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the controller's runtime");
+            let its_thread = runtime.handle().clone();
+            let (bound, told) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let serving = std::thread::spawn(move || {
+                runtime.block_on(async {
+                    let (controller, _spec) = controller_with_a_spec().await;
+                    let address = controller
+                        .addresses()
+                        .of(Scope::Gateway)
+                        .expect("the gateway scope is mounted");
+                    let parts = (
+                        address,
+                        controller.readiness(),
+                        controller.store(),
+                        controller.workers(),
+                    );
+                    assert!(
+                        bound.send(parts).is_ok(),
+                        "the case waits for the controller"
+                    );
+                    let served = controller.serve(async {
+                        let _ = stopped.await;
+                    });
+                    served.await.expect("the controller stops clean");
+                });
+            });
+            let (address, mut readiness, store, holder) =
+                told.await.expect("the controller is bound");
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            tell_over(&store, &holder, URL, Role::Single, MODEL, WireModes::GRPC);
+            let app = gateway_following(address, URL).await;
+            let stage = stage_of(&app).with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+
+            // The controller's one thread is held still: its session
+            // stands, and it answers nothing until the case lets it go.
+            let (held, holding) = oneshot::channel::<()>();
+            let (let_go, gone) = mpsc::channel::<()>();
+            drop(its_thread.spawn(async move {
+                assert!(held.send(()).is_ok(), "the case waits for the hold");
+                let _ = gone.recv();
+            }));
+            holding.await.expect("the controller's thread is held");
+            assert!(link(&app).stands());
+
+            let held_past = async {
+                loop {
+                    let accepted = Some(AcceptedAt::clock_now());
+                    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+                    let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
+                    ctx.input.model_id = MODEL.to_string();
+                    let began = Instant::now();
+                    let refused = stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect_err("a request held past the queue bound is refused");
+                    assert!(ctx.state.workers.is_none());
+                    if began.elapsed() >= placement::CONTROLLER_WAIT {
+                        break refused;
+                    }
+                }
+            };
+            let refused = tokio::time::timeout(Duration::from_secs(10), held_past)
+                .await
+                .expect("a request the stage's entry lets in");
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refused),
+                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
+            );
+
+            let_go.send(()).expect("the controller's thread waits");
+            stop.send(()).expect("the controller still serves");
+            // Joined off this thread: the gateway's side of the session's
+            // end runs here.
+            let joined = tokio::task::spawn_blocking(move || serving.join());
+            let ended = joined.await.expect("the join is waited for");
+            ended.expect("the controller's thread ends");
+        }
+
+        /// A controller for a pair's cases: bound, taking identities as
+        /// told, and holding the stock pair spec of two round robins. The
+        /// file it read the spec from is answered with it.
+        async fn controller_with_a_pair_spec() -> (Controller, tempfile::NamedTempFile) {
+            let spec = PolicySpec::pair_presets("round_robin", "round_robin");
+            // The file's reader takes JSON as it takes YAML.
+            let written = serde_json::to_vec(&spec.expect("the pair presets"));
+            let file = tempfile::NamedTempFile::new().expect("a spec file");
+            std::fs::write(file.path(), written.expect("the spec's text"))
+                .expect("the spec is written");
+            let mut controller = Controller::bind(controller_config())
+                .await
+                .expect("the controller binds");
+            controller
+                .identity_as_told("gateway")
+                .expect("a listener of the configuration");
+            controller
+                .spec_file(file.path())
+                .await
+                .expect("the controller takes the file's spec");
+            (controller, file)
+        }
+
+        /// Tells the controller the two gRPC workers of `pair` for
+        /// [`MODEL`]: its prefill, then its decode.
+        fn tell_pair(store: &MemoryStore, holder: &Objects<Members>, pair: [&str; 2]) {
+            tell_over(
+                store,
+                holder,
+                pair[0],
+                Role::Prefill,
+                MODEL,
+                WireModes::GRPC,
+            );
+            tell_over(store, holder, pair[1], Role::Decode, MODEL, WireModes::GRPC);
+        }
+
+        /// The pair stage over the registries of `app`, with no prefill
+        /// admission.
+        fn pair_stage_of(app: &AppContext) -> WorkerSelectionStage {
+            WorkerSelectionStage::new(
+                Arc::clone(&app.worker_registry),
+                Arc::clone(&app.policy_registry),
+                WorkerSelectionMode::PrefillDecode,
+                None,
+            )
+        }
+
+        /// A gateway under the controller at `address`, started and
+        /// following the two workers of the pair the controller was told,
+        /// with its session standing.
+        async fn gateway_following_a_pair(
+            address: std::net::SocketAddr,
+            pair: [&str; 2],
+        ) -> Arc<AppContext> {
+            let config = crate::config::RouterConfig {
+                grand_central: true,
+                grand_central_address: Some(address.to_string()),
+                ..crate::config::RouterConfig::default()
+            };
+            let app = AppContext::from_config(config, 60, None, None)
+                .await
+                .expect("the gateway starts");
+            let app = Arc::new(app);
+            let followed = || {
+                let workers = app.worker_registry.get_all();
+                let stands = |url: &&str| workers.iter().any(|w| w.url() == *url && w.is_healthy());
+                workers.len() == 2 && pair.iter().all(stands)
+            };
+            until("the pair the controller told", followed).await;
+            until("the session with the controller", || link(&app).stands()).await;
+            app
+        }
+
+        /// The two workers a turn of the pair stage selected: the prefill's
+        /// URL, and the decode as its placement answered it.
+        fn selected_pair(workers: Option<WorkerSelection>) -> (String, Placed) {
+            match workers {
+                Some(WorkerSelection::Disaggregated {
+                    prefill, decode, ..
+                }) => (prefill.url().to_owned(), decode),
+                _ => panic!("a pair of workers"),
+            }
+        }
+
+        /// A gateway under a controller asks it for both workers of a gRPC
+        /// pair, ahead of the stage's prefill admission. The controller's
+        /// decision places the pair on the gateway's own objects of the two
+        /// workers, and the stage counts that selection under the policy
+        /// value `controller`. Once the controller is gone the link is cut:
+        /// nothing is asked, and the gateway's own engine decides the next
+        /// pair over the list it followed. The case's turns run on one
+        /// thread under a recorder of its own, as the single request's do.
+        #[test]
+        fn a_gateway_under_a_controller_asks_it_for_a_grpc_pairs_workers() {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let counted = recorder.handle();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime of one thread");
+            metrics::with_local_recorder(&recorder, || {
+                runtime.block_on(a_pair_asked_then_left_alone(&counted));
+            });
+        }
+
+        /// The turns of the case above, under its recorder.
+        async fn a_pair_asked_then_left_alone(
+            counted: &metrics_exporter_prometheus::PrometheusHandle,
+        ) {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8401", "grpc://127.0.0.1:8402"];
+            let (controller, _spec) = controller_with_a_pair_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_pair(&store, &holder, PAIR);
+                let app = gateway_following_a_pair(address, PAIR).await;
+                let stage = pair_stage_of(&app);
+                // One turn of the stage: the pair it selected, which is the
+                // followed pair whoever decides, and its decode's answer.
+                let turn = || async {
+                    let mut ctx = generate_ctx(&app);
+                    stage.execute(&mut ctx).await.expect("a pair for the model");
+                    let (prefill, decode) = selected_pair(ctx.state.workers.take());
+                    assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                    decode
+                };
+
+                // The controller decides once its own lists hold the pair.
+                // An answer behind the wait leaves its pair to the
+                // gateway's own engine, which is no fault: the case asks
+                // again. The first turn the series counts for the
+                // controller is one its answer placed.
+                let asked = async {
+                    loop {
+                        drop(turn().await);
+                        if counted_for_the_controller(counted) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), asked)
+                    .await
+                    .expect("a placement of the controller's");
+
+                // The controller stops: the session ends, and the gateway
+                // decides the pair by itself over the list it followed.
+                stop.send(()).expect("the controller still serves");
+                until("the session's end", || !link(&app).stands()).await;
+                assert!(!turn().await.tells_end());
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A retry of a gRPC pair is the gateway's own to place under a
+        /// controller too, by the rule a single request's retry goes by: a
+        /// retry is pinned to its retained plan's wire, and a request
+        /// pinned to a wire is asked of nobody. So the re-selection asks
+        /// nobody: each retry lands on the followed pair by the gateway's
+        /// own engine, whose decode tells no end under this spec. A pair
+        /// the controller placed would tell it its end.
+        #[tokio::test]
+        async fn a_grpc_pairs_retry_pinned_to_its_wire_is_the_gateways_own_under_a_controller() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8403", "grpc://127.0.0.1:8404"];
+            let (controller, _spec) = controller_with_a_pair_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (store, holder) = (controller.store(), controller.workers());
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                tell_pair(&store, &holder, PAIR);
+                let app = gateway_following_a_pair(address, PAIR).await;
+                let stage = pair_stage_of(&app);
+                // The retained plan's wire is the followed prefill's own.
+                let pool = app
+                    .worker_registry
+                    .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
+                let followed = pool.iter().next().expect("the followed prefill");
+                let wire = grpc_wire(followed.metadata().spec.runtime_type);
+
+                // Twenty retries: were one asked, the controller's answer
+                // would place it wherever it came inside the wait.
+                for _ in 0..20 {
+                    let mut ctx = dispatch_ctx(MODEL, wire);
+                    stage
+                        .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                        .await
+                        .expect("a pair for the retry");
+                    let (prefill, decode) = selected_pair(ctx.workers.take());
+                    assert_eq!([prefill.as_str(), decode.url()], PAIR);
+                    assert!(!decode.tells_end());
+                }
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// A controller's shed is a gRPC pair's answer too. The controller
+        /// holds the pair spec and no worker of the model, and the gateway
+        /// holds a ready gRPC prefill and decode its controller was never
+        /// told. The stage answers a pair the controller sheds inside the
+        /// wait 503, as it answers a shed of its own engine's: the
+        /// gateway's own engine, which would place those two, is not
+        /// asked, and the prefill admission keeps no claim. A pair whose
+        /// answer came behind the wait is decided here and takes those
+        /// two, so the case asks until one is shed, a thousand pairs at
+        /// most.
+        #[tokio::test]
+        async fn a_controllers_shed_is_a_grpc_pairs_answer() {
+            let (controller, _spec) = controller_with_a_pair_spec().await;
+            let address = controller
+                .addresses()
+                .of(Scope::Gateway)
+                .expect("the gateway scope is mounted");
+            let mut readiness = controller.readiness();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let served = controller.serve(async {
+                let _ = stopped.await;
+            });
+
+            let gateway = async {
+                assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+                let config = crate::config::RouterConfig {
+                    grand_central: true,
+                    grand_central_address: Some(address.to_string()),
+                    ..crate::config::RouterConfig::default()
+                };
+                let app = AppContext::from_config(config, 60, None, None)
+                    .await
+                    .expect("the gateway starts");
+                until("the session with the controller", || link(&app).stands()).await;
+                let (prefills, decodes) = register_pd_workers(&app.worker_registry, MODEL, 1);
+                let own = [prefills[0].as_str(), decodes[0].as_str()];
+                let pool = app
+                    .worker_registry
+                    .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
+                let prefill = pool.iter().next().expect("the gateway's own prefill");
+                // One claim a prefill and no queue: a claim a shed pair
+                // kept would refuse the pair behind it.
+                let stage = pd_stage(
+                    Arc::clone(&app.worker_registry),
+                    Arc::clone(&app.policy_registry),
+                    Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
+                );
+
+                let shed = async {
+                    for _ in 0..1_000 {
+                        let mut ctx = generate_ctx(&app);
+                        match stage.execute(&mut ctx).await {
+                            Err(refusal) => {
+                                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+                                assert_eq!(
+                                    error::extract_error_code_from_response(&refusal),
+                                    placement::NO_AVAILABLE_WORKERS_CODE
+                                );
+                                assert!(ctx.state.workers.is_none());
+                                assert!(ctx.state.pd_prefill_guard.is_none());
+                                assert_eq!(prefill.load(), 0);
+                                return;
+                            }
+                            // An answer behind the wait: decided here.
+                            Ok(()) => {
+                                let (placed, decode) = selected_pair(ctx.state.workers.take());
+                                assert_eq!([placed.as_str(), decode.url()], own);
+                            }
+                        }
+                    }
+                    panic!("the controller shed none of a thousand pairs");
+                };
+                tokio::time::timeout(Duration::from_secs(10), shed)
+                    .await
+                    .expect("a shed of the controller's");
+
+                stop.send(()).expect("the controller still serves");
+            };
+            let (served, ()) = tokio::join!(served, gateway);
+            served.expect("the controller stops clean");
+        }
+
+        /// The wait for a controller's answer to a pair counts against the
+        /// queue bound, inside the budget the pair's admission is held to.
+        /// The controller here hangs, so a pair would wait the whole wait,
+        /// and the bound ends half-way through it: the pair reaches the
+        /// stage inside the bound, and the bound ends on it while it
+        /// waits. The stage refuses it as one held past the bound, 503
+        /// under the bound's own code, with no worker selected and no
+        /// claim on the prefill admission. With the wait outside that
+        /// budget the gateway's own engine would place the pair behind the
+        /// wait.
+        ///
+        /// The controller is served on a thread of its own, which the case
+        /// holds still while it asks. A turn refused in less than a quarter
+        /// of the wait was refused at the stage's entry, or with little of
+        /// its bound left: the case asks again. Once the controller is let
+        /// go the next pair is admitted: with one claim a prefill and no
+        /// queue, a claim a refused pair kept would refuse it.
+        #[tokio::test]
+        async fn a_pair_the_controllers_wait_carries_past_the_queue_bound_is_refused() {
+            const PAIR: [&str; 2] = ["grpc://127.0.0.1:8405", "grpc://127.0.0.1:8406"];
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the controller's runtime");
+            let its_thread = runtime.handle().clone();
+            let (bound, told) = oneshot::channel();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let serving = std::thread::spawn(move || {
+                runtime.block_on(async {
+                    let (controller, _spec) = controller_with_a_pair_spec().await;
+                    let address = controller
+                        .addresses()
+                        .of(Scope::Gateway)
+                        .expect("the gateway scope is mounted");
+                    let parts = (
+                        address,
+                        controller.readiness(),
+                        controller.store(),
+                        controller.workers(),
+                    );
+                    assert!(
+                        bound.send(parts).is_ok(),
+                        "the case waits for the controller"
+                    );
+                    let served = controller.serve(async {
+                        let _ = stopped.await;
+                    });
+                    served.await.expect("the controller stops clean");
+                });
+            });
+            let (address, mut readiness, store, holder) =
+                told.await.expect("the controller is bound");
+            assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+            tell_pair(&store, &holder, PAIR);
+            let app = gateway_following_a_pair(address, PAIR).await;
+            let stage = pd_stage(
+                Arc::clone(&app.worker_registry),
+                Arc::clone(&app.policy_registry),
+                Arc::new(PrefillAdmission::new(1, 0, Duration::from_secs(1))),
+            )
+            .with_queue_timeout(placement::CONTROLLER_WAIT / 2);
+            let pool = app
+                .worker_registry
+                .get_routing_pool(MODEL, RoutingPool::GrpcPrefill);
+            let prefill = pool.iter().next().expect("the followed prefill");
+
+            // The controller's one thread is held still: its session
+            // stands, and it answers nothing until the case lets it go.
+            let (held, holding) = oneshot::channel::<()>();
+            let (let_go, gone) = mpsc::channel::<()>();
+            drop(its_thread.spawn(async move {
+                assert!(held.send(()).is_ok(), "the case waits for the hold");
+                let _ = gone.recv();
+            }));
+            holding.await.expect("the controller's thread is held");
+            assert!(link(&app).stands());
+
+            let held_past = async {
+                loop {
+                    let body = serde_json::json!({"model": MODEL, "text": "Hello"});
+                    let accepted = Some(AcceptedAt::clock_now());
+                    let mut ctx = prepared_ctx_of(Arc::clone(&app.worker_registry), accepted, body);
+                    ctx.input.model_id = MODEL.to_string();
+                    let began = Instant::now();
+                    let refused = stage
+                        .execute(&mut ctx)
+                        .await
+                        .expect_err("a pair held past the queue bound is refused");
+                    assert!(ctx.state.workers.is_none());
+                    assert!(ctx.state.pd_prefill_guard.is_none());
+                    assert_eq!(prefill.load(), 0);
+                    if began.elapsed() >= placement::CONTROLLER_WAIT / 4 {
+                        break refused;
+                    }
+                }
+            };
+            let refused = tokio::time::timeout(Duration::from_secs(10), held_past)
+                .await
+                .expect("a pair the stage's entry lets in");
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refused),
+                SELECTION_QUEUE_TIMEOUT_ERROR_CODE
+            );
+
+            // The controller answers again, or the gateway's own engine
+            // decides behind its wait: either admits the next pair.
+            let_go.send(()).expect("the controller's thread waits");
+            let mut ctx = generate_ctx(&app);
+            stage
+                .execute(&mut ctx)
+                .await
+                .expect("a pair behind the refused ones");
+            let (admitted, decode) = selected_pair(ctx.state.workers.take());
+            assert_eq!([admitted.as_str(), decode.url()], PAIR);
+
+            stop.send(()).expect("the controller still serves");
+            // Joined off this thread: the gateway's side of the session's
+            // end runs here.
+            let joined = tokio::task::spawn_blocking(move || serving.join());
+            let ended = joined.await.expect("the join is waited for");
+            ended.expect("the controller's thread ends");
+        }
     }
 
     /// Where the gateway started Grand Central, the regular stage's pick
@@ -5214,6 +6695,9 @@ mod tests {
                     None,
                     None,
                     &[],
+                    placement::Stated::nothing,
+                    placement::OwnPlacer(stage.policy_registry.engine()),
+                    None,
                 )
                 .expect("a worker")
         };
@@ -5476,7 +6960,7 @@ mod tests {
     }
 
     /// The retained plan of a retry: one tokenized request carrying `ids`.
-    fn retained_plan(ids: &[u32]) -> ExecutionPlan {
+    pub(super) fn retained_plan(ids: &[u32]) -> ExecutionPlan {
         ExecutionPlan::Single(ProtoRequest::Generate(ProtoGenerateRequest::Vllm(
             Box::new(vllm::GenerateRequest {
                 request_id: "retained".to_string(),
@@ -5517,6 +7001,7 @@ mod tests {
             streaming: false,
             created: 0,
             headers: None,
+            caller: None,
             rate_limit_cell: None,
             routing: RoutingSnapshot {
                 context_requirements: ContextRequirements::default(),
@@ -5526,6 +7011,7 @@ mod tests {
                 needs_vision: false,
                 decode_needs_vision: false,
                 language_model_reads_grids: true,
+                cache_partition: CachePartitionDemand::default(),
             },
             wire,
             constraint_decided_on: None,
@@ -6499,6 +7985,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: items,
+            partition: CachePartitionDemand::default(),
         };
         // Each policy in each mode, and round robin again under the sticky
         // routing-key override: the settings keep the plan of three sides
@@ -6627,6 +8114,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: true,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -6717,6 +8205,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: items,
+            partition: CachePartitionDemand::default(),
         };
         let item = [vec![1]];
 
@@ -6836,6 +8325,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: true,
+            partition: CachePartitionDemand::default(),
         };
         let refusal = stage
             .admit_encode_prefill_decode_workers(
@@ -6879,19 +8369,11 @@ mod tests {
         assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
     }
 
-    /// A decision the engine refuses for a request's encoders is the 500 a
-    /// pair's is, on a fleet whose every worker is open: no retry hint, and
-    /// the retry layer does not replay it. Under a policy spec whose encode
-    /// side ranks its encoders by a scorer that panics, the engine refuses
-    /// the decision of a request with media, and places the pair of a
-    /// request with none. So the stage's classic lines are asked nothing:
-    /// they would ask the engine for that pair alone, let it go, and answer
-    /// that no worker is available. The verdict is the refused decision's
-    /// own, for no side, and its words name the request's model. No classic
-    /// policy is made or asked. A classic selection has no like case: it
-    /// has no engine to refuse.
-    #[tokio::test]
-    async fn an_item_requests_decision_the_engine_refuses_is_a_500_as_a_pairs_is() {
+    /// The registry of a gateway whose engine refuses each decision that
+    /// ranks an encoder: its policy spec's encode side ranks its encoders
+    /// by a scorer of a host's own build, which panics where it is asked.
+    /// The pair's two sides are the stock presets'.
+    fn policies_refusing_at_the_encoders() -> PolicyRegistry {
         use smg_grand_central::{
             document::{AppliedSpec, PolicySpec},
             engine::{Candidate, RequestFacts, Scorer, TieBand},
@@ -6945,6 +8427,23 @@ mod tests {
             RoutingKeyOverrideConfig::default(),
         );
         engine_on(&policies, spec.expect("the stages hold the scorer"));
+        policies
+    }
+
+    /// A decision the engine refuses for a request's encoders is the 500 a
+    /// pair's is, on a fleet whose every worker is open: no retry hint, and
+    /// the retry layer does not replay it. Under a policy spec whose encode
+    /// side ranks its encoders by a scorer that panics, the engine refuses
+    /// the decision of a request with media, and places the pair of a
+    /// request with none. So the stage's classic lines are asked nothing:
+    /// they would ask the engine for that pair alone, let it go, and answer
+    /// that no worker is available. The verdict is the refused decision's
+    /// own, for no side, and its words name the request's model. No classic
+    /// policy is made or asked. A classic selection has no like case: it
+    /// has no engine to refuse.
+    #[tokio::test]
+    async fn an_item_requests_decision_the_engine_refuses_is_a_500_as_a_pairs_is() {
+        let policies = policies_refusing_at_the_encoders();
 
         let model = "epd-refused";
         let registry = ec_registry(
@@ -6972,6 +8471,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: items,
+            partition: CachePartitionDemand::default(),
         };
         // The verdict as the placement types it: the refused decision's
         // own, and no side's.
@@ -7114,6 +8614,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: items,
+            partition: CachePartitionDemand::default(),
         };
         let refusal = stage
             .admit_encode_prefill_decode_workers(
@@ -7162,7 +8663,7 @@ mod tests {
     /// no runtime. A request with an item is refused there 503
     /// `ec_incompatible_pair` under both. With one more decode, of the
     /// encoder's runtime, both place the request on that one at every
-    /// call. Grand Central is stated the one rule for it
+    /// call. Grand Central is stated the route's first rule for it
     /// ([`states_runtime`]): its encode pass alone takes the decode that
     /// states none.
     #[tokio::test]
@@ -7210,6 +8711,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: true,
+            partition: CachePartitionDemand::default(),
         };
         for engine in [false, true] {
             let stage = |decodes: &[RuntimeType]| {
@@ -7353,6 +8855,7 @@ mod tests {
             },
             decode_vision,
             image_fanout: true,
+            partition: CachePartitionDemand::default(),
         }
     }
 
@@ -7363,9 +8866,9 @@ mod tests {
     /// of its pool, and the decode at that place among its partners.
     ///
     /// The fleet is one where the two counts agree. The engine asks the
-    /// route's one rule of each worker it counts ([`states_runtime`]), and
-    /// the classic lines count among the workers an available encoder
-    /// serves.
+    /// route's rules of each worker it counts ([`states_runtime`],
+    /// [`prepared_decode_is_served`]), and the classic lines count among
+    /// the workers an available encoder serves.
     #[test]
     fn an_item_request_that_names_its_worker_goes_to_that_pair_under_both() {
         let model = "epd-named";
@@ -7519,7 +9022,7 @@ mod tests {
         assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
     }
 
-    /// The route's one rule holds for a request that carries an item and
+    /// The route's first rule holds for a request that carries an item and
     /// names its worker ([`states_runtime`]). Where the one decode states no
     /// runtime, the request takes nobody under either, and is refused: 503
     /// `no_available_workers`. With the rule left out for such a request
@@ -7577,14 +9080,13 @@ mod tests {
     }
 
     /// Three fleets on which the classic lines place a request that carries
-    /// an item and names its worker, and Grand Central refuses it: 503
-    /// `no_available_workers`. The engine counts the number among the
-    /// workers the route's one rule takes ([`states_runtime`]), and the
-    /// classic lines among the workers an available encoder serves.
+    /// an item and names its worker, and Grand Central's first ask places
+    /// nobody. That ask counts the number among the workers the route's
+    /// rules take ([`states_runtime`], [`prepared_decode_is_served`]), and
+    /// the classic lines among the workers an available encoder serves.
     ///
     /// - The decode's side alone runs consistent hashing. The engine
-    ///   counts no number of an encode request's decode side, and refuses
-    ///   the request.
+    ///   counts no number of an encode request's decode side.
     /// - The first prefill is on a connector no encoder is on. The classic
     ///   number passes it over. The engine's reaches it, and its encode
     ///   pass takes no prefill there.
@@ -7593,15 +9095,21 @@ mod tests {
     ///   reaches it, and its encode pass refuses it.
     ///
     /// Each request names the worker at 0, and any number is counted so.
-    /// Behind each refusal the stage's classic lines ask the engine for the
-    /// pair alone. That pair is placed and let go, so the answer names no
-    /// policy: another case hears the release
-    /// (`an_item_for_a_prepared_input_pair_is_refused_by_name_under_the_engine`).
+    /// Behind each miss the classic lines name no gap, and the stage asks
+    /// the engine once more with their filter as the request's rule
+    /// ([`WorkerSelectionStage::encode_selection_over`]). On the last two
+    /// fleets the number is then counted as those lines count it, and the
+    /// engine places their pair.
+    ///
+    /// On the first fleet the engine places nobody again, and the request
+    /// is refused: 503 `no_available_workers`. The lines ask the engine for
+    /// the pair alone there. That pair is placed and let go, so the answer
+    /// names no policy: another case hears the release
+    /// (`items_the_engine_places_nobody_for_read_one_503_whatever_their_count`).
     /// The same request with no number is placed by the engine on the
-    /// classic lines' pair: the refusal is the count's. The gateway states
-    /// its whole rule to the engine for no such request yet.
+    /// classic lines' pair on every fleet: the miss is the count's.
     #[tokio::test]
-    async fn the_engine_refuses_a_named_item_request_on_three_fleets_where_classic_places_it() {
+    async fn a_named_item_request_is_counted_as_the_classic_lines_count_it_behind_a_miss() {
         let model = "epd-named-apart";
         let (ring, turn) = (PolicyConfig::ConsistentHashing, PolicyConfig::RoundRobin);
         let vllm = RuntimeType::Vllm;
@@ -7625,8 +9133,9 @@ mod tests {
             (WorkerType::Decode, vllm, cpu, true),
         ];
         // What sets the two counts apart, the prefill's policy, the fleet,
-        // whether the decode is held to images, and where the classic
-        // lines' prefill and decode stand.
+        // whether the decode is held to images, where the classic lines'
+        // prefill and decode stand, and whether the engine places them
+        // behind its miss.
         let fleets = [
             (
                 "the decode's side alone hashes",
@@ -7634,6 +9143,7 @@ mod tests {
                 hashed_decode,
                 false,
                 (1, 2),
+                false,
             ),
             (
                 "the first prefill is on a connector no encoder is on",
@@ -7641,6 +9151,7 @@ mod tests {
                 unserved_prefill,
                 false,
                 (2, 3),
+                true,
             ),
             (
                 "the first decode takes no images",
@@ -7648,9 +9159,10 @@ mod tests {
                 sightless_decode,
                 true,
                 (1, 3),
+                true,
             ),
         ];
-        for (port, (what, prefill_policy, workers, sees, classic)) in
+        for (port, (what, prefill_policy, workers, sees, classic, again)) in
             (9520u16..).step_by(10).zip(fleets)
         {
             let url = |at: u16| format!("grpc://127.0.0.1:{}", port + at);
@@ -7682,24 +9194,42 @@ mod tests {
                 (url(classic.0).as_str(), url(classic.1).as_str()),
                 "{what}"
             );
-            let refusal = stage(true)
-                .admit_encode_prefill_decode_workers(
-                    model,
-                    inputs(),
-                    None,
-                    &[vec![1]],
-                    one_image(sees),
-                    || pictured(1),
-                )
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("the engine refuses the request: {what}"));
-            assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
-            assert_eq!(
-                error::extract_error_code_from_response(&refusal),
-                "no_available_workers",
-                "{what}"
-            );
+            if again {
+                let (encoders, prefill, decode, _) = stage(true)
+                    .select_encode_prefill_decode_workers(
+                        model,
+                        inputs(),
+                        &[vec![1]],
+                        one_image(sees),
+                        None,
+                    )
+                    .unwrap_or_else(|_| panic!("the engine places it behind its miss: {what}"));
+                assert_eq!(encoders.len(), 1, "{what}");
+                assert_eq!(
+                    (prefill.url(), decode.url()),
+                    (url(classic.0).as_str(), url(classic.1).as_str()),
+                    "{what}"
+                );
+            } else {
+                let refusal = stage(true)
+                    .admit_encode_prefill_decode_workers(
+                        model,
+                        inputs(),
+                        None,
+                        &[vec![1]],
+                        one_image(sees),
+                        || pictured(1),
+                    )
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("the engine refuses the request: {what}"));
+                assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE, "{what}");
+                assert_eq!(
+                    error::extract_error_code_from_response(&refusal),
+                    "no_available_workers",
+                    "{what}"
+                );
+            }
             // With no number the engine places the request on that pair.
             let (encoders, prefill, decode, _) = stage(true)
                 .select_encode_prefill_decode_workers(
@@ -7803,20 +9333,22 @@ mod tests {
         );
     }
 
-    /// A pair whose encoders hand a prepared input on takes one item by
-    /// Grand Central, on the encoder the classic lines take for it
-    /// ([`encode_offer`]). The engine spreads no items over such encoders
-    /// yet, and a request that carries several is refused by name: the 501
-    /// `encode_under_grand_central`, with no retry hint, which the retry
-    /// layer does not repeat. The engine placed nobody for those items. The
-    /// stage's classic lines asked it for the pair alone and let that pair
-    /// go, which the engine hears as a release of both sides, and no
-    /// classic policy is made or asked. The answer is marked as reported,
-    /// so the pipeline and the access log write their lines for it at
-    /// debug. A request with no item is placed on the engine's pair. The
-    /// fleet is one encoder, one prefill and one decode.
+    /// A pair whose encoders hand a prepared input on takes its items by
+    /// Grand Central as the classic lines place them ([`encode_offer`]):
+    /// one item, and two, on the fleet's one encoder.
+    ///
+    /// Where the engine places nobody for two items, the request reads
+    /// what one item reads there, and no refusal of its own. The encoder
+    /// is put over its overload thresholds, with no shed option, beside a
+    /// healthy encoder of another runtime that serves no pair. The classic
+    /// lines use the first, and the engine steers no item past an open
+    /// encoder: either request reads the 503 `no_available_workers`. The
+    /// stage's classic lines asked the engine for the pair alone and let
+    /// that pair go, which the engine hears as a release of both sides,
+    /// and no classic policy is made or asked. A request with no item is
+    /// placed on the engine's pair.
     #[tokio::test]
-    async fn several_items_for_a_prepared_input_pair_are_refused_by_name_under_the_engine() {
+    async fn items_the_engine_places_nobody_for_read_one_503_whatever_their_count() {
         use crate::{
             config::types::RoutingKeyOverrideConfig,
             routers::common::placement::tests::hearing_encode_on,
@@ -7824,8 +9356,8 @@ mod tests {
 
         let model = "epd-overload-model";
         // The fixture's second encoder leaves.
-        let (registry, classic, encoders) = prepared_epd_overload_fixture(false);
-        let left = registry.remove_by_url(encoders[1].url());
+        let (registry, classic, listed) = prepared_epd_overload_fixture(false);
+        let left = registry.remove_by_url(listed[1].url());
         assert!(left.is_some(), "the second encoder was registered");
         let demand = |items: bool| EpdDemands {
             wire: None,
@@ -7835,30 +9367,10 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: false,
+            partition: CachePartitionDemand::default(),
         };
         let pair = ("grpc://127.0.0.1:8972", "grpc://127.0.0.1:8973");
-
-        // The classic lines place the item on an encoder of the pair's,
-        // and two items on that one encoder.
         let encoder = "grpc://127.0.0.1:8970";
-        for items in [&[vec![1]][..], &[vec![1], vec![2]][..]] {
-            let (encoders, prefill, decode, runtime) = classic
-                .select_encode_prefill_decode_workers(
-                    model,
-                    PlacementInputs::default(),
-                    items,
-                    demand(true),
-                    None,
-                )
-                .unwrap_or_else(|_| panic!("the classic lines place the request"));
-            assert_eq!(runtime, RuntimeType::Sglang);
-            assert_eq!(encoders.len(), 1);
-            assert_eq!(encoders[0].worker.url(), encoder);
-            assert_eq!((prefill.url(), decode.url()), pair);
-        }
-
-        // The engine places one item on that encoder. For two it places
-        // nobody, and the pair is let go.
         let policies = PolicyRegistry::for_engine(
             PolicyConfig::RoundRobin,
             RoutingKeyOverrideConfig::default(),
@@ -7866,55 +9378,77 @@ mod tests {
         let heard = hearing_encode_on(&policies);
         let said = || heard.lock().expect("the stage heard").clone();
         let stage = WorkerSelectionStage::new(
-            registry,
+            Arc::clone(&registry),
             Arc::new(policies),
             WorkerSelectionMode::EncodePrefillDecode,
             None,
         );
-        let (encoders, prefill, decode, runtime) = stage
-            .select_encode_prefill_decode_workers(
-                model,
-                PlacementInputs::default(),
-                &[vec![1]],
-                demand(true),
-                None,
-            )
-            .unwrap_or_else(|_| panic!("the engine places the item"));
-        assert_eq!(runtime, RuntimeType::Sglang);
-        assert_eq!(encoders.len(), 1);
-        assert_eq!(encoders[0].worker.url(), encoder);
-        assert_eq!((prefill.url(), decode.url()), pair);
-        heard.lock().expect("the stage heard").clear();
+        let (one, two) = (&[vec![1]][..], &[vec![1], vec![2]][..]);
+        let placed = |arm: &WorkerSelectionStage, items: &[Vec<u8>]| {
+            let (encoders, prefill, decode, runtime) = arm
+                .select_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    items,
+                    demand(true),
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("{} items are placed", items.len()));
+            assert_eq!(runtime, RuntimeType::Sglang);
+            assert_eq!(encoders.len(), 1);
+            assert_eq!(encoders[0].worker.url(), encoder);
+            assert_eq!((prefill.url(), decode.url()), pair);
+        };
 
-        let refusal = stage
-            .admit_encode_prefill_decode_workers(
-                model,
-                PlacementInputs::default(),
-                None,
-                &[vec![1], vec![2]],
-                demand(true),
-                || pictured(2),
-            )
-            .await
-            .err()
-            .expect("the engine spreads no items");
-        assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
-        // The code by its letters, in the gateway's own record of it and
-        // in the header a client reads.
-        assert_eq!(
-            error::extract_error_code_from_response(&refusal),
-            "encode_under_grand_central"
+        // Both arms place one item and two on the pair, with its encoder.
+        for arm in [&classic, &stage] {
+            placed(arm, one);
+            placed(arm, two);
+        }
+
+        // The encoder goes over its thresholds, beside a healthy encoder of
+        // another runtime that serves no pair of the model. The classic
+        // lines use the first still. The engine lifts the overload veto
+        // only where it left no encoder open: it places nobody, and the
+        // pair it placed alone is let go.
+        registry.set_worker_overloaded(&listed[0], true);
+        let serves_no_pair: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://127.0.0.1:8979")
+                .model(ModelCard::new(model))
+                .worker_type(WorkerType::Encode)
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .label("supports_vision", "true")
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_producer")
+                .label("ec_connector", "ECCPUConnector")
+                .build(),
         );
-        let header = refusal.headers().get(error::HEADER_X_SMG_ERROR_CODE);
-        assert_eq!(
-            header.and_then(|code| code.to_str().ok()),
-            Some("encode_under_grand_central")
-        );
-        assert_eq!(retry_after(&refusal), None);
-        assert!(!is_retryable_response(&refusal));
-        assert!(refusal.extensions().get::<ReportedRefusal>().is_some());
-        let released = "released Abandoned";
-        assert_eq!(said(), ["issued", "issued", released, released]);
+        registry.register(serves_no_pair).unwrap();
+        for items in [one, two] {
+            placed(&classic, items);
+            heard.lock().expect("the stage heard").clear();
+            let refusal = stage
+                .admit_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    None,
+                    items,
+                    demand(true),
+                    || pictured(items.len() as u16),
+                )
+                .await
+                .err()
+                .expect("the engine steers no item past an open encoder");
+            assert_eq!(refusal.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&refusal),
+                "no_available_workers"
+            );
+            let released = "released Abandoned";
+            assert_eq!(said(), ["issued", "issued", released, released]);
+        }
         assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
 
         // No item: the engine's pair, and no encoder.
@@ -8043,10 +9577,7 @@ mod tests {
     /// are the same text.
     #[test]
     fn two_contracts_that_differ_in_one_word_differ_in_their_text() {
-        let text = |words: [&str; 4]| {
-            let words = words.map(str::to_owned);
-            contract_text([&words[0], &words[1], &words[2], &words[3]])
-        };
+        let text = contract_text;
         let sample = ["weights", "processor", "bfloat16", "backend"];
         assert_eq!(text(sample), text(sample));
         for at in 0..4 {
@@ -8062,24 +9593,26 @@ mod tests {
         assert_ne!(text(["a", "", "", ""]), text(["a;0:", "", "", ""]));
     }
 
-    /// The encoder that one item of the key `item` is placed on over a
-    /// prepared-input fleet of four encoders, one prefill and one decode,
-    /// by the classic encode policy `encode` or by Grand Central under the
-    /// document that policy means, each from a registry of its own. `held`
-    /// says how many requests each encoder holds, and `limits` the limit
-    /// of running requests each states, by its place.
-    fn prepared_encoder_of(
+    /// The encoders the items of the keys `items` are placed on, in the
+    /// assignments' order, over a prepared-input fleet of encoders, one
+    /// prefill and one decode, by the classic encode policy `encode` or by
+    /// Grand Central under the document that policy means, each from a
+    /// registry of its own. `held` says how many requests each encoder
+    /// holds, and `limits` the limit of running requests each states, by
+    /// its place.
+    fn prepared_encoders_of(
         encode: &PolicyConfig,
         engine: bool,
-        item: &[u8],
-        held: [usize; 4],
-        limits: [Option<u16>; 4],
-    ) -> usize {
+        items: &[Vec<u8>],
+        held: &[usize],
+        limits: &[Option<u16>],
+    ) -> Vec<usize> {
         let model = "epd-prepared-held";
+        let url = |at: usize| format!("grpc://127.0.0.1:{}", 9440 + at);
         let registry = Arc::new(WorkerRegistry::new());
-        let state = held.into_iter().zip(limits);
-        for (port, (held, limit)) in (9440..).zip(state) {
+        for (at, (&held, &limit)) in held.iter().zip(limits).enumerate() {
             let capability = sample_capability(WorkerType::Encode);
+            let port = 9440 + at as u16;
             let encoder =
                 prepared_worker(model, port, WorkerType::Encode, Some(&capability), limit);
             for _ in 0..held {
@@ -8087,7 +9620,8 @@ mod tests {
             }
             registry.register(encoder).unwrap();
         }
-        for (port, role) in [(9444, WorkerType::Prefill), (9445, WorkerType::Decode)] {
+        let sides = [WorkerType::Prefill, WorkerType::Decode];
+        for (port, role) in (9440 + held.len() as u16..).zip(sides) {
             let capability = sample_capability(role);
             let worker = prepared_worker(model, port, role, Some(&capability), None);
             registry.register(worker).unwrap();
@@ -8106,22 +9640,22 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: false,
+            partition: CachePartitionDemand::default(),
         };
         let (encoders, ..) = stage
             .select_encode_prefill_decode_workers(
                 model,
                 PlacementInputs::default(),
-                &[item.to_vec()],
+                items,
                 demand,
                 None,
             )
             .unwrap_or_else(|_| panic!("the EPD set is selected"));
-        let [assignment] = &encoders[..] else {
-            panic!("one encoder for one item, not {}", encoders.len());
+        let place = |assignment: &EncodeWorkerAssignment| {
+            let place = (0..held.len()).position(|at| assignment.worker.url() == url(at));
+            place.expect("an encoder of the fleet")
         };
-        let url = assignment.worker.url();
-        let place = (9440u16..9444).position(|port| url == format!("grpc://127.0.0.1:{port}"));
-        place.expect("an encoder of the fleet")
+        encoders.iter().map(place).collect()
     }
 
     /// One item of a pair that takes a prepared input goes to the encoder
@@ -8150,10 +9684,15 @@ mod tests {
         let mut taken = vec![[0usize; 4]; fleets.len()];
         for ((held, limits), taken) in fleets.into_iter().zip(&mut taken) {
             for item in &items {
-                let placed = |engine: bool| prepared_encoder_of(&ring, engine, item, held, limits);
+                let item = std::slice::from_ref(item);
+                let placed =
+                    |engine: bool| prepared_encoders_of(&ring, engine, item, &held, &limits);
                 let (classic, engine) = (placed(false), placed(true));
                 assert_eq!(classic, engine, "{held:?} under {limits:?}");
-                taken[classic] += 1;
+                let [encoder] = classic[..] else {
+                    panic!("one encoder for one item, not {}", classic.len());
+                };
+                taken[encoder] += 1;
             }
         }
         // The fleets hold something. Idle encoders share the keys. A busy
@@ -8210,6 +9749,7 @@ mod tests {
                     },
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 };
                 let decode_of = |_| {
                     let (_, _, decode, _) = stage
@@ -8231,15 +9771,83 @@ mod tests {
         }
     }
 
-    /// A model with pairs of two handoffs: one whose encoders push, and one
-    /// whose encoders hand a prepared input on. Under Grand Central a
-    /// request that carries several items takes the pushing pair every
-    /// time: the engine's encode pass spreads no items over the encoders of
-    /// a prepared input, so none of them takes such a request and their
-    /// pair is no candidate of it. A request of one item reaches both
-    /// pairs, and the classic lines place either request on both.
+    /// Several items of a pair that takes a prepared input go to the
+    /// encoders the classic lines take for them, chunk by chunk
+    /// ([`assign_prepared_encode_workers`]), under consistent hashing. The
+    /// fleets hold each rule of the spread: every encoder light, light
+    /// encoders that hold a request, two light encoders, one at its own
+    /// limit, one light encoder, and none. A request carries two items to
+    /// five, from eight places of the keys.
     #[test]
-    fn several_items_take_the_pair_of_another_handoff_where_the_model_has_one() {
+    fn several_items_of_a_prepared_input_pair_take_the_encoders_classic_takes() {
+        let ring = PolicyConfig::ConsistentHashing;
+        let none = [None; 4];
+        let fleets = [
+            ([0, 0, 0, 0], none),
+            ([1, 0, 1, 0], none),
+            ([1, 1, 1, 1], none),
+            ([2, 0, 1, 5], none),
+            ([1, 0, 0, 1], [Some(1), None, None, Some(2)]),
+            ([2, 1, 2, 2], none),
+            ([2, 2, 3, 2], none),
+            ([2, 1, 1, 2], [Some(2), Some(1), Some(1), Some(2)]),
+        ];
+        let keys: Vec<Vec<u8>> = (0u8..12)
+            .map(|item| blake3::hash(&[item]).as_bytes().to_vec())
+            .collect();
+        let mut answers = [0usize; 5];
+        for (held, limits) in fleets {
+            for first in 0..8 {
+                for count in 2..=5 {
+                    let items = &keys[first..first + count];
+                    let placed =
+                        |engine: bool| prepared_encoders_of(&ring, engine, items, &held, &limits);
+                    let (classic, engine) = (placed(false), placed(true));
+                    assert_eq!(
+                        classic, engine,
+                        "{held:?} under {limits:?}, {count} items from {first}"
+                    );
+                    answers[classic.len()] += 1;
+                }
+            }
+        }
+        // The fleets hold something: answers of one encoder, and of two,
+        // three and four chunks.
+        assert!(answers[1..].iter().all(|&count| count > 0), "{answers:?}");
+    }
+
+    /// The engine cuts a request's items into chunks as the classic lines
+    /// cut them ([`chunk_anchor_indices`]), for every count of items to
+    /// sixteen and of idle encoders to that count. A chunk's encoder goes
+    /// by the chunk's first item, so the two arms name the same encoders
+    /// in the same order where their cuts agree.
+    #[test]
+    fn a_spread_is_cut_as_the_classic_lines_cut_it_for_every_count_to_sixteen() {
+        let ring = PolicyConfig::ConsistentHashing;
+        let keys: Vec<Vec<u8>> = (0u8..16)
+            .map(|item| blake3::hash(&[item]).as_bytes().to_vec())
+            .collect();
+        for items in 2..=keys.len() {
+            for encoders in 2..=items {
+                let (held, limits) = (vec![0; encoders], vec![None; encoders]);
+                let placed = |engine: bool| {
+                    prepared_encoders_of(&ring, engine, &keys[..items], &held, &limits)
+                };
+                let (classic, engine) = (placed(false), placed(true));
+                let what = format!("{items} items over {encoders} encoders");
+                assert_eq!(classic.len(), encoders, "{what}");
+                assert_eq!(classic, engine, "{what}");
+            }
+        }
+    }
+
+    /// A model with pairs of two handoffs: one whose encoders push, and one
+    /// whose encoders hand a prepared input on. A request of one item and
+    /// one of several reach both pairs, under the classic lines and under
+    /// Grand Central alike: the engine's encode pass spreads the items of
+    /// a prepared input over its encoders.
+    #[test]
+    fn several_items_take_either_pair_of_a_model_with_two_handoffs() {
         let model = "epd-two-handoffs";
         let connector = "ECCPUConnector";
         let runtimes = |engine: bool, items: &[Vec<u8>]| -> Vec<RuntimeType> {
@@ -8287,16 +9895,17 @@ mod tests {
         assert!(both(&runtimes(false, one)), "the classic lines, one item");
         assert!(both(&runtimes(false, two)), "the classic lines, two items");
         assert!(both(&runtimes(true, one)), "the engine, one item");
-        assert_eq!(runtimes(true, two), [RuntimeType::Vllm; 8]);
+        assert!(both(&runtimes(true, two)), "the engine, two items");
     }
 
     /// With no shed option the classic lines may use an encoder over its
     /// overload thresholds, where no encoder under them serves a pair they
-    /// can place. Under the document a gateway's settings mean, whose
-    /// encode profile lists the overload filter, Grand Central steers no
-    /// item to such an encoder. The healthy encoder is on one connector,
-    /// the encoder over its thresholds on another, and the one ready
-    /// prefill consumes the second.
+    /// can place. Under the document a gateway's settings mean, Grand
+    /// Central's encode pass lifts the overload veto only where it left no
+    /// encoder open. Here the healthy encoder is open, so it steers no item
+    /// to the other. The healthy encoder is on one connector, the encoder
+    /// over its thresholds on another, and the one ready prefill consumes
+    /// the second.
     ///
     /// - The classic lines place the request on that prefill, with the
     ///   encoder over its thresholds. The engine's is refused: 503
@@ -8426,6 +10035,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: false,
+            partition: CachePartitionDemand::default(),
         }
     }
 
@@ -8497,6 +10107,190 @@ mod tests {
                 "engine {engine}"
             );
         }
+    }
+
+    /// A fleet of one encoder and two pairs, for a request with an image
+    /// whose decode must take images. The encoder hands to both prefills.
+    /// The first prefill pairs with the first decode alone, which takes no
+    /// images. The second pair takes images, and its prefill stands under
+    /// a liveness doubt.
+    ///
+    /// With `other_runtime` the second decode stands under that doubt too,
+    /// and the fleet holds an idle decode of another runtime that takes
+    /// images. No encoder is of that runtime, and its encode handoff is no
+    /// prepared input: the route's rules take that decode
+    /// ([`states_runtime`], [`prepared_decode_is_served`]).
+    fn doubted_pair_fleet(model: &str, other_runtime: bool) -> Arc<WorkerRegistry> {
+        use smg_worker::identity::basic::StallReason;
+
+        let url = |port: u16| format!("grpc://127.0.0.1:{port}");
+        let (cpu, one, two) = ("ECCPUConnector", "one", "two");
+        let fleet = [
+            (9590, WorkerType::Encode, cpu, one, false),
+            (9591, WorkerType::Prefill, cpu, one, true),
+            (9592, WorkerType::Decode, cpu, one, false),
+            (9593, WorkerType::Prefill, cpu, two, true),
+            (9594, WorkerType::Decode, cpu, two, true),
+        ];
+        let registry = hints_fleet(model, &fleet);
+        registry.set_overload_shed(true);
+        if other_runtime {
+            let other: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url(9595))
+                    .model(ModelCard::new(model))
+                    .worker_type(WorkerType::Decode)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .health_config(no_health_check())
+                    .label("supports_vision", "true")
+                    .build(),
+            );
+            registry.register(other).unwrap();
+        }
+        let doubted: &[u16] = if other_runtime {
+            &[9593, 9594]
+        } else {
+            &[9593]
+        };
+        for &port in doubted {
+            let worker = registry.get_by_url(&url(port)).expect("registered");
+            worker.set_stall(Some(StallReason::Wedged));
+        }
+        registry
+    }
+
+    /// The stage of either arm over that fleet ([`doubted_pair_fleet`]).
+    fn doubted_pair_stage(model: &str, engine: bool, other_runtime: bool) -> WorkerSelectionStage {
+        WorkerSelectionStage::new(
+            doubted_pair_fleet(model, other_runtime),
+            Arc::new(epd_policies(None, engine, true)),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        )
+    }
+
+    /// One image the gateway processed, for a decode that must take images.
+    fn image_for_a_seeing_decode() -> EpdDemands {
+        EpdDemands {
+            image_fanout: false,
+            ..one_image(true)
+        }
+    }
+
+    /// A fleet of two runtimes places a request with an image as the
+    /// classic lines place it ([`doubted_pair_stage`]). Those lines leave
+    /// out the decode that takes no images and the decode no encoder
+    /// serves. No pair stands among the rest, so they cross the liveness
+    /// doubt: the second pair, with the encoder. Grand Central's first
+    /// ask, under the route's rules, judges the idle decode beside the
+    /// rest and places nobody. The classic lines name no gap there, so the
+    /// stage asks once more with their own filter as the request's rule,
+    /// and the engine places the same three.
+    #[test]
+    fn a_fleet_of_two_runtimes_places_an_image_on_the_doubted_pair_under_both() {
+        let url = |port: u16| format!("grpc://127.0.0.1:{port}");
+        let model = "epd-two-runtimes";
+        for engine in [false, true] {
+            let (encoders, prefill, decode, _) = doubted_pair_stage(model, engine, true)
+                .select_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    &[vec![1]],
+                    image_for_a_seeing_decode(),
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("placed, engine {engine}"));
+            assert_eq!(encoders.len(), 1, "engine {engine}");
+            let placed = [encoders[0].worker.url(), prefill.url(), decode.url()];
+            assert_eq!(placed, [url(9590), url(9593), url(9594)], "engine {engine}");
+        }
+    }
+
+    /// Where the second pair's decode stands and its prefill is doubted,
+    /// the request is refused for the decode side, whichever places it
+    /// ([`doubted_pair_stage`], one runtime). The decode that takes images
+    /// stands, so no doubt is crossed, and its prefill cannot take the
+    /// request. Both arms answer one status and one code.
+    #[tokio::test]
+    async fn a_standing_decode_behind_a_doubted_prefill_refuses_an_image_under_both() {
+        let model = "epd-doubted-prefill";
+        let mut answers = Vec::new();
+        for engine in [false, true] {
+            let refusal = doubted_pair_stage(model, engine, false)
+                .admit_encode_prefill_decode_workers(
+                    model,
+                    PlacementInputs::default(),
+                    None,
+                    &[vec![1]],
+                    image_for_a_seeing_decode(),
+                    || pictured(1),
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("refused, engine {engine}"));
+            let code = error::extract_error_code_from_response(&refusal).to_owned();
+            answers.push((refusal.status(), code));
+        }
+        assert_eq!(answers[0].0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            answers[0], answers[1],
+            "classic's answer, then the engine's"
+        );
+    }
+
+    /// A decision the engine refuses at its second ask is the 500 it is at
+    /// the first ([`doubted_pair_fleet`], two runtimes). The engine's
+    /// policy spec ranks the encoders by a scorer that panics
+    /// ([`policies_refusing_at_the_encoders`]). Its first ask sheds at the
+    /// pair, where the idle decode keeps it from crossing the doubt, and
+    /// ranks no encoder. The classic lines name no gap. The second ask,
+    /// under their filter, places the pair and ranks the encoder, and the
+    /// engine refuses that decision. The pair alone is no encode request:
+    /// asked behind a failure that was dropped it is placed and let go, and
+    /// the request reads a 503 that invites a retry.
+    #[tokio::test]
+    async fn a_decision_the_engine_refuses_at_its_second_ask_is_a_500_too() {
+        let model = "epd-refused-again";
+        let stage = WorkerSelectionStage::new(
+            doubted_pair_fleet(model, true),
+            Arc::new(policies_refusing_at_the_encoders()),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        let typed = stage.select_encode_prefill_decode_workers(
+            model,
+            PlacementInputs::default(),
+            &[vec![1]],
+            image_for_a_seeing_decode(),
+            None,
+        );
+        let Err(EpdSelectionFailure::Placement(failure)) = typed else {
+            panic!("the placement's own verdict");
+        };
+        assert!(matches!(
+            failure.verdict,
+            PlacementFailure::DecisionFailed(_)
+        ));
+        assert!(matches!(failure.role, WorkerRole::Single));
+        let refusal = stage
+            .admit_encode_prefill_decode_workers(
+                model,
+                PlacementInputs::default(),
+                None,
+                &[vec![1]],
+                image_for_a_seeing_decode(),
+                || pictured(1),
+            )
+            .await
+            .err()
+            .expect("the decision is refused");
+        assert_eq!(refusal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            error::extract_error_code_from_response(&refusal),
+            placement::DECISION_FAILED_CODE
+        );
+        assert_eq!(retry_after(&refusal), None);
+        assert!(!is_retryable_response(&refusal));
     }
 
     /// An encoder that applies no hints serves no pair of a request whose
@@ -8585,18 +10379,21 @@ mod tests {
     /// The first of three prefills is on a connector whose one encoder
     /// applies none, and pairs with a decode of its own. The prefill's side
     /// alone runs consistent hashing. The classic lines count the two
-    /// prefills an encoder serves for the request. The engine counts all
-    /// three: its count asks the route's one rule, which reads no encoder
-    /// ([`states_runtime`]).
+    /// prefills an encoder serves for the request. The engine's first ask
+    /// counts all three: its count asks the route's rules, which read
+    /// no encoder's hints ([`states_runtime`],
+    /// [`prepared_decode_is_served`]).
     ///
     /// - The request names the worker at 2. The classic number reaches
     ///   nobody, and the request is refused: 503 `no_available_workers`.
     ///   The engine's reaches the third prefill, and the request is placed
     ///   there, on the encoder that applies hints.
-    /// - It names the worker at 0. The engine's number reaches the first
-    ///   prefill, which no encoder serves for the request, and the request
-    ///   is refused the same way. The classic number reaches the second
-    ///   prefill, and the request is placed there.
+    /// - It names the worker at 0. The classic number reaches the second
+    ///   prefill, and the request is placed there. The engine's first
+    ///   count reaches the first prefill, which no encoder serves for the
+    ///   request, and places nobody. The stage then asks once more with
+    ///   the classic lines' filter as the request's rule: the number
+    ///   reaches the second prefill, and the request is placed there too.
     #[tokio::test]
     async fn the_two_counts_differ_over_an_encoder_that_applies_no_hints() {
         let model = "epd-named-hints";
@@ -8619,14 +10416,43 @@ mod tests {
                 None,
             )
         };
-        // Under each: the number that reaches a prefill, with that
-        // prefill's port, and the number the request is refused at.
-        for (engine, reaches, prefill, misses) in [(true, "2", 9584, "0"), (false, "0", 9583, "2")]
-        {
-            let headers = naming(reaches);
+        // Under each: a number, and the port of the prefill it reaches,
+        // if any.
+        for (engine, number, reached) in [
+            (true, "2", Some(9584)),
+            (true, "0", Some(9583)),
+            (false, "0", Some(9583)),
+            (false, "2", None),
+        ] {
+            let headers = naming(number);
             let inputs = PlacementInputs {
                 headers: Some(&headers),
                 ..PlacementInputs::default()
+            };
+            let Some(prefill) = reached else {
+                let refusal = stage(engine)
+                    .admit_encode_prefill_decode_workers(
+                        model,
+                        inputs,
+                        None,
+                        &[vec![1]],
+                        image_reference(true),
+                        || pictured(1),
+                    )
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("number {number} was placed, engine {engine}"));
+                assert_eq!(
+                    refusal.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "engine {engine}"
+                );
+                assert_eq!(
+                    error::extract_error_code_from_response(&refusal),
+                    "no_available_workers",
+                    "engine {engine}"
+                );
+                continue;
             };
             let (encoders, placed, decode, _) = stage(engine)
                 .select_encode_prefill_decode_workers(
@@ -8636,38 +10462,11 @@ mod tests {
                     image_reference(true),
                     None,
                 )
-                .unwrap_or_else(|_| panic!("number {reaches} reaches a prefill, engine {engine}"));
+                .unwrap_or_else(|_| panic!("number {number} reaches a prefill, engine {engine}"));
             assert_eq!(encoders.len(), 1, "engine {engine}");
             let named = [encoders[0].worker.url(), placed.url(), decode.url()];
             let held = [url(9580), url(prefill), url(9585)];
-            assert_eq!(named, held, "engine {engine}");
-            let headers = naming(misses);
-            let inputs = PlacementInputs {
-                headers: Some(&headers),
-                ..PlacementInputs::default()
-            };
-            let refusal = stage(engine)
-                .admit_encode_prefill_decode_workers(
-                    model,
-                    inputs,
-                    None,
-                    &[vec![1]],
-                    image_reference(true),
-                    || pictured(1),
-                )
-                .await
-                .err()
-                .unwrap_or_else(|| panic!("number {misses} was placed, engine {engine}"));
-            assert_eq!(
-                refusal.status(),
-                StatusCode::SERVICE_UNAVAILABLE,
-                "engine {engine}"
-            );
-            assert_eq!(
-                error::extract_error_code_from_response(&refusal),
-                "no_available_workers",
-                "engine {engine}"
-            );
+            assert_eq!(named, held, "engine {engine}, number {number}");
         }
     }
 
@@ -8729,6 +10528,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: true,
+            partition: CachePartitionDemand::default(),
         };
         for engine in [false, true] {
             let stage = WorkerSelectionStage::new(
@@ -8802,6 +10602,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: true,
+                        partition: CachePartitionDemand::default(),
                     };
                     let admitted = stage
                         .admit_encode_prefill_decode_workers(
@@ -9035,6 +10836,7 @@ mod tests {
                 },
                 decode_vision: false,
                 image_fanout: true,
+                partition: CachePartitionDemand::default(),
             };
             let placed = stage.select_encode_prefill_decode_workers(
                 model,
@@ -9119,6 +10921,7 @@ mod tests {
                 },
                 decode_vision: carries,
                 image_fanout: carries,
+                partition: CachePartitionDemand::default(),
             };
             let rows = cache_trace::scope(true, async {
                 let placed = stage.select_encode_prefill_decode_workers(
@@ -9293,6 +11096,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: true,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -9378,6 +11182,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -9601,6 +11406,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout,
+            partition: CachePartitionDemand::default(),
         };
         let (encoders, ..) = stage
             .select_encode_prefill_decode_workers(
@@ -9754,13 +11560,13 @@ mod tests {
     /// Every encoder of the model over its overload thresholds, for a request
     /// that carries an item. Under `--worker-overload-shed` a client reads
     /// one answer whichever places the request, by its status, its code and
-    /// its retry hint: the 503 of a shed. Without it the classic lines send
-    /// the item to one of those encoders. Grand Central steers no item to
-    /// an encoder over its thresholds: it places nobody, and the stage's
-    /// classic lines answer the 503 of no available worker, with a retry
-    /// hint. They ask no classic policy behind the engine's miss.
+    /// its retry hint: the 503 of a shed. Without it both send the item to
+    /// one of those encoders, and each item to the same one: the classic
+    /// lines by their fallback, and Grand Central at its first ask, where
+    /// its encode pass lifts the overload veto that left no encoder open.
+    /// Under the engine no classic policy is asked either way.
     #[tokio::test]
-    async fn encoders_all_over_their_thresholds_are_shed_alike_and_taken_by_classic_alone() {
+    async fn encoders_all_over_their_thresholds_are_shed_alike_and_take_an_item_under_both() {
         let model = "epd-saturated";
         let demand = EpdDemands {
             wire: None,
@@ -9770,8 +11576,12 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: true,
+            partition: CachePartitionDemand::default(),
         };
         let mut shed_answers = Vec::new();
+        // The encoder each of eight items is sent to where nothing sheds:
+        // the classic lines' first, then the engine's.
+        let mut taken = [Vec::new(), Vec::new()];
         for (shed, engine) in [(true, false), (true, true), (false, false), (false, true)] {
             let registry = ec_registry(
                 model,
@@ -9795,53 +11605,58 @@ mod tests {
                 WorkerSelectionMode::EncodePrefillDecode,
                 None,
             );
-            let admitted = stage
-                .admit_encode_prefill_decode_workers(
-                    model,
-                    PlacementInputs::default(),
-                    None,
-                    &[vec![1]],
-                    demand,
-                    || pictured(1),
-                )
-                .await;
-            // Behind the engine's miss the classic lines name the answer
-            // and place nobody: no classic policy is asked.
-            if engine {
-                assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
-            }
-            let refusal = match admitted {
-                Ok(((encoders, prefill, decode, _), _ahead)) => {
-                    assert!(!shed && !engine, "placed: shed={shed}, engine={engine}");
-                    assert_eq!(encoders.len(), 1, "one of the two over their thresholds");
-                    assert_eq!(
-                        (prefill.url(), decode.url()),
-                        ("grpc://127.0.0.1:8962", "grpc://127.0.0.1:8963")
-                    );
-                    continue;
+            for item in 0u8..8 {
+                let admitted = stage
+                    .admit_encode_prefill_decode_workers(
+                        model,
+                        PlacementInputs::default(),
+                        None,
+                        &[vec![item]],
+                        demand,
+                        || pictured(1),
+                    )
+                    .await;
+                // The engine places the request itself, or the classic
+                // lines name its shed and place nobody: no classic policy
+                // is asked.
+                if engine {
+                    assert_eq!(stage.policy_registry.classic_made_or_asked(), 0);
                 }
-                Err(refusal) => refusal,
-            };
-            assert!(shed || engine, "classic places it where nothing sheds");
-            let answer = (
-                refusal.status(),
-                error::extract_error_code_from_response(&refusal).to_string(),
-                retry_after(&refusal).map(str::to_owned),
-            );
-            let code = if shed {
-                "worker_overload_protection_shed"
-            } else {
-                "no_available_workers"
-            };
-            assert_eq!(answer.0, StatusCode::SERVICE_UNAVAILABLE, "shed={shed}");
-            assert_eq!(answer.1, code, "shed={shed}, engine={engine}");
-            assert!(answer.2.is_some(), "a retry hint under shed={shed}");
-            if shed {
-                shed_answers.push(answer);
+                let refusal = match admitted {
+                    Ok(((encoders, prefill, decode, _), _ahead)) => {
+                        assert!(!shed, "placed: shed={shed}, engine={engine}");
+                        assert_eq!(encoders.len(), 1, "one of the two over their thresholds");
+                        assert_eq!(
+                            (prefill.url(), decode.url()),
+                            ("grpc://127.0.0.1:8962", "grpc://127.0.0.1:8963")
+                        );
+                        taken[usize::from(engine)].push(encoders[0].worker.url().to_owned());
+                        continue;
+                    }
+                    Err(refusal) => refusal,
+                };
+                assert!(shed, "both place it where nothing sheds: engine={engine}");
+                let answer = (
+                    refusal.status(),
+                    error::extract_error_code_from_response(&refusal).to_string(),
+                    retry_after(&refusal).map(str::to_owned),
+                );
+                assert_eq!(answer.0, StatusCode::SERVICE_UNAVAILABLE, "engine={engine}");
+                assert_eq!(
+                    answer.1, "worker_overload_protection_shed",
+                    "engine={engine}"
+                );
+                assert!(answer.2.is_some(), "a retry hint under the shed");
+                if item == 0 {
+                    shed_answers.push(answer);
+                }
             }
         }
         assert_eq!(shed_answers.len(), 2);
         assert_eq!(shed_answers[0], shed_answers[1], "one answer under shed");
+        let [classic, engine] = taken;
+        assert_eq!(classic.len(), 8, "the classic lines place each item");
+        assert_eq!(classic, engine, "each item on one encoder under both");
     }
 
     /// A side of the pair with nobody, for a request that carries an item:
@@ -9862,6 +11677,7 @@ mod tests {
             },
             decode_vision: false,
             image_fanout: true,
+            partition: CachePartitionDemand::default(),
         };
         let whole = [
             (8990, WorkerType::Encode, "ECCPUConnector"),
@@ -9972,6 +11788,7 @@ mod tests {
                 },
                 decode_vision: false,
                 image_fanout: false,
+                partition: CachePartitionDemand::default(),
             };
             stage
                 .select_encode_prefill_decode_workers(
@@ -10355,6 +12172,7 @@ mod tests {
                             },
                             decode_vision: true,
                             image_fanout,
+                            partition: CachePartitionDemand::default(),
                         },
                         None,
                     )
@@ -10406,6 +12224,7 @@ mod tests {
                         },
                         decode_vision: true,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -10497,6 +12316,7 @@ mod tests {
                         },
                         decode_vision,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )
@@ -10731,6 +12551,7 @@ mod tests {
                         },
                         decode_vision: grids,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 );
@@ -10773,6 +12594,7 @@ mod tests {
                                 },
                                 decode_vision: grids,
                                 image_fanout: false,
+                                partition: CachePartitionDemand::default(),
                             },
                             None
                         ),
@@ -10791,6 +12613,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     };
                     assert!(
                         stage
@@ -11183,6 +13006,9 @@ mod tests {
                         None,
                         None,
                         &[],
+                        placement::Stated::nothing,
+                        placement::OwnPlacer(stage.policy_registry.engine()),
+                        None,
                     )
                     .expect("a worker is selectable")
                     .into_worker()
@@ -11533,6 +13359,7 @@ mod tests {
                     encode: HINTED_REFS,
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 },
                 None,
             );
@@ -11610,6 +13437,7 @@ mod tests {
                     encode: HINTED_REFS,
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 },
                 None,
             );
@@ -12539,6 +14367,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                partition: CachePartitionDemand::default(),
             },
             "a single-sample image: the prefill side takes the pixels, the decode side is stripped"
         );
@@ -12552,6 +14381,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                partition: CachePartitionDemand::default(),
             },
             "what the decode side cannot run without the encoder, the prefill side cannot either"
         );
@@ -13078,7 +14908,7 @@ mod tests {
 
     // ---- the pre-selection queue timeout ---------------------------------------------------
 
-    fn regular_stage(registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
+    pub(super) fn regular_stage(registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
         WorkerSelectionStage::new(
             registry,
             Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
@@ -13089,13 +14919,16 @@ mod tests {
 
     /// A generate request's context, tokenized, accepted by the gateway at
     /// `accepted` (or carrying no stamp at all).
-    fn prepared_ctx(registry: Arc<WorkerRegistry>, accepted: Option<Instant>) -> RequestContext {
+    pub(super) fn prepared_ctx(
+        registry: Arc<WorkerRegistry>,
+        accepted: Option<Instant>,
+    ) -> RequestContext {
         let body = serde_json::json!({"model": "test-model", "text": "Hello"});
         prepared_ctx_of(registry, accepted, body)
     }
 
     /// [`prepared_ctx`] for the generate request `body` states.
-    fn prepared_ctx_of(
+    pub(super) fn prepared_ctx_of(
         registry: Arc<WorkerRegistry>,
         accepted: Option<Instant>,
         body: serde_json::Value,
@@ -13377,7 +15210,9 @@ mod tests {
 
     /// A prefill/decode stage over `worker_registry` with independent round-robin
     /// prefill and decode policies and no admission.
-    fn round_robin_pd_stage(worker_registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
+    pub(super) fn round_robin_pd_stage(
+        worker_registry: Arc<WorkerRegistry>,
+    ) -> WorkerSelectionStage {
         let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
         policy_registry
             .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));
@@ -16120,6 +17955,7 @@ mod tests {
             None,
             inputs,
             Stated::nothing,
+            None,
         );
         let Ok(pair) = pair else {
             panic!("the engine places the pair");
@@ -16621,6 +18457,7 @@ mod tests {
                 },
                 decode_vision: false,
                 image_fanout: false,
+                partition: CachePartitionDemand::default(),
             },
             None,
         );
@@ -16658,6 +18495,7 @@ mod tests {
                 },
                 decode_vision: false,
                 image_fanout: false,
+                partition: CachePartitionDemand::default(),
             },
             None,
         );
@@ -16712,6 +18550,7 @@ mod tests {
                     },
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 },
                 None,
             )
@@ -16771,6 +18610,7 @@ mod tests {
                     },
                     decode_vision: false,
                     image_fanout: false,
+                    partition: CachePartitionDemand::default(),
                 },
                 None,
             )
@@ -16811,6 +18651,7 @@ mod tests {
                         },
                         decode_vision: false,
                         image_fanout: false,
+                        partition: CachePartitionDemand::default(),
                     },
                     None,
                 )

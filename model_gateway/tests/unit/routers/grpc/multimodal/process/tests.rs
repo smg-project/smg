@@ -145,6 +145,94 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
     });
 }
 
+/// A request dropped while its task queues behind a busy pool withdraws its
+/// work: at the drop the closure and what it owns are freed, and once the
+/// pool has drained every task has recorded its wait and none ran its work.
+#[test]
+fn a_dropped_request_withdraws_its_queued_pool_work() {
+    use std::{
+        future::Future,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc as std_mpsc,
+        },
+        task::Poll,
+    };
+
+    use tokio::sync::oneshot;
+
+    const PAYLOAD: usize = 65_536;
+    /// Bytes a queued closure owns, taken off the count when they are freed.
+    struct Held(Vec<u8>, Arc<AtomicUsize>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.1.fetch_sub(self.0.len(), Ordering::SeqCst);
+        }
+    }
+
+    for requests in [8_usize, 64, 512] {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("a runtime");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(AtomicUsize::new(0));
+        runtime.block_on(async {
+            // The pool's one thread is held, so every task below queues.
+            let (taken_tx, taken_rx) = oneshot::channel();
+            let (release_tx, release_rx) = std_mpsc::channel::<()>();
+            let hold = tokio::task::spawn_blocking(move || {
+                let _ = taken_tx.send(());
+                let _ = release_rx.recv();
+            });
+            taken_rx.await.expect("the hold took the thread");
+
+            for _ in 0..requests {
+                held.fetch_add(PAYLOAD, Ordering::SeqCst);
+                let payload = Held(vec![7_u8; PAYLOAD], Arc::clone(&held));
+                let ran = Arc::clone(&ran);
+                let recorded = Arc::clone(&recorded);
+                let mut request = Box::pin(on_pool_recording(
+                    move || {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        payload.0.len()
+                    },
+                    move |_waited| {
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                    },
+                ));
+                // Polled once, so its task is queued behind the hold, then dropped.
+                std::future::poll_fn(|cx| {
+                    let _ = request.as_mut().poll(cx);
+                    Poll::Ready(())
+                })
+                .await;
+                drop(request);
+            }
+            assert_eq!(
+                held.load(Ordering::SeqCst),
+                0,
+                "{requests} dropped requests still hold their work"
+            );
+
+            release_tx.send(()).expect("the hold is waiting");
+            hold.await.expect("the hold ran");
+            // One thread and a queue in order: this task runs behind every one above.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("the marker ran");
+        });
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "withdrawn work ran");
+        assert_eq!(
+            recorded.load(Ordering::SeqCst),
+            requests,
+            "a withdrawn task records its wait all the same"
+        );
+    }
+}
+
 /// The production wiring: `on_pool` records the wait as the `pool_queue`
 /// stage of the model's histogram. The record happens on the pool thread,
 /// so the test reads the binary's one process-wide recorder
@@ -409,6 +497,53 @@ fn video_sampling_reads_the_processors_config() {
     }
 }
 
+/// A rate the request states outside the range a part's own rate is held to
+/// is read by [`FrameSampling::UpTo`] alone, whose loader holds a rate to no
+/// range; under every other placement it is no rate, and the rate of the
+/// start or of the family stands, as for a request that states none.
+#[test]
+fn a_requests_rate_outside_a_parts_range_is_the_budget_loaders_alone() {
+    let registry = ModelRegistry::new();
+    let mut budgeted = 0;
+    for name in registry.spec_names() {
+        let config = MultimodalModelConfig::new(
+            serde_json::json!({"model_type": name}),
+            PreProcessorConfig::default(),
+            None,
+        );
+        let Some(spec) = registry.lookup(&ModelMetadata {
+            model_id: name,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        }) else {
+            continue;
+        };
+        let read = |start, request| video_sampling(spec, &config, None, start, request, None);
+        let (unstated, placement) = read(None, None);
+        let budget_rule = matches!(placement, FrameSampling::UpTo { .. });
+        budgeted += usize::from(budget_rule);
+        for wide in [0.1, 0.19, 5.1, 10.0] {
+            for start in [None, Some(4.0)] {
+                let expected = if budget_rule {
+                    Some(wide)
+                } else {
+                    start.or(unstated)
+                };
+                assert_eq!(
+                    read(start, Some(wide)).0,
+                    expected,
+                    "{name}: {wide} {start:?}"
+                );
+            }
+        }
+        // Both ends of the range are a rate under every placement.
+        for edge in [0.2, 5.0] {
+            assert_eq!(read(Some(4.0), Some(edge)).0, Some(edge), "{name}: {edge}");
+        }
+    }
+    assert!(budgeted > 0, "no family's placement reads a frame budget");
+}
+
 /// A count of frames the request states lowers the frame budget in force (the
 /// engine start's, else the family's own) for every family sampled as
 /// [`FrameSampling::UpTo`], never raises it, and moves no other placement.
@@ -444,6 +579,13 @@ fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
             continue;
         };
         budgeted += 1;
+        // The rate handed to the clips is the loader's under this placement:
+        // a default of the family's own would bound every clip by it.
+        assert_eq!(
+            video_sampling(spec, &config, None, None, None, None).0,
+            None,
+            "{name}"
+        );
 
         // (the start's budget, the request's count, the budget in force)
         for (start, request, budget) in [
@@ -1132,7 +1274,9 @@ async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() 
 /// A count of frames the request states reaches the clips the gateway's own
 /// pipeline fetches: under every family sampled as [`FrameSampling::UpTo`]
 /// the one-second clip of eight frames comes back as the two frames the
-/// request asks for, where the family's own budget keeps all eight.
+/// request asks for, where the family's own budget keeps all eight. A rate
+/// the request states bounds them as the engine's loader counts, and clips
+/// of different frames share no hash.
 #[tokio::test]
 #[expect(
     clippy::print_stderr,
@@ -1201,18 +1345,42 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
             transparency: TransparencyPolicy::KeepAlpha,
             encoder_budget: None,
         };
-        // (the count the request states, the frames of the clip fetched)
-        for (count, frames) in [(None, 8), (NonZeroU16::new(2), 2)] {
+        // (the rate and the count the request states, the frames of the clip
+        // fetched): the clip is one second long, so a rate of 5 gives five of
+        // its eight frames, as the engine's loader takes the smaller of its
+        // count and `floor(duration x rate)`. A rate of 2 is the rate a clip
+        // is sampled at when none is stated. The loader holds a rate to no
+        // range: 0.1 gives no whole frame, so the one frame at least, and 7.5
+        // gives seven, both outside the range a part's own rate is held to.
+        let mut identities = HashMap::new();
+        for (rate, count, frames) in [
+            (None, None, 8),
+            (Some(0.1), None, 1),
+            (Some(7.5), None, 7),
+            (None, NonZeroU16::new(2), 2),
+            (Some(5.0), None, 5),
+            (Some(5.0), NonZeroU16::new(2), 2),
+            (Some(2.0), None, 2),
+        ] {
             let plan = MediaPlan::new([MediaContentPart::VideoUrl {
                 url: url.clone(),
                 uuid: None,
                 fps: None,
                 max_long_side_pixel: None,
             }])
-            .with_request_words(|| (None, count), || (None, None));
+            .with_request_words(|| (rate, count), || (None, None));
 
             let fetched = fetch_media(plan, &ctx).await.unwrap();
-            assert_eq!(fetched.counts().video_frames, frames, "{name}: {count:?}");
+            assert_eq!(
+                fetched.counts().video_frames,
+                frames,
+                "{name}: {rate:?} {count:?}"
+            );
+            // Clips of different frames never share the identity the caches
+            // and the engine key off.
+            if let Some(seen) = identities.insert(fetched.videos[0].hash.clone(), frames) {
+                assert_eq!(seen, frames, "{name}: {rate:?} {count:?} shares a hash");
+            }
         }
     }
     assert!(budgeted > 0, "no family's placement reads a frame budget");

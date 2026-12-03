@@ -124,6 +124,35 @@ fn media_for(
     }
 }
 
+/// A prompt long enough for the blocking pool is lent to its encode and is the
+/// stage's again, whole and in place, once the prompt is prepared: the stages
+/// read the rendered text behind this call.
+#[tokio::test]
+async fn a_prompt_encoded_on_the_blocking_pool_is_the_stages_again() {
+    let (mut ctx, tokenizer) = context().await;
+    let prompt = "Hello world ".repeat(1 << 16);
+    let mut text = prompt.clone();
+    let address = text.as_ptr();
+
+    let Ok(rendered) = prepare_rendered_prompt(
+        &mut ctx,
+        &tokenizer,
+        &mut text,
+        PromptEncoding::FromText,
+        None,
+        &[],
+        "test",
+    )
+    .await
+    else {
+        panic!("a prompt with no media is prepared");
+    };
+    let expected = tokenizer.encode(&prompt, false).unwrap();
+    assert_eq!(rendered.token_ids, expected.token_ids());
+    assert!(text == prompt, "the lent text came back whole");
+    assert_eq!(text.as_ptr(), address, "the text came back, not a copy");
+}
+
 /// A rendered prompt whose anchors do not match the plan is refused by
 /// name before any media is fetched: one image planned, no anchor
 /// token in the prompt.
@@ -137,7 +166,7 @@ async fn a_prompt_whose_anchors_miss_the_plan_is_refused_by_name() {
     let Err(response) = prepare_rendered_prompt(
         &mut ctx,
         &tokenizer,
-        "Hello world",
+        &mut "Hello world".to_string(),
         PromptEncoding::FromText,
         Some(media),
         &[],
@@ -177,7 +206,7 @@ async fn a_processing_failure_with_no_client_verdict_keeps_the_error_line() {
     let Err(response) = prepare_rendered_prompt(
         &mut ctx,
         &tokenizer,
-        "Hello token",
+        &mut "Hello token".to_string(),
         PromptEncoding::FromText,
         Some(media),
         &[],
@@ -223,7 +252,7 @@ async fn media_a_worker_processes_itself_leaves_as_references_with_the_pin_set()
     let Ok(rendered) = prepare_rendered_prompt(
         &mut ctx,
         &tokenizer,
-        "Hello world",
+        &mut "Hello world".to_string(),
         PromptEncoding::FromText,
         Some(media),
         &[],
@@ -266,7 +295,7 @@ async fn kept_references_carry_the_specs_answer_on_the_grids() {
         let Ok(rendered) = prepare_rendered_prompt(
             &mut ctx,
             &tokenizer,
-            "Hello world",
+            &mut "Hello world".to_string(),
             PromptEncoding::FromText,
             Some(media),
             &[],
@@ -319,7 +348,7 @@ async fn hinted_media_forwarded_to_workers_that_apply_hints_sets_the_hint_demand
         let rendered = match prepare_rendered_prompt(
             &mut ctx,
             &tokenizer,
-            "Hello world",
+            &mut "Hello world".to_string(),
             PromptEncoding::FromText,
             Some(media),
             &[],
@@ -386,7 +415,7 @@ async fn a_hinted_request_pinned_to_sglang_keeps_its_hints_with_the_router() {
         let prepared = prepare_rendered_prompt(
             &mut ctx,
             &tokenizer,
-            "Hello world",
+            &mut "Hello world".to_string(),
             PromptEncoding::FromText,
             Some(media),
             &[],
@@ -417,7 +446,7 @@ async fn a_prompt_without_media_is_the_renderers_tokens_and_nothing_else() {
     let Ok(rendered) = prepare_rendered_prompt(
         &mut ctx,
         &tokenizer,
-        "Hello world",
+        &mut "Hello world".to_string(),
         PromptEncoding::FromText,
         None,
         &[],
@@ -587,7 +616,7 @@ async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
         let Err(response) = prepare_rendered_prompt(
             &mut ctx,
             &tokenizer,
-            text,
+            &mut text.to_string(),
             PromptEncoding::FromText,
             Some(media),
             &[],
@@ -633,7 +662,7 @@ async fn media_the_gateway_resolves_to_process_is_refused_before_the_fetch() {
         let Err(response) = prepare_rendered_prompt(
             &mut ctx,
             &tokenizer,
-            "Hello token",
+            &mut "Hello token".to_string(),
             PromptEncoding::FromText,
             Some(media),
             &[],

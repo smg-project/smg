@@ -144,8 +144,8 @@ fn held<'a>(
 /// shed is on the side that decision's shed names. Where the route's rule
 /// took no worker of a list behind the call's first ask, that is the
 /// list's side for a pair held to its named prefill alone, the named
-/// prefill's first, and none for an encode request the pass is laid for
-/// ([`again`](super::pair::again)). Where the call had no worker for its
+/// prefill's first ([`again`](super::pair::again)), with an encode pass
+/// laid for the request and with none. Where the call had no worker for its
 /// asks it is on `unsent`, the side its last ask could not send to
 /// ([`Call::unsent`]): none for a single request, and none for an encode
 /// request the pass is laid for, whose walk writes none. Any other answer
@@ -363,9 +363,8 @@ pub(super) fn single<'a>(
 /// names none, and `Some(None)` where its text is no number
 /// ([`KeySources::target`](crate::document::KeySources::target)).
 pub(super) fn number(spec: &AppliedSpec, request: &PlaceRequest<'_>) -> Option<Option<u32>> {
-    let sources = spec.key_sources_for(request.model, request.phase());
-    let headers = request.headers;
-    sources.and_then(|sources| sources.target(|name| headers.header(name)))
+    let sources = spec.key_sources_for(request.model, request.phase())?;
+    sources.target_by(&super::ByKeptName(request.headers))
 }
 
 /// What holds a pair to the workers its request names: the number
@@ -495,9 +494,12 @@ fn taking(
 /// pool no decode counts
 /// so, and then no prefill is counted. Where no prefill is counted at all,
 /// the pair is placed as one that names no worker
-/// ([`super::pair::place`]), and a pool its binding sheds is shed there as
+/// ([`super::pair::asks`]), and a pool its binding sheds is shed there as
 /// it is for any pair. A side masked whole is placed so too: that decision
-/// lifts a mask no hold stands on as its last resort.
+/// lifts a mask no hold stands on as its last resort. One thing differs
+/// from a pair that names no worker: under a picker that takes turns its
+/// rule is asked of no list ahead of its first ask
+/// ([`super::pair::Ahead`]). The count asked it.
 /// Unlike a single request it keeps its routing value
 /// there: under the plain ring that value keeps no prefill of a pair over a
 /// veto.
@@ -561,7 +563,8 @@ pub(super) fn pair<'a>(
 /// header, and changes nothing else of its answer.
 ///
 /// One that names a worker and that the encode pass is not laid for
-/// ([`super::pair::laid`]) is its pair's alone: it states no items
+/// (`EncodeItems::lays_a_pass`, the pass's own test) is its pair's alone:
+/// it states no items
 /// ([`PlaceRequest::encode`]), or none by an empty list, and holds its
 /// decode to no images. It is answered as a pair that names that worker
 /// is, by the pair's own arm over the pair's two lists ([`pair`]), which
@@ -578,7 +581,7 @@ pub(super) fn pair<'a>(
 /// the pair held to the places the number reached, and a miss is the
 /// pair's shed under [`TARGET_WORKER`] ([`held_miss`]). Where no prefill
 /// is counted, it is placed as any encode request
-/// ([`super::encode::place`]).
+/// ([`super::encode::asks`]), with no rule asked ahead of its first ask.
 ///
 /// What the call answers for its encoders, or over its lists whole,
 /// stands as it is ([`for_encoders`]): a shed its decision made so, and
@@ -640,7 +643,8 @@ pub(super) fn encode<'a>(
     let Some(held) = engine.caught(read).map_err(Unplaced::Refused)? else {
         return super::encode::three(engine, request, lists);
     };
-    match request.encode.filter(|_| super::pair::laid(request)) {
+    let pixels = request.media.holds_pixels();
+    match request.encode.filter(|items| items.lays_a_pass(pixels)) {
         Some(items) => {
             let items = super::encode::ringed(request, items);
             named(engine, request, &lists.pair, held, (lists, items))
@@ -662,12 +666,15 @@ trait Beside<'a>: Copy {
     fn demands(self, request: &PlaceRequest<'a>) -> Demands;
 
     /// The call of a request whose pair has no prefill to count, over the
-    /// pair's `lists` as they were handed.
+    /// pair's `lists` as they were handed. `ruled_out` says whether the
+    /// request's rule alone left the count nobody
+    /// ([`super::pair::nobody_named`]).
     fn unnamed(
         self,
         engine: Loaded<'static, '_>,
         request: &PlaceRequest<'a>,
         lists: &PairLists<'_>,
+        ruled_out: &dyn Fn() -> bool,
         call: &mut Call,
     ) -> Result<Placement<'a>, Unplaced>;
 
@@ -715,9 +722,12 @@ impl<'a> Beside<'a> for Alone {
         engine: Loaded<'static, '_>,
         request: &PlaceRequest<'a>,
         lists: &PairLists<'_>,
+        ruled_out: &dyn Fn() -> bool,
         call: &mut Call,
     ) -> Result<Placement<'a>, Unplaced> {
-        super::pair::place(engine, request, lists, call)
+        // A request that names its worker is not held ahead of its first
+        // ask (`pair::Ahead`): its count asked the rule.
+        super::pair::unnamed(engine, request, lists, ruled_out, call)
     }
 
     fn decode_alone(
@@ -740,7 +750,7 @@ impl<'a> Beside<'a> for Alone {
         call: &mut Call,
     ) -> Result<Placement<'a>, Unplaced> {
         let lent = WorkerLists::Pair(held_to);
-        super::pair::asks(engine, request, &held_to, &lent, call)
+        super::pair::asks::<true, false>(engine, request, &held_to, &lent, call)
     }
 
     fn held(self, unplaced: Unplaced, call: &Call) -> Unplaced {
@@ -772,10 +782,13 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         engine: Loaded<'static, '_>,
         request: &PlaceRequest<'a>,
         _: &PairLists<'_>,
+        ruled_out: &dyn Fn() -> bool,
         call: &mut Call,
     ) -> Result<Placement<'a>, Unplaced> {
         let (lists, items) = self;
-        super::encode::place(engine, request, lists, items, call)
+        // A request that names its worker is not held ahead of its first
+        // ask (`pair::Ahead`): its count asked the rule.
+        super::encode::unnamed(engine, request, lists, items, ruled_out, call)
     }
 
     /// An encode request's decision counts no number of its decode side:
@@ -808,7 +821,7 @@ impl<'a> Beside<'a> for Three<'_, '_> {
             ..*lists
         };
         let lent = WorkerLists::Encode(held_to);
-        super::encode::asks(engine, request, &held_to, items, &lent, call)
+        super::encode::asks::<true, false>(engine, request, &held_to, items, &lent, call)
     }
 
     /// The pair's mapping, less what the call answered for its encoders
@@ -891,7 +904,11 @@ fn named<'a, B: Beside<'a>>(
     let steers = || spec.engine().steers_all_vetoed(request.model);
     let named = (named, decode_named);
     let reached = reached_pair(lists, counted, named, request.admits, steers);
-    held_pair(engine, request, lists, beside, reached, call)
+    // Whether the rule alone left that count nobody: a count that asks no
+    // rule counts a prefill. Asked where the request's own counted none.
+    let unruled = || reached_pair(lists, counted, named, None, steers);
+    let ruled_out = || unruled() != ReachedPair::NoneToCount;
+    held_pair(engine, request, lists, beside, (reached, &ruled_out), call)
 }
 
 /// Where the number a pair names its workers by reaches
@@ -1000,8 +1017,11 @@ pub(crate) fn reached_pair(
 /// The asks of a pair's call behind its count ([`reached_pair`]), held to
 /// the places the count reached: the prefill's, and the decode's where
 /// the count read the decode's number. Where there was no prefill to
-/// count, the pair is placed as one that names no worker
-/// ([`super::pair::place`]).
+/// count, the pair is placed as one that names no worker, with no rule
+/// asked ahead of its first ask ([`super::pair::unnamed`]). `ruled_out`
+/// says whether the request's rule alone left the count nobody: a count
+/// that asks no rule counts a prefill
+/// ([`super::pair::nobody_named`]).
 ///
 /// An encode request's call asks as an encode request's does
 /// ([`Beside::asks`]), lent its three lists with the pair held to the same
@@ -1020,11 +1040,13 @@ fn held_pair<'a, B: Beside<'a>>(
     request: &PlaceRequest<'a>,
     lists: &PairLists<'_>,
     beside: B,
-    reached: ReachedPair,
+    (reached, ruled_out): (ReachedPair, &dyn Fn() -> bool),
     mut call: Call,
 ) -> Result<Placement<'a>, Unplaced> {
     let (prefill, decode) = match reached {
-        ReachedPair::NoneToCount => return beside.unnamed(engine, request, lists, &mut call),
+        ReachedPair::NoneToCount => {
+            return beside.unnamed(engine, request, lists, ruled_out, &mut call);
+        }
         ReachedPair::NoWorker(side) => return Err(missed(Some(side))),
         ReachedPair::Places(prefill, decode) => ([prefill], decode.map(|decode| [decode])),
     };
@@ -1044,8 +1066,7 @@ fn held_pair<'a, B: Beside<'a>>(
     // was. Held to its prefill alone, the call asks again as any pair's
     // does, and its rule is asked of that one place: a rule that then
     // takes no worker of a list sheds the request on that list's side,
-    // the named prefill's first, and on none where the encode pass is
-    // laid for it.
+    // the named prefill's first.
     call.named = if decode.is_some() {
         super::Named::Both
     } else {
@@ -1077,7 +1098,10 @@ fn held_pair<'a, B: Beside<'a>>(
 /// its first.
 ///
 /// Where no prefill opens the pair, the header is not read, and the pair
-/// is placed as one that names no worker. A prefill opens it where it is
+/// is placed as one that names no worker, with no rule asked ahead of its
+/// first ask ([`super::pair::Ahead`]). Where the rule alone left none
+/// that opens it, the call's first decision takes no turn of a list
+/// ([`super::pair::unnamed`]). A prefill opens it where it is
 /// read as [`pair`] reads its prefills (the same places, mask, test and
 /// rule) and a decode counted here partners it. So no decode that can be
 /// sent to opens none: the binding's rule for decodes that are all over
@@ -1126,7 +1150,12 @@ fn decode_alone<'a>(
 ) -> Result<Placement<'a>, Unplaced> {
     let lifts = || engine.document.spec.engine().lifts_prefills(request.model);
     let Some(decodes) = opened(lists, counted, request.admits, lifts) else {
-        return super::pair::place(engine, request, lists, &mut call);
+        // A request that names its worker is not held ahead of its first
+        // ask (`pair::Ahead`): its count asked the rule. Whether the rule
+        // alone left it nobody: a read that asks no rule finds a prefill
+        // that opens the pair.
+        let ruled_out = || opened(lists, counted, None, lifts).is_some();
+        return super::pair::unnamed(engine, request, lists, &ruled_out, &mut call);
     };
     // The rule's prefills, found ahead of the first ask: the asks behind
     // it find no places again, and two asks are the call's.
@@ -1144,7 +1173,7 @@ fn decode_alone<'a>(
         ..*lists
     };
     let lent = WorkerLists::Pair(held_to);
-    let placed = super::pair::asks(engine, request, &held_to, &lent, &mut call);
+    let placed = super::pair::asks::<true, false>(engine, request, &held_to, &lent, &mut call);
     // Each pair the asks named held the one decode: the shed is on the
     // side the call's last ask could not send to.
     placed.map_err(|unplaced| match unplaced {

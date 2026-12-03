@@ -251,7 +251,7 @@ async fn a_served_pinned_request_is_none_of_the_requests_its_policy_sent() {
         );
         given_up(&bed, &plain);
         let ended = a_completed(lease_of(&pinned).id, near);
-        lifecycle::completed(&bed.store, &hand, &ended).expect("the frame reads");
+        lifecycle::tests::completed(&bed.store, &hand, &ended).expect("the frame reads");
         let plain = bed.ask(sized(frame(5, 1_005), 1_000)).await;
         assert_eq!(
             picked(&plain),
@@ -319,7 +319,7 @@ async fn the_session_table_lists_a_worker_the_store_removed_until_it_returns() {
     };
     let pinned = picked(&bed.ask(keyed(1, 1_001)).await);
     assert_eq!(absent(&bed), 0, "every worker stands");
-    let row = bed.store.row(pinned).expect("the row");
+    let row = bed.reads.objects.read_row(pinned).expect("the row");
     let objects = &bed.reads.objects;
     let removed = objects.remove(&bed.store, pinned, row.revision);
     assert!(removed.is_some(), "the store took the worker out");

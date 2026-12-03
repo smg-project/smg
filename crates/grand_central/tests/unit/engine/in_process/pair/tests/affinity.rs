@@ -1104,7 +1104,7 @@ fn a_decode_that_reads_alone_keeps_its_prompts_decode() {
 /// The stock pair document over `policy` on both sides, under a
 /// sessions rule with no cap: `assignment` places a new key, and
 /// `kept` is the rule's word of a request it places.
-fn kept_document(policy: &str, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
+pub(super) fn kept_document(policy: &str, assignment: Assignment, kept: RulePlaced) -> PolicySpec {
     let mut document = PolicySpec::pair_presets(policy, policy).expect("the pair presets");
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
     let mut rule = stock.bindings[0].sessions.clone().expect("the stock rule");
@@ -1168,7 +1168,7 @@ fn a_decode_calls_verdict_hands_the_table_its_pairs_lease_date() {
             ..Target::default()
         });
         let first = *prefill.first().expect("a prefill");
-        targets.pair_under(&first, verdict, prefill.placing());
+        targets.pair_under(&first, verdict, prefill.placing(), false);
         Decision::Pick(Pick {
             targets,
             ..Pick::default()
@@ -1334,7 +1334,10 @@ fn the_decode_asked_again_writes_by_the_word_of_the_pair_that_holds_it() {
     };
     let untold = |decision: &Decision| decision.pick().expect("a pick").decode_untold();
     // The key is pinned, and its next request follows the pin: the rule
-    // placed that pair, and keeps it from the profile.
+    // placed that pair, and keeps it from the profile. Each decision
+    // reads the clock itself, and a pin stands for the rule's idle window
+    // of four hours: only a run stalled that long between the two loses
+    // it.
     decide(&prompt(&host, 1_000), Some(500), None);
     let sent = prompt(&host, 2_000);
     let followed = decide(&sent, Some(500), None);

@@ -856,7 +856,17 @@ mod neon {
 /// a time, reached only through a formula built without the detection, which
 /// none is. No `unsafe`: the words move through `bytemuck` casts of
 /// exact-size arrays.
+///
+/// A build with AVX2 on for all of its code runs that one-value arithmetic
+/// and calls no kernel: `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 on for all of its code calls no kernel"
+    )
+)]
 mod avx2 {
     use core::arch::x86_64::{
         __m128i, __m256, __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256,
@@ -866,9 +876,10 @@ mod avx2 {
         _mm256_srli_epi32, _mm256_sub_ps, _mm_or_si128, _mm_shuffle_epi8, _mm_srli_si128,
     };
 
-    use multiversion::{multiversion, target::match_target};
+    use multiversion::multiversion;
 
     use super::PatchGrid;
+    use crate::vision::rgb_runs::avx2::kernel_or_plain;
 
     /// Whether this core has the vector unit the formula runs on.
     pub(super) fn detected() -> bool {
@@ -879,20 +890,20 @@ mod avx2 {
     /// `src` into `dst`.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_bf16(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, reciprocal: f32) {
-        match_target! {
-            "x86_64+avx2" => write_bf16_avx2(dst, src, scale, offset, reciprocal),
-            _ => write_bf16_scalar(dst, src, scale, offset, reciprocal),
-        }
+        kernel_or_plain!(
+            write_bf16_avx2(dst, src, scale, offset, reciprocal),
+            write_bf16_scalar(dst, src, scale, offset, reciprocal)
+        );
     }
 
     /// `channel`'s `f32` words (four bytes each) for the pixel bytes of `src`
     /// into `dst`.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_f32(dst: &mut [u8], src: &[u8], scale: f32, offset: f32, divisor: f32) {
-        match_target! {
-            "x86_64+avx2" => write_f32_avx2(dst, src, scale, offset, divisor),
-            _ => write_f32_scalar(dst, src, scale, offset, divisor),
-        }
+        kernel_or_plain!(
+            write_f32_avx2(dst, src, scale, offset, divisor),
+            write_f32_scalar(dst, src, scale, offset, divisor)
+        );
     }
 
     /// The `bfloat16` words of the patches of `layout` over `rgb`, the image's
@@ -908,10 +919,10 @@ mod avx2 {
         offset: [f32; 3],
         reciprocal: [f32; 3],
     ) {
-        match_target! {
-            "x86_64+avx2" => write_bf16_patches_avx2(dst, rgb, layout, pad, scale, offset, reciprocal),
-            _ => write_bf16_patches_scalar(dst, rgb, layout, pad, scale, offset, reciprocal),
-        }
+        kernel_or_plain!(
+            write_bf16_patches_avx2(dst, rgb, layout, pad, scale, offset, reciprocal),
+            write_bf16_patches_scalar(dst, rgb, layout, pad, scale, offset, reciprocal)
+        );
     }
 
     /// 16 bytes as two vectors of eight `f32`s.
@@ -1211,20 +1222,20 @@ mod avx2 {
     /// mean comes off.
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_bf16_steps(dst: &mut [u8], src: &[u8], factor: f32, mean: f32) {
-        match_target! {
-            "x86_64+avx2" => write_bf16_steps_avx2(dst, src, factor, mean),
-            _ => write_bf16_steps_scalar(dst, src, factor, mean),
-        }
+        kernel_or_plain!(
+            write_bf16_steps_avx2(dst, src, factor, mean),
+            write_bf16_steps_scalar(dst, src, factor, mean)
+        );
     }
 
     /// [`write_bf16_steps`] with each word widened to its `f32` (four bytes
     /// each).
     #[multiversion(targets("x86_64+avx2"))]
     pub(super) fn write_f32_steps(dst: &mut [u8], src: &[u8], factor: f32, mean: f32) {
-        match_target! {
-            "x86_64+avx2" => write_f32_steps_avx2(dst, src, factor, mean),
-            _ => write_f32_steps_scalar(dst, src, factor, mean),
-        }
+        kernel_or_plain!(
+            write_f32_steps_avx2(dst, src, factor, mean),
+            write_f32_steps_scalar(dst, src, factor, mean)
+        );
     }
 
     /// The bits of `value * factor - mean` for eight `f32`s with the

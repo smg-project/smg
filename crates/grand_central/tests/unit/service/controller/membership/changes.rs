@@ -107,7 +107,10 @@ fn a_drain_answers_the_status_change_and_a_removal_the_row_as_it_last_stood() {
     let told = door
         .deregister(&operator(), under(TERM), &drain)
         .expect("draining still");
-    let stood = store.row(WorkerId(row.id)).expect("the row stands");
+    let stood = door
+        .objects
+        .told_row(&store, WorkerId(row.id))
+        .expect("the row stands");
     assert_eq!(
         told.event,
         Some(Event::Relabelled(super::super::worker_wire::row(&stood)))
@@ -139,7 +142,7 @@ fn a_drain_answers_the_status_change_and_a_removal_the_row_as_it_last_stood() {
         }))
     );
     assert_eq!((told.membership_epoch, told.seq, store.epoch()), (3, 4, 3));
-    assert_eq!(store.by_key(URL), None);
+    assert_eq!(door.objects.read_row_under(URL), None);
     let gone = door
         .deregister(&operator(), under(TERM), &removal)
         .expect_err("gone");
@@ -183,7 +186,10 @@ fn a_drain_ends_with_the_registration_it_named() {
         panic!("a replacement: {told:?}");
     };
     assert!(!replaced.state_carried);
-    let anew = store.by_key(URL).expect("the new row");
+    let anew = door
+        .objects
+        .told_row_under(&store, URL)
+        .expect("the new row");
     assert_eq!(anew.status, WorkerStatus::Ready);
     let drain = proto::DeregisterWorkerRequest {
         worker_id: anew.id.0,
@@ -206,7 +212,9 @@ fn a_drain_ends_with_the_registration_it_named() {
     };
     assert!(!replaced.state_carried);
     assert_eq!(
-        store.by_key(URL).map(|row| row.status),
+        door.objects
+            .told_row_under(&store, URL)
+            .map(|row| row.status),
         Some(WorkerStatus::Ready)
     );
 }
@@ -229,7 +237,9 @@ fn a_rows_revision_counts_its_stated_facts_and_no_status_change() {
     door.deregister(&operator(), under(TERM), &drain)
         .expect("draining");
     assert_eq!(
-        store.by_key(URL).map(|row| (row.status, row.revision)),
+        door.objects
+            .told_row_under(&store, URL)
+            .map(|row| (row.status, row.revision)),
         Some((WorkerStatus::Draining, row.revision))
     );
     // A patch states a fact: the revision moves, the one before it is

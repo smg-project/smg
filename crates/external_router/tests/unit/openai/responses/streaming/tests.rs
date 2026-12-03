@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use openai_protocol::responses::ResponseInput;
+use smg_data_connector::ResponseStorage;
 
 use super::*;
 
@@ -706,6 +707,34 @@ async fn relayed_turn(
     tokio::join!(relay, read)
 }
 
+/// An upstream may open a second call before it closes the first. Each
+/// call is handed over at its own closing event: the first call's closing
+/// event does not hand over the second, whose arguments have not ended.
+#[tokio::test]
+async fn two_interleaved_calls_are_handed_over_each_at_its_own_closing_event() {
+    let turn = [
+        CREATED,
+        IN_PROGRESS,
+        CALL_ADDED,
+        SECOND_CALL_ADDED,
+        CALL_DONE,
+        CALL_ITEM_DONE,
+        SECOND_CALL_DONE,
+        SECOND_CALL_ITEM_DONE,
+        COMPLETED,
+    ];
+    let frames: Vec<reqwest::Result<Bytes>> = turn
+        .iter()
+        .map(|block| Ok(Bytes::from(format!("{block}\n\n"))))
+        .collect();
+    let mut upstream = futures_util::stream::iter(frames);
+    let (handed_over, _wire) = relayed_turn(&mut upstream).await;
+    assert_eq!(
+        handed_over,
+        [vec!["call_1".to_string()], vec!["call_2".to_string()]]
+    );
+}
+
 /// One upstream turn that asks for two tools is handed over call by
 /// call: the first relay ends at the first call with that call alone
 /// pending; the next, on the same stream, drops the upstream's own
@@ -918,6 +947,114 @@ const FAILED: &str = "event: response.failed\ndata: {\"type\":\"response.failed\
                       \"output\":[]}}";
 const ERROR: &str = "event: error\ndata: {\"type\":\"error\",\"sequence_number\":5,\"code\":\
                      \"server_error\",\"message\":\"the upstream failed\",\"param\":null}";
+/// A message the upstream opens first in its turn, at output index 0,
+/// ahead of the turn's call.
+const FIRST_MESSAGE_ADDED: &str = "event: response.output_item.added\ndata: {\"type\":\
+                                   \"response.output_item.added\",\"sequence_number\":1,\
+                                   \"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\
+                                   \"msg_0\",\"status\":\"in_progress\",\"role\":\"assistant\",\
+                                   \"content\":[]}}";
+const FIRST_MESSAGE_DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\
+                                   \"response.output_text.delta\",\"sequence_number\":2,\
+                                   \"item_id\":\"msg_0\",\"output_index\":0,\"content_index\":0,\
+                                   \"delta\":\"first\"}";
+const FIRST_MESSAGE_ITEM_DONE: &str = "event: response.output_item.done\ndata: {\"type\":\
+                                       \"response.output_item.done\",\"sequence_number\":3,\
+                                       \"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\
+                                       \"msg_0\",\"status\":\"completed\",\"role\":\"assistant\",\
+                                       \"content\":[{\"type\":\"output_text\",\"text\":\"first\",\
+                                       \"annotations\":[]}]}}";
+/// The terminal event of a turn that holds the message of
+/// [`FIRST_MESSAGE_ADDED`] and the call of [`SECOND_CALL_ADDED`]: it lists
+/// both, the way the public API lists the items of a turn.
+const COMPLETED_WITH_ITS_ITEMS: &str = "event: response.completed\ndata: {\"type\":\
+                                        \"response.completed\",\"sequence_number\":7,\
+                                        \"response\":{\"id\":\"resp_1\",\"object\":\"response\",\
+                                        \"created_at\":1,\"model\":\"m\",\"status\":\"completed\",\
+                                        \"output\":[{\"type\":\"message\",\"id\":\"msg_0\",\
+                                        \"status\":\"completed\",\"role\":\"assistant\",\
+                                        \"content\":[{\"type\":\"output_text\",\"text\":\"first\",\
+                                        \"annotations\":[]}]},{\"type\":\"function_call\",\"id\":\
+                                        \"fc_2\",\"call_id\":\"call_2\",\"name\":\"lookup\",\
+                                        \"arguments\":\"{}\",\"status\":\"completed\"}]}}";
+
+/// [`FIRST_MESSAGE_ADDED`] for a message that carries no `id`.
+const IDLESS_MESSAGE_ADDED: &str = "event: response.output_item.added\ndata: {\"type\":\
+                                    \"response.output_item.added\",\"sequence_number\":1,\
+                                    \"output_index\":0,\"item\":{\"type\":\"message\",\
+                                    \"status\":\"in_progress\",\"role\":\"assistant\",\
+                                    \"content\":[]}}";
+const IDLESS_MESSAGE_DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\
+                                    \"response.output_text.delta\",\"sequence_number\":2,\
+                                    \"output_index\":0,\"content_index\":0,\"delta\":\"first\"}";
+const IDLESS_MESSAGE_ITEM_DONE: &str = "event: response.output_item.done\ndata: {\"type\":\
+                                        \"response.output_item.done\",\"sequence_number\":3,\
+                                        \"output_index\":0,\"item\":{\"type\":\"message\",\
+                                        \"status\":\"completed\",\"role\":\"assistant\",\
+                                        \"content\":[{\"type\":\"output_text\",\"text\":\
+                                        \"first\",\"annotations\":[]}]}}";
+/// [`COMPLETED_WITH_ITS_ITEMS`] for the message of
+/// [`IDLESS_MESSAGE_ADDED`]: the list holds it with no `id`.
+const COMPLETED_WITH_ITS_IDLESS_MESSAGE: &str = "event: response.completed\ndata: {\"type\":\
+    \"response.completed\",\"sequence_number\":7,\"response\":{\"id\":\"resp_1\",\"object\":\
+    \"response\",\"created_at\":1,\"model\":\"m\",\"status\":\"completed\",\"output\":[{\"type\":\
+    \"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\
+    \"output_text\",\"text\":\"first\",\"annotations\":[]}]},{\"type\":\"function_call\",\"id\":\
+    \"fc_2\",\"call_id\":\"call_2\",\"name\":\"lookup\",\"arguments\":\"{}\",\"status\":\
+    \"completed\"}]}}";
+/// [`EMPTY_CALL_DONE`] for the call of [`SECOND_CALL_ADDED`].
+const WAITING_CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
+                                 \"response.function_call_arguments.done\",\"sequence_number\":5,\
+                                 \"item_id\":\"fc_2\",\"output_index\":1}";
+
+/// A call for `app_fn`, a function the request of [`Cut::ClientCall`]
+/// declares itself, streamed whole at the output index behind the first
+/// call.
+const CLIENT_CALL_ADDED: &str = "event: response.output_item.added\ndata: {\"type\":\
+                                 \"response.output_item.added\",\"sequence_number\":4,\
+                                 \"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\
+                                 \"fc_9\",\"call_id\":\"call_9\",\"name\":\"app_fn\",\
+                                 \"arguments\":\"\"}}";
+const CLIENT_CALL_DELTA: &str = "event: response.function_call_arguments.delta\ndata: {\"type\":\
+                                 \"response.function_call_arguments.delta\",\
+                                 \"sequence_number\":5,\"item_id\":\"fc_9\",\"output_index\":1,\
+                                 \"delta\":\"{}\"}";
+const CLIENT_CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
+                                \"response.function_call_arguments.done\",\"sequence_number\":6,\
+                                \"item_id\":\"fc_9\",\"output_index\":1,\"arguments\":\"{}\"}";
+const CLIENT_CALL_ITEM_DONE: &str = "event: response.output_item.done\ndata: {\"type\":\
+                                     \"response.output_item.done\",\"sequence_number\":7,\
+                                     \"output_index\":1,\"item\":{\"type\":\"function_call\",\
+                                     \"id\":\"fc_9\",\"call_id\":\"call_9\",\"name\":\"app_fn\",\
+                                     \"arguments\":\"{}\",\"status\":\"completed\"}}";
+/// The arguments of the call of [`CLIENT_CALL_ADDED`] in two pieces, each on
+/// a legacy `response.output_item.delta` event.
+const CLIENT_CALL_ITEM_DELTAS: [&str; 2] = [
+    "event: response.output_item.delta\ndata: {\"type\":\"response.output_item.delta\",\
+     \"sequence_number\":5,\"output_index\":1,\"delta\":{\"type\":\"function_call\",\
+     \"arguments\":\"{\"}}",
+    "event: response.output_item.delta\ndata: {\"type\":\"response.output_item.delta\",\
+     \"sequence_number\":6,\"output_index\":1,\"delta\":{\"type\":\"function_call\",\
+     \"arguments\":\"}\"}}",
+];
+/// The terminal event of the turn of [`Cut::ClientCallListed`]: it lists
+/// the turn's two calls, as the public API lists a turn's items.
+const COMPLETED_WITH_BOTH_CALLS: &str = "event: response.completed\ndata: {\"type\":\
+    \"response.completed\",\"sequence_number\":8,\"response\":{\"id\":\"resp_1\",\"object\":\
+    \"response\",\"created_at\":1,\"model\":\"m\",\"status\":\"completed\",\"output\":[\
+    {\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\
+    \"arguments\":\"{}\",\"status\":\"completed\"},{\"type\":\"function_call\",\"id\":\
+    \"fc_9\",\"call_id\":\"call_9\",\"name\":\"app_fn\",\"arguments\":\"{}\",\"status\":\
+    \"completed\"}]}}";
+/// A `function_call_arguments.done` event of the call of [`CALL_ADDED`]
+/// that carries no arguments.
+const EMPTY_CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
+                               \"response.function_call_arguments.done\",\"sequence_number\":2,\
+                               \"item_id\":\"fc_1\",\"output_index\":0}";
+/// [`EMPTY_CALL_DONE`] for the call of [`LATER_CALL_ADDED`].
+const LATER_EMPTY_CALL_DONE: &str = "event: response.function_call_arguments.done\ndata: {\"type\":\
+                                     \"response.function_call_arguments.done\",\
+                                     \"sequence_number\":7,\"item_id\":\"fc_3\",\"output_index\":2}";
 
 /// What the stub upstream of [`a_turn_cut_behind_its_first_call`] does
 /// behind the first complete call of its tool turn.
@@ -942,9 +1079,63 @@ enum Cut {
     /// A message opens, part of its text is streamed, a later call is
     /// streamed whole and the connection breaks.
     MessageThenWholeCall,
+    /// The second call's item opens and, while its arguments still stream,
+    /// a later call is streamed whole; then the connection breaks.
+    OpenCallThenWholeCall,
     /// A message is streamed whole, a later call is streamed whole and the
     /// turn ends with its terminal event: the turn is cut nowhere.
     Nowhere,
+    /// The request declares the function `app_fn` itself; a call for it is
+    /// streamed whole behind the first call and the turn ends with its
+    /// terminal event.
+    ClientCall,
+    /// [`Cut::ClientCall`] with a terminal event that lists the turn's
+    /// items.
+    ClientCallListed,
+    /// [`Cut::ClientCallListed`] with a call for `app_fn` that carries no
+    /// `id`, in its own events and in the terminal event's list alike.
+    ClientCallListedWithoutId,
+    /// [`Cut::ClientCall`] with no terminal event: the connection breaks
+    /// behind the closed call for `app_fn`.
+    ClientCallThenBreak,
+    /// [`Cut::ClientCall`] with a terminal event that ends the turn
+    /// unfinished behind the closed call for `app_fn`.
+    ClientCallThenTerminal(&'static str),
+    /// A later call of the session opens behind the first call, an empty
+    /// `function_call_arguments.done` event leaves it waiting for its
+    /// closing item, and the turn then ends unfinished with the given
+    /// terminal event: the call is handed over at that event.
+    WaitingCallThenTerminal(&'static str),
+    /// The request declares `app_fn` itself; a call for it opens behind
+    /// the first call and still streams when a later call of the session
+    /// is streamed whole; the stream then breaks.
+    OpenClientCallThenWholeCall,
+    /// [`Cut::OpenClientCallThenWholeCall`] with a call for `app_fn` fed by
+    /// the events given, in place of its one
+    /// `function_call_arguments.delta` event.
+    OpenClientCallFedBy(&'static [&'static str]),
+    /// The one call of the turn is closed by a
+    /// `function_call_arguments.done` event with no arguments and the
+    /// stream breaks before its closing item.
+    EmptyCallThenBreak,
+    /// No first call: the turn opens with a message, streamed whole, its
+    /// one call is streamed whole behind it and the turn ends with this
+    /// terminal event.
+    MessageAheadOfItsCall(&'static str),
+    /// No first call: the turn opens with a message, streamed whole, that
+    /// carries an `id` or none; an empty `function_call_arguments.done`
+    /// event leaves its one call waiting for its closing item and the turn
+    /// ends with this terminal event: the call is handed over at the end
+    /// of the stream, behind that event.
+    MessageAheadOfItsWaitingCall {
+        has_id: bool,
+        terminal: &'static str,
+    },
+    /// No first call: the turn opens with a message, streamed whole; a
+    /// call for `app_fn`, which the request declares itself, and a later
+    /// call of the session are streamed whole behind it and the turn ends
+    /// with its terminal event.
+    MessageAheadOfAClientCall,
 }
 
 /// [`a_limited_turn_cut_behind_its_first_call`] for a request with no
@@ -965,6 +1156,20 @@ async fn a_limited_turn_cut_behind_its_first_call(
     max_tool_calls: Option<u32>,
     client: reqwest::Client,
 ) -> (Vec<Value>, String) {
+    use smg_data_connector::MemoryResponseStorage;
+
+    let responses = Arc::new(MemoryResponseStorage::new());
+    a_limited_turn_stored_in(responses, cut, max_tool_calls, client).await
+}
+
+/// [`a_limited_turn_cut_behind_its_first_call`] for a request whose record
+/// is written to the response store given.
+async fn a_limited_turn_stored_in(
+    responses: Arc<dyn ResponseStorage>,
+    cut: Cut,
+    max_tool_calls: Option<u32>,
+    client: reqwest::Client,
+) -> (Vec<Value>, String) {
     use std::sync::{Arc, Mutex};
 
     use axum::{
@@ -974,9 +1179,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
         Json, Router,
     };
     use futures_util::stream::{self, BoxStream};
-    use smg_data_connector::{
-        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
-    };
+    use smg_data_connector::{MemoryConversationItemStorage, MemoryConversationStorage};
     use smg_mcp::McpConfig;
 
     use crate::{openai::context::StorageHandles, openai_bridge::FormatRegistry};
@@ -1006,6 +1209,16 @@ async fn a_limited_turn_cut_behind_its_first_call(
             ][..],
         ]
         .concat(),
+        Cut::OpenCallThenWholeCall => [
+            &first_call[..],
+            &[
+                SECOND_CALL_ADDED,
+                LATER_CALL_ADDED,
+                LATER_CALL_DONE,
+                LATER_CALL_ITEM_DONE,
+            ][..],
+        ]
+        .concat(),
         Cut::Nowhere => [
             &first_call[..],
             &[
@@ -1019,10 +1232,127 @@ async fn a_limited_turn_cut_behind_its_first_call(
             ][..],
         ]
         .concat(),
+        Cut::ClientCall => [
+            &first_call[..],
+            &[
+                CLIENT_CALL_ADDED,
+                CLIENT_CALL_DELTA,
+                CLIENT_CALL_DONE,
+                CLIENT_CALL_ITEM_DONE,
+                COMPLETED,
+            ][..],
+        ]
+        .concat(),
+        Cut::ClientCallListed | Cut::ClientCallListedWithoutId | Cut::ClientCallThenBreak => [
+            &first_call[..],
+            &[
+                CLIENT_CALL_ADDED,
+                CLIENT_CALL_DELTA,
+                CLIENT_CALL_DONE,
+                CLIENT_CALL_ITEM_DONE,
+            ][..],
+            if matches!(cut, Cut::ClientCallThenBreak) {
+                &[][..]
+            } else {
+                &[COMPLETED_WITH_BOTH_CALLS][..]
+            },
+        ]
+        .concat(),
+        Cut::ClientCallThenTerminal(event) => [
+            &first_call[..],
+            &[
+                CLIENT_CALL_ADDED,
+                CLIENT_CALL_DELTA,
+                CLIENT_CALL_DONE,
+                CLIENT_CALL_ITEM_DONE,
+                event,
+            ][..],
+        ]
+        .concat(),
+        Cut::WaitingCallThenTerminal(event) => [
+            &first_call[..],
+            &[LATER_CALL_ADDED, LATER_EMPTY_CALL_DONE, event][..],
+        ]
+        .concat(),
+        Cut::OpenClientCallThenWholeCall => [
+            &first_call[..],
+            &[
+                CLIENT_CALL_ADDED,
+                CLIENT_CALL_DELTA,
+                LATER_CALL_ADDED,
+                LATER_CALL_DONE,
+                LATER_CALL_ITEM_DONE,
+            ][..],
+        ]
+        .concat(),
+        Cut::OpenClientCallFedBy(events) => [
+            &first_call[..],
+            &[CLIENT_CALL_ADDED][..],
+            events,
+            &[LATER_CALL_ADDED, LATER_CALL_DONE, LATER_CALL_ITEM_DONE][..],
+        ]
+        .concat(),
+        Cut::EmptyCallThenBreak => vec![CREATED, IN_PROGRESS, CALL_ADDED, EMPTY_CALL_DONE],
         Cut::Stall => first_call.to_vec(),
+        Cut::MessageAheadOfItsCall(terminal) => vec![
+            CREATED,
+            IN_PROGRESS,
+            FIRST_MESSAGE_ADDED,
+            FIRST_MESSAGE_DELTA,
+            FIRST_MESSAGE_ITEM_DONE,
+            SECOND_CALL_ADDED,
+            SECOND_CALL_DONE,
+            SECOND_CALL_ITEM_DONE,
+            terminal,
+        ],
+        Cut::MessageAheadOfItsWaitingCall { has_id, terminal } => {
+            let [added, delta, done] = if has_id {
+                [
+                    FIRST_MESSAGE_ADDED,
+                    FIRST_MESSAGE_DELTA,
+                    FIRST_MESSAGE_ITEM_DONE,
+                ]
+            } else {
+                [
+                    IDLESS_MESSAGE_ADDED,
+                    IDLESS_MESSAGE_DELTA,
+                    IDLESS_MESSAGE_ITEM_DONE,
+                ]
+            };
+            vec![
+                CREATED,
+                IN_PROGRESS,
+                added,
+                delta,
+                done,
+                SECOND_CALL_ADDED,
+                WAITING_CALL_DONE,
+                terminal,
+            ]
+        }
+        Cut::MessageAheadOfAClientCall => vec![
+            CREATED,
+            IN_PROGRESS,
+            FIRST_MESSAGE_ADDED,
+            FIRST_MESSAGE_DELTA,
+            FIRST_MESSAGE_ITEM_DONE,
+            CLIENT_CALL_ADDED,
+            CLIENT_CALL_DELTA,
+            CLIENT_CALL_DONE,
+            CLIENT_CALL_ITEM_DONE,
+            LATER_CALL_ADDED,
+            LATER_CALL_DONE,
+            LATER_CALL_ITEM_DONE,
+            COMPLETED,
+        ],
     }
     .join("\n\n")
         + "\n\n";
+    let cut_turn = if matches!(cut, Cut::ClientCallListedWithoutId) {
+        cut_turn.replace("\"id\":\"fc_9\",", "")
+    } else {
+        cut_turn
+    };
     let answer = [CREATED, IN_PROGRESS, DELTA, COMPLETED].join("\n\n") + "\n\n";
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
     let seen = Arc::clone(&requests);
@@ -1047,14 +1377,29 @@ async fn a_limited_turn_cut_behind_its_first_call(
                     Cut::Break
                     | Cut::Message
                     | Cut::MessageThenOpenCall
-                    | Cut::MessageThenWholeCall => head
+                    | Cut::MessageThenWholeCall
+                    | Cut::OpenCallThenWholeCall
+                    | Cut::OpenClientCallThenWholeCall
+                    | Cut::OpenClientCallFedBy(_)
+                    | Cut::ClientCallThenBreak
+                    | Cut::EmptyCallThenBreak => head
                         .chain(stream::once(async {
                             tokio::time::sleep(Duration::from_millis(200)).await;
                             Err(io::Error::other("the upstream broke"))
                         }))
                         .boxed(),
                     Cut::Stall => head.chain(stream::pending()).boxed(),
-                    Cut::Terminal(_) | Cut::End | Cut::Nowhere => head.boxed(),
+                    Cut::Terminal(_)
+                    | Cut::End
+                    | Cut::Nowhere
+                    | Cut::ClientCall
+                    | Cut::ClientCallListed
+                    | Cut::ClientCallListedWithoutId
+                    | Cut::ClientCallThenTerminal(_)
+                    | Cut::WaitingCallThenTerminal(_)
+                    | Cut::MessageAheadOfItsCall(_)
+                    | Cut::MessageAheadOfItsWaitingCall { .. }
+                    | Cut::MessageAheadOfAClientCall => head.boxed(),
                 }
             };
             async move {
@@ -1076,6 +1421,21 @@ async fn a_limited_turn_cut_behind_its_first_call(
     if let Some(limit) = max_tool_calls {
         body["max_tool_calls"] = json!(limit);
     }
+    if matches!(
+        cut,
+        Cut::ClientCall
+            | Cut::ClientCallListed
+            | Cut::ClientCallListedWithoutId
+            | Cut::ClientCallThenBreak
+            | Cut::ClientCallThenTerminal(_)
+            | Cut::OpenClientCallThenWholeCall
+            | Cut::OpenClientCallFedBy(_)
+            | Cut::MessageAheadOfAClientCall
+    ) {
+        body["tools"] = json!([
+            { "type": "function", "name": "app_fn", "parameters": { "type": "object" } }
+        ]);
+    }
     let request: ResponsesRequest = serde_json::from_value(body.clone()).expect("a request");
     let req = StreamingRequest {
         url: format!("http://127.0.0.1:{port}/v1/responses"),
@@ -1084,7 +1444,7 @@ async fn a_limited_turn_cut_behind_its_first_call(
         previous_response_id: None,
         existing_mcp_list_tools_labels: Vec::new(),
         storage: StorageHandles {
-            response: Arc::new(MemoryResponseStorage::new()),
+            response: responses,
             conversation: Arc::new(MemoryConversationStorage::new()),
             conversation_item: Arc::new(MemoryConversationItemStorage::new()),
             request_context: None,
@@ -1367,6 +1727,551 @@ async fn a_message_completed_behind_a_call_stays_in_the_final_response() {
     );
 }
 
+/// A turn that runs a call of the session and holds a call for a function
+/// the request declares itself ends the loop: the upstream is not asked
+/// again, the client reads the events of its own call as the upstream wrote
+/// them, and the final response lists the call the loop ran and the
+/// client's `function_call` item, each once.
+#[tokio::test]
+async fn a_streamed_call_for_a_function_the_request_declares_is_left_to_the_client() {
+    use crate::test_support::http_client;
+
+    let (requests, text) = a_turn_cut_behind_its_first_call(Cut::ClientCall, http_client()).await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "the call waits for the client, the upstream is not asked again: {text}"
+    );
+    for event in [
+        "response.function_call_arguments.delta",
+        "response.function_call_arguments.done",
+    ] {
+        let frame = text
+            .split("\n\n")
+            .find(|frame| frame.starts_with(&format!("event: {event}\n")))
+            .unwrap_or_else(|| panic!("the client's own {event} event: {text}"));
+        assert!(frame.contains("\"item_id\":\"fc_9\""), "{frame}");
+    }
+    let terminal = text
+        .split("\n\n")
+        .find(|frame| frame.starts_with("event: response.completed\n"))
+        .and_then(|frame| frame.split_once("\ndata: "))
+        .and_then(|(_, data)| serde_json::from_str::<Value>(data).ok())
+        .unwrap_or_else(|| panic!("the terminal event: {text}"));
+    let items: Vec<String> = terminal["response"]["output"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}/{}",
+                        item["type"].as_str().unwrap_or("-"),
+                        item["name"].as_str().unwrap_or("-")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(items, ["mcp_call/lookup", "function_call/app_fn"], "{text}");
+}
+
+/// The items of the stream's terminal event as `type/name`.
+fn terminal_items(text: &str) -> Vec<String> {
+    let terminal = text
+        .split("\n\n")
+        .find(|frame| frame.starts_with("event: response.completed\n"))
+        .and_then(|frame| frame.split_once("\ndata: "))
+        .and_then(|(_, data)| serde_json::from_str::<Value>(data).ok())
+        .unwrap_or_else(|| panic!("the terminal event: {text}"));
+    terminal["response"]["output"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}/{}",
+                        item["type"].as_str().unwrap_or("-"),
+                        item["name"].as_str().unwrap_or("-")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The terminal event of such a turn may list the turn's items, as the
+/// public API does: the final response lists the client's call once, where
+/// the loop placed it, and not again from the upstream's own list.
+#[tokio::test]
+async fn a_client_call_the_terminal_event_lists_stands_once_in_the_final_response() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::ClientCallListed, http_client()).await;
+    assert_eq!(requests.len(), 1, "the upstream is not asked again: {text}");
+    assert_eq!(
+        terminal_items(&text),
+        ["mcp_call/lookup", "function_call/app_fn"],
+        "{text}"
+    );
+}
+
+/// A turn cut behind a call for a client function that the upstream closed
+/// ends the loop there too: the client holds that call whole, and a next
+/// request to the upstream would not carry it.
+#[tokio::test]
+async fn a_turn_cut_behind_a_closed_client_call_ends_the_loop_there() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::ClientCallThenBreak, http_client()).await;
+    assert_eq!(requests.len(), 1, "the upstream is not asked again: {text}");
+    assert_eq!(
+        terminal_items(&text),
+        ["mcp_call/lookup", "function_call/app_fn"],
+        "{text}"
+    );
+}
+
+/// A function call's `id` is optional: a client's call that carries none is
+/// told in the upstream's own list by its type and `call_id`, and stands
+/// once all the same.
+#[tokio::test]
+async fn a_client_call_with_no_id_stands_once_in_the_final_response() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::ClientCallListedWithoutId, http_client()).await;
+    assert_eq!(requests.len(), 1, "the call waits for the client: {text}");
+    assert_eq!(
+        terminal_items(&text),
+        ["mcp_call/lookup", "function_call/app_fn"],
+        "{text}"
+    );
+}
+
+/// Only the item a caller took leaves the upstream's own list: an item of
+/// another type under the taken call's `call_id` stays, and so does a call
+/// nobody took.
+#[test]
+fn an_item_nobody_took_stays_in_the_upstreams_own_list() {
+    use crate::openai::responses::accumulator::StreamingResponseAccumulator;
+
+    let mut accumulator = StreamingResponseAccumulator::new();
+    accumulator.ingest_event(
+        Some("response.output_item.done"),
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_9","name":"app_fn","arguments":"{}"}}"#,
+    );
+    accumulator.ingest_event(
+        Some("response.completed"),
+        r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[{"type":"function_call","call_id":"call_9","name":"app_fn","arguments":"{}"},{"type":"custom_tool_call","call_id":"call_9","name":"app_fn","input":""},{"type":"function_call","call_id":"call_8","name":"app_fn","arguments":"{}"}]}}"#,
+    );
+    assert!(accumulator.take_output_item(0).is_some());
+
+    let response = accumulator
+        .into_final_response()
+        .expect("the upstream's payload");
+    let kept: Vec<String> = response["output"]
+        .as_array()
+        .expect("the listed items")
+        .iter()
+        .map(|item| format!("{}/{}", item["type"], item["call_id"]))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            r#""custom_tool_call"/"call_9""#,
+            r#""function_call"/"call_8""#
+        ]
+    );
+}
+
+/// An item that carries neither an `id` nor a `call_id` is told in the
+/// upstream's own list by its type and its place: the one a caller took
+/// leaves the list; an item of its type at another place stays, and so
+/// does an item of another type, or one that carries an `id`, at its
+/// place.
+#[test]
+fn a_taken_item_with_no_id_leaves_the_upstreams_own_list_by_its_place() {
+    use crate::openai::responses::accumulator::StreamingResponseAccumulator;
+
+    let first = r#"{"type":"message","content":[{"type":"output_text","text":"first"}]}"#;
+    let second = r#"{"type":"message","content":[{"type":"output_text","text":"second"}]}"#;
+    let thought = r#"{"type":"reasoning","summary":[]}"#;
+    let named = r#"{"type":"message","id":"msg_9","content":[]}"#;
+    for (listed, kept) in [
+        ([first, second], vec![second]),
+        ([thought, first], vec![thought, first]),
+        ([named, second], vec![named, second]),
+    ] {
+        let mut accumulator = StreamingResponseAccumulator::new();
+        accumulator.ingest_event(
+            Some("response.output_item.done"),
+            &format!(r#"{{"type":"response.output_item.done","output_index":0,"item":{first}}}"#),
+        );
+        accumulator.ingest_event(
+            Some("response.completed"),
+            &format!(
+                r#"{{"type":"response.completed","response":{{"id":"resp_1","output":[{}]}}}}"#,
+                listed.join(",")
+            ),
+        );
+        assert!(accumulator.take_output_item(0).is_some());
+
+        let response = accumulator
+            .into_final_response()
+            .expect("the upstream's payload");
+        let expected: Vec<Value> = kept
+            .iter()
+            .map(|item| serde_json::from_str(item).expect("an item"))
+            .collect();
+        assert_eq!(response["output"], Value::Array(expected), "of {listed:?}");
+    }
+}
+
+/// A turn the upstream itself ends unfinished behind a closed call of the
+/// client ends the loop there as well, and the final response keeps what
+/// the upstream said of the turn, as the non-streamed loop keeps it.
+#[tokio::test]
+async fn a_turn_the_upstream_ends_unfinished_behind_a_client_call_keeps_its_outcome() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::ClientCallThenTerminal(INCOMPLETE), http_client())
+            .await;
+    assert_eq!(requests.len(), 1, "the upstream is not asked again: {text}");
+    assert_eq!(
+        terminal_items(&text),
+        ["mcp_call/lookup", "function_call/app_fn"],
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""incomplete_details":{"reason":"max_output_tokens"}"#),
+        "{text}"
+    );
+}
+
+/// The fallback response of a turn the upstream ended unfinished reads the
+/// `status`, `incomplete_details` and `error` the upstream gave it; that of
+/// any other turn reads `completed`.
+#[test]
+fn a_fallback_response_keeps_what_the_upstream_said_of_an_unfinished_turn() {
+    use crate::openai::responses::accumulator::StreamingResponseAccumulator;
+
+    let fallback = |unfinished: Option<&str>| {
+        let mut accumulator = StreamingResponseAccumulator::new();
+        accumulator.ingest_event(
+            Some("response.created"),
+            r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}"#,
+        );
+        if let Some(event) = unfinished {
+            accumulator.keep_unfinished_outcome(&serde_json::from_str(event).expect("an event"));
+        }
+        accumulator
+            .into_final_response()
+            .expect("a fallback response")
+    };
+
+    let completed = fallback(None);
+    assert_eq!(completed["status"], "completed");
+    assert!(completed.get("incomplete_details").is_none());
+
+    let incomplete = fallback(Some(
+        r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+    ));
+    assert_eq!(incomplete["status"], "incomplete");
+    assert_eq!(
+        incomplete["incomplete_details"]["reason"],
+        "max_output_tokens"
+    );
+
+    let failed = fallback(Some(
+        r#"{"type":"response.failed","response":{"status":"failed","error":{"code":"server_error","message":"the upstream failed"}}}"#,
+    ));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["error"]["code"], "server_error");
+}
+
+/// Only the end at a client's call reads what the upstream said of an
+/// unfinished turn. A call that waits for its closing item is handed over
+/// at the terminal event that ends the turn unfinished; with the tool-call
+/// allowance spent, the stop at the limit builds the final response from
+/// that turn and keeps the outcome the stop writes.
+#[tokio::test]
+async fn a_limited_turn_the_upstream_ends_unfinished_reads_the_limit_stops_outcome() {
+    use serde_json::json;
+
+    use crate::{
+        openai::responses::accumulator::StreamingResponseAccumulator, test_support::http_client,
+    };
+
+    const FAILED_WITH_ERROR: &str = "event: response.failed\ndata: {\"type\":\"response.failed\",\
+        \"sequence_number\":5,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\
+        \"created_at\":1,\"model\":\"m\",\"status\":\"failed\",\"error\":{\"code\":\
+        \"server_error\",\"message\":\"the upstream failed\"},\"output\":[]}}";
+
+    let mut accumulator = StreamingResponseAccumulator::new();
+    accumulator.ingest_event(
+        Some("response.created"),
+        r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}"#,
+    );
+    accumulator.keep_unfinished_outcome(&json!({
+        "type": "response.failed",
+        "response": { "status": "failed", "error": { "code": "server_error" } }
+    }));
+    let response = accumulator
+        .without_unfinished_outcome()
+        .into_final_response()
+        .expect("a fallback response");
+    assert_eq!(response["status"], "completed");
+    assert!(response.get("error").is_none());
+
+    let (_, text) = a_limited_turn_cut_behind_its_first_call(
+        Cut::WaitingCallThenTerminal(FAILED_WITH_ERROR),
+        Some(1),
+        http_client(),
+    )
+    .await;
+    assert!(
+        text.contains(r#""incomplete_details":{"reason":"max_tool_calls"}"#),
+        "{text}"
+    );
+    assert!(!text.contains("the upstream failed"), "{text}");
+}
+
+/// A call whose `function_call_arguments.done` event carried no arguments
+/// and whose closing item never comes is handed over at the end of the
+/// turn's stream, with no arguments.
+#[tokio::test]
+async fn a_call_closed_by_an_empty_arguments_event_is_handed_over_at_the_streams_end() {
+    let mut flags = RelayFlags {
+        first_iteration: true,
+        mcp_list_tools_sent: false,
+    };
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    let (end, _frames, _, unread) = relayed(
+        &[CREATED, CALL_ADDED, EMPTY_CALL_DONE, COMPLETED],
+        &mut flags,
+        &mut handler,
+        true,
+    )
+    .await;
+    assert_eq!(end, RelayEnd::ToolCalls);
+    assert_eq!(unread, 0, "the turn was read to its end");
+    let handed: Vec<String> = handler
+        .take_pending_calls()
+        .into_iter()
+        .map(|call| call.arguments_buffer)
+        .collect();
+    assert_eq!(handed, [""]);
+}
+
+/// A message the upstream closes ahead of the one call of its turn stays
+/// in the final response and in the stored record, first among the items
+/// and listed once, whether or not the turn's terminal event lists its
+/// items: where the call runs the next turn does not take it away, and
+/// where the call is stopped at the tool-call limit it stands as the
+/// client read it.
+#[tokio::test]
+async fn a_message_completed_ahead_of_a_call_stays_in_the_final_response() {
+    use smg_data_connector::{MemoryResponseStorage, ResponseId};
+
+    use crate::test_support::http_client;
+
+    let ids = |output: &Value| -> Vec<String> {
+        output
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut lost = Vec::new();
+    for (lists_its_items, max_tool_calls) in [
+        (false, None),
+        (true, None),
+        (false, Some(0)),
+        (true, Some(0)),
+    ] {
+        let terminal = if lists_its_items {
+            COMPLETED_WITH_ITS_ITEMS
+        } else {
+            COMPLETED
+        };
+        let responses: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
+        let (requests, text) = a_limited_turn_stored_in(
+            Arc::clone(&responses),
+            Cut::MessageAheadOfItsCall(terminal),
+            max_tool_calls,
+            http_client(),
+        )
+        .await;
+        assert_eq!(
+            requests.len(),
+            if max_tool_calls.is_some() { 1 } else { 2 },
+            "the turn and, where its call ran, one request with the call's output: {text}"
+        );
+        let (closed, _) = closed_by_index_and_kept(&text);
+        assert_eq!(
+            closed.first().map(String::as_str),
+            Some("msg_0"),
+            "the client read the message closed, first: {text}"
+        );
+        let on_the_wire: Value = text
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("event: response.completed\ndata: "))
+            .find_map(|data| serde_json::from_str(data).ok())
+            .unwrap_or_else(|| panic!("the terminal event: {text}"));
+        let listed = ids(&on_the_wire["response"]["output"]);
+        let stored = responses
+            .get_response(&ResponseId::from("resp_1"))
+            .await
+            .expect("the storage answers")
+            .expect("the record");
+        let stored = ids(&stored.raw_response["output"]);
+        if listed != closed || stored != closed {
+            lost.push(format!(
+                "the turn's terminal event lists its items: {lists_its_items}, max_tool_calls \
+                 {max_tool_calls:?}: closed for the client {closed:?}, in the final response \
+                 {listed:?}, in the stored record {stored:?}"
+            ));
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// A message the upstream closes ahead of a call it leaves waiting for its
+/// closing item, which the loop hands over at the end of the stream, behind
+/// the terminal event, stays first in the final response and in the stored
+/// record, listed once: with an `id` or with none, whether or not that
+/// event lists the turn's items, where the call runs and where it is
+/// stopped at the tool-call limit. At that limit the final response is
+/// built from the event's own list: a message with no `id` is told there
+/// by its type and its place.
+#[tokio::test]
+async fn a_message_ahead_of_a_waiting_call_is_listed_once_in_the_final_response() {
+    use smg_data_connector::{MemoryResponseStorage, ResponseId};
+
+    use crate::test_support::http_client;
+
+    let listing = |output: &Value| -> Vec<String> {
+        output
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|item| {
+                let text = item["content"][0]["text"].as_str().unwrap_or("-");
+                format!("{}/{text}", item["type"].as_str().unwrap_or("?"))
+            })
+            .collect()
+    };
+    let mut wrong = Vec::new();
+    for (has_id, lists_its_items, max_tool_calls) in [
+        (true, false, None),
+        (true, true, None),
+        (true, false, Some(0)),
+        (true, true, Some(0)),
+        (false, false, None),
+        (false, true, None),
+        (false, false, Some(0)),
+        (false, true, Some(0)),
+    ] {
+        let terminal = match (lists_its_items, has_id) {
+            (false, _) => COMPLETED,
+            (true, true) => COMPLETED_WITH_ITS_ITEMS,
+            (true, false) => COMPLETED_WITH_ITS_IDLESS_MESSAGE,
+        };
+        let responses: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
+        let (requests, text) = a_limited_turn_stored_in(
+            Arc::clone(&responses),
+            Cut::MessageAheadOfItsWaitingCall { has_id, terminal },
+            max_tool_calls,
+            http_client(),
+        )
+        .await;
+        assert_eq!(
+            requests.len(),
+            if max_tool_calls.is_some() { 1 } else { 2 },
+            "the turn and, where its call ran, one request with the call's output: {text}"
+        );
+        let on_the_wire: Value = text
+            .split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("event: response.completed\ndata: "))
+            .find_map(|data| serde_json::from_str(data).ok())
+            .unwrap_or_else(|| panic!("the terminal event: {text}"));
+        let listed = listing(&on_the_wire["response"]["output"]);
+        let stored = responses
+            .get_response(&ResponseId::from("resp_1"))
+            .await
+            .expect("the storage answers")
+            .expect("the record");
+        let stored = listing(&stored.raw_response["output"]);
+        let once = ["message/first", "mcp_call/-"];
+        if listed != once || stored != once {
+            wrong.push(format!(
+                "the message carries an id: {has_id}, the turn's terminal event lists its \
+                 items: {lists_its_items}, max_tool_calls {max_tool_calls:?}: in the final \
+                 response {listed:?}, in the stored record {stored:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A message the upstream closes ahead of the first call its turn hands
+/// over stays first in the final response and in the stored record, listed
+/// once, where the turn also holds a call for a function the request
+/// declares itself and so is the loop's last.
+#[tokio::test]
+async fn a_message_completed_ahead_of_a_call_stays_where_a_client_call_ends_the_loop() {
+    use smg_data_connector::{MemoryResponseStorage, ResponseId};
+
+    use crate::test_support::http_client;
+
+    let ids = |output: &Value| -> Vec<String> {
+        output
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str())
+            .map(str::to_string)
+            .collect()
+    };
+    let responses: Arc<dyn ResponseStorage> = Arc::new(MemoryResponseStorage::new());
+    let (requests, text) = a_limited_turn_stored_in(
+        Arc::clone(&responses),
+        Cut::MessageAheadOfAClientCall,
+        None,
+        http_client(),
+    )
+    .await;
+    assert_eq!(requests.len(), 1, "the upstream is not asked again: {text}");
+    let (closed, _) = closed_by_index_and_kept(&text);
+    assert_eq!(closed.len(), 3, "the message and both calls: {text}");
+    assert_eq!(
+        closed.first().map(String::as_str),
+        Some("msg_0"),
+        "the client read the message closed, first: {text}"
+    );
+    let on_the_wire: Value = text
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("event: response.completed\ndata: "))
+        .find_map(|data| serde_json::from_str(data).ok())
+        .unwrap_or_else(|| panic!("the terminal event: {text}"));
+    let listed = ids(&on_the_wire["response"]["output"]);
+    let stored = responses
+        .get_response(&ResponseId::from("resp_1"))
+        .await
+        .expect("the storage answers")
+        .expect("the record");
+    let stored = ids(&stored.raw_response["output"]);
+    assert_eq!(listed, closed, "the final response: {text}");
+    assert_eq!(stored, closed, "the stored record: {text}");
+}
+
 /// A message the upstream still holds open when the request's tool-call
 /// allowance is spent is closed as incomplete with what was streamed, the
 /// way a cut turn closes it, and stands in the final response at its output
@@ -1428,6 +2333,47 @@ async fn a_message_completed_before_the_tool_call_limit_keeps_its_index() {
         "the call that ran, the message and the call over the limit: {text}"
     );
     assert_eq!(closed[1], "msg_2", "{text}");
+    assert_eq!(kept, closed, "{text}");
+}
+
+/// A call whose arguments still stream when the request's tool-call
+/// allowance is spent is closed as not executed with the call over the
+/// allowance: no item the stream announced stays open, and both stand in
+/// the final response behind the call that ran.
+#[tokio::test]
+async fn a_call_still_streaming_at_the_tool_call_limit_is_closed_and_kept() {
+    use crate::test_support::http_client;
+
+    let (requests, text) = a_limited_turn_cut_behind_its_first_call(
+        Cut::OpenCallThenWholeCall,
+        Some(1),
+        http_client(),
+    )
+    .await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "the loop stops at the allowance and asks nothing again: {text}"
+    );
+    assert_eq!(
+        text.matches("event: response.output_item.added").count(),
+        text.matches("event: response.output_item.done").count(),
+        "no item the stream announced stays open: {text}"
+    );
+    assert_eq!(
+        text.split("\n\n")
+            .filter(|frame| frame.starts_with("event: response.output_item.done\n"))
+            .filter(|frame| frame.contains(NOT_EXECUTED_AT_TOOL_CALL_LIMIT))
+            .count(),
+        2,
+        "the call over the allowance and the call still streaming: {text}"
+    );
+    let (closed, kept) = closed_by_index_and_kept(&text);
+    assert_eq!(
+        closed.len(),
+        3,
+        "the call that ran and the two that did not: {text}"
+    );
     assert_eq!(kept, closed, "{text}");
 }
 
@@ -1922,4 +2868,149 @@ async fn a_large_final_response_is_streamed_and_stored_with_the_same_items() {
         "the record keeps the status the upstream reported; the wire said completed"
     );
     assert!(stream.ends_with("data: [DONE]\n\n"), "{stream}");
+}
+
+/// The client's call `fc_9` was closed in the stream once, as a
+/// `function_call` item of status `incomplete`.
+fn assert_the_open_client_call_is_closed(text: &str) {
+    let mut closing = text
+        .split("\n\n")
+        .filter(|frame| frame.starts_with("event: response.output_item.done\n"))
+        .filter_map(|frame| frame.split_once("\ndata: "))
+        .filter_map(|(_, data)| serde_json::from_str::<Value>(data).ok())
+        .filter(|event| event["item"]["id"] == "fc_9");
+    let event = closing
+        .next()
+        .expect("a closing event of the client's call");
+    assert!(closing.next().is_none(), "one closing event: {text}");
+    assert_eq!(event["item"]["type"], "function_call", "{text}");
+    assert_eq!(event["item"]["status"], "incomplete", "{text}");
+    assert_eq!(
+        event["item"]["arguments"], "{}",
+        "the arguments streamed for the call: {text}"
+    );
+}
+
+/// A call for a function the client runs that a cut turn left open is
+/// closed as an incomplete `function_call` item, not as a call of the
+/// session that was not executed; it stays in the final response and the
+/// upstream is asked again, as behind every cut turn.
+#[tokio::test]
+async fn a_client_call_a_cut_turn_left_open_is_closed_as_incomplete() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::OpenClientCallThenWholeCall, http_client()).await;
+    assert_eq!(requests.len(), 2, "the upstream is asked again: {text}");
+    assert_the_open_client_call_is_closed(&text);
+    assert!(
+        !text.contains(NOT_EXECUTED_AT_STREAM_BREAK),
+        "no call of the session was left unexecuted: {text}"
+    );
+    let (closed, kept) = closed_by_index_and_kept(&text);
+    assert_eq!(kept, closed, "{text}");
+}
+
+/// Serves [`Cut::OpenClientCallFedBy`] with the events given and checks
+/// that the cut turn closes the client's call with the arguments `{}`.
+async fn assert_a_cut_turn_closes_the_client_call_fed_by(events: &'static [&'static str]) {
+    use crate::test_support::http_client;
+
+    let (_, text) =
+        a_turn_cut_behind_its_first_call(Cut::OpenClientCallFedBy(events), http_client()).await;
+    assert_the_open_client_call_is_closed(&text);
+}
+
+/// A call the client runs whose arguments come whole on its
+/// `function_call_arguments.done` event, with no delta ahead of it, is
+/// closed by a cut turn with those arguments.
+#[tokio::test]
+async fn a_client_call_a_cut_turn_left_open_keeps_the_arguments_of_its_done_event() {
+    assert_a_cut_turn_closes_the_client_call_fed_by(&[CLIENT_CALL_DONE]).await;
+}
+
+/// Where a delta streamed the arguments, the
+/// `function_call_arguments.done` event that repeats them whole adds
+/// nothing to them.
+#[tokio::test]
+async fn a_client_call_a_cut_turn_left_open_keeps_its_deltas_behind_the_done_event() {
+    assert_a_cut_turn_closes_the_client_call_fed_by(&[CLIENT_CALL_DELTA, CLIENT_CALL_DONE]).await;
+}
+
+/// The arguments the legacy `response.output_item.delta` event streams for
+/// an announced call the client runs are kept the same way, piece by piece.
+#[tokio::test]
+async fn a_client_call_a_cut_turn_left_open_keeps_the_arguments_of_its_old_item_deltas() {
+    assert_a_cut_turn_closes_the_client_call_fed_by(&CLIENT_CALL_ITEM_DELTAS).await;
+}
+
+/// A call for a function the client runs that still streams when the
+/// request's tool-call allowance is spent is closed the same way: it is no
+/// call of the session, so it does not count against the allowance and is
+/// not among the calls that were not executed.
+#[tokio::test]
+async fn a_client_call_still_streaming_at_the_tool_call_limit_stays_the_clients() {
+    use crate::test_support::http_client;
+
+    let (requests, text) = a_limited_turn_cut_behind_its_first_call(
+        Cut::OpenClientCallThenWholeCall,
+        Some(1),
+        http_client(),
+    )
+    .await;
+    assert_eq!(requests.len(), 1, "the loop stops at the allowance: {text}");
+    assert_eq!(
+        text.split("\n\n")
+            .filter(|frame| frame.starts_with("event: response.output_item.done\n"))
+            .filter(|frame| frame.contains(NOT_EXECUTED_AT_TOOL_CALL_LIMIT))
+            .count(),
+        1,
+        "the call over the allowance alone: {text}"
+    );
+    assert_the_open_client_call_is_closed(&text);
+    let (closed, kept) = closed_by_index_and_kept(&text);
+    assert_eq!(
+        closed.len(),
+        3,
+        "the call that ran, the client's and the one that did not: {text}"
+    );
+    assert_eq!(kept, closed, "{text}");
+}
+
+/// An upstream terminal other than `response.completed` behind a call that
+/// waits for its closing item: the call is handed over there, as it was at
+/// its empty `arguments.done` event, and the terminal is not forwarded.
+#[tokio::test]
+async fn a_terminal_behind_a_waiting_call_hands_the_call_over_and_is_not_forwarded() {
+    let mut flags = RelayFlags {
+        first_iteration: true,
+        mcp_list_tools_sent: false,
+    };
+    let mut handler = StreamingToolHandler::with_starting_index(0);
+    let (end, frames, _, unread) = relayed(
+        &[CREATED, CALL_ADDED, EMPTY_CALL_DONE, FAILED],
+        &mut flags,
+        &mut handler,
+        true,
+    )
+    .await;
+    assert_eq!(end, RelayEnd::ToolCalls);
+    assert_eq!(unread, 0, "the turn was read to its terminal");
+    assert!(
+        !frames.iter().any(|frame| frame.contains("response.failed")),
+        "the client reads no terminal ahead of the call: {frames:?}"
+    );
+    assert_eq!(handler.take_pending_calls().len(), 1);
+}
+
+/// A stream that breaks behind a call that waits for its closing item: the
+/// call is handed over there, as it was at its empty `arguments.done`
+/// event, and the turn ends, not the request.
+#[tokio::test]
+async fn a_stream_that_breaks_behind_a_waiting_call_ends_the_turn_not_the_request() {
+    use crate::test_support::http_client;
+
+    let (requests, text) =
+        a_turn_cut_behind_its_first_call(Cut::EmptyCallThenBreak, http_client()).await;
+    assert_served_from_the_first_call(&requests, &text);
 }

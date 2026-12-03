@@ -7,7 +7,7 @@ use crate::{
     stages::{
         pickers::{target_of, Best},
         scorers::{
-            tests::{candidate, kept, report},
+            tests::{candidate, kept, report, unlike_the_default},
             SessionAffinity,
         },
     },
@@ -251,6 +251,43 @@ fn a_first_row_without_a_rate_drains_at_the_mean_of_the_rows_behind_it() {
     ll.score(&RequestFacts::default(), &pool, &kept(3), &mut scores);
     assert!(scores[1] > scores[0] && scores[0] > scores[2], "{scores:?}");
     assert_eq!(ll.mean_rate(&pool, &kept(3), |c| c.load.as_ref()), 4_500.0);
+}
+
+/// Where one row states no rate and another holds no report, both drain
+/// at the one mean of the rates stated. The first row states no rate and
+/// idles. The second holds no report: its four requests wait
+/// 4 x 1,024 / 4,500 = 0.91 s over the idle peers' baseline, ahead of the
+/// peer whose one request waits 1.02 s. At the default of 2,000 they
+/// would wait 2.05 s, behind it.
+#[test]
+fn a_row_without_a_report_drains_at_the_mean_a_row_without_a_rate_waits_for() {
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut pool = [
+        candidate(0, 0),
+        candidate(1, 4),
+        candidate(2, 0),
+        candidate(3, 0),
+    ];
+    pool[0].load = Some(LoadRow {
+        live_rate: 0,
+        ..report(0, 0)
+    });
+    pool[2].load = Some(LoadRow {
+        live_rate: 8_000,
+        ..report(0, 0)
+    });
+    pool[3].load = Some(LoadRow {
+        live_rate: 1_000,
+        ..report(1, 0)
+    });
+    let mut scores = [0.0f32; 4];
+    ll.score(&RequestFacts::default(), &pool, &kept(4), &mut scores);
+    assert_eq!(
+        (scores[0], scores[2]),
+        (1.0, 1.0),
+        "the idle rows cost nothing"
+    );
+    assert!(scores[1] < 1.0 && scores[1] > scores[3], "{scores:?}");
 }
 
 /// Reports that state no rate at all drain at the default rate, a
@@ -961,4 +998,43 @@ fn the_affinity_scorers_read_the_rows_facts() {
     assert_eq!(scores, [0.0, 1.0]);
     assert!(SessionAffinity.needs().headers);
     assert!(LeastLoad::new(0.15, 1024, 2000.0).needs().loads);
+}
+
+/// The scorer costs the rows it is handed: their reports, their counts in
+/// flight and the work it holds on each since its report. Of the request
+/// it scores for it reads the decision's instant and no other fact, and it
+/// says so ([`Scorer::reads_request`]). So two requests of one instant
+/// that differ in every other fact are scored alike through both of its
+/// entries, over rows that report, a row that holds a credit and a row
+/// that reports nothing.
+#[test]
+fn least_load_scores_by_no_fact_of_the_request_but_the_instant() {
+    const NOW: u64 = 5_000;
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    assert!(!ll.reads_request());
+    let mut pool = [candidate(0, 2), candidate(1, 0), candidate(2, 1)];
+    pool[0].load = Some(report(1, 0));
+    pool[0].load_sampled_at_micros = 1_000;
+    pool[1].load = Some(report(0, 4096));
+    pool[1].load_sampled_at_micros = 1_000;
+    send_to(&ll, &pool[0], 2_000, 8_192);
+    assert_eq!(ll.held(pool[0].id), 1);
+
+    let plain = RequestFacts {
+        seed: 7,
+        now_micros: NOW,
+        ..RequestFacts::default()
+    };
+    let unlike = unlike_the_default(7, NOW);
+    let scored = |facts: &RequestFacts<'_>| {
+        let mut scores = [0.0f32; 3];
+        let band = ll.score(facts, &pool, &kept(3), &mut scores);
+        let mut front = [0.0f32; 1];
+        let asked = ll.score_front(facts, &pool, &kept(3), &[1], &mut front);
+        (band, scores, asked, front)
+    };
+    let (band, scores, asked, front) = scored(&plain);
+    assert_eq!((band, scores, asked, front), scored(&unlike));
+    // The rows are told apart: the costs are no one level.
+    assert!(scores.iter().any(|&score| score != scores[0]), "{scores:?}");
 }

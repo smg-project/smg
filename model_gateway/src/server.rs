@@ -39,8 +39,8 @@ use openai_protocol::{
     tokenize::{AddTokenizerRequest, DetokenizeRequest, TokenizeRequest},
     validated::{ValidatedJson, ValidatedPath, ValidatedQuery, ValueBody},
     worker::{
-        ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerListFormat, WorkerSpec,
-        WorkerUpdateRequest,
+        ListWorkersQuery, StartProfileRequest, StopProfileRequest, WorkerErrorResponse,
+        WorkerListFormat, WorkerSpec, WorkerUpdateRequest,
     },
 };
 use serde::Deserialize;
@@ -87,7 +87,8 @@ use crate::{
         available_cpus, bind_socket_addr, dp_aware_deprecation_warning,
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
-        validate_mesh_listener_port, ParserChoice, RouterConfig,
+        validate_mesh_listener_port, validation::ConfigValidator, ConfigError, ParserChoice,
+        RouterConfig,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -197,7 +198,9 @@ async fn liveness() -> Response {
 /// [`crate::server::health::spawn_readiness_maintainer`]) and the drain flag — no registry
 /// scan per probe. The decision logic lives in
 /// [`crate::server::health::ProbeState::recompute`] and is unchanged from the previous
-/// inline implementation, plus the drain gate (not-ready while draining).
+/// inline implementation, plus the drain gate (not-ready while draining). A
+/// gateway under a controller is not ready either before its follower has
+/// taken the controller's first worker list.
 async fn readiness(State(state): State<Arc<AppState>>) -> Response {
     state.probe_state.readiness_response()
 }
@@ -1012,6 +1015,61 @@ async fn replace_worker(
     }
 }
 
+/// What a worker write is told on a gateway under a controller
+/// (`--grand-central-address`).
+pub(crate) const WORKER_WRITE_UNDER_A_CONTROLLER: &str =
+    "This gateway is under a Grand Central controller (--grand-central-address): \
+     the controller owns the worker list. Add, change and remove workers at the controller.";
+
+/// The code of that refusal. It stands beside the worker service's
+/// `WORKER_DISCOVERY_OWNED`, the refusal of a write to a worker its
+/// discovery source owns.
+pub(crate) const WORKER_CONTROLLER_OWNED: &str = "WORKER_CONTROLLER_OWNED";
+
+/// The layer of the worker routes on a gateway under a controller. The
+/// controller owns the worker list, and the follower alone writes it into
+/// the registry. So a write (`POST`, `PUT`, `PATCH`, `DELETE`) is refused
+/// 409 in the routes' own error body, behind the routes' authentication and
+/// ahead of the request's body. Any other method passes to its standing
+/// answer.
+async fn refuse_worker_writes(request: Request, next: axum::middleware::Next) -> Response {
+    if !matches!(
+        *request.method(),
+        http::Method::POST | http::Method::PUT | http::Method::PATCH | http::Method::DELETE
+    ) {
+        return next.run(request).await;
+    }
+    let refusal = WorkerErrorResponse {
+        error: WORKER_WRITE_UNDER_A_CONTROLLER.to_owned(),
+        code: WORKER_CONTROLLER_OWNED.to_owned(),
+    };
+    (StatusCode::CONFLICT, Json(refusal)).into_response()
+}
+
+/// What a read of the loads is told on a gateway under a controller
+/// (`--grand-central-address`).
+pub(crate) const LOADS_UNDER_A_CONTROLLER: &str =
+    "This gateway is under a Grand Central controller (--grand-central-address): \
+     it polls no worker's load.";
+
+/// The code of that refusal. It stands beside [`WORKER_CONTROLLER_OWNED`].
+pub(crate) const LOADS_CONTROLLER_OWNED: &str = "LOADS_CONTROLLER_OWNED";
+
+/// `GET /loads` and its alias `GET /get_loads` on a gateway under a
+/// controller: 409 in the worker routes' own error body. Such a gateway
+/// follows the controller's worker list and polls no worker's load, so the
+/// routes' usual object would hold no load, for good. The two routes take
+/// this handler where they are built, under a controller's address alone.
+/// Any other gateway serves [`get_loads`] as it is. The alias answers behind
+/// its routes' authentication, as it always did.
+async fn refuse_loads() -> Response {
+    let refusal = WorkerErrorResponse {
+        error: LOADS_UNDER_A_CONTROLLER.to_owned(),
+        code: LOADS_CONTROLLER_OWNED.to_owned(),
+    };
+    (StatusCode::CONFLICT, Json(refusal)).into_response()
+}
+
 // ============================================================================
 // Tokenize / Detokenize Handlers
 // ============================================================================
@@ -1536,13 +1594,27 @@ pub fn build_apps(
                 })),
         );
 
+    // A gateway under a controller polls no worker's load, and its two loads
+    // routes answer the refusal. The handler is chosen here, under a
+    // controller's address alone, so any other gateway serves both routes
+    // as they were. Each route names its builder at its own call: the
+    // control plane's route list is checked against those calls.
+    let loads_refused = app_state.context.follows_controller();
+
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
         .route("/readiness", get(readiness))
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/engine_metrics", get(engine_metrics))
-        .route("/loads", get(get_loads))
+        .route(
+            "/loads",
+            if loads_refused {
+                get(refuse_loads)
+            } else {
+                get(get_loads)
+            },
+        )
         .route("/v1/models", get(v1_models))
         // The rest of the path: a self-hosted id usually carries a slash
         // (an organisation and a name), raw or percent-encoded.
@@ -1558,7 +1630,14 @@ pub fn build_apps(
         .route("/stop_profile", post(stop_profile))
         .route("/heap_profile", post(dump_heap_profile))
         // Deprecated alias of the public `/loads`.
-        .route("/get_loads", get(get_loads))
+        .route(
+            "/get_loads",
+            if loads_refused {
+                get(refuse_loads)
+            } else {
+                get(get_loads)
+            },
+        )
         .route("/parse/function_call", post(parse_function_call))
         .route("/parse/reasoning", post(parse_reasoning))
         .route("/policy/explain/{request_id}", get(policy_explain::get))
@@ -1589,6 +1668,14 @@ pub fn build_apps(
                 .patch(update_worker)
                 .delete(delete_worker),
         );
+    // A gateway under a controller refuses a worker write: the controller
+    // owns the list. The layer exists under a controller's address alone, so
+    // any other gateway serves the routes above as they are.
+    let worker_routes = if app_state.context.follows_controller() {
+        worker_routes.route_layer(axum::middleware::from_fn(refuse_worker_writes))
+    } else {
+        worker_routes
+    };
 
     // Fallback (no control-plane auth) normally uses `admin_auth_config`.
     // If only tenant keys are configured (no shared `--api-key`), there's no
@@ -1658,11 +1745,22 @@ pub fn build_apps(
     );
     // Under a policy spec that keeps a sample, each router also gets the
     // write of a request's own id, directly inside the edge layers
-    // ([`own_request_id_layer`]). Every other gateway installs nothing.
-    let own_request_id = own_request_id_layer(app_state.context.policy_registry.engine());
+    // ([`own_request_id_layer`]). A gateway under a controller gets the
+    // write that follows the spec in force in its place
+    // ([`pushed_request_id_layer`]): a pushed spec can start a sample, and
+    // end one. Every other gateway installs nothing.
+    let policies = &app_state.context.policy_registry;
+    let pushed = app_state
+        .context
+        .router_config
+        .grand_central_address
+        .is_some();
+    let own_request_id = own_request_id_layer(policies.engine(), pushed);
+    let pushed_request_id = pushed_request_id_layer(policies.engine(), pushed);
     let finish = |app: Router<Arc<AppState>>| {
         attach_edge_layers(
-            app.layer_if_some(own_request_id.clone()),
+            app.layer_if_some(own_request_id.clone())
+                .layer_if_some(pushed_request_id.clone()),
             max_payload_size,
             app_state.context.inflight_tracker.clone(),
             request_id_headers.clone(),
@@ -1694,24 +1792,61 @@ pub fn build_apps(
 }
 
 /// The layer that restates each request's chosen id on the request
-/// (`middleware::request_id::restate`), for a gateway whose Grand Central
-/// keeps a sample of its decisions: `engine` runs under a policy spec whose
-/// `explain.sample` is not zero. `None` for every other gateway, a classic
-/// one among them: it installs nothing and its requests pay nothing for it
-/// (see [`LayerIfSome`]).
+/// (`middleware::request_id::restate`), for a gateway with no controller
+/// whose Grand Central keeps a sample of its decisions: `engine` runs under
+/// a policy spec whose `explain.sample` is not zero. `None` for every other
+/// gateway, a classic one among them: it installs nothing and its requests
+/// pay nothing for it (see [`LayerIfSome`]).
 ///
 /// The engine reads a host's id of a request only where it keeps a
 /// decision, so the id is stated only there. The engine starts with the
 /// context, ahead of the applications' build, and the answer is taken once,
-/// at that build. A policy spec put in force later on the running engine
-/// does not move it.
+/// at that build. A policy spec a worker's label puts in force later on the
+/// running engine does not move it. A gateway under a controller (`pushed`)
+/// gets the layer that follows the spec in force in this one's place
+/// ([`pushed_request_id_layer`]): behind a push that ends a sample, this
+/// one would still write.
 fn own_request_id_layer(
     engine: Option<&smg_grand_central::engine::InProcess>,
+    pushed: bool,
 ) -> Option<tower::util::MapRequestLayer<impl Fn(Request) -> Request + Clone + Send + Sync + 'static>>
 {
-    engine
-        .is_some_and(|engine| engine.spec().engine().explain_sample() != 0)
-        .then(|| tower::util::MapRequestLayer::new(middleware::request_id::restate))
+    let samples = engine.is_some_and(|engine| engine.spec().engine().explain_sample() != 0);
+    (samples && !pushed).then(|| tower::util::MapRequestLayer::new(middleware::request_id::restate))
+}
+
+/// The layer of a gateway under a controller (`pushed`) that restates each
+/// request's chosen id on the request (`middleware::request_id::restate`)
+/// while the policy spec in force keeps a sample of its decisions. While
+/// that spec keeps none the layer hands the request on untouched: a
+/// client's own value under the private name stays as it came, as on a
+/// gateway that installs no layer. `None` with no controller, and where no
+/// engine stands.
+///
+/// A controller's pushed spec can start a sample and end one, so the answer
+/// [`own_request_id_layer`] takes once is read here at each request's
+/// crossing. It is `engine`'s own word of its spec in force
+/// (`InProcess::keeps_sample`), which turns where a spec is put in force:
+/// one load, and no request writes a word that requests share. A request
+/// that crossed ahead of a push is decided under the pushed spec, with what
+/// stood under the name at its crossing.
+fn pushed_request_id_layer(
+    engine: Option<&'static smg_grand_central::engine::InProcess>,
+    pushed: bool,
+) -> Option<tower::util::MapRequestLayer<impl Fn(Request) -> Request + Clone + Send + Sync + 'static>>
+{
+    // The layer's function is cloned with its service for each request: it
+    // borrows the engine, which stands for the life of the process.
+    let engine = engine.filter(|_| pushed)?;
+    Some(tower::util::MapRequestLayer::new(
+        move |request: Request| {
+            if engine.keeps_sample() {
+                middleware::request_id::restate(request)
+            } else {
+                request
+            }
+        },
+    ))
 }
 
 /// The middleware every request crosses, matched or not: body limits, the
@@ -1849,7 +1984,14 @@ async fn start_observability(
     app_context: &Arc<AppContext>,
     metrics_handle: Option<PrometheusHandle>,
 ) -> Result<Arc<ProbeState>, Box<dyn std::error::Error>> {
-    let probe_state = ProbeState::new(app_context.inflight_tracker.clone());
+    // Under a controller the state holds the follower of its worker list:
+    // readiness waits for the first snapshot. It holds the policy registry
+    // too, for the pairing mode in force.
+    let probe_state = ProbeState::following(
+        app_context.inflight_tracker.clone(),
+        app_context.worker_follower.as_ref(),
+        Some(&app_context.policy_registry),
+    );
     let _readiness_maintainer = spawn_readiness_maintainer(
         probe_state.clone(),
         app_context.worker_registry.clone(),
@@ -2033,9 +2175,10 @@ async fn start_workflow_engines(
         info!("Startup tokenizer job submitted (will complete in background)");
     }
 
-    // A worker that no workflow registers or removes here (a mesh peer's)
-    // gets its model's tokenizer job and the close of its pooled encode
-    // connections from the registry's events.
+    // A worker that no workflow registers or removes here (a mesh peer's,
+    // or one a controller's worker list told) gets its model's tokenizer
+    // job and the close of its pooled encode connections from the
+    // registry's events.
     spawn_worker_event_reactions(app_context);
 
     info!(
@@ -2388,6 +2531,27 @@ fn start_line_policy(config: &RouterConfig) -> String {
     }
 }
 
+/// The refusal of what stands beside a controller's address and writes the
+/// worker registry too: the discovery's runtime settings, or the mesh. It
+/// reads as the validator's refusals of the address do: the field, its
+/// value and the reason, which names the flags to remove. `None` for a
+/// gateway under no controller, and for one that brings neither.
+fn beside_a_controller(config: &ServerConfig) -> Option<ConfigError> {
+    let address = config.router_config.grand_central_address.as_ref()?;
+    let flags = if config.service_discovery_config.is_some() {
+        "--service-discovery and --discovery-provider"
+    } else if config.mesh_server_config.is_some() {
+        "--enable-mesh"
+    } else {
+        return None;
+    };
+    Some(ConfigError::invalid_value(
+        "grand_central_address",
+        address,
+        format!("the controller supplies the workers: remove {flags}"),
+    ))
+}
+
 /// Start the gateway listeners and drain them within the configured shutdown budget.
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
     Box::pin(startup_with(config, Extensions::default())).await
@@ -2409,6 +2573,15 @@ pub async fn startup_with(
     // of construction path — a bypassed empty/duplicate tenant key would
     // otherwise silently reach `AuthConfig`.
     config.router_config.validate()?;
+    // A gateway under a controller follows the controller's worker list, and
+    // nothing else writes its registry. The discovery's runtime settings and
+    // the mesh, which shares each gateway's workers with its peers, stand
+    // beside the router configuration, out of the validator's sight: refused
+    // here, the one place the CLI, the Python binding and a library caller
+    // all pass.
+    if let Some(refused) = beside_a_controller(&config) {
+        return Err(refused.into());
+    }
     // The mesh listener's port against the others: the mesh configuration is
     // not part of `RouterConfig`, so the validator cannot see it, and this is
     // the one place the CLI, the Python binding and a library caller all pass.
@@ -2504,10 +2677,13 @@ pub async fn startup_with(
     }
     // Two settings the operator's configuration still carries and that
     // choose nothing where an engine's ranks are registered as workers: the
-    // configuration runs, with the word that the setting does nothing.
+    // configuration runs, with the word that the setting does nothing. And
+    // the settings stated beside a controller's address that reach no
+    // followed worker.
     for warning in [
         dp_aware_deprecation_warning(config.router_config.dp_aware),
         dp_minimum_tokens_scheduler_scope_warning(config.router_config.dp_minimum_tokens_scheduler),
+        ConfigValidator::grand_central_address_scope_warning(&config.router_config),
     ]
     .into_iter()
     .flatten()
@@ -2658,27 +2834,40 @@ pub async fn startup_with(
     // workers that wait on the connect signal) and skips it otherwise. ZMQ
     // workers are promoted only by the connect signal, so pass the configured
     // transport up front: config workers register in the background after this
-    // point, so the registry cannot yet reveal them.
-    let _worker_manager = WorkerManager::maybe_start(
-        app_context.worker_registry.clone(),
-        WorkerManagerConfig {
-            default_check_interval_secs: config.router_config.health_check.check_interval_secs,
-            remove_unhealthy: config.router_config.unhealthy_removal_scope(),
-        },
-        app_context
-            .worker_job_queue
-            .get()
-            .map(|queue| Arc::clone(queue) as Arc<dyn WorkerJobs>),
-        !config.router_config.health_check.disable_health_check,
-        config.router_config.connection_mode == ConnectionMode::Zmq,
-    );
+    // point, so the registry cannot yet reveal them. A gateway under a
+    // controller starts no loop: the controller probes the workers, and its
+    // worker list tells each worker's status.
+    let under_controller = app_context.follows_controller();
+    let _worker_manager = (!under_controller)
+        .then(|| {
+            WorkerManager::maybe_start(
+                app_context.worker_registry.clone(),
+                WorkerManagerConfig {
+                    default_check_interval_secs: config
+                        .router_config
+                        .health_check
+                        .check_interval_secs,
+                    remove_unhealthy: config.router_config.unhealthy_removal_scope(),
+                },
+                app_context
+                    .worker_job_queue
+                    .get()
+                    .map(|queue| Arc::clone(queue) as Arc<dyn WorkerJobs>),
+                !config.router_config.health_check.disable_health_check,
+                config.router_config.connection_mode == ConnectionMode::Zmq,
+            )
+        })
+        .flatten();
 
     // WorkerMonitor subscribes to registry events. Starting its event
     // loop here (after the synchronous worker population in
     // Gateway::from_config above) means the bootstrap reconcile
     // captures every worker that exists at this point and the event
-    // task picks up everything registered afterwards.
-    if let Some(ref worker_monitor) = app_context.worker_monitor {
+    // task picks up everything registered afterwards. A gateway under a
+    // controller polls no load: the workers' reports go to the controller
+    // alone, and its own engine decides without them.
+    let worker_monitor = app_context.worker_monitor.as_ref();
+    if let Some(worker_monitor) = worker_monitor.filter(|_| !under_controller) {
         worker_monitor.start_event_loop();
         debug!("Started WorkerMonitor event loop");
     }
@@ -2967,6 +3156,13 @@ pub async fn startup_with(
 
     info!("HTTP server stopped. Starting component cleanup...");
 
+    // A gateway under a controller leaves it first: behind the drain, so
+    // the worker list was followed while the requests in flight ended, and
+    // ahead of the rest of the cleanup. Its session has ended on its own
+    // side before this call returns to a library host.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    leave_the_controller(&app_context).await;
+
     drop(discovery_tasks);
 
     // This triggers background task cancellation, waits for tools, and denies approvals
@@ -3012,6 +3208,28 @@ impl ShutdownBudget {
             settle,
             drain: grace.saturating_sub(settle),
         }
+    }
+}
+
+/// Leaving the controller: a gateway under one ends its side of it and
+/// waits for that ([`crate::app_context::ListFollower::stop`]). The
+/// keeper of the link empties the cell the gateway's requests ask through
+/// first ([`PolicyRegistry::controller`](crate::policies::PolicyRegistry::controller)),
+/// so a request behind this step is decided by the gateway's own engine.
+/// Then the reader of the pushed specs ends, and the keeper's task. The
+/// link's last clone goes with them, or with the last request that still
+/// reports over it.
+/// The controller then reads the session's end at the shutdown, not at a
+/// context's last drop some time behind the start's return. With no
+/// controller there is nothing to leave.
+///
+/// The wait is for what the reader holds: one push at most, with its check
+/// and its apply. The keeper's task ends at its word. Neither waits for
+/// the controller.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) async fn leave_the_controller(app_context: &AppContext) {
+    if let Some(follower) = &app_context.worker_follower {
+        follower.stop().await;
     }
 }
 
@@ -3998,8 +4216,9 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::HeaderName::from_static("tracestate"),
             ])
             // The request id under both of its names, the echoed trace
-            // context, the document routes' ETag and revision, and the code
-            // of a gateway error, readable by browser clients.
+            // context, the document routes' ETag and revision, the code of
+            // a gateway error and the back-off of a shed answer, readable by
+            // browser clients.
             .expose_headers([
                 http::header::HeaderName::from_static("x-request-id"),
                 http::header::HeaderName::from_static("request-id"),
@@ -4008,11 +4227,16 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> Option<tower_http::cors::C
                 http::header::ETAG,
                 rate_limit_document::REVISION_HEADER,
                 http::header::HeaderName::from_static("x-smg-error-code"),
+                http::header::RETRY_AFTER,
             ])
     };
 
     Some(cors.max_age(Duration::from_secs(3600)))
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/server/beside_a_controller_tests.rs"]
+mod beside_a_controller_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4263,9 +4487,11 @@ mod tests {
     /// whose policy spec keeps no sample get no layer: a client's value
     /// under the private name reaches the route as it came. Under a
     /// sampling spec the route sees the id the response's `x-request-id`
-    /// shows, whatever the client sent under the name. Each router is built
-    /// as `build_apps` finishes one: the write, then the edge layers around
-    /// it.
+    /// shows, whatever the client sent under the name. A gateway under a
+    /// controller gets no such layer either, whatever its start's spec
+    /// keeps: its write follows the spec in force, in the next case. Each
+    /// router is built as `build_apps` finishes one: the write, then the
+    /// edge layers around it.
     #[tokio::test]
     async fn the_own_request_id_is_written_under_a_sampling_policy_spec_alone() {
         use axum::body::Body;
@@ -4295,12 +4521,13 @@ mod tests {
         };
         let (keeps_none, keeps_all) = (engine(0), engine(1));
         let own = middleware::request_id::OWN_REQUEST_ID.as_str();
-        for (engine, written) in [
-            (None, false),
-            (Some(&keeps_none), false),
-            (Some(&keeps_all), true),
+        for (engine, pushed, written) in [
+            (None, false, false),
+            (Some(&keeps_none), false, false),
+            (Some(&keeps_all), false, true),
+            (Some(&keeps_all), true, false),
         ] {
-            let own_request_id = own_request_id_layer(engine);
+            let own_request_id = own_request_id_layer(engine, pushed);
             assert_eq!(own_request_id.is_some(), written);
             let app = attach_edge_layers(
                 Router::new()
@@ -4335,6 +4562,105 @@ mod tests {
                 "a-clients"
             };
             assert_eq!(body, expected, "written: {written}");
+        }
+    }
+
+    /// Under a controller the write of a request's own id follows the
+    /// policy spec in force ([`pushed_request_id_layer`]), and with no
+    /// controller that layer is not made. Under a spec that keeps no sample
+    /// a client's value under the private name reaches the route as it
+    /// came. A push that starts a sample starts the write: the route sees
+    /// the id the response's `x-request-id` shows. A push that ends the
+    /// sample ends the write, and the client's value reaches the route
+    /// again. The router is built as `build_apps` finishes one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn under_a_controller_the_own_request_id_is_written_while_the_spec_in_force_samples() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use smg_grand_central::{
+            document::{AppliedSpec, PolicySpec},
+            engine::InProcess,
+        };
+        use tower::ServiceExt;
+
+        use crate::{
+            config::types::{PolicyConfig, RoutingKeyOverrideConfig},
+            policies::PolicyRegistry,
+            routers::common::snapshot::WorkerRegistry,
+        };
+
+        /// Every value the route received under the private name, joined
+        /// by `,`.
+        async fn seen(request: Request) -> String {
+            let values: Vec<_> = request
+                .headers()
+                .get_all(&middleware::request_id::OWN_REQUEST_ID)
+                .iter()
+                .map(|value| value.to_str().unwrap_or("?"))
+                .collect();
+            values.join(",")
+        }
+
+        // What a push hands: a document numbered `generation` that keeps
+        // every `sample`th decision, and its checked form.
+        let pushed = |generation: u64, sample: u32| {
+            let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
+            document.generation = generation;
+            document.explain.sample = sample;
+            let spec = AppliedSpec::validate(&document).expect("a valid policy spec");
+            (document, spec)
+        };
+        let keys = RoutingKeyOverrideConfig::default();
+        let policies = Arc::new(PolicyRegistry::for_engine(PolicyConfig::RoundRobin, keys));
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(pushed(1, 0).1)));
+        policies.set_engine(engine);
+        let with_no_controller = pushed_request_id_layer(policies.engine(), false);
+        assert!(with_no_controller.is_none());
+
+        let app = attach_edge_layers(
+            Router::new()
+                .route("/seen", get(seen))
+                .layer_if_some(pushed_request_id_layer(policies.engine(), true)),
+            1024,
+            InFlightRequestTracker::new(),
+            vec![],
+            vec![],
+            middleware::AccessLogFields::NONE,
+            false,
+        );
+        let own = middleware::request_id::OWN_REQUEST_ID.as_str();
+        let workers = WorkerRegistry::new();
+        // The start's spec, then two pushes: a sample starts, and ends.
+        for (generation, sample) in [(1, 0), (2, 1), (3, 0)] {
+            if generation > 1 {
+                let (document, spec) = pushed(generation, sample);
+                let put = policies.put_pushed(engine, &workers, document, spec);
+                assert!(put.is_ok(), "the engine's next number");
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    http::Request::builder()
+                        .uri("/seen")
+                        .header(own, "a-clients")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let echoed = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            let expected = if sample == 0 {
+                "a-clients"
+            } else {
+                echoed.as_str()
+            };
+            assert_eq!(body, expected, "a sample of {sample}");
         }
     }
 
@@ -5855,6 +6181,46 @@ mod tests {
                 .split(',')
                 .any(|value| value.trim().eq_ignore_ascii_case(code_header)),
             "{code_header} is not exposed: {exposed}"
+        );
+    }
+
+    /// A browser client under a named origin can read how long to back off
+    /// from a shed answer: the answer carries `Retry-After`, and the listed
+    /// policy exposes that header.
+    #[tokio::test]
+    async fn configured_cors_exposes_retry_after() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        use crate::middleware::scheduler::SchedulerError;
+
+        let app = Router::new()
+            .route("/v1/messages", post(|| async { SchedulerError::QueueFull }))
+            .layer(
+                create_cors_layer(vec!["https://client.example".into()])
+                    .expect("a configured origin list attaches the layer"),
+            );
+        let response = app
+            .oneshot(
+                http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("origin", "https://client.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(http::header::RETRY_AFTER));
+        let exposed = response.headers()["access-control-expose-headers"]
+            .to_str()
+            .unwrap();
+        assert!(
+            exposed
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case("retry-after")),
+            "Retry-After is not exposed: {exposed}"
         );
     }
 

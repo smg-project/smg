@@ -241,12 +241,14 @@ pub fn error_reason_from_status(status: StatusCode) -> &'static str {
 
 /// The `reason` label of a request the router could not place: the pool's
 /// refusal is a 404 for a model no worker serves and a 503 for a model whose
-/// workers are all unavailable.
+/// workers are all unavailable. A 501 is a policy spec's verdict that it
+/// binds no plan of the request's kind for the model: a configuration
+/// verdict and no pool state, counted as the typed routes count it.
 pub fn error_reason_for_refused_selection(status: StatusCode) -> &'static str {
-    if status == StatusCode::NOT_FOUND {
-        metrics_labels::REASON_MODEL_NOT_FOUND
-    } else {
-        metrics_labels::REASON_NO_AVAILABLE_WORKERS
+    match status {
+        StatusCode::NOT_FOUND => metrics_labels::REASON_MODEL_NOT_FOUND,
+        StatusCode::NOT_IMPLEMENTED => metrics_labels::REASON_NO_CAPABLE_WORKER,
+        _ => metrics_labels::REASON_NO_AVAILABLE_WORKERS,
     }
 }
 

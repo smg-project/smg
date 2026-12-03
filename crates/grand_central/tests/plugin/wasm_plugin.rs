@@ -9,10 +9,11 @@
 //! One module a subject holds the cases, each a file under
 //! `wasm_plugin_cases/`: `loading.rs`, `stages.rs`, `budgets.rs`,
 //! `unwinding.rs`, `timing.rs`, `samples.rs`, `init.rs`, `instances.rs`,
-//! `lifecycle.rs`, `tries.rs` and `measurement.rs`. This file holds what
-//! two of them read: the loads, the profiles and the decisions over the
-//! guests, the host's lines a case reads, the tries of a case that a hold
-//! of the runner can move, and the clocks a case steers.
+//! `lifecycle.rs`, `tries.rs`, `measurement.rs` and `named.rs` (a plugin a
+//! document names). This file holds what two of them read: the loads, the
+//! profiles and the decisions over the guests, the host's lines a case
+//! reads, the tries of a case that a hold of the runner can move, and the
+//! clocks a case steers.
 #![cfg(feature = "wasm")]
 #![expect(
     clippy::expect_used,
@@ -60,6 +61,8 @@ mod lifecycle;
 mod loading;
 #[path = "wasm_plugin_cases/measurement.rs"]
 mod measurement;
+#[path = "wasm_plugin_cases/named.rs"]
+mod named;
 #[path = "wasm_plugin_cases/samples.rs"]
 mod samples;
 #[path = "wasm_plugin_cases/stages.rs"]
@@ -279,6 +282,19 @@ fn single_engine(profile: Profile) -> Engine {
     binding.decode_shadow = None;
     binding.sessions = None;
     Engine::new(vec![profile], vec![binding], 1, Needs::default())
+}
+
+/// [`single_engine`]'s binding over `live`, with `shadow` as its shadow
+/// profile.
+fn shadowed_engine(live: Profile, shadow: Profile) -> Engine {
+    let mut binding = Binding::of("*".into(), 0);
+    binding.phases = vec![];
+    binding.plan = Plan::Single;
+    binding.decode_profile = None;
+    binding.shadow = Some(1);
+    binding.decode_shadow = None;
+    binding.sessions = None;
+    Engine::new(vec![live, shadow], vec![binding], 1, Needs::default())
 }
 
 fn plugin_engine(plugin: &Arc<Plugin>) -> Engine {

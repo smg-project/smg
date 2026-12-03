@@ -98,6 +98,13 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Put the gateway under the Grand Central controller whose gateway
+    /// listener stands at this address, as `host:port`.
+    pub fn maybe_grand_central_address(mut self, address: Option<impl Into<String>>) -> Self {
+        self.config.grand_central_address = address.map(Into::into);
+        self
+    }
+
     pub fn cache_boundaries(mut self, boundaries: Vec<usize>) -> Self {
         self.config.cache_boundaries = boundaries;
         self
@@ -711,6 +718,11 @@ impl RouterConfigBuilder {
 
     pub fn chat_template<S: Into<String>>(mut self, path: S) -> Self {
         self.config.chat_template = Some(path.into());
+        self
+    }
+
+    pub fn trust_remote_code(mut self, trust: bool) -> Self {
+        self.config.trust_remote_code = trust;
         self
     }
 

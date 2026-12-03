@@ -1,22 +1,63 @@
 //! One decision of a single request over a list's records ([`decide`]), and
 //! its two draws, methods of the records ([`PoolRecords::draw`],
-//! [`PoolRecords::claim`]).
+//! [`PoolRecords::claim`]). A retry's decision stands beside it
+//! ([`decide_retried`]), with the one question that finds its draw or
+//! answers it by its set's turn over a list at rest
+//! ([`PoolRecords::retried`]).
 //!
 //! The decision takes its buffers by the parent's borrow ([`with_buffers`])
 //! and each draw writes its rows as a read of one worker does ([`Singly`]),
 //! over the list's fixed rows: private items of the parent module, which
 //! this child reads as they are. Nothing of the parent is widened for it.
 
-use std::sync::Arc;
+use std::{ops::ControlFlow, sync::Arc};
 
 use smg_worker::{identity::basic::Worker, runtime::published_word};
 
 use super::{vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
-    decision::Decision,
-    framework::{Drawn, Engine, Scratch},
+    decision::{Decision, Target},
+    framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
     view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
+
+/// The first target of [`decide`]'s plain draw under `profile`, for a plain
+/// request that states no constraint ([`Engine::pick_drawn`]): the rows the
+/// draw asks about are written as [`PoolRecords::draw`] writes them, and no
+/// decision is made. `None` where the draw names no pick: [`decide`]
+/// answers then, by the same facts. Its caller asks it of a list of two
+/// rows or more, every worker of which stands, that holds no engine's
+/// ranks: there no row is refused, and the draw's pick is [`decide`]'s.
+pub(crate) fn pick_drawn(
+    engine: &Engine,
+    pool: &PoolRecords,
+    profile: AloneProfile,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+) -> Option<Target> {
+    with_buffers(move |buffers: &mut Buffers| {
+        let Buffers { rows, scratch, .. } = buffers;
+        let unsaid = pool.facts(live, false);
+        if rows.len() < pool.len() {
+            rows.resize(pool.len(), Candidate::default());
+        }
+        let rows = &mut rows[..pool.len()];
+        let singly = Singly::new(pool, workers, live);
+        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
+        let target = engine.pick_drawn(
+            profile,
+            facts,
+            &unsaid,
+            &pool.fixed,
+            rows,
+            &mut write,
+            scratch,
+        );
+        pool.paid(&singly);
+        target
+    })
+}
 
 impl PoolRecords {
     /// [`decide`]'s plain draw over the list ([`Engine::decide_drawn`]):
@@ -24,6 +65,8 @@ impl PoolRecords {
     /// is written when the draw asks about the worker, as [`Self::read`]
     /// writes it. The look-ups the draw made are paid toward the
     /// conversion of the list's reports at its end ([`super::LookUps`]).
+    /// [`decide`] asks it of no request held to places: no draw answers
+    /// one, and its list is written whole.
     ///
     /// `rows` is the buffer the decision lends: it grows to the list's
     /// length here where it is shorter.
@@ -50,7 +93,7 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let singly = Singly::new(&self.reported, workers, live);
+        let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
         let decision = engine.decide_drawn(
             drawn,
@@ -99,7 +142,7 @@ impl PoolRecords {
             rows.resize(self.len(), Candidate::default());
         }
         let rows = &mut rows[..self.len()];
-        let singly = Singly::new(&self.reported, workers, live);
+        let singly = Singly::new(self, workers, live);
         let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
         let claimed = engine.decide_claimed(
             drawn,
@@ -113,6 +156,106 @@ impl PoolRecords {
         );
         self.paid(&singly);
         claimed
+    }
+
+    /// Whether the list rests for a request under `cx`: every worker of it
+    /// publishes its routing state available ([`Self::stands`]), which is
+    /// one load where no published state moved. The request is held to no
+    /// places and its host states no exclusion and no veto beside the
+    /// records, so every filter of a row's health keeps every row. A list
+    /// that holds an engine's ranks does not rest: the whole pass reads
+    /// them.
+    fn rests(&self, workers: &[Arc<dyn Worker>], cx: &Constraints<'_>) -> bool {
+        // The word is read ahead of the question the list asks its workers
+        // under it ([`Self::stands`]).
+        cx.places.is_none()
+            && cx.excluded.is_empty()
+            && cx.stalled.is_empty()
+            && !self.has_ranks()
+            && self.stands(workers, published_word())
+    }
+
+    /// Whether a retry over this list under `cx` is decided by the form
+    /// for one ([`decide_retried`]), for the engine's decision of a single
+    /// request in its host's process: under a document whose every profile
+    /// answers a retry at rest by its set's turn
+    /// ([`Engine::every_retry_turns`]), from the size a retry is asked a
+    /// draw ([`Engine::asks_a_retry`]) and under it over a list that rests.
+    /// Every other retry is [`decide`]'s, and runs the code it ran. Asked
+    /// of a retry alone, and by a call under such a document alone: its
+    /// caller reads the document's word in line first, so a retry under
+    /// any other document reaches a first attempt's code behind no call.
+    /// Cold and out of line: where a retry this says no to goes on into a
+    /// first attempt's code, that code keeps its registers.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn turns_a_retry(
+        &self,
+        engine: &Engine,
+        workers: &[Arc<dyn Worker>],
+        cx: &Constraints<'_>,
+    ) -> bool {
+        engine.every_retry_turns() && (engine.asks_a_retry(self.len()) || self.rests(workers, cx))
+    }
+
+    /// What [`decide_retried`] asks of a retry ahead of its records: the
+    /// draw [`decide`] would ask of it, found once
+    /// ([`Engine::drawn_retried`]), or the decision itself where the
+    /// retry's set takes its turn over a list at rest.
+    ///
+    /// Under the floor of every profile's draw [`decide`] asks a retry no
+    /// draw and resolves no binding for one ([`Engine::asks_a_retry`]).
+    /// So does this, with one exception: under a document whose every
+    /// profile answers a retry at rest by its set's turn
+    /// ([`Engine::every_retry_turns`]), over a list that rests.
+    ///
+    /// A retry the crate's own rotation's draw leaves
+    /// ([`RetryDraw::Turns`]) is asked no draw at any size. Where the list
+    /// rests, the set of the workers it is left takes its turn
+    /// ([`Engine::decide_turned`]), read off the list's fixed rows: no
+    /// record is written and no worker object is read. Else it continues
+    /// with no draw: every record is written at once and the whole pass
+    /// decides.
+    ///
+    /// The list rests where every worker of it publishes its routing
+    /// state available ([`Self::stands`]): one load where no published
+    /// state moved. The request is held to no places and its host states
+    /// no exclusion and no veto beside the records, so every filter of a
+    /// row's health keeps every row. A list that holds an engine's ranks
+    /// is left to the whole pass. The list is asked only where its answer
+    /// is read: a retry under another picker never asks it.
+    ///
+    /// Cold and out of line: the code of a first attempt holds none of
+    /// this.
+    #[cold]
+    #[inline(never)]
+    fn retried(
+        &self,
+        engine: &Engine,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        unsaid: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+    ) -> ControlFlow<Decision, Option<Drawn>> {
+        let asked = engine.asks_a_retry(self.len());
+        let rested = !asked && engine.every_retry_turns() && self.rests(workers, cx);
+        if !asked && !rested {
+            return ControlFlow::Continue(None);
+        }
+        match engine.drawn_retried(facts, unsaid, self.len()) {
+            RetryDraw::Turns(drawn) => {
+                if rested || self.rests(workers, cx) {
+                    let turned =
+                        engine.decide_turned(drawn, facts, unsaid, &self.fixed, live.unread);
+                    if let Some(decision) = turned {
+                        return ControlFlow::Break(decision);
+                    }
+                }
+                ControlFlow::Continue(None)
+            }
+            RetryDraw::Draws(drawn) => ControlFlow::Continue(drawn.filter(|_| asked)),
+        }
     }
 }
 
@@ -130,7 +273,10 @@ impl PoolRecords {
 /// and copy the rows from there. Every other
 /// decision is handed every worker's record ([`PoolRecords::write`]), and
 /// so is a draw that kept no worker. Both give the pick the whole write
-/// gives: a stage that answers row by row reads no other row.
+/// gives: a stage that answers row by row reads no other row. A request
+/// held to places ([`Constraints::places`]) is handed every record at
+/// once, at every size of its list: the whole pass opens its set with the
+/// places, and no draw answers it.
 ///
 /// `facts` are the request's, as its host made them. The decision's instant
 /// is written into them here ([`RequestFacts::now_micros`]): the one `live`
@@ -159,11 +305,89 @@ pub fn decide(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
+    decide_as::<false, false>(engine, pool, workers, live, facts, cx)
+}
+
+/// [`decide`] for a retry that names a worker it tried, as the engine's
+/// decision of a single request in a host's own process asks it, out of
+/// line. The decision is [`decide`]'s, target for target and in its
+/// trace.
+///
+/// What differs is the road of a retry the crate's own rotation's draw
+/// leaves ([`RetryDraw::Turns`]). That draw keeps nobody for a retry,
+/// and [`decide`] writes every record one by one on its way to the whole
+/// pass. Here no draw is asked of such a retry. Over a list at rest the
+/// set of the workers it is left takes its turn with no record written
+/// ([`PoolRecords::retried`]). Over any other list every record is
+/// written at once, as under the draw's floor, and the whole pass decides.
+/// Every other retry is handed the draw [`decide`] asks of it, found by
+/// the same one question.
+///
+/// A first attempt never comes here, so [`decide`] holds no test of a
+/// retry and shares no question of a draw with one.
+pub(crate) fn decide_retried(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    debug_assert!(
+        !facts.tried.is_empty(),
+        "a retry that comes here names a worker it tried"
+    );
+    decide_as::<false, true>(engine, pool, workers, live, facts, cx)
+}
+
+/// [`decide`] for a request whose binding's canary is asked where the
+/// decision finds the binding: under a document that matches by a fact of
+/// the request, several bindings take a model's requests, and one of them
+/// names a canary. The records are written as [`decide`] writes them. A
+/// draw is asked of a request the canary of its binding leaves
+/// ([`Engine::drawn_by_request`]): that draw is the binding's own
+/// profile's. Every other request is written whole and put to the engine's
+/// whole decision, which asks the canary of the binding it finds
+/// ([`Engine::decide_by_request`]). The word of a caller that reads the
+/// decision's first target alone ([`Live::first_alone`]) is stated for the
+/// binding's own profile, and that decision takes it back where the canary
+/// takes the request: a canary's decision is answered up to four targets.
+pub(crate) fn decide_by_request(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    decide_as::<true, false>(engine, pool, workers, live, facts, cx)
+}
+
+/// The body of [`decide`], of [`decide_by_request`] under `ASKED` and of
+/// [`decide_retried`] under `RETRY`. Each form is a parameter of the
+/// type, so [`decide`] holds no test of either.
+#[inline(always)]
+fn decide_as<const ASKED: bool, const RETRY: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &mut RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
     facts.now_micros = live.now_micros;
     let facts = &*facts;
-    let decide = |buffers: &mut Buffers| {
+    // The closure takes its captures by value, and each is a reference. A
+    // borrow of `cx` would be the address of this body's own copy of it:
+    // one more write a decision in each entry.
+    let decide = move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
+            // A caller that reads the first target alone reads no best row
+            // of the trace either: the word is asked under that one.
+            if live.first_alone {
+                buffers.scratch.first_alone(true);
+            }
         }
         let Buffers {
             rows,
@@ -174,6 +398,15 @@ pub fn decide(
         // No record says yet whether it carries a report: a draw reads that
         // fact of no pool.
         let unsaid = pool.facts(live, false);
+        // A retry's draw is found by one question of its own, out of line
+        // ([`PoolRecords::retried`]). It answers at once where the retry's
+        // set takes its turn over a list at rest. A retry the crate's own
+        // rotation's draw leaves is else handed no draw, and its records
+        // are written whole below at every size of its list. Every other
+        // retry is handed the draw the tests below would find it. The form
+        // is [`decide_retried`]'s: no other form holds any of it, and a
+        // retry's form holds none of the tests below.
+        //
         // Under the draw's floor of every profile ([`DRAW_FROM`]) a draw is
         // asked only where no filter refuses it a row: of a request that
         // names no worker tried or excluded, is held to no places and
@@ -192,7 +425,12 @@ pub fn decide(
         // would resolve the request's binding a second time. So is a list
         // that holds an engine's ranks ([`PoolRecords::has_ranks`]): a
         // profile that decides over the engines is asked no draw of it.
-        let drawn = if engine.asks_standing(pool.len())
+        let drawn = if RETRY {
+            match pool.retried(engine, workers, live, facts, &unsaid, cx) {
+                ControlFlow::Break(decision) => return decision,
+                ControlFlow::Continue(drawn) => drawn,
+            }
+        } else if engine.asks_standing(pool.len())
             && !(facts.tried.is_empty()
                 && cx.excluded.is_empty()
                 && cx.places.is_none()
@@ -202,13 +440,23 @@ pub fn decide(
                 && pool.stands(workers, published_word()))
         {
             None
+        } else if ASKED {
+            engine.drawn_by_request(facts, &unsaid, pool.len())
         } else {
             engine.drawn_for(facts, &unsaid, pool.len())
         };
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            return pool.draw(
-                engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-            );
+            // A request held to places is asked no draw at any size of its
+            // list: the whole pass opens its set with the places, so no
+            // draw answers it, and the draw would write every record one
+            // by one on its way there. It is written whole below, as it is
+            // under the draw's floor. The test stands here for the draw's
+            // own, which asks none ([`Engine::decide_drawn`]).
+            if cx.places.is_none() {
+                return pool.draw(
+                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                );
+            }
         } else if let Some(decision) = drawn.and_then(|drawn| {
             // A key with no pin takes the list's turn, and the turn's
             // worker is claimed for it. Where the whole decision answers
@@ -230,7 +478,11 @@ pub fn decide(
             written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
             &written
         };
-        engine.decide(facts, &pool_facts, rows, cx, scratch)
+        if ASKED {
+            engine.decide_by_request(facts, &pool_facts, rows, cx, scratch)
+        } else {
+            engine.decide(facts, &pool_facts, rows, cx, scratch)
+        }
     };
     with_buffers(decide)
 }
@@ -242,11 +494,16 @@ pub fn decide(
 /// decision under the canary's profile ([`Engine::decide_by_canary`]). No
 /// draw is asked ahead of the records: the draws [`decide`] asks are the
 /// binding's own profile's. The decision's instant is written into
-/// `facts`, as [`decide`] writes it.
+/// `facts`, as [`decide`] writes it. The word of a caller that reads the
+/// decision's first target alone ([`Live::first_alone`]) is not carried
+/// to the scratch here: a canary's decision is answered up to four
+/// targets.
 ///
-/// A standing veto stated beside the records stays beside them: a canary
-/// profile shows its rows to no plugin, and the crate's own stages read
-/// the mask.
+/// A standing veto stated beside the records is written into them where
+/// a profile of the binding shows its rows to a plugin, the canary's or
+/// the binding's own, as [`decide`] writes it ([`vetoes::written`]). A
+/// canary's decision under no veto asks one test of its constraints for
+/// it, and holds nothing else of the writer.
 pub(crate) fn decide_by_canary(
     engine: &Engine,
     pool: &PoolRecords,
@@ -256,7 +513,46 @@ pub(crate) fn decide_by_canary(
     cx: &Constraints<'_>,
 ) -> Decision {
     facts.now_micros = live.now_micros;
-    with_buffers(|buffers: &mut Buffers| {
+    if cx.stalled.is_empty() {
+        by_canary_as::<false>(engine, pool, workers, live, facts, cx)
+    } else {
+        by_canary_under_a_veto(engine, pool, workers, live, facts, cx)
+    }
+}
+
+/// [`decide_by_canary`] under a standing veto stated beside the records.
+/// Cold and out of line: a canary's decision under no veto never comes
+/// here.
+#[cold]
+#[inline(never)]
+fn by_canary_under_a_veto(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    by_canary_as::<true>(engine, pool, workers, live, facts, cx)
+}
+
+/// The body of [`decide_by_canary`]. `VETOED` says the request stands
+/// under a veto, which is then written into the records
+/// ([`vetoes::written`]). The word is a parameter of the type: the
+/// decision under no veto holds no test of it, and no place for the
+/// constraints a written veto leaves.
+#[inline(always)]
+fn by_canary_as<const VETOED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    workers: &[Arc<dyn Worker>],
+    live: &Live<'_>,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+) -> Decision {
+    // The closure takes its captures by value, as [`decide`]'s does: a
+    // borrow of `cx` would be the address of this body's own copy of it.
+    with_buffers(move |buffers: &mut Buffers| {
         if live.unread {
             buffers.scratch.unread(true);
         }
@@ -265,6 +561,13 @@ pub(crate) fn decide_by_canary(
         if engine.turns_a_set() {
             buffers.scratch.whole(pool.whole_rows(rows));
         }
+        let written;
+        let cx = if VETOED {
+            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            &written
+        } else {
+            cx
+        };
         engine.decide_by_canary(facts, &pool_facts, rows, cx, &mut buffers.scratch)
     })
 }

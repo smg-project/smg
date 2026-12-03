@@ -11,13 +11,13 @@
 //! that module as they stand: [`Beside`] and its method `of`,
 //! [`decide_records`], [`decide_decode_records`] and [`first_decode`].
 
-use super::{decide_decode_records, decide_records, first_decode, Beside};
+use super::{decide_decode_records, decide_records, first_decode, under_canary, Beside, Held};
 use crate::engine::{
-    decision::{Decision, PairSide, Pick, ShadowKind, Target},
+    decision::{Decision, PairSide, Pick, ShadowKind},
     explain::shadow::{budget_left, ShadowSide, Shadowed, SHADOW_FLOOR},
     framework::{PairPools, Scratch, ShadowRows},
     in_process::{with_shadow, Loaded},
-    records::with_shadow::Lends,
+    records::with_shadow::{left_behind, Lends},
     view::{Constraints, Phase, PoolFacts, RequestFacts, WorkerId},
 };
 // `Engine`, `decided` and `InProcess` are named only by doc links of this module.
@@ -103,6 +103,14 @@ pub(super) fn decide_shadowed(
 /// under a live decode profile with a hard filter that holds a scope or
 /// reads more than a row ([`Engine::shadow_side`]).
 ///
+/// A side's shadow that shows its rows to a plugin
+/// ([`Engine::side_shown`]) is asked by its own word ([`shown`]), in the
+/// place of the run of a side that holds no scope, which says none for
+/// it. It is stated what the request has left when it is asked: behind
+/// the live pair's decision for the prefill's, and behind that shadow too
+/// for the decode's. The engine's run says none for a request that has not
+/// that side's plugins' frames left beside the floor.
+///
 /// Beside a pair whose decode side the binding's all-vetoed rule steered,
 /// the decode's shadow is put to that rule and compared. Beside a pair the
 /// pair's default made, each side's shadow follows the default as its live
@@ -130,6 +138,12 @@ fn side_shadows(
     let Some((at, ShadowRows::Sides)) = word else {
         return [None; 2];
     };
+    // A pair its binding's canary decided asks no side's shadow, as a
+    // single request does: a shadow's kinds answer against the binding's
+    // own profiles. The canary is asked as the decision asked it.
+    if engine.pair_canary_takes(at, facts) {
+        return [None; 2];
+    }
     let [prefills, decodes] = sides;
     let (prefill_cx, decode_cx) = (prefills.of(cx), decodes.of(cx));
     let left = budget_left(facts);
@@ -149,6 +163,19 @@ fn side_shadows(
         let Some(pick) = live.pick().filter(|_| left >= SHADOW_FLOOR) else {
             return said(ShadowKind::Skipped, None);
         };
+        // A side whose shadow shows its rows to a plugin is asked by its
+        // own word, stated what the request has left: the decode's behind
+        // the prefill's. It leaves here, ahead of the run below, which
+        // would say none for it. This road takes copies of what it reads,
+        // so that run keeps nothing for it.
+        if engine.side_shown(at, side) {
+            let (cx, decode_cx, scratch) = (prefill_cx, decode_cx, &mut *scratch);
+            return shown(own, at, side, facts, pick, &mut move |left| {
+                engine.shadow_side_as::<true>(
+                    at, side, left, pool, pools, &cx, &decode_cx, pick, scratch, lends,
+                )
+            });
+        }
         let ran = own.caught(|| {
             let (cx, decode_cx) = (&prefill_cx, &decode_cx);
             Ok(engine.shadow_side(
@@ -167,6 +194,45 @@ fn side_shadows(
             // The shadow panicked: counted where it was caught.
             Err(_) => None,
         }
+    })
+}
+
+/// What a side's shadow that shows its rows to a plugin said beside the
+/// live `pick` ([`Engine::side_shown`]). `run` asks the side by its own
+/// word ([`Engine::shadow_side_as`], [`Engine::shadow_decode_later_as`]),
+/// stated what the request has left by now ([`left_behind`]): the request
+/// waits for the plugin's answer. One clock read for a side of this kind,
+/// and none for any other.
+///
+/// The run stands under the engine's catch, as the run of a side that
+/// holds no scope ([`side_shadows`]). A run that says none is said as
+/// skipped: so over a mask beside the side's rows, and for a request that
+/// has not the side's plugins' frames left beside the floor.
+///
+/// Cold and out of line. A pair whose side shadows hold no plugin stage
+/// asks one test a side for it, ahead of that side's run, and that run
+/// keeps nothing for this road.
+#[cold]
+#[inline(never)]
+fn shown<'f>(
+    own: Loaded<'_, '_>,
+    at: u32,
+    side: PairSide,
+    facts: &RequestFacts<'f>,
+    pick: &Pick,
+    run: &mut dyn FnMut(&RequestFacts<'f>) -> Option<Decision>,
+) -> Option<Shadowed> {
+    let behind = left_behind(&own.clock, facts.now_micros, facts);
+    let (kind, first) = match own.caught(|| Ok(run(&behind))) {
+        Ok(Some(shadow)) => beside(side, pick, &shadow),
+        Ok(None) => (ShadowKind::Skipped, None),
+        // The shadow panicked: counted where it was caught.
+        Err(_) => return None,
+    };
+    Some(Shadowed {
+        binding: at,
+        kind,
+        first,
     })
 }
 
@@ -207,7 +273,7 @@ pub(super) fn decide_decode_shadowed(
     side: (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    held: &Target,
+    held: Held<'_>,
     scratch: &mut Scratch,
     (said, lends): Room<'_, '_>,
 ) -> Decision {
@@ -240,16 +306,18 @@ pub(super) fn decide_decode_shadowed(
 /// said as skipped ([`ShadowKind::Skipped`]) beside a call that picked no
 /// decode, under less than [`SHADOW_FLOOR`] of the request's stated
 /// budget, and where the engine's run says none, as a side's is beside a
-/// pair's first decision ([`side_shadows`]). The run stands under the
-/// engine's catch ([`InProcess::caught`]): a shadow that panics costs
-/// its call nothing and is counted with the engine's faults.
+/// pair's first decision ([`side_shadows`]). One that shows its rows to a
+/// plugin is stated what the request has left behind the live call, as a
+/// side's is there. The run stands under the engine's catch
+/// ([`InProcess::caught`]): a shadow that panics costs its call nothing
+/// and is counted with the engine's faults.
 fn later_shadow(
     own: Loaded<'_, '_>,
     (facts, lends): (&RequestFacts<'_>, Lends<'_>),
     (cx, side): (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    (held, live): (&Target, &Decision),
+    (held, live): (Held<'_>, &Decision),
     scratch: &mut Scratch,
 ) -> Option<Shadowed> {
     let engine = own.document.spec.engine();
@@ -258,7 +326,13 @@ fn later_shadow(
     let Some((at, ShadowRows::Sides)) = word else {
         return None;
     };
-    if !engine.shadows_side(at, PairSide::Decode) {
+    // A decode its binding's canary decided is due no shadow, as its pair's
+    // first decision was due none ([`side_shadows`]). The live call's rule
+    // is read again, and the canary is asked nothing: the pair it holds
+    // says whether it is its canary's, and the spec in force whether the
+    // binding names one now ([`Engine::decode_again`]).
+    let canarys = under_canary(held) && engine.pair_names_a_canary(at);
+    if !engine.shadows_side(at, PairSide::Decode) || canarys {
         return None;
     }
     let said = |kind, first| {
@@ -275,6 +349,18 @@ fn later_shadow(
     // itself, where it takes the decodes' side of the pools.
     let decode_cx = side.of(cx);
     let first = first_decode(held);
+    // A shadow that shows its rows to a plugin is asked by its own word,
+    // stated what the request has left behind the live call. It leaves
+    // here with copies of what it reads, ahead of the run below, as a
+    // side's does beside a first decision ([`side_shadows`]).
+    if engine.side_shown(at, PairSide::Decode) {
+        let (cx, prefill, scratch) = (decode_cx, held.id, &mut *scratch);
+        return shown(own, at, PairSide::Decode, facts, pick, &mut move |left| {
+            engine.shadow_decode_later_as::<true>(
+                at, left, pool, pools, prefill, first, &cx, scratch, lends,
+            )
+        });
+    }
     let ran = own.caught(|| {
         let cx = &decode_cx;
         Ok(engine.shadow_decode_later(at, facts, pool, pools, held.id, first, cx, scratch, lends))

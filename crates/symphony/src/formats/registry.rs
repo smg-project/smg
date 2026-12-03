@@ -31,10 +31,10 @@ use std::{
 use rustc_hash::FxBuildHasher;
 
 use super::{
-    command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3,
+    command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3, ergo,
     function_gemma, gemma4, glm, glm4, gpt_oss, hy4, hy_v3, inkling, inkling2, iquest, json,
     k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, ling, llama4, llama_nemotron, longcat, minicpm5,
-    minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain, qwen2_5, qwen3,
+    minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain, qwen2_5, qwen3, ripple,
     seed_oss, steptml, xlam,
 };
 use crate::{
@@ -163,6 +163,10 @@ tables! {
         model_types: &["gpt_oss"],
         id_part: Some("gpt-oss"),
     };
+    /// [`ergo()`].
+    Ergo => "ergo", ergo;
+    /// [`ripple()`].
+    Ripple => "ripple", ripple;
 }
 
 /// A table's row in the registry: the table, its name and the function that builds it. The rows
@@ -709,6 +713,8 @@ mod tests {
             ("openbmb/MiniCPM-OCR-1.0-AWQ", Table::Qwen3Tagged),
             ("openbmb/MiniCPM-OCR-1.0-GPTQ", Table::Qwen3Tagged),
             ("XHToken/Spark-X2.6-1.7B", Table::Glm),
+            ("stepfun-ai/Step-5-Preview-NVFP4", Table::Qwen3Tagged),
+            ("stepfun-ai/Step-5-Preview-BF16", Table::Qwen3Tagged),
         ] {
             assert_eq!(table_for(model), Some(table), "{model}");
             assert!(for_model(model).is_some(), "{model}");
@@ -727,10 +733,47 @@ mod tests {
                 "meta-llama/Llama-3.2-1B-Instruct",
             ),
             ("arcee-ai/arcee-blitz-caller-beta", "arcee-ai/Caller"),
+            ("LiquidAI/LFM3-1.7B-NVFP4", "LiquidAI/LFM3-1.7B"),
+            ("LiquidAI/LFM3-Audio-2B", "LiquidAI/LFM3-1.7B"),
+            ("LiquidAI/LFM2-1.2B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-1.2B-RAG", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-2.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-2.6B-Exp", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2-2.6B-Longevity",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            (
+                "LiquidAI/LFM2-350M-Extract",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2-350M-Math", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2-350M-PII-Extract-JP",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2-8B-A1B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-VL-1.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-VL-3B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-1.2B-Base", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-1.2B-JP", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2.5-1.2B-JP-202606",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2.5-350M-Base", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-VL-1.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2.5-VL-1.6B-Extract",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
             (
                 "fixie-ai/turntaking-pretraining-it-multilingual-3c",
                 "meta-llama/Llama-3.1-8B-Instruct",
             ),
+            ("openbmb/MiniCPM5-1B", "openbmb/MiniCPM5-2B"),
+            ("openbmb/MiniCPM5-1B-Base", "openbmb/MiniCPM5-2B-Base"),
+            ("openbmb/MiniCPM5-1B-SFT", "openbmb/MiniCPM5-2B-SFT"),
         ] {
             let format = for_model(group);
             assert!(format.is_some(), "{group}: not in the registry");

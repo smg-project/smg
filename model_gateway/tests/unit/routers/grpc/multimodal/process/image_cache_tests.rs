@@ -12,6 +12,14 @@ use crate::routers::grpc::multimodal::{
     is_request_media_fault, processing_failed_response, settings::MultimodalSettings,
 };
 
+/// Exercise the regular image cache with its fail-fast worker behavior.
+async fn preprocess_modality(
+    media: &MediaBatch,
+    ctx: &PlanContext<'_>,
+) -> Result<PreprocessedEncoderInputs> {
+    super::preprocess_modality(media, ctx, false, None).await
+}
+
 #[derive(Default)]
 struct Calls {
     batches: Mutex<Vec<Vec<u32>>>,
@@ -329,7 +337,25 @@ async fn repeated_cold_images_keep_every_occurrence() {
     for budget in [0, 1024 * 1024] {
         let (mut components, calls, config) = setup(true, true);
         components.pixel_cache = Some(Arc::new(PixelCache::new(budget)));
-        let result = run(&components, &config, &[1, 2, 1, 2, 1], "tok").await;
+        let metadata = ModelMetadata {
+            model_id: "qwen2-vl",
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        };
+        let spec = components.model_registry.lookup(&metadata).unwrap();
+        let ctx = context(
+            &components,
+            &config,
+            spec,
+            metadata.model_id,
+            "tok",
+            None,
+            None,
+        );
+        let media = images_of_width(&[1, 2, 1, 2, 1]);
+        let result = super::preprocess_modality(&media, &ctx, true, None)
+            .await
+            .unwrap();
         assert_eq!(*calls.batches.lock().unwrap(), vec![vec![2], vec![1]]);
         assert_eq!(
             result.encoder_input.flat_f32().into_owned(),
@@ -341,6 +367,55 @@ async fn repeated_cold_images_keep_every_occurrence() {
         run(&components, &config, &[2; 31], "tok").await;
         let expected = if budget == 0 { vec![vec![2]] } else { vec![] };
         assert_eq!(*calls.batches.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn managed_image_error_drains_started_tasks_only() {
+    use std::cell::RefCell;
+
+    use tokio::sync::Notify;
+
+    let started = RefCell::new(Vec::new());
+    let completed = RefCell::new(Vec::new());
+    let sibling_started = Notify::new();
+
+    for drain_inflight in [false, true] {
+        started.borrow_mut().clear();
+        completed.borrow_mut().clear();
+        let tasks = (0..6)
+            .map(|index| {
+                let started = &started;
+                let completed = &completed;
+                let sibling_started = &sibling_started;
+                async move {
+                    started.borrow_mut().push(index);
+                    if index == 0 {
+                        if drain_inflight {
+                            sibling_started.notified().await;
+                        }
+                        return Err(anyhow::anyhow!("bad image"));
+                    }
+                    sibling_started.notify_one();
+                    tokio::task::yield_now().await;
+                    completed.borrow_mut().push(index);
+                    Ok(index)
+                }
+            })
+            .collect();
+        assert_eq!(
+            collect_started_images(tasks).await.unwrap_err().to_string(),
+            "bad image"
+        );
+        let started = started.borrow();
+        let completed = completed.borrow();
+        if drain_inflight {
+            assert!(started.len() > 1);
+        } else {
+            assert_eq!(started.as_slice(), [0]);
+        }
+        assert!(started.iter().all(|&index| index < 4));
+        assert_eq!(completed.len() + 1, started.len());
     }
 }
 
@@ -463,6 +538,8 @@ async fn the_produced_count_is_held_to_the_budget_after_the_size_was() {
         &ctx,
         &metadata,
         &llm_tokenizer::MockTokenizer::new(),
+        false,
+        None,
     )
     .await
     .err()
@@ -932,7 +1009,7 @@ async fn bf16_batch_cache_reuses_large_batches_across_image_families() {
             encoder_budget: None,
         };
         let first = MediaBatch::Images(cold.clone());
-        let uncached = preprocess_batch(&first, &ctx).await.unwrap();
+        let uncached = preprocess_batch(&first, &ctx, None).await.unwrap();
         // A newly cacheable pooled batch can defer filling until it recurs.
         for _ in 0..2 {
             let result = preprocess_modality(&first, &ctx).await.unwrap();
@@ -968,7 +1045,7 @@ async fn bf16_batch_cache_reuses_large_batches_across_image_families() {
         let result = preprocess_modality(&MediaBatch::Images(cached), &ctx)
             .await
             .unwrap();
-        let expected = preprocess_batch(&MediaBatch::Images(expected), &ctx)
+        let expected = preprocess_batch(&MediaBatch::Images(expected), &ctx, None)
             .await
             .unwrap();
         assert_eq!(result.encoder_input.shape(), expected.encoder_input.shape());
@@ -1024,7 +1101,7 @@ async fn a_pooled_buffer_is_cached_at_its_exact_length() {
         .unwrap();
     let wire = Some(EncoderDtype::BFloat16);
     let ctx = context(&components, &config, spec, model, model, wire, None);
-    let uncached = preprocess_batch(&batch, &ctx).await.unwrap();
+    let uncached = preprocess_batch(&batch, &ctx, None).await.unwrap();
     let len = uncached.encoder_input.nbytes();
     // Room for the entries' metadata beside the bytes, still under the class.
     let budget = len + 64 * 1024;
@@ -1229,7 +1306,9 @@ async fn minimax_batch_cache_reuses_single_and_batch_misses_in_request_order() {
         (vec![&third_hit, &first_hit], vec![&third, &first]),
     ];
     for (request, reference) in turns {
-        let expected = preprocess_batch(&batch(&reference), &ctx).await.unwrap();
+        let expected = preprocess_batch(&batch(&reference), &ctx, None)
+            .await
+            .unwrap();
         let actual = preprocess_modality(&batch(&request), &ctx).await.unwrap();
         assert_eq!(actual.encoder_input_shape(), expected.encoder_input_shape());
         assert_eq!(
@@ -1273,7 +1352,7 @@ async fn minimax_batch_cache_reuses_single_and_batch_misses_in_request_order() {
             .is_err()
     );
     let oversized = batch(&[&first, &second, &third]);
-    let expected = preprocess_batch(&oversized, &small).await.unwrap();
+    let expected = preprocess_batch(&oversized, &small, None).await.unwrap();
     let actual = preprocess_modality(&oversized, &small).await.unwrap();
     assert_eq!(
         actual.encoder_input.write_as(EncoderDtype::BFloat16),
@@ -1284,7 +1363,7 @@ async fn minimax_batch_cache_reuses_single_and_batch_misses_in_request_order() {
     // working set is too large to admit new entries.
     let request = batch(&[&first_hit, &third, &second, &third]);
     let reference = batch(&[&first, &third, &second, &third]);
-    let expected = preprocess_batch(&reference, &small).await.unwrap();
+    let expected = preprocess_batch(&reference, &small, None).await.unwrap();
     let actual = preprocess_modality(&request, &small).await.unwrap();
     assert_eq!(actual.feature_token_counts, expected.feature_token_counts);
     assert_eq!(
@@ -1359,6 +1438,7 @@ async fn independent_bf16_images_match_uncached_with_mixed_hits_and_budget_bypas
             let expected = preprocess_batch(
                 &MediaBatch::Images(order.iter().map(|&i| frames[i].clone()).collect()),
                 &ctx,
+                None,
             )
             .await
             .unwrap();

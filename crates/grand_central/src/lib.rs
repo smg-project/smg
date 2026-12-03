@@ -84,26 +84,34 @@
 //! - The handle ([`tracking`]): one decision held until its request ends.
 //!   A host that holds a [`tracking::DecisionGuard`] says the target it took,
 //!   the dispatch, and the completion or the release. The handle reports to the
-//!   in-process door or, with the `client` feature, over a link.
+//!   in-process door or, with the `follower` feature, over a link.
+//! - Behind the `protocol` feature, the controller's protocol as code: the
+//!   contract as generated (`service::proto`) and what its two sides write
+//!   by hand over it (`service::protocol`). The `controller` and `follower`
+//!   features each turn it on.
 //! - Behind the `controller` feature, the standalone controller
 //!   (`controller`): the listeners with their credentialed scopes, the
 //!   health service on each, the admin endpoints, readiness, the drain and
 //!   the load monitor's task. The feature turns on `in-process`, the
 //!   engine over worker objects, and `worker-host`, so every controller
 //!   keeps its worker objects, probes them and reads cache events.
-//! - Behind the `client` feature, the gateway's side of the controller's
+//! - Behind the `follower` feature, the gateway's side of the controller's
 //!   protocol (`client`). `service::client::apply_pushes` has each policy
 //!   document a controller pushes put in force on the host's own engine.
 //!   The reference client (`service::client::Client`) asks
 //!   one request at a time, reports its lifecycle and watches workers'
 //!   rows, with a blocking form. A host's requests share `service::client::Link`
 //!   for concurrent asks on one decide stream and reports on one session.
+//!   The feature builds no part of the controller: a host that follows a
+//!   controller and starts none names it alone. `client` turns on
+//!   `follower` and `controller` together.
 //! - Behind the same feature, a host's one call for a request under a
 //!   controller (`engine::InProcess::place_asked`, then
 //!   `engine::Asked::place`): a single request, a pair or an encode
 //!   request asked over the host's link and placed on the host's own
 //!   worker objects, and decided by the host's own engine where the
-//!   controller gives no answer. A pair's decode asked again behind its
+//!   controller gives no answer, for a cause the host reads
+//!   (`engine::Asked::unavailable`). A pair's decode asked again behind its
 //!   prefill stands in the same two halves
 //!   (`tracking::Placement::decode_asked`, then `decode_placed`).
 //! - Behind the same feature, the watcher (`watcher`): a gateway's copy of
@@ -111,17 +119,16 @@
 //!   into a [`store::MemoryStore`] of its own, through the holder of the
 //!   gateway's worker objects as a standby's applier writes a followed
 //!   row, and names the place a watch opened again goes on from.
-//! - Behind the same feature, the worker follower
-//!   (`service::worker_follower::WorkerFollower`): the task a gateway
-//!   follows a controller's worker list with. It dials the controller,
-//!   keeps the watcher's watch open, waits and dials again after an error,
-//!   and goes to the leader a replica names.
 //! - Behind the same feature, the link keeper
-//!   (`service::worker_follower::LinkKeeper`): the task of a gateway that
-//!   asks a controller for its decisions. It keeps the gateway's one link
-//!   dialed, dials it again in place after a session's end, and follows
-//!   the same watch on the link's channel, under one session of the
-//!   gateway's name.
+//!   (`service::worker_follower::LinkKeeper`): the task of a gateway under
+//!   a controller. It keeps the gateway's one link dialed, waits and dials
+//!   it again in place after a session's end, and goes to the leader a
+//!   replica names. On the link's channel it keeps the watcher's watch
+//!   open, under one session of the gateway's name. It hands the gateway
+//!   the cell its requests ask the controller through, and empties it
+//!   where it stops (`LinkKeeper::under_controller`).
+//!   `service::worker_follower::WorkerFollower` is that keeper under its
+//!   older name, with the link kept to itself.
 //! - Behind the `worker-host` feature, a replica's worker objects
 //!   (`worker_host`): one object of the worker crate for every row of the
 //!   membership store, in a registry the host hands in, built, replaced and
@@ -150,6 +157,8 @@
 //! (`plugins::wasm::Plugin`), a part of the service
 //! (`service::controller::Config`). So does a file whose names read only
 //! with its own: `store::pairing::key`, `service::controller::metrics::STATE`.
+//! Three constants of the protocol have a second path: `service::protocol`
+//! is their home, and `service::controller` names them where they stood.
 //!
 //! [`RequestFacts`]: engine::RequestFacts
 //! [`Candidate`]: engine::Candidate

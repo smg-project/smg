@@ -10,7 +10,9 @@
 //! opened after a newline and on a line of its own and closed right after the last invoke's
 //! newline; dots3's block around each call, the block's opener triggering the tag so the newline
 //! the template writes before it is free text. A table without a block (MiniCPM5) writes each call
-//! as a tag the invoke's opener triggers, the newlines between calls free text.
+//! as a tag the invoke's opener triggers, the newlines between calls free text. Both newlines are
+//! free text in the tag of a free choice or of one call alone: where a turn must hold a call and
+//! may hold several, the calls repeat with the text the table's layout says between them.
 //!
 //! Where the tag's `string` attribute types the value (DSML, [`Typing::StringAttribute`]) the
 //! schema is not consulted: any number of parameters with any name, each `string="true"` with
@@ -62,7 +64,8 @@ pub(super) fn calls(
         )
     };
     let Some(block) = markers.block.as_ref() else {
-        // No block: each call is a tag its opener triggers, the text between calls free.
+        // No block: each call is a tag its opener triggers, the text between calls free where the
+        // choice is free or one call alone is owed.
         return Some(count.triggered(
             vec![markers.call_open.to_string()],
             tools.iter().map(|tool| invoke(tool, "", "")).collect(),
@@ -70,7 +73,8 @@ pub(super) fn calls(
     };
     if tags.block_per_call {
         // A block around each call: the block's opener triggers the tag, so the newline the
-        // template writes before it is free text.
+        // template writes before it is free text where the choice is free or one call alone is
+        // owed.
         let before = format!("{}\n", block.open);
         return Some(
             count.triggered(
@@ -288,10 +292,11 @@ mod tests {
     }
 
     #[test]
-    fn minicpm5_writes_each_call_as_a_tag_its_opener_triggers_with_nothing_between_the_tags() {
+    fn minicpm5_writes_each_call_as_a_tag_with_nothing_between_its_tags_and_a_newline_after_it() {
         // MiniCPM5's template: `<function name="NAME">`, then per argument the parameter tag, the
         // value and its closing tag with nothing between them, then `</function>`; one call after
-        // another on lines of their own, so the newline between calls is free text.
+        // another on lines of their own: the table says that newline, so a required turn takes it
+        // after a call and no other text.
         let tools = [tool(
             "play",
             value!({"type": "object", "properties": {
@@ -307,12 +312,13 @@ mod tests {
             "type": "any_text",
             "excludes": ["</param>", "</function>"],
         });
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "triggered_tags",
-                "triggers": ["<function name=\""],
-                "tags": [{
+                "type": "plus",
+                "content": {"type": "sequence", "elements": [{"type": "or", "elements": [{
                     "type": "tag",
                     "begin": "<function name=\"play\">",
                     "content": {"type": "sequence", "elements": [
@@ -332,8 +338,7 @@ mod tests {
                         ]}},
                     ]},
                     "end": "</function>",
-                }],
-                "at_least_one": true,
+                }]}, newline, newline]},
             }})
         );
     }

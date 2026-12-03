@@ -118,8 +118,8 @@ async fn decide(replica: &Replica) -> Option<decide_answer::Answer> {
         .into_inner();
     let hello = Hello {
         gateway_id: "gateway-a".to_owned(),
-        protocol_min: 1,
-        protocol_max: 1,
+        protocol_min: 2,
+        protocol_max: 2,
         ..Hello::default()
     };
     frames
@@ -475,6 +475,55 @@ async fn a_start_on_a_held_spec_store_waits_for_its_holder_and_runs_its_last_app
     assert_eq!(third.generation, 3, "{third:?}");
     let three = BTreeSet::from([name(1), name(2), name(3)]);
     assert_eq!(on_file(dir.path()), three);
+}
+
+/// A spec whose one binding names a canary by a share.
+const CANARY: &str = "apiVersion: smg.policy/v1
+profiles:
+  live:
+    pick: random
+  next:
+    pick: random
+bindings:
+  - profile: live
+    canary:
+      profile: next
+      percent: 5
+";
+
+/// The stock controller takes a canary on a binding of one profile: a dry
+/// run of its spec would run, by a share and by tenants. A controller
+/// says that it states each request's tenant, as its client's frame gives
+/// it. It still refuses a canary under a pair's plan, by the canary's
+/// path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stock_controller_takes_a_canary_on_a_binding_of_one_profile() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let replica = start("store-canary", dir.path());
+    // A write is the leader's: the replica answers once it leads its lease.
+    let led = until(|| apply(&replica, ApplyMode::DryRun, CANARY), Result::is_ok);
+    let would = led.await.expect("the leader answers").expect("a verdict");
+    assert!(would.accepted && !would.read_only, "{would:?}");
+    assert_eq!(would.generation, 1);
+    let by_tenants = CANARY.replace("percent: 5", "tenants: [acme]");
+    let would = apply(&replica, ApplyMode::DryRun, &by_tenants).await;
+    let would = would.expect("a verdict");
+    assert!(would.accepted, "{would:?}");
+    let paired = CANARY.replace(
+        "  - profile: live\n",
+        "  - plan: pd-pair\n    profiles: { prefill: live, decode: live }\n",
+    );
+    let paired = paired.replace(
+        "      profile: next\n",
+        "      profiles: { decode: next }\n",
+    );
+    let refused = apply(&replica, ApplyMode::DryRun, &paired).await;
+    let refused = refused.expect("a verdict");
+    assert!(!refused.accepted, "{refused:?}");
+    let [issue] = refused.issues.as_slice() else {
+        panic!("one issue: {refused:?}")
+    };
+    assert_eq!(issue.field_path, "bindings[0].canary", "{issue:?}");
 }
 
 /// A start that names no source of the policy spec is refused by the

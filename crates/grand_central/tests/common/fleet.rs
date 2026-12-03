@@ -554,10 +554,16 @@ fn written(replica: &Replica, endpoint: &str, shape: &Shape, rank: u16) -> Optio
 }
 
 /// Sends one short request named `id` to the engine at `endpoint` on the
-/// fleet's first wire and reads it to its end, the whole under
-/// [`DIAL_TIMEOUT`]: the class the transport read (a stream read to its
-/// end, a connection refused or the bound run out) and the frames read.
-async fn sent(endpoint: &str, id: String) -> (Class, u32) {
+/// fleet's first wire and reads it to its end, the whole under `bound`:
+/// the class the transport read (a stream read to its end, a connection
+/// refused or the bound run out) and the frames read.
+///
+/// The bound is the caller's, by what it waits for. An engine that answers
+/// is waited for under [`ROOM`]: on a loaded host its answer can take
+/// longer than one dial may ([`DIAL_TIMEOUT`]), and the wait ends at the
+/// answer all the same. Only an engine that answers nothing is waited out,
+/// and its caller states the short bound.
+async fn sent(endpoint: &str, id: String, bound: Duration) -> (Class, u32) {
     let request = vllm_proto::GenerateRequest {
         request_id: id,
         input: Some(vllm_proto::generate_request::Input::Tokenized(
@@ -573,7 +579,7 @@ async fn sent(endpoint: &str, id: String) -> (Class, u32) {
         stream: true,
         ..Default::default()
     };
-    let asked = tokio::time::timeout(DIAL_TIMEOUT, async {
+    let asked = tokio::time::timeout(bound, async {
         let Ok(client) = VllmEngineClient::connect(endpoint).await else {
             return (Class::ConnectFailed, 0);
         };
@@ -1198,9 +1204,8 @@ impl Harness {
             let mut ids = Vec::with_capacity(usize::from(shape.ranks));
             for rank in 0..shape.ranks {
                 let id = self.member(&endpoint, shape, rank).await?;
-                // The build this registration owes, asked: a decision asked
-                // right behind it reads the row.
-                self.store.publish_now();
+                // The registration is in force at its answer: a decision
+                // asked right behind it reads the row.
                 self.members.insert(id, (engine, rank));
                 ids.push(id);
             }
@@ -1489,30 +1494,38 @@ impl Harness {
         Ok(())
     }
 
-    /// Sends a request on the worker's own wire and reads it to its end.
-    pub async fn serve_request(&self, engine: usize, id: String) -> Result<(Class, u32), String> {
+    /// Sends a request on the worker's own wire and reads it to its end,
+    /// the whole under `bound`: [`ROOM`] for an engine that answers.
+    pub async fn serve_request(
+        &self,
+        engine: usize,
+        id: String,
+        bound: Duration,
+    ) -> Result<(Class, u32), String> {
         let worker = self
             .engines
             .get(engine)
             .ok_or_else(|| format!("no engine {engine}"))?;
-        Ok(sent(&worker.endpoint, id).await)
+        Ok(sent(&worker.endpoint, id, bound).await)
     }
 
     /// Sends one short request to the engine at `engine` on the engine's own
     /// wire and reads it to its end, as a gateway that decided by itself
-    /// sends one, the whole under [`DIAL_TIMEOUT`]. Then it reports the
+    /// sends one, the whole under `bound`: [`ROOM`] for an engine that
+    /// answers or refuses, and [`DIAL_TIMEOUT`] for one that answers
+    /// nothing. Then it reports the
     /// request on the client's session: a `Dispatched`, and a `Completed`
     /// for the engine's first rank under the class the transport read: a
     /// stream read to its end, a connection refused, or the bound run out.
     /// The lease is the harness's own number: no leader issued it. Returns
     /// the class.
-    pub async fn send(&mut self, engine: usize) -> Result<Class, String> {
+    pub async fn send(&mut self, engine: usize, bound: Duration) -> Result<Class, String> {
         let served = self.worker(engine)?;
         self.sent += 1;
         let lease_id = self.sent;
         let started = Instant::now();
         let (class, frames) = self
-            .serve_request(engine, format!("sent-{engine}-{lease_id}"))
+            .serve_request(engine, format!("sent-{engine}-{lease_id}"), bound)
             .await?;
         let side = Side::Single.into();
         let dispatched = Dispatched {

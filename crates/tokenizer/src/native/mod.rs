@@ -433,7 +433,9 @@ const PARALLEL_MIN_BYTES: usize = 64 << 10;
 /// it (`NativeEncoder::piece_cache_for_text`): the read is half the time of
 /// a first 9 KiB text and a small part of a first 150 KiB one, which runs
 /// as before (measured). It is `PARALLEL_MIN_BYTES`: the pool takes only a
-/// text that long, so a thread of the pool reads before its first unit.
+/// text that long, so a thread of the pool reads before its first unit. A
+/// segment of a prefix cache miss that runs on the pool is no unit: it is a
+/// call of its own, of any length, and reads by the rule of a call.
 const READ_AT_ONCE_BYTES: usize = PARALLEL_MIN_BYTES;
 /// How long the read of the merge table that ends a load stands in for the
 /// loading thread's own (`NativeEncoder::load_read_holds`): the span of a
@@ -1431,9 +1433,16 @@ impl Prefixes {
 /// asked at every slash or bracket of a text. Where one of the first bytes
 /// is common in text, a text dense in it goes on by the split search
 /// ([`Pair`]).
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per tokenizer, never moved once built; a box adds a load to a search call"
+// Expected on x86-64, where the finder of the split search keeps its widest
+// vector state and the variants differ by more than the lint allows; on
+// aarch64 they do not, and an expectation that is not met fails a lint with
+// warnings denied.
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "one per tokenizer, never moved once built; a box adds a load to a search call"
+    )
 )]
 enum Search {
     Packed(packed::Searcher),
@@ -3135,7 +3144,7 @@ impl NativeEncoder {
     /// container with one CPU) encodes the units one after the other and
     /// pays the cut, the Vec per unit and the join for nothing: 5 % of the
     /// cycles and 140 allocations per encode of 2 MB on one core, measured.
-    fn worth_the_pool(text: &str) -> bool {
+    pub(crate) fn worth_the_pool(text: &str) -> bool {
         text.len() >= PARALLEL_MIN_BYTES && rayon::current_num_threads() > 1
     }
 
@@ -3339,7 +3348,9 @@ impl NativeEncoder {
         let mut cache = self.piece_cache_for_text(text.len());
         // Only while more threads are inside a long text than the process
         // has processors, and the clock is read only then. Not for a unit
-        // on the pool: it is no text of its thread.
+        // on the pool: it is no text of its thread. A segment of a prefix
+        // cache miss that runs on the pool is the text of its thread, and
+        // counts.
         let inside = (text.len() >= READ_BACK_MIN_BYTES).then(|| {
             let others = self.inside.fetch_add(1, Ordering::Relaxed);
             (Inside(&self.inside), others)

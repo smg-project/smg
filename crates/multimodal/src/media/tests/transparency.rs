@@ -68,8 +68,33 @@ fn blend(px: [u8; 4]) -> [u8; 3] {
     [px[0], px[1], px[2]].map(|c| ((u32::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8)
 }
 
-/// Every channel value at every alpha, 65,536 pixels: the composite is the
-/// reference's blend.
+/// A loop of the blend: `pixels` over white into `out`, three bytes a pixel.
+type Blend = fn(&[[u8; 4]], &mut [u8]);
+
+/// The two loops of the blend and the entry that selects between them, each
+/// called directly, so that both loops hold whichever one this core selects:
+/// the table read, the arithmetic of the AVX2 clone (built here for the
+/// baseline target) and the selected clone.
+const BLENDS: &[(&str, Blend)] = &[
+    ("the table", blend_over_white_by_table),
+    #[cfg(target_arch = "x86_64")]
+    ("the arithmetic", blend_over_white_by_arithmetic),
+    ("the selected clone", blend_over_white),
+];
+
+/// Each of [`BLENDS`] writes the reference's blend of `pixels`.
+fn assert_each_blend(pixels: &[[u8; 4]]) {
+    for (name, blend_into) in BLENDS {
+        let mut out = vec![0; 3 * pixels.len()];
+        blend_into(pixels, &mut out);
+        for (rgb, px) in out.as_chunks::<3>().0.iter().zip(pixels) {
+            assert_eq!(*rgb, blend(*px), "{px:?} of {} by {name}", pixels.len());
+        }
+    }
+}
+
+/// Every channel value at every alpha, 65,536 pixels: the composite and each
+/// loop of the blend are the reference's blend.
 #[test]
 fn the_blend_holds_for_every_value_at_every_alpha() {
     let rgba = image::RgbaImage::from_fn(256, 256, |value, alpha| {
@@ -81,6 +106,28 @@ fn the_blend_holds_for_every_value_at_every_alpha() {
     assert_eq!(blended.len(), pixels.len());
     for (out, px) in blended.iter().zip(pixels) {
         assert_eq!(*out, blend(*px), "{px:?}");
+    }
+    assert_each_blend(pixels);
+}
+
+/// Every row length from 1 to 131 pixels, the first pixel never opaque: the
+/// pixels behind the last full vector of a row are blended like the rest, by
+/// the composite and by each loop of the blend.
+#[test]
+fn the_blend_holds_in_the_tail_behind_full_vectors() {
+    for width in 1..=131 {
+        let rgba = image::RgbaImage::from_fn(width, 1, |x, _| {
+            let value = (x * 7 + width) as u8;
+            image::Rgba([value, !value, value ^ 0x5a, (x * 37 + width) as u8])
+        });
+        let rgb = composite_over_white(&rgba);
+        let (blended, _) = rgb.as_raw().as_chunks::<3>();
+        let (pixels, _) = rgba.as_raw().as_chunks::<4>();
+        assert_eq!(blended.len(), pixels.len());
+        for (out, px) in blended.iter().zip(pixels) {
+            assert_eq!(*out, blend(*px), "{px:?} in a row of {width}");
+        }
+        assert_each_blend(pixels);
     }
 }
 

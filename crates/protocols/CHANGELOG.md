@@ -32,7 +32,7 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   `ChatCompletionStreamResponse.prompt_text` (an optional string each, absent unless set): a chat
   request asks for the prompt as rendered for the model, and the answer carries it. The gateway's
   gRPC path fills it for a request that sends the worker no media (not where media travels with
-  the prompt, and not for a model served through the Harmony pipeline), at the top level of a
+  the prompt), at the top level of a
   collected answer and on the first opening chunk of a stream.
   Breaking for a caller that writes one of the three types as a whole literal: the literal names
   the new field (a request literal that ends in `..Default::default()` does not).
@@ -252,9 +252,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   supported by this text-only backend`. The gateway's `400 unsupported_content_part` for a function
   output now names the part, as the same route's refusal of a message part does; the code and the
   status are unchanged.
-  The message reaches a client on both routes that read it: the chat-family Responses conversion
-  (`400 unsupported_content_part`) and the Harmony builder's tool message
-  (`400 harmony_build_failed`).
+  The message reaches a client on the route that reads it: the chat-family Responses conversion
+  (`400 unsupported_content_part`).
 - A Response linked to a conversation writes it as the public API does, `{"id": "conv_..."}`
   (`ResponseConversation`), where the crate wrote the bare id, and reads either shape: the crate
   refused a Response carrying the object with ``invalid type: map, expected a string``. The field
