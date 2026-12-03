@@ -5,6 +5,9 @@
 use super::*;
 
 const ADDRESS: &str = "controller:30100";
+/// A path of the dial's root (`--grand-central-ca-cert-path`). No case here
+/// reads a file.
+const ROOT: &str = "/etc/smg/controller/ca.crt";
 
 /// A configuration under `address`: Grand Central on, no worker URL and no
 /// discovery provider.
@@ -42,7 +45,8 @@ fn refusal(config: &RouterConfig) -> String {
 
 /// A configuration that holds no address meets none of the address's
 /// refusals: the switch off, a worker URL and a discovery provider all
-/// stand as they did.
+/// stand as they did. None of them names a root of the dial, with the
+/// switch off or on: the root's rule reads nothing where none is given.
 #[test]
 fn a_configuration_with_no_address_meets_none_of_its_refusals() {
     for config in [
@@ -62,6 +66,7 @@ fn a_configuration_with_no_address_meets_none_of_its_refusals() {
         },
     ] {
         assert_eq!(config.grand_central_address, None);
+        assert_eq!(config.grand_central_ca_cert_path, None);
         ConfigValidator::validate_grand_central_address(&config).expect("nothing to refuse");
     }
     ConfigValidator::validate(&RouterConfig {
@@ -99,6 +104,34 @@ fn an_address_under_a_providers_mode_is_refused_by_the_modes_name() {
     };
     let reason = refusal(&provider);
     assert!(reason.contains("mode = openai"), "{reason}");
+}
+
+/// The root of the dial (`--grand-central-ca-cert-path`) proves a
+/// controller's certificate: one given with no address is refused under its
+/// own field, with the path as it was written, and the refusal names the
+/// address's flag. The validator's whole pass refuses it too.
+#[test]
+fn a_root_needs_a_controllers_address() {
+    let alone = RouterConfig {
+        mode: listed(),
+        grand_central_ca_cert_path: Some(ROOT.to_owned()),
+        ..RouterConfig::default()
+    };
+    let reason = match ConfigValidator::validate_grand_central_address(&alone) {
+        Err(ConfigError::InvalidValue {
+            field,
+            value,
+            reason,
+        }) => {
+            assert_eq!(field, "grand_central_ca_cert_path");
+            assert_eq!(value, ROOT);
+            reason
+        }
+        other => panic!("the root is refused under its own field: {other:?}"),
+    };
+    assert!(reason.contains("--grand-central-address"), "{reason}");
+    let whole = ConfigValidator::validate(&alone).expect_err("the whole pass refuses it");
+    assert!(whole.to_string().contains(&reason), "{whole}");
 }
 
 /// The follower dials through the crate's client, which this build takes:
@@ -169,6 +202,37 @@ mod followed_here {
             "{reason}"
         );
     }
+
+    /// The validator reads no file. Under an address it takes a root's path
+    /// as it was written, one that names no file among them: the gateway's
+    /// start reads the file, and refuses one it cannot use.
+    #[test]
+    fn a_root_under_an_address_is_taken_unread() {
+        let rooted = RouterConfig {
+            grand_central_ca_cert_path: Some("/no/such/root.pem".to_owned()),
+            ..under(ADDRESS)
+        };
+        ConfigValidator::validate(&rooted).expect("the validator reads no file");
+    }
+}
+
+/// The root's path is written with the configuration where it is set and
+/// left out where it is not, and reads back as it was written.
+#[test]
+fn a_root_is_serialized_where_it_is_set_and_reads_back() {
+    let plain = serde_json::to_value(under(ADDRESS)).expect("a configuration serializes");
+    assert!(plain.get("grand_central_ca_cert_path").is_none());
+    let restored: RouterConfig = serde_json::from_value(plain).expect("it reads back");
+    assert_eq!(restored.grand_central_ca_cert_path, None);
+
+    let rooted = RouterConfig {
+        grand_central_ca_cert_path: Some(ROOT.to_owned()),
+        ..under(ADDRESS)
+    };
+    let form = serde_json::to_value(rooted).expect("a configuration serializes");
+    assert_eq!(form["grand_central_ca_cert_path"], ROOT);
+    let restored: RouterConfig = serde_json::from_value(form).expect("it reads back");
+    assert_eq!(restored.grand_central_ca_cert_path.as_deref(), Some(ROOT));
 }
 
 /// The address is written with the configuration where it is set and left
