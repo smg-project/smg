@@ -537,6 +537,9 @@ impl StageRegistry {
     /// catalog, and a binding's canary by `tenants`. Over any other it
     /// refuses each field as not in this build: under a host that states
     /// no tenant such a binding, or such a canary, would take no request.
+    /// The word is said of every plan the host places: a pair's request
+    /// states its tenant as a single request does, and a `pd-pair` binding
+    /// matches by it.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the tenant its
@@ -563,7 +566,8 @@ impl StageRegistry {
     /// The validator takes a binding that states `match.priority` over
     /// this catalog. Over any other it refuses the field as not in this
     /// build: under a host that states no band every request is in band
-    /// zero.
+    /// zero. The word is said of every plan the host places, a pair's
+    /// request too: a `pd-pair` binding matches by the band.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the band its

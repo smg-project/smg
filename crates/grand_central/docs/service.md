@@ -303,7 +303,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - That router asks once. Where the call takes no decode, it sends the decode the first answer named. A call that reaches the service ahead of the prefill's dispatch report is refused so, and the service books that decode at its send.
 - A gRPC pair's later decode is not asked again. Behind the prefill's answer the gRPC route sends the decode the first answer named.
 - A pair is asked under the request's own id, the body's `rid`, and so is a decode asked again. The gateway's own engine is stated the same id where it decides the pair. So a spec that reads `rid: true` keys a pair as it keys a single request.
-- A pair's ask states no tenant and no band: no spec with a pair plan matches by a caller.
+- A pair's ask states the caller as a single request's does, in the same two fields. The service takes no pair plan in a spec that matches on the request, so no binding there reads them for a pair.
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
 - An encode request is not asked yet. The gateway's own engine decides it. So it does the pair of the pair router's deep health probe.
