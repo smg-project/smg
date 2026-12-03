@@ -1424,6 +1424,10 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
 - A request that brings a client's value alone is issued an id.
   The binding's `client` entries are not read for it: the id is its key.
 
+- In an SMG gateway each request whose route hands its headers on bears an own id.
+  So under the word a binding's `client` entries key a realtime session's set-up alone, which is issued none.
+  A spec that wants a client's value to key its requests leaves the word out.
+
 - The id is a routing key and no credential.
   A client that sends another session's id is placed with that session, as with any key.
 
@@ -1435,8 +1439,15 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   The validator refuses the word there, at `bindings[N].sessions.issue_session_id`.
 
 The word runs in a host that issues ids.
-No shipped host does yet.
-An SMG gateway and the standalone controller refuse a spec that writes it, in these words:
+An SMG gateway does, in its own process and where it asks its controller: it writes the id on its response, under the header named above.
+A gateway with no controller issues ids under the spec it starts with.
+No path of the gateway puts a later spec in force there today.
+A realtime session's set-up is issued none: no response of the gateway bears its answer.
+
+The standalone controller takes the word by its clients' word: a frame states the issued id as its request's key, and the controller pins it.
+[The service page](service.md) says what a client owes for it.
+
+A host that issues none refuses a spec that writes the word, in these words:
 
 <!-- refused -->
 ```yaml

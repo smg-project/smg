@@ -329,11 +329,12 @@ impl RouterConfig {
     }
 
     /// `own`, the table a build of the host's own handed in, or the stock
-    /// one, with the gateway's three words: that it lends its ring
+    /// one, with the gateway's four words: that it lends its ring
     /// ([`StageRegistry::lending_rings`]), that it asks the engine by its
     /// placing calls alone ([`StageRegistry::asking_by_placing_calls`]),
-    /// and that it holds a binding's requests to its labels
-    /// ([`StageRegistry::holding_labels`]).
+    /// that it holds a binding's requests to its labels
+    /// ([`StageRegistry::holding_labels`]), and that it issues session ids
+    /// ([`StageRegistry::issuing_session_ids`]).
     ///
     /// The first word is the gateway's to say. It hands the engine the model's
     /// hash ring with every request whose decision places by a ring (the
@@ -362,25 +363,33 @@ impl RouterConfig {
     /// typed request, a retry, a streamed body under its fleet's one
     /// model, a request under a controller, a realtime session's set-up.
     ///
+    /// The fourth word is a host's own to say too. Under a spec whose
+    /// sessions rule says `issue_session_id` the gateway lends each
+    /// request the crate's value for an issued id, over its own id of the
+    /// request, and writes the issued id on its response under the header
+    /// the binding reads it from (the placement's `with_single_request`,
+    /// `with_pair_request` and `insert_issued_session`).
+    ///
     /// The table this gateway checks a document over is
-    /// [`Self::stage_table`]'s, which says these three words first. This
+    /// [`Self::stage_table`]'s, which says these four words first. This
     /// form is kept, with its answer, for a caller outside this package.
     pub fn hosted_stages(own: Option<StageRegistry>) -> StageRegistry {
         own.unwrap_or_else(StageRegistry::builtin)
             .lending_rings()
             .asking_by_placing_calls()
             .holding_labels()
+            .issuing_session_ids()
     }
 
     /// The table of stages this gateway checks a policy document over:
     /// `own`, the table a build of the host's own handed in, or the stock
     /// one, with the gateway's words. It lends its ring, asks the engine by
-    /// its placing calls alone and holds a binding's requests to its labels
-    /// ([`Self::hosted_stages`]). It states a request's caller and says
-    /// what a caller can be, it hands the engine the profile a request
-    /// names, and it asks a single request at the `single` phase alone. It
-    /// holds a request on an admission's ticket where it follows no
-    /// controller, and it judges a hold's fit.
+    /// its placing calls alone, holds a binding's requests to its labels and
+    /// issues session ids ([`Self::hosted_stages`]). It states a request's
+    /// caller and says what a caller can be, it hands the engine the profile
+    /// a request names, and it asks a single request at the `single` phase
+    /// alone. It holds a request on an admission's ticket where it follows
+    /// no controller, and it judges a hold's fit.
     ///
     /// The gateway hands the engine the profile a request names
     /// ([`StageRegistry::naming_profiles`]): the value of the request

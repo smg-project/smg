@@ -15,7 +15,7 @@
 use std::{fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{
-    http::{header::RETRY_AFTER, HeaderMap, HeaderValue},
+    http::{header::RETRY_AFTER, HeaderMap, HeaderName, HeaderValue},
     response::Response,
 };
 use rand::RngExt;
@@ -30,8 +30,8 @@ pub(crate) use smg_grand_central::{
 };
 use smg_grand_central::{
     engine::{
-        Asked, Declined, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource,
-        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References,
+        Asked, Declined, EncodeItems, EncodeLists, InProcess, IssuedSession, LentList, MediaCounts,
+        OverlapSource, PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References,
         Refusal as EngineRefusal, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
@@ -800,7 +800,13 @@ fn placed_by_engine<'k, const COUNTED: bool>(
     stated: Stated,
     answer: impl Into<Option<AskedSingle<'k>>>,
 ) -> Result<Placed, SingleMiss> {
-    with_single_request::<false, _>(model_id, lent, ring, wire, &inputs, stated, |request| {
+    let places = |request: &mut PlaceRequest<'_>| {
+        // A placement counted nowhere is a realtime session's set-up. No
+        // response of the gateway bears its answer, so its request gives
+        // the lent value back and is issued no session id.
+        if !COUNTED {
+            request.issued_session = None;
+        }
         let seen = cache_trace::observe(lent.workers);
         let held: Option<AskedSingle<'k>> = answer.into();
         // The carrier's one pointer is the crate's answer. On a target that
@@ -823,7 +829,16 @@ fn placed_by_engine<'k, const COUNTED: bool>(
         };
         let placed = placed.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
         placed_of::<COUNTED>(policies, model_id, seen, placed)
-    })
+    };
+    // The answer says the session id the call was issued, off the value the
+    // request was lent ([`Placed::issuing`]): the route writes both on its
+    // response ([`insert_issued_session`]).
+    let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
+        placed.map(|placed| placed.issuing(issued))
+    };
+    with_single_request::<false, _>(
+        engine, model_id, lent, ring, wire, &inputs, stated, places, says,
+    )
 }
 
 /// The gateway's own engine's placement of `request`, under the profile its
@@ -848,22 +863,40 @@ fn place_named<'a>(
 /// call that states one. A gateway under a controller states its request
 /// twice, once on each side of its wait for the controller's answer.
 ///
+/// Under a spec in force that issues session ids the request is lent a
+/// value of this call's own for the id the engine issues it
+/// ([`IssuedSession`]), and `says` is handed that value with the call's
+/// answer: a call whose answer bears the id puts it there
+/// ([`Placed::issuing`]). Under any other spec the engine asks such a value
+/// nothing, so the call lends none and runs no `says`: it pays one read of
+/// the engine's word ([`InProcess::issues_session_ids`]). A call whose
+/// answer no response of the gateway bears takes the value off its request,
+/// which is then issued no id.
+///
 /// A list of no workers is lent on with a cell of this call's own, as
 /// [`placed_by_engine`] says.
 ///
 /// `REALTIME` states one hard demand more, a worker that takes a realtime
 /// session: the ask of a session's set-up alone ([`Asking::ask_realtime`]).
 /// The gateway's own engine holds a set-up by its route's rule, and the
-/// gateway's rows state no such fact.
+/// gateway's rows state no such fact. No response of the gateway bears a
+/// set-up's answer, so that ask's request is lent no value for an issued
+/// id: its frame states none as its key.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, and the engine whose word says who is lent a value"
+)]
 fn with_single_request<const REALTIME: bool, R>(
+    engine: &InProcess,
     model_id: &str,
     lent: LentList<'_>,
     ring: Option<&dyn LentRing>,
     wire: Option<WireConstraint>,
     inputs: &PlacementInputs<'_>,
     stated: Stated,
-    with: impl FnOnce(&PlaceRequest<'_>) -> R,
+    with: impl FnOnce(&mut PlaceRequest<'_>) -> R,
+    says: impl FnOnce(R, &IssuedSession<'_>) -> R,
 ) -> R {
     // Made where the list holds no worker alone: a list with workers pays
     // the test of its length.
@@ -892,7 +925,22 @@ fn with_single_request<const REALTIME: bool, R>(
     request.ring = ring;
     // The turn the request holds, where its route waited for one.
     request.ticket = inputs.hold.and_then(RequestHold::stated);
-    with(&request)
+    // The value lives in the arm that lends it, and that arm hands it on
+    // with the answer: a request that is lent none runs no line of either.
+    if !REALTIME && engine.issues_session_ids() {
+        let own_id = request.explain_id_header.unwrap_or_default();
+        let issued = IssuedSession::over(request.headers, own_id);
+        request.issued_session = Some(&issued);
+        let answer = with(&mut request);
+        return says(answer, &issued);
+    }
+    with(&mut request)
+}
+
+/// What a call hands its request's maker for `says` where its answer bears
+/// no issued id: the answer as the call made it.
+fn no_id<R>(answer: R, _: &IssuedSession<'_>) -> R {
+    answer
 }
 
 /// What a route keeps of an answer for a single request, the engine's own
@@ -958,6 +1006,30 @@ fn placed_of<const COUNTED: bool>(
         // Answered above, with its report: this arm only completes the match.
         Err(unplaced) => Err(SingleMiss::of(&unplaced)),
     }
+}
+
+/// Writes on a response's `headers` the session id the request of `placed`
+/// was issued, under the header its binding reads the id from
+/// ([`Placed::issued_session`], [`Placed::issued_session_header`]). The
+/// client sends the id back under that header, and its next request
+/// follows the pin. The gateway's value stands over one an upstream set
+/// under the name.
+///
+/// Nothing for an answer that was issued none: a request that brought its
+/// key, a spec that issues none, a classic answer. For a pair the route
+/// hands the decode's answer.
+pub(crate) fn insert_issued_session(headers: &mut HeaderMap, placed: &Placed) {
+    if let Some((name, value)) = issued_session_header(placed) {
+        headers.insert(name, value);
+    }
+}
+
+/// The header [`insert_issued_session`] writes for `placed`, by its name
+/// and value: for a route whose answer is gone where its response stands.
+pub(crate) fn issued_session_header(placed: &Placed) -> Option<(HeaderName, HeaderValue)> {
+    let id = placed.issued_session()?;
+    let name = HeaderName::try_from(placed.issued_session_header()?).ok()?;
+    Some((name, HeaderValue::from_str(id).ok()?))
 }
 
 /// [`select_single`] where the gateway started Grand Central, out of
@@ -1126,9 +1198,11 @@ impl OwnPlacer {
     /// model, and the answer writes no row of the selection metric
     /// ([`placed_of`]). It runs the engine's arm of that front, the same
     /// function under the other word of its count, and states what the
-    /// route's call states of the set-up: its caller. With no engine it
-    /// answers nothing and makes no call: the route then runs the selection
-    /// it ran before the engine, which is not a placement of this file.
+    /// route's call states of the set-up: its caller. No response of the
+    /// gateway bears a set-up's answer, so it is issued no session id under
+    /// any spec. With no engine it answers nothing and makes no call: the
+    /// route then runs the selection it ran before the engine, which is not
+    /// a placement of this file.
     ///
     /// `answer` is the controller's answer the route holds for the set-up,
     /// where it asked ([`Asking::ask`]). The set-up is placed by it over
@@ -1315,7 +1389,9 @@ impl Asking {
     /// its frame states the set-up's one hard demand, a worker that takes
     /// a realtime session. A controller built before the demand reads none
     /// of it, so the route's rule still holds the answer where it is
-    /// placed ([`OwnPlacer::select_single_uncounted`]).
+    /// placed ([`OwnPlacer::select_single_uncounted`]). The frame states
+    /// no issued session id as the set-up's key, as that answer is issued
+    /// none ([`with_single_request`]): the controller pins none for it.
     pub(crate) fn ask_realtime(
         &self,
         registry: &WorkerRegistry,
@@ -1510,10 +1586,14 @@ fn single_ask<'k, const REALTIME: bool>(
     let named = named_profile(engine, inputs.headers);
     let keyed = engine.needs_ring(&[Phase::Single]);
     let ring: Option<&dyn LentRing> = if keyed { Some(&TextPlace) } else { None };
-    let asks = |request: &PlaceRequest<'_>| {
+    let asks = |request: &mut PlaceRequest<'_>| {
         engine.place_asked_overriding(&under.link, &under.objects, request, named, CONTROLLER_WAIT)
     };
-    let ask = with_single_request::<REALTIME, _>(model_id, lent, ring, wire, inputs, stated, asks);
+    // The ask's frame states the issued id, and its answer is no placed
+    // one yet: nothing is put on it here.
+    let ask = with_single_request::<REALTIME, _>(
+        engine, model_id, lent, ring, wire, inputs, stated, asks, no_id,
+    );
     Box::pin(async move { AskedSingle(Box::new(ask.await)) })
 }
 
@@ -1959,13 +2039,16 @@ pub(crate) const UNKNOWN_PROFILE_CODE: &str = "unknown_policy_profile";
 /// engine's decline under `profile-override`, for a name the request's
 /// header states ([`PROFILE_HEADER`]) under a binding that says
 /// `override: allowed`. The request's own fault and no state of the fleet.
+/// The engine declines a pair under the same name where the process has
+/// no number left for the name it states, so the answer's words name no
+/// binding.
 /// It carries no `Retry-After`, and it is marked terminal for the retry
 /// layer: the same name is declined again. No refusal line is written for
 /// it: the access log has it.
 pub(crate) fn unknown_profile() -> Response {
     let header = PROFILE_HEADER.as_str();
     let unknown = format!(
-        "The binding of the policy spec in force cannot take the profile this request names in \
+        "The policy spec in force cannot place this request under the profile it names in \
          {header}"
     );
     let mut response = error::bad_request(UNKNOWN_PROFILE_CODE, unknown);
@@ -2859,6 +2942,8 @@ impl Asking {
                 let (link, objects) = (&under.link, &under.objects);
                 engine.place_asked_overriding(link, objects, request, profile, CONTROLLER_WAIT)
             },
+            // The ask's frame states the issued id: its answer is placed later.
+            no_id,
         );
         Some(Box::pin(async move { AskedPair(Box::new(ask.await)) }))
     }
@@ -3190,6 +3275,7 @@ fn with_pair_request<'e, R>(
     stated: Stated,
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     ask: impl FnOnce(&mut PlaceRequest<'_>) -> R,
+    says: impl FnOnce(R, &IssuedSession<'_>) -> R,
 ) -> R {
     let ([prefill, decode], classes) = pairs.lent();
     let gates = PairGates {
@@ -3265,6 +3351,18 @@ fn with_pair_request<'e, R>(
     // The turn the pair holds, where its route waited for one. An ask
     // made again states none: the first ask handed the turn back.
     request.ticket = inputs.hold.filter(|_| !again).and_then(RequestHold::stated);
+    // The value a session id is issued through, lent under a spec in force
+    // that issues ids, as a single request is lent one
+    // ([`with_single_request`]): a response bears every pair's answer.
+    // The value lives in the arm that lends it, and `says` is handed it
+    // with the answer there, as a single request's is.
+    if engine.issues_session_ids() {
+        let own = request.explain_id_header.unwrap_or_default();
+        let issued = IssuedSession::over(request.headers, own);
+        request.issued_session = Some(&issued);
+        let answer = ask(&mut request);
+        return says(answer, &issued);
+    }
     ask(&mut request)
 }
 
@@ -3451,6 +3549,10 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         inputs,
         stated,
         encode,
+        // Compiled whole into each arm of the request's maker, with no
+        // closure of its own inside: the arm that lends no value for an
+        // issued id is then the ask as it stands with no such value.
+        #[inline(always)]
         |request| {
             // Who answers: the crate's one placing call, by the controller's
             // answer where the route holds one, on the gateway's own objects
@@ -3465,7 +3567,8 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             };
             let answered =
                 answered.inspect_err(|miss| RequestHold::keep(inputs.hold, engine, miss));
-            answered.map(|placement| {
+            let placement = answered?;
+            Ok({
                 let labels = (
                     placement.profile,
                     placement.decode_profile.unwrap_or(placement.profile),
@@ -3486,6 +3589,17 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                     again,
                     PlacedPair::by_engine(placement, stated),
                 )
+            })
+        },
+        // The decode's answer says the session id the call was issued: a
+        // pair's route keeps that answer to its response.
+        |placed, issued| {
+            placed.map(|(labels, share, again, pair)| {
+                let pair = pair.map(|mut pair| {
+                    pair.decode = pair.decode.issuing(issued);
+                    pair
+                });
+                (labels, share, again, pair)
             })
         },
     );
@@ -3829,6 +3943,8 @@ impl DecodeCall<'_> {
             stated,
             None::<NoEncode>,
             ask,
+            // A decode that moved says the id of the answer it moved from.
+            no_id,
         )
     }
 }
@@ -4391,7 +4507,7 @@ pub(crate) mod tests {
         config::types::{
             ManualAssignmentMode, PdPairingMode, PolicyConfig, RoutingKeyOverrideConfig,
         },
-        middleware::test_support::json_of,
+        middleware::{request_id::OWN_REQUEST_ID, test_support::json_of},
         observability::logging::test_support::test_subscriber,
         policies::{
             hash_ring::HashRing, CacheAwareConfig, CacheAwarePolicy, ConsistentHashingPolicy,
@@ -11016,6 +11132,7 @@ pub(crate) mod tests {
                 let ring = request.ring.expect("a ring is lent");
                 std::ptr::from_ref(ring).cast::<()>()
             },
+            no_id,
         );
         let own = |generation: &ModelWorkerSnapshot| {
             let ring = policies.hash_ring_of(MODEL, generation);
@@ -13544,6 +13661,213 @@ pub(crate) mod tests {
             let decode = moved.as_ref().unwrap_or(&pair.decode);
             drop(decode.sent(guard));
             named.decrement_load();
+        }
+    }
+
+    /// A request's headers as the gateway's layers hand them on: `own`, the
+    /// gateway's own id of the request under its private name, and `key`,
+    /// the session's key under `x-talk`. Each where one is given.
+    fn talking(own: Option<&str>, key: Option<&str>) -> HeaderMap {
+        let own_name = OWN_REQUEST_ID.as_str();
+        let mut headers = HeaderMap::new();
+        for (name, value) in [(own_name, own), ("x-talk", key)] {
+            if let Some(value) = value {
+                let name = HeaderName::try_from(name).expect("a header name");
+                headers.insert(name, value.parse().expect("a header value"));
+            }
+        }
+        headers
+    }
+
+    /// The spec `document` under a sessions rule of the header `x-talk` on
+    /// its first binding, which says `issue_session_id` where `issues`.
+    fn under_a_rule(mut document: PolicySpec, issues: bool) -> PolicySpec {
+        document.view.headers = vec!["x-talk".to_owned()];
+        let rule = serde_json::json!({"sticky_header": "x-talk", "issue_session_id": issues});
+        document.bindings[0].sessions = serde_json::from_value(rule).expect("a rule");
+        document
+    }
+
+    /// A gateway issues a session id to a request that brings no key, under
+    /// a spec whose sessions rule says `issue_session_id`: its table of
+    /// stages says the word (`RouterConfig::hosted_stages`). The id is
+    /// derived of the gateway's own id of the request, so each call of one
+    /// request is issued one id: a first attempt, and a retry behind it.
+    /// The answer says the id and the header it goes back under, and the
+    /// response bears both. A request that brings the id back follows its
+    /// pin and is issued none. A request that bears no own id is issued
+    /// none. So is a realtime session's set-up, whose answer no response
+    /// bears and which is lent no value, and every request under a spec
+    /// that does not say the word: the engine asks no value there. A
+    /// classic answer says none, and its response gains no header.
+    #[test]
+    fn a_gateway_issues_a_request_that_brings_no_key_one_session_id() {
+        use crate::config::RouterConfig;
+
+        // A gateway under the round robin preset, its binding under a
+        // sessions rule of the header `x-talk`.
+        let gateway = |issues: bool| {
+            let preset = PolicySpec::preset("round_robin").expect("a preset");
+            let document = under_a_rule(preset, issues);
+            let policies = supplied_with(&document, false);
+            let settings = RouterConfig::default();
+            let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+            engine_on(&policies, spec.expect("the gateway's check takes the word"));
+            policies
+        };
+        let registry = http_registry(&["http://h:1", "http://h:2", "http://h:3", "http://h:4"]);
+        let request = talking;
+        let placed = |policies: &PolicyRegistry, headers: &HeaderMap, tried: &[String]| {
+            let inputs = PlacementInputs {
+                headers: Some(headers),
+                tried,
+                ..Default::default()
+            };
+            answered(&registry, policies, inputs)
+        };
+        // Sent and ended, as a route does.
+        let sent = |placed: Placed| {
+            let url = placed.worker().url().to_owned();
+            drop(placed.into_guard(None));
+            url
+        };
+
+        let policies = gateway(true);
+        let first = placed(&policies, &request(Some("req-1"), None), &[]);
+        let id = first.issued_session().expect("an id is issued").to_owned();
+        let hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+        assert!(id.len() == 32 && id.bytes().all(hex), "{id}");
+        assert_eq!(first.issued_session_header(), Some("x-talk"));
+        // The response bears the id under the binding's header, over what an
+        // upstream set there.
+        let mut response = request(None, Some("an-upstream's"));
+        insert_issued_session(&mut response, &first);
+        let shown = response.get("x-talk").and_then(|value| value.to_str().ok());
+        assert_eq!(shown, Some(id.as_str()));
+        let owner = sent(first);
+        // A request that brings the id back follows its pin, and is issued
+        // none.
+        for turn in 0..4 {
+            let back = placed(&policies, &request(Some("req-2"), Some(&id)), &[]);
+            assert_eq!(back.issued_session(), None, "turn {turn}");
+            assert_eq!(sent(back), owner, "turn {turn}");
+        }
+        // Each call of one request is issued one id: a retry behind a failed
+        // attempt reads the id its first attempt read. Another request is
+        // issued another.
+        let attempt = placed(&policies, &request(Some("req-3"), None), &[]);
+        let other = attempt
+            .issued_session()
+            .expect("an id is issued")
+            .to_owned();
+        assert_ne!(other, id);
+        let tried = [sent(attempt)];
+        let retry = placed(&policies, &request(Some("req-3"), None), &tried);
+        assert_eq!(retry.issued_session(), Some(other.as_str()));
+        drop(sent(retry));
+        // No own id, no issued id.
+        let bare = placed(&policies, &request(None, None), &[]);
+        assert_eq!(bare.issued_session(), None);
+        drop(sent(bare));
+        // A realtime session's set-up is counted nowhere, and no response
+        // bears its answer: it is issued none.
+        let stated = request(Some("req-4"), None);
+        let inputs = PlacementInputs {
+            headers: Some(&stated),
+            ..Default::default()
+        };
+        let own = OwnPlacer(policies.engine());
+        let pool = RoutingPool::HttpRegular;
+        let nothing = Stated::nothing;
+        let setup =
+            own.select_single_uncounted(&registry, &policies, MODEL, pool, inputs, nothing, None);
+        let setup = setup.expect("an engine").expect("a worker");
+        assert_eq!(setup.issued_session(), None);
+        drop(sent(setup));
+        // A spec that does not say the word issues none.
+        let policies = gateway(false);
+        let plain = placed(&policies, &request(Some("req-1"), None), &[]);
+        assert_eq!(plain.issued_session(), None);
+        assert_eq!(plain.issued_session_header(), None);
+        let mut response = HeaderMap::new();
+        insert_issued_session(&mut response, &plain);
+        assert!(response.is_empty());
+        // A classic answer says no id, and its response gains no header.
+        let classic = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let plain = placed(&classic, &request(Some("req-1"), None), &[]);
+        assert_eq!(plain.issued_session(), None);
+        let mut response = HeaderMap::new();
+        insert_issued_session(&mut response, &plain);
+        assert!(response.is_empty());
+    }
+
+    /// A pair that brings no key is issued one session id, which the
+    /// decode's answer says: a pair's route keeps that answer to its
+    /// response, and reads the response's header off it. The prefill's
+    /// answer says none. A pair that brings the id back follows the pin on
+    /// both sides and is issued none.
+    #[test]
+    fn a_gateway_says_a_pairs_issued_session_id_on_the_decodes_answer() {
+        use crate::config::RouterConfig;
+
+        let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+        let document = under_a_rule(presets, true);
+        let policies = supplied_with(&document, true);
+        let settings = RouterConfig::default();
+        let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+        engine_on(
+            &policies,
+            spec.expect("the gateway's check takes the word on a pair's binding"),
+        );
+        let registry = pd_registry(&[
+            ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+            ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+            ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+        ]);
+        let placed = |headers: &HeaderMap| {
+            let pairs = pairs_of(&registry, &policies);
+            let inputs = PlacementInputs {
+                headers: Some(headers),
+                ..Default::default()
+            };
+            let pair = select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                None,
+                inputs,
+                Stated::nothing,
+                None,
+            );
+            pair.expect("the engine places the pair")
+        };
+        // Both sides sent and ended, as a route does.
+        let sent = |pair: PlacedPair| {
+            let urls = [&pair.prefill, &pair.decode].map(|side| side.worker().url().to_owned());
+            drop(pair.prefill.guard(None));
+            let ahead = pair.decode.ahead(None);
+            drop(pair.decode.sent(ahead));
+            urls
+        };
+
+        let first = placed(&talking(Some("req-1"), None));
+        let id = first.decode.issued_session().expect("an id is issued");
+        let id = id.to_owned();
+        assert_eq!(first.decode.issued_session_header(), Some("x-talk"));
+        assert_eq!(first.prefill.issued_session(), None);
+        let (name, value) = issued_session_header(&first.decode).expect("the response's header");
+        assert_eq!(
+            (name.as_str(), value.to_str().ok()),
+            ("x-talk", Some(id.as_str()))
+        );
+        let owners = sent(first);
+        for turn in 0..4 {
+            let back = placed(&talking(Some("req-2"), Some(&id)));
+            assert_eq!(back.decode.issued_session(), None, "turn {turn}");
+            assert_eq!(sent(back), owners, "turn {turn}");
         }
     }
 }

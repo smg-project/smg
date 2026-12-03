@@ -1159,6 +1159,16 @@ impl PDRouter {
                 );
             }
         };
+        // The session id the pair was issued, where the spec issues one. The
+        // decode's answer says it, and the attempt's answer bears it: read
+        // here, since the answer goes with the guards into the dispatch.
+        let issued = placement::issued_session_header(&guards.decode.answer);
+        let issuing = |mut response: Response| {
+            if let Some((name, value)) = issued.clone() {
+                response.headers_mut().insert(name, value);
+            }
+            response
+        };
 
         debug!(
             "PD retry attempt {} using prefill={} decode={}",
@@ -1362,7 +1372,7 @@ impl PDRouter {
                     .await;
                 let response = self.settle_attempt(ledger, model_id, [&prefill, &decode], response);
                 Self::join_tried(tried, [&prefill, &decode], &response);
-                return response;
+                return issuing(response);
             }
 
             // The prefill goes first: behind its answer the pair's decode is
@@ -1463,7 +1473,7 @@ impl PDRouter {
             let decode = moved_to.as_ref().unwrap_or(&decode);
             let response = self.settle_attempt(ledger, model_id, [&prefill, decode], response);
             Self::join_tried(tried, [&prefill, decode], &response);
-            return response;
+            return issuing(response);
         }
 
         let sides =
@@ -1578,7 +1588,7 @@ impl PDRouter {
         );
         let response = self.settle_attempt(ledger, model_id, [&prefill, &decode], response);
         Self::join_tried(tried, [&prefill, &decode], &response);
-        response
+        issuing(response)
     }
 
     /// The engines of a pair whose answer a retry may replace join the
@@ -4277,6 +4287,7 @@ impl RouterTrait for PDRouter {
         let status = res.status();
         let mut response_headers = header_utils::preserve_response_headers(res.headers());
         header_utils::insert_routed_worker_id(&mut response_headers, worker.redacted_url());
+        placement::insert_issued_session(&mut response_headers, &placed);
         match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
             Ok(bytes) => {
                 worker.record_outcome(status.as_u16());

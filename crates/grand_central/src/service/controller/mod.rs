@@ -439,19 +439,29 @@ impl Controller {
     /// nothing, whatever the call's frame states. So the validator takes
     /// a pair's canary through it, over whatever catalog it is handed.
     ///
+    /// It issues session ids, by its clients' word: a decision takes the
+    /// key its client's frame states, and the controller issues none. A
+    /// client that issues ids states the issued id as its request's key.
+    /// The crate's asking call does (`InProcess::place_asked`): it reads
+    /// the key as its host states the request, and a host that issues ids
+    /// lends the request an
+    /// [`IssuedSession`](crate::engine::IssuedSession). A client that
+    /// issues none states no key for a request that brings none: the
+    /// controller places that request by its profile, pins nothing, and
+    /// says no word of it. A host that follows a controller and does not
+    /// say the word on its own catalog refuses a pushed rule that says
+    /// `issue_session_id`, by the field's path, and keeps the document it
+    /// ran.
+    ///
     /// It takes one word off whatever catalog it is handed: that the host
-    /// issues session ids. A decision takes the key its client's frame
-    /// states, and no frame asks an id. So the validator refuses through
-    /// it a rule that says `issue_session_id`.
+    /// reads who holds a prompt by each profile's own rows. That word is
+    /// the placing calls' to say, by a case through them: no case shows it
+    /// of a decision made for a frame. So the validator refuses through it
+    /// the later of two profiles that read rows of their own for one
+    /// model's requests, in a document that matches by a fact of the
+    /// request.
     ///
-    /// It takes another word off too: that the host reads who holds a
-    /// prompt by each profile's own rows. That word is the placing
-    /// calls' to say, by a case through them: no case shows it of a
-    /// decision made for a frame. So the validator refuses through it the
-    /// later of two profiles that read rows of their own for one model's
-    /// requests, in a document that matches by a fact of the request.
-    ///
-    /// It takes a third word off: that the host lends its ring to every
+    /// It takes another word off too: that the host lends its ring to every
     /// request a ring places. A controller lends its ring to a request
     /// whose frame states its place, and a frame may state none: that
     /// request is placed by the stage's own ring, which counts in blocks.
@@ -470,7 +480,7 @@ impl Controller {
             .keying_by_binding()
             .naming_profiles()
             .following_first_decisions()
-            .issuing_no_session_id()
+            .issuing_session_ids()
             .without_counted_limits()
             .reading_no_share()
             .reading_no_holders_by_profile()

@@ -919,11 +919,13 @@ impl RequestPipeline {
             );
         }
         if let Some(workers) = ctx.workers.as_ref() {
-            let worker = match workers {
-                WorkerSelection::Single { worker } => worker.worker(),
-                WorkerSelection::Disaggregated { decode, .. } => decode.worker(),
+            let placed = match workers {
+                WorkerSelection::Single { worker } => worker,
+                WorkerSelection::Disaggregated { decode, .. } => decode,
             };
-            insert_routed_worker_id(response.headers_mut(), worker.redacted_url());
+            insert_routed_worker_id(response.headers_mut(), placed.worker().redacted_url());
+            // The session id the request was issued, where the spec issues one.
+            placement::insert_issued_session(response.headers_mut(), placed);
         }
         response
     }

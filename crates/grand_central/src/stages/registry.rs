@@ -912,18 +912,15 @@ impl StageRegistry {
     /// this build, so no host takes a word it does not keep. A build
     /// without the `in-process` feature has no `IssuedSession`, and no
     /// catalog that says so.
+    ///
+    /// The standalone controller says the word of itself, over every
+    /// catalog it is bound over. It issues no id: its clients owe both
+    /// things where they ask it, and a frame states the issued id as its
+    /// request's key.
     #[cfg(feature = "in-process")]
     #[must_use]
     pub fn issuing_session_ids(mut self) -> Self {
         self.issues_session_ids = true;
-        self
-    }
-
-    /// The catalog less that word, whatever it was handed: the standalone
-    /// controller's ([`Self::issuing_session_ids`]).
-    #[cfg(feature = "controller")]
-    pub(crate) fn issuing_no_session_id(mut self) -> Self {
-        self.issues_session_ids = false;
         self
     }
 
