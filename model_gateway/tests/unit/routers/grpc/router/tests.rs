@@ -2522,3 +2522,73 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
         context.request_context
     );
 }
+
+/// The gRPC pipeline holds each request's selection tag from the cache-aware
+/// pick to the stream that answers from it: a streamed chat answer over two
+/// workers files its first token under its pick's class, the first request
+/// of a prompt a miss, under the model `smg_router_ttft_seconds` names.
+#[tokio::test]
+async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
+    let config = grpc_config(regular_routing_mode())
+        .policy(crate::config::PolicyConfig::cache_aware(
+            0.5, 32, 1.1, 0, 4096,
+        ))
+        .build_unchecked();
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    register_tokenizer_for(
+        &ctx,
+        KNOWN_MODEL,
+        CHAT_TEMPLATE,
+        (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+    )
+    .await;
+    for _ in 0..2 {
+        let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            WorkerType::Regular,
+            ModelCard::new(KNOWN_MODEL),
+        );
+    }
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    // A recorder of this test's own: the runtime is single-threaded, so it
+    // sees every record of the request below, the stream's included.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": KNOWN_MODEL, "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("chat request");
+    let response = router
+        .route_chat(None, &tenant_meta, Arc::new(body), KNOWN_MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let rendered = handle.render();
+    drop(guard);
+    let filed: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_selection_time_to_first_token_seconds_count"))
+        .collect();
+    assert_eq!(
+        filed,
+        [format!(
+            "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+             selection=\"cache-aware-default\",outcome=\"miss\"}} 1"
+        )],
+        "{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|line| {
+            line
+            == "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1"
+        }),
+        "{rendered}"
+    );
+}

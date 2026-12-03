@@ -257,8 +257,8 @@ mod handles {
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_cache_aware_policy_branch_total` by selection policy and branch.
         pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_selection_decisions_total` by selection policy and outcome, then the model.
-        pub(super) static SELECTION_DECISIONS: RefCell<ByLabels<PickClass, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_selection_decisions_total` by selection policy and outcome.
+        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<PickClass, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_selection_time_to_first_token_seconds` by selection policy and outcome, then the model.
         pub(super) static SELECTION_TTFTS: RefCell<ByLabels<PickClass, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_manual_policy_branch_total` by branch.
@@ -1015,7 +1015,7 @@ pub(crate) fn init_metrics() {
     describe_counter!(
         "smg_selection_decisions_total",
         "Prefill and single-worker picks a cache-aware decision made in tree or event mode, by \
-         model, selection policy and outcome against the deepest prefix a worker the decision \
+         selection policy and outcome against the deepest prefix a worker the decision \
          read holds, as the tree or KV index held it at the decision (blocks the selection's \
          accounting only predicts are not held): miss (no such worker holds one), \
          deepest_holder, shallower_holder, non_holder (holds none, the decision having read \
@@ -1026,9 +1026,10 @@ pub(crate) fn init_metrics() {
     );
     describe_histogram!(
         SELECTION_TIME_TO_FIRST_TOKEN_SECONDS,
-        "Time to first token of streamed answers by model and the selection policy and outcome \
-         of the prefill or single-worker pick they answered from (gRPC only; the clock of \
-         smg_router_ttft_seconds, on the buckets of smg_router_time_to_first_token_seconds)"
+        "Time to first token of streamed answers by the selection policy and outcome of the \
+         prefill or single-worker pick they answered from, and the model smg_router_ttft_seconds \
+         labels them with (gRPC only; the clock of smg_router_ttft_seconds, on the buckets of \
+         smg_router_time_to_first_token_seconds)"
     );
     describe_counter!(
         "smg_cache_aware_prefix_margin_held_total",
@@ -2647,32 +2648,25 @@ impl Metrics {
     }
 
     /// Record the class of a prefill or single-worker pick a cache-aware
-    /// decision made for `model_id`
-    pub fn record_selection_decision(model_id: &str, class: PickClass) {
-        let build = |model: Arc<str>| {
-            counter!(
-                "smg_selection_decisions_total",
-                "model" => model,
-                "selection" => class.selection,
-                "outcome" => class.outcome
-            )
-        };
-        if !handles::keep_handles() {
-            build(intern_model_label(model_id)).increment(1);
-            return;
-        }
-        handles::SELECTION_DECISIONS.with_borrow_mut(|by_class| {
-            handles::with_model_handle(
-                by_class.entry(class).or_default(),
-                model_id,
-                build,
-                |count| count.increment(1),
-            );
-        });
+    /// decision made
+    pub fn record_selection_decision(class: PickClass) {
+        handles::with_static(
+            &handles::SELECTION_DECISIONS,
+            class,
+            || {
+                counter!(
+                    "smg_selection_decisions_total",
+                    "selection" => class.selection,
+                    "outcome" => class.outcome
+                )
+            },
+            |count| count.increment(1),
+        );
     }
 
-    /// Record a streamed answer's time to first token under its model and the
-    /// class of the pick it answered from
+    /// Record a streamed answer's time to first token under the class of the
+    /// pick it answered from and the model `smg_router_ttft_seconds` files it
+    /// under
     pub fn record_selection_first_token(model_id: &str, class: PickClass, ttft: Duration) {
         let build = |model: Arc<str>| {
             histogram!(

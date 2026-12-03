@@ -3128,7 +3128,7 @@ impl CacheAwarePolicy {
             selection: self.selection.name(),
             outcome,
         };
-        Metrics::record_selection_decision(worker.model_id(), class);
+        Metrics::record_selection_decision(class);
         selection_tag::note(worker, class);
     }
 
