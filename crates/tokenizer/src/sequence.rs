@@ -690,7 +690,8 @@ impl Sequence {
 
     /// Get the current token ids in the buffer (sliding window, not full history).
     /// Empty, apart from any seed tokens, when the tokenizer provides its own
-    /// incremental decoder (see [`append_token`](Self::append_token)).
+    /// incremental decoder (see [`append_token`](Self::append_token)). The
+    /// window may leave out a special token the stream skips.
     #[inline]
     pub fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids

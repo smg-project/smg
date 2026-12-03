@@ -210,6 +210,11 @@ impl PieceTable {
         }
     }
 
+    /// Whether the vocabulary has a token for `id`.
+    pub(crate) fn holds(&self, id: TokenIdType) -> bool {
+        !matches!(self.piece(id), Piece::Absent)
+    }
+
     /// Whether the text [`Self::render`] gives ends in a replacement
     /// character whenever `id` is the last of the ids: a piece of text (or a
     /// kept special token) whose own text ends in one, or a byte token no

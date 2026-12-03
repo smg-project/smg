@@ -1715,6 +1715,25 @@ impl HuggingFaceTokenizer {
         }
     }
 
+    /// Whether the vocabulary has a token for an id the window skips: a
+    /// special token the stream skips holds one, an id the decode drops
+    /// for want of a token holds none. Asked only of a skipped id behind
+    /// pending ids, out of line.
+    #[inline(never)]
+    fn skipped_holds_token(&self, id: TokenIdType) -> bool {
+        if let Some(table) = &self.pieces {
+            return table.holds(id);
+        }
+        if let Some(table) = self.token_texts() {
+            return table.holds(id);
+        }
+        self.core
+            .tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .contains_key(&id)
+    }
+
     /// Whether a window's text ends in a replacement character whenever `id`
     /// is its last id: a token whose own text ends in one or a byte token no
     /// character ends with, by the table the window renders from. A
@@ -2755,6 +2774,16 @@ impl HuggingFaceTokenizer {
                 // id and released nothing: the window is held, or renders
                 // nothing, and the full step would do no more than lay that
                 // empty prefix again, which the next full step does.
+                // Behind pending ids a special token the stream skips is
+                // left out of the window: the decode drops it first, so the
+                // window is the same text without it, and the pending ids
+                // stay the ids the held steps ask
+                // ([`Self::pending_run_open`]): a held run with such tokens
+                // among its ids costs each step what the run alone costs.
+                // An id the vocabulary has no token for is taken as before.
+                if *prefix_index < ids.len() && self.skipped_holds_token(id) {
+                    return Ok(DecodeStep::default());
+                }
                 if !prefix.is_empty() || *prefix_index < ids.len() {
                     ids.push(id);
                     return Ok(DecodeStep::default());
@@ -2865,6 +2894,22 @@ thread_local! {
     /// The skip tests of this thread (`skipped_in_window`): what a unit test
     /// counts to tell which tokens a step asks.
     static SKIP_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The pending ids the whole reads of this thread were handed
+    /// (`lost_pending_run`): what a unit test counts to tell that held
+    /// steps read a bounded count of them.
+    static WHOLE_READ_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `ids` pending ids handed to a whole read on this thread.
+#[cfg(test)]
+fn count_whole_read(ids: usize) {
+    WHOLE_READ_IDS.with(|count| count.set(count.get() + ids as u64));
+}
+
+/// The pending ids this thread's whole reads were handed so far.
+#[cfg(test)]
+pub(crate) fn whole_read_ids() -> u64 {
+    WHOLE_READ_IDS.with(std::cell::Cell::get)
 }
 
 /// Counts one skip test on this thread.
@@ -3224,6 +3269,7 @@ impl HuggingFaceTokenizer {
         skip_special_tokens: bool,
         count: bool,
     ) -> Result<Stepped<'_>> {
+        let window = ids.len();
         let step = self.step_decode_lenient(
             &[token_id],
             skip_special_tokens,
@@ -3232,6 +3278,14 @@ impl HuggingFaceTokenizer {
             prefix_index,
             count,
         )?;
+        if step.text.is_none() && ids.len() == window {
+            // A token the stream skips, which the step leaves out behind
+            // pending ids. Behind a seed it stays: no step has read the
+            // seed's open bytes, and this id among the last pending ones
+            // sends the next bytes to the whole read
+            // ([`Self::pending_run_open`]).
+            ids.push(token_id);
+        }
         if step.text.is_none()
             && ids.len() - *prefix_index >= LOST_RUN_BYTES
             && self.byte_fallback_value(token_id).is_some()
@@ -3308,8 +3362,10 @@ impl HuggingFaceTokenizer {
     /// the bytes were valid UTF-8 up to a character still open, and then
     /// only that character can fail with one more byte. A run of literal
     /// U+FFFD written as byte tokens so costs each held step five ids,
-    /// not every pending one. `false` asks the whole read: fewer than five
-    /// pending ids, an id among the five that is no byte or that the
+    /// not every pending one. An id among the five that is no byte and
+    /// that the window reads answers `true` at once: the whole read finds
+    /// no lost run where such an id stands pending. `false` asks the whole
+    /// read: fewer than five pending ids, an id among the five that the
     /// window skips, or a last character that fails. Pending ids no step
     /// took: see [`Self::lost_asked_run`].
     fn pending_run_open(&self, pending: &[TokenIdType], skip_special_tokens: bool) -> bool {
@@ -3320,7 +3376,9 @@ impl HuggingFaceTokenizer {
         let mut bytes = [0u8; TAIL];
         for (byte, &id) in bytes.iter_mut().zip(tail) {
             let Some(value) = self.byte_fallback_value(id) else {
-                return false;
+                // An id that is no byte: where the window reads it, the
+                // whole read answers not lost wherever it stands pending.
+                return !self.skipped_in_window(id, skip_special_tokens);
             };
             if self.byte_token_marked_special && self.skipped_in_window(id, skip_special_tokens) {
                 return false;
@@ -3361,6 +3419,8 @@ impl HuggingFaceTokenizer {
         // them first): the pending bytes are read without them, and
         // four bytes make the run. A token that is no byte adds
         // none, so only a byte asks.
+        #[cfg(test)]
+        count_whole_read(ids.len() - *prefix_index);
         let bytes: Option<Vec<u8>> = ids[*prefix_index..]
             .iter()
             .filter(|&&id| !self.skipped_in_window(id, skip_special_tokens))

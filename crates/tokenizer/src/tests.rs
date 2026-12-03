@@ -3641,6 +3641,93 @@ fn decode_stream_reads_the_pending_ids_of_its_prompt_whole_before_their_last_ids
     }
 }
 
+/// A held run reads a bounded count of pending ids a step where special
+/// tokens the stream skips stand among its byte tokens, and where a piece
+/// that ends in a replacement character stands among them: the window
+/// leaves such a token out behind pending ids, and a pending piece the
+/// window reads answers for the run at once. The ids the window renders and
+/// the pending ids the whole reads are handed stay as few at every length
+/// of the run.
+#[test]
+fn decode_stream_reads_a_bounded_count_of_pending_ids_in_a_held_run_with_other_tokens() {
+    use crate::huggingface::{rendered_ids, whole_read_ids};
+    let table = piece_table_tokenizer(false);
+    let rows: [(&[u32], &[u32], &[u32]); 4] = [
+        (
+            &[],
+            &[],
+            &[11, 12, 13, 11, 1, 12, 13, 11, 12, 1, 13, 11, 12, 13, 1],
+        ),
+        (&[4], &[], &[11, 1, 1, 12, 1, 1, 13, 1, 1]),
+        (&[4], &[], &[11, 12, 13, 1, 1, 1, 1, 1]),
+        (&[4], &[11, 12, 13], &[16, 11, 12, 13]),
+    ];
+    for (own, lead, run) in rows {
+        let read = [500usize, 1000, 2000].map(|steps| {
+            let mut stream = crate::DecodeStream::new(table.clone(), &[], true);
+            for &id in own {
+                stream.step(id).expect("step");
+            }
+            let before = (rendered_ids(), whole_read_ids());
+            let half = if lead.is_empty() { 0 } else { steps / 2 };
+            for at in 0..half {
+                stream.step(lead[at % lead.len()]).expect("step");
+            }
+            for at in 0..steps - half {
+                stream.step(run[at % run.len()]).expect("step");
+            }
+            (rendered_ids() - before.0, whole_read_ids() - before.1)
+        });
+        assert!(
+            read.iter()
+                .all(|&(rendered, whole)| rendered <= 32 && whole <= 32),
+            "own {own:?} lead {lead:?} run {run:?}: {read:?} ids rendered and ids read whole over 500, 1000 and 2000 steps"
+        );
+    }
+}
+
+/// Behind a seed no step read, a special token the stream skips stays in
+/// the window as the first step, and the steps behind it read a bounded
+/// count of pending ids at every length of the run.
+#[test]
+fn sequence_keeps_a_skipped_token_behind_a_seed_and_reads_a_bounded_count_of_pending_ids() {
+    use crate::huggingface::{rendered_ids, whole_read_ids};
+    let table = piece_table_tokenizer(false);
+    let read = [500usize, 1000, 2000].map(|steps| {
+        let mut sequence = crate::Sequence::with_tokens_and_options(
+            table.clone(),
+            vec![12, 15, 15, 15, 15, 15],
+            true,
+        );
+        sequence.append_token(1).expect("append");
+        assert_eq!(sequence.token_ids().last(), Some(&1));
+        let before = (rendered_ids(), whole_read_ids());
+        for _ in 0..steps {
+            sequence.append_token(15).expect("append");
+        }
+        (rendered_ids() - before.0, whole_read_ids() - before.1)
+    });
+    assert!(
+        read.iter()
+            .all(|&(rendered, whole)| rendered <= 32 && whole <= 32),
+        "{read:?} ids rendered and ids read whole over 500, 1000 and 2000 steps"
+    );
+}
+
+/// Behind held ids the window takes no special token the stream skips:
+/// [`crate::Sequence::token_ids`] reads the held ids alone, and the text is
+/// the text without the token.
+#[test]
+fn sequence_window_leaves_out_a_skipped_token_behind_held_ids() {
+    let table = piece_table_tokenizer(false);
+    let mut sequence = crate::Sequence::with_tokens_and_options(table, vec![], true);
+    assert_eq!(sequence.append_token(8).expect("append"), "");
+    assert_eq!(sequence.append_token(1).expect("append"), "");
+    assert_eq!(sequence.token_ids(), [8]);
+    assert_eq!(sequence.append_token(9).expect("append"), "");
+    assert_eq!(sequence.append_token(10).expect("append"), "\u{65e5}");
+}
+
 /// A special token the stream skips renders nothing and is the head of no
 /// literal replacement character: behind a lost byte and such a token, the
 /// prompt bytes that begin a literal stay lost with the byte behind them,
