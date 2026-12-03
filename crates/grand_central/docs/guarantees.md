@@ -133,9 +133,13 @@ This page says what a decision books and what the service refuses. It also cover
 - As a rule it tells an address without its userinfo, and so a provider's key that has a scheme. Either reads as `<unparsable address>` where an `@` stands in its path, its query or its fragment.
 - A provider's key with no scheme that holds an `@` reads as `<unparsable address>` too.
 - It refuses a number that names no slice as `INVALID_ARGUMENT`, 0 among them.
-- It refuses a slice this build does not serve as `UNIMPLEMENTED`: it serves the workers, their health, their loads, the leases, the spec, the cache index's summary and the gateways. An empty list asks for every slice, and is refused the same way.
+- It refuses a slice this build does not serve as `UNIMPLEMENTED`. It serves the workers, their health, their loads, the sessions a call asks, the leases, the spec, the cache index's summary and the gateways. An empty list asks for every slice, and is refused the same way.
 - It refuses a model list over 128 IDs, and an ID that is empty, over 256 bytes, or holds a blank or a control character.
-- It refuses identifiers in clear as `UNIMPLEMENTED`, and the spec slice too where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
+- It refuses identifiers in clear as `UNIMPLEMENTED`.
+- It refuses the sessions slice asked with no session key as `INVALID_ARGUMENT`, and session keys stated with that slice not asked. It refuses a list over 128 keys, and a key of 0.
+- It refuses the spec slice as `UNIMPLEMENTED` where the controller has no spec source and holds no spec. These checks run in the order of these points, and the first refusal answers.
+- The sessions slice of `GetSnapshot` tells where the keys asked are pinned, and never the whole table. A key tells two rows at most, its preferred worker first, and none where it holds no pin.
+- A call that asks the sessions holds one shard of the session table for one lookup a key. A decision of a key in that shard waits for that lookup. The read renews no key and makes none.
 - The leases slice of `GetSnapshot` keeps bounds of its own: 3,000 rows and 1 MiB, the longest on file first, whatever cap is asked.
 - A call that asks the leases reads each deciding thread's file of leases in one pass. A decision that meets the pass waits for it: under a millisecond as measured. Nothing asks the slice on a timer.
 - The pass reads a file as far as 4,096 sides, a pair counted as two. A longer file is read that far, and `truncated` is set.

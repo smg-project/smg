@@ -1329,10 +1329,10 @@ message DeregisterWorkerRequest {
 // A standby that is synced with its leader's log answers three slices:
 // SLICE_WORKERS and SLICE_SPEC, its leader's as the log told them, and
 // SLICE_KV_INDEX, its own. A request that names SLICE_HEALTH, SLICE_LOADS,
-// SLICE_LEASES or SLICE_GATEWAYS is refused whole, UNAVAILABLE with the
-// NotLeader that names the leader: the four are the leader's own state,
-// which no entry of the log carries. A standby that is not synced refuses
-// every request so.
+// SLICE_SESSIONS, SLICE_LEASES or SLICE_GATEWAYS is refused whole,
+// UNAVAILABLE with the NotLeader that names the leader: the five are the
+// leader's own state, which no entry of the log carries. A standby that is
+// not synced refuses every request so.
 message SnapshotRequest {
   enum Slice {
     SLICE_UNSPECIFIED = 0;
@@ -1362,8 +1362,12 @@ message SnapshotRequest {
   // of their own (LeaseRow, GatewayRow).
   uint32 limit = 4;
   // The sessions asked of SLICE_SESSIONS: each a session's value, as
-  // Pin.key and SessionRow.key tell it. 128 at most. No build reads it
-  // yet.
+  // Pin.key and SessionRow.key tell it. 128 at most, and no key of 0. The
+  // slice tells where the keys asked are pinned (SessionRow), and never
+  // the table: asked with no key it is refused, INVALID_ARGUMENT by this
+  // field, and so are keys stated with the slice not asked. A key asked
+  // twice is told once. A controller that knows no such field refuses
+  // SLICE_SESSIONS by the slice's name.
   repeated fixed64 session_keys = 5 [packed = true];
 }
 
@@ -1448,12 +1452,25 @@ message LoadSample {
   bool resident_counted = 4;
 }
 
+// A pin of a session the controller's table holds, as SLICE_SESSIONS tells
+// it for a key the request asks (SnapshotRequest.session_keys). A key tells
+// one row for each pin a decision at the snapshot finds: its preferred
+// worker first, its failover behind it. A key the table does not hold
+// tells none, and neither does one past its end. The rows come in the
+// order the keys are asked, `limit` of them at most. The leader's own
+// state: no entry of the log carries a pin.
 message SessionRow {
   // The session's value, as in Pin.
   fixed64 key = 1;
   fixed64 worker_id = 2;
+  // The rank the worker's row states. 0 where the worker left: its pin
+  // stands for a time behind it.
   uint32 dp_rank = 3;
+  // Since the last decision that read the key. The field's largest value
+  // stands for a longer time.
   uint32 idle_ms = 4;
+  // Empty in a snapshot's row: the table keeps the session's value, which
+  // holds its model's name no more.
   string model = 5;
 }
 
