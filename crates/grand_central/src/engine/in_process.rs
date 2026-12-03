@@ -67,6 +67,7 @@ pub mod overlap;
 pub(super) mod pair;
 pub(super) mod place;
 pub(super) mod policy_labels;
+pub(super) mod request_hold;
 mod sample;
 mod series;
 mod signals;

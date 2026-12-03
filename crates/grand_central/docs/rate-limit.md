@@ -437,7 +437,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 
 3. **The gateway answers a limit's refusal.**
    Built: its routes read the refusal and its retry hint through one typed read of the crate, and send the 429.
-   That read is one with the admission step's: the hold adds its names to it.
+   That read is one with the admission step's: it names a full hold and a closed step too.
 
 4. **The routes report use.**
    A lease's end states its tokens in and out.

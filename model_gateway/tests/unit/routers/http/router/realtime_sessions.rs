@@ -14,7 +14,10 @@ use crate::{
     config::types::{PolicyConfig, RouterConfig},
     observability::metrics::test_support::render_with_recorder,
     routers::{
-        common::placement::tests::{engine_on, hearing_engine_on, Refusing},
+        common::placement::{
+            hold::holding_engine,
+            tests::{engine_on, hearing_engine_on, Refusing},
+        },
         grpc::backend_client::BasicWorkerBuilder,
     },
 };
@@ -480,4 +483,70 @@ fn a_set_up_writes_no_row_of_the_selection_metric() {
         .collect();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].ends_with(" 1"), "{rows:?}");
+}
+
+/// Hands `router` an engine whose admission holds a set-up behind one send
+/// a worker, with the engine's task on the case's runtime
+/// ([`holding_engine`]). The task runs once here, so it has read the
+/// registry ahead of the case's first request, as a gateway's start lets
+/// it: a send told ahead of its worker's join leaves the count of sends at
+/// that join. A ticket waits `wait_ms` at the longest.
+async fn holding_on(router: &Router, wait_ms: u32) {
+    let engine = holding_engine(&router.worker_registry, wait_ms, false);
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+}
+
+/// A set-up that an admission of the spec holds waits in its route, ahead
+/// of the upgrade's answer. A typed request of the model stands placed
+/// ahead of it and is not sent: its part is booked on the worker's one
+/// send, and the set-up waits for its turn meanwhile. Room opens where
+/// that request is given up. The turn comes at the engine's upkeep, and
+/// the set-up is placed then.
+#[tokio::test(start_paused = true)]
+async fn a_set_up_an_admission_holds_waits_for_its_turn_and_is_placed() {
+    let router = router(vec![worker(A, true)]);
+    holding_on(&router, 60_000).await;
+    let (workers, policies) = (&router.worker_registry, &router.policy_registry);
+    let ahead = placement::OwnPlacer(policies.engine()).select_single(
+        workers,
+        policies,
+        MODEL,
+        RoutingPool::HttpRegular,
+        None,
+        PlacementInputs::default(),
+        placement::Stated::nothing,
+    );
+    let ahead = ahead.expect("the line has room");
+    let waiting = router.select_realtime_worker(MODEL, None, || None);
+    tokio::pin!(waiting);
+    let waits = tokio::time::timeout(Duration::from_secs(5), &mut waiting).await;
+    assert!(waits.is_err(), "the set-up waits for its turn");
+    drop(ahead);
+    let placed = waiting.await.expect("the set-up is placed at its turn");
+    assert_eq!(placed.url(), A);
+}
+
+/// A set-up whose wait runs out is answered the hold's 429 under its own
+/// code, with the admission's retry hint. The session ahead of it was
+/// sent at its placement. Its send stands in the count of sends until a
+/// load report, and none comes here: the line reads it behind three
+/// upkeeps of the engine.
+#[tokio::test(start_paused = true)]
+async fn a_set_up_whose_wait_runs_out_is_answered_429() {
+    let router = router(vec![worker(A, true)]);
+    holding_on(&router, 50).await;
+    let first = router.select_realtime_worker(MODEL, None, || None).await;
+    let _first = first.expect("the line has room");
+    let late = refusal(&router, MODEL).await;
+    assert_eq!(late.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = extract_error_code_from_response(&late);
+    assert_eq!(code, placement::HOLD_TIMEOUT_CODE);
+    let hint = late.headers().get(RETRY_AFTER);
+    assert_eq!(hint.and_then(|sent| sent.to_str().ok()), Some("3"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let engine = router.policy_registry.engine().expect("an engine");
+    let mut lines = Vec::new();
+    engine.admission_lines(|line| lines.push((line.used, line.limit)));
+    assert_eq!(lines, [(1.0, 1.0)], "the session's send stands");
 }

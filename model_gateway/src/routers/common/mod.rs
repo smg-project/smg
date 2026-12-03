@@ -237,8 +237,8 @@ pub mod bench_support {
         attempt_ledger::AttemptLedger,
         overload,
         placement::{
-            select_pair, select_single, AskedPair, Decider, OwnPlacer, Placed, PlacedPair,
-            PlacementInputs, RequestEnd, Stated,
+            select_pair, select_single, turn, AskedPair, Decider, OwnPlacer, Placed, PlacedPair,
+            PlacementInputs, RequestEnd, RequestHold, Stated,
         },
         prefill_admission::hold_unbounded,
         sse::sse_channel,
@@ -282,7 +282,9 @@ pub mod bench_support {
         /// the request ([`OwnPlacer::decider`]). It places by the gateway's
         /// own placer where no controller does: a bench's registry is under
         /// none. The gRPC stage reads a snapshot itself and places over it
-        /// by the same placer.
+        /// by the same placer. Under an engine each router lends its hold
+        /// for an admission of the spec ([`RequestHold`]) and reads it
+        /// behind the answer: a bench's request waits for no turn.
         ///
         /// So the bench tells its two routes apart by their pools alone, and
         /// no cell counts a test of the bench's own.
@@ -305,8 +307,16 @@ pub mod bench_support {
                 Decider::Here(own) => own,
                 Decider::Controller(_) => return None,
             };
-            own.select_single(registry, policies, model, pool, None, inputs, stated)
-                .ok()
+            let hold = RequestHold::default();
+            let inputs = PlacementInputs {
+                hold: Some(&hold),
+                ..inputs
+            };
+            let placed = own.select_single(registry, policies, model, pool, None, inputs, stated);
+            match turn(hold) {
+                Some(_) => None,
+                None => placed.ok(),
+            }
         }
     }
 
@@ -636,8 +646,13 @@ pub mod bench_support {
         let pairs = registry
             .get_routing_snapshot(model)
             .pd_pairs(PdWire::Grpc, policies.pd_pairing_mode());
+        // The route's hold for an admission of the spec, as a pair route
+        // makes it for every pair, lends it where an engine stands and
+        // reads it behind the answer: a bench's pair waits for no turn.
+        let hold = RequestHold::default();
         let inputs = PlacementInputs {
             tokens,
+            hold: policies.engine().map(|_| &hold),
             ..Default::default()
         };
         let pair = select_pair(
@@ -650,8 +665,11 @@ pub mod bench_support {
             inputs,
             Stated::nothing,
             answer,
-        )
-        .ok()?;
+        );
+        if turn(hold).is_some() {
+            return None;
+        }
+        let pair = pair.ok()?;
         let went = placed_on(pair.prefill.worker());
         let key = policies.sticky_key(None, None);
         // The prefill's load as a pair route holds it with admission

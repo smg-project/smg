@@ -67,14 +67,14 @@ flowchart TD
 
 | Part | On main | Missing |
 |---|---|---|
-| The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one under an admission that holds requests, keeps the order and gives each its turn. | A gateway that holds a request, and a controller's order. |
+| The third answer | `Decision::Queue` carries a ticket and its longest wait. The engine over worker lists issues one, keeps the order and gives each its turn. An SMG gateway holds the request meanwhile. | A controller's order. |
 | The wire | A decision can carry a queue ticket. A gateway can give a ticket up with `Released`. The controller files no ticket. | The controller's word that a turn has come, and the ticket on the ask that follows. |
-| The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. A host that links the library runs one, under `enforce` where it holds requests. | `enforce` in an SMG gateway, which runs one under `log-only`. An admission that is on in the standalone service, which refuses it. |
+| The spec's block | The `admissions` section lists each admission with its pressure lines, and a binding names one. A host that links the library runs one, under `enforce` where it holds requests. | An admission that is on in the standalone service, which refuses it. |
 | The class | A request states a priority band, and `match.priority` reads it. The standalone service states bands. The SMG gateway states one, with its priority scheduler on or off. | Nothing more. |
 | Pressure | A worker's load report, named signals, a report's longest age and a latched overload verdict. `has-room` judges one worker. A controller's regime frame sums a model's workers. | A line that reads a signal. The reports' feed under a controller, and in a host that does not spawn the engine's task. |
 | The count of sends | A profile's tally of sends: what the host sent a worker since that worker's last report. A line's `sent.` term reads it. | Nothing more. |
 | Log-only | A `shadow` profile decides beside the live one and is only counted. Under an admission's `log-only` a request is judged and counted, and none is held. | That mode in the standalone service. |
-| The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. | The rule for which one holds under the engine. |
+| The gateway's own holds | The priority scheduler, the prefill admission and the request queue. Each gateway runs its own. [The SMG gateway](#the-smg-gateway) keeps the rule for which one holds under the engine. | Nothing more. |
 
 ## The class
 
@@ -286,7 +286,7 @@ More notes:
   It stands for a canary's requests and for a request that names its profile.
   No request names an admission.
 
-A host that links the library runs the two specs below, and no gateway does yet.
+A host that links the library runs the two specs below, and so does an SMG gateway that follows no controller.
 Every number in them is an example.
 Each needs a host that states bands and says that it holds requests.
 
@@ -462,9 +462,21 @@ impl InProcess {
     // Behind it `place` sheds a request that would take a ticket, under `admission-closed`.
     pub fn close_admission(&self);
 }
+
+// One request's ticket in its host, between two asks.
+impl RequestHold {
+    // The ticket the next ask states, with the wait left to the first ticket.
+    pub fn stated(&self) -> Option<Ticket>;
+    // Keeps the ticket of an answer in the hold lent, or gives it up.
+    pub fn keep(lent: Option<&Self>, engine: &'static InProcess, unplaced: &Unplaced);
+    pub fn waits(&self) -> bool;
+    // The wait: the hold of the next ask, or how the wait ended with no turn.
+    pub fn turn(self) -> Option<impl Future<Output = Result<Self, Turn>> + Send>;
+}
 ```
 
 At its turn the request is placed again by the same call, with a new field `PlaceRequest::ticket` set.
+A host states that ticket with the wait left to it, as `RequestHold` does: one handed back as it was issued would wait the whole wait again.
 No public name goes: `Unplaced::Queued` stays the answer a host that cannot hold reads.
 Neither `Unplaced::Held` nor the new field stops a host's build: both types bear `#[non_exhaustive]` on main.
 
@@ -696,7 +708,7 @@ The gateway's own queues answer 503 at a timeout, so this is a decision.
 **At a shutdown.**
 Main already answers a request that still waits for its handler when the drain gives up: 503, under the code `server_shutting_down`.
 A held request gets that answer too, at the close and with `Retry-After`.
-So does a request that the step sheds behind the close, which the gateway knows by the shed's name.
+So does a request that the step sheds behind the close, which the gateway knows by the engine's typed word for that shed.
 One event then has one answer, and that is a decision as well.
 
 **What stays the gateway's, outside this design:** a whole-request deadline by class, and the first-token and inter-token timers of a held request.
@@ -1108,8 +1120,9 @@ Pieces 8 to 10 are proposed with their sections.
    Tickets, the order, turns, the longest wait, the cap and the close, with the calls above.
 
 5. **The gateway holds.**
-   Its routes keep a request on a ticket, answer a refusal and close the step at shutdown.
-   The crate's typed read of a refusal and its retry hint stands on main, built for [a limit's refusal](rate-limit.md#the-answer): the hold adds its names to it.
+   Its routes keep a request on a ticket where it follows no controller, answer a refusal and close the step at shutdown.
+   The crate's [typed read of a refusal](rate-limit.md#the-answer) names a full hold and a closed step.
+   The crate gains `RequestHold`, one request's ticket between two asks.
 
 6. **Under a controller.**
    The two wire words and the protocol number, the controller's order, and the gateway's ask again.

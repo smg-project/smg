@@ -400,7 +400,7 @@ So requests that arrive together are judged against the same room, and `would-ho
 
 Under `enforce` the engine holds a request of a held band that finds no room.
 A line is crossed, its part does not fit, or a ticket of its model waits ahead.
-The engine does so where it runs in a host that says it holds requests, and any other host refuses `enforce`.
+The engine does so where it runs in a host that says it holds requests, as an SMG gateway that follows no controller does, and any other host refuses `enforce`.
 A held request waits on a ticket for `queue_timeout_ms` at most, the higher band first and then the earlier arrival.
 At `queue_size` tickets the next request is shed under `admission`.
 
@@ -408,6 +408,12 @@ A request that passes books its part on the lines until its send is counted.
 A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
 Such a request is in no line from that decision to its send.
 The counts are `passed`, `held`, `full` and `closed`.
+
+An SMG gateway keeps a held request in its route, with no byte sent, and asks again at the turn.
+A full hold answers 429 under `policy_hold_full`, and a wait that ran out 429 under `policy_hold_timeout`, each with `Retry-After`.
+A shutdown answers each held request 503 under `server_shutting_down`.
+The gateway's start refuses `enforce` beside its priority scheduler, and under a controller, where it refuses a pushed spec that states it too.
+It also refuses the admission at which the `queue_size` of the admissions under `enforce` sum to `--max-concurrent-requests` or more.
 
 | Field | What it holds | Default |
 |---|---|---|
@@ -589,7 +595,7 @@ bindings:
 ```
 
 [The admission step](admission.md) is the hold's design.
-This section is four of its pieces: the section's shape, the lines under `log-only`, what a gateway reads, and the hold under `enforce` in a host that holds requests.
+This section is five of its pieces: its shape, the lines under `log-only`, a gateway's reads, the hold under `enforce`, and the gateway's hold.
 [The rate limit](rate-limit.md) is the limit's design, and this section is the shape of its list.
 
 ## Bindings

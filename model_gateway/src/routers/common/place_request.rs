@@ -528,6 +528,7 @@ mod tests {
             cache_namespace: Some(namespace),
             candidate_filter: Some(&filter),
             tried: &engines,
+            hold: None,
         };
         let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(

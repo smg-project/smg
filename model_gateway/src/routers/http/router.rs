@@ -479,14 +479,28 @@ impl Router {
     /// call, and only under a spec that reads a caller. A set-up asked of a
     /// controller makes it twice: at the ask, and where the answer is
     /// placed.
+    /// A set-up that waited for a turn makes it again at each ask.
     async fn select_realtime_worker<'m>(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
         caller: impl Fn() -> Option<&'m TenantRequestMeta>,
     ) -> Result<Arc<dyn ExternalWorker>, Response> {
-        if let Some(placed) = self.place_realtime_session(model_id, headers, caller).await {
-            return placed;
+        // A set-up an admission holds waits for its turn here, ahead of
+        // the upgrade's answer, and is asked again with its ticket. Each
+        // ask states the set-up's caller.
+        let mut hold = placement::RequestHold::default();
+        loop {
+            let placing = self.place_realtime_session(model_id, headers, &caller, &hold);
+            let placed = placing.await;
+            let Some(turn) = placement::turn(hold) else {
+                if let Some(placed) = placed {
+                    return placed;
+                }
+                break;
+            };
+            drop(placed);
+            hold = turn.await?;
         }
         WorkerSelector::new(&self.worker_registry)
             .select_worker(&SelectWorkerRequest {
@@ -553,6 +567,7 @@ impl Router {
         model_id: &str,
         headers: Option<&HeaderMap>,
         caller: impl Fn() -> Option<&'m TenantRequestMeta>,
+        hold: &placement::RequestHold,
     ) -> Option<Result<Arc<dyn ExternalWorker>, Response>> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         // With no engine nothing more is read.
@@ -564,6 +579,7 @@ impl Router {
         let inputs = PlacementInputs {
             headers,
             candidate_filter: Some(&realtime),
+            hold: Some(hold),
             ..PlacementInputs::default()
         };
         let pool = RoutingPool::HttpRegular;
@@ -584,6 +600,11 @@ impl Router {
                 )
             }
         }?;
+        // A set-up an admission holds is judged by nobody here: its route
+        // reads the hold, and sends no word of this answer.
+        if hold.waits() {
+            return Some(Err(placement::decision_failed(model_id)));
+        }
         let site = "Router::select_realtime_worker";
         let placed = self.selected_or_refusal(site, model_id, model_id, selected);
         Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
@@ -984,7 +1005,7 @@ impl Router {
         let mut served = route_id;
         let named_by;
         let selected = if own.0.is_none() {
-            self.select_worker_for_attempt(attempt, own, served)
+            self.select_worker_for_attempt(attempt, own, served, None)
         } else {
             // The engine finds a request's binding by its model. A request
             // that names none is asked under the one model this fleet
@@ -996,7 +1017,22 @@ impl Router {
             }
             match own.decider(&self.policy_registry) {
                 placement::Decider::Here(own) => {
-                    self.select_worker_for_attempt(attempt, own, served)
+                    // A request an admission holds waits for its turn
+                    // here, and is asked again with its ticket.
+                    let mut hold = placement::RequestHold::default();
+                    loop {
+                        let selected =
+                            self.select_worker_for_attempt(attempt, own, served, Some(&hold));
+                        let Some(turn) = placement::turn(hold) else {
+                            break selected;
+                        };
+                        // Nothing of the ask waits with the request.
+                        drop(selected);
+                        hold = match turn.await {
+                            Ok(hold) => hold,
+                            Err(refusal) => return refusal,
+                        };
+                    }
                 }
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else.
@@ -1061,7 +1097,9 @@ impl Router {
     /// definitive. `asked_under` is the model the placement is asked
     /// under: the attempt's own id, or under an engine the one model the
     /// fleet serves where the request names none
-    /// ([`Self::worker_of_the_served_model`]).
+    /// ([`Self::worker_of_the_served_model`]). `hold` is the route's hold
+    /// for an admission of the spec ([`placement::RequestHold`]), lent where the
+    /// gateway's own engine decides.
     ///
     /// The call the placement is handed states the body's limit with the
     /// caller's facts, and under a limit of tokens the body's own size,
@@ -1073,10 +1111,12 @@ impl Router {
         attempt: &TypedAttempt<'_, T>,
         own: placement::OwnPlacer,
         asked_under: &str,
+        hold: Option<&placement::RequestHold>,
     ) -> Result<placement::Placed, placement::SingleMiss> {
         Self::with_attempt_inputs(attempt, |inputs, request| {
             let policies = &self.policy_registry;
             let stated = move || attempt.stated_of(policies.callers(), request);
+            let inputs = PlacementInputs { hold, ..inputs };
             self.select_worker_for_model(own, asked_under, inputs, stated)
         })
     }
@@ -1203,6 +1243,7 @@ impl Router {
                     cache_namespace: view.cache_namespace,
                     candidate_filter,
                     tried: &tried,
+                    hold: None,
                 };
                 place(inputs, view.request)
             })
@@ -1659,11 +1700,26 @@ impl Router {
         // Who decides is read under an engine alone, as a typed request's.
         let own = placement::OwnPlacer(self.policy_registry.engine());
         let selected = if own.0.is_none() {
-            self.select_transcription_worker_for_attempt(attempt, own)
+            self.select_transcription_worker_for_attempt(attempt, own, None)
         } else {
             match own.decider(&self.policy_registry) {
                 placement::Decider::Here(own) => {
-                    self.select_transcription_worker_for_attempt(attempt, own)
+                    // A transcription an admission holds waits for its
+                    // turn here, as a typed request does.
+                    let mut hold = placement::RequestHold::default();
+                    loop {
+                        let lent = Some(&hold);
+                        let selected =
+                            self.select_transcription_worker_for_attempt(attempt, own, lent);
+                        let Some(turn) = placement::turn(hold) else {
+                            break selected;
+                        };
+                        drop(selected);
+                        hold = match turn.await {
+                            Ok(hold) => hold,
+                            Err(refusal) => break Err(refusal),
+                        };
+                    }
                 }
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else.
@@ -1797,13 +1853,16 @@ impl Router {
     /// The worker of one attempt of a transcription, as the gateway's own
     /// placer answers it ([`Self::select_transcription_worker`]): selected
     /// away from the workers the request already tried and from those whose
-    /// answer was definitive.
+    /// answer was definitive. `hold` is the route's hold, as a typed
+    /// request's is ([`Self::select_worker_for_attempt`]).
     fn select_transcription_worker_for_attempt(
         &self,
         attempt: &TranscriptionAttempt<'_>,
         own: placement::OwnPlacer,
+        hold: Option<&placement::RequestHold>,
     ) -> Result<placement::Placed, Response> {
         Self::with_transcription_inputs(attempt, |inputs| {
+            let inputs = PlacementInputs { hold, ..inputs };
             self.select_transcription_worker(own, attempt.caller, attempt.model_id, inputs)
         })
     }
@@ -1838,6 +1897,11 @@ impl Router {
         let placed = own.select_single_of(
             workers, policies, model_id, &snapshot, pool, None, inputs, stated, None,
         );
+        // A transcription an admission holds is judged by nobody here: its
+        // route reads the hold, and sends no word of this answer.
+        if inputs.hold.is_some_and(placement::RequestHold::waits) {
+            return Err(placement::decision_failed(model_id));
+        }
         placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, miss))
     }
 
@@ -1918,6 +1982,7 @@ impl Router {
                 cache_namespace: routing.cache_namespace,
                 candidate_filter,
                 tried: &tried,
+                hold: None,
             })
         })
     }
@@ -3299,8 +3364,33 @@ impl Router {
                 .as_deref()
                 .map_or(model_id, |worker| worker.model_id());
             match own.decider(&self.policy_registry) {
+                // A request an admission holds waits for its turn here, with
+                // no byte of its body read, and is asked again with its
+                // ticket: no borrow of the body stands across that wait.
                 placement::Decider::Here(own) => {
-                    self.select_worker_for_model(own, served, inputs, move || stated)
+                    let mut hold = placement::RequestHold::default();
+                    let mut stated = stated;
+                    loop {
+                        let inputs = PlacementInputs {
+                            hold: Some(&hold),
+                            ..inputs
+                        };
+                        let selected =
+                            self.select_worker_for_model(own, served, inputs, move || stated);
+                        let Some(turn) = placement::turn(hold) else {
+                            break selected;
+                        };
+                        drop(selected);
+                        hold = match turn.await {
+                            Ok(hold) => hold,
+                            Err(refusal) => return Ok(refusal),
+                        };
+                        // The next ask states the caller again, under the
+                        // spec in force behind the wait. A limit of tokens
+                        // that came in force during the wait is not read
+                        // here: the request states what its first ask stated.
+                        stated = self.streamed_caller(&req).unwrap_or(stated);
+                    }
                 }
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else. The ask states the caller
@@ -5371,7 +5461,7 @@ mod tests {
         let site = "Router::route_typed_request";
         let select = || {
             let own = own_placer(&router);
-            let selected = router.select_worker_for_attempt(&attempt, own, UNKNOWN_MODEL_ID);
+            let selected = router.select_worker_for_attempt(&attempt, own, UNKNOWN_MODEL_ID, None);
             let worker = router
                 .selected_or_refusal(site, UNKNOWN_MODEL_ID, UNKNOWN_MODEL_ID, selected)
                 .expect("the pool has a worker to give");

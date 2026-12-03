@@ -510,6 +510,12 @@ A line that reads a `load.` name is fed by the engine's own task: a host that ho
 4. The host gives up a ticket whose client left, with `InProcess::give_up`.
    It calls `InProcess::close_admission` as the first step of its shutdown.
 
+`RequestHold` keeps these steps for one request, between two asks.
+The host lends it to each ask: `RequestHold::stated` is the ticket the next ask states, `RequestHold::keep` takes the ticket of an answer, and `RequestHold::turn` is the wait.
+It states the wait left to the first ticket.
+A request that is held again with its ticket as issued would wait the admission's whole wait again.
+A hold that is dropped while it keeps a ticket gives the ticket up, the one whose turn came too.
+
 `Unplaced::Held` names a ticket that this engine's own admission issued.
 A queue that a controller answers still reads `Unplaced::Queued`.
 A ticket that is on file no more has its turn at once, and giving it up twice is safe.

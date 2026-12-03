@@ -253,7 +253,7 @@ It still calls the policy spec "the policy document".
 
 - An admission that is on in the standalone service: [the admission step](docs/admission.md) is the design.
 
-- An admission's `mode: enforce` in an SMG gateway.
+- An admission's hold in an SMG gateway under a controller.
 
 - An admission's `share` under 1 beside `log-only`, a line that reads a signal, the `epd` plan and a binding's labels.
 

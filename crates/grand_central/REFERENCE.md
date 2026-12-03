@@ -195,14 +195,17 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 
 - A pair's shadows beside a side its sessions rule or its picker's assignment places, and through a served controller.
 
-- An admission that is on in the standalone service, `mode: enforce` in an SMG gateway, and an admission's rate limit.
+- An admission that is on in the standalone service, an admission's hold in an SMG gateway under a controller, and an admission's rate limit.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
   An admission states pressure lines, rate limits or both.
   An SMG gateway and a host that links the library run one that is on.
   Under `mode: log-only` the engine judges and counts, and holds no request.
   Under `log-only` a judged request books no part of a line ahead of its send.
   Under `enforce` it holds a request, where the host says it holds requests.
-  The standalone service refuses one that is on by its path, and an SMG gateway refuses `enforce`: it holds no request yet.
+  An SMG gateway says so where it follows no controller: its routes keep a held request, with no byte sent, until its turn.
+  Under a controller it refuses `enforce` by the mode's path, at its start and in a pushed spec.
+  No load report reaches such a gateway, and no gateway reads a controller's turn yet.
+  The standalone service refuses one that is on by its path.
   Every build refuses a `share` under 1 beside `log-only`, a line that reads a signal, the plan `epd` and a binding's labels beside one.
   It refuses one beside a `rule_placed: untold` sessions rule too.
   No build counts a limit yet, so every build refuses an admission that is on and states one.
