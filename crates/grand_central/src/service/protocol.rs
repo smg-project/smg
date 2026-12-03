@@ -3,8 +3,9 @@
 //! as the build script writes it. This one holds the words a controller and
 //! its caller must hold alike: the versions a build speaks and the metadata
 //! entry a caller states its name in, the ranges of a `Decide` frame
-//! (`frame_ranges`), the reading of a worker's row (`told_rows`) and the
-//! words a replaced session ends with.
+//! (`frame_ranges`), the reading of a worker's row (`told_rows`), the
+//! words a replaced session ends with and the store's key for a gateway's
+//! name (`gateway_id`).
 
 // The protocol's two sides read these two files, and nothing else does: a
 // build that names `protocol` and neither side holds neither.
@@ -12,6 +13,9 @@
 pub(crate) mod frame_ranges;
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) mod told_rows;
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+use crate::{engine::view, store::GatewayId};
 
 /// The newest protocol version this build speaks: the top of the range its
 /// `Hello` offers and its `Leader` answers, and the newest its `Welcome`
@@ -41,6 +45,17 @@ pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
 /// `ABORTED` for other ends too, in other words.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took this one's place";
+
+/// The store's key for the gateway whose session was authenticated as
+/// `subject`: the subject's fingerprint, never `0`, which is the embedded
+/// mode's own gateway. A controller keys a gateway's leases, vetoes and
+/// reports by it, and a row that one gateway alone reaches names it. A
+/// host that follows a controller reads its own key from the subject its
+/// session's welcome echoes.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) fn gateway_id(subject: &str) -> GatewayId {
+    GatewayId(view::fingerprint(subject.as_bytes()))
+}
 
 #[cfg(test)]
 #[path = "../../tests/unit/service/protocol/tests.rs"]

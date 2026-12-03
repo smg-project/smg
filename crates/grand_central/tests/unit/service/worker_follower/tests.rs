@@ -36,13 +36,13 @@ use crate::{
     service::{
         client::DecisionUnavailable,
         controller::{
-            config::tests::valid, tls::install_crypto_provider, Controller, Scope, State,
-            PRINCIPAL_ENTRY,
+            config::tests::valid, tls::install_crypto_provider, worker_wire, Controller, Scope,
+            State, PRINCIPAL_ENTRY,
         },
         proto::{self, grand_central_client::GrandCentralClient, worker_event::Event},
-        protocol::SESSION_REPLACED,
+        protocol::{gateway_id, SESSION_REPLACED},
     },
-    store::{MemoryStore, WorkerStatus},
+    store::{MemoryStore, Reachability, WorkerFacts, WorkerStatus},
     worker_host::{Members, Objects},
 };
 
@@ -424,14 +424,80 @@ fn snapshot(seq: u64, last: bool) -> proto::WorkerEvent {
     }
 }
 
+/// A welcome that echoes the session's principal, as a controller's does:
+/// the name a keeper of these cases states ([`settings`]).
 fn welcome() -> proto::ControllerFrame {
+    let welcome = proto::Welcome {
+        principal: Some(proto::Principal {
+            subject: "test-gateway".to_owned(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
     proto::ControllerFrame {
         term: 1,
-        frame: Some(proto::controller_frame::Frame::Welcome(
-            proto::Welcome::default(),
-        )),
+        frame: Some(proto::controller_frame::Frame::Welcome(welcome)),
         ..Default::default()
     }
+}
+
+/// A worker every gateway reaches, one the keeper's own gateway alone
+/// reaches, and one another gateway alone reaches.
+const ANYONES: &str = "grpc://10.0.0.1:8000";
+const OWN: &str = "grpc://10.0.0.2:8000";
+const THEIRS: &str = "grpc://10.0.0.3:8000";
+
+/// A watch's snapshot of those three rows, whole in one page.
+fn rows_by_reach() -> proto::WorkerEvent {
+    let told = MemoryStore::new();
+    let reached = [
+        (ANYONES, Reachability::Any),
+        (OWN, Reachability::Gateway(gateway_id("test-gateway"))),
+        (THEIRS, Reachability::Gateway(gateway_id("another-gateway"))),
+    ];
+    for (key, reachable_from) in reached {
+        told.upsert(WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            models: vec!["model".to_owned()],
+            dp_size: 1,
+            reachable_from,
+            ..WorkerFacts::default()
+        });
+    }
+    let cut = told.checkpoint();
+    let page = proto::WorkerSnapshot {
+        workers: cut.rows.iter().map(worker_wire::row).collect(),
+        last: true,
+    };
+    worker_wire::event(Event::Snapshot(page), 7, cut.epoch, 1)
+}
+
+/// A keeper's watcher tells its holder the gateway its link's welcome
+/// echoes, ahead of the watch. So the keeper's host holds no worker
+/// object for a row that names another gateway. It holds one for a row
+/// that names its own and for a row every gateway reaches, and its copy
+/// holds all three.
+#[tokio::test]
+async fn a_keeper_holds_no_object_for_a_row_that_names_another_gateway() {
+    let mut leader = Leading::start(|turn| match turn {
+        0 => grpc([rows_by_reach()], ""),
+        _ => quiet(),
+    })
+    .await;
+    let store = Arc::new(MemoryStore::new());
+    let (keeper, calls) = keeping(settings(leader.address), &store);
+    until("the first snapshot", || keeper.has_first_snapshot()).await;
+    let registry = calls.objects.registry();
+    let stands = |url: &str| registry.get_by_url(url).is_some();
+    assert!(stands(ANYONES), "a row every gateway reaches");
+    assert!(stands(OWN), "a row that names the keeper's gateway");
+    assert!(!stands(THEIRS), "a row that names another gateway");
+    let copied = rows(&calls.objects, &store);
+    assert_eq!(copied.len(), 3, "the copy holds each row: {copied:?}");
+    let _session = leader.session().await;
+    keeper.stop().await;
+    assert_eq!(calls.missed.load(Relaxed), 0, "each call found each row");
 }
 
 /// A keeper's link is there ahead of any session: with no controller to
