@@ -747,6 +747,44 @@ mod tests {
         assert_eq!(processor.inner.video_max_pixels(), 500000);
     }
 
+    /// A video config that caps the frames bounds each frame as the
+    /// reference video processor does: `max_video_tokens` patches or an even
+    /// share of the budget, at least 1.05 times the least area, times the
+    /// frames. At a ceiling of 64 tokens four frames of 640 x 480 and of
+    /// 320 x 240 come to the reference's 12 x 18 patches; five frames of
+    /// 320 x 240 stay as they are, as there. Without the cap nothing moves.
+    #[test]
+    fn a_video_config_that_caps_the_frames_bounds_each_frame_as_the_reference() {
+        let size = HashMap::from([
+            ("shortest_edge".to_string(), 4096),
+            ("longest_edge".to_string(), 25165824),
+        ]);
+        let capped = PreProcessorConfig {
+            size: Some(size.clone()),
+            extra: HashMap::from([
+                ("cap_pixels_per_frame".to_string(), serde_json::json!(true)),
+                ("max_video_tokens".to_string(), serde_json::json!(64)),
+            ]),
+            ..Default::default()
+        };
+        let processor = Qwen3VLProcessor::from_config_for(&capped, Modality::Video);
+        let resize =
+            |frames, height, width| processor.inner.smart_resize_video(frames, height, width);
+        assert_eq!(resize(4, 480, 640).unwrap(), (192, 288));
+        assert_eq!(resize(4, 240, 320).unwrap(), (192, 288));
+        assert_eq!(resize(5, 240, 320).unwrap(), (256, 320));
+
+        let plain = PreProcessorConfig {
+            size: Some(size),
+            ..Default::default()
+        };
+        let processor = Qwen3VLProcessor::from_config_for(&plain, Modality::Video);
+        assert_eq!(
+            processor.inner.smart_resize_video(4, 480, 640).unwrap(),
+            (480, 640)
+        );
+    }
+
     #[test]
     fn test_qwen3_vl_video_config_uses_size_edges() {
         let config = PreProcessorConfig {

@@ -409,6 +409,9 @@ pub struct QwenVLProcessorBase {
     /// A frame size `(height, width)` the family planned for one clip, taken
     /// in place of the size `smart_resize_video` gives.
     video_frame_target: Option<(usize, usize)>,
+    /// The per-frame token ceiling of a video config that sets
+    /// `cap_pixels_per_frame` (its `max_video_tokens`).
+    video_frame_cap: Option<usize>,
     transforms: QwenTransforms,
 }
 
@@ -462,6 +465,7 @@ impl QwenVLProcessorBase {
             raise_rounded_sides_to_factor: false,
             video_timing: QwenVideoTiming::SampledRate,
             video_frame_target: None,
+            video_frame_cap: Self::video_frame_cap(preprocessor_config),
         }
     }
 
@@ -469,6 +473,7 @@ impl QwenVLProcessorBase {
     /// geometry.
     pub(crate) fn with_preprocessor_config(mut self, config: &PreProcessorConfig) -> Self {
         self.transforms = QwenTransforms::resolve(&self.config, config);
+        self.video_frame_cap = Self::video_frame_cap(config);
         self
     }
 
@@ -574,6 +579,34 @@ impl QwenVLProcessorBase {
 
     pub(crate) fn video_max_pixels(&self) -> usize {
         self.config.video_max_pixels
+    }
+
+    /// The ceiling of `max_video_tokens` (768 where unset) of a config that
+    /// sets `cap_pixels_per_frame`, the two keys the reference video
+    /// processor reads; `None` where the cap is unset or false.
+    fn video_frame_cap(config: &PreProcessorConfig) -> Option<usize> {
+        config
+            .get_extra::<bool>("cap_pixels_per_frame")
+            .unwrap_or(false)
+            .then(|| config.get_extra::<usize>("max_video_tokens").unwrap_or(768))
+    }
+
+    /// The bound of a clip of `num_frames` frames: `video_max_pixels`, or,
+    /// where the config caps the frames and the budget is the clip's
+    /// volume, each frame's share as the reference takes it times the
+    /// frames: `max_video_tokens` patches or an even share of the budget,
+    /// whichever is less, and at least 1.05 times the least area.
+    fn video_max_pixels_for(&self, num_frames: usize, factor: usize) -> usize {
+        match self.video_frame_cap {
+            Some(tokens) if self.config.video_resize_mode == QwenVideoResizeMode::TotalVolume => {
+                let share = tokens
+                    .saturating_mul(factor * factor)
+                    .min(self.config.video_max_pixels / num_frames);
+                let least = (self.config.video_min_pixels as f64 * 1.05) as usize;
+                share.max(least).saturating_mul(num_frames)
+            }
+            _ => self.config.video_max_pixels,
+        }
     }
 
     #[cfg(test)]
@@ -901,9 +934,10 @@ impl QwenVLProcessorBase {
             }
             QwenVideoResizeMode::PerFrame => (1.0, h_bar as f64 * w_bar as f64),
         };
+        let max_pixels = self.video_max_pixels_for(num_frames, factor);
         let source_pixels = budget_scale * height as f64 * width as f64;
-        if resized_pixels > self.config.video_max_pixels as f64 {
-            let beta = (source_pixels / self.config.video_max_pixels as f64).sqrt();
+        if resized_pixels > max_pixels as f64 {
+            let beta = (source_pixels / max_pixels as f64).sqrt();
             h_bar = ((height as f64 / beta / factor as f64).floor() as usize) * factor;
             w_bar = ((width as f64 / beta / factor as f64).floor() as usize) * factor;
             h_bar = h_bar.max(factor);
