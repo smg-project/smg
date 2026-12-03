@@ -99,15 +99,18 @@ pub(crate) trait TonicStatusExt {
     /// `UNAVAILABLE`; or the gRPC framing's own refusal of a message the
     /// request's media made longer than its four-byte length prefix carries
     /// (`RESOURCE_EXHAUSTED` in tonic's words, [`names_the_frame_cap`], or
-    /// `OUT_OF_RANGE` under a lower configured limit): the request's own
-    /// size, whichever side's encoder met it.
+    /// `OUT_OF_RANGE` under a lower configured limit), or a worker's refusal
+    /// of a request longer than the messages its server receives
+    /// (`RESOURCE_EXHAUSTED`, [`names_a_receive_limit`]): the request's own
+    /// size, whichever side met it.
     fn media_fault(&self) -> Option<WorkerMediaFault>;
 
     /// The code the public API answers for a failure of the request's media
     /// (see [`TonicStatusExt::media_fault`]): the one the worker names in its
     /// `smg-media-code` trailer (`invalid_multimodal_request` for media refused
     /// as the request sent it, `media_too_large` for a size refusal),
-    /// `media_too_large` for the framing's refusal of the message's size, or
+    /// `media_too_large` for the framing's or a worker's receive limit's
+    /// refusal of the message's size, or
     /// `media_fetch_failed` from a worker that names none or one this router
     /// does not know.
     fn media_code(&self) -> MediaErrorCode;
@@ -200,12 +203,28 @@ fn names_the_encoding_limit(message: &str) -> bool {
     message.contains("encoded message length too large")
 }
 
-/// Whether `status` is the encoder's refusal of the message's size, at the
-/// framing's cap or at a configured limit under it (see
-/// [`names_the_frame_cap`] and [`names_the_encoding_limit`]).
-fn is_frame_cap_refusal(status: &tonic::Status) -> bool {
+/// Whether a status message is a worker's gRPC server refusing a request
+/// longer than the messages it receives (`grpc.max_receive_message_length`;
+/// the Python servicers cap theirs at 256 MiB), answered `RESOURCE_EXHAUSTED`
+/// before any handler runs: gRPC core's "Received message larger than max"
+/// (newer releases prefix it `SERVER: `), grpc-go's "received message larger
+/// than max". The size is the request's own, and every worker of the kind
+/// caps its messages alike: no replay changes it. The words are the
+/// libraries' own, which a bump of either re-checks here.
+fn names_a_receive_limit(message: &str) -> bool {
+    message.contains("Received message larger than max")
+        || message.contains("received message larger than max")
+}
+
+/// Whether `status` is a refusal of the message's size: the encoder's, at
+/// the framing's cap or at a configured limit under it (see
+/// [`names_the_frame_cap`] and [`names_the_encoding_limit`]), or a worker's
+/// receive limit (see [`names_a_receive_limit`]).
+fn is_message_size_refusal(status: &tonic::Status) -> bool {
     match status.code() {
-        Code::ResourceExhausted => names_the_frame_cap(status.message()),
+        Code::ResourceExhausted => {
+            names_the_frame_cap(status.message()) || names_a_receive_limit(status.message())
+        }
         Code::OutOfRange => names_the_encoding_limit(status.message()),
         _ => false,
     }
@@ -344,14 +363,14 @@ impl TonicStatusExt for tonic::Status {
                 (self.code() == Code::Unavailable && names_a_fetch_failure(self.message()))
                     .then_some(WorkerMediaFault::Transient)
             })
-            .or_else(|| is_frame_cap_refusal(self).then_some(WorkerMediaFault::Client))
+            .or_else(|| is_message_size_refusal(self).then_some(WorkerMediaFault::Client))
     }
 
     fn media_code(&self) -> MediaErrorCode {
         smg_grpc_client::media_code(self)
             .and_then(MediaErrorCode::parse)
             .unwrap_or_else(|| {
-                if is_frame_cap_refusal(self) {
+                if is_message_size_refusal(self) {
                     MediaErrorCode::TooLarge
                 } else {
                     MediaErrorCode::FetchFailed
