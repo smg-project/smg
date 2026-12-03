@@ -264,14 +264,16 @@ async fn a_reader_that_starts_behind_a_push_reads_it_and_hands_the_document_on()
 }
 
 /// A document that states a sessions rule beside a match on a fact of the
-/// request, as a controller that takes one pushes it. A host whose catalog
-/// does not say that it keys a request by the request's own binding
-/// refuses the push: by the rule's path, in the validator's words, with
-/// one warning, and the document it ran stands. Such a host would pin
-/// nothing under the rule. A host that says the word puts the document in
-/// force.
+/// request, on one of the two bindings a model's requests can take, as a
+/// controller that takes one pushes it. A host whose catalog does not say
+/// that it keys a request by the request's own binding refuses the push:
+/// by the rule's path, in the validator's words, with one warning, and the
+/// document it ran stands. Such a host may read a key's sources by the
+/// model, and would read none there. A host that says the word puts the
+/// document in force. With the rule on both bindings the two name one key,
+/// and the host that says no word puts that document in force too.
 #[tokio::test]
-async fn a_host_that_does_not_key_by_binding_refuses_a_pushed_sessions_rule_beside_a_match() {
+async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
     use std::sync::Arc;
 
     use crate::{
@@ -283,8 +285,9 @@ async fn a_host_that_does_not_key_by_binding_refuses_a_pushed_sessions_rule_besi
         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
         bindings:\n- match: {prompt_tokens: {min: 8}}\n  profile: default\n  \
         sessions: {sticky_header: x-talk}\n- profile: default\n";
-    const REFUSAL: &str = "bindings[0].sessions: a sessions rule in a document that matches by \
-        a fact of the request is not in this build";
+    const REFUSAL: &str = "bindings[0].sessions: a sessions key chosen by a fact of the request \
+        is not in this build";
+    let one_key = format!("{RULED}  sessions: {{sticky_header: x-talk}}\n");
 
     // The lines this thread logs: each reader below is polled on it. A
     // second subscriber stays registered beside the taker, so the line is
@@ -314,7 +317,7 @@ async fn a_host_that_does_not_key_by_binding_refuses_a_pushed_sessions_rule_besi
 
     // One host under `catalog`: the answer its reader gives the push, how
     // often its apply ran, and what its engine runs behind the answer.
-    let pushed = async |catalog: Arc<StageRegistry>| {
+    let pushed = async |catalog: Arc<StageRegistry>, text: &str| {
         let engine = InProcess::new(validated(LEAST_LOAD, 1));
         let puts = AtomicUsize::new(0);
         let mut peer = Peer::new(1);
@@ -324,16 +327,19 @@ async fn a_host_that_does_not_key_by_binding_refuses_a_pushed_sessions_rule_besi
             puts.fetch_add(1, Relaxed);
             engine.apply(spec)
         }));
-        push(&peer, 3, RULED.as_bytes(), "yaml");
+        push(&peer, 3, text.as_bytes(), "yaml");
         let answer = answered(&mut peer, &mut reading).await;
         (answer, puts.load(Relaxed), runs(&engine).0)
     };
 
     let kept = (refused(3, REFUSAL), 0, 1);
-    assert_eq!(pushed(stock()).await, kept, "the document it ran stands");
+    let ran = pushed(stock(), RULED).await;
+    assert_eq!(ran, kept, "the document it ran stands");
     assert_eq!(warned(), 1, "one warning");
 
     let by_binding = Arc::new(StageRegistry::builtin().keying_by_binding());
-    assert_eq!(pushed(by_binding).await, (taken(3), 1, 2));
+    assert_eq!(pushed(by_binding, RULED).await, (taken(3), 1, 2));
+    // The rule on both bindings: one key, under a host that says no word.
+    assert_eq!(pushed(stock(), &one_key).await, (taken(3), 1, 2));
     assert_eq!(warned(), 1, "and no second one");
 }

@@ -263,7 +263,9 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
 /// as a pair's does: an encode request's pass decides its pair under the
 /// binding its request takes. A host that says the sum of the placing
 /// calls says that word, and takes the rule alike. The stock catalog
-/// refuses the rule in the words of every plan, by its path.
+/// holds the model's `epd` bindings to one key, as it holds a pair's: it
+/// refuses a rule one of them states alone, by its path, and takes the
+/// rule both state.
 ///
 /// An `epd` binding's canary stays refused beside a match, by the
 /// canary's path and in words that name the plan, as a pair's is: a host
@@ -272,13 +274,23 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
 /// the canary by its own word, beside a match and beside none.
 #[test]
 fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refused() {
-    const EVERY_PLAN: &str = "a sessions rule in a document that matches by a fact of the request";
+    const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
     const SESSIONS: &str = r#","sessions":{"sticky_header":"x-tier"}"#;
     const CANARY: &str =
         "a canary on a binding of the epd plan in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let profiles = r#"{"encode":"first","prefill":"second","decode":"third"}"#;
+    // Where both of the model's `epd` bindings state the rule they name one
+    // key, and the stock catalog takes the document too.
+    let both = format!(
+        r#"{{{SIZED},{EPD},"sessions":{{"sticky_header":"x-tier"}}}},{}"#,
+        rest(profiles, SESSIONS)
+    );
+    let mut alike = document(&both);
+    alike.view.headers = vec!["x-tier".to_owned()];
+    let validated = alike.validate_in(&stock, &[]);
+    assert!(validated.is_ok(), "{both}: {:?}", validated.err());
     for (bindings, path) in [
         (
             format!(
@@ -301,7 +313,7 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refu
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         assert_eq!(
             lacks(refusal(&bindings, &stock)),
-            (path.to_owned(), EVERY_PLAN),
+            (path.to_owned(), ONE_KEY),
             "{bindings}"
         );
         // A host that asks by the placing calls alone says that word in

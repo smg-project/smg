@@ -560,15 +560,16 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
 /// decided after its prefill runs under the binding its request takes, as
 /// a first decision does, so each call reads that binding's rule. A host
 /// that says the sum of the placing calls says that word, and takes the
-/// rule alike. The stock catalog refuses the rule beside a match in the
-/// words of every plan, by its path. A binding of one profile beside the
-/// pair states the rule under such a host, and a pair's binding states it
-/// under no match, as before. A host that keys by the binding and finds a
-/// pair's binding by its model alone, as a controller, refuses the pair's
-/// plan ahead of the rule.
+/// rule alike. The stock catalog holds the model's pair bindings to one
+/// key: it refuses a rule one of them states alone, by its path, and
+/// takes the rule both state. A binding of one profile beside the pair
+/// states the rule under each host where it names another model, and a
+/// pair's binding states it under no match, as before. A host that keys
+/// by the binding and finds a pair's binding by its model alone, as a
+/// controller, refuses the pair's plan ahead of the rule.
 #[test]
 fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding() {
-    const EVERY_PLAN: &str = "a sessions rule in a document that matches by a fact of the request";
+    const ONE_KEY: &str = "a sessions key chosen by a fact of the request";
     const THE_PLAN: &str =
         "a plan of several sides in a document that matches by a fact of the request";
     const SESSIONS: &str = r#""sessions":{"sticky_header":"x-tier"}"#;
@@ -599,7 +600,7 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
         assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         assert_eq!(
             lacks(refusal(&bindings, &stock)),
-            (path.to_owned(), EVERY_PLAN),
+            (path.to_owned(), ONE_KEY),
             "{bindings}"
         );
         // A host that asks by the placing calls alone says that word in
@@ -623,13 +624,21 @@ fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding
         ("bindings[0].plan".to_owned(), THE_PLAN),
         "{bindings}"
     );
-    // A binding of one profile beside the pair states the rule under such
-    // a host.
+    // Where both of the model's pair bindings state the rule they name one
+    // key, and the stock catalog takes the document too.
+    let both =
+        format!(r#"{{{SIZED},{PAIR},{SESSIONS}}},{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
+    let validated = headed(&both).validate_in(&stock, &[]);
+    assert!(validated.is_ok(), "{:?}", validated.err());
+    // A binding of one profile beside the pair states the rule under each
+    // host: it names another model, and shares no request with the pair.
     let single = format!(
         r#"{{{SIZED},{PAIR}}},{rest},{{"match":{{"model":"other"}},"profile":"first",{SESSIONS}}}"#
     );
-    let validated = headed(&single).validate_in(&by_binding, &[]);
-    assert!(validated.is_ok(), "{:?}", validated.err());
+    for catalog in [&stock, &by_binding] {
+        let validated = headed(&single).validate_in(catalog, &[]);
+        assert!(validated.is_ok(), "{:?}", validated.err());
+    }
     // Under no match a pair's binding states the rule, as before.
     let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{SESSIONS}}}"#);
     for catalog in [&stock, &by_binding] {
@@ -782,12 +791,12 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
 /// long prompts, then for every other request. A preset that reads a hash
 /// ring is refused by its profile, as beside any match. The preset that
 /// reads who holds a prompt is refused by the side that names it. The
-/// `manual` preset's profile stands, and its sessions rule does not.
+/// `manual` preset's profile stands, and so does its sessions rule: the
+/// binding stated twice names one key.
 #[test]
 fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
     const RING: &str = "a hash ring in a document that matches by a fact of the request";
     const HELD: &str = "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
-    const RULE: &str = "a sessions rule in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
     // What the document lacks with its first binding stated twice, ahead
     // for the long prompts. As it stands it validates.
@@ -836,15 +845,13 @@ fn seven_stock_presets_stand_on_a_pairs_side_beside_a_match() {
     }
     assert_eq!(taken, 7 * 7);
 
-    // The `manual` preset states its sessions rule on its binding.
+    // The `manual` preset states its sessions rule on its binding. The
+    // binding stated twice names one key, so the stock table takes it.
     let manual = PolicySpec::preset("manual").expect("a preset of this build");
     let mut spec = PolicySpec::pair_presets("manual", "manual").expect("two presets");
     spec.bindings[0]
         .sessions
         .clone_from(&manual.bindings[0].sessions);
     let document = serde_json::to_value(&spec).expect("the spec serializes");
-    assert_eq!(
-        lacks(document, "manual under its rule"),
-        Some(("bindings[0].sessions".to_owned(), RULE))
-    );
+    assert_eq!(lacks(document, "manual under its rule"), None);
 }

@@ -396,12 +396,14 @@ impl Controller {
     /// (`InProcess::place_asked`): it makes the frame's request as the
     /// engine's own placing call does. A client of its own writing asks
     /// [`AppliedSpec::key_sources_of`](crate::document::AppliedSpec::key_sources_of).
-    /// One that reads the sources by the model states no key for a model
-    /// whose first binding asks a fact of the request: the controller pins
-    /// no request of that model, and says no word of it. A host that
-    /// follows a controller and does not say the word on its own catalog
-    /// refuses a pushed sessions rule beside such a match, by the rule's
-    /// path, and keeps the document it ran.
+    /// One that reads the sources by the model states the key that the
+    /// bindings a model's requests can take name alike. Where they name
+    /// two keys it states none for a model whose first binding asks a
+    /// fact of the request: the controller pins no request of that model,
+    /// and says no word of it. A host that follows a controller and does
+    /// not say the word on its own catalog refuses a pushed document
+    /// whose bindings name two keys for one request, by the rule's path,
+    /// and keeps the document it ran.
     ///
     /// It takes one word off whatever catalog it is handed: that a decode
     /// decided again is handed its pair's first decision. It decides that

@@ -1211,9 +1211,10 @@ fn the_applied_document_answers_a_bindings_key_sources() {
 /// document that states no request field the two questions answer alike,
 /// for every model and phase. Under one a binding of which matches by a
 /// fact of the request, the question asked of a model alone answers none
-/// for a model whose first binding asks such a fact. The question asked of
-/// a request answers by the binding that takes it: here by the prompt's
-/// size, read of facts that hold no key.
+/// for a model whose first binding asks such a fact, where the model's
+/// bindings name two keys. The question asked of a request answers by the
+/// binding that takes it: here by the prompt's size, read of facts that
+/// hold no key.
 #[test]
 fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     /// The headers `sources` read, in order.
@@ -1246,9 +1247,9 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     let of_code = plain.key_sources_for("code/a", Phase::Single);
     assert_eq!(headers(of_code), Some(vec!["x-talk"]));
 
-    // A rule beside the match: taken over a catalog that says its host keys
-    // a request by the request's own binding, and refused over the stock
-    // table, which does not say so.
+    // Rules of two keys beside the match: taken over a catalog that says its
+    // host keys a request by the request's own binding, and refused over
+    // the stock table, which does not say so.
     let sized = doc(
         r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk","x-chat"]},"profiles":{"p":{"pick":"best"}},"bindings":[
                 {"match":{"model":"code/*","prompt_tokens":{"min":8}},"profile":"p","sessions":{"sticky_header":"x-talk"}},
@@ -1272,6 +1273,69 @@ fn the_applied_document_answers_a_requests_key_sources_by_the_request() {
     // A model whose first binding asks nothing is answered alike by both.
     assert_eq!(of_model("other"), None);
     assert_eq!(of_request("other", 8), None);
+}
+
+/// Under a document a binding of which matches by a fact of the request,
+/// the question asked of a model alone answers the sources that every
+/// binding the model's requests can take names alike. Two bindings of the
+/// `code/` models state rules of one header: the stock table takes the
+/// document, and the read by the model answers that header at each phase,
+/// as the read by each request does. Where the later of the two states no
+/// rule the stock table refuses the document, and over a catalog that
+/// says its host keys by the binding the read by the model answers none.
+/// Two bindings that state no rule name no key: the stock table takes
+/// them, and the read answers none, as before.
+#[test]
+fn the_applied_document_answers_by_the_model_the_one_key_its_bindings_name() {
+    const TALK: &str = r#","sessions":{"sticky_header":"x-talk"}"#;
+    /// The headers `sources` read, in order.
+    fn headers(sources: Option<&KeySources>) -> Option<Vec<&str>> {
+        sources.map(|sources| sources.headers().collect())
+    }
+
+    let facts = |phase, tokens| crate::engine::RequestFacts {
+        model: "code/a",
+        phase,
+        prompt_tokens: tokens,
+        ..Default::default()
+    };
+    let spec = |long: &str, rest: &str| {
+        doc(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-talk"]}},"profiles":{{"p":{{"pick":"best"}}}},"bindings":[
+                {{"match":{{"model":"code/*","prompt_tokens":{{"min":8}}}},"profile":"p"{long}}},
+                {{"match":{{"model":"code/*"}},"profile":"p"{rest}}},
+                {{"profile":"p"}}]}}"#
+        ))
+    };
+    let one = AppliedSpec::validate(&spec(TALK, TALK)).expect("the stock table takes one key");
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        let by_model = one.key_sources_for("code/a", phase);
+        assert_eq!(headers(by_model), Some(vec!["x-talk"]), "{phase:?}");
+        for tokens in [7, 8] {
+            let by_request = one.key_sources_of(&facts(phase, tokens));
+            assert_eq!(by_request, by_model, "{phase:?} {tokens}");
+        }
+    }
+    assert_eq!(one.key_sources_for("other", Phase::Single), None);
+
+    let alone = spec(TALK, "");
+    let refused = AppliedSpec::validate(&alone).err();
+    let at = refused.as_ref().map(ToString::to_string);
+    let rule = concat!(
+        "bindings[0].sessions: a sessions key chosen by a fact of the request is not in ",
+        "this build"
+    );
+    assert_eq!(at.as_deref(), Some(rule));
+    let by_binding = StageRegistry::builtin().keying_by_binding();
+    let alone = AppliedSpec::validate_in(&alone, &by_binding, &[]);
+    let alone = alone.expect("the document validates over the word");
+    assert_eq!(alone.key_sources_for("code/a", Phase::Single), None);
+    let long = alone.key_sources_of(&facts(Phase::Single, 8));
+    assert_eq!(headers(long), Some(vec!["x-talk"]));
+    assert_eq!(alone.key_sources_of(&facts(Phase::Single, 7)), None);
+
+    let none = AppliedSpec::validate(&spec("", "")).expect("no rule, as before");
+    assert_eq!(none.key_sources_for("code/a", Phase::Single), None);
 }
 
 /// Whether a binding names a key source at all is decided when the

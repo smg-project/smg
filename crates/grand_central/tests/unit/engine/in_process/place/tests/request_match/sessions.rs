@@ -3,7 +3,7 @@
 //! the binding that takes the request, and that binding's rule pins it.
 //! Each document is validated over a catalog that says its host keys a
 //! request so ([`StageRegistry::keying_by_binding`]): the stock table
-//! refuses the rule there.
+//! holds the bindings one request can be taken by to one key.
 
 use super::{super::binding_labels::six, *};
 use crate::tracking::TransportClass;

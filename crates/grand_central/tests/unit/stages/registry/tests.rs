@@ -740,8 +740,9 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         );
         serde_json::from_str(&text).expect("a well-formed document")
     };
-    // A sessions rule beside a match on a fact of the request: the sum's
-    // word opens it, and the stock table refuses it by the rule's path.
+    // A sessions rule beside a match on a fact of the request, where the
+    // model's other binding states none: the sum's word opens it, and the
+    // stock table refuses it by the rule's path.
     let ruled = document(concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":1}},"profile":"p","#,
         r#""sessions":{"sticky_header":"x-session-id"}},{"profile":"p"}"#
@@ -752,7 +753,7 @@ fn the_word_of_the_placing_calls_says_its_sum_and_no_other_word() {
         ruled.validate().err(),
         Some(SpecError::NotInBuild {
             path: "bindings[0].sessions".to_owned(),
-            what: "a sessions rule in a document that matches by a fact of the request",
+            what: "a sessions key chosen by a fact of the request",
         })
     );
     // A canary on a pair's binding: the sum's word opens it, and the stock
