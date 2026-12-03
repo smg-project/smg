@@ -154,7 +154,13 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   (vLLM before v0.33) drops what the mark does not hold of its one-burst answer, end marker
   included. An end marker on a page under the mark ends the replay; one replay, every page's waits
   included, takes at most four replay timeouts and 64 pages, and a gap's replay stops at the gap's
-  end.
+  end. A start replay cut short (a page failed or went silent, or the budget ran out) is not
+  resumed, since a later page could come from a restarted engine: the rest is filled as the gap
+  before the next live batch. Until that batch, an engine that went idle shows a window that
+  reads as whole from its first batch, and a subscriber from zero gets that prefix from the
+  history without the tail and without a degraded mark. A live batch the replay already brought
+  is a duplicate only if its payload matches the replayed one byte for byte; any other payload
+  under that sequence, the counter back at 0 or 1 included, is a restart.
 - **Publisher restarts** are read by rules that hold on every wire (the sequence goes backwards on
   the socket, the engine's startup clear arrives under a passed sequence, the counter is back at 0
   or 1 under a larger cursor); each ends live streams with `DATA_LOSS` and starts a new incarnation.

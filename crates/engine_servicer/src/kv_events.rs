@@ -636,21 +636,42 @@ struct RankRecord {
 }
 
 /// The sequences a replay relayed past the last live batch of a rank, each
-/// with its publisher stamp (none: it did not decode), in sequence order: a
-/// live batch is the copy of one only when it carries that sequence's
-/// stamp, so a publisher that restarted (even between two replay pages)
-/// is not taken for its own echo.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// with the digest of its payload, in sequence order: a live batch is the
+/// copy of one only when its payload is that sequence's, byte for byte (by
+/// length and hash), so a publisher that restarted (even between two
+/// replay pages) is not taken for its own echo. The payload carries the
+/// publisher's timestamp, so a new incarnation's batch under an old
+/// sequence differs even when its events match; a payload that does not
+/// decode is told apart by its bytes as well.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ReplayedAhead {
-    stamps: Vec<(u64, Option<f64>)>,
+    digests: Vec<(u64, PayloadDigest)>,
 }
 
 impl ReplayedAhead {
-    /// Whether `seq` was replayed with the stamp `ts`, bit for bit.
-    fn holds(&self, seq: u64, ts: Option<f64>) -> bool {
-        self.stamps
+    /// Whether `seq` was replayed with `payload`.
+    fn holds(&self, seq: u64, payload: &[u8]) -> bool {
+        self.digests
             .binary_search_by_key(&seq, |(sequence, _)| *sequence)
-            .is_ok_and(|at| self.stamps[at].1.map(f64::to_bits) == ts.map(f64::to_bits))
+            .is_ok_and(|at| self.digests[at].1 == PayloadDigest::of(payload))
+    }
+}
+
+/// A publisher payload's identity: its length and a hash of its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PayloadDigest {
+    len: usize,
+    hash: u64,
+}
+
+impl PayloadDigest {
+    fn of(payload: &[u8]) -> Self {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hasher::write(&mut hasher, payload);
+        Self {
+            len: payload.len(),
+            hash: std::hash::Hasher::finish(&hasher),
+        }
     }
 }
 
@@ -760,21 +781,20 @@ impl RankRecord {
         Admission::Duplicate
     }
 
-    /// [`Self::admit`] for a batch read live off the socket, stamped `ts` by
-    /// its publisher (none when it did not decode): a sequence a replay
-    /// already relayed past the last live batch, carrying the stamp that
-    /// sequence was replayed with, is the live copy of it, a duplicate, even
-    /// where the sequence alone reads as a restart (a regression, a startup
-    /// clear, the counter back at 0 or 1). Any other stamp is a publisher
-    /// that restarted since.
-    fn admit_live(&self, seq: u64, startup_clear: bool, ts: Option<f64>) -> Admission {
+    /// [`Self::admit`] for a batch read live off the socket with `payload`:
+    /// a sequence a replay already relayed past the last live batch, with
+    /// the payload that sequence was replayed with, is the live copy of it,
+    /// a duplicate, even where the sequence alone reads as a restart (a
+    /// regression, a startup clear, the counter back at 0 or 1). Any other
+    /// payload is a publisher that restarted since.
+    fn admit_live(&self, seq: u64, startup_clear: bool, payload: &[u8]) -> Admission {
         let admission = self.admit(seq, startup_clear);
         match admission {
             Admission::Restart { .. }
                 if self
                     .replayed_ahead
                     .as_ref()
-                    .is_some_and(|ahead| ahead.holds(seq, ts)) =>
+                    .is_some_and(|ahead| ahead.holds(seq, payload)) =>
             {
                 Admission::Duplicate
             }
@@ -1775,22 +1795,18 @@ async fn run(
             Decoded::Batch(batch)
                 if matches!(batch.events.first(), Some(WireEvent::AllBlocksCleared { .. }))
         );
-        let ts = match &decoded {
-            Decoded::Batch(batch) => Some(batch.ts),
-            Decoded::Undecodable => None,
-        };
         let (first, mut admission) = {
             let shared = lock(&shared);
             let record = &shared.ranks[index];
             (
                 record.cursor.is_none(),
-                record.admit_live(sequence, startup_clear, ts),
+                record.admit_live(sequence, startup_clear, payload),
             )
         };
         if first && admission == Admission::Accept && joined_late(sequence, startup_clear) {
             relay.recover_start(sequence).await;
             // The replay may have given this sequence too.
-            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, ts);
+            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
         }
         // A batch that moves the cursor (or restarts the rank) settles the
         // start; a duplicate, an error or a malformed message does not.
@@ -1803,7 +1819,7 @@ async fn run(
         if let Admission::Gap { from, to } = admission {
             relay.recover_gap(from..=to).await;
             // The replay may have run past the live sequence.
-            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, ts);
+            admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
         }
         match admission {
             Admission::Accept => relay.relay_live(sequence, decoded),
@@ -1830,7 +1846,7 @@ async fn run(
                 // The SUB re-joins a restarted publisher a moment late too.
                 if joined_late(sequence, startup_clear) {
                     relay.recover_start(sequence).await;
-                    if lock(&shared).ranks[index].admit_live(sequence, startup_clear, ts)
+                    if lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload)
                         != Admission::Accept
                     {
                         continue;
@@ -1893,24 +1909,22 @@ impl Relaying<'_> {
         if let Some(source) = self.progress.get() {
             source.note_engine_progress();
         }
-        self.relay_from(sequence, decoded, true);
+        self.relay_from(sequence, decoded, None);
     }
 
-    /// [`Self::relay_from`] for a batch the engine's replay gave back.
-    fn relay(&mut self, sequence: u64, decoded: Decoded) {
-        self.relay_from(sequence, decoded, false);
+    /// [`Self::relay_from`] for a batch the engine's replay gave back as
+    /// `payload`.
+    fn relay(&mut self, sequence: u64, payload: &[u8]) {
+        let decoded = decode(payload, sequence);
+        self.relay_from(sequence, decoded, Some(PayloadDigest::of(payload)));
     }
 
     /// Normalize, remember and broadcast one batch under `sequence`, stamped
     /// with this source's rank (the socket's rank wins over the payload's,
     /// as in the Python relay: it is what the gateway keys its cursors by).
-    /// A replayed batch (`live` false) extends the rank's
-    /// [`RankRecord::replayed_ahead`]; a live one ends it.
-    fn relay_from(&mut self, sequence: u64, decoded: Decoded, live: bool) {
-        let ts = match &decoded {
-            Decoded::Batch(batch) => Some(batch.ts),
-            Decoded::Undecodable => None,
-        };
+    /// A replayed batch (its payload's digest `replayed`) extends the rank's
+    /// [`RankRecord::replayed_ahead`]; a live one (none) ends it.
+    fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
         let (batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
@@ -1948,14 +1962,13 @@ impl Relaying<'_> {
                 record.started_at = Some(sequence);
             }
             record.cursor = Some(sequence);
-            if live {
-                record.replayed_ahead = None;
-            } else {
-                record
+            match replayed {
+                None => record.replayed_ahead = None,
+                Some(digest) => record
                     .replayed_ahead
                     .get_or_insert_with(ReplayedAhead::default)
-                    .stamps
-                    .push((sequence, ts));
+                    .digests
+                    .push((sequence, digest)),
             }
             if clears_rank(&batch) {
                 // The engine's cache is empty: nothing the batches before
@@ -2059,6 +2072,15 @@ impl Relaying<'_> {
     /// budget spent) still settle the start: a later page may come from a
     /// restarted engine, so the rest is not asked from where the pages
     /// stopped but filled as the gap before the next live batch.
+    ///
+    /// The trade-off: until that live batch comes, the record ends where
+    /// the pages stopped. An engine that goes idle right after a start
+    /// replay cut short publishes nothing that would expose the tail, so
+    /// the window reads as whole from its first batch and a subscriber from
+    /// zero is served that prefix from the history, without the tail and
+    /// without a mark that it is missing. The engine's next batch fills the
+    /// tail as a gap (live subscribers get it in order). A restart in that
+    /// time is read as usual.
     async fn prime_from_replay(&mut self) -> bool {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
@@ -2114,7 +2136,7 @@ impl Relaying<'_> {
                 if expected < sequence {
                     self.lose(expected, sequence - 1);
                 }
-                self.relay(sequence, decode(&payload, sequence));
+                self.relay(sequence, &payload);
                 taken += 1;
                 last = sequence;
                 expected = sequence + 1;
@@ -2222,7 +2244,7 @@ impl Relaying<'_> {
                         filled.lost += sequence - expected;
                         self.lose(expected, sequence - 1);
                     }
-                    self.relay(sequence, decode(&payload, sequence));
+                    self.relay(sequence, &payload);
                     filled.recovered += 1;
                     expected = sequence + 1;
                 }

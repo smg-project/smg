@@ -1373,52 +1373,77 @@ fn restart_rules_read_the_same_on_every_wire() {
         Admission::Accept,
         "no cursor yet: anything goes"
     );
-    // A replay relayed 495..=500 past the last live batch, each stamped its
-    // sequence over 100 (499 did not decode): a live batch carrying the
-    // stamp its sequence was replayed with is that batch's copy; another
-    // stamp is a publisher that restarted since.
-    record.cursor = Some(500);
-    record.replayed_ahead = Some(ReplayedAhead {
-        stamps: (495..=500)
-            .map(|seq| (seq, (seq != 499).then(|| seq as f64 / 100.0)))
+    // A replay relayed 495..=500 past the last live batch (499 did not
+    // decode): a live batch with the payload its sequence was replayed with
+    // is that batch's copy; another payload is a publisher that restarted
+    // since.
+    let payload = |seq: u64| format!("batch {seq} at {}", seq as f64 / 100.0).into_bytes();
+    let garbage = |seq: u64| vec![0xc1, seq as u8];
+    let digests = |seqs: RangeInclusive<u64>| ReplayedAhead {
+        digests: seqs
+            .map(|seq| {
+                let bytes = if seq == 499 {
+                    garbage(seq)
+                } else {
+                    payload(seq)
+                };
+                (seq, PayloadDigest::of(&bytes))
+            })
             .collect(),
-    });
+    };
+    record.cursor = Some(500);
+    record.replayed_ahead = Some(digests(495..=500));
     assert_eq!(
-        record.admit_live(497, false, Some(4.97)),
+        record.admit_live(497, false, &payload(497)),
         Admission::Duplicate
     );
     assert_eq!(
-        record.admit_live(500, true, Some(5.0)),
+        record.admit_live(500, true, &payload(500)),
         Admission::Duplicate
     );
-    assert_eq!(record.admit_live(499, false, None), Admission::Duplicate);
     assert_eq!(
-        record.admit_live(497, false, None),
-        restart(RestartReason::SequenceRegression)
+        record.admit_live(499, false, &garbage(499)),
+        Admission::Duplicate
     );
     assert_eq!(
-        record.admit_live(497, false, Some(4.96)),
+        record.admit_live(499, false, &garbage(7)),
         restart(RestartReason::SequenceRegression),
-        "an earlier stamp is no copy either"
+        "another undecodable payload is no copy"
     );
     assert_eq!(
-        record.admit_live(494, false, Some(4.94)),
+        record.admit_live(497, false, &garbage(497)),
         restart(RestartReason::SequenceRegression)
     );
-    assert_eq!(record.admit_live(501, false, Some(5.01)), Admission::Accept);
-    // A replay from the publisher's first batch: the live copy of 0 or 1 is
-    // a duplicate by its stamp; another stamp, or none, is the restart.
-    record.replayed_ahead = Some(ReplayedAhead {
-        stamps: (0..=500).map(|seq| (seq, Some(seq as f64))).collect(),
-    });
-    assert_eq!(record.admit_live(0, true, Some(0.0)), Admission::Duplicate);
-    assert_eq!(record.admit_live(1, false, Some(1.0)), Admission::Duplicate);
     assert_eq!(
-        record.admit_live(1, false, Some(0.5)),
+        record.admit_live(497, false, &payload(496)),
+        restart(RestartReason::SequenceRegression),
+        "another sequence's payload is no copy either"
+    );
+    assert_eq!(
+        record.admit_live(494, false, &payload(494)),
+        restart(RestartReason::SequenceRegression)
+    );
+    assert_eq!(
+        record.admit_live(501, false, &payload(501)),
+        Admission::Accept
+    );
+    // A replay from the publisher's first batch: the live copy of 0 or 1 is
+    // a duplicate by its payload; another payload is the restart.
+    record.replayed_ahead = Some(digests(0..=500));
+    assert_eq!(
+        record.admit_live(0, true, &payload(0)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(1, false, &payload(1)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(1, false, b"batch 1 of a new incarnation"),
         restart(RestartReason::CounterRestarted)
     );
     assert_eq!(
-        record.admit_live(0, false, None),
+        record.admit_live(0, false, &garbage(0)),
         restart(RestartReason::CounterRestarted)
     );
 }
@@ -3107,7 +3132,7 @@ async fn a_start_replay_cut_short_is_filled_at_the_next_live_batch() {
 }
 
 /// The engine restarts between two start replay pages: page two is the new
-/// engine's. Its live batches 0 and 1, queued meanwhile, carry other stamps
+/// engine's. Its live batches 0 and 1, queued meanwhile, carry other payloads
 /// than the old engine's replayed 0 and 1, so they restart the rank rather
 /// than pass for their echo.
 #[tokio::test]
