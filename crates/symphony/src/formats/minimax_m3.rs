@@ -810,9 +810,10 @@ mod tests {
     /// The model's own stop after the last parameter's closing tag ends the call: the
     /// arguments are whole, and only `</invoke></tool_call>`, which carry nothing of them, are
     /// missing. Nothing the stream sent before the stop changes; the stop only adds the call's
-    /// end. A stop inside a parameter, a container left open, a tag begun or bytes the syntax
-    /// refused still find the call open, and the token limit still cuts it. Read whole and one
-    /// character at a time, every output ends its call the same way.
+    /// end, the separator before the absent close and a stray closing tag, which costs the call
+    /// nothing, included. A stop inside a parameter, a container left open, a tag begun or bytes
+    /// refused that cost the call still find the call open, and the token limit still cuts it.
+    /// Read whole and one character at a time, every output ends its call the same way.
     #[test]
     fn the_models_stop_after_every_parameter_closed_ends_the_call() {
         let sep = SEPARATOR;
@@ -851,6 +852,34 @@ mod tests {
                 EngineFinish::Stop,
                 CallEnd::Closed,
                 r#"{"city": "Seattle", "days": 3}"#,
+            ),
+            // The separator the template writes before the invoke's close, and a nested object
+            // the model closed: the stop is the call's end.
+            (
+                format!("{whole}{sep}"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"city": "Seattle", "days": 3}"#,
+            ),
+            (
+                format!("{block}{sep}<options>{sep}<units>metric{sep}</units>{sep}</options>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"options": {"units": "metric"}}"#,
+            ),
+            // A stray closing tag carries no member, and is refused at no cost to the call.
+            (
+                format!("{whole}{sep}</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"city": "Seattle", "days": 3}"#,
+            ),
+            // Part of a separator is text between tags, refused: no whole call.
+            (
+                format!("{whole}]<]mini"),
+                EngineFinish::Stop,
+                CallEnd::Stop,
+                r#"{"city": "Seattle", "days": 3"#,
             ),
             // The container around the last parameter left open: the model did not end it.
             (

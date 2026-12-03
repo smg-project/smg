@@ -148,16 +148,19 @@ is a later step).
   row in `format`).
 - Each `ToolCallEnd` says which of the three endings closed its call (`CallEnd`, the event's
   `ended`): `closed` for the model's own end of the call (its closing terminal, what the syntax
-  reads as its end, or the stop where the table's stop row stands for the marker), `stop` for a
-  call the model's stop found open in a state with no stop row, `cut` for one a cut found open.
+  reads as its end, the stop where the table's stop row stands for the marker, or the stop where
+  the syntax says the call is whole without its close), `stop` for a call the model's stop found
+  open in a state with no stop row, `cut` for one a cut found open.
   The engine writes it where the region ends (`Engine::close_call`); an assembler ends every call
-  as closed, since only the engine knows how the region ended. One syntax has no delimiter to
-  close its call, the forced arguments, which are the whole output: the output's end is that
-  call's own end where its value is whole there (a number or a literal the bytes end on), which
-  the assembler says when asked (`CallAssembler::ends_with_the_output`), and the end is then
-  `closed`, as it is for the object that closed at its brace: at the model's stop for either,
-  and at a cut for a literal alone, since a cut may have taken a number's next digit (`12` of
-  `123`), so a number the cut found is a call the cut found open, its bytes delivered. The
+  as closed, since only the engine knows how the region ended. An assembler says when asked
+  whether the output's end is its call's own end (`CallAssembler::ends_with_the_output`), and
+  the end is then `closed`. Two syntaxes answer yes. The forced arguments, which are the whole
+  output and have no delimiter, end where their value is whole (a number or a literal the bytes
+  end on), as the object that closed at its brace does: at the model's stop for either, and at
+  a cut for a literal alone, since a cut may have taken a number's next digit (`12` of `123`),
+  so a number the cut found is a call the cut found open, its bytes delivered. The XML syntax
+  (MiniMax M3) ends at the model's stop where a parameter was written and every element the
+  model opened is closed, since the invoke's closing tag carries nothing of the arguments. The
   events and their order are what they were, so a driver that does not read the field sees no
   change. One that must not hand on a call the model did not finish reads it there. A block
   that named no call has no end to carry the word: the output's end that found it open refuses
