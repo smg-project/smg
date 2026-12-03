@@ -3116,7 +3116,7 @@ async fn a_blocked_input_refuses_add_requests_past_the_byte_bound() {
 /// a whole window although no single write did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
-    const PADDING: usize = 5;
+    const PADDING: usize = 8;
     let (client, mut engine, _ns) = connect().await;
     client.set_send_timeout(SEND_WINDOW);
     client.set_input_queue_limit(usize::MAX, 1 << 20);
@@ -3150,7 +3150,25 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
         vec![Bytes::from(vec![0u8; 512 << 10])],
     );
     let (behind, big) = tokio::join!(behind, async {
-        tokio::time::sleep(SEND_WINDOW + SEND_WINDOW / 3).await;
+        // Until the add behind has waited a whole window in the queue, while
+        // the write in progress has not: only the new check is tripped.
+        let deadline = std::time::Instant::now() + 10 * SEND_WINDOW;
+        loop {
+            let oldest = client.inner.waiting_since.lock().front().copied();
+            if oldest.is_some_and(|since| since.elapsed() >= SEND_WINDOW) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the add behind never waited a window: {oldest:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let writing = *client.inner.writing_since.lock();
+        assert!(
+            writing.is_none_or(|since| since.elapsed() < SEND_WINDOW),
+            "a single write stalled a window, which the old check already refuses on"
+        );
         let started = std::time::Instant::now();
         let result = client
             .submit_with_aux(
@@ -3174,6 +3192,47 @@ async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
     );
     assert!(client.is_alive());
     drop(reader.await.unwrap());
+}
+
+/// Once the input writer died at the death window, the counted frames it
+/// never took are no queue of a blocked engine: a typed frame is refused
+/// with the client closed, not with the input full.
+#[tokio::test]
+async fn a_typed_frame_after_the_writer_died_reports_the_client_closed() {
+    let (client, engine, _ns) = connect().await;
+    client.set_send_timeout(Duration::from_millis(10));
+    client.set_input_queue_limit(1, 1);
+    client.set_input_death_timeout(Duration::from_millis(20));
+    let credit = client.inner.reserve_input(1).await;
+    let id = EngineId::from_engine_index(0);
+    for _ in 0..2 {
+        client
+            .inner
+            .queue_frame(
+                &id,
+                Bytes::from_static(b"x"),
+                vec![0; 4],
+                vec![],
+                None,
+                Some(4),
+            )
+            .unwrap();
+    }
+    tokio::time::timeout(TIMEOUT, async {
+        while !client.inner.input_tx.is_closed() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the writer dies at its death window");
+    // The frame it never took has waited past the send window.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let error = client
+        .send_typed(&id, Bytes::from_static(b"x"), vec![0; 4], vec![])
+        .await
+        .expect_err("the writer is gone");
+    assert!(matches!(error, Error::ClientClosed { .. }), "{error:?}");
+    drop((credit, engine));
 }
 
 /// The silence watchdog counts from the moment work became in flight when

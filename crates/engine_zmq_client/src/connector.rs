@@ -950,11 +950,17 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// what may be parked, and a request refused at once is retried elsewhere
     /// a whole window sooner than one that waits; the error names the
     /// request's size. The check is not synchronized with the
-    /// queue, so a burst can overshoot the bound by a few frames; a burst to
-    /// an engine that reads is never refused by this check. Independently,
+    /// queue, so a burst can overshoot the bound by a few frames; a burst the
+    /// engine drains within a send window is never refused by this check.
+    /// Independently,
     /// enqueueing enforces [`Client::set_input_byte_limit`] even on healthy
     /// engines and can return [`Error::EngineInputBytesFull`].
     fn admit_add(&self, bytes: usize) -> Result<()> {
+        if self.input_tx.is_closed() {
+            // The writer is gone and left what it never took counted: the
+            // enqueue reports the client closed.
+            return Ok(());
+        }
         let send_timeout = *self.send_timeout.lock();
         // The write in progress pending a whole window, or the oldest add
         // waiting behind the writes for one.
