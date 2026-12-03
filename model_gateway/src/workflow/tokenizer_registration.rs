@@ -386,16 +386,20 @@ async fn load_tokenizer(
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // A registration may supply its own source. Only the source selected
-    // by the startup configuration can execute checkpoint code.
-    let trust_remote_code = config.trust_remote_code
-        && config
+    // by the startup configuration can execute checkpoint code. A gateway
+    // started without remote code loads as it did before the Python renderer.
+    let trust_remote_code = config.trust_remote_code.then(|| {
+        config
             .tokenizer_path
             .as_deref()
             .or(config.model_path.as_deref())
-            == Some(source);
+            == Some(source)
+    });
     let base_tokenizer = match load_from_source(source, chat_template, trust_remote_code).await {
         Ok(tok) => tok,
-        Err(error) if error.is::<ChatTemplateLoadError>() => return Err(error.to_string()),
+        Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
+            return Err(error.to_string())
+        }
         Err(local_err) => {
             debug!(
                     "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
@@ -418,19 +422,28 @@ async fn load_tokenizer(
 /// The tokenizer the factory makes of `source` and `chat_template`, or the
 /// one another name handed the same source already holds for the same files
 /// (see [`tokenizer_shares`]): a name over files a tokenizer was loaded from
-/// reads them once more to know that, and parses nothing.
+/// reads them once more to know that, and parses nothing. `trust_remote_code`
+/// is `None` where the gateway runs without remote code: no Python renderer is
+/// looked for.
 async fn load_from_source(
     source: &str,
     chat_template: Option<&str>,
-    trust_remote_code: bool,
+    trust_remote_code: Option<bool>,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
     let read = {
         let (source, chat_template) = (source.to_owned(), chat_template.map(str::to_owned));
         move || FilesRead::of(&source, chat_template.as_deref())
     };
     tokenizer_shares::shares(trust_remote_code)
-        .load(read, || {
-            factory::create_registered_tokenizer(source, chat_template, trust_remote_code)
+        .load(read, || async move {
+            match trust_remote_code {
+                Some(trust) => {
+                    factory::create_registered_tokenizer(source, chat_template, trust).await
+                }
+                None => {
+                    factory::create_tokenizer_async_with_chat_template(source, chat_template).await
+                }
+            }
         })
         .await
 }
@@ -496,9 +509,14 @@ fn with_optional_cache(
     }
 }
 
+/// The tokenizer of `bundle` and its multimodal configuration. A gateway
+/// started without remote code (`trust_remote_code` false) loads it as it did
+/// before the Python renderer: by the blocking entry, which reads the files as
+/// released, and the bundle is not noted as one without Python modules.
 fn load_tokenizer_from_bundle(
     bundle: &StreamBundle,
     chat_template_path: Option<&str>,
+    trust_remote_code: bool,
 ) -> Result<(Arc<dyn Tokenizer>, Option<MultimodalModelConfig>), String> {
     tokenizer_bundle::with_extracted_bundle(bundle, |tokenizer_dir| {
         let tokenizer_path = tokenizer_dir.to_string_lossy().into_owned();
@@ -507,10 +525,18 @@ fn load_tokenizer_from_bundle(
             tokenizer_path
         );
 
-        let tokenizer =
+        let tokenizer = if trust_remote_code {
             factory::create_tokenizer_with_chat_template(&tokenizer_path, chat_template_path)
-                .map_err(|e| format!("tokenizer load failed: {e}"))?;
-        factory::note_worker_bundle(&*tokenizer, tokenizer_dir);
+        } else {
+            factory::create_tokenizer_with_chat_template_blocking(
+                &tokenizer_path,
+                chat_template_path,
+            )
+        }
+        .map_err(|e| format!("tokenizer load failed: {e}"))?;
+        if trust_remote_code {
+            factory::note_worker_bundle(&*tokenizer, tokenizer_dir);
+        }
 
         let mm_config = try_load_multimodal_config(tokenizer_dir);
 
@@ -716,9 +742,11 @@ async fn install_bundle(
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let chat_template_path = chat_template_path.map(str::to_owned);
-    let (tokenizer, mm_config) =
-        on_the_pool(move || load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref()))
-            .await?;
+    let trust_remote_code = app_context.router_config.trust_remote_code;
+    let (tokenizer, mm_config) = on_the_pool(move || {
+        load_tokenizer_from_bundle(&bundle, chat_template_path.as_deref(), trust_remote_code)
+    })
+    .await?;
     if let Some(cfg) = mm_config {
         app_context
             .multimodal_config_registry
