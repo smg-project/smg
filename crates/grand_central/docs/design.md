@@ -4931,8 +4931,8 @@ gateway                                           controller (leader)
 - The gateway keeps what is its own: the connections to the workers it dials, its circuit
   breakers, its in-flight counts and its rate limits. It runs no discovery, no health checker and
   no load monitor.
-- A rate limiter is no part of this design: the gateway keeps its own. Its later home is reserved
-  in the schema: the list `limits` of an admission, which a document may not fill today
+- A rate limiter is no part of this design: the gateway keeps its own. Its later home stands in
+  the schema: the list `limits` of an admission, which a document may write and no build counts yet
   (section 14). A limit written there would be decided with the placement. Three things stand to
   build on. A decision can already refuse a request, with a reason and a time to retry. A lease's
   events say when a request starts and ends. A request states its tenant to the engine
