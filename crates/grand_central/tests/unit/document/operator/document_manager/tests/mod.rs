@@ -1177,7 +1177,7 @@ fn a_followed_generations_entry_tells_its_number_under_both_locks() {
         document: RANDOM.into(),
         format: Format::Yaml,
         applied: SystemTime::now(),
-        audit: false,
+        audit: None,
     };
     let told = RefCell::new(Vec::new());
     let entered = turn.enter(None, next.expect("above none"), kept, |number, stands| {

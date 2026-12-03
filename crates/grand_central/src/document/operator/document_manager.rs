@@ -64,7 +64,10 @@
 //! mark: the read call and the status say that the generation is an
 //! audit's, at a start and behind a rollback too. No document an operator
 //! hands over bears that mark: a profile under the audit's prefix is
-//! refused in every such document, by its name.
+//! refused in every such document, by its name. A controller whose source
+//! is a file enters the composed document and writes it nowhere
+//! ([`DocumentManager::audit_unwritten`]): no call writes a file, and the
+//! audit stands in memory beside it.
 //!
 //! A refusal an apply or a write returns is one event and one count, and
 //! the running generation stays. A source that keeps running hands its
@@ -138,8 +141,9 @@ pub(crate) struct Held {
     pub(crate) document: Vec<u8>,
     pub(crate) format: Format,
     pub(crate) applied: SystemTime,
-    /// Whether the document is an audit's ([`Checked::audit`]).
-    pub(crate) audit: bool,
+    /// The document's base by its digests, where the document is an
+    /// audit's ([`Checked::audit`]).
+    pub(crate) audit: Option<audit::Base>,
 }
 
 /// What a host must feed under `engine`, in the engine's order.
@@ -176,9 +180,10 @@ pub(crate) struct Checked {
     /// The generation the document validated into; `None` where it is the
     /// standing generation's document again, or in another form.
     pub(crate) next: Option<AppliedSpec>,
-    /// Whether the document is an audit's: the one an apply in audit mode
-    /// composed, by the mark it bears ([`audit::marked`]).
-    pub(crate) audit: bool,
+    /// The document's base by its digests where the document is an
+    /// audit's, the one an apply in audit mode composed, by the mark it
+    /// bears ([`audit::based`]). None for every other document.
+    pub(crate) audit: Option<audit::Base>,
 }
 
 /// The validator of a document's pass, over the stages a document may
@@ -311,7 +316,7 @@ fn check_keeping(
     // canonical form leaves out, so equal digests admit nothing. The digest
     // is taken once, above, and handed on.
     let next = validate(&spec, digest, catalog, denied_headers)?;
-    let audit = audit::marked(&spec);
+    let audit = audit::based(&spec)?;
     if rule == Line::Next && line != 0 && line != standing && line != minted {
         return Err(SpecRejected::NotTheNext {
             offered: line,
@@ -800,13 +805,16 @@ impl DocumentManager {
     }
 
     /// Runs `observe` under the lock a publication takes. It hands the
-    /// generation that stands and its digest. What a source records there
-    /// stands in one order with every entry, whichever thread runs first.
+    /// generation that stands, its digest, and its base where this door
+    /// holds that generation's document and the document is an audit's.
+    /// What a source records there stands in one order with every entry,
+    /// whichever thread runs first.
     #[cfg(feature = "controller")]
-    pub(crate) fn observing(&self, observe: impl FnOnce(u64, Option<Digest>)) {
-        let _entry = self.held.lock();
+    pub(crate) fn observing(&self, observe: impl FnOnce(u64, Option<Digest>, Option<audit::Base>)) {
+        let entry = self.held.lock();
         let (number, digest) = self.standing();
-        observe(number, digest);
+        let stands = entry.as_ref().filter(|held| held.generation == number);
+        observe(number, digest, stands.and_then(|held| held.audit));
     }
 
     /// The standing number and digest, from one load, where `expected`
@@ -921,7 +929,7 @@ impl DocumentManager {
             persisted: newest,
             digest,
             applied,
-            audit,
+            audit: audit.is_some(),
         })
     }
 
@@ -994,9 +1002,11 @@ impl DocumentManager {
     /// the standing document ([`SpecRejected::Audit`]), and a composed
     /// document the validator or the directory does not take are refused
     /// with the running generation kept, and counted as rejected. So is
-    /// every audit where no spec store is bound, in the words an enforce is
-    /// refused by there. An audit runs beside a standing document: where
-    /// this door holds none, none is held.
+    /// every audit of this call where no spec store is bound, in the words
+    /// an enforce is refused by there: a controller under a file enters
+    /// its audits by a call of its own, which writes nothing. An audit runs
+    /// beside a standing document: where this door holds none, none is
+    /// held.
     pub fn audit(
         &self,
         expected: &str,
@@ -1011,14 +1021,7 @@ impl DocumentManager {
             drop(applying);
             return Ok(self.enforced(standing, before, Err(no_spec_store())));
         };
-        let stands = {
-            let held = self.held.lock();
-            let held = held.as_ref().filter(|held| held.generation == standing.0);
-            held.map(|held| (held.document.clone(), held.format))
-        };
-        let Some(stands) = stands else {
-            return Err(EnforceRefused::NotHeld(self.not_held(standing.0)));
-        };
+        let stands = self.stood_under(standing.0)?;
         let written = self
             .composing(standing, &stands, &document, format)
             .and_then(|(composed, digest)| {
@@ -1027,6 +1030,67 @@ impl DocumentManager {
             });
         drop(applying);
         Ok(self.enforced(standing, before, written))
+    }
+
+    /// [`DocumentManager::audit`] for a controller whose source is a file:
+    /// the composed document is entered as the next generation and written
+    /// nowhere. No call writes a file, and a file states one document, so
+    /// the audit stands in memory beside it: the file's next document
+    /// replaces it as it replaces any generation, and a host that starts
+    /// reads its file and knows of no audit.
+    ///
+    /// `leads` is the host's word that it publishes now, asked ahead of
+    /// the guard and last under the store's entry
+    /// ([`MemoryStore::apply_admitted`]): a source's entry is admitted
+    /// while its replica leads, and so is this one. Where it says no,
+    /// nothing is read, entered or counted, and the answer is `None`.
+    ///
+    /// The guard, the audited document's pass, the composition and the
+    /// composed document's pass are the audit's of a spec store, and so
+    /// are the refusals and their count. A spec store bound here refuses
+    /// the call as a second source: its audits are written. `on_standing`
+    /// runs under the lock of the bytes held, behind the entry, with the
+    /// composed document's number, its digest and its base.
+    #[cfg(feature = "controller")]
+    pub(crate) fn audit_unwritten(
+        &self,
+        expected: &str,
+        document: &[u8],
+        format: Format,
+        leads: impl Fn() -> bool,
+        on_standing: impl FnOnce(u64, Digest, Option<audit::Base>),
+    ) -> Result<Option<EnforceOutcome>, EnforceRefused> {
+        let applying = self.applying.lock();
+        if !leads() {
+            return Ok(None);
+        }
+        let world = self.store.snapshot();
+        let standing = guard(world.spec(), expected)?;
+        let before = needs_rows(world.spec().engine());
+        let entered = if applying.is_some() {
+            Err(SpecRejected::SecondSource)
+        } else {
+            let stands = self.stood_under(standing.0)?;
+            self.composing(standing, &stands, document, format)
+                .and_then(|(composed, digest)| {
+                    self.unwritten(standing, composed, digest, &leads, on_standing)
+                })
+        };
+        drop(applying);
+        let entered = entered.transpose();
+        Ok(entered.map(|entered| self.enforced(standing, before, entered)))
+    }
+
+    /// The bytes this door holds of the standing generation, `standing`,
+    /// with their form: what an audit composes over. An audit runs beside
+    /// a standing document: where this door holds none, none is held.
+    fn stood_under(&self, standing: u64) -> Result<(Vec<u8>, Format), EnforceRefused> {
+        let stands = {
+            let held = self.held.lock();
+            let held = held.as_ref().filter(|held| held.generation == standing);
+            held.map(|held| (held.document.clone(), held.format))
+        };
+        stands.ok_or_else(|| EnforceRefused::NotHeld(self.not_held(standing)))
     }
 
     /// The document an audit of `document` writes over the standing one,
@@ -1127,6 +1191,48 @@ impl DocumentManager {
         }
     }
 
+    /// One entry under the door's lock with no write: the pass of an
+    /// audit's composed document, `document`, held to the digest of what
+    /// was composed, then the store's entry, admitted while `leads` says
+    /// so. It answers as a write does ([`Self::write`]), and none where
+    /// the entry was not admitted: nothing was entered.
+    #[cfg(feature = "controller")]
+    fn unwritten(
+        &self,
+        standing: (u64, Option<Digest>),
+        document: Vec<u8>,
+        composed: Digest,
+        leads: impl FnOnce() -> bool,
+        on_standing: impl FnOnce(u64, Digest, Option<audit::Base>),
+    ) -> Result<Option<Written>, SpecRejected> {
+        let format = Format::Yaml;
+        let Checked {
+            digest,
+            next,
+            audit,
+            ..
+        } = self.pass(standing, &document, format, Line::Audit(composed))?;
+        let Some(next) = next else {
+            return Ok(Some((standing.0, digest, None)));
+        };
+        let generation = next.generation();
+        above(standing.0, generation)?;
+        let after = needs_rows(next.engine());
+        let kept = Held {
+            generation,
+            digest,
+            document,
+            format,
+            applied: SystemTime::now(),
+            audit,
+        };
+        let publish = |store: &MemoryStore, spec| store.apply_admitted(spec, leads);
+        let entered = self.enter(next, kept, publish, |generation, digest| {
+            on_standing(generation, digest, audit);
+        })?;
+        Ok(entered.then_some((generation, digest, Some(after))))
+    }
+
     /// One write under the door's lock: the pass, the persist, the entry,
     /// then the read call's list. A number that is not above the standing
     /// one is refused in the entry's words before a file is written, as a
@@ -1187,7 +1293,7 @@ impl DocumentManager {
             persisted,
             digest,
             applied,
-            audit,
+            audit: audit.is_some(),
         });
         on_file.retain(|retained| dir.kept().contains(&retained.persisted));
         drop(on_file);
@@ -1245,7 +1351,7 @@ impl DocumentManager {
         let (generation, digest) = self.standing();
         let stands = held.as_ref().filter(|held| held.generation == generation);
         let applied = stands.map(|held| held.applied);
-        let audit = stands.is_some_and(|held| held.audit);
+        let audit = stands.is_some_and(|held| held.audit.is_some());
         let retained = self
             .on_file
             .lock()
@@ -1404,7 +1510,7 @@ impl Held {
             document: self.document.clone(),
             format: self.format,
             applied: self.applied,
-            audit: self.audit,
+            audit: self.audit.is_some(),
         }
     }
 }
