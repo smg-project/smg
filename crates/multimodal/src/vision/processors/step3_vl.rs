@@ -479,15 +479,24 @@ impl VisionPreProcessor for Step3VLProcessor {
             .map(|image| self.checked_plan(image.width(), image.height()))
             .collect::<Result<Vec<_>, _>>()?;
         let total_crops: usize = plans.iter().map(CropPlan::num_patches).sum();
-        // The views of the whole batch stand back to back in one buffer: the
-        // storage a sent batch of this many images returned holds it. It is
-        // taken ahead of the crops, whose storage the wire never returns, so a
-        // crops buffer no longer than it cannot take it first.
-        let mut views = scratch::take_f32_cap(images.len() * view_len);
-        let mut crops = if total_crops == 0 {
-            Vec::new()
+        // The views of the whole batch stand back to back in one buffer and
+        // its crops in another. A sent batch returns the storage of its views
+        // alone, and a take gets the smallest kept buffer that holds its ask:
+        // the larger ask takes first, so a returned buffer that holds both
+        // serves it and the smaller one is the buffer allocated.
+        let views_len = images.len() * view_len;
+        let crops_len = total_crops * 3 * patch * patch;
+        let (mut views, mut crops) = if crops_len > views_len {
+            let crops = scratch::take_f32_cap(crops_len);
+            (scratch::take_f32_cap(views_len), crops)
         } else {
-            scratch::take_f32_cap(total_crops * 3 * patch * patch)
+            let views = scratch::take_f32_cap(views_len);
+            let crops = if total_crops == 0 {
+                Vec::new()
+            } else {
+                scratch::take_f32_cap(crops_len)
+            };
+            (views, crops)
         };
         let mut newlines = Vec::with_capacity(total_crops);
         let mut counts = Vec::with_capacity(images.len());
