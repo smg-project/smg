@@ -50,7 +50,7 @@ def test_resources_select_shared_runner_without_a_second_switch():
         ({"gpus_per_node": 1, "extra": 1}, False),
     ],
 )
-def test_resource_validation(resource_spec, ok):
+def test_resource_validation(resource_spec, ok, tmp_path):
     root = Path(__file__).resolve().parents[2]
     job = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())["jobs"][
         "validate-resources"
@@ -59,12 +59,22 @@ def test_resource_validation(resource_spec, ok):
     code = guard["run"].split("\n", 1)[1].rsplit("PY", 1)[0]
     result = subprocess.run(
         [sys.executable, "-O", "-c", code],
-        env={**os.environ, "RESOURCE_SPEC": json.dumps(resource_spec), "RESOURCE_VENDOR": "amd"},
+        env={
+            **os.environ,
+            "RESOURCE_SPEC": json.dumps(resource_spec),
+            "RESOURCE_VENDOR": "amd",
+            "EXECUTION_TIMEOUT": "60",
+            "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+        },
         capture_output=True,
         text=True,
         timeout=10,
     )
     assert (result.returncode == 0) == ok, result.stderr
+    if ok and not resource_spec.get("exclusive", False):
+        assert (tmp_path / "outputs").read_text() == "job-timeout=420\n"
+    else:
+        assert not (tmp_path / "outputs").exists()
 
 
 @pytest.mark.parametrize("optimized", [False, True])
@@ -134,3 +144,36 @@ def test_shared_container_preserves_image_fallback_without_legacy_options():
     assert '"options"' not in shared
     assert "toJSON(inputs.container_options)" in legacy
     assert "|| vars.SMG_CI_GPU_CONTAINER_IMAGE" in legacy
+
+
+@pytest.mark.parametrize(
+    "resources,expected",
+    [("", 60), ('{"gpus_per_node":1}', 420), ('{"gpus_per_node":1,"exclusive":true}', 60)],
+)
+def test_only_shared_jobs_add_admission_time(resources, expected):
+    root = Path(__file__).resolve().parents[2]
+    jobs = yaml.safe_load((root / ".github/workflows/e2e-gpu-job.yml").read_text())["jobs"]
+    expression = jobs["run"]["timeout-minutes"][3:-2]
+    replacements = {
+        "!fromJSON(inputs.resources).exclusive": not json.loads(resources or "{}").get(
+            "exclusive", False
+        ),
+        "fromJSON(needs.validate-resources.outputs.job-timeout)": 420
+        if resources and expected == 420
+        else None,
+        "inputs.resources": resources,
+        "inputs.timeout": 60,
+    }
+    for key, value in replacements.items():
+        expression = expression.replace(key, repr(value))
+    assert (
+        eval(expression.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}})
+        == expected
+    )
+    assert (
+        jobs["validate-resources"]["outputs"]["job-timeout"]
+        == "${{ steps.resources.outputs.job-timeout }}"
+    )
+    assert jobs["validate-resources"]["steps"][0]["id"] == "resources"
+    step = next(s for s in jobs["run"]["steps"] if s.get("name") == "Run E2E tests")
+    assert step["timeout-minutes"] == "${{ inputs.test_timeout }}"

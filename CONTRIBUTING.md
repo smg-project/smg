@@ -233,6 +233,9 @@ The installed infra container hook validates the node/GPU request and acquires
 the lease in `prepare_job`, before creating the job container. Idle listeners and
 action downloads hold no GPUs. Infra carries the grant through hook state and
 owns cancellation, cleanup and quarantine; the workflow only verifies admission.
+Shared jobs add infra's six-hour admission bound to the caller's job timeout.
+The existing pytest step timeout and infra's granted-lease limit still bound
+execution; undeclared and exclusive jobs retain their original job timeout.
 The hook supplies scoped devices, CPU/RAM limits and `/models`. Shared jobs supply
 only an image, without legacy Docker options, and use private PID/IPC/network namespaces.
 Do not attach shared labels to legacy runners or allocate GPUs in a workflow step.
