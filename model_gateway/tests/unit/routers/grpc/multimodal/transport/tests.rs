@@ -701,6 +701,7 @@ fn each_wire_answer_reads_the_pools_to_its_own_end() {
             dtype: None,
             cap: None,
             transparency: TransparencyPolicy::KeepAlpha,
+            runtime: None,
         },
         "the TRT-LLM worker behind the mixed pair ends the dtype and the byte bound"
     );
