@@ -479,14 +479,16 @@ impl VisionPreProcessor for Step3VLProcessor {
             .map(|image| self.checked_plan(image.width(), image.height()))
             .collect::<Result<Vec<_>, _>>()?;
         let total_crops: usize = plans.iter().map(CropPlan::num_patches).sum();
+        // The views of the whole batch stand back to back in one buffer: the
+        // storage a sent batch of this many images returned holds it. It is
+        // taken ahead of the crops, whose storage the wire never returns, so a
+        // crops buffer no longer than it cannot take it first.
+        let mut views = scratch::take_f32_cap(images.len() * view_len);
         let mut crops = if total_crops == 0 {
             Vec::new()
         } else {
             scratch::take_f32_cap(total_crops * 3 * patch * patch)
         };
-        // The views of the whole batch stand back to back in one buffer: the
-        // storage a sent batch of this many images returned holds it.
-        let mut views = scratch::take_f32_cap(images.len() * view_len);
         let mut newlines = Vec::with_capacity(total_crops);
         let mut counts = Vec::with_capacity(images.len());
         let mut features = Vec::with_capacity(images.len());

@@ -753,8 +753,9 @@ fn floats(inputs: &PreprocessedEncoderInputs) -> &[f32] {
 /// A call takes the storage of the tensor a sent request returned: against a call that
 /// finds none it allocates one buffer less, the tensor's own, and it writes the same
 /// values into the storage it took. Every road of a processor that appends its tensor,
-/// and one view and a batch of several views written back to back: the batch allocates
-/// less than two tensors beside the storage it took, so no view is copied into it.
+/// and one view and a batch of several views written back to back, also where wide images
+/// add crops to the batch: the batch allocates less than two tensors beside the storage it
+/// took, so no view is copied into it.
 #[test]
 fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let _window = window();
@@ -785,6 +786,10 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
     let image = DynamicImage::ImageRgb8(RgbImage::from_fn(640, 480, |x, y| {
         image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
     }));
+    // Wide enough that each image adds crops beside its view.
+    let wide = DynamicImage::ImageRgb8(RgbImage::from_fn(1000, 600, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    }));
     let frames = [vec![10_u8; 64 * 64 * 3], vec![240_u8; 64 * 64 * 3]];
     let frames = frames.each_ref().map(|data| RgbFrameRef {
         width: 64,
@@ -797,7 +802,7 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         frame_indices: vec![0, 15],
     };
     type Road<'a> = (&'a str, Box<dyn Fn() -> PreprocessedEncoderInputs + 'a>);
-    let roads: [Road<'_>; 7] = [
+    let roads: [Road<'_>; 8] = [
         (
             "packed image",
             Box::new(|| packed.preprocess(&[&image]).expect("preprocess")),
@@ -833,6 +838,10 @@ fn a_call_takes_the_tensor_storage_a_sent_request_returned() {
         (
             "two views in one batch",
             Box::new(|| step3.preprocess(&[&image, &image]).expect("preprocess")),
+        ),
+        (
+            "two views and their crops in one batch",
+            Box::new(|| step3.preprocess(&[&wide, &wide]).expect("preprocess")),
         ),
     ];
     let mut failures = Vec::new();
