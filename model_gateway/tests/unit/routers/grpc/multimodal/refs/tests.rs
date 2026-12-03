@@ -1518,6 +1518,58 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
         .expect("inprocess worker passes selection backstop after detail drop");
     }
 
+    // When a worker-only fleet mixes an `inprocess` worker with an
+    // `mm_item_detail` worker, `detail` must be preserved (never cleared) so
+    // worker selection can steer the request to the capable worker.
+    let mixed_fleet = registry_with(vec![
+        capable("grpc://127.0.0.1:9962"),
+        applies_hints_and_detail("grpc://127.0.0.1:9963"),
+    ]);
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut detail_plan = plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: None,
+        }]);
+        let resolved = resolve_mm_processing_for(
+            &components(mode),
+            &mixed_fleet,
+            MODEL,
+            &mut detail_plan,
+            &worker_only,
+            false,
+        )
+        .expect("mixed worker-only fleet forwards with detail preserved");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            plan_has_detail(&detail_plan),
+            "detail is preserved when a capable worker exists in the mixed fleet"
+        );
+        let assembled = assemble_media_refs(&detail_plan).expect("assemble refs");
+        assert_eq!(assembled.items[0].detail.as_deref(), Some("high"));
+        ensure_selection_supports_media_refs(
+            &WorkerSelection::Single {
+                worker: applies_hints_and_detail("grpc://127.0.0.1:9963").into(),
+            },
+            &detail_plan,
+            PipelinePin::Any,
+            false,
+        )
+        .expect("capable worker passes backstop");
+        assert_eq!(
+            ensure_selection_supports_media_refs(
+                &WorkerSelection::Single {
+                    worker: capable("grpc://127.0.0.1:9962").into(),
+                },
+                &detail_plan,
+                PipelinePin::Any,
+                false,
+            ),
+            Err(MmRefsError::DetailNotAppliedBySelection)
+        );
+    }
+
     // Sizing hints on a worker-only model cannot be silently dropped and still
     // fail with `HintUnsupported` under `worker` placement.
     let mut sized_and_detailed = plan(vec![MediaContentPart::ImageUrl {

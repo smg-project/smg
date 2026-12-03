@@ -429,6 +429,43 @@ fn fleet_applies_media_hints(
     admitted
 }
 
+/// Whether at least one routable candidate (or compatible prefill/decode pair
+/// or encode worker) in `model_id`'s fleet can apply `MediaRef.detail` under
+/// `pin`.
+///
+/// Used when neither the router (`!router_serves`) nor every worker in the
+/// fleet can apply `detail`: if a capable worker/pair exists in a mixed fleet,
+/// the gateway preserves `detail` so selection steers the request to it rather
+/// than silently discarding the override.
+fn fleet_has_any_detail_worker(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    pin: PipelinePin,
+) -> bool {
+    let workers = registry.get_by_model(model_id);
+    let capable = |w: &dyn Worker| {
+        worker_accepts_media_refs(w) && pipeline_admits(pin, w) && worker_takes_item_detail(w)
+    };
+    if pool_has_encode_worker(workers.iter()) {
+        return workers
+            .iter()
+            .any(|w| *w.worker_type() == WorkerType::Encode && capable(w.as_ref()));
+    }
+    if workers
+        .iter()
+        .any(|w| *w.worker_type() == WorkerType::Regular && capable(w.as_ref()))
+    {
+        return true;
+    }
+    let has_prefill = workers
+        .iter()
+        .any(|w| *w.worker_type() == WorkerType::Prefill && capable(w.as_ref()));
+    let has_decode = workers
+        .iter()
+        .any(|w| *w.worker_type() == WorkerType::Decode && capable(w.as_ref()));
+    has_prefill && has_decode
+}
+
 /// Whether `worker` runs an engine with a vision encoder (`supports_vision`
 /// `"true"`, see [`SUPPORTS_VISION_LABEL`]) on the gRPC pipeline and does not
 /// process media references: under worker-side placement no image or video
@@ -654,19 +691,23 @@ pub(crate) fn resolve_mm_processing_for(
             // pipeline (`hint_fallback`), so older or engine-processor workers
             // never silently drop `detail` or serve media unsized. When the
             // router cannot serve the plan either (`!router_serves`), sizing
-            // hints are refused, while a detail-only request keeps forwarding
-            // without `detail` (`detail_dropped`) so worker-only models stay
-            // servable on `inprocess`/`redis` fleets. Requests pinned to SGLang
-            // also stay on the router when the router can serve them.
-            let fleet_applies = !pins_sglang
-                && fleet_applies_media_hints(
-                    registry,
-                    model_id,
-                    media_refs_pipeline_pin(plan, placeholders),
-                    hints.sizing,
-                    hints.detail,
-                );
-            if hinted && !fleet_applies {
+            // hints are refused, while a detail-only request keeps `detail`
+            // whenever a mixed fleet has a capable worker/pair for selection
+            // to steer to, and otherwise forwards without `detail`
+            // (`detail_dropped`) so worker-only models stay servable on
+            // `inprocess`/`redis` fleets. Requests pinned to SGLang also stay
+            // on the router when the router can serve them.
+            let pin = media_refs_pipeline_pin(plan, placeholders);
+            if hinted
+                && (pins_sglang
+                    || !fleet_applies_media_hints(
+                        registry,
+                        model_id,
+                        pin,
+                        hints.sizing,
+                        hints.detail,
+                    ))
+            {
                 if router_serves(plan, placeholders) {
                     (MmProcessing::Router, "hint_fallback")
                 } else if hints.sizing {
@@ -676,8 +717,12 @@ pub(crate) fn resolve_mm_processing_for(
                         && fleet_runs_gateway_pipeline(registry, model_id);
                     ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
                     ensure_fleet_processes_media_refs(registry, model_id)?;
-                    drop_detail = true;
-                    (MmProcessing::Worker, "detail_dropped")
+                    if !pins_sglang && fleet_has_any_detail_worker(registry, model_id, pin) {
+                        (MmProcessing::Worker, "hints_forwarded")
+                    } else {
+                        drop_detail = true;
+                        (MmProcessing::Worker, "detail_dropped")
+                    }
                 }
             } else {
                 // A family the engine's processor does not expand still
@@ -736,14 +781,20 @@ pub(crate) fn resolve_mm_processing_for(
                             }))
                 };
                 let uniform_with_detail = is_uniform(needs_detail);
+                let mut mixed_detail_forward = false;
                 if !uniform_with_detail
                     && needs_detail
                     && !router_serves(plan, placeholders)
                     && is_uniform(false)
                 {
-                    drop_detail = true;
+                    let pin = media_refs_pipeline_pin(plan, placeholders);
+                    if !pins_sglang && fleet_has_any_detail_worker(registry, model_id, pin) {
+                        mixed_detail_forward = true;
+                    } else {
+                        drop_detail = true;
+                    }
                 }
-                let uniform = uniform_with_detail || drop_detail;
+                let uniform = uniform_with_detail || mixed_detail_forward || drop_detail;
                 // The gateway's own pipeline on every worker expands any
                 // spec's anchor; a fleet mixing it with the engine's
                 // processors keeps the spec's opt-in.

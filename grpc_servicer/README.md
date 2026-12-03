@@ -249,8 +249,11 @@ and its other models, and each vision worker without a media processor is
 warned about once at registration); the outcome is counted in
 `smg_mm_processing_total{model,mode,reason}` (`pipeline_workers` and
 `auto_pipeline` name the forwarded-by-the-pipeline case, `hints_forwarded` a
-request whose per-item hints rode its references, `hint_fallback` one the
-router preprocessed for them), and the startup line
+request whose per-item hints or detail rode its references, `hint_fallback`
+one the router preprocessed for them, and `detail_dropped` a detail-only
+request on a worker-only or audio-carrying model forwarded without `detail`
+because neither the router nor any worker in the fleet can apply it), and the
+startup line
 `multimodal processing mode` names the value and its source (`flag`, `env` or
 `default`). `SMG_MM_PROCESSING` is the deprecated env fallback: it applies only
 when the flag is absent, logs a deprecation line, and goes away in the next
@@ -759,24 +762,30 @@ servicer; the `smg` pipeline takes image and video references and refuses an
 audio one before any work, naming the modes that take it.
 
 A reference may carry its item's per-item hints (`max_long_side_pixel`, an
-image's or each video frame's long-side cap, and a video's `fps`). The `smg`
-pipeline applies them as the router's own pipeline does and says so in
-`GetServerInfo`: `mm_item_hints` is true, and the worker label of the same
-name reads `"true"`. `inprocess`, `redis` and the Python servicer apply none,
-report `mm_item_hints` false, and refuse a hinted reference with
-`INVALID_ARGUMENT` naming the reason. Every vLLM worker carries the label: it
-reads `"false"` for those processors and for a servicer older than the hints,
-which drops them as unknown fields. Under `--mm-processing worker` the router
-forwards a hinted request's references only to a model whose
-media-processing workers all have the label `"true"`, and places it on those
-workers alone, first attempt and retries. A hinted request whose image sets
-its `detail` stays with the router, as a reference has no field for it, and
-so does one pinned to SGLang (a LoRA adapter, scoring), whose workers apply
-no hints.
-Otherwise it preprocesses the
-request itself (`hint_fallback`), or refuses one it cannot preprocess with
-`multimodal_hint_unsupported_in_worker_mode`. `auto` preprocesses every
-hinted request itself.
+image's or each video frame's long-side cap; a video's `fps`; and an image's
+`detail`, `"low"` or `"high"`). The `smg` pipeline applies them as the
+router's own pipeline does and says so in `GetServerInfo`: `mm_item_hints` and
+`mm_item_detail` are true, and the worker labels of the same names read
+`"true"`. `inprocess`, `redis` and the Python servicer apply none, report both
+false, and refuse a hinted or detailed reference with `INVALID_ARGUMENT`
+naming the reason. Every vLLM worker carries both labels: they read `"false"`
+for those processors and for an older servicer that drops the fields as
+unknown. Under `--mm-processing worker` the router forwards sizing hints only
+to a model whose media-processing workers all report `mm_item_hints="true"`,
+and forwards non-default image `detail` only when workers report
+`mm_item_detail="true"`, placing those requests on capable workers alone (first
+attempt and retries). Requests pinned to SGLang (a LoRA adapter, scoring) stay
+with the router when the router can serve them. Otherwise the router
+preprocesses the request itself (`hint_fallback`), or refuses sizing hints it
+cannot preprocess with `multimodal_hint_unsupported_in_worker_mode`. For a
+detail-only request on a worker-only or audio-carrying model that the router
+cannot preprocess either, the gateway preserves `detail` whenever a mixed
+fleet includes a capable worker/pair to steer to, and otherwise clears
+`detail` and forwards (`detail_dropped`). Under `auto`, requests with sizing
+hints stay on the router, while detail-only image requests forward when the
+fleet uniformly advertises `mm_item_detail="true"` (falling back to router
+preprocessing during rolling upgrades, or to `detail_dropped` when neither
+side can apply `detail`).
 
 The in-flight cap, the saturation refusal, the advertised `mm_processor` /
 `mm_media_ref_schemes` / `mm_processor_source` and the PD prefill side's

@@ -12537,15 +12537,28 @@ mod tests {
         assert!(std::ptr::eq(hinted, hinted_again));
 
         // The two detail slots (`(false, true)` and `(true, true)`) each build
-        // and cache their own columns independently, dropping encoders that do
-        // not advertise `mm_item_detail` (none of this fleet does).
+        // and cache their own columns independently. Under `(false, true)` the
+        // non-SGLang encoders lack `mm_item_detail` and state default facts,
+        // while the SGLang encoder (8984) takes `detail` natively via
+        // `PreparedInput` and keeps `handoff = PreparedInput` with class 0.
+        // Under `(true, true)`, no encoder applies sizing hints, so all five
+        // state default facts.
         let detailed = snapshot.encode_columns(false, true, |worker| {
             media_ref_encode_offer(worker, false, true)
         });
         assert!(!std::ptr::eq(columns, detailed));
         assert!(!std::ptr::eq(hinted, detailed));
         assert_eq!(detailed.facts.len(), 5);
-        assert!(detailed.facts.iter().all(|of| *of == Default::default()));
+        for port in [8980, 8981, 8982, 8983] {
+            assert_eq!(
+                detailed.facts[at(RoutingPool::GrpcEncode, port)],
+                Default::default(),
+                "encoder {port} without mm_item_detail states default facts"
+            );
+        }
+        let sglang_detailed = detailed.facts[at(RoutingPool::GrpcEncode, 8984)];
+        assert_eq!(sglang_detailed.handoff, store::EncodeHandoff::PreparedInput);
+        assert_eq!(sglang_detailed.class, 0);
         assert_eq!(detailed.prefill_classes[..], [0; 5]);
         assert!(!detailed.pushes);
         let detailed_again = snapshot.encode_columns(false, true, asked_once);
