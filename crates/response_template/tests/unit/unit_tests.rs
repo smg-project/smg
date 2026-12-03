@@ -12,7 +12,7 @@ use crate::{
     load_response_template, py,
     pyre::{
         self,
-        parse::{ReadError, Regex, NAME_STEPS, NUMBER_STEPS, WALKED_NAMES},
+        parse::{ReadError, Regex, NAME_CHARS, NAME_STEPS, NUMBER_STEPS, WALKED_NAMES},
         Found, Match, Memo, Pattern, Role,
     },
     response_parser::{coerce, schema_types},
@@ -569,6 +569,41 @@ fn parse_errors_do_not_quote_the_output() {
         region.len()
     );
     assert_eq!(error.to_string(), expected);
+}
+
+/// A reference the reader refuses is the letter `g`, and what stands behind
+/// it is read again as pattern. A name is read no further than the first
+/// character no name holds; the first refused name of a pattern is read on to
+/// its closing mark and a table made once says which refusal each later one
+/// gets: the names of a pattern cost a number of characters bound by its
+/// length, in a plain pattern and in a verbose one, however many refused
+/// references it holds, and a later name is refused as the read to its mark
+/// would refuse it.
+#[test]
+fn a_refused_group_name_is_read_no_further_than_its_first_other_character() {
+    for (flag, reference) in [("", "\\g<-"), ("(?x)", "\\g<- ")] {
+        for references in [16, 128, 1_024] {
+            let source = format!("{flag}{}", reference.repeat(references));
+            NAME_CHARS.with(|chars| chars.set(0));
+            let regex = Regex::parse(&source).unwrap();
+            let passed = NAME_CHARS.with(std::cell::Cell::get);
+            let node = format!("{:?}", regex.node);
+            assert_eq!(node.matches("Char('g')").count(), references);
+            assert!(
+                passed <= 2 * source.len(),
+                "{references} references: {passed} characters"
+            );
+        }
+    }
+    for (source, outside) in [
+        ("\\g<->\\g<-\u{e9}>", true),
+        ("\\g<->\\g<-e>", false),
+        ("(?x)\\g<->\\g<- \u{e9}>", true),
+        ("(?x)\\g<->\\g<- #\u{e9}\n>", false),
+    ] {
+        let not_read = matches!(Regex::parse(source), Err(ReadError::NotRead(_)));
+        assert_eq!(not_read, outside, "{source:?}");
+    }
 }
 
 /// Characters the `regex` module reads as literals where they start nothing
