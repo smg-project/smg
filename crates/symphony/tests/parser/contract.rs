@@ -1360,6 +1360,12 @@ const M3_OUTPUTS: &[&str] = &[
     "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci</tool_call>",
     "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci",
     "<tool_call>\nprose where an invoke should be\n</tool_call>",
+    // A closing tag of another name behind the separator, closing a string and an item, and the
+    // element's own close after it.
+    "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
+     <city>Paris]<]minimax[>[</town>]<]minimax[>[</city>]<]minimax[>[<tags>]<]minimax[>[<item>a\
+     ]<]minimax[>[</itm>]<]minimax[>[<item>]<]minimax[>[</tags>]<]minimax[>[<days>3]<]minimax[>[\
+     </day>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
     "</mm:think>Hello, no call.]<]minimax[>[ And a stray separator.",
     "Plain prose with no marker at all.",
     "<mm:think>Only a thought.",

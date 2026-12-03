@@ -645,11 +645,12 @@ impl Assembler {
     /// unless the template's separator stands right before it: the template writes the
     /// separator before every tag it writes and never inside a value, so a tag behind one is
     /// structure the model meant. Such a tag that names an open element further out closes
-    /// through to it, as between elements; one that names nothing open is the element's text.
-    /// A closing tag that pairs with an opening tag the value took as its text behind a
-    /// separator stays text, with or without the separator before it (`nested`): tags the
-    /// model is writing inside the value. And a value held for its close that has the start of
-    /// a tag in its text is closed by its own closing tag alone ([`Self::holds_text_alone`]).
+    /// through to it, as between elements; one that names nothing open stands for the
+    /// element's own close, misnamed ([`Self::close_left_open`]). A closing tag that pairs
+    /// with an opening tag the value took as its text behind a separator stays text, with or
+    /// without the separator before it (`nested`): tags the model is writing inside the value.
+    /// And a value held for its close that has the start of a tag in its text is closed by its
+    /// own closing tag alone ([`Self::holds_text_alone`]).
     ///
     /// Without the separator one closing tag still closes: under an element the tool declares
     /// an array or an object, with no child and nothing but whitespace, the tag that names the
@@ -671,8 +672,7 @@ impl Assembler {
             }
             let closes = match around {
                 Some(_) if !self.after_separator => self.is_empty_container_under(around),
-                Some(_) => self.holds_text_alone(),
-                None => false,
+                _ => self.after_separator && self.holds_text_alone(),
             };
             if !closes {
                 self.text(Cow::Owned(bytes), declared, out);
@@ -681,7 +681,8 @@ impl Assembler {
         }
         match around {
             Some(at) => self.close_through(at, &bytes, out),
-            None => self.refuse_stray_close(&bytes, out),
+            None if self.between_elements() => self.refuse_stray_close(&bytes, out),
+            None => self.close_left_open(MalformedReason::MisnamedClosingTag, &bytes, out),
         }
     }
 
@@ -752,8 +753,10 @@ impl Assembler {
     }
 
     /// The innermost element, which holds text or nothing yet, closed where the model wrote no
-    /// close of its own for it: by the closing tag of an element around it, its `bytes`, or by
-    /// the call's closing marker, no bytes. The element is written as its own closing tag
+    /// close of its own for it: by a closing tag that names nothing open (`why` is
+    /// `MisnamedClosingTag`, and the tag's `bytes` stand for the element's own close), by the
+    /// closing tag of an element around it, its `bytes`, or by the call's closing marker, no
+    /// bytes (`OpenAtTheParentsClose`). The element is written as its own closing tag
     /// would write it ([`Self::close_element`]): its text as its value, by its declared type,
     /// or the empty value of that type. Whitespace alone in an element declared a list or an
     /// object is no value of one, and is dropped. One `Malformed` event of no bytes with `why`

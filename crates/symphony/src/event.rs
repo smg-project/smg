@@ -303,6 +303,16 @@ malformed_reasons! {
     /// syntax gives the reason: the other syntaxes of tags count a closing tag between a
     /// call's members as a tag out of its place ([`Self::TagOutOfPlace`]).
     StrayClosingTag => "a closing tag that names nothing open",
+    /// A closing tag behind the template's separator that names nothing open, inside an
+    /// element of the XML syntax that holds text, or nothing yet: the syntax reads it as that
+    /// element's own close under another name, and closes the element with the text before
+    /// it. The event carries no bytes and stands before the fragment that closes the element.
+    /// This is a reading of what the model meant, where [`Self::StrayClosingTag`] ignores a
+    /// tag that changes nothing: had the model meant the tag as the value's text, the value
+    /// ends early here, and what follows it is read as the syntax reads it there (text between
+    /// elements is refused; closing tags are ignored). The reason is its own so that the rate
+    /// of the reading can be counted.
+    MisnamedClosingTag => "a value closed by a closing tag of another name",
 }
 
 impl std::fmt::Display for MalformedReason {

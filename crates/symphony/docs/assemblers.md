@@ -528,16 +528,21 @@ What the syntax says, and what the assembler does with it:
   with it, typed as its own close would type it, an element with nothing in it is the empty
   value of its type, a container closes with the members it has, and what follows the tag is
   read in the container the model went back to. One `Malformed { OpenAtTheParentsClose }`
-  event of no bytes stands before the first fragment, and nothing is refused. Two such tags
-  stay the element's text: one that pairs with an opening tag the value took as its text
-  behind a separator, with or without one before it (tags the model is writing inside a
-  declared string; a count, not a match of names), and any but the
-  element's own once a value held for its close has the start of a tag in its text, where what
-  the model meant is no longer known. A closing tag behind the separator that names nothing
-  open is the element's text too. Between elements, where the syntax has only tags, the
-  separator decides nothing: a closing tag that names an open element further out closes
-  through to it, and one that names nothing open is refused at no cost to the call (the
-  endings below).
+  event of no bytes stands before the first fragment, and nothing is refused. A tag that names
+  nothing open stands for the element's own close, misnamed, and closes it the same way behind
+  one `Malformed { MisnamedClosingTag }` event of no bytes (`Assembler::close_left_open`). That
+  one is a reading of what the model meant, with a reason of its own so its rate can be
+  counted: had the model written the separator and a closing tag as part of the value, the
+  value ends there, the text after it is refused as text between elements, and where nothing
+  but closing tags follows the call closes whole with the shorter value. Two closing tags
+  behind a separator stay the element's text: one that pairs with an opening tag the value
+  took as its text behind a separator, with or without one before it (tags the model is
+  writing inside a declared string; a count, not a match of names), and any but the element's
+  own once a value held for its close has the start of a tag in its text, where what the model
+  meant is no longer known. Between elements, where the syntax has
+  only tags, the separator decides nothing: a closing tag that names an open element further
+  out closes through to it, and one that names nothing open is refused at no cost to the call
+  (the endings below).
 - **Two endings.** `Assembler::close` is the invoke's closing tag (`INVOKE_CLOSE`, the one
   terminal a started call's end carries), or the next invoke's opening or the block's close,
   which end the call with no bytes of their own: every open container and the arguments object
