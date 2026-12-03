@@ -1937,6 +1937,163 @@ mod tests {
         assert_eq!(refused(&events), "<cou");
     }
 
+    /// The tag of a parameter the tool declares beside a string the model left open ends that
+    /// string, when the template's separator stands right before it: the template never writes the
+    /// separator inside a value, so the tag is the next parameter's, and its closing tag never came
+    /// for the string. Decided at the tag: the string's bytes already streamed stand, the string
+    /// closes with no bytes of its own, and the tag opens the next parameter, its bytes carried
+    /// with it, so the value is kept where it was lost. One `Malformed { OpenAtASiblingsTag }`
+    /// event of no bytes says so, and the call is whole. The same holds in an object nested in the
+    /// arguments, in an object that is a list's item, and for a nullable string. A tag that names
+    /// nothing declared there, a tag with no separator before it, a string with no text yet and a
+    /// string that is a list's item keep the tag as the string's text, as before. A sibling the
+    /// call's end finds begun and empty is refused, and the call gets no close. Read whole, one
+    /// character at a time and at every two-way cut, each output says the same.
+    #[test]
+    fn a_declared_parameters_tag_ends_a_string_left_open_before_it() {
+        let sep = SEPARATOR;
+        let declared = || {
+            declared(
+                "write_file",
+                value!({"type": "object", "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "o": {"type": "object", "properties": {
+                        "k": {"type": "string"}, "q": {"type": "integer"}}},
+                    "note": {"type": ["string", "null"]},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "days": {"type": "array", "items": {"type": "object", "properties": {
+                        "name": {"type": "string"}, "count": {"type": "integer"}}}},
+                }}),
+            )
+        };
+        let read = |pieces: &[&str]| run_with(declared(), "", pieces);
+        let call = |body: &str| {
+            format!(
+                "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"write_file\">{body}{sep}</invoke>\n\
+                 {sep}</tool_call>"
+            )
+        };
+        for (body, expected, ended_at_a_sibling) in [
+            (
+                format!("{sep}<path>a.txt{sep}<content>hi{sep}</content>"),
+                value!({"path": "a.txt", "content": "hi"}),
+                true,
+            ),
+            (
+                format!("{sep}<o>{sep}<k>v{sep}<q>3{sep}</q>{sep}</o>"),
+                value!({"o": {"k": "v", "q": 3}}),
+                true,
+            ),
+            // In an object that is a list's item, the sibling is found through the list.
+            (
+                format!(
+                    "{sep}<days>{sep}<item>{sep}<name>Mon{sep}<count>3{sep}</count>{sep}</item>\
+                     {sep}</days>"
+                ),
+                value!({"days": [{"name": "Mon", "count": 3}]}),
+                true,
+            ),
+            // A nullable string is ended the same way, as text or as the null it spells.
+            (
+                format!("{sep}<note>nu{sep}<path>p{sep}</path>"),
+                value!({"note": "nu", "path": "p"}),
+                true,
+            ),
+            (
+                format!("{sep}<note>null{sep}<path>p{sep}</path>"),
+                value!({"note": null, "path": "p"}),
+                true,
+            ),
+            // A string that is a list's item has no siblings: any tag in it is its text.
+            (
+                format!("{sep}<tags>{sep}<item>a{sep}<b>c{sep}</item>{sep}</tags>"),
+                value!({"tags": ["a<b>c"]}),
+                false,
+            ),
+            // A tag that names nothing declared beside the string is its text.
+            (
+                format!("{sep}<path>a {sep}<br> b{sep}</path>"),
+                value!({"path": "a <br> b"}),
+                false,
+            ),
+            // So is a declared parameter's tag with no separator before it.
+            (
+                format!("{sep}<path>a<content>hi</content>{sep}</path>"),
+                value!({"path": "a<content>hi</content>"}),
+                false,
+            ),
+            // And a tag in a string with no text yet.
+            (
+                format!("{sep}<path>{sep}<content>hi{sep}</content>{sep}</path>"),
+                value!({"path": "<content>hi</content>"}),
+                false,
+            ),
+        ] {
+            let output = call(&body);
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            let events = read(&[&output]);
+            assert_eq!(bytes(&events), output, "{body}: every byte in one event");
+            assert_eq!(
+                said.calls,
+                [("write_file".to_string(), arguments_of(&events, 0))],
+                "{body}"
+            );
+            assert_eq!(arguments(&events), expected, "{body}");
+            assert_eq!(endings(&events), [(0, CallEnd::Closed)], "{body}");
+            let read_at_a_sibling =
+                malformed(&events) == [(String::new(), MalformedReason::OpenAtASiblingsTag)];
+            assert_eq!(read_at_a_sibling, ended_at_a_sibling, "{body}: {events:?}");
+        }
+        // A sibling's tag the call's end finds with nothing after it: the model began the
+        // parameter and wrote none of it, so it is refused as a tag cut short and the call gets
+        // no close, at the invoke's close and at the stop alike.
+        let head = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"write_file\">{sep}<path>a.txt{sep}\
+             <content>"
+        );
+        for output in [
+            head.clone(),
+            format!("{head}{sep}</invoke>\n{sep}</tool_call>"),
+        ] {
+            let said = crate::testing::the_same_at_every_cut(read, &output);
+            let events = read(&[&output]);
+            assert_eq!(bytes(&events), output, "{output}: every byte in one event");
+            assert_eq!(
+                said.calls,
+                [("write_file".to_string(), r#"{"path": "a.txt""#.to_string())],
+                "{output}"
+            );
+            assert_eq!(
+                malformed(&events)
+                    .into_iter()
+                    .map(|(_, why)| why)
+                    .collect::<Vec<_>>(),
+                [
+                    MalformedReason::OpenAtASiblingsTag,
+                    MalformedReason::TagCutShort
+                ],
+                "{output}"
+            );
+        }
+        // The path's bytes streamed as they came; the content's tag added its close after them.
+        let events = read(&[&call(&format!(
+            "{sep}<path>a.txt{sep}<content>hi{sep}</content>"
+        ))]);
+        assert_eq!(
+            fragments_of(&events, 0),
+            [
+                r#"{"path": ""#,
+                "a.txt",
+                "\"",
+                r#", "content": ""#,
+                "hi",
+                "\"",
+                "}"
+            ]
+        );
+    }
+
     /// One function whose `days` is a list of objects, each with a string, an integer, a list
     /// of objects and an object.
     fn plan() -> Declared {

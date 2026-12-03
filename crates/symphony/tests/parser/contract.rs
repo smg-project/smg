@@ -1356,6 +1356,11 @@ const M3_OUTPUTS: &[&str] = &[
      ]<]minimax[>[</invoke>\n]<]minimax[>[<invoke name=\"g\">]<]minimax[>[</invoke>\n\
      ]<]minimax[>[</tool_call>",
     "</mm:think><tool_call>\n<invoke name=\"get_weather\"><city>Par",
+    // A declared string left open before the tag of a parameter declared beside it, then a
+    // value of the sibling's own; cut, the stream ends right after that tag too.
+    "</mm:think>]<]minimax[>[<tool_call>\n]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[\
+     <city>Par]<]minimax[>[<days>3]<]minimax[>[</days>]<]minimax[>[<opts>]<]minimax[>[<unit>C\
+     ]<]minimax[>[<city>x]<]minimax[>[</opts>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
     // The block's close inside a string value: at the top, nested in an object, and with the
     // start of a tag held before the invoke's own closing tag.
     "</mm:think><tool_call>\n<invoke name=\"get_weather\"><city>Par</tool_call>",
@@ -2716,9 +2721,10 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
     let mut finished = false;
     // Whether the last event was the word of a call, or a string in it, that the stream's stop
     // closed (`Malformed { OpenAtTheStop }`, of no bytes), or of a string the call's closing
-    // marker closed (`Malformed { OpenAtTheMarker }`): the fragment right after it may close the
-    // string with no byte of the output behind it, since the model's own end of output, or of
-    // the call, is what closed it.
+    // marker closed (`Malformed { OpenAtTheMarker }`) or the tag of a parameter declared beside
+    // it closed (`Malformed { OpenAtASiblingsTag }`): the fragment right after it may close the
+    // string with no byte of the output behind it, since the model's own end of output, of the
+    // call, or of the value is what closed it, its bytes the call's or the next parameter's.
     let mut after_the_stops_word = false;
     for (at, event) in events.iter().enumerate() {
         let place = || format!("{name}: {text:?} cut at {cuts:?}, event {at}: {event:?}");
@@ -2745,9 +2751,10 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                     // A fragment that closes a string the arguments so far left open carries the
                     // bytes that closed it, the model's quote, closing tag or token: a closing
                     // quote with no byte of the output behind it (none, or whitespace alone) is
-                    // one the reader made up for a value the model never closed. The one
-                    // exception is the model's own end of output: the stop has no bytes, and the
-                    // word right before the fragment says the stop closed the string.
+                    // one the reader made up for a value the model never closed. The exception
+                    // is a string the model's own end closed (of output, of the call, or of the
+                    // value at a sibling's tag), whose bytes are no byte of the string: the word
+                    // right before the fragment says so.
                     assert!(
                         !closes_an_open_string(so_far, json)
                             || !source.text.trim().is_empty()
@@ -2820,12 +2827,15 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
             }
             Event::Malformed { text, why } => {
                 // The word of a call, or a string in it, that the stream's stop closed, or of a
-                // string the call's closing marker closed: the fragment right after it may close
-                // the string with no bytes behind it, and the call's arguments at its end are
-                // whole JSON, which the end checks as for a call no word was said about.
+                // string the call's closing marker or a sibling parameter's tag closed: the
+                // fragment right after it may close the string with no bytes behind it, and the
+                // call's arguments at its end are whole JSON, which the end checks as for a call
+                // no word was said about.
                 let stops_word = matches!(
                     why,
-                    MalformedReason::OpenAtTheStop | MalformedReason::OpenAtTheMarker
+                    MalformedReason::OpenAtTheStop
+                        | MalformedReason::OpenAtTheMarker
+                        | MalformedReason::OpenAtASiblingsTag
                 ) && text.text.is_empty();
                 after_the_stops_word = stops_word;
                 for index in &started {
