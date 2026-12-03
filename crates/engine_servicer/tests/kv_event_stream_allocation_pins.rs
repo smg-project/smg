@@ -21,6 +21,7 @@ use std::{sync::Arc, time::Duration};
 use common::counting_alloc::{self, Counting};
 use engine_servicer::kv_events::{
     KvEventRelay, RankSource, RelayConfig, DEFAULT_HISTORY_BATCHES, DEFAULT_HISTORY_BYTES,
+    DEFAULT_SNAPSHOT_RATE, DEFAULT_SNAPSHOT_STREAMS,
 };
 use futures::StreamExt;
 use serde_json::json;
@@ -120,6 +121,8 @@ impl Bed {
             load_tick: Duration::from_millis(100),
             heartbeat_interval: Duration::from_secs(1),
             heartbeat_backoff: Duration::from_secs(5),
+            snapshot_streams: DEFAULT_SNAPSHOT_STREAMS,
+            snapshot_rate: DEFAULT_SNAPSHOT_RATE,
         });
         relay.start();
         let ring: Vec<Vec<u8>> = (0..512u64).map(payload).collect();

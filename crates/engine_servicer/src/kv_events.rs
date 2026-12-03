@@ -58,8 +58,13 @@
 //!   ending at that cut (chunk 0 begins with `AllBlocksCleared`, the stores
 //!   follow parents first), then live events from the next sequence: no
 //!   gap, no duplicate. The gateway applies the chunks as a `snapshot`
-//!   resync. A stale cursor below the window stays `OUT_OF_RANGE`: the
-//!   gateway clears, resubscribes from zero and receives the snapshot. Before
+//!   resync. A relay serves a few snapshot streams at once
+//!   (`SMG_KV_EVENT_SNAPSHOT_STREAMS`), builds each chunk on the blocking
+//!   pool and paces their bytes together
+//!   (`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC`), so a burst of snapshots cannot
+//!   hold the runtime it shares with the engine link. A stale cursor below
+//!   the window stays `OUT_OF_RANGE`: the gateway clears, resubscribes from
+//!   zero and receives the snapshot. Before
 //!   anything was relayed, zero is live only.
 //!
 //! The publisher's own sequence numbers are kept, per rank. A sequence the
@@ -156,7 +161,7 @@ use engine_zmq_client::codec::TrailingTolerant;
 use futures::stream;
 use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
-use tokio::sync::{broadcast, watch, Notify};
+use tokio::sync::{broadcast, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 use tracing::{debug, error, info, warn};
 use zeromq::{
@@ -200,8 +205,21 @@ pub(crate) const RELAY_START_ENV: &str = "SMG_KV_EVENT_RELAY_START";
 pub(crate) const HISTORY_BATCHES_ENV: &str = "SMG_KV_EVENT_HISTORY_BATCHES";
 /// The history's byte budget over the encoded batches.
 pub(crate) const HISTORY_BYTES_ENV: &str = "SMG_KV_EVENT_HISTORY_BYTES";
+/// How many state snapshot streams a relay serves at once (at least one);
+/// later ones wait for one of them to finish.
+pub(crate) const SNAPSHOT_STREAMS_ENV: &str = "SMG_KV_EVENT_SNAPSHOT_STREAMS";
+/// The encoded snapshot bytes per second a relay sends across all its
+/// snapshot streams; 0 leaves them unpaced.
+pub(crate) const SNAPSHOT_RATE_ENV: &str = "SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC";
 pub const DEFAULT_HISTORY_BATCHES: usize = 10_000;
 pub const DEFAULT_HISTORY_BYTES: usize = 256 << 20;
+/// Snapshot streams a relay serves at once by default.
+pub const DEFAULT_SNAPSHOT_STREAMS: usize = 4;
+/// Encoded snapshot bytes per second a relay sends by default, across its
+/// streams.
+pub const DEFAULT_SNAPSHOT_RATE: u64 = 64 << 20;
+/// The burst the snapshot pacer lets through ahead of its rate.
+const SNAPSHOT_BURST: Duration = Duration::from_millis(125);
 const DEFAULT_REPLAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the start replay is retried while the engine's replay socket
 /// does not answer yet.
@@ -292,6 +310,11 @@ pub struct RelayConfig {
     pub heartbeat_interval: Duration,
     /// The heartbeat interval after two heartbeats with an unchanged record.
     pub heartbeat_backoff: Duration,
+    /// State snapshot streams served at once (0 is taken as 1).
+    pub snapshot_streams: usize,
+    /// Encoded snapshot bytes per second across the streams; 0 leaves them
+    /// unpaced.
+    pub snapshot_rate: u64,
 }
 
 impl RelayConfig {
@@ -313,6 +336,12 @@ impl RelayConfig {
             load_tick: DEFAULT_LOAD_TICK,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
             heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+            snapshot_streams: env_usize(SNAPSHOT_STREAMS_ENV, DEFAULT_SNAPSHOT_STREAMS),
+            snapshot_rate: u64::try_from(env_usize(
+                SNAPSHOT_RATE_ENV,
+                usize::try_from(DEFAULT_SNAPSHOT_RATE).unwrap_or(usize::MAX),
+            ))
+            .unwrap_or(u64::MAX),
         }
     }
 
@@ -620,8 +649,19 @@ pub struct RelayCounts {
     pub primed_batches: u64,
     /// Publisher incarnations after the first.
     pub publisher_restarts: u64,
-    /// Subscribers that fell behind the live channel and were refilled.
+    /// Subscribers that fell behind the live channel: refilled from the
+    /// history, or lost (below).
     pub subscribers_lagged: u64,
+    /// Subscribers that fell behind past what the history holds, or across a
+    /// publisher restart; each ended with `DATA_LOSS`.
+    pub subscribers_lost: u64,
+    /// Snapshot streams that found every permit taken, and their summed wait
+    /// in milliseconds.
+    pub snapshot_permit_waits: u64,
+    pub snapshot_permit_wait_ms: u64,
+    /// Milliseconds snapshot chunks slept under the pacer, summed over the
+    /// streams.
+    pub snapshot_paced_ms: u64,
 }
 
 /// One rank's record: its window and where its publisher's count stands.
@@ -901,6 +941,12 @@ pub struct KvEventRelay {
     /// publisher tasks report the engine's progress; none until the
     /// servicer installs it.
     load_source: Arc<OnceLock<Arc<dyn LoadSource>>>,
+    /// One per snapshot stream served at once.
+    snapshot_permits: Arc<Semaphore>,
+    snapshot_pacer: Arc<SnapshotPacer>,
+    /// The threads snapshot chunks were built on.
+    #[cfg(test)]
+    chunk_threads: Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
 }
 
 impl Drop for KvEventRelay {
@@ -950,6 +996,13 @@ impl KvEventRelay {
             .iter()
             .map(|_| Arc::new(Notify::new()))
             .collect();
+        let snapshot_permits = Arc::new(Semaphore::new(
+            config.snapshot_streams.clamp(1, Semaphore::MAX_PERMITS),
+        ));
+        let snapshot_pacer = Arc::new(SnapshotPacer {
+            rate: config.snapshot_rate,
+            clock: parking_lot::Mutex::new(None),
+        });
         Arc::new(Self {
             shared: Arc::new(parking_lot::Mutex::new(Shared {
                 ranks,
@@ -967,6 +1020,10 @@ impl KvEventRelay {
             tasks: Mutex::new(Vec::new()),
             prime_requests,
             load_source: Arc::new(OnceLock::new()),
+            snapshot_permits,
+            snapshot_pacer,
+            #[cfg(test)]
+            chunk_threads: Arc::default(),
         })
     }
 
@@ -1110,8 +1167,10 @@ impl KvEventRelay {
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
+        let generation;
         let (rx, serve) = {
             let mut shared = lock(&self.shared);
+            generation = shared.generation;
             if let Some(error) = &shared.failed {
                 return Err(Status::internal(format!(
                     "SubscribeKvEvents: the relay for {label} is down: {error}"
@@ -1309,6 +1368,7 @@ impl KvEventRelay {
             replay: replay.into(),
             rx,
             sent,
+            generation,
             ranks: self
                 .config
                 .sources
@@ -1332,6 +1392,10 @@ impl KvEventRelay {
             next_tick: tokio::time::Instant::now() + self.config.load_tick,
             due: VecDeque::new(),
             sample: 0,
+            snapshot_permits: Arc::clone(&self.snapshot_permits),
+            snapshot_pacer: Arc::clone(&self.snapshot_pacer),
+            #[cfg(test)]
+            chunk_threads: Arc::clone(&self.chunk_threads),
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -1565,7 +1629,37 @@ enum SnapshotPhase {
         _build: Arc<SnapshotBuild>,
         chunks: Arc<SnapshotChunks>,
         next: u32,
+        /// The relay's permit to serve them, taken before the first.
+        permit: Option<OwnedSemaphorePermit>,
     },
+}
+
+/// `duration` in whole milliseconds, rounded up.
+fn ceil_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_micros().div_ceil(1_000)).unwrap_or(u64::MAX)
+}
+
+/// A relay's snapshot send clock, shared by its streams: `rate` bytes per
+/// second (0: unpaced), at most [`SNAPSHOT_BURST`] ahead of it.
+struct SnapshotPacer {
+    rate: u64,
+    clock: parking_lot::Mutex<Option<Instant>>,
+}
+
+impl SnapshotPacer {
+    /// How long `bytes` wait before they go out.
+    fn delay(&self, bytes: usize) -> Duration {
+        if self.rate == 0 {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let mut clock = self.clock.lock();
+        // An idle clock banks no credit: the send starts now.
+        let start = clock.map_or(now, |at| at.max(now));
+        let end = start + Duration::from_secs_f64(bytes as f64 / self.rate as f64);
+        *clock = Some(end);
+        end.saturating_duration_since(now + SNAPSHOT_BURST)
+    }
 }
 
 /// Seconds since the Unix epoch, the way the engines stamp their batches.
@@ -1588,6 +1682,9 @@ struct Subscriber {
     /// Per rank, the last sequence sent (or the cursor the subscriber came
     /// with): what a live batch is a duplicate of.
     sent: BTreeMap<Option<i32>, u64>,
+    /// The relay's restart count when the stream began: a refill across a
+    /// restart is no sequel.
+    generation: u64,
     /// The ranks of the relay's sources, in source order.
     ranks: Vec<i32>,
     shared: Arc<parking_lot::Mutex<Shared>>,
@@ -1614,6 +1711,10 @@ struct Subscriber {
     due: VecDeque<common::KvEventBatch>,
     /// Records sent on this stream.
     sample: u64,
+    snapshot_permits: Arc<Semaphore>,
+    snapshot_pacer: Arc<SnapshotPacer>,
+    #[cfg(test)]
+    chunk_threads: Arc<parking_lot::Mutex<Vec<std::thread::ThreadId>>>,
 }
 
 /// What the live wait ended with.
@@ -1755,15 +1856,72 @@ impl Subscriber {
                         _build: build,
                         chunks,
                         next: 0,
+                        permit: None,
                     };
                     continue;
                 }
-                SnapshotPhase::Serving { chunks, next, .. } => {
-                    if let Some(chunk) = chunks.chunk(*next) {
-                        *next += 1;
-                        return Some(Ok(self.stamped(chunk)));
+                SnapshotPhase::Serving {
+                    chunks,
+                    next,
+                    permit,
+                    ..
+                } => {
+                    let (chunks, index, count) = (Arc::clone(chunks), *next, chunks.chunk_count());
+                    if index >= count {
+                        self.snapshot = SnapshotPhase::None;
+                        continue;
                     }
-                    self.snapshot = SnapshotPhase::None;
+                    if permit.is_none() {
+                        let permits = Arc::clone(&self.snapshot_permits);
+                        *permit = match Arc::clone(&permits).try_acquire_owned() {
+                            Ok(taken) => Some(taken),
+                            Err(_) => {
+                                let waited = Instant::now();
+                                let taken = permits.acquire_owned().await.ok();
+                                let mut shared = lock(&self.shared);
+                                shared.counts.snapshot_permit_waits += 1;
+                                shared.counts.snapshot_permit_wait_ms += ceil_ms(waited.elapsed());
+                                taken
+                            }
+                        };
+                    }
+                    // Built and sized off the runtime's workers: a chunk is
+                    // up to a few MiB of protos.
+                    #[cfg(test)]
+                    let threads = Arc::clone(&self.chunk_threads);
+                    let built = tokio::task::spawn_blocking(move || {
+                        #[cfg(test)]
+                        threads.lock().push(std::thread::current().id());
+                        let chunk = chunks.chunk(index)?;
+                        let bytes = prost::Message::encoded_len(&chunk);
+                        Some((chunk, bytes))
+                    })
+                    .await;
+                    match built {
+                        Ok(Some((chunk, bytes))) => {
+                            *next += 1;
+                            let delay = self.snapshot_pacer.delay(bytes);
+                            if !delay.is_zero() {
+                                lock(&self.shared).counts.snapshot_paced_ms += ceil_ms(delay);
+                                tokio::time::sleep(delay).await;
+                            }
+                            if *next >= count {
+                                // The last chunk is built and paced: the next
+                                // stream may start.
+                                *permit = None;
+                            }
+                            return Some(Ok(self.stamped(chunk)));
+                        }
+                        Ok(None) => self.snapshot = SnapshotPhase::None,
+                        Err(error) => {
+                            self.done = true;
+                            return Some(Err(Status::internal(format!(
+                                "SubscribeKvEvents: a snapshot chunk of {} could not be built: \
+                                 {error}",
+                                self.endpoint
+                            ))));
+                        }
+                    }
                 }
                 SnapshotPhase::None => {}
             }
@@ -1831,6 +1989,18 @@ impl Subscriber {
                     let refill = {
                         let mut shared = lock(&self.shared);
                         shared.counts.subscribers_lagged += 1;
+                        if shared.generation != self.generation {
+                            // The restart fell out of the live channel: its
+                            // new incarnation's history is no sequel.
+                            shared.counts.subscribers_lost += 1;
+                            drop(shared);
+                            self.done = true;
+                            return Some(Err(Status::data_loss(format!(
+                                "SubscribeKvEvents: subscriber of {} fell {skipped} batches \
+                                 behind across a publisher restart; resubscribe from zero",
+                                self.endpoint
+                            ))));
+                        }
                         let mut batches = Vec::new();
                         let mut refilled = Ok(());
                         for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
@@ -1864,6 +2034,7 @@ impl Subscriber {
                         }
                         Err(_) => {
                             self.done = true;
+                            lock(&self.shared).counts.subscribers_lost += 1;
                             return Some(Err(Status::data_loss(format!(
                                 "SubscribeKvEvents: subscriber of {} fell {skipped} batches \
                                  behind and the history no longer reaches back; resubscribe \

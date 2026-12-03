@@ -149,6 +149,9 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   its step is copied as it stood at the cut. Subscribers from zero that come while a snapshot is
   built or served share it, and get each rank's window since its cut after its chunks; a restart
   since the cut, or a window that no longer reaches back to it, starts a snapshot of their own.
+  A relay serves a few snapshot streams at once and paces their bytes together, building each chunk
+  on the blocking pool, so a burst of gateways subscribing from zero cannot hold the runtime the
+  engine link shares; a stream past the cap waits for a served one's last chunk.
 - **Slow joiner.** A ZMQ subscriber sees nothing published before it joined, so the relay asks the
   engine's replay for everything from zero at start, after a detected publisher restart, and when
   a subscription from zero finds it holding nothing; what the replay no longer has is marked in the
@@ -216,6 +219,8 @@ Gateway: `--worker-stall-secs` (2), `--worker-wedge-secs` (3); `--worker-warmup-
 record within the interval, the poll being the fallback for servicers that do not push).
 
 Servicers: `SMG_KV_EVENT_HISTORY_BATCHES` (10,000), `SMG_KV_EVENT_HISTORY_BYTES` (256 MiB),
+`SMG_KV_EVENT_SNAPSHOT_STREAMS` (4 snapshot streams served at once),
+`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC` (64 MiB/s across them; 0 unpaced),
 `SMG_KV_EVENT_RELAY_START` (`lazy` to subscribe at the first gateway),
 `SMG_KV_EVENT_HASH_CHECK` (`sglang` or `vllm-sha256-cbor`).
 
