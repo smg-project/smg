@@ -1254,11 +1254,12 @@ fn a_hinted_request_pinned_to_sglang_keeps_the_router_pipeline() {
         applies_hints("grpc://127.0.0.1:9946"),
     ]);
     let resolve = |pins_sglang| {
+        let mut p = hinted_plan();
         resolve_mm_processing_for(
             &components,
             &fleet,
             MODEL,
-            &hinted_plan(),
+            &mut p,
             &placeholders,
             pins_sglang,
         )
@@ -1461,6 +1462,81 @@ fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops()
         false,
     )
     .expect("worker with mm_item_detail passes backstop");
+}
+
+/// A model with no gateway media spec (`PlaceholderTokens::worker_only()`) on
+/// an `inprocess` fleet that does not advertise `mm_item_detail` must keep
+/// forwarding detail-only image requests instead of refusing them under either
+/// `auto` or `worker` placement: `resolve_mm_processing_for` clears `detail` on
+/// the forwarded plan so `assemble_media_refs` omits `MediaRef.detail` and the
+/// selection backstop admits the `inprocess` worker cleanly. Sizing hints on a
+/// worker-only model still return `HintUnsupported` under `worker` placement.
+#[test]
+fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
+    let worker_only = PlaceholderTokens::worker_only();
+    let inprocess_fleet = registry_with(vec![
+        capable("grpc://127.0.0.1:9960"),
+        capable("grpc://127.0.0.1:9961"),
+    ]);
+
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let mut detail_plan = plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: None,
+        }]);
+        assert!(plan_has_detail(&detail_plan));
+        let resolved = resolve_mm_processing_for(
+            &components(mode),
+            &inprocess_fleet,
+            MODEL,
+            &mut detail_plan,
+            &worker_only,
+            false,
+        )
+        .expect("worker-only model keeps forwarding detail-only request");
+        assert_eq!(resolved, MmProcessing::Worker, "mode={mode:?}");
+        assert!(
+            !plan_has_detail(&detail_plan),
+            "detail is stripped from the forwarded plan when neither side can apply it"
+        );
+        let assembled = assemble_media_refs(&detail_plan).expect("assemble refs");
+        assert_eq!(assembled.items.len(), 1);
+        assert_eq!(
+            assembled.items[0].detail, None,
+            "wire omits detail so inprocess worker accepts it"
+        );
+        ensure_selection_supports_media_refs(
+            &WorkerSelection::Single {
+                worker: capable("grpc://127.0.0.1:9960").into(),
+            },
+            &detail_plan,
+            PipelinePin::Any,
+            false,
+        )
+        .expect("inprocess worker passes selection backstop after detail drop");
+    }
+
+    // Sizing hints on a worker-only model cannot be silently dropped and still
+    // fail with `HintUnsupported` under `worker` placement.
+    let mut sized_and_detailed = plan(vec![MediaContentPart::ImageUrl {
+        url: "https://a/sized.png".to_string().into(),
+        detail: Some(ImageDetail::High),
+        uuid: None,
+        max_long_side_pixel: Some(504),
+    }]);
+    assert_eq!(
+        resolve_mm_processing_for(
+            &components(MmProcessingMode::Worker),
+            &inprocess_fleet,
+            MODEL,
+            &mut sized_and_detailed,
+            &worker_only,
+            false,
+        ),
+        Err(MmRefsError::HintUnsupported)
+    );
 }
 
 /// A hinted image of a family the engine's processor does not expand is

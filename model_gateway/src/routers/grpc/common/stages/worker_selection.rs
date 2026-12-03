@@ -3174,19 +3174,30 @@ impl WorkerSelectionStage {
                         PipelinePin::Never => return Self::pipeline_takes_no_audio(model_id),
                         PipelinePin::Any => {}
                     }
-                } else if media.hints
-                    && !pinned.iter().any(|w| {
-                        media.exempts(w.as_ref()) || multimodal::worker_applies_hints(w.as_ref())
-                    })
-                {
-                    return multimodal::MmRefsError::HintsNotAppliedBySelection.into_response();
-                } else if media.detail
-                    && !pinned.iter().any(|w| {
-                        media.exempts(w.as_ref())
-                            || multimodal::worker_takes_item_detail(w.as_ref())
-                    })
-                {
-                    return multimodal::MmRefsError::DetailNotAppliedBySelection.into_response();
+                } else {
+                    let hinted: Vec<&Arc<dyn Worker>> = if media.hints {
+                        pinned
+                            .into_iter()
+                            .filter(|w| {
+                                media.exempts(w.as_ref())
+                                    || multimodal::worker_applies_hints(w.as_ref())
+                            })
+                            .collect()
+                    } else {
+                        pinned
+                    };
+                    if hinted.is_empty() {
+                        return multimodal::MmRefsError::HintsNotAppliedBySelection.into_response();
+                    }
+                    if media.detail
+                        && !hinted.iter().any(|w| {
+                            media.exempts(w.as_ref())
+                                || multimodal::worker_takes_item_detail(w.as_ref())
+                        })
+                    {
+                        return multimodal::MmRefsError::DetailNotAppliedBySelection
+                            .into_response();
+                    }
                 }
             }
         }
@@ -4285,46 +4296,28 @@ fn encode_item_hashes(
     multimodal::encode_routing_hashes(intermediate)
 }
 
-/// Canonical non-default `detail` spelling folded into [`media_ref_routing_hash`].
-///
-/// `"auto"`, `"default"`, and empty strings hash identically to an absent
-/// `detail` field so default-resolution items share encode-cache affinity.
-fn canonical_detail_for_hash(raw: Option<&str>) -> Option<String> {
-    let detail = raw?.trim();
-    if detail.is_empty()
-        || detail.eq_ignore_ascii_case("auto")
-        || detail.eq_ignore_ascii_case("default")
-    {
-        None
-    } else if detail.eq_ignore_ascii_case("low") {
-        Some("low".to_string())
-    } else if detail.eq_ignore_ascii_case("high") {
-        Some("high".to_string())
-    } else {
-        Some(detail.to_ascii_lowercase())
-    }
-}
-
 /// The encode routing key of one forwarded media reference: its modality,
 /// its URL and the per-item hints and non-default `detail` it carries. An
 /// encoder makes different output of one URL under different hints or detail
 /// tiers, so copies with distinct overrides never share a key; a reference
-/// without hints (or with `"auto"` / `"default"` detail) keys as before hints
-/// were part of it.
+/// without hints or detail keys identically to before hints were added.
+///
+/// `assemble_media_refs` already normalizes `MediaRef.detail` through
+/// `wire_detail` (emitting only `"low"`, `"high"`, or `None`), so hashing
+/// `item.detail.as_deref()` directly avoids per-item allocations.
 fn media_ref_routing_hash(item: &smg_grpc_client::vllm_proto::MediaRef) -> Vec<u8> {
     let mut hash = blake3::Hasher::new();
     hash.update(&item.modality.to_le_bytes());
     hash.update(item.url.as_bytes());
-    let hints = item.item_hints();
-    if let Some(cap) = hints.max_long_side_pixel {
+    if let Some(cap) = item.max_long_side_pixel {
         hash.update(b"\0max_long_side_pixel");
         hash.update(&cap.to_le_bytes());
     }
-    if let Some(fps) = hints.fps {
+    if let Some(fps) = item.fps {
         hash.update(b"\0fps");
         hash.update(&fps.to_bits().to_le_bytes());
     }
-    if let Some(detail) = canonical_detail_for_hash(hints.detail.as_deref()) {
+    if let Some(detail) = item.detail.as_deref().filter(|d| !d.is_empty()) {
         hash.update(b"\0detail");
         hash.update(detail.as_bytes());
     }
@@ -12542,6 +12535,37 @@ mod tests {
         assert!(!hinted.pushes);
         let hinted_again = snapshot.encode_columns(true, false, asked_once);
         assert!(std::ptr::eq(hinted, hinted_again));
+
+        // The two detail slots (`(false, true)` and `(true, true)`) each build
+        // and cache their own columns independently, dropping encoders that do
+        // not advertise `mm_item_detail` (none of this fleet does).
+        let detailed = snapshot.encode_columns(false, true, |worker| {
+            media_ref_encode_offer(worker, false, true)
+        });
+        assert!(!std::ptr::eq(columns, detailed));
+        assert!(!std::ptr::eq(hinted, detailed));
+        assert_eq!(detailed.facts.len(), 5);
+        assert!(detailed.facts.iter().all(|of| *of == Default::default()));
+        assert_eq!(detailed.prefill_classes[..], [0; 5]);
+        assert!(!detailed.pushes);
+        let detailed_again = snapshot.encode_columns(false, true, asked_once);
+        assert!(std::ptr::eq(detailed, detailed_again));
+
+        let hinted_and_detailed = snapshot.encode_columns(true, true, |worker| {
+            media_ref_encode_offer(worker, true, true)
+        });
+        assert!(!std::ptr::eq(columns, hinted_and_detailed));
+        assert!(!std::ptr::eq(hinted, hinted_and_detailed));
+        assert!(!std::ptr::eq(detailed, hinted_and_detailed));
+        assert_eq!(hinted_and_detailed.facts.len(), 5);
+        assert!(hinted_and_detailed
+            .facts
+            .iter()
+            .all(|of| *of == Default::default()));
+        assert_eq!(hinted_and_detailed.prefill_classes[..], [0; 5]);
+        assert!(!hinted_and_detailed.pushes);
+        let hinted_and_detailed_again = snapshot.encode_columns(true, true, asked_once);
+        assert!(std::ptr::eq(hinted_and_detailed, hinted_and_detailed_again));
     }
 
     /// The encoder each of `items` is placed on over `fleet`, by the classic
@@ -14290,6 +14314,94 @@ mod tests {
         );
     }
 
+    /// Detailed references select only workers that advertise `mm_item_detail`
+    /// on both first selection and retry (even when another candidate
+    /// advertises `mm_item_hints` alone); a pool with only `mm_item_hints`
+    /// workers refuses the detailed request with `DetailNotAppliedBySelection`.
+    #[tokio::test]
+    async fn detailed_references_select_only_workers_that_apply_detail() {
+        const APPLIES_HINTS_AND_DETAIL: &[(&str, &str)] = &[
+            ("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR),
+            ("mm_media_ref_schemes", "http,https,data"),
+            ("mm_item_hints", "true"),
+            ("mm_item_detail", "true"),
+        ];
+        const DETAILED_REFS: MediaDemands = MediaDemands {
+            detail: true,
+            ..REFS
+        };
+        let detailed_wire = WireConstraint {
+            requires_media_refs: true,
+            detail: true,
+            ..grpc_wire(RuntimeType::Vllm)
+        };
+
+        let model_id = "detailed-refs-model";
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        for (url, labels) in [
+            ("grpc://127.0.0.1:9355", APPLIES_HINTS),
+            ("grpc://127.0.0.1:9356", APPLIES_HINTS_AND_DETAIL),
+        ] {
+            worker_registry
+                .register(regular_worker(url, model_id, labels))
+                .unwrap();
+        }
+        let stage = regular_stage(Arc::clone(&worker_registry));
+        assert_eq!(
+            first_picks(&stage, model_id, DETAILED_REFS),
+            ["grpc://127.0.0.1:9356"]
+        );
+        assert_eq!(
+            first_picks(&stage, model_id, REFS),
+            ["grpc://127.0.0.1:9355", "grpc://127.0.0.1:9356"]
+        );
+
+        let mut ctx = dispatch_ctx(model_id, detailed_wire);
+        for _ in 0..6 {
+            stage
+                .reselect(&mut ctx, &retained_plan(&[1, 2, 3]))
+                .await
+                .expect("re-selection succeeds");
+            match ctx.workers.as_ref().unwrap() {
+                WorkerSelection::Single { worker } => {
+                    assert_eq!(worker.url(), "grpc://127.0.0.1:9356");
+                }
+                WorkerSelection::Disaggregated { .. } => panic!("expected single selection"),
+            }
+        }
+
+        let hints_only_model = "detailed-refs-model-without-detail";
+        worker_registry
+            .register(regular_worker(
+                "grpc://127.0.0.1:9357",
+                hints_only_model,
+                APPLIES_HINTS,
+            ))
+            .unwrap();
+        let response = stage.selection_failure(
+            hints_only_model,
+            &[WorkerType::Regular],
+            None,
+            DETAILED_REFS,
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "multimodal_hint_unsupported_in_worker_mode"
+        );
+        let retry_response = stage.selection_failure(
+            hints_only_model,
+            &[WorkerType::Regular],
+            Some(detailed_wire),
+            TEXT,
+        );
+        assert_eq!(
+            retry_response.status(),
+            StatusCode::BAD_REQUEST,
+            "retained wire detail flag refuses hints-only pool on retry"
+        );
+    }
+
     /// On a pair both sides take the references, so both are held to workers
     /// that apply the hints, on the first selection and on a retry; a pair
     /// pool with no such worker answers the hinted request's 400.
@@ -14455,9 +14567,9 @@ mod tests {
         assert_eq!(prefill.url(), "grpc://127.0.0.1:9371");
     }
 
-    /// An encoder's routing key covers a reference's hints and non-default
-    /// `detail`: distinct hints or detail tiers key apart, while `"auto"` and
-    /// `"default"` normalize to the plain key (identical to absent `detail`).
+    /// An encoder's routing key covers a reference's hints and canonical
+    /// `detail`: distinct hints or detail tiers key apart, while absent or
+    /// empty `detail` keeps the legacy key.
     #[test]
     fn a_hinted_reference_keys_its_encoder_apart_from_the_unhinted_copy() {
         let reference = |max_long_side_pixel, fps, detail: Option<&str>| {
@@ -14480,18 +14592,8 @@ mod tests {
         assert_eq!(plain, legacy.finalize().as_bytes().to_vec());
         assert_eq!(
             plain,
-            media_ref_routing_hash(&reference(None, None, Some("auto"))),
-            "auto detail hashes identically to absent detail"
-        );
-        assert_eq!(
-            plain,
-            media_ref_routing_hash(&reference(None, None, Some("DEFAULT"))),
-            "default detail hashes identically to absent detail"
-        );
-        assert_eq!(
-            media_ref_routing_hash(&reference(None, None, Some("low"))),
-            media_ref_routing_hash(&reference(None, None, Some("LOW"))),
-            "detail hashing is case-insensitive"
+            media_ref_routing_hash(&reference(None, None, Some(""))),
+            "empty detail hashes identically to absent detail"
         );
         let keys = [
             plain,

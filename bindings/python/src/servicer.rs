@@ -611,6 +611,12 @@ fn smg_worker_media_items(items: Vec<MediaRefItem>) -> Result<Vec<WorkerMediaIte
             };
             let detail = match item.hints.detail.as_deref() {
                 None => None,
+                Some(_) if modality != Modality::Image => {
+                    return Err(MediaError::Invalid(format!(
+                        "media_refs[{index}]: detail is supported for image references only, not {}",
+                        item.modality
+                    )));
+                }
                 Some(raw) => Some(parse_detail_word(raw).ok_or_else(|| {
                     MediaError::Invalid(format!(
                         "media_refs[{index}]: unsupported detail option {raw:?}"
@@ -2335,7 +2341,8 @@ mod media_processor_tests {
         };
         let items = smg_worker_media_items(vec![
             item("image", Some(504), None, Some("low")),
-            item("video", Some(1008), Some(2.0), Some("HIGH")),
+            item("video", Some(1008), Some(2.0), None),
+            item("image", None, None, Some("HIGH")),
             item("image", None, None, Some("default")),
             item("image", None, None, None),
         ])
@@ -2360,10 +2367,11 @@ mod media_processor_tests {
                     None,
                     Some(llm_multimodal::ImageDetail::Low),
                 ),
+                (Modality::Video, Some(1008), Some(2.0), None),
                 (
-                    Modality::Video,
-                    Some(1008),
-                    Some(2.0),
+                    Modality::Image,
+                    None,
+                    None,
                     Some(llm_multimodal::ImageDetail::High),
                 ),
                 (
@@ -2375,6 +2383,10 @@ mod media_processor_tests {
                 (Modality::Image, None, None, None),
             ]
         );
+        assert!(matches!(
+            smg_worker_media_items(vec![item("video", None, None, Some("high"))]),
+            Err(MediaError::Invalid(message)) if message.contains("image references only, not video")
+        ));
         assert!(matches!(
             smg_worker_media_items(vec![item("audio", None, None, None)]),
             Err(MediaError::Invalid(message)) if message.contains("unsupported modality audio")

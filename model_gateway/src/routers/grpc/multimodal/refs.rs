@@ -626,14 +626,22 @@ fn ensure_fleet_processes_media_refs(
 /// ([`ensure_fleet_processes_media_refs`]). `pins_sglang` is a request that
 /// can run on SGLang alone (`RequestType::pins_sglang`): its hints stay with
 /// the router, as no SGLang worker applies them.
+///
+/// When a request sets only `detail` (no sizing hints), the worker fleet does
+/// not advertise `mm_item_detail`, and the router cannot preprocess the plan
+/// either (for example, a worker-only model with no gateway media spec, or a
+/// request carrying audio), this keeps forwarding to the worker without
+/// `detail` (`plan.clear_detail()`) instead of refusing traffic that neither
+/// side can apply `detail` to.
 pub(crate) fn resolve_mm_processing_for(
     components: &MultimodalComponents,
     registry: &WorkerRegistry,
     model_id: &str,
-    plan: &MediaPlan,
+    plan: &mut MediaPlan,
     placeholders: &PlaceholderTokens,
     pins_sglang: bool,
 ) -> Result<MmProcessing, MmRefsError> {
+    let mut drop_detail = false;
     let (resolved, reason) = match components.processing {
         MmProcessingMode::Router => (MmProcessing::Router, "config"),
         MmProcessingMode::Worker => {
@@ -644,23 +652,33 @@ pub(crate) fn resolve_mm_processing_for(
             // workers all advertise the required capability (`mm_item_hints` /
             // `mm_item_detail`). Otherwise they stay on the router's own
             // pipeline (`hint_fallback`), so older or engine-processor workers
-            // never silently drop `detail` or serve media unsized. Requests
-            // pinned to SGLang also stay on the router, as direct SGLang
-            // references carry neither hints nor detail.
-            if hinted
-                && (pins_sglang
-                    || !fleet_applies_media_hints(
-                        registry,
-                        model_id,
-                        media_refs_pipeline_pin(plan, placeholders),
-                        hints.sizing,
-                        hints.detail,
-                    ))
-            {
-                if !router_serves(plan, placeholders) {
+            // never silently drop `detail` or serve media unsized. When the
+            // router cannot serve the plan either (`!router_serves`), sizing
+            // hints are refused, while a detail-only request keeps forwarding
+            // without `detail` (`detail_dropped`) so worker-only models stay
+            // servable on `inprocess`/`redis` fleets. Requests pinned to SGLang
+            // also stay on the router when the router can serve them.
+            let fleet_applies = !pins_sglang
+                && fleet_applies_media_hints(
+                    registry,
+                    model_id,
+                    media_refs_pipeline_pin(plan, placeholders),
+                    hints.sizing,
+                    hints.detail,
+                );
+            if hinted && !fleet_applies {
+                if router_serves(plan, placeholders) {
+                    (MmProcessing::Router, "hint_fallback")
+                } else if hints.sizing {
                     return Err(MmRefsError::HintUnsupported);
+                } else {
+                    let pipeline_fleet = plan_needs_gateway_pipeline(plan, placeholders)
+                        && fleet_runs_gateway_pipeline(registry, model_id);
+                    ensure_worker_expandable(plan, placeholders, pipeline_fleet)?;
+                    ensure_fleet_processes_media_refs(registry, model_id)?;
+                    drop_detail = true;
+                    (MmProcessing::Worker, "detail_dropped")
                 }
-                (MmProcessing::Router, "hint_fallback")
             } else {
                 // A family the engine's processor does not expand still
                 // forwards when every media-processing worker of the model
@@ -692,28 +710,40 @@ pub(crate) fn resolve_mm_processing_for(
                 // push handoff processes them itself; its prefill/decode
                 // workers consume the identity and need no media processor.
                 let epd = pool_has_encode_worker(workers.iter());
-                let push_encode = epd
-                    && workers
-                        .iter()
-                        .filter(|worker| *worker.worker_type() == WorkerType::Encode)
-                        .all(|worker| {
-                            (PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
-                                == Some(EncodeHandoff::PreparedInput)
-                                || (PdProtocol::encode_handoff(
-                                    worker.metadata().spec.runtime_type,
-                                ) == Some(EncodeHandoff::Push)
-                                    && worker_supports_ec_transfer(worker.as_ref())))
-                                && worker_accepts_media_refs(worker.as_ref())
-                                && (!needs_detail || worker_takes_item_detail(worker.as_ref()))
-                        });
-                let uniform = push_encode
-                    || (!workers.is_empty()
-                        && !epd
-                        && (!needs_detail || !pins_sglang)
-                        && workers.iter().all(|worker| {
-                            worker_accepts_media_refs(worker.as_ref())
-                                && (!needs_detail || worker_applies_detail(worker.as_ref()))
-                        }));
+                let is_uniform = |require_detail: bool| {
+                    let push_encode = epd
+                        && workers
+                            .iter()
+                            .filter(|worker| *worker.worker_type() == WorkerType::Encode)
+                            .all(|worker| {
+                                (PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
+                                    == Some(EncodeHandoff::PreparedInput)
+                                    || (PdProtocol::encode_handoff(
+                                        worker.metadata().spec.runtime_type,
+                                    ) == Some(EncodeHandoff::Push)
+                                        && worker_supports_ec_transfer(worker.as_ref())))
+                                    && worker_accepts_media_refs(worker.as_ref())
+                                    && (!require_detail
+                                        || worker_takes_item_detail(worker.as_ref()))
+                            });
+                    push_encode
+                        || (!workers.is_empty()
+                            && !epd
+                            && (!require_detail || !pins_sglang)
+                            && workers.iter().all(|worker| {
+                                worker_accepts_media_refs(worker.as_ref())
+                                    && (!require_detail || worker_applies_detail(worker.as_ref()))
+                            }))
+                };
+                let uniform_with_detail = is_uniform(needs_detail);
+                if !uniform_with_detail
+                    && needs_detail
+                    && !router_serves(plan, placeholders)
+                    && is_uniform(false)
+                {
+                    drop_detail = true;
+                }
+                let uniform = uniform_with_detail || drop_detail;
                 // The gateway's own pipeline on every worker expands any
                 // spec's anchor; a fleet mixing it with the engine's
                 // processors keeps the spec's opt-in.
@@ -723,13 +753,17 @@ pub(crate) fn resolve_mm_processing_for(
                         .iter()
                         .all(|worker| worker_runs_gateway_pipeline(worker.as_ref()));
                 if ensure_worker_expandable(plan, placeholders, pipeline_fleet).is_err() {
+                    drop_detail = false;
                     (MmProcessing::Router, "model_not_opted_in")
                 } else if workers.is_empty() {
+                    drop_detail = false;
                     (MmProcessing::Router, "auto_none")
                 } else if uniform {
                     (
                         MmProcessing::Worker,
-                        if pipeline_fleet {
+                        if drop_detail {
+                            "detail_dropped"
+                        } else if pipeline_fleet {
                             "auto_pipeline"
                         } else {
                             "auto_uniform"
@@ -745,6 +779,14 @@ pub(crate) fn resolve_mm_processing_for(
             }
         }
     };
+
+    if drop_detail {
+        tracing::debug!(
+            model = model_id,
+            "Dropping per-item image detail because neither the router nor the worker fleet can apply it"
+        );
+        plan.clear_detail();
+    }
 
     if resolved == MmProcessing::Worker {
         // The references a worker would be handed, read once at the door:
@@ -1036,7 +1078,15 @@ pub(crate) fn resolve_mm_processing(
     plan: &MediaPlan,
     placeholders: &PlaceholderTokens,
 ) -> Result<MmProcessing, MmRefsError> {
-    resolve_mm_processing_for(components, registry, model_id, plan, placeholders, false)
+    let mut plan = plan.clone();
+    resolve_mm_processing_for(
+        components,
+        registry,
+        model_id,
+        &mut plan,
+        placeholders,
+        false,
+    )
 }
 
 /// Whether `part` carries a sizing or sampling hint (`max_long_side_pixel`,

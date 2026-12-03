@@ -199,8 +199,8 @@ message MediaRef {
   // worker that does not refuses a reference that carries one.
   optional uint32 max_long_side_pixel = 3;
   optional double fps = 4;
-  // Per-item detail hint ("low", "high", "auto", or "default"; omitted when
-  // default/auto). Sent only to a worker whose
+  // Per-item image detail hint ("low", "high", "auto", or "default"; omitted
+  // when default/auto). Sent only to a worker whose
   // `GetServerInfoResponse.mm_item_detail` says it applies it; a current
   // worker that does not refuses a reference that carries it.
   optional string detail = 5;

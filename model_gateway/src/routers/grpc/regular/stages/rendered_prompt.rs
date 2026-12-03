@@ -96,7 +96,7 @@ pub(crate) async fn prepare_rendered_prompt(
     let mut multimodal_intermediate = None;
     let mut multimodal_refs = None;
     if let Some(MediaContext {
-        plan: media_plan,
+        plan: mut media_plan,
         placeholders,
         components: mm_components,
         tokenizer_id,
@@ -108,7 +108,7 @@ pub(crate) async fn prepare_rendered_prompt(
             &mm_components,
             &ctx.components.worker_registry,
             model_id,
-            &media_plan,
+            &mut media_plan,
             &placeholders,
             ctx.input.request_type.pins_sglang(),
         )
@@ -134,7 +134,6 @@ pub(crate) async fn prepare_rendered_prompt(
             // language-model-only decode worker can take the stripped side;
             // the spec answered in placeholder preparation, and worker
             // selection reads it off the plan.
-            let mut media_plan = media_plan;
             media_plan.set_language_model_reads_grids(placeholders.language_model_reads_grids());
             multimodal_refs = Some(media_plan);
         } else {
