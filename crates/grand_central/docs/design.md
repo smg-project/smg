@@ -4394,9 +4394,9 @@ and states no items. A frame of the encode phase that does not state `DecideRequ
 decode request that names no lease under a pair plan, are answered `Busy`. By the contract the
 gateway decides such a request locally
 (`crates/grand_central/contracts/grand_central.proto`) **[planned]**: the gateway's two pair
-routes ask for a pair's later decode and its gRPC encode stage for an encode request, and no
-gateway asks for an encode request that names its worker or carries no item, or for an encode
-request's later decode, yet.
+routes ask for a pair's later decode, and its gRPC encode stage for an encode request and for
+that request's later decode. No gateway asks for an encode request that names its worker or
+carries no item, yet.
 
 The crate's own client states the items. A handle asked over a link takes an encode request at the
 prefill phase, as the engine's entry takes it in process, with its items
@@ -5123,24 +5123,34 @@ A pair that must wait for a slot is the gateway's own, as on the HTTP pair route
 A gRPC pair's later decode is asked again too. Behind the prefill's answer the gRPC route makes
 the call's two halves around the same wait, as the HTTP pair router does. The call's frame
 states no runtime and no transport, as the pair's own ask states none. The route's rule holds
-each decode the answer names to the request it built. The call states the body's own id: a
-pair's stage of a gateway that runs an engine keeps that id for it. The gateway's own engine is
-stated the same id where it decides a gRPC pair's decode again, as on the HTTP pair router.
+each decode the answer names to the request it built. The call states the body's own id: the
+pair stage and the encode stage of a gateway that runs an engine keep that id for it. The
+gateway's own engine is stated the same id where it decides a gRPC pair's or an encode
+request's decode again, as on the HTTP pair router.
 
 The gRPC encode stage asks the controller for an encode request that carries an item: its pair
-and each item's encoder in one ask, once, with the same wait. The ask goes out ahead of the
+and each item's encoder in one ask, with the same wait. The ask goes out ahead of the
 stage's prefill admission, as a pair's does, and the admission's first selection places the
 answer. The route's own rules of a pair, the encoders' places and the gateway's vetoes cross in
 no frame: each is read where the answer is placed, and a pair the rules refuse is passed over.
 A refusal, by a shed or a queue, is the request's answer, and the stage's classic lines name no
 gap behind it. Where the gateway's own engine decided the request and placed nobody, the stage
 may ask that engine once more, as it does under no controller, and never the controller: a
-controller is asked once a request. A request that names a LoRA adapter, or asks for
-selected-token scores, is held to the one runtime that serves it and is not asked. Nor is one
-that names its worker, which the gateway's own engine holds to that worker. A retry selects its
-pair alone and is the gateway's own. No decode of such a request is asked of the controller
-again: the two pair routes alone make that call. An encode request with no item is not asked:
+controller is asked once for a request's first decision. A request that names a LoRA adapter,
+or asks for selected-token scores, is held to the one runtime that serves it and is not asked.
+Nor is one that names its worker, which the gateway's own engine holds to that worker. A retry
+selects its pair alone and is the gateway's own. An encode request with no item is not asked:
 it is its pair alone, and the gateway's own engine decides it.
+
+An encode request's later decode is asked again as a gRPC pair's is. Under a document that
+picks the decode after the prefill the request states its later decode, as its pair does, and
+the answer comes under the prefill's lease alone. Behind the prefill's answer the encode
+stage's dispatch makes the same call's two halves. The call names that lease, and states no
+item and the body's own id. The request goes to the decode the answer names, where the route's
+rule holds it, and the encoders the first answer named stand. A request whose decode is held
+to the workers that take images, or whose demand its encoders split, states no later decode
+and makes no call. A decode the gateway's own engine placed asks the controller nothing: the
+call's first half states nothing, and its second is that engine's own call.
 
 No other request is asked yet: the pair router's token count is decided by the gateway's own
 engine. So is a realtime session's set-up: the controller is not asked, holds no lease of it
@@ -5151,9 +5161,10 @@ there, and a first attempt that names an adapter or asks for token scoring. Such
 its hold as a number the gateway gives each worker of its own lists (`Demands::runtime`). A
 controller meets it only for a row whose registration stated the same number
 (`DemandFacts::runtime`), and a row its own discovery found states none: asked, the controller
-would refuse a request the gateway can place. So the gateway's own engine decides it. A pair's
-decode asked again is the one exception. Its call states no such number, so the controller
-refuses nothing for it, and the route's own rule holds the answer to the pair's runtime.
+would refuse a request the gateway can place. So the gateway's own engine decides it. A decode
+asked again, a pair's or an encode request's, is the one exception. Its call states no such
+number, so the controller refuses nothing for it, and the route's own rule holds the answer to
+the pair's runtime.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,
@@ -5548,7 +5559,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 | The controller: service, election, replication, document apply and roll back | **[partly]** | a session restores a gateway's single leases from the pages behind its hello, and no pair's lease; a session restores the single requests' pins those pages list too, but the reference link lists its single leases there and no pin yet, so a session's pin is still lost at a change of leader; a standby serves the snapshot's worker rows, spec status and cache index summary, and refuses its leader's health, loads, sessions, leases and gateways by name, since no entry of the log carries them (section 10.1) |
 | The controller on the one engine and the worker crate's structures | **[partly]** | a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists; a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2) |
 | The controller finding its own workers | **[partly]** | a found gRPC worker's channel is clear text, so the start's client identity and its private CAs reach found HTTP workers alone |
-| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, refuses one with a shadow outside the `single` phase as its start does, and asks the controller for a single request's worker on the regular HTTP router, for a pair's two on the HTTP pair router, for either on the gRPC routes, and for an encode request that carries an item and names no worker on the gRPC encode stage, for a first attempt held to no runtime or transport, and for a pair's later decode on both pair routes; an encode request with no item or one that names its worker, a realtime session's set-up, a gRPC retry and a gRPC first attempt held to one runtime and transport are decided by the gateway's own engine (section 11) |
+| A gateway under a controller | **[partly]** | behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, refuses one with a shadow outside the `single` phase as its start does, and asks the controller for a single request's worker on the regular HTTP router, for a pair's two on the HTTP pair router, for either on the gRPC routes, and for an encode request that carries an item and names no worker on the gRPC encode stage, for a first attempt held to no runtime or transport, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage; an encode request with no item or one that names its worker, a realtime session's set-up, a gRPC retry and a gRPC first attempt held to one runtime and transport are decided by the gateway's own engine (section 11) |
 | User stages in WebAssembly and over gRPC | **[partly]** | a document names a plugin of either kind that its host loaded in code (section 12); no stock program takes a list of plugins |
 
 **When it is ready.** Three tests, all of them: requests are decided over the real data (the
