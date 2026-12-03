@@ -4343,7 +4343,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | Call | For | On main |
 |---|---|---|
 | `Decide` (stream) | a gateway asks for one placement | served; the gateway's regular HTTP router asks it for a single request |
-| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A controller restores the single leases a gateway lists on the pages behind its hello, on protocol 3, and the session pins they list behind them: nothing of a pair. The reference link lists its single leases there, and no pin yet. A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask |
+| `Session` (stream) | a gateway reports dispatched, completed, released | served in part: hello, dispatched, completed, released and a gateway's veto. The policy document is pushed behind every welcome where the controller holds one, and at each generation that enters. The gateway's answer is kept. A controller restores the single leases a gateway lists on the pages behind its hello, on protocol 3, and the session pins they list behind them: nothing of a pair. The reference link lists its single leases there, and no pin yet. A gateway under a controller's address says its hello on it, puts each pushed document in force and reports the requests its controller placed, and the end of one its own engine decided behind an ask. It says the veto of its own circuit breaker there |
 | `WatchWorkers` (stream) | a gateway follows the worker list | served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places. A standby that is no longer synced ends its open watches as it refuses a new one |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | served where the controller keeps a folder; under a watched file an enforce and a rollback answer read-only, and a controller with standbys must use a file. An apply in audit mode is served under both: the spec it hands over runs as shadows beside the standing spec's bindings. Under a file it is written nowhere, and the file's next spec ends it. No dry run of an audit is served |
@@ -5133,7 +5133,7 @@ The gRPC encode stage asks the controller for an encode request that carries an 
 and each item's encoder in one ask, with the same wait. The ask goes out ahead of the
 stage's prefill admission, as a pair's does, and the admission's first selection places the
 answer. The route's own rules of a pair, the encoders' places and the gateway's vetoes cross in
-no frame: each is read where the answer is placed, and a pair the rules refuse is passed over.
+no frame of the ask: each is read where the answer is placed, and a pair the rules refuse is passed over.
 A refusal, by a shed or a queue, is the request's answer, and the stage's classic lines name no
 gap behind it. Where the gateway's own engine decided the request and placed nobody, the stage
 may ask that engine once more, as it does under no controller, and never the controller: a
@@ -5166,6 +5166,40 @@ would refuse a request the gateway can place. So the gateway's own engine decide
 asked again, a pair's or an encode request's, is the one exception. Its call states no such
 number, so the controller refuses nothing for it, and the route's own rule holds the answer to
 the pair's runtime.
+
+A target the gateway passes over for its own circuit breaker says the gateway's veto of that
+worker on `Session`. The veto is of the breaker's kind and stands for what is left of the
+breaker's open window. The controller then answers that gateway the worker no more until the
+window ends, and answers every other gateway as before. The veto ends by its length or with its
+session, and no lift is sent: a breaker that lets requests through sooner leaves it standing
+until then. The gateway says no veto of the liveness kind: under a controller it runs no liveness
+sweep.
+
+The veto is said only where another worker stands: one the controller can still answer this
+gateway. It is ready by its status, the gateway dials it, it states every wire the refused worker
+states, and it bears no veto of this gateway. Who dials a worker and the wires it states are read
+by the controller's own rule of a gateway's view.
+
+The list the target was found in is read. For a worker of several models, so are each model's
+workers of its role. A worker the veto would leave alone says nothing. The controller answers it
+on, and the gateway passes it over as before.
+
+The veto is counted and said under one session. The welcome of the session that stands names the
+gateway those workers are counted for, and the veto goes out on that session alone. A link dialed
+again meanwhile says nothing, since its next welcome can name another gateway. Such a veto ends
+with its session too. The next hello lists no veto of the breaker's kind, which lifts each at the
+controller for the gateway the next welcome names. Under another name the controller keeps the old
+name's until they end. A window still open says its veto again at its next target passed over.
+
+A controller sheds a request all of whose workers its gateway vetoed, and the gateway takes that
+shed for the request's answer. So no veto empties a list by itself. A list can still go empty
+under a veto that stands: its other workers leave, turn not ready, or go behind the controller's
+own breaker. The controller then sheds that gateway's requests of the list until the veto ends.
+
+A breaker that lets a request through sooner leaves the veto standing. Until its end the
+controller sheds a request that the refused worker alone can take, where the gateway's own engine
+would place it. For the gateway that is a request whose binding holds it to labels that worker
+alone carries. A host that states a demand on a frame meets it by the demand too.
 
 The controller pushes its document on `Session` behind every welcome where it
 holds one, and at each generation that enters. Each push takes the pass every document takes,

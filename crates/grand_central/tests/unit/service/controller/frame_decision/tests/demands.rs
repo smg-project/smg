@@ -4,7 +4,11 @@
 //! asked as a deciding thread asks it. A frame that names its worker has
 //! its cases beside the other named ones.
 
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use smg_worker::load::state::LoadSnapshot;
 
@@ -319,4 +323,60 @@ fn a_frame_that_stands_alone_and_states_a_demand_is_held_as_its_phases_role_is()
         answered(behind, completion),
         Err(Some(unmet("context-window")))
     );
+}
+
+/// A gateway's veto holds its worker back from a frame that worker alone
+/// can take, to the veto's own end. Two decodes serve the model, and one
+/// alone states the way a frame demands. With no veto the frame is
+/// answered that decode. While the gateway's veto stands on it, the frame
+/// is shed with no endpoint under `healthy`: the demand holds the frame to
+/// that decode, and the filter that reads the veto takes it. A frame that
+/// states no demand is answered the other decode. At the veto's end the
+/// frame is answered the decode again.
+///
+/// The veto ends by its length alone, and a controller reads no breaker of
+/// its gateway. So a gateway whose breaker lets a request through ahead of
+/// its veto's end is answered the shed until then, where its own engine
+/// would place the request on the worker.
+#[test]
+fn a_veto_sheds_the_frame_its_worker_alone_can_take_until_the_veto_ends() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("random", 1))
+        .expect("above the unbound start");
+    let stating = |name: &str, decoding| {
+        let stated = DemandFacts {
+            decoding,
+            ..DemandFacts::default()
+        };
+        stating_member(&store, &objects, name, Role::Decode, None, stated)
+    };
+    let (alone, beside) = (stating("d0", 3), stating("d1", 0));
+    let now = Instant::now();
+    let end = now + Duration::from_secs(60);
+    // The decodes that sixteen answers at `at` name, or the shed each was.
+    let answered = |decoding: u32, at: Instant| -> Named<WorkerId> {
+        named((1..=16).map(|n| {
+            let demands = proto::Demands {
+                decoding,
+                ..proto::Demands::default()
+            };
+            let frame = demanding(alone_at(n, proto::Phase::Decode), demands);
+            let answer = served_alone(&store, &objects, frame, (GATEWAY, at), None);
+            let Some(pick) = answer.pick() else {
+                return Err(shed_of(&answer));
+            };
+            Ok(pick.targets.iter().map(|target| target.id).collect())
+        }))
+    };
+    let only = |worker: WorkerId| -> Named<WorkerId> { Ok(BTreeSet::from([worker])) };
+    let shed: Named<WorkerId> = Err(Some((ShedReason::NoEndpoints, "healthy")));
+    assert_eq!(answered(3, now), only(alone), "with no veto");
+    store.gateway_veto(GATEWAY, alone, Some(end));
+    assert_eq!(answered(3, now), shed, "while the veto stands");
+    assert_eq!(answered(0, now), only(beside), "a frame of no demand");
+    let last = end - Duration::from_millis(1);
+    assert_eq!(answered(3, last), shed, "to the veto's last instant");
+    assert_eq!(answered(3, end), only(alone), "at the veto's end");
 }

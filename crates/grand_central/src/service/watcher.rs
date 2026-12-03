@@ -61,10 +61,7 @@ use crate::{
     service::{
         client::{self, Client, Link, Watch},
         proto::{self, worker_event::Event},
-        protocol::{
-            gateway_id,
-            told_rows::{self, Refused},
-        },
+        protocol::told_rows::{self, Refused},
     },
     store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
     worker_host::Objects,
@@ -262,10 +259,8 @@ impl<G: Generation> Watcher<G> {
     /// gets its object, and keeps it until the row is put again. The
     /// crate's keeper opens its watch behind a session's welcome.
     pub async fn open_on(&mut self, link: &Link) -> Result<WatchStream<'_, G>, client::Error> {
-        let welcome = link.welcome();
-        let subject = welcome.principal.as_ref().map(|by| by.subject.as_str());
-        if let Some(subject) = subject.filter(|subject| !subject.is_empty()) {
-            self.objects.follow_as(gateway_id(subject));
+        if let Some(own) = link.gateway() {
+            self.objects.follow_as(own);
         }
         self.open_with(|request| link.watch_workers(request)).await
     }

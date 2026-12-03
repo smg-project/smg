@@ -918,6 +918,39 @@ impl<G: Generation> Objects<G> {
         self.held.read().by_object.get(&place_of(object)).copied()
     }
 
+    /// The reach the row `row` states, as the row's entry holds it: the
+    /// wires its worker states, and who dials it. `None` for a row the
+    /// holder keeps no entry of. An entry that stands alone answers its
+    /// row's reach too: no list holds its worker. A host under a
+    /// controller reads by it what its controller takes of a worker for
+    /// that host.
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn reach_of(&self, row: WorkerId) -> Option<Reach> {
+        let held = self.held.read();
+        held.objects
+            .get(&row)
+            .map(|(_, laid)| Reach::of(&laid.remainder))
+    }
+
+    /// [`Self::row_standing`] with the reach that row states
+    /// ([`Self::reach_of`]): the two in one turn of the entry's read lock,
+    /// so they are of one lay.
+    #[cfg(feature = "in-process")]
+    #[cfg_attr(
+        not(any(test, feature = "follower")),
+        expect(dead_code, reason = "a host under a controller reads it")
+    )]
+    pub(crate) fn reach_standing(&self, object: &Arc<dyn Worker>) -> Option<(WorkerId, Reach)> {
+        let held = self.held.read();
+        let row = *held.by_object.get(&place_of(object))?;
+        let (_, laid) = held.objects.get(&row)?;
+        Some((row, Reach::of(&laid.remainder)))
+    }
+
     /// The registry's id of the object that stands for `row`. For a row
     /// its host does not dial it is the id the registry reserved for the
     /// row's URL: no object stands under it.
