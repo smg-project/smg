@@ -606,6 +606,9 @@ pub struct RelayCounts {
     pub publisher_restarts: u64,
     /// Subscribers that fell behind the live channel and were refilled.
     pub subscribers_lagged: u64,
+    /// Batches read live that repeat a sequence already relayed (a replay
+    /// got it first), dropped.
+    pub live_duplicates: u64,
 }
 
 /// One rank's record: its window and where its publisher's count stands.
@@ -752,19 +755,25 @@ impl RankRecord {
     /// its publisher (none when it did not decode): a sequence a replay
     /// already relayed past the last live batch is the live copy of it, a
     /// duplicate, unless the publisher stamped it after every replayed batch
-    /// (it restarted since). The counter's restart to 0 or 1 is one anyway.
+    /// (it restarted since). A count back at 0 or 1 is taken for the live
+    /// copy only when its stamp says so: one that did not decode stays a
+    /// restart.
     fn admit_live(&self, seq: u64, startup_clear: bool, ts: Option<f64>) -> Admission {
         let admission = self.admit(seq, startup_clear);
-        match (admission, self.replayed_ahead) {
-            (
-                Admission::Restart {
-                    reason: RestartReason::SequenceRegression | RestartReason::StartupClear,
-                    ..
-                },
-                Some(ahead),
-            ) if seq >= ahead.from && ts.is_none_or(|ts| ts <= ahead.newest_ts) => {
-                Admission::Duplicate
-            }
+        let Some(ahead) = self.replayed_ahead else {
+            return admission;
+        };
+        let replayed = seq >= ahead.from;
+        let stamped_within = |ts: f64| ts <= ahead.newest_ts;
+        match admission {
+            Admission::Restart {
+                reason: RestartReason::SequenceRegression | RestartReason::StartupClear,
+                ..
+            } if replayed && ts.is_none_or(stamped_within) => Admission::Duplicate,
+            Admission::Restart {
+                reason: RestartReason::CounterRestarted,
+                ..
+            } if replayed && ts.is_some_and(stamped_within) => Admission::Duplicate,
             _ => admission,
         }
     }
@@ -1708,6 +1717,7 @@ async fn run(
         live: &live,
         normalizer: Normalizer::from_env(),
         progress: &load_source,
+        prime_resume: None,
     };
     if index == 0 {
         if let Some(check) = relay.normalizer.hash_check() {
@@ -1787,7 +1797,8 @@ async fn run(
         }
         match admission {
             Admission::Accept => relay.relay_live(sequence, decoded),
-            Admission::Gap { .. } | Admission::Duplicate => {}
+            Admission::Duplicate => lock(&shared).counts.live_duplicates += 1,
+            Admission::Gap { .. } => {}
             Admission::Restart { reason, last } => {
                 let (generation, counts) = {
                     let mut shared = lock(&shared);
@@ -1859,6 +1870,9 @@ struct Relaying<'a> {
     /// Where a batch read live off the socket is reported as the engine's
     /// progress (the servicer's load source), once installed.
     progress: &'a OnceLock<Arc<dyn LoadSource>>,
+    /// Where a start replay cut short (a page after the first failed, or the
+    /// pages or the time ran out) goes on from, while no live batch came.
+    prime_resume: Option<u64>,
 }
 
 impl Relaying<'_> {
@@ -2031,29 +2045,42 @@ impl Relaying<'_> {
     /// Before any live batch of an incarnation: everything the engine's
     /// replay still holds, so a publisher that counted before the
     /// subscription reached it is known even if it never publishes again.
-    /// `true` once the replay answered (batches, or an empty buffer: the
-    /// engine is up and has nothing yet), `false` when it could not be
-    /// reached or did not finish, to be asked again.
+    /// `true` once the replay answered to its end (batches, or an empty
+    /// buffer: the engine is up and has nothing yet), `false` when it could
+    /// not be reached or did not finish, to be asked again: from the start,
+    /// or after what it already relayed.
     async fn prime_from_replay(&mut self) -> bool {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
         };
+        let cursor = lock(self.shared).ranks[self.index].cursor;
+        // A resume is void once a live batch or a restart moved the cursor.
+        let resume = self
+            .prime_resume
+            .take()
+            .filter(|&next| cursor == Some(next - 1));
+        if resume.is_none() && cursor.is_some() {
+            // A live batch got in first and settled the start.
+            return true;
+        }
         let mut replay = Replay::new(
             &endpoint,
-            0,
+            resume.unwrap_or(0),
             None,
             self.config.replay_timeout,
             self.config.replay_idle,
         );
-        let mut first = None;
+        let mut first = resume;
         let mut unknown_before = 0;
-        let (mut expected, mut taken, mut last) = (0u64, 0u64, 0u64);
+        let mut expected = resume.unwrap_or(0);
+        let (mut taken, mut last) = (0u64, expected.saturating_sub(1));
         loop {
             let page = match replay.next_page().await {
                 Ok(Some(page)) => page,
                 Ok(None) => break,
                 Err(error) => {
                     debug!(endpoint = %self.source.endpoint, %error, "KV event replay not answering yet");
+                    self.prime_resume = resume;
                     return false;
                 }
             };
@@ -2095,6 +2122,26 @@ impl Relaying<'_> {
                 expected = sequence + 1;
             }
         }
+        if !replay.complete() && first.is_some() {
+            // Cut short after some pages: go on from the next sequence at
+            // the next try, unless a live batch comes first (its gap is
+            // filled from the replay then).
+            self.prime_resume = Some(expected);
+            let mut shared = lock(self.shared);
+            if resume.is_none() {
+                shared.counts.unknown_before_start += unknown_before;
+            }
+            shared.counts.primed_batches += taken;
+            drop(shared);
+            info!(
+                endpoint = %self.source.endpoint,
+                rank = self.source.rank,
+                last,
+                batches = taken,
+                "KV event relay's start replay stopped short; going on from the next sequence"
+            );
+            return false;
+        }
         let Some(first) = first else {
             if lock(self.shared).ranks[self.index].cursor.is_some() {
                 return true;
@@ -2110,8 +2157,10 @@ impl Relaying<'_> {
         };
         let counts = {
             let mut shared = lock(self.shared);
-            shared.ranks[self.index].unknown_before = unknown_before;
-            shared.counts.unknown_before_start += unknown_before;
+            if resume.is_none() {
+                shared.ranks[self.index].unknown_before = unknown_before;
+                shared.counts.unknown_before_start += unknown_before;
+            }
             shared.counts.primed_batches += taken;
             shared.counts.clone()
         };

@@ -1403,6 +1403,25 @@ fn restart_rules_read_the_same_on_every_wire() {
         restart(RestartReason::CounterRestarted)
     );
     assert_eq!(record.admit_live(501, false, Some(11.0)), Admission::Accept);
+    // A replay from the publisher's first batch: the live copy of 0 or 1 is
+    // a duplicate by its stamp; a later stamp, or none, is the restart.
+    record.replayed_ahead = Some(ReplayedAhead {
+        from: 0,
+        newest_ts: 10.0,
+    });
+    assert_eq!(record.admit_live(0, true, Some(9.0)), Admission::Duplicate);
+    assert_eq!(
+        record.admit_live(1, false, Some(10.0)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(1, false, Some(11.0)),
+        restart(RestartReason::CounterRestarted)
+    );
+    assert_eq!(
+        record.admit_live(0, false, None),
+        restart(RestartReason::CounterRestarted)
+    );
 }
 
 /// SGLang's first batch after a start carries `AllBlocksCleared`; under a
@@ -2994,7 +3013,8 @@ async fn the_time_budget_bounds_a_page_that_never_goes_quiet() {
 
 /// The start replay pages on to the engine's newest batch while the live
 /// socket is not read: the live copies of what it relayed, queued on the
-/// socket meanwhile, are duplicates, not a publisher restart.
+/// socket meanwhile, are duplicates, not a publisher restart, the counter's
+/// first batches 0 and 1 included.
 #[tokio::test]
 async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
     let mut lab = start_lab_unanswered(100, true).await;
@@ -3006,7 +3026,7 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
         .await;
     let request = lab.replay_requested(2).await;
     // The engine publishes while page two is pending: the live copies queue.
-    for sequence in 2..=4 {
+    for sequence in 0..=4 {
         lab.publish(sequence, &batch2).await;
     }
     lab.send_replay(
@@ -3030,6 +3050,56 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
             counts.publisher_gaps,
         ),
         (6, 5, 0, 0),
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts.live_duplicates, 5,
+        "every queued live copy is read and dropped: {counts:?}"
+    );
+}
+
+/// A start replay whose page after the first fails is asked again from
+/// where it stopped, with no live batch to set off a gap fill: an engine
+/// that went quiet is still known to its newest batch.
+#[tokio::test]
+async fn a_start_replay_cut_short_goes_on_from_where_it_stopped() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(2).await;
+    // A reply the pager cannot read: page two fails.
+    let mut malformed = ZmqMessage::from(request[0].clone());
+    malformed.push_back(Vec::new().into());
+    lab.router
+        .as_mut()
+        .expect("a replay socket")
+        .send(malformed)
+        .await
+        .expect("reply");
+    wait_relayed(&lab.relay, 2).await;
+    // The next try asks from 2, not from 0, and the engine publishes nothing.
+    let request = lab.replay_requested(2).await;
+    lab.send_replay(
+        &request,
+        &[
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+            (4, batch2.clone()),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 5).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.gap_batches_lost,
+            counts.unknown_before_start,
+        ),
+        (5, 5, 0, 0),
         "{counts:?}"
     );
 }
