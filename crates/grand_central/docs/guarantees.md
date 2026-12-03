@@ -180,7 +180,8 @@ A gateway asks the stock controller for decisions on a stream. A pick carries a 
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight. A dispatch said in that time files it again.
 - A pair is filed again by its prefill's dispatch. One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 - Each side that waited then books its worker again, and the request is counted until its end.
-- A pair with a side in flight stays on file, and the side given up there takes no later dispatch. That is a decode a call issued, or a prefill whose decode was sent first: sent later, it runs uncounted.
+- A pair with a side in flight stays on file and is remembered too: a decode a call issued, or a prefill whose decode was sent first. A dispatch of the side given up, said in that time, takes that side up again on file.
+- Where the side in flight ends first, the lease leaves its file and is remembered as it left. A release or a completion that names the side given up says no send of it will come.
 - A pair with a side its gateway released as abandoned is not remembered.
 - Past 120 seconds, or behind 4,096 newer leases given up on the same file, a dispatch names no lease. The request then runs uncounted: no count of requests in flight reads it, and its end reaches no circuit breaker and no stage.
 - A release or a completion that names a remembered lease finds none, and the lease is remembered no more.

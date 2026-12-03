@@ -724,3 +724,126 @@ fn a_dispatched_frame_at_an_index_its_pick_does_not_hold_leaves_a_chosen_side_as
     let sent_to = Some((LeaseState::Dispatched { at: now }, d));
     assert_eq!((side_on_file(third.id), booked()), (sent_to, [2, 2]));
 }
+
+/// A decode that a call issued beside its held prefill, that the deadline
+/// gave up and that a late dispatch took up again on file, is told to its
+/// end in balance. The stages hear the side's release at the deadline, its
+/// issue again ahead of its dispatch, and one end: a completion's under
+/// one store, a release's under another. That release ends the chosen side
+/// the call replaced too, and no stage hears of that side: none heard it
+/// issued. Behind the decode's end the file books the prefill alone, and a
+/// stage that books by the words it heard holds nothing once the prefill
+/// ends.
+#[test]
+fn a_calls_decode_taken_up_again_is_told_to_its_end_in_balance() {
+    for by_release in [false, true] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&told);
+        let mut catalog = StageRegistry::builtin();
+        let stage = move || -> Box<dyn Picker> { Box::new(SideWords(Arc::clone(&kept))) };
+        catalog.picker("side-words", stage).expect("a free name");
+        store
+            .apply(pair_plan(
+                &catalog,
+                r#"["healthy"]"#,
+                ["random", "side-words"],
+            ))
+            .expect("above the unbound start");
+        let p = side_member(&store, &objects, "p0", Role::Prefill, None);
+        let d = side_member(&store, &objects, "d0", Role::Decode, None);
+        MemoryStore::set_term(&store, 1);
+        lifecycle::tells(&store, &objects);
+        let hand = Hand::new(GATEWAY);
+        let now = Instant::now();
+        // Every word the stage heard, and those since the last read.
+        let mut words = Vec::new();
+        let mut heard = || {
+            let since = mem::take(&mut *told.lock());
+            words.extend(since.iter().copied());
+            since
+        };
+        // What the leases on file book on the prefill and on the decode.
+        let booked = || {
+            let load = |name: &str| {
+                let url = format!("http://{name}:8000");
+                let object = objects.registry().get_by_url(&url).expect("its object");
+                object.load()
+            };
+            [load("p0"), load("d0")]
+        };
+        // A `Completed` frame of `side` of the lease `id`, served by `worker`.
+        let ended = |id: LeaseId, side: proto::Side, worker: WorkerId| proto::Completed {
+            lease_id: id.0,
+            side: side.into(),
+            served: worker.0,
+            status: 200,
+            class: proto::completed::Class::Ok.into(),
+            ttft_micros: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            duration_micros: 0,
+        };
+
+        let (_, pair) = held_pair_at(&store, &objects, (1, 0), now);
+        let call = at_call(2, pair.id, WireModes::NONE, None);
+        let (_, issued) = leased_call(&store, &objects, call, now);
+        issued.expect("a pick's issue");
+        let issues = [("issued", Side::Prefill, p), ("issued", Side::Decode, d)];
+        assert_eq!((heard(), booked()), (issues.to_vec(), [1, 1]));
+
+        // The deadline gives the decode up beside its prefill in flight.
+        let due = now + DISPATCH_TTL + Duration::from_secs(1);
+        MemoryStore::expire(&store, due);
+        let given_up = [("released", Side::Decode, d)];
+        assert_eq!((heard(), booked()), (given_up.to_vec(), [1, 0]));
+
+        // Its late dispatch takes the side up again on file: the stages
+        // hear its issue, then its dispatch.
+        let sent = proto::Dispatched {
+            lease_id: pair.id.0,
+            target_index: 0,
+            side: proto::Side::Decode.into(),
+            since_decision_micros: 0,
+        };
+        let late = due + Duration::from_secs(30);
+        lifecycle::dispatched(&store, &hand, &sent, late).expect("the frame reads");
+        let taken_up = [("issued", Side::Decode, d), ("dispatched", Side::Decode, d)];
+        assert_eq!((heard(), booked()), (taken_up.to_vec(), [1, 1]));
+
+        // The side's end by either word: the stages hear one end.
+        let end = if by_release {
+            let gone = proto::Released {
+                what: Some(proto::released::What::LeaseId(pair.id.0)),
+                reason: proto::released::Reason::ClientGone.into(),
+                side: proto::Side::Decode.into(),
+            };
+            lifecycle::released(&store, &hand, &gone).expect("the frame reads");
+            "released"
+        } else {
+            let done = ended(pair.id, proto::Side::Decode, d);
+            lifecycle::tests::completed(&store, &hand, &done).expect("the frame reads");
+            "completed"
+        };
+        let one_end = [(end, Side::Decode, d)];
+        assert_eq!((heard(), booked()), (one_end.to_vec(), [1, 0]), "{end}");
+
+        let done = ended(pair.id, proto::Side::Prefill, p);
+        lifecycle::tests::completed(&store, &hand, &done).expect("the frame reads");
+        let last = [("completed", Side::Prefill, p)];
+        assert_eq!((heard(), booked()), (last.to_vec(), [0, 0]), "{end}");
+
+        // A stage that books one more at an issue and one fewer at an end.
+        let holds = |side: Side| -> i32 {
+            let of_side = words.iter().filter(|word| word.1 == side);
+            let sides = of_side.map(|word| match word.0 {
+                "issued" => 1,
+                "dispatched" => 0,
+                _ => -1,
+            });
+            sides.sum()
+        };
+        assert_eq!([holds(Side::Prefill), holds(Side::Decode)], [0, 0], "{end}");
+    }
+}
