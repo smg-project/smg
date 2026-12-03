@@ -22,6 +22,7 @@ use tracing::{info, warn};
 use super::{
     capability::ensure_backend_supports_modalities,
     log_mm_timing_enabled,
+    process::on_pool_unrecorded,
     serialize::{
         model_specific_to_tensor_bytes, recycle_encoder_input, serialize_encoder_input_owned,
         serialize_model_specific, serialize_tokenspeed_encoder_input,
@@ -485,7 +486,7 @@ async fn spawn_tokenspeed_assembly(
     options: Vec<TokenSpeedAssemblyOptions>,
 ) -> Result<TokenSpeedMultimodalData> {
     let batches = intermediate.into_batches();
-    let pending = tokio::task::spawn_blocking(move || {
+    let pending = on_pool_unrecorded(move || {
         assemble_tokenspeed_batches_owned(batches, options).map(PendingTokenSpeedAssembly::new)
     })
     .await
@@ -495,8 +496,8 @@ async fn spawn_tokenspeed_assembly(
 
 /// Owns SHM-backed assembly output until the awaiting task accepts it.
 ///
-/// Dropping a `spawn_blocking` join handle does not cancel its task. If the
-/// request future is cancelled, Tokio drops the completed task output instead;
+/// Assembly a pool thread already took runs to its end when the request
+/// future is cancelled, and Tokio drops the completed task output instead;
 /// this guard unlinks any SHM files before that output is discarded.
 struct PendingTokenSpeedAssembly {
     data: Option<TokenSpeedMultimodalData>,

@@ -20,6 +20,7 @@ use llm_multimodal::{
     VisionPreProcessor,
 };
 use llm_tokenizer::TokenizerTrait;
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use tracing::{debug, info, warn};
 
@@ -981,16 +982,76 @@ async fn on_pool<T: Send + 'static>(
 /// whose request was dropped while it queued, or whose work panics, still
 /// records its wait: under a burst those are the long tail this stage is
 /// for.
+///
+/// A request dropped while its task still queues withdraws `work`: the
+/// closure and everything it owns are freed at the drop, and the task records
+/// its wait and runs nothing once a thread reaches it. Work a thread already
+/// took runs to its end.
 async fn on_pool_recording<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     record: impl FnOnce(f64) + Send + 'static,
 ) -> std::result::Result<T, tokio::task::JoinError> {
     let queued_at = Instant::now();
-    tokio::task::spawn_blocking(move || {
-        record(queued_at.elapsed().as_secs_f64());
-        work()
+    withdrawable(work, move || record(queued_at.elapsed().as_secs_f64())).await
+}
+
+/// `work` on the blocking pool with no stage recorded, withdrawn like any
+/// work of [`on_pool_recording`] when its request is dropped while it queues.
+pub(super) async fn on_pool_unrecorded<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    withdrawable(work, || {}).await
+}
+
+/// `work` on the blocking pool behind `first`, which a thread runs whether
+/// or not the request still waits; the drop of this future while the task
+/// still queues takes `work` back.
+async fn withdrawable<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    first: impl FnOnce() + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    let queued = Arc::new(Mutex::new(Some(work)));
+    let mut withdrawn_at_drop = Withdraw(Some(Arc::clone(&queued)));
+    let done = tokio::task::spawn_blocking(move || {
+        first();
+        // The lock is released before the work runs.
+        let work = queued.lock().take();
+        work.map(|work| work())
     })
-    .await
+    .await;
+    // The task has ended: nothing is left to take back, and no lock is taken.
+    withdrawn_at_drop.0 = None;
+    match done {
+        Ok(Some(value)) => Ok(value),
+        // Only the drop of this future empties the cell, and a dropped future
+        // reads no result, so no caller is answered here.
+        Ok(None) => cancelled().await,
+        Err(error) => Err(error),
+    }
+}
+
+/// The awaiting side's hold on work queued for the blocking pool: its drop
+/// takes the work out of the cell the task reads.
+struct Withdraw<W>(Option<Arc<Mutex<Option<W>>>>);
+
+impl<W> Drop for Withdraw<W> {
+    fn drop(&mut self) {
+        if let Some(queued) = self.0.take() {
+            // Taken under the lock, freed behind it.
+            let _work = queued.lock().take();
+        }
+    }
+}
+
+/// What a task cancelled before it ran gives.
+async fn cancelled<T: Send + 'static>() -> std::result::Result<T, tokio::task::JoinError> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the task is aborted and awaited on the spot: nothing outlives this call"
+    )]
+    let never_run = tokio::spawn(std::future::pending::<T>());
+    never_run.abort();
+    never_run.await
 }
 
 /// The whole batch preprocessed on the blocking pool: the CPU-intensive
