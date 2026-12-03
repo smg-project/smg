@@ -1700,6 +1700,10 @@ fn check_binding_rules(
 /// is a header that takes an id's bytes, as a rule's own headers do. The
 /// target's header takes none where it is a session's source too: a request
 /// names a worker by the number under it, and an id is no number.
+///
+/// A client that never sends its id back leaves one pin a request. A rule
+/// that never expires sweeps none of them, so its table would fill and
+/// then pin no new session: such a rule takes no issued id.
 fn check_issued_id(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -1709,6 +1713,14 @@ fn check_issued_id(
     if !cx.issues_session_ids {
         deferred.note(at.field("issue_session_id"), "issuing a session id");
         return Ok(());
+    }
+    let never_expires = |sessions: &SessionsSpec| sessions.ttl_s == u32::MAX;
+    if b.sessions.as_ref().is_some_and(never_expires) {
+        return Err(SpecError::BadSessions {
+            index: cx.index,
+            name: "issue_session_id",
+            reason: "left out while ttl_s is 4294967295: an issued id's pin would never leave",
+        });
     }
     let Some(block) = b.routing_key.as_ref() else {
         return Ok(());

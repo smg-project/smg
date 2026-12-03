@@ -281,6 +281,7 @@ The rule pins the id as it pins any key.
 A request that is lent no value holds none under the name.
 The id is no draw: one own id is one session id at every call.
 The validator takes the word in the build of a host that says it issues ids (`StageRegistry::issuing_session_ids`), and refuses it in any other.
+There it refuses the word beside a rule with no expiry (`ttl_s: 4294967295`): the pin of an id that never comes back would not leave the table.
 The engine walks the bindings of a document where `WALKED_ID_BINDINGS` of them or fewer name an id.
 Of any other it keeps a table of the ids its bindings name: a request's id finds its own bindings there.
 The engine then reads those bindings and the patterns' alone, in document order, up to the first that matches.
