@@ -186,6 +186,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   Under `pd-pair` or `epd` they state one decode profile, one encode profile, one `overload` block and one set of labels.
   The canaries of `pd-pair` bindings name one decode profile too: a canary that leaves its decode side out names its binding's own, and so does a binding that names no canary.
   One that differs is refused by that field's path, with the binding it differs from.
+  Such bindings can differ in the rest of `match`, in the prefill profile and in `sessions`.
 
 - A binding that matches on a tenant or a priority band (`match.tenant`, `match.priority`) under a host that states no such fact.
   The engine takes each field from a host whose stage catalog says it states that fact: `StageRegistry::stating_tenants` and `StageRegistry::stating_priorities`.
@@ -199,13 +200,16 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   An admission states pressure lines, rate limits or both.
   An SMG gateway and a host that links the library run one that is on.
   Under `mode: log-only` the engine judges and counts, and holds no request.
+  Under `log-only` a judged request books no part of a line ahead of its send.
   Under `enforce` it holds a request, where the host says it holds requests.
   The standalone service refuses one that is on by its path, and an SMG gateway refuses `enforce`: it holds no request yet.
   Every build refuses a `share` under 1 beside `log-only`, a line that reads a signal, the plan `epd` and a binding's labels beside one.
   It refuses one beside a `rule_placed: untold` sessions rule too.
   No build counts a limit yet, so every build refuses an admission that is on and states one.
+  A document lists an admission's limits under `limits`, and each is checked for its shape.
   The block v1 reserved on a binding is still read: `admission: { enabled: false }` names no admission, and `{ enabled: true }` stays refused.
   The policy spec has [the section's fields](docs/policy-spec.md#admissions).
+  [The admission step](docs/admission.md) and [the rate limit](docs/rate-limit.md) are the designs.
 
 - A request that names its profile (`override: allowed`) through an SMG gateway or the stock controller.
   Neither hands the engine a name yet, and each refuses a document that writes the word.

@@ -228,69 +228,47 @@ It still calls the policy spec "the policy document".
 ## Not built yet
 
 - An SMG gateway that asks a standalone service for an encode request that names its worker or carries no item.
-  Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription, a realtime set-up, a pair and a pair's later decode.
 
 - An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport.
-  Its gRPC routes ask for every other first attempt but the encode requests named above, and for a pair's or an encode request's later decode.
 
 - An SMG gateway under a standalone service that presents its client certificate to a followed worker.
-  HTTP/2 on a clear-text URL to a followed worker that discovery did not find by an `http://` address.
+
+- HTTP/2 on a clear-text URL to a followed worker that discovery did not find by an `http://` address.
 
 - An SMG gateway that presents a certificate of its own to a standalone service.
-  Under `--grand-central-ca-cert-path` it proves the service's certificate, and the service takes the gateway's name as told.
 
-- A match on a prompt size, a header, a tenant or a priority beside these things.
-  A spec with one is refused if it also has a `consistent-hash` scorer, a target source in a routing key, or a shadow profile with `prefix-affinity` or `warmup-slice`.
+- A match on a prompt size, a header, a tenant or a priority beside a `consistent-hash` scorer or a target source in a routing key.
 
-- A pair plan beside such a match, outside one case.
-  A `pd-pair` or an `epd` binding can state such a match where the engine runs in its host's own process.
-  The standalone service and `override: allowed` on such a binding stay refused.
+- Such a match beside a shadow profile with `prefix-affinity` or `warmup-slice`.
+
+- A pair plan beside such a match in the standalone service, and `override: allowed` on such a binding.
 
 - A decode profile or an encode profile chosen by the request.
-  `pd-pair` or `epd` bindings that can take one model's requests name one decode profile, one encode profile, one `overload` block and the same labels.
-  They differ in the rest of `match`, in the prefill profile and in `sessions`.
 
 - A canary's decode profile chosen by the request.
-  A `pd-pair` canary names a decode profile of its own only where each `pd-pair` binding that can take the model's requests names a canary with it.
 
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own.
-  An SMG gateway takes them.
-  Two that read the same rows are taken everywhere.
-  No side of a `pd-pair` or an `epd` binding can name one.
 
 - A routing key or a shadow on a `pd-pair` or an `epd` binding beside such a match.
-  Every host refuses each.
 
-- An admission that is on in the standalone service, which refuses it.
-  An SMG gateway runs one under `mode: log-only`, shows the counts and refuses `enforce`.
-  A host that links the library runs one under `log-only`, and under `enforce` where it holds requests.
-  [The admission step](docs/admission.md) is the design.
+- An admission that is on in the standalone service: [the admission step](docs/admission.md) is the design.
+
+- An admission's `mode: enforce` in an SMG gateway.
 
 - An admission's `share` under 1 beside `log-only`, a line that reads a signal, the `epd` plan and a binding's labels.
-  Each is refused.
-  So is an admission beside a `rule_placed: untold` sessions rule.
-  Under `log-only` a judged request books no part of a line ahead of its send.
 
-- An admission's rate limits.
-  A spec lists them under `limits`, and each is checked for its shape.
-  No build counts one yet, so an admission that is on and states a limit is refused.
-  [The rate limit](docs/rate-limit.md) is the design.
+- An admission beside a `rule_placed: untold` sessions rule.
+
+- An admission's rate limits: [the rate limit](docs/rate-limit.md) is the design.
 
 - `override: allowed` in an SMG gateway and in the standalone service.
-  Neither hands the engine a profile's name yet, and each refuses a spec that writes the word.
-  A host that links the library can run it.
 
 - A `canary` profile for the encode side of `epd`.
-  A canary under `epd` decides its pair, and each item's encoder runs the binding's own encode profile.
 
 - A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
-  Every host refuses it.
 
 - A plugin loaded with no host code.
-  A policy spec names a plugin that host code loaded.
 
 - A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other.
-  A binding holds one sessions rule, so the gateway refuses to start.
-  Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 
-The reference has the [whole list](REFERENCE.md#what-is-not-built-yet).
+The reference says each case whole, with what refuses it and where it runs: the [whole list](REFERENCE.md#what-is-not-built-yet).
