@@ -264,7 +264,8 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - Each such write lays the worker's object again, as any write in place does. The leader probes the worker at once, and drops its last load report and asks again. A spec that moves every found worker's word does so for each of them.
 - A found gRPC worker's row states a context window: the widest its model cards state, where each card states one above 0. A worker on another wire, or with a card that states none, states none of its own.
 - A frame that states an input window or an output window past a row's window is not answered that worker. A prefill worker is held to the input alone, and an encoder that takes a pair's media to neither.
-- The row keeps its window until a registration whose cards state another, which starts the worker's next life under a new id. A pass that registers the worker again with cards that state none of their own leaves the row's window as it stands.
+- The row keeps its window until a registration whose cards state another. A pass that registers the worker again with cards that state none of their own leaves the row's window as it stands.
+- A registration that moves the window writes the row in place. The worker keeps its id, and with it the work that runs on it, its health and each gateway's veto. The first decision behind the registration's answer reads the new window.
 
 ### What a pass does not register
 
@@ -474,7 +475,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 **The worker calls.**
 
-- An upsert that changes role, wire, models, demand facts or whether the worker takes images makes a new incarnation.
+- An upsert that changes role, wire or models makes a new incarnation. Any other change is made in place.
 - `RegisterWorker`'s `wait_ready` requires probes disabled.
 - A patch sets and removes labels and can replace overload thresholds.
 - A deregistration can mark draining, or remove. A drain needs a later remove.
@@ -606,7 +607,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 - A request states its hard demands in `Constraints::demands`, and a worker's registration states what it offers (`WorkerFacts::demand_facts`).
 - The door keeps the workers that meet them before any stage runs.
-- A registration that changes what a worker states starts another life of the worker, as a change of its wires does.
+- A registration that changes what a worker states is made in place. The worker keeps its id, and the first decision behind the registration's answer reads the new statement.
 - The stock controller's `Decide` request states a request's demands on every frame (`DecideRequest.demands`).
 - A registration states whether its worker takes images (`WorkerSpec.vision`), so a demand for vision crosses too.
 

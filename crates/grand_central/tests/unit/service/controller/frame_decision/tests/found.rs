@@ -6,7 +6,7 @@
 use std::{sync::Arc, time::Instant};
 
 use smg_worker::{
-    identity::builder::BasicWorkerBuilder,
+    identity::{basic::Worker, builder::BasicWorkerBuilder},
     model_card::ModelCard,
     worker::{ConnectionMode, HealthCheckConfig, WorkerType},
 };
@@ -25,31 +25,35 @@ use crate::{
     worker_host::{self, Members, Objects},
 };
 
+mod registered_again;
+
 /// The shed of a frame no worker's window holds.
 const WINDOW: Shed = Some((ShedReason::NoEndpoints, "context-window"));
 
 /// A store under the `random` preset, and the holder of its objects.
 fn bed() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
+    bed_under("random")
+}
+
+/// A store under the preset `policy`, and the holder of its objects.
+fn bed_under(policy: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     store
-        .apply(preset("random", 1))
+        .apply(preset(policy, 1))
         .expect("above the unbound start");
     (store, objects)
 }
 
-/// The ready row of a worker a provider found, and the context window
-/// its facts state: a worker object of `kind` at `name`, dialed over gRPC,
-/// that serves `model` by a card of `window` tokens. The row's facts are
-/// the provider's reading of that object.
-fn found(
-    store: &MemoryStore,
-    objects: &Objects<Members>,
-    (name, kind): (&str, WorkerType),
-    model: &str,
-    window: u32,
-) -> (WorkerId, u32) {
-    let object = <BasicWorkerBuilder>::new(format!("grpc://{name}:9000"))
+/// The address of the worker found at `name`.
+fn address(name: &str) -> String {
+    format!("grpc://{name}:9000")
+}
+
+/// A worker object of `kind` at `name`, dialed over gRPC with its checks
+/// off, that serves `model` by a card of `window` tokens.
+fn built((name, kind): (&str, WorkerType), model: &str, window: u32) -> Arc<dyn Worker> {
+    let object = <BasicWorkerBuilder>::new(address(name))
         .worker_type(kind)
         .connection_mode(ConnectionMode::Grpc)
         .model(ModelCard::new(model).with_context_length(window))
@@ -58,7 +62,22 @@ fn found(
             ..HealthCheckConfig::default()
         })
         .build();
-    let mut facts = worker_host::facts(&object, None);
+    Arc::new(object)
+}
+
+/// The ready row of a worker a provider found, and the context window
+/// its facts state: a worker object of `kind` at `name` ([`built`]) that
+/// serves `model` by a card of `window` tokens. The row's facts are the
+/// provider's reading of that object.
+fn found(
+    store: &MemoryStore,
+    objects: &Objects<Members>,
+    at: (&str, WorkerType),
+    model: &str,
+    window: u32,
+) -> (WorkerId, u32) {
+    let object = built(at, model, window);
+    let mut facts = worker_host::facts(object.as_ref(), None);
     facts.incarnation = 1;
     let stated = facts.demand_facts.window;
     (written_ready(store, objects, facts), stated)
