@@ -762,6 +762,14 @@ mod tests {
                 "Hello world",
                 vec![],
             ),
+            // The pair again after a dropped one, behind a run of separators.
+            (
+                format!("</mm:think>Hello {sep}</invoke>{sep}{sep}"),
+                "</invoke>",
+                "world".to_string(),
+                "Hello world",
+                vec![],
+            ),
             // A run of separators before the closer: the last one stands right before it.
             (
                 format!("</mm:think>Hello {sep}{sep}"),

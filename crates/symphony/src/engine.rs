@@ -164,8 +164,9 @@ struct Pending {
 /// run held. A trimmed stay holds the run after its last text that is not whitespace; a content
 /// stay holds the run before its first ([`Engine::lead`]); a wrapping stay (between a block's
 /// calls, after a call's object) holds the run after its last text ([`Engine::wrapping`]). In
-/// the table's own content a stay also holds the separator that closers are dropped behind, and
-/// such a closer right after it ([`Format::drops_closers_behind`]), until the next piece.
+/// the table's own content a stay also holds the separator that closers are dropped behind until
+/// the next piece, and such a closer right after it where something undecided stands before the
+/// separator ([`Format::drops_closers_behind`]).
 #[derive(Debug, Default)]
 struct Stay {
     begun: bool,
@@ -174,7 +175,8 @@ struct Stay {
 
 /// Bytes a stay holds, in the output's order: a trimmed stay's run after its last text that is not
 /// whitespace, a content stay's lead before its first, or a wrapping stay's run after its last;
-/// in content, the separator that closers are dropped behind and a closer right after it.
+/// in content, the separator that closers are dropped behind, and a closer right after it behind
+/// something undecided.
 #[derive(Debug)]
 enum Held {
     /// Whitespace: the state's text if more text follows in the stay, dropped if the stay ends.
@@ -1411,8 +1413,17 @@ impl Engine {
                 if self.behind_the_guard(index) {
                     // A closer the table drops behind its separator, right behind it: the
                     // template's markup and no text the model meant, dropped in its place with
-                    // the separator ([`Format::drops_closers_behind`]).
-                    self.stay.held.push(Held::Ignored(text));
+                    // the separator ([`Format::drops_closers_behind`]). With nothing undecided
+                    // before the separator both leave now, so the run holds one slot at most.
+                    if self.stay.held.len() == 1 {
+                        self.end_stay(out);
+                        out.push(Event::Dropped {
+                            text: self.tokens.text(text),
+                            why: DropReason::Wrapper,
+                        });
+                    } else {
+                        self.stay.held.push(Held::Ignored(text));
+                    }
                     return;
                 }
                 self.release_stay(out);
