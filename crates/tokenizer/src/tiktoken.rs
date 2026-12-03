@@ -1615,7 +1615,9 @@ fn encode_piece(
 }
 
 /// The ids of one piece with the special tokens recognized: on the direct
-/// encoder when the vocabulary has one, else through the file's.
+/// encoder when the vocabulary has one, else through the file's, by its
+/// fallible encode over the set the library's own wrapper builds, so a
+/// limit of its pattern engine answers an error as on [`encode_piece`].
 fn encode_with_special_tokens(
     bpe: &OwnEncoder,
     native: Option<&NativeEncoder>,
@@ -1627,7 +1629,11 @@ fn encode_with_special_tokens(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    Ok(bpe.get()?.encode_with_special_tokens(piece))
+    let bpe = bpe.get()?;
+    let (ids, _) = bpe
+        .encode(piece, &bpe.special_tokens())
+        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
+    Ok(ids)
 }
 
 impl Encoder for TiktokenTokenizer {
@@ -2155,6 +2161,23 @@ mod tests {
         let mut ids = Vec::new();
         let encoded = encode_piece(&bpe, None, &HashSet::new(), &piece, false, &mut ids);
         assert!(encoded.is_err());
+    }
+
+    /// The same limit met through `Encoder::encode`, the path a request
+    /// takes, answers the encode error too.
+    #[test]
+    fn a_limit_of_the_own_pattern_engine_answers_an_error_through_encode() {
+        let model: String = (0u8..=255)
+            .map(|b| format!("{} {b}\n", STANDARD.encode([b])))
+            .collect();
+        let dir = write_tiktoken_dir(
+            &model,
+            r#"{"pretokenize_regex": "\\d{1,3}(?=(?:\\d{3})*\\b)|[a-z]+|\\s"}"#,
+            None,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let text = "7".repeat(10_000) + "x";
+        assert!(tokenizer.encode(&text, false).is_err());
     }
 
     const MINIMAL_TIKTOKEN_MODEL: &str = "YQ== 0\nYg== 1\n";
