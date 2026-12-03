@@ -206,14 +206,22 @@ fn names_the_encoding_limit(message: &str) -> bool {
 /// Whether a status message is a worker's gRPC server refusing a request
 /// longer than the messages it receives (`grpc.max_receive_message_length`;
 /// the Python servicers cap theirs at 256 MiB), answered `RESOURCE_EXHAUSTED`
-/// before any handler runs: gRPC core's "Received message larger than max"
-/// (newer releases prefix it `SERVER: `), grpc-go's "received message larger
-/// than max". The size is the request's own, and every worker of the kind
-/// caps its messages alike: no replay changes it. The words are the
-/// libraries' own, which a bump of either re-checks here.
+/// before any handler runs, in gRPC core's words for its server side:
+/// "SERVER: Received message larger than max", as every grpcio the servicers
+/// take (1.81.1 and later) writes them. The size is the request's own, and
+/// the answer is final on the premise that every worker of the kind caps
+/// its messages alike, which a pool that mixes limits can break (a worker on
+/// the Rust servicer sets none; TokenSpeed's Python servicer reads its cap
+/// from `TOKENSPEED_GRPC_MAX_MESSAGE_BYTES`). Like the framing's refusal, it
+/// is answered as `media_too_large` whatever made the request that long:
+/// in practice its media, though a request without any could reach the cap
+/// through a constraint of hundreds of megabytes. Only the server side's
+/// words are read: gRPC core's client side says `CLIENT: ` for a response it
+/// could not take, which a worker relaying a call of its own would answer
+/// for its own hop, not for the request's size. The words are the library's
+/// own, which a bump re-checks here.
 fn names_a_receive_limit(message: &str) -> bool {
-    message.contains("Received message larger than max")
-        || message.contains("received message larger than max")
+    message.starts_with("SERVER: Received message larger than max")
 }
 
 /// Whether `status` is a refusal of the message's size: the encoder's, at

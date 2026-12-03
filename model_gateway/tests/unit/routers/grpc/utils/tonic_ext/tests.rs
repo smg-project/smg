@@ -433,13 +433,12 @@ fn a_media_fault_answers_for_the_media_and_is_no_breaker_sample() {
 
 /// A worker whose gRPC server caps the messages it receives (the Python
 /// servicers cap theirs at 256 MiB) refuses a longer request with
-/// `RESOURCE_EXHAUSTED` in its library's words: gRPC core's "Received
-/// message larger than max" (prefixed `SERVER: ` by newer releases),
-/// grpc-go's lower-case "received message larger than max". The size is
-/// the request's own, which no replay on any worker changes, so it reads as
-/// the framing's refusal does: a 400 under `media_too_large`, the worker's
-/// words, no breaker sample, never the 429 capacity pushback the retry layer
-/// replays.
+/// `RESOURCE_EXHAUSTED` in gRPC core's words for its server side, "SERVER:
+/// Received message larger than max". The size is the request's own, so it
+/// reads as the framing's refusal does: a 400 under `media_too_large`, the
+/// worker's words, no breaker sample, never the 429 capacity pushback the
+/// retry layer replays. The client side's words (a response too large for a
+/// hop of the worker's own) and words without the side are not this refusal.
 #[test]
 fn a_workers_refusal_of_a_message_above_its_receive_limit_is_the_requests_size() {
     use crate::routers::{
@@ -447,49 +446,48 @@ fn a_workers_refusal_of_a_message_above_its_receive_limit_is_the_requests_size()
         grpc::common::stages::request_execution::start_failure_response,
     };
 
+    let message = "SERVER: Received message larger than max (268435516 vs. 268435456)";
+    let refused = tonic::Status::resource_exhausted(message);
+    assert_eq!(refused.media_fault(), Some(WorkerMediaFault::Client));
+    assert_eq!(refused.http_status(), StatusCode::BAD_REQUEST);
+    assert_eq!(refused.media_code(), MediaErrorCode::TooLarge);
+    assert_eq!(refused.breaker_status(), None);
+    assert_eq!(refused.end_status(), None);
+    assert_eq!(refused.error_reason(), metrics_labels::REASON_MEDIA_FAULT);
+    // It names no fetch: the worker's own words reach the client.
+    assert_eq!(refused.media_message(WorkerMediaFault::Client), message);
+    let answer = start_failure_response(
+        &refused,
+        "test",
+        "Failed to start generation",
+        "start_generation_failed",
+    );
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error::extract_error_code_from_response(&answer),
+        "media_too_large"
+    );
+    assert!(!is_retryable_response(&answer));
+    // A response too large for a hop of the worker's own, a relayed
+    // diagnostic, and words that do not say whose side refused are not
+    // this refusal: they stay the 429 their code reads as.
     for message in [
-        "SERVER: Received message larger than max (268435516 vs. 268435456)",
+        "CLIENT: Received message larger than max (8388608 vs. 4194304)",
         "Received message larger than max (268435516 vs. 268435456)",
         "grpc: received message larger than max (268435516 vs. 268435456)",
+        "upstream call failed: SERVER: Received message larger than max (5 vs. 4)",
     ] {
-        let refused = tonic::Status::resource_exhausted(message);
+        let other = tonic::Status::resource_exhausted(message);
+        assert_eq!(other.media_fault(), None, "{message}");
         assert_eq!(
-            refused.media_fault(),
-            Some(WorkerMediaFault::Client),
+            other.http_status(),
+            StatusCode::TOO_MANY_REQUESTS,
             "{message}"
         );
-        assert_eq!(refused.http_status(), StatusCode::BAD_REQUEST, "{message}");
-        assert_eq!(refused.media_code(), MediaErrorCode::TooLarge, "{message}");
-        assert_eq!(refused.breaker_status(), None, "{message}");
-        assert_eq!(refused.end_status(), None, "{message}");
-        assert_eq!(
-            refused.error_reason(),
-            metrics_labels::REASON_MEDIA_FAULT,
-            "{message}"
-        );
-        // It names no fetch: the worker's own words reach the client.
-        assert_eq!(
-            refused.media_message(WorkerMediaFault::Client),
-            message,
-            "{message}"
-        );
-        let answer = start_failure_response(
-            &refused,
-            "test",
-            "Failed to start generation",
-            "start_generation_failed",
-        );
-        assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{message}");
-        assert_eq!(
-            error::extract_error_code_from_response(&answer),
-            "media_too_large",
-            "{message}"
-        );
-        assert!(!is_retryable_response(&answer), "{message}");
     }
     // The same words under another code are not this refusal, and the
     // worker's own capacity pushback stays the 429 it was.
-    let internal = tonic::Status::internal("Received message larger than max (1 vs. 0)");
+    let internal = tonic::Status::internal("SERVER: Received message larger than max (1 vs. 0)");
     assert_eq!(internal.media_fault(), None);
     assert_eq!(internal.http_status(), StatusCode::INTERNAL_SERVER_ERROR);
     let pushback = tonic::Status::resource_exhausted("the engine is at capacity");
