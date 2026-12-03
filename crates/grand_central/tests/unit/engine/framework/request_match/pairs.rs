@@ -5,7 +5,12 @@
 //! pair bindings to.
 
 use super::*;
-use crate::{document::spec::PRESETS, engine::framework::PairPools};
+use crate::{
+    document::spec::PRESETS,
+    engine::{decision::Target, framework::PairPools, DecodeVerdict},
+    stages::Lifecycle,
+    tracking::lease::{Lease, Side},
+};
 
 /// Long prompts of the `chat-` models pair under the prefill profile
 /// `first`, and their other requests under `second`. Both name the decode
@@ -84,10 +89,10 @@ fn a_pairs_first_decision_runs_under_the_binding_its_request_takes() {
     }
 }
 
-/// A decode decided after its prefill asks no fact of its request. The
-/// model's pair bindings name one decode profile, so the call runs it
-/// whatever size the call states: one that names the other binding too.
-/// The call's trace names that decode profile.
+/// A decode decided after its prefill runs under the binding its call's
+/// request takes. The model's pair bindings name one decode profile, so
+/// the call runs it whatever size the call states: one that names the
+/// other binding too. The call's trace names that decode profile.
 #[test]
 fn a_decode_decided_again_runs_the_one_decode_profile_whatever_its_call_states() {
     let engine = engine_of(PAIRS_BY_SIZE);
@@ -231,9 +236,10 @@ const PAIR: &str = r#""plan":"pd-pair","profiles":{"prefill":"second","decode":"
 /// of a pair ahead of a request's facts: one plan, one decode profile and
 /// one overload block. A field that differs is refused by its path on the
 /// later binding, with the place of the earlier one. Their `match` and
-/// their prefill profile differ freely.
+/// their prefill profile differ freely, and so does their sessions rule
+/// under a host that keys a request by its own binding.
 #[test]
-fn a_models_pair_bindings_differ_in_their_match_and_their_prefill_profile_alone() {
+fn a_models_pair_bindings_differ_in_match_prefill_profile_and_sessions_rule_alone() {
     let stock = StageRegistry::builtin();
     let rest = r#"{"match":{"model":"m"},"plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}}"#;
     let alike = format!("{{{SIZED},{PAIR}}},{rest}");
@@ -545,19 +551,20 @@ fn what_is_not_built_beside_a_pairs_plan_is_refused_by_its_path() {
     }
 }
 
-/// A sessions rule on a pair's binding stays refused beside a match on the
-/// request, by its path, under a host that keys a request by the request's
-/// own binding too: a decode decided again asks the first binding its
-/// model's requests can take, whose rule may be another. A host that says
-/// the sum of the placing calls says that word, and is refused alike. Such
-/// a host takes the rule on a binding of one profile beside the pair, and a
-/// pair's binding states it under no match, as before. The stock catalog
-/// refuses the rule beside a match in the words of every plan. A host that
-/// keys by the binding and finds a pair's binding by its model alone, as a
-/// controller, refuses the pair's plan ahead of the rule.
+/// A sessions rule on a pair's binding stands beside a match on the
+/// request under a host that keys a request by the request's own binding:
+/// on the pair's binding that asks, and on one that asks nothing. A decode
+/// decided after its prefill runs under the binding its request takes, as
+/// a first decision does, so each call reads that binding's rule. A host
+/// that says the sum of the placing calls says that word, and takes the
+/// rule alike. The stock catalog refuses the rule beside a match in the
+/// words of every plan, by its path. A binding of one profile beside the
+/// pair states the rule under such a host, and a pair's binding states it
+/// under no match, as before. A host that keys by the binding and finds a
+/// pair's binding by its model alone, as a controller, refuses the pair's
+/// plan ahead of the rule.
 #[test]
-fn a_pairs_sessions_rule_beside_a_match_is_refused_by_its_path() {
-    const RULED: &str = "a sessions rule on a binding of the pd-pair plan in a document that matches by a fact of the request";
+fn a_pairs_sessions_rule_beside_a_match_stands_under_a_host_that_keys_by_binding() {
     const EVERY_PLAN: &str = "a sessions rule in a document that matches by a fact of the request";
     const THE_PLAN: &str =
         "a plan of several sides in a document that matches by a fact of the request";
@@ -565,6 +572,11 @@ fn a_pairs_sessions_rule_beside_a_match_is_refused_by_its_path() {
     let lacks = |refused: SpecError| match refused {
         SpecError::NotInBuild { path, what } => (path, what),
         other => panic!("refused as {other:?}"),
+    };
+    let headed = |bindings: &str| {
+        let mut document = document(bindings);
+        document.view.headers = vec!["x-tier".to_owned()];
+        document
     };
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
@@ -580,28 +592,21 @@ fn a_pairs_sessions_rule_beside_a_match_is_refused_by_its_path() {
             "bindings[1].sessions",
         ),
     ] {
-        assert_eq!(
-            lacks(refusal(&bindings, &by_binding)),
-            (path.to_owned(), RULED),
-            "{bindings}"
-        );
+        let validated = headed(&bindings).validate_in(&by_binding, &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         assert_eq!(
             lacks(refusal(&bindings, &stock)),
             (path.to_owned(), EVERY_PLAN),
             "{bindings}"
         );
-    }
-    // A host that asks by the placing calls alone says that word in their
-    // sum: the pair's rule is refused there in the same words.
-    #[cfg(feature = "in-process")]
-    {
-        let placing = StageRegistry::builtin().asking_by_placing_calls();
-        let bindings = format!("{{{SIZED},{PAIR},{SESSIONS}}},{rest}");
-        assert_eq!(
-            lacks(refusal(&bindings, &placing)),
-            ("bindings[0].sessions".to_owned(), RULED),
-            "{bindings}"
-        );
+        // A host that asks by the placing calls alone says that word in
+        // their sum.
+        #[cfg(feature = "in-process")]
+        {
+            let placing = StageRegistry::builtin().asking_by_placing_calls();
+            let validated = headed(&bindings).validate_in(&placing, &[]);
+            assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
+        }
     }
     // A host that keys by the binding and finds a pair's binding by its
     // model alone, as a controller: the pair's plan is refused ahead of the
@@ -615,11 +620,6 @@ fn a_pairs_sessions_rule_beside_a_match_is_refused_by_its_path() {
         ("bindings[0].plan".to_owned(), THE_PLAN),
         "{bindings}"
     );
-    let headed = |bindings: &str| {
-        let mut document = document(bindings);
-        document.view.headers = vec!["x-tier".to_owned()];
-        document
-    };
     // A binding of one profile beside the pair states the rule under such
     // a host.
     let single = format!(
@@ -632,6 +632,144 @@ fn a_pairs_sessions_rule_beside_a_match_is_refused_by_its_path() {
     for catalog in [&stock, &by_binding] {
         let validated = headed(&plain).validate_in(catalog, &[]);
         assert!(validated.is_ok(), "{:?}", validated.err());
+    }
+}
+
+/// Under a model's pair bindings that state no sessions rule, a decode
+/// decided after its prefill answers alike whichever of them its request
+/// takes. The bindings name one decode profile and one word for a pool
+/// the overload veto empties, and the call reads nothing else of its
+/// binding. So two calls that differ in their size alone, one under each
+/// binding, give one decision to the letter: the pick, its targets and
+/// its trace.
+///
+/// A call whose request none of the model's pair bindings takes runs under
+/// the first of them: the pair's prefill has run. Where the one pair
+/// binding takes the long prompts alone, a short request is declined at
+/// its first decision, and a decode call that states a short prompt is
+/// answered as one that states a long prompt is.
+#[test]
+fn a_decode_decided_again_answers_alike_under_each_of_a_models_pair_bindings() {
+    let (prefills, decodes) = (side(3), side(3));
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let again = |engine: &Engine, tokens: u32| {
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let facts = RequestFacts {
+            seed: 11,
+            ..sized("chat-1", tokens)
+        };
+        let held = prefills[1].id;
+        let mut scratch = Scratch::new();
+        let called = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
+        assert!(called.pick().is_some(), "{tokens} token ids");
+        format!("{called:?}")
+    };
+    let engine = engine_of(PAIRS_BY_SIZE);
+    assert_eq!(again(&engine, 4096), again(&engine, 9));
+    let long_alone = engine_of(
+        r#"{"match":{"model":"chat-*","prompt_tokens":{"min":4096}},
+            "plan":"pd-pair","profiles":{"prefill":"first","decode":"third"}}"#,
+    );
+    assert!(paired(&long_alone, &sized("chat-1", 9)).pick().is_none());
+    assert_eq!(again(&long_alone, 4096), again(&long_alone, 9));
+}
+
+/// A decode decided after its prefill runs under the sessions rule of the
+/// binding its request takes. Here the long prompts' binding states no
+/// rule, and the other one states one. A short request's pair claims its
+/// decode for the key, and the decode's dispatch pins it. Its later decode
+/// call names that decode as the key's pin, wherever the loads point by
+/// then. A long request of the same key runs under no rule at both calls:
+/// its later call follows the loads and states no pin.
+#[test]
+fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding() {
+    let text = r#"{"apiVersion":"smg.policy/v1","profiles":{
+        "loaded":{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
+        "bindings":[
+        {"match":{"model":"m","prompt_tokens":{"min":4096}},"plan":"pd-pair",
+         "profiles":{"prefill":"loaded","decode":"loaded"}},
+        {"match":{"model":"m"},"plan":"pd-pair",
+         "profiles":{"prefill":"loaded","decode":"loaded"},
+         "sessions":{"sticky_header":"x-tier"}}]}"#;
+    let mut document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    document.view.headers = vec!["x-tier".to_owned()];
+    let by_binding = StageRegistry::builtin().keying_by_binding();
+    let engine = document.validate_in(&by_binding, &[]);
+    let engine = engine.expect("the document validates");
+    let loaded = |loads: [u32; 3], first: u64| -> Vec<Candidate> {
+        let mut rows = side(3);
+        for (row, load) in rows.iter_mut().zip(loads) {
+            (row.id, row.in_flight) = (WorkerId(first + u64::from(row.position)), load);
+        }
+        rows
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let pinned = (1, DecodeVerdict::PINNED);
+    let by_loads = (2, DecodeVerdict::NONE);
+    for (tokens, later) in [(9, pinned), (4096, by_loads)] {
+        let mut scratch = Scratch::new();
+        let facts = RequestFacts {
+            session_key: Identity::hashed(7),
+            ..sized("m", tokens)
+        };
+        // The least loaded prefill is the first, the least loaded decode
+        // the second.
+        let (prefills, decodes) = (loaded([0, 5, 5], 100), loaded([5, 0, 5], 200));
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let decided = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+        let pick = decided.pick().expect("a pair");
+        let target = *pick.targets.first().expect("a target");
+        let pair = target.pair.expect("a decode");
+        let places = (target.position, pair.decode_position);
+        assert_eq!(places, (0, 1), "{tokens} token ids");
+        // Each side is dispatched under its own session, as a host
+        // commits it.
+        let sessions = [Phase::Prefill, Phase::Decode];
+        let [prefill_session, decode_session] =
+            sessions.map(|phase| RequestFacts { phase, ..facts }.session());
+        let lease = Lease {
+            session: prefill_session,
+            session_verdict: pick.session_verdict,
+            ..Lease::default()
+        };
+        let went = Target {
+            pair: None,
+            ..target
+        };
+        engine.on_dispatched(&lease, &went, Side::Prefill, 0);
+        let lease = Lease {
+            session: decode_session,
+            session_verdict: pair.decode_verdict.on(pair.decode_id),
+            ..Lease::default()
+        };
+        let went = Target {
+            position: pair.decode_position,
+            id: pair.decode_id,
+            dp_rank: pair.decode_dp_rank,
+            pair: None,
+        };
+        engine.on_dispatched(&lease, &went, Side::Decode, 0);
+        // The loads point at the third decode by the later call.
+        let decodes = loaded([5, 9, 0], 200);
+        let pools = PairPools {
+            prefills: &prefills,
+            decodes: &decodes,
+            ..PairPools::default()
+        };
+        let held = prefills[0].id;
+        let again = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
+        let pair = again.pick().and_then(|pick| pick.targets.first()?.pair);
+        let pair = pair.expect("a decode");
+        let read = (pair.decode_position, pair.decode_verdict);
+        assert_eq!(read, later, "{tokens} token ids");
     }
 }
 

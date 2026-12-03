@@ -81,6 +81,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "in-process")]
+use crate::engine::view::Session;
 use crate::{
     engine::{
         decision::{Decision, Target},
@@ -706,6 +708,17 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[must_use]
     pub(crate) fn target(&self) -> &Target {
         &self.target
+    }
+
+    /// The pair's session under the decode phase, as the decision the
+    /// handle holds states it ([`HeldDecode::session`]): the first
+    /// decision's, and a decode call's own once one took a decode. A
+    /// placement reads it on both sides of its decode call: where the two
+    /// differ, the call read another key than the pair's first decision.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub(crate) fn decode_session(&self) -> Session {
+        self.decided.decode_session
     }
 
     /// Takes the target at `index` of the pick, best first: the one the

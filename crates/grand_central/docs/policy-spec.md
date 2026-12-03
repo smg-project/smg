@@ -560,10 +560,10 @@ bindings:
 
 Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `long`. Every other `chat-` pair picks its prefill by `short`. Both pick their decode by `decode`.
 
-- A pair's first decision is made under the first binding that takes its request.
+- Each of a pair's decisions is made under the first binding that takes its request: the first one, and a decode picked after its prefill.
 - The bindings that can take one model's requests state the same plan. Under `pd-pair` they also name the same `profiles.decode`, state the same `overload` block and list the same `match.labels`.
-- So such bindings differ in what `match` asks of a request and in `profiles.prefill` alone. No fact of a request chooses its decode profile or its labels yet.
-- A decode picked after its prefill reads no fact of its request. It runs that one decode profile, whatever size its call states.
+- So such bindings differ in what `match` asks of a request, in `profiles.prefill` and in `sessions` alone. No fact of a request chooses its decode profile or its labels yet.
+- A decode picked after its prefill runs that one decode profile, whatever size its call states. Where no binding takes the request its call states, the first binding that names the model decides it.
 
 In this build such a spec is refused where it holds one of these:
 
@@ -573,7 +573,6 @@ In this build such a spec is refused where it holds one of these:
 | A `pd-pair` binding that states `match.tenant` or `match.priority`. | `bindings[N].match.tenant` or `bindings[N].match.priority` |
 | A `pd-pair` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill` or `bindings[N].profiles.decode` |
 | A `pd-pair` binding that says `override: allowed`. | `bindings[N].override` |
-| A `pd-pair` binding with `sessions`, in any host. | `bindings[N].sessions` |
 | A `pd-pair` binding with a `canary`, in any host. | `bindings[N].canary` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such `pd-pair` bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
@@ -705,6 +704,7 @@ A binding with no block says the defaults.
 - At the cap the rule tries a fresh placement. A pin moves only to another worker below the cap.
 - The cap reads the key's counts. A host that decides over its own rows feeds them.
 - In a gateway's own process the cap reads no count for a key from a header that `view.headers` does not list. Such a key meets no cap there.
+- A pair's decode picked after its prefill is read without the request itself, where its host counts it there under the key the pick reads. A pick that reads another key reads that key's count whole, and the host's count moves to that key.
 - The standalone controller holds them from its leases, on each worker's object.
 
 **Recovery.** A key keeps two pins at most. `recovery` says where a worker newly pinned for the key goes.
@@ -754,7 +754,7 @@ A binding with no block says the defaults.
 - A request whose binding states no rule carries no key and moves no pin.
 - A host that derives keys itself asks `AppliedSpec::key_sources_of` with the request's facts. `AppliedSpec::key_sources_for` answers none for a model whose first binding matches on such a fact.
 - Over any other catalog the validator refuses the rule by its path, `bindings[N].sessions`. A host that keys by the model would pin no request of a model whose first binding matches on such a fact.
-- A binding under `pd-pair` cannot state the rule there, in any host. A decode picked after its prefill reads the first binding its model's requests can take, and that binding's rule may be another.
+- A binding under `pd-pair` states the rule there too, under such a host. Each of the pair's decisions reads the rule of the binding its request takes: the first one, and a decode picked after its prefill.
 - The SMG gateway says the word. Its catalog says the sum of the placing calls (`StageRegistry::asking_by_placing_calls`). The standalone controller says it too, by its clients' word: a decision takes the key a client's frame states. [The service page](service.md) says what a client owes for it.
 
 ### The request's key
@@ -1000,7 +1000,7 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 
 **Beside a match on the request.** A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on any of its bindings of one profile:
 
-- A `pd-pair` binding of such a spec names no canary yet. The validator refuses it at `canary`: a pair's later decode would ask the canary of another binding.
+- A `pd-pair` binding of such a spec names no canary yet. The validator refuses it at `canary`: a later decode whose request no binding takes would ask the canary of another binding.
 - The first binding whose match holds takes the request. Then that binding's canary takes the request or leaves it. A canary decides for its own binding alone.
 - Such a spec holds no `routing_key` yet. Under a `sessions` rule there, a canary by `percent` draws a keyed request by its key, read off the binding that takes the request. So a session stays on one side.
 - A request that carries no key is drawn by its decision's seed.

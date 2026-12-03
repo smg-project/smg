@@ -1760,6 +1760,10 @@ impl Engine {
     /// Decides the decode side for a held prefill. The model's pair binding
     /// runs its decode profile over that prefill's partners in `pools`.
     /// Each picked target names the held prefill and one of those decodes.
+    /// Where a request's facts choose among the model's pair bindings, the
+    /// binding is the one `facts` take, as at the pair's first decision:
+    /// the call reads that binding's sessions rule. Where none of them
+    /// takes `facts`, the first of them decides.
     /// A missing prefill is shed under `prefill-gone`, whatever the call's
     /// constraints state: it is looked for before they are read. A shed
     /// made once the decode profile resolves names that profile. `pool`
@@ -1885,13 +1889,15 @@ impl Engine {
         let Some((decodes, mut decode_facts)) = pools.side(PairSide::Decode, facts) else {
             return shed(ShedReason::PolicyDeclined, AFFINITY_COLUMN, bare);
         };
-        // The call asks no fact of its request. What it reads of its
-        // binding, a model's pair bindings state alike, and the first of
-        // them answers: the decode profile, the word for a pool the
-        // overload veto empties and the sessions rule. The byte of a placed
-        // side differs between them by a prefill's picker alone, and the
-        // decode side is placed by its own picker's mark behind that byte.
-        let Some(entry) = self.pair_first_taker(facts.model) else {
+        // The binding the call's request takes, as the pair's first
+        // decision found it: the call reads that binding's sessions rule
+        // and its byte of a placed side. The decode profile and the word
+        // for a pool the overload veto empties a model's pair bindings
+        // state alike. A request none of them takes, as a call may state
+        // one behind a new spec, runs under the first of them: its prefill
+        // has run.
+        let entry = self.pair_entry_of(facts);
+        let Some(entry) = entry.or_else(|| self.pair_first_taker(facts.model)) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);
         };
         let binding = &entry.binding;

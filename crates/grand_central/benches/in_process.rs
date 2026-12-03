@@ -843,8 +843,8 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     // The same pair with its decode decided again behind the prefill's
-    // dispatch: that call asks no fact of its request, and runs the decode
-    // profile of the first binding the model's requests can take.
+    // dispatch: that call finds the binding its request takes too, and runs
+    // the one decode profile the model's pair bindings name.
     Cell {
         name: "pair_round_robin_later_by_size",
         document: || pair_by_size("round_robin"),

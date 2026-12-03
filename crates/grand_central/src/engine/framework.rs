@@ -8789,25 +8789,18 @@ impl Engine {
     }
 
     /// [`Self::rows_stand_under`] for a pair's decision of `facts`, by the
-    /// binding that decision runs under. A first decision's is its
-    /// request's own ([`Self::pair_entry_of`]). So where a request's facts
-    /// choose among a model's pair bindings, a pair under a binding whose
-    /// profiles read no count rests beside one whose profiles read it. A
-    /// decode decided again (`again`) asks no fact of its request, and its
-    /// binding is the first of them ([`Self::pair_first_taker`]). Where one
-    /// binding takes the model's every request, each is the binding
-    /// [`Self::rows_stand_under`] asks.
+    /// binding that decision runs under: its request's own
+    /// ([`Self::pair_entry_of`]), at a pair's first decision and at a
+    /// decode decided after its prefill. So where a request's facts choose
+    /// among a model's pair bindings, a pair under a binding whose profiles
+    /// read no count rests beside one whose profiles read it. Where one
+    /// binding takes the model's every request, it is the binding
+    /// [`Self::rows_stand_under`] asks. Where a document's pair bindings
+    /// differ in their word, a request none of them takes does not rest.
     #[cfg(feature = "in-process")]
     #[inline]
-    pub(crate) fn pair_rows_stand(&self, facts: &RequestFacts<'_>, again: bool) -> bool {
-        let entry = || {
-            if again {
-                self.pair_first_taker(facts.model)
-            } else {
-                self.pair_entry_of(facts)
-            }
-        };
-        self.rows_stand_by(entry, || false)
+    pub(crate) fn pair_rows_stand(&self, facts: &RequestFacts<'_>) -> bool {
+        self.rows_stand_by(|| self.pair_entry_of(facts), || false)
     }
 
     /// [`Self::rows_stand_under`] by the lookup of the decision's pair
@@ -9357,9 +9350,10 @@ impl Engine {
 
     /// [`Self::pair_entry`] by a request: the binding its prefill lookup
     /// resolves to by the request's own facts ([`Self::entry_of`]), where
-    /// that binding's plan pairs. A pair's first decision runs under it.
-    /// Under a document that states no request field it is
-    /// [`Self::pair_entry`] of the request's model.
+    /// that binding's plan pairs. Each of a pair's decisions runs under it:
+    /// the first one, and a decode decided after its prefill. Under a
+    /// document that states no request field it is [`Self::pair_entry`] of
+    /// the request's model.
     #[inline(always)]
     fn pair_entry_of(&self, facts: &RequestFacts<'_>) -> Option<&Entry> {
         self.entry_of(facts, Phase::Prefill).and_then(paired)
@@ -9369,9 +9363,11 @@ impl Engine {
     /// states: the first binding its prefill lookup can take
     /// ([`Self::first_taker`]), where that binding's plan pairs. It answers
     /// for what a model's pair bindings state alike: the plan, the decode
-    /// profile and the word for a pool the overload veto empties. A decode
-    /// decided after its prefill runs under it, and so does every question
-    /// of a pair's decode side asked ahead of a request.
+    /// profile and the word for a pool the overload veto empties. Every
+    /// question of a pair's decode side asked ahead of a request runs under
+    /// it. A decode decided after its prefill finds its request's own
+    /// binding first ([`Self::pair_entry_of`]), and runs under this one
+    /// where none of the model's pair bindings takes that request.
     fn pair_first_taker(&self, model: &str) -> Option<&Entry> {
         self.first_taker(model, Phase::Prefill).and_then(paired)
     }

@@ -307,13 +307,16 @@ differs is refused by the differing field's path, with the binding it differs fr
 
 So the first of those bindings answers what is asked of a pair's model alone: whether a phase is a
 side of a pair, the decode profile's label, and the labels a pair's sides are held to. A decode
-decided after its prefill asks no fact of its request, and runs under that binding too. A served
-controller finds a pair's binding by its model alone, and refuses the plan beside such a field.
+decided after its prefill finds the binding its request takes, as the pair's first decision does.
+Where none of them takes that request, the first decides: the prefill has run. A served controller
+finds a pair's binding by its model alone, and refuses the plan beside such a field.
 
-Every host refuses six things beside such a field. Three are the `epd` plan, a tenant or a band in
-a pair binding's match, and a side that reads who holds a prompt. Three stand on a pair's binding:
-`override: allowed`; a sessions rule, since a decode decided after its prefill would read the first
-binding's rule; and a `canary`, since that decode would ask the first binding's canary.
+Every host refuses five things beside such a field. Three are the `epd` plan, a tenant or a band in
+a pair binding's match, and a side that reads who holds a prompt. Two stand on a pair's binding:
+`override: allowed`; and a `canary`, since a later decode whose request no binding takes would ask
+the first binding's canary. A sessions rule stands on a pair's binding under a host that keys a
+request by its own binding: each of the pair's decisions reads the rule of the binding its request
+takes.
 
 ### 3.2 Two documents
 
@@ -3678,6 +3681,11 @@ impl Placement<'_> {
     pub fn decode_chosen(&self) -> bool;
     // a pair's decode decided again behind its prefill's answer, the request stated again
     pub fn decode_again(&mut self, request: &PlaceRequest<'_>) -> Result<(), Unplaced>;
+    // the same call, answering the key it read where the first call read another or none
+    pub fn decode_again_keyed<'k>(
+        &mut self,
+        request: &PlaceRequest<'k>,
+    ) -> Result<Option<&'k str>, Unplaced>;
     // dropped with a side not ended: the engine hears a release before the side went out,
     // and an end of class cancelled after it
 }
@@ -3713,7 +3721,7 @@ makes one itself.
    without the request: one request less in flight, and one less of its key where a capped
    sessions rule reads that count.
 3. The engine makes the request anew from what the caller stated, as it makes a first call's,
-   and decides under the binding of the model stated there. Every fact of the decode's decision
+   and decides under the binding that request takes. Every fact of the decode's decision
    is that request's: the pair's two lists as they stand then, the request's size, its routing
    value and the workers it tried among them. The engine decides the decode on the records of
    that instant, behind the prefill that was sent. Of the prefills it writes that one's record
@@ -3721,6 +3729,13 @@ makes one itself.
    it writes every prefill's.
 4. The placement takes the first decode the engine names that can be sent to. Its routing key
    and its two profile labels stay as the first call wrote them.
+5. A call that reads another key than the first call read takes the request off no count of
+   that key: the caller counted it under the first. `decode_again_keyed` answers the key, and
+   the caller counts the decode under it from then on, where it stands and where it moved.
+   An answer a host keeps (`Placed::decode_again`) moves its load guard there by itself.
+   That answer holds the guard across the call and says the key the guard counts under: the
+   engine's, or the route's own where the first call named none. The call reads its first
+   decode without the request under that very key, and under no other.
 
 The order is part of the contract. The caller asks the decode again, or says the send of the
 first decision's decode, before it says the prefill's end: a decode still chosen at that end
@@ -5367,7 +5382,7 @@ bursts. It is bounded by the tree's size bound and the time between two eviction
 |---|---|---|
 | The policy document: profiles, bindings by model and phase, plans, a binding's shed word and its refusal of an overload number, routing key, sessions | **[built]** | |
 | A binding's overload switch (`overload.enabled`) under worker objects | **[built]** | |
-| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where no binding of the document states a routing key or shadow, no profile reads a hash ring, and the profiles that read who holds a prompt for one model's requests are named the same rows; built under the `pd-pair` plan too, by the prompt's size or a header in a host's own process, where the bindings one model's requests can take state one plan, one decode profile, one overload block and one set of labels and no side of a pair reads who holds a prompt; not built: the `epd` plan beside such a field, a pair's plan beside one through a served controller, a tenant, a band, a sessions rule, a `canary` or `override: allowed` on a pair's binding there, and a decode profile chosen by the request; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; a sessions rule stands beside such a field on a binding of one profile, over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`), where the key is read off the binding that takes the request; the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller says it by its clients' word: a decision takes the key a client's frame states, and a client that reads a key's sources by the model states none for a model whose first binding asks such a fact, so no request of that model is pinned; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway says the tenant, and the band where its priority scheduler is on |
+| Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`) | **[partly]** | built where no binding of the document states a routing key or shadow, no profile reads a hash ring, and the profiles that read who holds a prompt for one model's requests are named the same rows; built under the `pd-pair` plan too, by the prompt's size or a header in a host's own process, where the bindings one model's requests can take state one plan, one decode profile, one overload block and one set of labels and no side of a pair reads who holds a prompt; not built: the `epd` plan beside such a field, a pair's plan beside one through a served controller, a tenant, a band, a `canary` or `override: allowed` on a pair's binding there, and a decode profile chosen by the request; a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it; a sessions rule stands beside such a field on a binding of one profile and on one of the `pd-pair` plan, over a catalog that says its host keys a request by the request's own binding (`StageRegistry::keying_by_binding`), where the key is read off the binding that takes the request and a decode decided after its prefill finds that binding too; the gateway says the word in the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and the stock controller says it by its clients' word: a decision takes the key a client's frame states, and a client that reads a key's sources by the model states none for a model whose first binding asks such a fact, so no request of that model is pinned; `match.tenant` and `match.priority` are taken over a catalog that says its host states the fact: the stock controller says both, over what each client's frame states, and the gateway says the tenant, and the band where its priority scheduler is on |
 | A binding that holds its workers to labels (`match.labels`) | **[partly]** | built for a binding of every plan, in a host that decides through the engine over worker lists and whose catalog says so (`StageRegistry::holding_labels`): the stock controller says it; the labels choose no request, a worker carries every one, and a request none of whose workers does is shed with no endpoint under `binding-labels`; under `pd-pair` and `epd` each list of the request is held on its own, and the shed names the side of the first list the labels leave nobody; a labelled pair whose decode's side alone reads a number is declined under `target-worker` where its request names a worker; an SMG gateway says it too, and its own engine holds a request it decides as its controller holds one it is asked for; a request that names its worker by a number counts the workers the labels leave out |
 | A session id issued by the engine (`issue_session_id`) | **[planned]** | in the schema; a document that sets it is refused as not in this build (`issue_session_id: false` sets none) |
 | `canary` | **[partly]** | built: a share (`percent`) of the requests of a binding of one profile, decided by the canary's profile in a host's own process or through a served controller, and drawn by the session key, or by the seed of a request that carries none (decision 7); also the requests of the tenants listed (`tenants`) under a catalog that says its host states each request's tenant, and the requests that carry a header (`header`), with no draw; a binding may name a shadow too, asked beside the requests the canary does not decide; a request that names another profile (`override: allowed`) is not drawn; in a document that matches by a fact of the request a canary decides for its own binding, asked where the decision finds the request's binding, and a share is drawn by the key of a request a sessions rule keys there, or by the seed of a request that carries none; under `pd-pair`, in the process of a host whose catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`, which an SMG gateway says in the sum of its placing calls), the canary names its profiles by side (`canary.profiles`) and takes a pair whole, at its first decision and at its decode decided again, by the session key or by the first decision's seed, which the host's guard holds; such a pair's decode byte says that the canary decided it (`DecodePlacing::under_canary`), and its placement labels each side by the profile that ran it; a side's canary profile may hold a plugin stage, asked for the pairs the canary takes, over that side's workers; refused by the field's own path: `tenants` over a catalog that does not say so, a pair's `tenants` in an SMG gateway, whose pair routes state no caller yet, the `epd` plan, one `profile` under a pair's plan, a pair's canary in a document that matches by a fact of the request, a pair's canary over a catalog that does not say the word of a later decode, as the stock controller's is (it takes that word off any catalog it is bound over), and a canary profile that would be named affinity rows or a ring place of its own |

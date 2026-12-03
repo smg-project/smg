@@ -787,8 +787,6 @@ const HOLDERS_ON_A_SIDE_BESIDE_A_REQUEST_MATCH: &str =
     "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
 const OVERRIDE_UNDER_A_PAIR: &str =
     "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request";
-const SESSIONS_UNDER_A_PAIR: &str =
-    "a sessions rule on a binding of the pd-pair plan in a document that matches by a fact of the request";
 const CANARY_UNDER_A_PAIR: &str =
     "a canary on a binding of the pd-pair plan in a document that matches by a fact of the request";
 
@@ -840,24 +838,25 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// (`AppliedSpec::key_sources_of`). A host that does not say the word may
 /// key a request by its model alone, and would pin no such request of a
 /// model whose first binding asks a fact: the rule is refused there, by
-/// its own path.
+/// its own path. Under a host that says the word the rule stands on a
+/// binding of the `pd-pair` plan too: a pair's first decision and a decode
+/// decided after its prefill each find the request's own binding, and read
+/// that binding's rule.
 ///
 /// A binding of the `pd-pair` plan is decided there, by the request's own
-/// binding at its first decision. Four things stand refused on it. A match
-/// by a tenant or a priority band: no shipped host both states that fact
-/// and finds a pair's binding by its request. A side whose profile reads
-/// who holds a prompt (`holders` of the context): a host asks a pair's
-/// holders of its model alone. A profile a request names: the document
-/// held for a name writes it on that one binding's decode side, where the
-/// bindings one model's requests can take name one decode profile
-/// ([`check_pairs_alike`]). And a sessions rule, under a host that keys by
-/// the request's binding too: a decode decided again asks the first
-/// binding its model's requests can take, whose rule may be another.
+/// binding at each of its decisions. Three things stand refused on it. A
+/// match by a tenant or a priority band: no shipped host both states that
+/// fact and finds a pair's binding by its request. A side whose profile
+/// reads who holds a prompt (`holders` of the context): a host asks a
+/// pair's holders of its model alone. And a profile a request names: the
+/// document held for a name writes it on that one binding's decode side,
+/// where the bindings one model's requests can take name one decode
+/// profile ([`check_pairs_alike`]).
 ///
 /// A canary stands refused on it too, by the canary's path. A pair's
-/// canary decides both of the pair's decisions, and that later decode
-/// asks the canary of the first binding its model's requests can take,
-/// which may be another binding's, or none.
+/// canary decides both of the pair's decisions, and a later decode whose
+/// request no binding takes asks the canary of the first binding its
+/// model's requests can take, which may be another binding's, or none.
 fn note_beside_request_match(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -907,11 +906,6 @@ fn note_beside_request_match(
     if b.profile_override == Override::Allowed {
         deferred.note(at.field("override"), OVERRIDE_UNDER_A_PAIR);
     }
-    // Under a host that does not key by the request's binding the rule is
-    // noted above, in the words of every plan.
-    if b.sessions.is_some() && cx.keys_by_binding {
-        deferred.note(at.field("sessions"), SESSIONS_UNDER_A_PAIR);
-    }
     if b.canary.is_some() {
         deferred.note(at.field("canary"), CANARY_UNDER_A_PAIR);
     }
@@ -953,10 +947,10 @@ fn check_holders_alike(
 /// stands among them ([`BesideAPair`]): one plan, and under the
 /// `pd-pair` plan one decode profile, one overload block and one set of
 /// labels (`match.labels`). A model's pair bindings then differ in what
-/// their `match` asks of a request and in their prefill profile alone, and
-/// the first of them answers for each such question: the labels a pair is
-/// held to are asked of the model, ahead of its request's facts
-/// ([`Engine::pair_labels`]).
+/// their `match` asks of a request, in their prefill profile and in their
+/// sessions rule alone, and the first of them answers for each such
+/// question: the labels a pair is held to are asked of the model, ahead
+/// of its request's facts ([`Engine::pair_labels`]).
 ///
 /// A field that differs is refused by its path on the later binding, with
 /// the place of the earlier one. `specs` are the document's bindings,

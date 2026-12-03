@@ -150,7 +150,7 @@ use crate::{
             shed, Decision, PairSide, ShedReason, Target, BINDING_LABELS, SUBSET_HINT,
             TARGET_WORKER, WIRES,
         },
-        decision_engine::{DecideOutcome, HeldDecision, Leased, Request},
+        decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
         framework::{pair_classes::PartnerClasses, Engine, Issuing, PairPools, Scratch, ShedOver},
         in_process::lists::LentList,
@@ -159,8 +159,8 @@ use crate::{
         records::{vetoes, with_shadow::Lends, HeldCells, KeptRows, Live, PoolRecords},
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
-            AffinityFacts, Candidate, Constraints, Phase, PoolFacts, RequestFacts, Role, Session,
-            SessionCountedUnder, WorkerId,
+            AffinityFacts, Candidate, Constraints, Identity, Phase, PoolFacts, RequestFacts, Role,
+            Session, SessionCountedUnder, WorkerId,
         },
         TokenKey,
     },
@@ -817,6 +817,13 @@ impl<'a> PairLists<'a> {
     /// is that side's. The decode side's pick is joined under it and
     /// names no best row of its own under any document.
     ///
+    /// The decode decided again is handed `held`, the target its pair
+    /// holds, and `decided`, the pair's first decision where its caller
+    /// holds one, a guard's call. A binding's canary reads the seed of
+    /// that decision ([`Held`]). The count of the request's key reads its
+    /// decode session: a call that reads another key than that decision
+    /// read takes the request off no count of the key.
+    ///
     /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
     /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
     #[expect(
@@ -830,7 +837,7 @@ impl<'a> PairLists<'a> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
         request: &mut Request<'_>,
-        (held, first_seed): (Option<&Target>, Option<&u64>),
+        (held, decided): (Option<&Target>, Option<&HeldDecision<'_>>),
         token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
         hashed: impl FnOnce() -> Option<&'h PromptHashes>,
         sends_to: impl Fn(&Target) -> bool,
@@ -909,9 +916,9 @@ impl<'a> PairLists<'a> {
             // beside either. The decode asked again writes one prefill: it
             // takes the prefills' kept answer and asks no prefill. The
             // word is the binding's this decision runs under: the one its
-            // request takes, and for the decode asked again the first of
-            // the model's pair bindings.
-            let stands = spec.engine().pair_rows_stand(facts, held.is_some());
+            // request takes, at a first decision and at the decode asked
+            // again.
+            let stands = spec.engine().pair_rows_stand(facts);
             let mut live = live.rested_where(stands, |word| {
                 self.prefill_stalled.is_empty()
                     && self.decode_stalled.is_empty()
@@ -1077,8 +1084,20 @@ impl<'a> PairLists<'a> {
                     row.in_flight = row.in_flight.saturating_sub(1);
                     // The host's count of the request there is under its
                     // key too: a capped rule reads the key's other
-                    // requests, as a first decision does.
-                    row.session_in_flight = row.session_in_flight.saturating_sub(1);
+                    // requests, as a first decision does. That key is the
+                    // one the held decision states ([`counted_as`]): the
+                    // one the pair's first decision read, or the one the
+                    // holder of the host's guard says, which is the
+                    // route's own where the first decision named none. A
+                    // call that reads another, since its request takes
+                    // another binding or a document came in force between
+                    // the two, reads the count of a key the request was
+                    // never counted under: nothing is taken off it.
+                    let counted_under =
+                        |lent: &HeldDecision<'_>| lent.decode.session == decode_session(facts);
+                    if row.session_in_flight != 0 && decided.is_none_or(counted_under) {
+                        row.session_in_flight -= 1;
+                    }
                 }
             }
             match read {
@@ -1217,13 +1236,13 @@ impl<'a> PairLists<'a> {
                     }
                     (Some(held), None) => {
                         let (side, pool) = ((cx, decode_side), &decode_facts);
-                        let held = (held, first_seed);
+                        let held = (held, decided.map(first_seed));
                         decide_decode_records(engine, facts, side, pool, pools, held, scratch)
                     }
                     // The decode's shadow alone: the prefill ran already.
                     (Some(held), Some(said)) => {
                         let (side, pool) = ((cx, decode_side), &decode_facts);
-                        let held = (held, first_seed);
+                        let held = (held, decided.map(first_seed));
                         decide_decode_shadowed(
                             loaded, facts, side, pool, pools, held, scratch, said,
                         )
@@ -1588,6 +1607,35 @@ pub(super) fn decode_session(facts: &RequestFacts<'_>) -> Session {
     .session()
 }
 
+/// A pair's first decision as its decode decided again reads it: `held`,
+/// with the session its host counts the request under on its first decode.
+/// That is the first decision's own where nobody says another, and `key`
+/// is `None`. The holder of the host's load guard says the key that guard
+/// counts under by its fingerprint, `0` for no key
+/// ([`Placed::decode_again`](crate::tracking::Placed::decode_again)): the
+/// session is then that key's, under the request's model. A route's guard
+/// counts under the route's own key where the first decision named none,
+/// so the two can differ.
+fn counted_as<'a>(
+    held: &HeldDecision<'a>,
+    facts: &RequestFacts<'_>,
+    key: Option<u64>,
+) -> HeldDecision<'a> {
+    let Some(hash) = key else {
+        return *held;
+    };
+    let session_key = Identity::hashed(hash);
+    let session = decode_session(&RequestFacts {
+        session_key,
+        ..*facts
+    });
+    let decode = HeldDecode {
+        session,
+        ..held.decode
+    };
+    HeldDecision { decode, ..*held }
+}
+
 /// A pair's decision over the records of its two lists, stamped
 /// ([`stamp`]): the engine's pair entry. `pool` holds the prefill list's
 /// facts. The request's constraints are read by both sides, each with
@@ -1822,6 +1870,13 @@ fn decide_decode_records(
 /// names none pays the hand-on of one word.
 pub(super) type Held<'a> = (&'a Target, Option<&'a u64>);
 
+/// The seed of `first`, a pair's first decision as its guard holds it,
+/// where it lies in that decision: what the decode decided again hands its
+/// entry beside the target ([`Held`]).
+fn first_seed<'a>(first: &HeldDecision<'a>) -> &'a u64 {
+    &first.decision.trace().seed
+}
+
 /// The decode the pair's first decision named, of `held`, the target the
 /// pair holds: its worker and its rank, as the decode decided again is
 /// handed them ([`decide_decode_records`]) and its shadow beside it
@@ -1982,7 +2037,7 @@ fn decide_with<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
-    held: (Option<&Target>, Option<&u64>),
+    held: (Option<&Target>, Option<&HeldDecision<'_>>),
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
@@ -2131,7 +2186,7 @@ pub(super) fn decided<'p, 'h>(
     own: Loaded<'_, '_>,
     lists: &PairLists<'_>,
     request: &mut Request<'_>,
-    held: Option<&HeldDecision<'_>>,
+    held: Option<(&HeldDecision<'_>, Option<u64>)>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
@@ -2142,12 +2197,18 @@ pub(super) fn decided<'p, 'h>(
     unread: bool,
 ) -> DecideOutcome {
     // A guard's decode call holds its pair's decision: the target taken,
-    // and the seed a canary's share was drawn by ([`Held`]).
+    // and the decision itself, for the seed a canary's share was drawn by
+    // ([`Held`]) and the session its host counts the request under. The
+    // decision reads that session as the holder of the host's guard says
+    // it ([`counted_as`]), and the pick's issue reads the first decision
+    // as it stands.
+    let (held, key) = held.unzip();
+    let lent = held.map(|held| counted_as(held, &request.facts, key.flatten()));
     let target = held.map(|held| held.target);
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
-    let pair = (target, held.map(|held| &held.decision.trace().seed));
+    let pair = (target, lent.as_ref());
     let decision = decide_with(
         own, lists, request, pair, loads, now, token_key, hashed, sends_to, counted, room, unread,
     );
