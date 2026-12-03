@@ -284,14 +284,15 @@ malformed_reasons! {
     /// JSON. The marker is the model's own end of the call, so the value's bytes are complete, as
     /// at the stop. The event carries no bytes and stands before the closing quote.
     OpenAtTheMarker => "a string value left open at the call's closing marker",
-    /// An element of the XML syntax that the closing tag of an element around it, or the
-    /// call's own closing marker, found open: the model left the element's own close out, and
+    /// An element of the XML syntax that the close of an element around it (its closing tag) or
+    /// of the call (its closing marker, the block's close or the next invoke's opening) found
+    /// open: the model left the element's own close out, and
     /// the syntax closes it there with what it holds (its text as its value, nothing as the
     /// empty value of its declared type, its members as they stand), and the elements between
     /// it and the one the tag names after it. Nothing is refused and the call stays whole. The
     /// event carries no bytes and stands before the first fragment that closes an element. A
     /// streamed string the call's marker found open says [`Self::OpenAtTheMarker`] instead.
-    OpenAtTheParentsClose => "an element left open at the closing tag of the one around it",
+    OpenAtTheParentsClose => "an element left open at the close of its parent or of the call",
 }
 
 impl std::fmt::Display for MalformedReason {

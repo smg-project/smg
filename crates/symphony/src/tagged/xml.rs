@@ -41,6 +41,13 @@ thread_local! {
     pub(crate) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes of held text [`Assembler::holds_text_alone`] looked at for a `<`: what that
+    /// question costs, for a test to count.
+    pub(crate) static HELD_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `text` holds anything but whitespace: what an element's first text is asked, piece by
 /// piece. A test counts the bytes asked.
 fn substance(text: &str) -> bool {
@@ -84,10 +91,14 @@ pub struct Assembler {
     /// A tag being read: the bytes after its `<`, while they still spell a tag.
     tag: Option<String>,
     /// Opening tags the open leaf took as its text right after the template's separator, each
-    /// until a closing tag after a separator pairs with it: the model is writing tags of its
-    /// own inside the value, and their closing tags are the value's text as they are
-    /// ([`Self::close_tag`]).
+    /// until a closing tag pairs with it, with or without the separator (a count, not a match
+    /// of names): the model is writing tags of its own inside the value, and their closing
+    /// tags are the value's text as they are ([`Self::close_tag`]).
     nested: u32,
+    /// Where the open leaf's held text was found to have a `<` ([`Self::holds_text_alone`]): a
+    /// hint, trusted only while that byte is still a `<`, so a text cleared and held again
+    /// needs no reset.
+    angle_at: Option<usize>,
     /// Whether the last bytes taken were the table's ignored terminal: the separator the
     /// template writes before every tag, and never inside a value.
     after_separator: bool,
@@ -193,6 +204,7 @@ impl Assembler {
             written: 0,
             tag: None,
             nested: 0,
+            angle_at: None,
             after_separator: false,
             released: false,
             too_deep: false,
@@ -628,10 +640,10 @@ impl Assembler {
     /// separator before every tag it writes and never inside a value, so a tag behind one is
     /// structure the model meant. Such a tag that names an open element further out closes
     /// through to it, as between elements; one that names nothing open is the element's text.
-    /// One closing tag behind a separator stays text: the one that pairs with an opening tag
-    /// the value took as its text behind a separator (`nested`), tags the model is writing
-    /// inside the value. And a value held for its close that has the start of a tag in its
-    /// text is closed by its own closing tag alone ([`Self::holds_text_alone`]).
+    /// A closing tag that pairs with an opening tag the value took as its text behind a
+    /// separator stays text, with or without the separator before it (`nested`): tags the
+    /// model is writing inside the value. And a value held for its close that has the start of
+    /// a tag in its text is closed by its own closing tag alone ([`Self::holds_text_alone`]).
     ///
     /// Without the separator one closing tag still closes: under an element the tool declares
     /// an array or an object, with no child and nothing but whitespace, the tag that names the
@@ -646,24 +658,24 @@ impl Assembler {
         }
         let around = self.open.iter().rposition(|element| element.key == name);
         if !self.between_elements() {
-            if self.after_separator && self.nested > 0 {
+            if self.nested > 0 {
                 self.nested -= 1;
                 self.text(Cow::Owned(bytes), declared, out);
                 return;
             }
-            if !self.after_separator && !self.is_empty_container_under(around) {
-                self.text(Cow::Owned(bytes), declared, out);
-                return;
-            }
-            if !self.holds_text_alone() {
+            let closes = match around {
+                Some(_) if !self.after_separator => self.is_empty_container_under(around),
+                Some(_) => self.holds_text_alone(),
+                None => false,
+            };
+            if !closes {
                 self.text(Cow::Owned(bytes), declared, out);
                 return;
             }
         }
         match around {
             Some(at) => self.close_through(at, &bytes, out),
-            None if self.between_elements() => self.refuse_stray_close(&bytes, out),
-            None => self.text(Cow::Owned(bytes), declared, out),
+            None => self.refuse_stray_close(&bytes, out),
         }
     }
 
@@ -671,9 +683,22 @@ impl Assembler {
     /// a `<` there is a tag the syntax did not read (one cut short, or one that is text by the
     /// separator's rule), so what the model meant after it is not known, and only the
     /// element's own closing tag closes it. A streamed string has no text held: its bytes went
-    /// out as its value, whatever they were.
-    fn holds_text_alone(&self) -> bool {
-        !self.value.contains('<')
+    /// out as its value, whatever they were, and a `<` in a string is the value's own text
+    /// (code, markup) as often as not, so there the separator alone decides, and a tag the
+    /// string took as its text behind a separator pairs its close by `nested`. The text is
+    /// looked at again only when the `<` last found in it is gone (`angle_at`), so a run of
+    /// closing tags that stay a long value's text reads in work in proportion to the value.
+    fn holds_text_alone(&mut self) -> bool {
+        if self
+            .angle_at
+            .is_some_and(|at| self.value.as_bytes().get(at) == Some(&b'<'))
+        {
+            return false;
+        }
+        #[cfg(test)]
+        HELD_ASKED.with(|asked| asked.set(asked.get() + self.value.len()));
+        self.angle_at = self.value.find('<');
+        self.angle_at.is_none()
     }
 
     /// Whether the innermost element is one the tool declares an array or an object, with no

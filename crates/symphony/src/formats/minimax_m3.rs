@@ -2063,6 +2063,49 @@ mod tests {
         }
     }
 
+    /// A pair of tags the model writes inside a declared string, the separator before the
+    /// opening tag alone: the closing tag pairs with it all the same, so the separator-led
+    /// close of the element around the string closes through, and the next parameter stands.
+    #[test]
+    fn a_tag_inside_a_string_pairs_with_its_close_with_or_without_the_separator() {
+        let sep = SEPARATOR;
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<k>{sep}<b>x</b>\
+             {sep}</o>{sep}<i>5{sep}</i>{sep}</invoke>\n{sep}</tool_call>"
+        );
+        let events = read_past_a_slip(&output);
+        assert_eq!(arguments(&events), value!({"o": {"k": "<b>x</b>"}, "i": 5}));
+        assert_eq!(reported(&events), [MalformedReason::OpenAtTheParentsClose]);
+        assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
+    }
+
+    /// Whether a held value's text has the start of a tag in it is asked of each byte once: a
+    /// long value with a `<` in it, then as many separator-led closing tags of the element
+    /// around it (each the value's text, since the `<` leaves what the model meant unknown),
+    /// reads in work in proportion to its length, where asking the text before each tag would
+    /// cost the square of it. The call's end refuses the value, as any with a tag cut short.
+    #[test]
+    fn a_held_values_text_is_looked_at_for_a_tag_once() {
+        let n = 2_000;
+        let sep = SEPARATOR;
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<q>{}<b{}\
+             {sep}</invoke>\n{sep}</tool_call>",
+            "1".repeat(n),
+            format!("{sep}</o>").repeat(n)
+        );
+        xml::HELD_ASKED.with(|asked| asked.set(0));
+        let events = run_with(weather_and_typed(), "", &[&output]);
+        let asked = xml::HELD_ASKED.with(|asked| asked.get());
+        assert!(
+            asked <= 2 * output.len(),
+            "{asked} bytes asked of a {}-byte output",
+            output.len()
+        );
+        assert_eq!(bytes(&events), output);
+        assert_eq!(reported(&events), [MalformedReason::TagCutShort]);
+    }
+
     /// A closing tag that names an open element further out, an inner close left out (`</range>`
     /// missing), closes the elements inside it first and then the one it names: the tag says
     /// where the model is, so the members after it land where the model wrote them (`limit` at

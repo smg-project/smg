@@ -528,7 +528,8 @@ What the syntax says, and what the assembler does with it:
   read in the container the model went back to. One `Malformed { OpenAtTheParentsClose }`
   event of no bytes stands before the first fragment, and nothing is refused. Two such tags
   stay the element's text: one that pairs with an opening tag the value took as its text
-  behind a separator (tags the model is writing inside a declared string), and any but the
+  behind a separator, with or without one before it (tags the model is writing inside a
+  declared string; a count, not a match of names), and any but the
   element's own once a value held for its close has the start of a tag in its text, where what
   the model meant is no longer known. A closing tag behind the separator that names nothing
   open is the element's text too. Between elements, where the syntax has only tags, the
