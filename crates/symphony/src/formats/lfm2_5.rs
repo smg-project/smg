@@ -30,7 +30,8 @@ pub fn lfm2_5() -> Format {
 }
 
 /// The LFM2.5 table for a template that writes a string argument between double quotes as it
-/// is, with no escape: its calls in the `llama4` table's value spelling.
+/// is, with no escape, and every other value as Python writes it: its calls in
+/// `Values::QuotedStrings`, where the text between double quotes is always a string.
 pub fn lfm2_5_quoted() -> Format {
     table("lfm2.5_quoted", Dialect::LFM2_5_QUOTED)
 }
