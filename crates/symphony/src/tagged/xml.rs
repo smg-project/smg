@@ -90,10 +90,11 @@ pub struct Assembler {
     written: u32,
     /// A tag being read: the bytes after its `<`, while they still spell a tag.
     tag: Option<String>,
-    /// Opening tags the open leaf took as its text right after the template's separator, each
-    /// until a closing tag pairs with it, with or without the separator (a count, not a match
-    /// of names): the model is writing tags of its own inside the value, and their closing
-    /// tags are the value's text as they are ([`Self::close_tag`]).
+    /// Opening tags the open leaf took as its text right after the template's separator, and
+    /// any it took inside one of those, each until a closing tag pairs with it, with or without
+    /// the separator (a count, not a match of names): the model is writing tags of its own
+    /// inside the value, and their closing tags are the value's text as they are
+    /// ([`Self::close_tag`]).
     nested: u32,
     /// Where the open leaf's held text was found to have a `<` ([`Self::holds_text_alone`]): a
     /// hint, trusted only while that byte is still a `<`, so a text cleared and held again
@@ -581,13 +582,16 @@ impl Assembler {
     /// stops at the bracket it cannot take; nothing of the element's member is written, so the
     /// containers above it close whole at the end without it.
     ///
-    /// A tag a leaf takes as its text right after the separator is counted (`nested`): the
-    /// model is writing tags of its own inside the value, and the closing tag that pairs with
-    /// it is the value's text too ([`Self::close_tag`]).
+    /// A tag a leaf takes as its text right after the separator is counted (`nested`), and so
+    /// is one it takes while such a tag is open, separator or not: the model is writing tags of
+    /// its own inside the value, and the closing tag that pairs with each is the value's text
+    /// too ([`Self::close_tag`]).
     fn open_tag(&mut self, key: &str, bytes: String, declared: &Declared, out: &mut Events) {
         match self.open.last().map(|element| element.shape) {
             Some(Shape::Leaf(_)) => {
-                self.nested = self.nested.saturating_add(u32::from(self.after_separator));
+                self.nested = self
+                    .nested
+                    .saturating_add(u32::from(self.after_separator || self.nested > 0));
                 self.leaf_text(Cow::Owned(bytes), out);
                 return;
             }
@@ -599,7 +603,9 @@ impl Assembler {
                 };
                 if leaf {
                     self.become_leaf(declared, out);
-                    self.nested = self.nested.saturating_add(u32::from(self.after_separator));
+                    self.nested = self
+                        .nested
+                        .saturating_add(u32::from(self.after_separator || self.nested > 0));
                     self.leaf_text(Cow::Owned(bytes), out);
                     return;
                 }

@@ -2066,6 +2066,8 @@ mod tests {
     /// A pair of tags the model writes inside a declared string, the separator before the
     /// opening tag alone: the closing tag pairs with it all the same, so the separator-led
     /// close of the element around the string closes through, and the next parameter stands.
+    /// Tags inside such a pair count too, separator or not, so markup nested in the value
+    /// pairs tag for tag and the separator-led close of the pair stays the value's text.
     #[test]
     fn a_tag_inside_a_string_pairs_with_its_close_with_or_without_the_separator() {
         let sep = SEPARATOR;
@@ -2076,6 +2078,18 @@ mod tests {
         let events = read_past_a_slip(&output);
         assert_eq!(arguments(&events), value!({"o": {"k": "<b>x</b>"}, "i": 5}));
         assert_eq!(reported(&events), [MalformedReason::OpenAtTheParentsClose]);
+        assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
+
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<k>{sep}<o><b>x</b>\
+             {sep}</o>{sep}</k>{sep}<q>1{sep}</q>{sep}</o>{sep}</invoke>\n{sep}</tool_call>"
+        );
+        let events = read_past_a_slip(&output);
+        assert_eq!(
+            arguments(&events),
+            value!({"o": {"k": "<o><b>x</b></o>", "q": 1}})
+        );
+        assert!(reported(&events).is_empty(), "{:?}", reported(&events));
         assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
     }
 
