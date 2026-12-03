@@ -939,10 +939,10 @@ impl Assembler {
     /// structure the model meant. Such a tag that names an open element further out closes
     /// through to it, as between elements; one that names nothing open stands for the
     /// element's own close, misnamed ([`Self::close_left_open`]). A closing tag that pairs
-    /// with an opening tag the value took as its text behind a separator stays text, with or
-    /// without the separator before it (`nested`): tags the model is writing inside the value.
-    /// And a value held for its close that has the start of a tag in its text is closed by its
-    /// own closing tag alone ([`Self::holds_text_alone`]).
+    /// with an opening tag the value took as its text behind a separator, or inside one of
+    /// those, stays text, with or without the separator before it (`nested`, a count): tags the
+    /// model is writing inside the value. And a value held for its close that has the start of
+    /// a tag in its text is closed by its own closing tag alone ([`Self::holds_text_alone`]).
     ///
     /// Without the separator one closing tag still closes: under an element the tool declares
     /// an array or an object, with no child and nothing but whitespace, the tag that names the
