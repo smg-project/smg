@@ -480,8 +480,9 @@ What the syntax says, and what the assembler does with it:
   not only for the tags. Whitespace right after an opening tag is held
   until the element's next byte says what it is: a leaf's text when text or its own closing tag
   follows (a value that is one space is one space), the template's when a child tag follows.
-- **A value's type comes from the request's tools at every depth** (`Declared::kind_at`:
-  below an object a key selects a property, below an array any element selects its items). A
+- **A value's type comes from the request's tools at every depth** (`Declared::kind_at`,
+  asked once an element, at its opening tag, and kept while it is open: below an object a key
+  selects a property, below an array any element selects its items). A
   declared string is its text, streamed as it arrives; every other leaf is written whole at
   its closing tag through `json`, which reads the booleans and numbers the template writes
   as text and infers the rest. An empty element is `[]` or `{}` when the tool declares an
