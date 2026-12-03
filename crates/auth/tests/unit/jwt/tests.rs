@@ -2,7 +2,9 @@ use jsonwebtoken::{encode, errors::ErrorKind, EncodingKey, Header};
 use serde_json::json;
 
 use super::{
-    test_support::{now, token, validator, validator_over, ISSUER},
+    test_support::{
+        now, signed, test_key_header, test_key_jwk, token, validator, validator_over, ISSUER,
+    },
     *,
 };
 use crate::jwks::test_support::discovery_server;
@@ -70,7 +72,12 @@ async fn a_token_of_another_algorithm_naming_an_unusable_key_reads_the_mismatch(
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some("oct-1".to_string());
     let claims = json!({ "iss": ISSUER, "aud": "smg", "sub": "alice", "exp": now() + 3600 });
-    let token = encode(&header, &claims, &EncodingKey::from_secret(b"secret")).unwrap();
+    let token = encode(
+        &header,
+        &claims,
+        &EncodingKey::from_secret(b"secret").unwrap(),
+    )
+    .unwrap();
 
     let err = validator.validate(&token).await.unwrap_err();
 
@@ -104,4 +111,65 @@ async fn no_validator_is_built_on_a_discovery_document_for_another_issuer() {
         ),
         "{err:?}"
     );
+}
+
+/// The claims of a good admin token for `alice`.
+fn good_claims() -> serde_json::Value {
+    json!({ "iss": ISSUER, "aud": "smg", "sub": "alice", "exp": now() + 3600, "roles": ["admin"] })
+}
+
+#[tokio::test]
+async fn a_header_member_that_is_not_a_string_is_ignored() {
+    let validator = validator().await;
+    let mut header = test_key_header();
+    header.extras.insert("x-retries", 3);
+
+    let validated = validator
+        .validate(&signed(&header, &good_claims()))
+        .await
+        .unwrap();
+
+    assert_eq!(validated.subject, "alice");
+}
+
+#[tokio::test]
+async fn an_embedded_key_of_an_unknown_type_is_ignored() {
+    // The key comes from the configured set by the token's kid; the header's
+    // own key is never read.
+    let validator = validator().await;
+    let mut header = test_key_header();
+    header.jwk = Some(serde_json::from_value(json!({ "kty": "AKP", "alg": "ML-DSA-44" })).unwrap());
+
+    let validated = validator
+        .validate(&signed(&header, &good_claims()))
+        .await
+        .unwrap();
+
+    assert_eq!(validated.subject, "alice");
+}
+
+#[tokio::test]
+async fn a_token_naming_a_key_of_an_unknown_type_is_refused() {
+    let validator = validator_over(vec![
+        test_key_jwk(),
+        json!({ "kty": "AKP", "alg": "ML-DSA-44", "kid": "akp-1", "pub": "AAAA" }),
+    ])
+    .await;
+    let mut header = test_key_header();
+    header.kid = Some("akp-1".to_string());
+
+    let err = validator
+        .validate(&signed(&header, &good_claims()))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(err, JwtValidatorError::ValidationFailed(_)),
+        "{err:?}"
+    );
+    let validated = validator
+        .validate(&signed(&test_key_header(), &good_claims()))
+        .await
+        .unwrap();
+    assert_eq!(validated.subject, "alice");
 }

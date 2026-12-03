@@ -8,9 +8,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rsa::{
     pkcs8::{EncodePrivateKey, LineEnding},
-    rand_core::OsRng,
     traits::PublicKeyParts,
-    RsaPrivateKey,
+    PrivateKey,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -30,14 +29,14 @@ struct TestKeyPair {
 }
 
 static TEST_KEYS: LazyLock<TestKeyPair> = LazyLock::new(|| {
-    let private_key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let private_key = PrivateKey::new(&mut rand::rng(), 2048).unwrap();
     let jwk = json!({
         "kty": "RSA",
         "use": "sig",
         "alg": "RS256",
         "kid": KID,
-        "n": URL_SAFE_NO_PAD.encode(private_key.n().to_bytes_be()),
-        "e": URL_SAFE_NO_PAD.encode(private_key.e().to_bytes_be()),
+        "n": URL_SAFE_NO_PAD.encode(private_key.n_bytes()),
+        "e": URL_SAFE_NO_PAD.encode(private_key.e_bytes()),
     });
     let private_key_pem = private_key
         .to_pkcs8_pem(LineEnding::LF)
@@ -111,8 +110,23 @@ pub(crate) fn token(nbf: Option<u64>) -> String {
     if let Some(nbf) = nbf {
         claims["nbf"] = json!(nbf);
     }
+    signed(&test_key_header(), &claims)
+}
+
+/// The public half of the test key, as the JWKS endpoint serves it.
+pub(crate) fn test_key_jwk() -> Value {
+    TEST_KEYS.jwk.clone()
+}
+
+/// An RS256 header naming the test key.
+pub(crate) fn test_key_header() -> Header {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(KID.to_string());
+    header
+}
+
+/// `claims` under `header`, signed with the test key.
+pub(crate) fn signed(header: &Header, claims: &Value) -> String {
     let key = EncodingKey::from_rsa_pem(TEST_KEYS.private_key_pem.as_bytes()).unwrap();
-    encode(&header, &claims, &key).unwrap()
+    encode(header, claims, &key).unwrap()
 }

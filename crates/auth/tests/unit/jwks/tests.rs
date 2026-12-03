@@ -513,3 +513,36 @@ async fn the_client_names_identity_so_a_server_compressing_unasked_answers_in_th
     let key = provider.get_key("k1").await.unwrap();
     assert_eq!(key.jwk.common.key_id.as_deref(), Some("k1"));
 }
+
+/// A key of a type the validator does not know stays in the set unusable; the
+/// set and its other keys are taken.
+#[tokio::test]
+async fn a_key_of_an_unknown_type_is_left_unusable_in_a_set_otherwise_taken() {
+    let (n, e) = rsa_components();
+    let set = json!({ "keys": [
+        { "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "k1", "n": n, "e": e },
+        { "kty": "AKP", "alg": "ML-DSA-44", "kid": "k2", "pub": "AAAA" },
+    ] });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://127.0.0.1:{}/jwks.json",
+        listener.local_addr().unwrap().port()
+    );
+    let app = Router::new().route(
+        "/jwks.json",
+        get(move || {
+            let set = set.clone();
+            async move { Json(set) }
+        }),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the server lives exactly as long as the test"
+    )]
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let provider = JwksProvider::new(url, Duration::from_secs(3600)).unwrap();
+
+    assert!(provider.get_key("k1").await.unwrap().parsed.is_some());
+    assert!(provider.get_key("k2").await.unwrap().parsed.is_none());
+}

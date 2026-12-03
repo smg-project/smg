@@ -32,15 +32,16 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 # Only used by auth
-# jsonwebtoken 10 decouples crypto behind a provider trait; `rust_crypto` selects the
+# jsonwebtoken (since 10) decouples crypto behind a provider trait; `rust_crypto` selects the
 # RustCrypto backend (matches the workspace's pure-Rust stack, no aws-lc-sys C build).
-jsonwebtoken = { version = "10.4", default-features = false, features = ["use_pem", "rust_crypto"] }
+jsonwebtoken = { version = "12.0", default-features = false, features = ["use_pem", "rust_crypto"] }
 sha2 = "0.11"
 url = "2.5"
 
 [dev-dependencies]
 base64 = "0.22"
-rsa = "0.9"
+rand.workspace = true
+rsa = "0.10"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }
 tower = { version = "0.5", features = ["util"] }
 
