@@ -554,6 +554,7 @@ mod tests {
             requires_media_refs: true,
             pipeline: PipelinePin::Only,
             hints: false,
+            detail: false,
         };
         let request = place_request(
             MODEL,
@@ -639,6 +640,7 @@ mod tests {
                 requires_media_refs: false,
                 pipeline: PipelinePin::Any,
                 hints: false,
+                detail: false,
             });
             for (other, worker) in workers.iter().enumerate() {
                 let (theirs, their_connection) = wires[other];

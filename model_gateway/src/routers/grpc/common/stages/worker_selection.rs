@@ -108,6 +108,9 @@ enum EpdSelectionFailure {
     /// The references carry per-item hints and no push encoder that would
     /// take them applies hints.
     HintsNotApplied,
+    /// The references carry non-`auto` per-item `detail` and no push encoder
+    /// that would take them applies `detail`.
+    DetailNotApplied,
     /// No pair gives the request's cache partition fields to its engines.
     CachePartitionUnsupported(CachePartitionDemand),
 }
@@ -457,16 +460,31 @@ struct SelectionInputs<'a> {
     model_id: &'a str,
 }
 
+/// Per-request media-reference constraints carried from prompt preparation into
+/// worker selection.
+#[derive(Clone, Copy, Debug)]
+struct MediaRefSelection {
+    pipeline: PipelinePin,
+    hints: bool,
+    detail: bool,
+}
+
 impl<'a> SelectionInputs<'a> {
+    /// Gather worker-selection demands from request input, preparation output,
+    /// multimodal state, and media-reference capability flags.
     fn gather(
         stage: &WorkerSelectionStage,
         input: &'a RequestInput,
         prep: &'a PreparationOutput,
         intermediate: Option<&'a multimodal::MultimodalIntermediate>,
         refs: Option<&'a multimodal::MediaPlan>,
-        media_refs_pipeline: PipelinePin,
-        media_refs_hints: bool,
+        media_refs_selection: MediaRefSelection,
     ) -> Self {
+        let MediaRefSelection {
+            pipeline: media_refs_pipeline,
+            hints: media_refs_hints,
+            detail: media_refs_detail,
+        } = media_refs_selection;
         let media_refs = refs.is_some();
         let needs_vision = multimodal::request_needs_vision(intermediate, refs);
         let context_requirements = if stage.mode == WorkerSelectionMode::EncodePrefillDecode {
@@ -506,6 +524,7 @@ impl<'a> SelectionInputs<'a> {
             stage.decode_side_needs_vision(&input.request_type, intermediate, media_refs),
         )
         .with_media_refs(media_refs, media_refs_pipeline, media_refs_hints)
+        .with_media_ref_detail(media_refs_detail)
         .with_refs_stripped_decode(refs_stripped_decode)
         .with_context(context_requirements)
         .with_partition(partition);
@@ -538,6 +557,7 @@ impl<'a> SelectionInputs<'a> {
             },
             refs_stripped_decode,
             hints: media_refs && media_refs_hints,
+            detail: media_refs && media_refs_detail,
         };
 
         let model_id = input.model_id.as_str();
@@ -550,6 +570,7 @@ impl<'a> SelectionInputs<'a> {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         });
         Self {
             intermediate,
@@ -653,8 +674,11 @@ impl WorkerSelectionStage {
             prep,
             ctx.state.multimodal_intermediate.as_ref(),
             ctx.state.multimodal_refs.as_ref(),
-            ctx.state.media_refs_pipeline,
-            ctx.state.media_refs_hints,
+            MediaRefSelection {
+                pipeline: ctx.state.media_refs_pipeline,
+                hints: ctx.state.media_refs_hints,
+                detail: ctx.state.media_refs_detail,
+            },
         );
         ctx.state.sticky_key = self
             .policy_registry
@@ -1115,6 +1139,7 @@ impl WorkerSelectionStage {
                                         == Some(EncodeHandoff::Push)),
                         )
                         .with_media_refs(media_refs, ctx.wire.pipeline, ctx.wire.hints)
+                        .with_media_ref_detail(ctx.wire.detail)
                         .with_refs_stripped_decode(media.refs_stripped_decode)
                         .with_context(context_requirements)
                         .with_partition(partition),
@@ -1662,6 +1687,10 @@ impl WorkerSelectionStage {
                         return multimodal::MmRefsError::HintsNotAppliedBySelection
                             .into_response()
                     }
+                    EpdSelectionFailure::DetailNotApplied => {
+                        return multimodal::MmRefsError::DetailNotAppliedBySelection
+                            .into_response()
+                    }
                     EpdSelectionFailure::Placement(failure) => {
                         return self.pair_failure(model_id, *failure)
                     }
@@ -1953,6 +1982,10 @@ struct PairDemands {
     /// only the pairs whose workers apply them
     /// ([`multimodal::worker_applies_hints`]), as they count the pin's.
     hints: bool,
+    /// With `refs`: the references carry non-`auto` per-item `detail`, so the
+    /// probes count only the pairs whose workers apply `detail`
+    /// ([`multimodal::worker_takes_item_detail`]).
+    detail: bool,
     /// The cache partition fields the request carries, which both sides
     /// must give to their engines.
     partition: CachePartitionDemand,
@@ -1981,6 +2014,7 @@ impl PairDemands {
             pipeline: PipelinePin::Any,
             refs_stripped_decode: false,
             hints: false,
+            detail: false,
             partition: CachePartitionDemand::default(),
         }
     }
@@ -1994,6 +2028,16 @@ impl PairDemands {
             refs,
             pipeline: if refs { pipeline } else { PipelinePin::Any },
             hints: refs && hints,
+            detail: refs && self.detail,
+            ..self
+        }
+    }
+
+    /// Require workers taking forwarded references to apply per-item `detail`
+    /// (`mm_item_detail` or prepared-input encoder) when `detail` is set.
+    fn with_media_ref_detail(self, detail: bool) -> Self {
+        Self {
+            detail: self.refs && detail,
             ..self
         }
     }
@@ -2009,8 +2053,8 @@ impl PairDemands {
     }
 
     /// Whether `worker` takes the request's references: it processes them,
-    /// on the side of the pin, applying their hints when they carry some, or
-    /// the request's stripped decode side exempts it
+    /// on the side of the pin, applying their hints and detail when they carry
+    /// some, or the request's stripped decode side exempts it
     /// ([`stripped_side_exempts`]): no reference reaches it, hinted or not,
     /// as the prefill side processes them and the decode side is served its
     /// media identity.
@@ -2019,7 +2063,8 @@ impl PairDemands {
             || stripped_side_exempts(self.refs_stripped_decode, worker)
             || (accepts_media_refs(worker)
                 && pipeline_admits(self.pipeline, worker)
-                && (!self.hints || multimodal::worker_applies_hints(worker)))
+                && (!self.hints || multimodal::worker_applies_hints(worker))
+                && (!self.detail || multimodal::worker_takes_item_detail(worker)))
     }
 
     /// Context bounds shared by both token-processing sides, never the encoder.
@@ -2156,6 +2201,7 @@ fn retry_media(ctx: &DispatchContext) -> MediaDemands {
         // (`WorkerSelectionStage::refs_stripped_decode`).
         refs_stripped_decode: false,
         hints: ctx.wire.hints,
+        detail: ctx.wire.detail,
     }
 }
 
@@ -2185,6 +2231,10 @@ struct MediaDemands {
     /// worker that applies them ([`multimodal::worker_applies_hints`]); one
     /// that does not would serve the media unsized.
     hints: bool,
+    /// With forwarded references: they carry non-`auto` per-item `detail`, so
+    /// only a worker that applies `detail`
+    /// ([`multimodal::worker_takes_item_detail`]).
+    detail: bool,
 }
 
 impl MediaDemands {
@@ -2195,6 +2245,7 @@ impl MediaDemands {
         pipeline: PipelinePin::Any,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
 
     /// These demands plus the retained plan's pins on a retry.
@@ -2208,6 +2259,7 @@ impl MediaDemands {
             },
             refs_stripped_decode: self.refs_stripped_decode,
             hints: self.hints || wire.is_some_and(|w| w.hints),
+            detail: self.detail || wire.is_some_and(|w| w.detail),
         }
     }
 
@@ -2233,14 +2285,15 @@ impl MediaDemands {
 
     /// Whether `worker` may take the request's references: it processes
     /// them, on the side of the pipeline pin the plan carries, applying their
-    /// per-item hints when they carry some, or the request's stripped decode
-    /// side exempts it ([`Self::exempts`]). The vision demand is the side's
-    /// own (see [`Self::accepts`]).
+    /// per-item hints and detail when they carry some, or the request's
+    /// stripped decode side exempts it ([`Self::exempts`]). The vision demand
+    /// is the side's own (see [`Self::accepts`]).
     fn accepts_refs(self, worker: &dyn Worker) -> bool {
         self.exempts(worker)
             || ((!self.media_refs || accepts_media_refs(worker))
                 && pipeline_admits(self.pipeline, worker)
-                && (!self.hints || multimodal::worker_applies_hints(worker)))
+                && (!self.hints || multimodal::worker_applies_hints(worker))
+                && (!self.detail || multimodal::worker_takes_item_detail(worker)))
     }
 
     fn any(self) -> bool {
@@ -2535,6 +2588,13 @@ impl WorkerSelectionStage {
                 .collect();
             if capable.is_empty() {
                 return multimodal::MmRefsError::HintsNotAppliedBySelection.into_response();
+            }
+            let capable: Vec<Arc<dyn Worker>> = capable
+                .into_iter()
+                .filter(|w| !media.detail || multimodal::worker_takes_item_detail(w.as_ref()))
+                .collect();
+            if capable.is_empty() {
+                return multimodal::MmRefsError::DetailNotAppliedBySelection.into_response();
             }
             match placement::failure_from(
                 &capable,
@@ -3120,6 +3180,13 @@ impl WorkerSelectionStage {
                     })
                 {
                     return multimodal::MmRefsError::HintsNotAppliedBySelection.into_response();
+                } else if media.detail
+                    && !pinned.iter().any(|w| {
+                        media.exempts(w.as_ref())
+                            || multimodal::worker_takes_item_detail(w.as_ref())
+                    })
+                {
+                    return multimodal::MmRefsError::DetailNotAppliedBySelection.into_response();
                 }
             }
         }
@@ -3531,12 +3598,13 @@ impl WorkerSelectionStage {
     /// over its three lists ([`placement::pair_and_encoders_by_engine`]).
     ///
     /// The engine is handed what the classic lines read. A generation
-    /// keeps two sets of columns made of its workers' ends of the encode
-    /// handoff, and the first request that reads a set fills it. A request
-    /// with no hints reads the set made of each worker's own end
-    /// ([`encode_offer`]). One whose references carry per-item hints reads
-    /// the second set, where an encoder that applies no hints hands to
-    /// nobody ([`hinted_encode_offer`]): the classic lines take no such
+    /// keeps four sets of columns made of its workers' ends of the encode
+    /// handoff, indexed by `(hints, detail)`, and the first request that reads
+    /// a set fills it. A request with no hints or detail reads the set made of
+    /// each worker's own end ([`encode_offer`]). One whose references carry
+    /// per-item hints or detail reads the matching capability-filtered set,
+    /// where an encoder that lacks the required capability hands to nobody
+    /// ([`media_ref_encode_offer`]): the classic lines take no such
     /// encoder for the request. Each item is stated its key as the text the
     /// classic encode policy is handed in its header, so a ring the engine
     /// is lent places the item where that policy's walk does. The one key
@@ -3704,11 +3772,10 @@ impl WorkerSelectionStage {
         stated: EncodeStated,
         kept: &'a mut EncodeKeys<'a>,
     ) -> placement::EncodeAsk<'a> {
-        let columns = if demand.encode.hints {
-            snapshot.encode_columns(true, hinted_encode_offer)
-        } else {
-            snapshot.encode_columns(false, encode_offer)
-        };
+        let columns =
+            snapshot.encode_columns(demand.encode.hints, demand.encode.detail, |worker| {
+                media_ref_encode_offer(worker, demand.encode.hints, demand.encode.detail)
+            });
         let EncodeKeys { texts, keys, one } = kept;
         *texts = encode_item_hashes
             .iter()
@@ -3922,6 +3989,18 @@ impl WorkerSelectionStage {
                 })
             {
                 EpdSelectionFailure::HintsNotApplied
+            } else if demand.encode.detail
+                && registered_encode.iter().any(|worker| {
+                    capable_for(
+                        worker,
+                        MediaDemands {
+                            detail: false,
+                            ..demand.encode
+                        },
+                    )
+                })
+            {
+                EpdSelectionFailure::DetailNotApplied
             } else if registered_encode.iter().any(|worker| {
                 PdProtocol::encode_handoff(worker.metadata().spec.runtime_type)
                     == Some(EncodeHandoff::Push)
@@ -3950,6 +4029,19 @@ impl WorkerSelectionStage {
                 })
             {
                 return Err(EpdSelectionFailure::HintsNotApplied);
+            }
+            let without_detail = MediaDemands {
+                detail: false,
+                ..demand.encode
+            };
+            if demand.encode.detail
+                && pair_admitted_by(&pairs, demand.wire, &|worker| {
+                    registered_encode
+                        .iter()
+                        .any(|e| capable_for(e, without_detail) && compatible(e, worker))
+                })
+            {
+                return Err(EpdSelectionFailure::DetailNotApplied);
             }
             return Err(EpdSelectionFailure::EcIncompatible);
         }
@@ -4193,11 +4285,32 @@ fn encode_item_hashes(
     multimodal::encode_routing_hashes(intermediate)
 }
 
+/// Canonical non-default `detail` spelling folded into [`media_ref_routing_hash`].
+///
+/// `"auto"`, `"default"`, and empty strings hash identically to an absent
+/// `detail` field so default-resolution items share encode-cache affinity.
+fn canonical_detail_for_hash(raw: Option<&str>) -> Option<String> {
+    let detail = raw?.trim();
+    if detail.is_empty()
+        || detail.eq_ignore_ascii_case("auto")
+        || detail.eq_ignore_ascii_case("default")
+    {
+        None
+    } else if detail.eq_ignore_ascii_case("low") {
+        Some("low".to_string())
+    } else if detail.eq_ignore_ascii_case("high") {
+        Some("high".to_string())
+    } else {
+        Some(detail.to_ascii_lowercase())
+    }
+}
+
 /// The encode routing key of one forwarded media reference: its modality,
-/// its URL and the per-item hints it carries. An encoder makes different
-/// output of one URL under different hints, so a hinted and an unhinted copy
-/// of it never share a key; a reference without hints keys as before the
-/// hints were part of it.
+/// its URL and the per-item hints and non-default `detail` it carries. An
+/// encoder makes different output of one URL under different hints or detail
+/// tiers, so copies with distinct overrides never share a key; a reference
+/// without hints (or with `"auto"` / `"default"` detail) keys as before hints
+/// were part of it.
 fn media_ref_routing_hash(item: &smg_grpc_client::vllm_proto::MediaRef) -> Vec<u8> {
     let mut hash = blake3::Hasher::new();
     hash.update(&item.modality.to_le_bytes());
@@ -4210,6 +4323,10 @@ fn media_ref_routing_hash(item: &smg_grpc_client::vllm_proto::MediaRef) -> Vec<u
     if let Some(fps) = hints.fps {
         hash.update(b"\0fps");
         hash.update(&fps.to_bits().to_le_bytes());
+    }
+    if let Some(detail) = canonical_detail_for_hash(hints.detail.as_deref()) {
+        hash.update(b"\0detail");
+        hash.update(detail.as_bytes());
     }
     hash.finalize().as_bytes().to_vec()
 }
@@ -4528,14 +4645,16 @@ fn encode_offer(worker: &dyn Worker) -> store::EncodeOffer {
     offer
 }
 
-/// [`encode_offer`] for a request whose references carry per-item hints.
-/// An encoder that applies no hints states no end there: it hands to
-/// nobody, as the classic lines take no such encoder for the request
-/// ([`multimodal::worker_applies_hints`]). A generation keeps these ends
-/// as a second set of columns: the first request with hints fills it, and
-/// no later one walks the encoders for them.
-fn hinted_encode_offer(worker: &dyn Worker) -> store::EncodeOffer {
-    if *worker.worker_type() == WorkerType::Encode && !multimodal::worker_applies_hints(worker) {
+/// [`encode_offer`] filtered by the request's per-item capability demands
+/// (`hints` for `max_long_side_pixel` / `fps`, `detail` for non-`auto`
+/// `detail`). An encode worker that lacks a required capability states no end
+/// there, keeping Grand Central's cached encode columns aligned with the
+/// classic selection filter.
+fn media_ref_encode_offer(worker: &dyn Worker, hints: bool, detail: bool) -> store::EncodeOffer {
+    if *worker.worker_type() == WorkerType::Encode
+        && ((hints && !multimodal::worker_applies_hints(worker))
+            || (detail && !multimodal::worker_takes_item_detail(worker)))
+    {
         return store::EncodeOffer::default();
     }
     encode_offer(worker)
@@ -7890,6 +8009,7 @@ mod tests {
             requires_media_refs: false,
             pipeline: PipelinePin::Any,
             hints: false,
+            detail: false,
         }
     }
 
@@ -8892,6 +9012,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                detail: false,
             },
             decode_vision: false,
             image_fanout: items,
@@ -9021,6 +9142,7 @@ mod tests {
                             pipeline: PipelinePin::Any,
                             refs_stripped_decode: false,
                             hints: false,
+                            detail: false,
                         },
                         decode_vision: false,
                         image_fanout: true,
@@ -9112,6 +9234,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                detail: false,
             },
             decode_vision: false,
             image_fanout: items,
@@ -9232,6 +9355,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                detail: false,
             },
             decode_vision: false,
             image_fanout: true,
@@ -9378,6 +9502,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                detail: false,
             },
             decode_vision: false,
             image_fanout: items,
@@ -9521,6 +9646,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                detail: false,
             },
             decode_vision: false,
             image_fanout: items,
@@ -10459,7 +10585,7 @@ mod tests {
             }
         }
         let snapshot = registry.get_routing_snapshot(model);
-        let columns = snapshot.encode_columns(false, encode_offer);
+        let columns = snapshot.encode_columns(false, false, encode_offer);
         let encoders = snapshot.pool(RoutingPool::GrpcEncode);
         let prefills = snapshot.pool(RoutingPool::GrpcPrefill);
         assert_eq!((encoders.len(), prefills.len()), (12, 12));
@@ -10958,7 +11084,7 @@ mod tests {
     ///
     /// - The classic lines hold the request to the encoders that apply
     ///   hints. For such a request the stage states to Grand Central that
-    ///   every other encoder hands to nobody ([`hinted_encode_offer`]).
+    ///   every other encoder hands to nobody ([`media_ref_encode_offer`]).
     ///   Each of four requests is placed on the second encoder.
     /// - A request of the same key whose reference carries no hints goes to
     ///   the first encoder, where its key falls: the hints alone move it.
@@ -12143,6 +12269,7 @@ mod tests {
                             pipeline: PipelinePin::Any,
                             refs_stripped_decode: false,
                             hints: false,
+                            detail: false,
                         },
                         decode_vision: false,
                         image_fanout: true,
@@ -12229,6 +12356,7 @@ mod tests {
                             pipeline: PipelinePin::Any,
                             refs_stripped_decode: false,
                             hints: false,
+                            detail: false,
                         },
                         decode_vision: false,
                         image_fanout: false,
@@ -12360,7 +12488,7 @@ mod tests {
             registry.register(Arc::new(worker)).unwrap();
         }
         let snapshot = registry.get_routing_snapshot(model);
-        let columns = snapshot.encode_columns(false, encode_offer);
+        let columns = snapshot.encode_columns(false, false, encode_offer);
         let at = |pool: RoutingPool, port: u16| {
             let url = format!("grpc://127.0.0.1:{port}");
             let mut listed = snapshot.pool(pool).iter();
@@ -12397,20 +12525,22 @@ mod tests {
 
         let asked_once =
             |_: &dyn Worker| -> store::EncodeOffer { panic!("the rule is asked once for a set") };
-        let again = snapshot.encode_columns(false, asked_once);
+        let again = snapshot.encode_columns(false, false, asked_once);
         assert!(std::ptr::eq(columns, again));
 
         // The requests whose references carry per-item hints read a set
         // of their own, made once too. No encoder of this fleet applies
         // hints, so each hands to nobody there: an entry an encoder and a
         // prefill all the same, and no class.
-        let hinted = snapshot.encode_columns(true, hinted_encode_offer);
+        let hinted = snapshot.encode_columns(true, false, |worker| {
+            media_ref_encode_offer(worker, true, false)
+        });
         assert!(!std::ptr::eq(columns, hinted));
         assert_eq!(hinted.facts.len(), 5);
         assert!(hinted.facts.iter().all(|of| *of == Default::default()));
         assert_eq!(hinted.prefill_classes[..], [0; 5]);
         assert!(!hinted.pushes);
-        let hinted_again = snapshot.encode_columns(true, asked_once);
+        let hinted_again = snapshot.encode_columns(true, false, asked_once);
         assert!(std::ptr::eq(hinted, hinted_again));
     }
 
@@ -12835,6 +12965,7 @@ mod tests {
                     pipeline: pin,
                     refs_stripped_decode: false,
                     hints: false,
+                    detail: false,
                 },
                 decode_vision: false,
                 image_fanout: false,
@@ -13219,6 +13350,7 @@ mod tests {
                                 pipeline: PipelinePin::Any,
                                 refs_stripped_decode: false,
                                 hints: false,
+                                detail: false,
                             },
                             decode_vision: true,
                             image_fanout,
@@ -13271,6 +13403,7 @@ mod tests {
                             pipeline: PipelinePin::Any,
                             refs_stripped_decode: false,
                             hints: false,
+                            detail: false,
                         },
                         decode_vision: true,
                         image_fanout: false,
@@ -13598,6 +13731,7 @@ mod tests {
                             pipeline: PipelinePin::Any,
                             refs_stripped_decode: false,
                             hints: false,
+                            detail: false,
                         },
                         decode_vision: grids,
                         image_fanout: false,
@@ -13641,6 +13775,7 @@ mod tests {
                                     pipeline: PipelinePin::Any,
                                     refs_stripped_decode: false,
                                     hints: false,
+                                    detail: false,
                                 },
                                 decode_vision: grids,
                                 image_fanout: false,
@@ -13660,6 +13795,7 @@ mod tests {
                             pipeline: PipelinePin::Any,
                             refs_stripped_decode: false,
                             hints: false,
+                            detail: false,
                         },
                         decode_vision: false,
                         image_fanout: false,
@@ -13833,6 +13969,7 @@ mod tests {
         pipeline: PipelinePin::Any,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
     const VISION: MediaDemands = MediaDemands {
         media_refs: false,
@@ -13840,6 +13977,7 @@ mod tests {
         pipeline: PipelinePin::Any,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
     /// References of a family only the gateway's own pipeline expands.
     const PIPELINE_REFS: MediaDemands = MediaDemands {
@@ -13848,6 +13986,7 @@ mod tests {
         pipeline: PipelinePin::Only,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
     /// Audio references, which the gateway's own pipeline does not take.
     const AUDIO_REFS: MediaDemands = MediaDemands {
@@ -13856,6 +13995,7 @@ mod tests {
         pipeline: PipelinePin::Never,
         refs_stripped_decode: false,
         hints: false,
+        detail: false,
     };
 
     /// A regular worker with `labels`, built as [`labeled_worker`] builds every
@@ -14315,12 +14455,12 @@ mod tests {
         assert_eq!(prefill.url(), "grpc://127.0.0.1:9371");
     }
 
-    /// An encoder's routing key covers a reference's hints: a hinted and an
-    /// unhinted copy of one URL key apart, as do two caps, while a reference
-    /// without hints keys by its modality and URL alone, as it always has.
+    /// An encoder's routing key covers a reference's hints and non-default
+    /// `detail`: distinct hints or detail tiers key apart, while `"auto"` and
+    /// `"default"` normalize to the plain key (identical to absent `detail`).
     #[test]
     fn a_hinted_reference_keys_its_encoder_apart_from_the_unhinted_copy() {
-        let reference = |max_long_side_pixel, fps| {
+        let reference = |max_long_side_pixel, fps, detail: Option<&str>| {
             let mut reference = vllm::MediaRef {
                 modality: smg_grpc_client::common_proto::Modality::Video as i32,
                 url: "https://a/1.mp4".to_string(),
@@ -14329,20 +14469,39 @@ mod tests {
             reference.set_item_hints(smg_grpc_client::MediaItemHints {
                 max_long_side_pixel,
                 fps,
+                detail: detail.map(str::to_string),
             });
             reference
         };
-        let plain = media_ref_routing_hash(&reference(None, None));
+        let plain = media_ref_routing_hash(&reference(None, None, None));
         let mut legacy = blake3::Hasher::new();
         legacy.update(&(smg_grpc_client::common_proto::Modality::Video as i32).to_le_bytes());
         legacy.update(b"https://a/1.mp4");
         assert_eq!(plain, legacy.finalize().as_bytes().to_vec());
+        assert_eq!(
+            plain,
+            media_ref_routing_hash(&reference(None, None, Some("auto"))),
+            "auto detail hashes identically to absent detail"
+        );
+        assert_eq!(
+            plain,
+            media_ref_routing_hash(&reference(None, None, Some("DEFAULT"))),
+            "default detail hashes identically to absent detail"
+        );
+        assert_eq!(
+            media_ref_routing_hash(&reference(None, None, Some("low"))),
+            media_ref_routing_hash(&reference(None, None, Some("LOW"))),
+            "detail hashing is case-insensitive"
+        );
         let keys = [
             plain,
-            media_ref_routing_hash(&reference(Some(504), None)),
-            media_ref_routing_hash(&reference(Some(1008), None)),
-            media_ref_routing_hash(&reference(None, Some(2.0))),
-            media_ref_routing_hash(&reference(Some(504), Some(2.0))),
+            media_ref_routing_hash(&reference(Some(504), None, None)),
+            media_ref_routing_hash(&reference(Some(1008), None, None)),
+            media_ref_routing_hash(&reference(None, Some(2.0), None)),
+            media_ref_routing_hash(&reference(Some(504), Some(2.0), None)),
+            media_ref_routing_hash(&reference(None, None, Some("low"))),
+            media_ref_routing_hash(&reference(None, None, Some("high"))),
+            media_ref_routing_hash(&reference(Some(504), None, Some("low"))),
         ];
         let distinct: std::collections::HashSet<_> = keys.iter().collect();
         assert_eq!(distinct.len(), keys.len(), "every hint set keys apart");
@@ -14644,6 +14803,7 @@ mod tests {
             pipeline: PipelinePin::Any,
             refs_stripped_decode: false,
             hints: false,
+            detail: false,
         };
         let refs_with_vision = [
             ("mm_processor", "inprocess"),
@@ -15219,6 +15379,7 @@ mod tests {
                 pipeline: pin,
                 refs_stripped_decode: false,
                 hints: false,
+                detail: false,
             };
             let accepts_refs = |worker: &dyn Worker| demands.accepts_refs(worker);
             let selected = stage.select_pd_pair(
@@ -15417,6 +15578,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                detail: false,
                 partition: CachePartitionDemand::default(),
             },
             "a single-sample image: the prefill side takes the pixels, the decode side is stripped"
@@ -15431,6 +15593,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode: false,
                 hints: false,
+                detail: false,
                 partition: CachePartitionDemand::default(),
             },
             "what the decode side cannot run without the encoder, the prefill side cannot either"
@@ -17443,6 +17606,7 @@ mod tests {
             pipeline: PipelinePin::Any,
             refs_stripped_decode: true,
             hints: true,
+            detail: false,
         };
         assert!(
             media.accepts_refs(prefill.as_ref()),
@@ -17515,6 +17679,7 @@ mod tests {
             pipeline: PipelinePin::Any,
             refs_stripped_decode: true,
             hints: false,
+            detail: false,
         };
         let on = |runtime: RuntimeType,
                   worker_type: WorkerType,
@@ -17684,6 +17849,7 @@ mod tests {
                 pipeline: PipelinePin::Any,
                 refs_stripped_decode,
                 hints,
+                detail: false,
             };
             // The decode worker is kept out, as a failed attempt's is.
             let admitted = |worker: &dyn Worker| {
@@ -17770,8 +17936,11 @@ mod tests {
                 prep,
                 None,
                 Some(&plan),
-                PipelinePin::Any,
-                false,
+                MediaRefSelection {
+                    pipeline: PipelinePin::Any,
+                    hints: false,
+                    detail: false,
+                },
             );
             (
                 inputs.demand.refs_stripped_decode,
@@ -17798,8 +17967,11 @@ mod tests {
             prep,
             None,
             Some(&plan),
-            PipelinePin::Any,
-            false,
+            MediaRefSelection {
+                pipeline: PipelinePin::Any,
+                hints: false,
+                detail: false,
+            },
         );
         assert!(
             !inputs.media.accepts_refs(lmo_decode.as_ref()),
@@ -19428,6 +19600,54 @@ mod tests {
         ));
     }
 
+    /// A moved decode must also advertise `mm_item_detail` when the retained
+    /// wire forwards per-item `detail`: a worker with `mm_item_hints` alone is
+    /// rejected, while a plain wire still moves to it.
+    #[test]
+    fn a_moved_decode_applies_the_detail_its_wire_forwards() {
+        let decode = |applies_detail: bool| {
+            BasicWorkerBuilder::new("grpc://decode:30001")
+                .worker_type(WorkerType::Decode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .label("mm_processor", multimodal::GATEWAY_PIPELINE_PROCESSOR)
+                .label("mm_item_hints", "true")
+                .label(
+                    "mm_item_detail",
+                    if applies_detail { "true" } else { "false" },
+                )
+                .build()
+        };
+        let first = decode(true);
+        let detailed = WireConstraint {
+            requires_media_refs: true,
+            detail: true,
+            ..grpc_wire(RuntimeType::Vllm)
+        };
+        let plain = WireConstraint {
+            detail: false,
+            ..detailed
+        };
+        assert!(takes_the_built_request(
+            &first,
+            &decode(true),
+            "m",
+            detailed,
+            false
+        ));
+        assert!(
+            !takes_the_built_request(&first, &decode(false), "m", detailed, false),
+            "a decode without mm_item_detail must not take a detailed wire"
+        );
+        assert!(takes_the_built_request(
+            &first,
+            &decode(false),
+            "m",
+            plain,
+            false
+        ));
+    }
+
     /// Build a 2E+1P+1D SGLang managed EPD registry for encode-pool overload tests.
     fn prepared_epd_overload_fixture(
         overload_shed: bool,
@@ -19504,6 +19724,7 @@ mod tests {
                     pipeline: PipelinePin::Any,
                     refs_stripped_decode: false,
                     hints: false,
+                    detail: false,
                 },
                 decode_vision: false,
                 image_fanout: false,
@@ -19542,6 +19763,7 @@ mod tests {
                     pipeline: PipelinePin::Any,
                     refs_stripped_decode: false,
                     hints: false,
+                    detail: false,
                 },
                 decode_vision: false,
                 image_fanout: false,
@@ -19597,6 +19819,7 @@ mod tests {
                         pipeline: PipelinePin::Any,
                         refs_stripped_decode: false,
                         hints: false,
+                        detail: false,
                     },
                     decode_vision: false,
                     image_fanout: false,
@@ -19657,6 +19880,7 @@ mod tests {
                         pipeline: PipelinePin::Any,
                         refs_stripped_decode: false,
                         hints: false,
+                        detail: false,
                     },
                     decode_vision: false,
                     image_fanout: false,
@@ -19698,6 +19922,7 @@ mod tests {
                             pipeline: PipelinePin::Any,
                             refs_stripped_decode: false,
                             hints: false,
+                            detail: false,
                         },
                         decode_vision: false,
                         image_fanout: false,

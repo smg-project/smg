@@ -237,9 +237,9 @@ pub struct ModelWorkerSnapshot {
     /// `routers::grpc::multimodal`, so this module depends on that one.
     media: OnceLock<MediaFacts>,
     /// What an encode request's decision reads of the encoders and the
-    /// prefills beside their lists (see [`Self::encode_columns`]): the
-    /// plain set, and the set of a request whose references carry hints.
-    encode_columns: [OnceLock<EncodeColumns>; 2],
+    /// prefills beside their lists (see [`Self::encode_columns`]): indexed by
+    /// `(hints, detail)` capability requirements.
+    encode_columns: [OnceLock<EncodeColumns>; 4],
     /// The consistent-hash ring over the URLs of this generation's members
     /// (see [`Self::hash_ring`]).
     hash_ring: OnceLock<Arc<HashRing>>,
@@ -249,6 +249,8 @@ pub struct ModelWorkerSnapshot {
 }
 
 impl ModelWorkerSnapshot {
+    /// Wrap a `WorkerSnapshot` with empty lazy caches for pools, PD pairs,
+    /// capability summaries, and per-hint/detail encode columns.
     fn new(all: WorkerSnapshot) -> Self {
         Self {
             all,
@@ -258,7 +260,7 @@ impl ModelWorkerSnapshot {
             window_floors: std::array::from_fn(|_| OnceLock::new()),
             labels: OnceLock::new(),
             media: OnceLock::new(),
-            encode_columns: [OnceLock::new(), OnceLock::new()],
+            encode_columns: std::array::from_fn(|_| OnceLock::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
         }
@@ -372,9 +374,11 @@ impl ModelWorkerSnapshot {
     pub(crate) fn encode_columns(
         &self,
         hinted: bool,
+        detailed: bool,
         offer: impl Fn(&dyn Worker) -> EncodeOffer,
     ) -> &EncodeColumns {
-        self.encode_columns[usize::from(hinted)].get_or_init(|| {
+        let slot = usize::from(hinted) | (usize::from(detailed) << 1);
+        self.encode_columns[slot].get_or_init(|| {
             let encoders = self.pool(RoutingPool::GrpcEncode);
             let prefills = self.pool(RoutingPool::GrpcPrefill);
             let offers = |pool: &WorkerSnapshot| -> Vec<EncodeOffer> {

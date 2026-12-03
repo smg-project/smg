@@ -510,6 +510,7 @@ async fn a_request_the_stage_does_not_ask_waits_for_nobody() {
         requires_media_refs: false,
         pipeline: PipelinePin::Any,
         hints: false,
+        detail: false,
     };
     let mut naming = HeaderMap::new();
     naming.insert("x-smg-target-worker", HeaderValue::from_static("0"));

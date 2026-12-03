@@ -454,9 +454,10 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
         EpdSelectionFailure::DecodeVisionUnsupported => named("decode_vision_unsupported"),
         EpdSelectionFailure::EncodeNotSupported => named("encode_not_supported"),
         EpdSelectionFailure::EncodeVisionUnsupported => named("encode_vision_unsupported"),
-        // No row of the recorder's sheet carries per-item hints, so none
-        // records this refusal. It has its name all the same.
+        // No row of the recorder's sheet carries per-item hints or detail, so
+        // none records these refusals. They have their names all the same.
         EpdSelectionFailure::HintsNotApplied => named("hints_not_applied"),
+        EpdSelectionFailure::DetailNotApplied => named("detail_not_applied"),
         // No row of the sheet carries a cache partition field.
         EpdSelectionFailure::CachePartitionUnsupported(_) => named("cache_partition_not_supported"),
         EpdSelectionFailure::Placement(failure) => Answer::Refused {
@@ -798,6 +799,7 @@ impl Bed {
                     pipeline: PipelinePin::Any,
                     refs_stripped_decode: false,
                     hints: false,
+                    detail: false,
                 },
                 decode_vision: request.decode_images,
                 image_fanout: request.fanout,

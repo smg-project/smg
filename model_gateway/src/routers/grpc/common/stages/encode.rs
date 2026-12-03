@@ -641,9 +641,9 @@ pub(crate) fn plan_prepared_input(
     check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
     let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;
     // The prepared-input wire carries a reference's URL and detail alone:
-    // an item's per-item hints have no field there, so a hinted request is
-    // refused, never served unsized.
-    if refs.items.iter().any(vllm::MediaRef::has_item_hints) {
+    // an item's sizing/sampling hints have no field there, so a hinted request
+    // is refused, never served unsized.
+    if refs.items.iter().any(vllm::MediaRef::has_sizing_hints) {
         return Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported));
     }
     let mut total_bytes: usize = 0;

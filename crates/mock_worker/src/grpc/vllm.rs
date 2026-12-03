@@ -79,10 +79,18 @@ pub(super) fn asked(request: &vllm::GenerateRequest) -> Value {
         })
         .chain(references().map(|item| {
             let hints = item.item_hints();
-            let key = match (hints.max_long_side_pixel, hints.fps) {
-                (None, None) => format!("{}\n{}", item.modality, item.url),
-                (cap, fps) => format!(
+            let key = match (
+                hints.max_long_side_pixel,
+                hints.fps,
+                hints.detail.as_deref(),
+            ) {
+                (None, None, None) => format!("{}\n{}", item.modality, item.url),
+                (cap, fps, None) => format!(
                     "{}\n{}\nmax_long_side_pixel={cap:?}\nfps={fps:?}",
+                    item.modality, item.url
+                ),
+                (cap, fps, Some(detail)) => format!(
+                    "{}\n{}\nmax_long_side_pixel={cap:?}\nfps={fps:?}\ndetail={detail:?}",
                     item.modality, item.url
                 ),
             };
@@ -696,18 +704,23 @@ fn encoder_completion(
 }
 
 /// The hash an encode worker gives a media reference: a digest of its
-/// modality and URL (FNV-1a over the bytes), with its per-item hints when it
-/// carries some, hex under a `mock-` prefix, the same for the same
-/// reference. A reference without hints hashes as it did before hints
+/// modality and URL (FNV-1a over the bytes), with its per-item hints and
+/// detail when it carries some, hex under a `mock-` prefix, the same for the
+/// same reference. A reference without hints hashes as it did before hints
 /// existed.
 fn reference_hash(item: &vllm::MediaRef) -> String {
     let hints = item.item_hints();
-    let hinted = hints.is_set().then(|| {
-        format!(
-            "\nmax_long_side_pixel={:?}\nfps={:?}",
-            hints.max_long_side_pixel, hints.fps
-        )
-    });
+    let hinted = match (
+        hints.max_long_side_pixel,
+        hints.fps,
+        hints.detail.as_deref(),
+    ) {
+        (None, None, None) => None,
+        (cap, fps, None) => Some(format!("\nmax_long_side_pixel={cap:?}\nfps={fps:?}")),
+        (cap, fps, Some(detail)) => Some(format!(
+            "\nmax_long_side_pixel={cap:?}\nfps={fps:?}\ndetail={detail:?}"
+        )),
+    };
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in item
         .modality
@@ -817,6 +830,7 @@ fn set_field(info: &mut vllm::GetServerInfoResponse, key: &str, value: &Value) {
         }
         "mm_device_do_normalize" => info.mm_device_do_normalize = flag(),
         "mm_item_hints" => info.mm_item_hints = flag(),
+        "mm_item_detail" => info.mm_item_detail = flag(),
         // The model info's, read there.
         "supports_vision" => {}
         other => tracing::warn!(
@@ -1558,6 +1572,7 @@ mod tests {
         set_field(&mut info, "kv_engine_id", &json!("engine-a"));
         set_field(&mut info, "mm_device_do_normalize", &json!(true));
         set_field(&mut info, "mm_item_hints", &json!("true"));
+        set_field(&mut info, "mm_item_detail", &json!("true"));
         set_field(&mut info, "supports_ec_transfer", &json!("true"));
         set_field(&mut info, "ec_role", &json!("ec_consumer"));
         set_field(&mut info, "ec_connector", &json!("ECMooncakeConnector"));
@@ -1573,6 +1588,7 @@ mod tests {
         );
         assert!(info.mm_device_do_normalize);
         assert!(info.mm_item_hints);
+        assert!(info.mm_item_detail);
         assert_eq!(
             (
                 info.supports_ec_transfer,
@@ -1940,10 +1956,23 @@ mod tests {
             reference(smg_grpc_client::MediaItemHints {
                 max_long_side_pixel: Some(cap),
                 fps: None,
+                detail: None,
+            })
+        };
+        let detailed = |detail: &str| {
+            reference(smg_grpc_client::MediaItemHints {
+                max_long_side_pixel: None,
+                fps: None,
+                detail: Some(detail.to_string()),
             })
         };
         assert_ne!(reference_hash(&plain), reference_hash(&capped(504)));
         assert_ne!(reference_hash(&capped(504)), reference_hash(&capped(1008)));
+        assert_ne!(reference_hash(&plain), reference_hash(&detailed("low")));
+        assert_ne!(
+            reference_hash(&detailed("low")),
+            reference_hash(&detailed("high"))
+        );
         let mut legacy: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in plain
             .modality
@@ -1977,14 +2006,29 @@ mod tests {
         let capped = asked_with(smg_grpc_client::MediaItemHints {
             max_long_side_pixel: Some(504),
             fps: None,
+            detail: None,
         });
         let sampled = asked_with(smg_grpc_client::MediaItemHints {
             max_long_side_pixel: None,
             fps: Some(2.0),
+            detail: None,
+        });
+        let low_detail = asked_with(smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: None,
+            fps: None,
+            detail: Some("low".to_string()),
+        });
+        let high_detail = asked_with(smg_grpc_client::MediaItemHints {
+            max_long_side_pixel: None,
+            fps: None,
+            detail: Some("high".to_string()),
         });
         assert_ne!(plain, capped);
         assert_ne!(plain, sampled);
         assert_ne!(capped, sampled);
+        assert_ne!(plain, low_detail);
+        assert_ne!(low_detail, high_detail);
+        assert_ne!(capped, low_detail);
         let legacy = media_id(
             "",
             format!("{}\nhttp://a/1", common::Modality::Video as i32).as_bytes(),

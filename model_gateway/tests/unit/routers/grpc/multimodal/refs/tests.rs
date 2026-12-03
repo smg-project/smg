@@ -976,8 +976,25 @@ fn worker_mode_preprocesses_hinted_items_itself() {
     );
 }
 
+/// A worker that processes media references and applies both per-item sizing
+/// hints (`mm_item_hints`) and per-item `detail` (`mm_item_detail`).
+fn applies_hints_and_detail(url: &str) -> Arc<dyn Worker> {
+    worker(
+        url,
+        RuntimeType::Vllm,
+        ConnectionMode::Grpc,
+        &[
+            (MM_PROCESSOR_LABEL, GATEWAY_PIPELINE_PROCESSOR),
+            (MM_MEDIA_REF_SCHEMES_LABEL, "http,https,data"),
+            (MM_ITEM_HINTS_LABEL, "true"),
+            (MM_ITEM_DETAIL_LABEL, "true"),
+        ],
+    )
+}
+
 /// A worker that processes media references and applies their per-item
-/// hints: the Rust servicer on the gateway's own pipeline.
+/// hints: the Rust servicer on the gateway's own pipeline (older than
+/// `mm_item_detail`).
 fn applies_hints(url: &str) -> Arc<dyn Worker> {
     worker(
         url,
@@ -1251,11 +1268,11 @@ fn a_hinted_request_pinned_to_sglang_keeps_the_router_pipeline() {
     assert_eq!(resolve(false), Some(MmProcessing::Worker));
 }
 
-/// A hinted image that sets its `detail` stays with the router's pipeline,
-/// which applies the detail a media reference has no field for: under
-/// `worker` placement it is preprocessed here (`hint_fallback`) even for a
-/// fleet that applies hints. `auto`, the default, is no detail of its own and
-/// forwards.
+/// A hinted image that sets a non-default `detail` stays with the router's
+/// pipeline when the fleet does not advertise `mm_item_detail`: under `worker`
+/// placement it is preprocessed here (`hint_fallback`) even when the fleet
+/// applies sizing hints (`mm_item_hints`). `auto`, the default, sets no
+/// explicit detail and forwards.
 #[test]
 fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
     let components = components(MmProcessingMode::Worker);
@@ -1284,6 +1301,166 @@ fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
             "{detail:?}"
         );
     }
+}
+
+/// Per-item `detail` (`low`/`high`) forwards to a fleet whose workers all
+/// advertise `mm_item_detail=true`, falls back to the router on an old or
+/// mixed fleet (never silently dropping `detail`, even without other hints),
+/// and omits `auto` from the wire so older workers serve it directly.
+#[test]
+fn image_detail_forwards_only_to_mm_item_detail_fleet_and_never_silently_drops() {
+    let worker_components = components(MmProcessingMode::Worker);
+    let auto_components = components(MmProcessingMode::Auto);
+    let placeholders = image_and_video_placeholders();
+
+    let detail_only = |detail| {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail,
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+    };
+    let hinted_and_detailed = |detail| {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail,
+            uuid: None,
+            max_long_side_pixel: Some(504),
+        }])
+    };
+
+    let capable_fleet = registry_with(vec![
+        applies_hints_and_detail("grpc://127.0.0.1:9942"),
+        applies_hints_and_detail("grpc://127.0.0.1:9943"),
+    ]);
+    let old_fleet = registry_with(vec![
+        applies_hints("grpc://127.0.0.1:9944"),
+        applies_hints("grpc://127.0.0.1:9945"),
+    ]);
+    let mixed_fleet = registry_with(vec![
+        applies_hints_and_detail("grpc://127.0.0.1:9946"),
+        applies_hints("grpc://127.0.0.1:9947"),
+    ]);
+    let inprocess_fleet = registry_with(vec![applies_no_hints("grpc://127.0.0.1:9948")]);
+
+    // Capable fleet: forwards both detail-only and hinted+detailed images.
+    for p in [
+        detail_only(Some(ImageDetail::Low)),
+        detail_only(Some(ImageDetail::High)),
+        hinted_and_detailed(Some(ImageDetail::Low)),
+        hinted_and_detailed(Some(ImageDetail::High)),
+    ] {
+        assert_eq!(
+            resolve_mm_processing(&worker_components, &capable_fleet, MODEL, &p, &placeholders),
+            Ok(MmProcessing::Worker)
+        );
+    }
+    assert_eq!(
+        resolve_mm_processing(
+            &auto_components,
+            &capable_fleet,
+            MODEL,
+            &detail_only(Some(ImageDetail::Low)),
+            &placeholders
+        ),
+        Ok(MmProcessing::Worker)
+    );
+
+    // Old, mixed, or inprocess fleets: never silently drop `detail` under
+    // either `worker` or `auto` placement.
+    for (name, fleet) in [
+        ("old smg", &old_fleet),
+        ("mixed smg", &mixed_fleet),
+        ("inprocess", &inprocess_fleet),
+    ] {
+        for detail in [Some(ImageDetail::Low), Some(ImageDetail::High)] {
+            assert_eq!(
+                resolve_mm_processing(
+                    &worker_components,
+                    fleet,
+                    MODEL,
+                    &detail_only(detail),
+                    &placeholders
+                ),
+                Ok(MmProcessing::Router),
+                "{name} worker mode must fall back for {detail:?}"
+            );
+            assert_eq!(
+                resolve_mm_processing(
+                    &auto_components,
+                    fleet,
+                    MODEL,
+                    &detail_only(detail),
+                    &placeholders
+                ),
+                Ok(MmProcessing::Router),
+                "{name} auto mode must fall back for {detail:?}"
+            );
+        }
+        // `auto` detail normalizes to absent on the wire and forwards cleanly.
+        assert_eq!(
+            resolve_mm_processing(
+                &worker_components,
+                fleet,
+                MODEL,
+                &detail_only(Some(ImageDetail::Auto)),
+                &placeholders
+            ),
+            Ok(MmProcessing::Worker),
+            "{name} worker mode forwards auto detail without mm_item_detail"
+        );
+    }
+
+    // Wire assembly emits `"low"`/`"high"` and omits `auto`/`None`.
+    let assembled = assemble_media_refs(&plan(vec![
+        MediaContentPart::ImageUrl {
+            url: "https://a/low.png".to_string().into(),
+            detail: Some(ImageDetail::Low),
+            uuid: None,
+            max_long_side_pixel: None,
+        },
+        MediaContentPart::ImageUrl {
+            url: "https://a/high.png".to_string().into(),
+            detail: Some(ImageDetail::High),
+            uuid: None,
+            max_long_side_pixel: Some(504),
+        },
+        MediaContentPart::ImageUrl {
+            url: "https://a/auto.png".to_string().into(),
+            detail: Some(ImageDetail::Auto),
+            uuid: None,
+            max_long_side_pixel: None,
+        },
+    ]))
+    .expect("assemble refs");
+    assert_eq!(assembled.items[0].detail.as_deref(), Some("low"));
+    assert_eq!(assembled.items[1].detail.as_deref(), Some("high"));
+    assert_eq!(assembled.items[1].max_long_side_pixel, Some(504));
+    assert_eq!(assembled.items[2].detail, None);
+
+    // Selection backstop refuses a worker without `mm_item_detail`.
+    let low_plan = detail_only(Some(ImageDetail::Low));
+    assert_eq!(
+        ensure_selection_supports_media_refs(
+            &WorkerSelection::Single {
+                worker: applies_hints("grpc://127.0.0.1:9949").into(),
+            },
+            &low_plan,
+            PipelinePin::Any,
+            false,
+        ),
+        Err(MmRefsError::DetailNotAppliedBySelection)
+    );
+    ensure_selection_supports_media_refs(
+        &WorkerSelection::Single {
+            worker: applies_hints_and_detail("grpc://127.0.0.1:9950").into(),
+        },
+        &low_plan,
+        PipelinePin::Any,
+        false,
+    )
+    .expect("worker with mm_item_detail passes backstop");
 }
 
 /// A hinted image of a family the engine's processor does not expand is
@@ -1901,9 +2078,9 @@ fn hint_detection_builds_no_data_url() {
     ]);
     // Warm the one-time caches on the path (the env-read byte caps) so
     // the counter measures the per-request cost alone.
-    assert_eq!(plan_carries_hints(&plan), Ok(false));
+    assert_eq!(plan_carries_hints(&plan), Ok(PlanHints::default()));
     let bytes = bytes_allocated_during(|| {
-        assert_eq!(plan_carries_hints(&plan), Ok(false));
+        assert_eq!(plan_carries_hints(&plan), Ok(PlanHints::default()));
     });
     assert_eq!(bytes, 0, "detection allocated {bytes} bytes");
 }

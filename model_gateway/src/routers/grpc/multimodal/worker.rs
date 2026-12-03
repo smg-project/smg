@@ -2377,6 +2377,7 @@ mod tests {
                 hints: MediaItemHints {
                     max_long_side_pixel: Some(1000),
                     fps: None,
+                    detail: None,
                 },
                 ..item.clone()
             };
@@ -2485,6 +2486,7 @@ mod tests {
         MediaItemHints {
             max_long_side_pixel,
             fps,
+            detail: None,
         }
     }
 

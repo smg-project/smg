@@ -298,6 +298,8 @@ fn the_plan_shares_a_messages_base64_image_text() {
 fn test_parse_detail() {
     assert_eq!(parse_detail("auto"), Some(ImageDetail::Auto));
     assert_eq!(parse_detail("Auto"), Some(ImageDetail::Auto));
+    assert_eq!(parse_detail("default"), Some(ImageDetail::Auto));
+    assert_eq!(parse_detail("DEFAULT"), Some(ImageDetail::Auto));
     assert_eq!(parse_detail("LOW"), Some(ImageDetail::Low));
     assert_eq!(parse_detail("high"), Some(ImageDetail::High));
     assert_eq!(parse_detail("unknown"), None);

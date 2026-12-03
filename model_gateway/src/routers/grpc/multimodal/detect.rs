@@ -260,10 +260,11 @@ fn media_parts_as_rendered(
     )))
 }
 
-/// Parse OpenAI detail string to multimodal ImageDetail enum.
+/// Parse an OpenAI or MiniMax detail string (`auto`, `default`, `low`, `high`)
+/// to multimodal [`ImageDetail`].
 fn parse_detail(detail: &str) -> Option<ImageDetail> {
     match detail.to_ascii_lowercase().as_str() {
-        "auto" => Some(ImageDetail::Auto),
+        "auto" | "default" => Some(ImageDetail::Auto),
         "low" => Some(ImageDetail::Low),
         "high" => Some(ImageDetail::High),
         _ => None,
