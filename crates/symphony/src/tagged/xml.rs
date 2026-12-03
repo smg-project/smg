@@ -689,9 +689,9 @@ impl Assembler {
     /// have written leaves as its bytes, `Dropped { MalformedCall }`, as they arrive
     /// ([`Self::push_fragment`]). Nothing inside it is counted again or makes the call less
     /// whole ([`Self::report`]), but for a nesting past [`DEEPEST`], which refuses every byte
-    /// from its tag on, the call's end finding an element inside it before its text's close or
-    /// its first child ([`Self::end_skip`]), and a close that leaves the element with an inner
-    /// close left out ([`Self::close_tag`]). The whitespace carried before the tag is the
+    /// from its tag on, the call's end finding it, or an element inside it, before its text's
+    /// close or its first child ([`Self::end_skip`]), and a close that leaves the element with an
+    /// inner close left out ([`Self::close_tag`]). The whitespace carried before the tag is the
     /// template's.
     #[cold]
     #[inline(never)]

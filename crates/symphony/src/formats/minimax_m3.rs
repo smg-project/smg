@@ -2187,5 +2187,31 @@ mod tests {
                 .collect();
             assert_eq!(malformed(&events), reasons, "{output}");
         }
+        // A streamed string the stop finds open in the second value drops quietly, and the stop
+        // still says once that it ended the call, as it closes the string without the repeat.
+        let tools = declared(
+            "f",
+            value!({"type": "object", "properties": {"city": {"type": "string"}}}),
+        );
+        let output = format!("{head}{}", separated("<city>A</city><city>B"));
+        let read = |pieces: &[&str]| {
+            drive_to(
+                &mut Engine::new(minimax_m3(), tools.clone()),
+                "",
+                pieces,
+                EngineFinish::Stop,
+            )
+        };
+        crate::testing::the_same_at_every_cut(read, &output);
+        let events = read(&[&output]);
+        assert_eq!(arguments_of(&events, 0), r#"{"city": "A"}"#);
+        assert_eq!(endings(&events), [(0, CallEnd::Stop)]);
+        assert_eq!(
+            malformed(&events),
+            [
+                (String::new(), MalformedReason::KeyWrittenTwice),
+                (String::new(), MalformedReason::OpenAtTheStop),
+            ]
+        );
     }
 }
