@@ -4820,6 +4820,27 @@ const PICKS_IN_ORDER: &str = "passthrough";
 /// ([`Engine::made_by_a_catalog`]).
 const DRAWS_ONE: [&str; 2] = ["best", "random"];
 
+/// The crate's own pickers, by name, that read no score: the rotation
+/// takes its turn, `random` draws, and `passthrough` takes the first row
+/// its test keeps, whatever a scorer wrote of a row. So a scorer beside
+/// one of them moves no pick. `best` is not listed: it takes the best
+/// score, and draws only among scores that tie. The names are read as the
+/// rotation's is ([`TURNS_ITS_SET`]): only for an engine whose builder
+/// says a catalog made its pickers ([`Engine::made_by_a_catalog`]).
+const PICKS_BY_NO_SCORE: [&str; 3] = ["passthrough", "random", "round-robin"];
+
+/// The crate's own scorer, by name, that only scores: `least-cost` as a
+/// document's build makes it where no term of it names a send or a
+/// signal. That type's own doc says what puts it here. Under a picker
+/// that reads no score ([`PICKS_BY_NO_SCORE`]) nothing reads what such a
+/// scorer writes, so the engine leaves it unasked at a single request's
+/// place ([`Engine::leave_unasked`]). The name does not tell the type: a
+/// build makes another under it for a term that names a send, and a third
+/// for one that names a signal. The one reader of this list tells them
+/// apart by what the builder says of the profile. The name is read as the
+/// pickers' are: only for an engine a catalog made.
+const ONLY_SCORES: &str = "least-cost";
+
 /// Which of the crate's own pickers a profile's picker is, of the three
 /// kinds that pick among a part of a list as among a list: one kind at the
 /// most. The builder that made the pickers says it
@@ -4890,6 +4911,46 @@ impl Engine {
                 *in_order = profile.picker.name() == PICKS_IN_ORDER;
             }
         }
+    }
+
+    /// Says which profiles' scorers are left unasked at a single request's
+    /// place, as the document road does behind its build ([`Self::built`]).
+    /// Such a profile's picker is one of the crate's own that read no
+    /// score ([`PICKS_BY_NO_SCORE`]), and each of its scorers is the
+    /// crate's own that only scores ([`ONLY_SCORES`]). The scorer's name
+    /// stands for three types, and two of them do more than score.
+    /// `sent_of` says, beside each profile, the count of sends a stage of
+    /// it asked its build for: the build makes the type that reads sends
+    /// where a term names one. A profile any stage of which asked for
+    /// that count is asked whole. The type that reads a signal says that
+    /// it reads the signal cells ([`Needs::signal_cells`]). A profile of
+    /// no scorer is said the same word, and nothing reads it there: no
+    /// scorer of it can stand in the way.
+    ///
+    /// The one reader of the two lists, asked once a build. An engine
+    /// built in code is not asked: a stage of any name there may be its
+    /// host's own.
+    pub(crate) fn leave_unasked(&mut self, sent_of: &[Option<usize>]) {
+        let only_scores = |stage: &WeightedScorer| {
+            stage.scorer.name() == ONLY_SCORES && !stage.scorer.needs().signal_cells
+        };
+        let profiles = self.profiles.iter().zip(sent_of);
+        for (unasked, (profile, sent)) in self.unasked.iter_mut().zip(profiles) {
+            *unasked = PICKS_BY_NO_SCORE.contains(&profile.picker.name())
+                && sent.is_none()
+                && profile.scorers.iter().all(only_scores);
+        }
+    }
+
+    /// Whether the scorers of the profile at `position` are left unasked
+    /// at a single request's place ([`Self::leave_unasked`]): one pick
+    /// decides such a place as it decides a place of no scorer
+    /// ([`Self::place_for`]). No for a position past this document's
+    /// profiles, and for every profile of an engine built in code.
+    #[inline]
+    pub(crate) fn scorers_unasked(&self, position: u16) -> bool {
+        let unasked = self.unasked.get(usize::from(position));
+        unasked.is_some_and(|unasked| *unasked)
     }
 
     /// Which of the crate's own pickers that pick among a part of a list
@@ -6337,6 +6398,12 @@ pub struct Engine {
     /// kind at the most. A labelled place reads this one word
     /// ([`Self::own_picker`]). No profile's is in an engine built in code.
     own_pickers: Box<[Option<OwnPicker>]>,
+    /// Per profile, whether its scorers are left unasked at a single
+    /// request's place ([`Self::scorers_unasked`]): its picker reads no
+    /// score and each of its scorers only scores, by the word of the
+    /// builder that made the stages ([`Self::leave_unasked`]). No
+    /// profile's are in an engine built in code.
+    unasked: Box<[bool]>,
     /// Each mask a binding is held to ([`Self::hold_to_labels`]), once and
     /// ascending, kept as the validator holds each binding. A list reads
     /// the order of its cuts here ([`Self::label_masks`]), and a labelled
@@ -7986,6 +8053,7 @@ impl Engine {
         // may be a host's, whatever name it answers.
         let own_pickers: Box<[Option<OwnPicker>]> = profiles.iter().map(|_| None).collect();
         let set_turns: Box<[bool]> = profiles.iter().map(|_| false).collect();
+        let unasked = set_turns.clone();
         #[cfg(feature = "in-process")]
         let picks_in_order = set_turns.clone();
         #[cfg(feature = "in-process")]
@@ -8334,6 +8402,7 @@ impl Engine {
             named_by,
             row_tests,
             own_pickers,
+            unasked,
             #[cfg(feature = "in-process")]
             held_masks: Vec::new(),
             set_turns,
