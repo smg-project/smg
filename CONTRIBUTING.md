@@ -222,17 +222,19 @@ Add `"exclusive":true` to use the original `runner` and container options with
 whole-host exclusion. Without `resources`, existing behavior is unchanged.
 `nodes` defaults to one; Actions admission currently supports one host only.
 `gpu_tier` continues to select tests/models, while `gpus_per_node` describes the
-reservation and must match the shared runner's pre-acquired lease.
+reservation and must match the shared runner's configured GPU count.
 
 Deploy and qualify [infra #12 then #11](https://github.com/andyluo7/vllm-router-ci/pull/11)
 before merging shared callers. Preserve the existing exclusive SMG registrations,
 preclaim and recovery services; the infra-managed preclaim must reject retained
 shared claims while holding the host lock. Router and SMG can then merge independently.
 
-The dedicated runner acquires its lease before accepting a job. Its installed
-container hook validates the node/GPU request before creating a container and
-supplies scoped devices, CPU/RAM limits and `/models`. Shared jobs supply only an
-image, without legacy Docker options, and use private PID/IPC/network namespaces.
+The installed infra container hook validates the node/GPU request and acquires
+the lease in `prepare_job`, before creating the job container. Idle listeners and
+action downloads hold no GPUs. Infra carries the grant through hook state and
+owns cancellation, cleanup and quarantine; the workflow only verifies admission.
+The hook supplies scoped devices, CPU/RAM limits and `/models`. Shared jobs supply
+only an image, without legacy Docker options, and use private PID/IPC/network namespaces.
 Do not attach shared labels to legacy runners or allocate GPUs in a workflow step.
 
 Verify concurrent jobs and cancellation before rollout. To roll back a caller,
