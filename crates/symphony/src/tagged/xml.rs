@@ -94,7 +94,10 @@ pub struct Assembler {
     /// any it took inside one of those, each until a closing tag pairs with it, with or without
     /// the separator (a count, not a match of names): the model is writing tags of its own
     /// inside the value, and their closing tags are the value's text as they are
-    /// ([`Self::close_tag`]).
+    /// ([`Self::close_tag`]). An opening tag that never closes (`<br>`, a generic's
+    /// `<String>`) holds the count up to the value's own close, so a separator-led close of an
+    /// element around it after one is the value's text too: the reading stays the value's,
+    /// as it was before closes behind a separator were read at all.
     nested: u32,
     /// Where the open leaf's held text was found to have a `<` ([`Self::holds_text_alone`]): a
     /// hint, trusted only while that byte is still a `<`, so a text cleared and held again
