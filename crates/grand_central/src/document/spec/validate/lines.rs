@@ -44,10 +44,6 @@ const SIGNAL_IN_A_LINE: &str = "an admission that is on, whose line reads a sign
 /// yet.
 const ON_UNDER_EPD: &str = "an admission that is on, under the plan `epd`";
 
-/// What this build lacks under a binding that lists labels: a line counts
-/// its model's whole list, and such a binding reads a part of it.
-const ON_BESIDE_LABELS: &str = "an admission that is on, on a binding that lists `match.labels`";
-
 /// What this build lacks where two bindings of one admission keep two
 /// counts of sends on one side: an admission's line reads one count.
 const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of one side state \
@@ -109,9 +105,6 @@ pub(super) fn admitted_of(
             let path = || format!("bindings[{place}].admission");
             if binding.plan == Some(PlanName::Epd) {
                 deferred.note(path(), ON_UNDER_EPD);
-            }
-            if !binding.matcher.labels.is_empty() {
-                deferred.note(path(), ON_BESIDE_LABELS);
             }
             // A line reads one count of sends a side: the first binding's.
             if !keep_one_tally(first, binding, &spec.profiles) {

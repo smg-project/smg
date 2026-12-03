@@ -460,6 +460,9 @@ A limit is a budget for a minute:
 
 - Each line reads a side of that binding's plan, and a pair's line names its side.
 
+- Where the bindings that name it list `match.labels`, a line counts the workers of its side that carry the labels.
+  No report or send of another worker moves it.
+
 - The form v1 reserved is still read.
   `admission: { enabled: false }` names no admission, and `{ enabled: true }` is refused.
 
@@ -492,8 +495,6 @@ An admission that is on is refused as not in this build in these cases:
 - A line that reads a signal, in `used` or as its `capacity`.
 
 - A binding of the `epd` plan that names it.
-
-- A binding that names it and lists `match.labels`.
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`.
 

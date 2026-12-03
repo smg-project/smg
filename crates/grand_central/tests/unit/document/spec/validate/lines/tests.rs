@@ -3,10 +3,7 @@
 
 use serde_json::{json, Value};
 
-use super::{
-    ON_BESIDE_LABELS, ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE,
-    SIGNAL_IN_A_LINE,
-};
+use super::{ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE, SIGNAL_IN_A_LINE};
 use crate::{
     document::spec::{
         AcrossRanks, Admission, AdmissionMode, AppliedSpec, BindingAdmission, PolicySpec,
@@ -178,13 +175,13 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         ("admissions.batch.share".to_owned(), SHARE_UNDER_ONE)
     );
 
+    // A binding that lists labels keeps its admission: the lines count the
+    // workers that the labels keep.
     let mut labelled = on;
     labelled.view.labels = vec!["tier=gold".to_owned()];
     labelled.bindings[0].matcher.labels = vec!["tier=gold".to_owned()];
-    assert_eq!(
-        lacks(&labelled),
-        ("bindings[0].admission".to_owned(), ON_BESIDE_LABELS)
-    );
+    let built = validated(&labelled).expect("in this build");
+    assert!(built.engine().admitted().is_some());
 
     // No count takes the send of a pick that a sessions rule keeps from
     // its profile, so a line that counts sends would read none of them.

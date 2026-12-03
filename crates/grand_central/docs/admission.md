@@ -133,6 +133,11 @@ Each names a pool, a sum of named values (`used`) and one worker's `capacity`.
   Of these it counts the ones with a fresh value of every name it reads.
   `view.max_report_age_ms` says what fresh is.
 
+- **Under labels.**
+  Where the admission's bindings list `match.labels`, a pool is the workers of its side that carry every label.
+  No report and no send of another worker moves a line.
+  A worker whose labels change joins or leaves the pool as one that registers or leaves does.
+
 - **The engine's own sends.**
   A `sent.` term reads that side's tally of sends: what this host sent a worker that no report states yet.
   The tally takes every send of the host, whichever profile decided it.
@@ -270,6 +275,9 @@ An admission adds three words of that kind, over the bindings that can take one 
   Two names would keep two orders over one pool.
 
 - The bindings of one admission that take one model's requests state the same `match.labels`: they read the same workers.
+
+- The rule of one admission stands beside labels.
+  Two label sets of one model may share a worker, and the engine keeps one admission for a model's list.
 
 - Their profiles of one side keep one tally of sends: the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
