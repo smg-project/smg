@@ -49,6 +49,7 @@ use super::{
     stream_failure::{cause, head_success_recorded, RelaySource},
     stream_relay::{relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay},
     tenant_rate_limit::{self, TenantCharge},
+    usage,
 };
 use crate::{
     app_context::AppContext,
@@ -2869,6 +2870,16 @@ impl PDRouter {
             )
         } else {
             // Non-streaming response
+            // Under a spec that limits tokens, the decode's whole body
+            // states the answer's tokens on the decode's end, ahead of the
+            // report below. A pair states them on that end alone.
+            let end = RequestEnd::of(&decode_guard);
+            let stated = |decode_body: &[u8]| {
+                if status.is_success() {
+                    let callers = self.policy_registry.callers();
+                    usage::read_whole(context.route, decode_body, None, &end, callers);
+                }
+            };
             let mut response = if context.return_logprob {
                 self.process_non_streaming_response(
                     decode_response,
@@ -2876,6 +2887,7 @@ impl PDRouter {
                     status,
                     context.return_logprob,
                     prefill_body,
+                    stated,
                 )
                 .await
             } else {
@@ -2886,6 +2898,7 @@ impl PDRouter {
                 match read_body_capped(decode_response.bytes_stream(), self.max_payload_size).await
                 {
                     Ok(decode_body) => {
+                        stated(&decode_body);
                         let mut response = Response::new(Body::from(decode_body));
                         *response.status_mut() = status;
                         *response.headers_mut() = response_headers;
@@ -2929,8 +2942,7 @@ impl PDRouter {
             // worker. A status of 500 and over is the route's own, made of
             // a body it gave up. A body over the limit is the worker's
             // answer still, and one whose read failed is not.
-            RequestEnd::of(&decode_guard)
-                .report(response.status().as_u16(), || worker_answered(&response));
+            end.report(response.status().as_u16(), || worker_answered(&response));
             if let Some(ledger) = outcome_ledger {
                 Self::record_sequential_side(
                     ledger,
@@ -3282,10 +3294,6 @@ impl PDRouter {
     /// accounted to `source` and, when the head was SSE, ended with the typed
     /// error event, as the regular relay ends one.
     #[expect(clippy::too_many_arguments)]
-    #[expect(
-        clippy::unused_self,
-        reason = "method on PDRouter for consistent API; may use self in future"
-    )]
     fn create_streaming_response(
         &self,
         stream: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -3311,19 +3319,23 @@ impl PDRouter {
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
 
         let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
+        // The relay tells the decode's end through the handle of its guard,
+        // asked here ahead of the guard's move. Under a spec that limits
+        // tokens the stream is scanned for that end's tokens.
+        let end = RequestEnd::of(&decode_guard);
+        let callers = self.policy_registry.callers();
+        let usage = usage::StreamUsageObserver::for_readers(None, source.route(), &end, callers);
         relay_streaming_body(
             stream,
             Relay {
                 status,
                 upstream_sse,
                 source,
-                // The relay tells the decode's end through the handle of
-                // its guard, asked here ahead of the guard's move.
-                end: RequestEnd::of(&decode_guard),
+                end,
                 guard: decode_guard,
                 headers: response_headers,
                 mode: ChunkMode::Hook(hook),
-                usage: None,
+                usage,
             },
         )
     }
@@ -3341,7 +3353,9 @@ impl PDRouter {
         response
     }
 
-    // Helper to process non-streaming decode response with logprob merging
+    // Helper to process non-streaming decode response with logprob merging.
+    // `stated` is handed the decode's whole body once it is read: its route
+    // reads the answer's usage there, ahead of any merge.
     async fn process_non_streaming_response(
         &self,
         res: reqwest::Response,
@@ -3349,6 +3363,7 @@ impl PDRouter {
         status: StatusCode,
         return_logprob: bool,
         prefill_body: Option<Bytes>,
+        stated: impl FnOnce(&[u8]),
     ) -> Response {
         let response = read_body_capped(res.bytes_stream(), self.max_payload_size).await;
         let decode_body = match response {
@@ -3378,6 +3393,7 @@ impl PDRouter {
                 return answer;
             }
         };
+        stated(&decode_body);
 
         if !return_logprob {
             return Self::non_stream_pd_json_response(status, decode_body);
@@ -11006,6 +11022,60 @@ mod tests {
                 ends_heard_at(&heard, 2).await,
                 [decode_end, "completed Prefill Ok 200"],
                 "cut={cut}"
+            );
+        }
+    }
+
+    /// Under a spec that limits tokens a pair states its answer's tokens on
+    /// its decode's end alone. They are read off the decode's whole body,
+    /// and off the frames of its stream ahead of the stream's end. The
+    /// prefill's end states none. Under a spec with no such limit the
+    /// decode's answer is not read for its end, which states none either.
+    #[tokio::test]
+    async fn the_engine_hears_a_pairs_tokens_on_its_decodes_end_alone() {
+        const WHOLE: &str = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+        const STREAMED: &[&str] = &[
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":9}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        for (streamed, limited) in [(false, false), (true, false), (false, true), (true, true)] {
+            let router = single_attempt_router();
+            let heard = hearing_pair_sides_on(&router.policy_registry);
+            if limited {
+                limiting_tokens_on(&router.policy_registry);
+            }
+            let response = if streamed {
+                let decode_url =
+                    spawn_cut_stub("/v1/chat/completions", "text/event-stream", STREAMED, false)
+                        .await;
+                register_fragile_pair(&router, decode_url).await;
+                stream_chat_through(&router).await
+            } else {
+                register_pd_pair(
+                    &router,
+                    healthy_stub(Shape::Parallel, PdSide::Prefill).await,
+                    spawn_recording_stub(WHOLE).await.0,
+                );
+                chat_through(&router, false).await
+            };
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "streamed={streamed} limited={limited}"
+            );
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let decode_end = if limited {
+                "completed Decode Ok 200 in 7 out 9"
+            } else {
+                "completed Decode Ok 200"
+            };
+            assert_eq!(
+                ends_heard_at(&heard, 2).await,
+                [decode_end, "completed Prefill Ok 200"],
+                "streamed={streamed} limited={limited}"
             );
         }
     }

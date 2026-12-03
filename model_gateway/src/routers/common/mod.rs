@@ -256,6 +256,7 @@ pub mod bench_support {
                 context::{LoadGuards, WorkerSelection},
                 proto_wrapper::{FanoutStream, ProtoStream},
             },
+            http::usage::{self, StreamUsageObserver},
         },
     };
 
@@ -325,14 +326,20 @@ pub mod bench_support {
         Passed,
         /// A streamed answer: its route asks the guard a handle on the
         /// request's end, and the stream's reader reports through it while
-        /// the guard stands. On a pair route that reader is the decode's,
-        /// and the prefill is told through its guard.
+        /// the guard stands. The route first asks the handle whether the
+        /// stream is scanned for its usage, and the reader states what the
+        /// scan reported. An empty handle asks for no scan, and so does a
+        /// spec that limits no tokens. On a pair route that reader is the
+        /// decode's, and the prefill is told through its guard.
         Streamed,
         /// The route keeps its answer past the guard and nobody reports:
         /// what [`Self::Answer`] is counted against.
         Kept,
         /// An answer read whole: the route keeps its answer and reports
-        /// through it. A pair route tells each side through its guard.
+        /// through it. Behind its guard it asks the guard's handle whether
+        /// the answer's usage is read for the request's end: an empty handle
+        /// reads nothing, and neither does a spec that limits no tokens. A
+        /// pair route tells each side through its guard.
         Answer,
         /// The gRPC execution stage's steps behind a placement, and what the
         /// stage's plan does behind a dispatch that answered: it asks the
@@ -406,6 +413,31 @@ pub mod bench_support {
     fn read_once(stream: &mut ProtoStream) -> bool {
         let item = futures::FutureExt::now_or_never(stream.next());
         matches!(item, Some(Some(_)))
+    }
+
+    /// The route and the whole answer that the forms of an HTTP route's end
+    /// read for its usage: a chat answer that states both counts.
+    const USAGE_ROUTE: &str = "/v1/chat/completions";
+    const WHOLE_ANSWER: &[u8] = br#"{"usage":{"prompt_tokens":7,"completion_tokens":9}}"#;
+
+    /// A stream's good end as an HTTP route and its relay tell it through
+    /// `reader`, on a stream no tenant's observer reads. The route asks the
+    /// handle whether the stream is scanned for its usage, and under a full
+    /// handle whether the spec in force limits tokens. The relay states
+    /// what the scan reported, and reports. The bench passes no frame, so a
+    /// scan states nothing here: the forms count the asking.
+    #[inline(always)]
+    fn streamed_end(reader: &RequestEnd, policies: &PolicyRegistry) {
+        let scan = StreamUsageObserver::for_readers(
+            black_box(None),
+            black_box(USAGE_ROUTE),
+            reader,
+            policies.callers(),
+        );
+        if let Some(scan) = &scan {
+            scan.state(reader);
+        }
+        reader.report(200, || true);
     }
 
     /// Bytes the calling thread has allocated since it started, by the
@@ -728,17 +760,30 @@ pub mod bench_support {
             Ended::Streamed => {
                 let guard = worker.into_guard(key);
                 let reader = black_box(RequestEnd::of(black_box(&guard)));
-                reader.report(200, || true);
+                streamed_end(&reader, policies);
                 drop(reader);
                 drop(guard);
             }
             Ended::Kept | Ended::Answer => {
                 let guard = worker.guard_keeping_end(key);
                 black_box(&guard);
-                drop(guard);
-                let worker = black_box(&worker);
+                // One test tells the form from its control, as before: the
+                // form reads its whole answer behind the guard, then
+                // reports through the answer it keeps.
                 if end == Ended::Answer {
-                    worker.ended(200, || true);
+                    let asked = RequestEnd::of(&guard);
+                    usage::read_whole(
+                        black_box(USAGE_ROUTE),
+                        black_box(WHOLE_ANSWER),
+                        None,
+                        &asked,
+                        policies.callers(),
+                    );
+                    drop((asked, guard));
+                    black_box(&worker).ended(200, || true);
+                } else {
+                    drop(guard);
+                    black_box(&worker);
                 }
             }
             // Every other form is the gRPC execution stage's. They run one
@@ -838,12 +883,22 @@ pub mod bench_support {
         match end {
             Ended::Answer => {
                 prefill.end().report(200, || true);
-                RequestEnd::of(&decode_guard).report(200, || false);
+                // The decode's whole answer is read for its usage through
+                // the handle its report goes through.
+                let reader = RequestEnd::of(&decode_guard);
+                usage::read_whole(
+                    black_box(USAGE_ROUTE),
+                    black_box(WHOLE_ANSWER),
+                    None,
+                    &reader,
+                    policies.callers(),
+                );
+                reader.report(200, || false);
             }
             Ended::Streamed => {
                 prefill.end().report(200, || true);
                 let reader = black_box(RequestEnd::of(&decode_guard));
-                reader.report(200, || true);
+                streamed_end(&reader, policies);
             }
             // A pair route keeps no answer, and every other form is a
             // single request's: each ends as `Passed` does.

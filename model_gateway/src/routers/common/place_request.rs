@@ -177,6 +177,14 @@ impl Callers {
         }
     }
 
+    /// Whether an admission of the spec in force states a limit of tokens:
+    /// the bit [`Self::read_spec`] stores. A route reads an HTTP answer's
+    /// usage for its request's end under such a spec and under no other.
+    #[inline]
+    pub(crate) fn limits_tokens(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) & Self::SIZES != 0
+    }
+
     /// [`Self::states`] under a spec that reads a tenant or a
     /// band, `asked` saying which. A request whose route hands no meta
     /// states no caller: it is of no tenant and in band zero. A class is
