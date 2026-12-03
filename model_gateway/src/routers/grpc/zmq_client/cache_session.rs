@@ -1,22 +1,52 @@
 //! Session ownership for regular TokenSpeed direct-ZMQ generation.
 //!
 //! `SMG_TOKENSPEED_SESSION_CACHE` defaults to `off`. With `tag`, the gateway
-//! forwards `X-Dynamo-Session-ID` as the worker's negotiated `cache_session_id`.
-//! With `demote`, it also uses `X-Dynamo-Parent-Session-ID` to send a
+//! forwards `X-SMG-Session-ID` as the worker's negotiated `cache_session_id`.
+//! With `demote`, it also uses `X-SMG-Parent-Session-ID` to send a
 //! `demote_sessions` hint for idle children when their parent returns.
+//! Override the two names with `SMG_TOKENSPEED_SESSION_ID_HEADER` and
+//! `SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER`.
 //! A trusted ingress must supply IDs unique across the worker's traffic and
 //! route each family through the same gateway and worker for idle tracking.
 
-use std::{env::VarError, sync::LazyLock};
+use std::{env::VarError, ffi::OsString, sync::LazyLock};
 
 use engine_zmq_adapter::TokenSpeedCacheSession;
 use http::{header::GetAll, HeaderMap, HeaderName, HeaderValue};
+use smg_grand_central::document::DENIED_HEADERS;
 use tonic::Status;
 
-static SESSION: HeaderName = HeaderName::from_static("x-dynamo-session-id");
-static PARENT: HeaderName = HeaderName::from_static("x-dynamo-parent-session-id");
+const SESSION: HeaderName = HeaderName::from_static("x-smg-session-id");
+const PARENT: HeaderName = HeaderName::from_static("x-smg-parent-session-id");
 const ENV: &str = "SMG_TOKENSPEED_SESSION_CACHE";
 const INVALID_MODE: &str = "SMG_TOKENSPEED_SESSION_CACHE must be off, tag or demote";
+
+static HEADER_NAMES: LazyLock<Result<(HeaderName, HeaderName), &'static str>> =
+    LazyLock::new(|| {
+        header_names(
+            std::env::var_os("SMG_TOKENSPEED_SESSION_ID_HEADER"),
+            std::env::var_os("SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER"),
+        )
+    });
+
+fn header_names(
+    id: Option<OsString>,
+    parent: Option<OsString>,
+) -> Result<(HeaderName, HeaderName), &'static str> {
+    let parse = |value: Option<OsString>, default: &HeaderName| {
+        let Some(value) = value else {
+            return Some(default.clone());
+        };
+        let name = HeaderName::from_bytes(value.as_encoded_bytes()).ok()?;
+        (!DENIED_HEADERS.contains(&name.as_str())).then_some(name)
+    };
+    let id = parse(id, &SESSION).ok_or("invalid SMG_TOKENSPEED_SESSION_ID_HEADER")?;
+    let parent = parse(parent, &PARENT).ok_or("invalid SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER")?;
+    if id == parent {
+        return Err("session and parent session header names must differ");
+    }
+    Ok((id, parent))
+}
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -42,8 +72,9 @@ impl Mode {
         if matches!(self, Self::Off) {
             return Ok(None);
         }
-        let id = header_id(headers.id.as_ref(), &SESSION)?;
-        let parent = header_id(headers.parent.as_ref(), &PARENT)?;
+        let (id_name, parent_name) = headers.names.map_err(Status::failed_precondition)?;
+        let id = header_id(headers.id.as_ref(), id_name)?;
+        let parent = header_id(headers.parent.as_ref(), parent_name)?;
         match (id, parent) {
             (None, None) => Ok(None),
             (None, Some(_)) => Err(Status::invalid_argument(
@@ -83,15 +114,25 @@ fn header_id<'a>(
 /// Only these two HTTP header entries reach a regular generation's submit.
 /// Keeping all values lets the TokenSpeed arm reject duplicate IDs.
 pub(crate) struct CacheSessionHeaders<'a> {
+    names: Result<&'a (HeaderName, HeaderName), &'static str>,
     id: Option<GetAll<'a, HeaderValue>>,
     parent: Option<GetAll<'a, HeaderValue>>,
 }
 
 impl<'a> CacheSessionHeaders<'a> {
     pub(crate) fn new(headers: Option<&'a HeaderMap>) -> Self {
+        Self::select(headers, HEADER_NAMES.as_ref().map_err(|&e| e))
+    }
+
+    fn select(
+        headers: Option<&'a HeaderMap>,
+        names: Result<&'a (HeaderName, HeaderName), &'static str>,
+    ) -> Self {
+        let fields = headers.zip(names.ok());
         Self {
-            id: headers.map(|h| h.get_all(&SESSION)),
-            parent: headers.map(|h| h.get_all(&PARENT)),
+            names,
+            id: fields.map(|(h, (id, _))| h.get_all(id)),
+            parent: fields.map(|(h, (_, parent))| h.get_all(parent)),
         }
     }
 
@@ -117,7 +158,28 @@ mod tests {
         mode: Mode,
         headers: &HeaderMap,
     ) -> Result<Option<TokenSpeedCacheSession<'_>>, Status> {
-        mode.session(&CacheSessionHeaders::new(Some(headers)))
+        static DEFAULT_NAMES: (HeaderName, HeaderName) = (SESSION, PARENT);
+        mode.session(&CacheSessionHeaders::select(
+            Some(headers),
+            Ok(&DEFAULT_NAMES),
+        ))
+    }
+
+    #[test]
+    fn configurable_headers_keep_the_direct_parent() {
+        let names = header_names(Some("thread-id".into()), Some("parent-id".into())).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("thread-id", "c".parse().unwrap());
+        headers.insert("parent-id", "p".parse().unwrap());
+        assert!(matches!(
+            Mode::Demote
+                .session(&CacheSessionHeaders::select(Some(&headers), Ok(&names)))
+                .unwrap(),
+            Some(TokenSpeedCacheSession::DemoteIdleChildren {
+                id: "c",
+                parent: Some("p")
+            })
+        ));
     }
 
     #[test]
