@@ -1245,7 +1245,10 @@ fn a_frame_under_one_block_names_no_entry() {
 /// its workers hash their events by, which leaves a partition's extra key
 /// out, so two partitions can carry the same hashes. Their entries part at
 /// the first page: a tree that holds the one's entry matches nothing of the
-/// other's. A frame of no partition is led by the page of the plain seed.
+/// other's. A request of no partition is hashed under the plain seeds
+/// ([`HashSeeds::PLAIN`](crate::engine::HashSeeds::PLAIN)), and its frame
+/// states the plain partition seed: that seed's page leads its entry. A
+/// frame that states no seed is led by a page of zeros.
 #[test]
 fn a_frames_entry_is_led_by_its_partitions_page() {
     let key_of = |partition: u64| {
@@ -1266,10 +1269,17 @@ fn a_frames_entry_is_led_by_its_partitions_page() {
     };
     let one = key_of(0x5555_5555_3333_3333);
     let other = key_of(0x6666_6666_3333_3333);
-    let plain = key_of(0);
+    // What a gateway states for a request of no partition.
+    let plain_seed = crate::engine::HashSeeds::PLAIN.partition;
+    let plain = key_of(plain_seed);
+    let unset = key_of(0);
     assert_eq!(one[..2], [0x3333_3333, 0x5555_5555]);
     assert_eq!(other[..2], [0x3333_3333, 0x6666_6666]);
-    assert_eq!(plain[..2], [0, 0]);
+    let low = u32::try_from(plain_seed & u64::from(u32::MAX)).expect("a half");
+    let high = u32::try_from(plain_seed >> 32).expect("a half");
+    assert_eq!(plain[..2], [low, high]);
+    assert_ne!(plain_seed, 0, "the plain seed is no unset one");
+    assert_eq!(unset[..2], [0, 0]);
     assert_eq!(one[2..], other[2..], "the blocks' ids are the same");
     assert_eq!(one.len(), ENTRY_MARKER_IDS + 2 * 4);
     // A tree that holds the first partition's entry.
@@ -1279,6 +1289,7 @@ fn a_frames_entry_is_led_by_its_partitions_page() {
     assert_eq!(matched(&one), one.len());
     assert_eq!(matched(&other), 0, "another partition");
     assert_eq!(matched(&plain), 0, "no partition");
+    assert_eq!(matched(&unset), 0, "no seed stated");
 }
 
 /// An entry holds [`MAX_ENTRY_IDS`] ids of blocks at most, whatever block
