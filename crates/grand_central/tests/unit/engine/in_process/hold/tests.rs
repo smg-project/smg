@@ -603,6 +603,7 @@ fn a_controllers_ask_states_its_ticket_its_term_and_whether_its_gateway_holds() 
             minted_under: term,
             holds,
             gateway: GatewayId(7),
+            body_tokens: 0,
         };
         let mut asks = Asks::of(stated(), Some(&members));
         asks.request.facts.priority = -100;
@@ -831,6 +832,7 @@ fn asked(engine: &InProcess, lists: WorkerLists<'_>, seed: u64) -> Decision {
         minted_under: 3 << LeaseId::MINTED_UNDER,
         holds: true,
         gateway: GatewayId(7),
+        body_tokens: 0,
     };
     let mut request = stated();
     request.facts.priority = -100;

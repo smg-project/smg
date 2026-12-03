@@ -4198,11 +4198,16 @@ Where an encode request carries an item, its encoders meet its runtime and its m
 With no item its pair is held as a pair's own.
 The controller's count passes over a worker a demand leaves out, as a gateway's own process does.
 
+The placing call's frame states the size of its request's body in tokens **[built]** (`DecideRequest.body_tokens`), over a session of any protocol.
+A limit of tokens charges that size where the controller counts the request, and nothing else reads it: a decision places by the prompt's count, as before the field.
+A request that states none is charged one request and no token.
+So is one that a handle asks by itself: such an ask states no size.
+
 A frame that demands vision is held to the workers that take images.
 A registration states that bit (`WorkerSpec.vision`) **[built]**, the log's row tells it, and the handle sends that part as it sends any other.
-A shed keeps its demand's stage through the handle, and five names of the engine's own: `binding`, `target-worker`, `decode-later`, `profile-override` and `admission`.
+A shed keeps its demand's stage through the handle, and six names of the engine's own: `binding`, `target-worker`, `decode-later`, `profile-override`, `admission` and `admission-limit`.
 An encode request's later decode is declined under the third, and a request that names a profile its binding cannot take under the fourth.
-An admission sheds a request at its cap under the fifth.
+An admission sheds a request at its cap under the fifth, and a limit of its admission refuses one under the sixth.
 Any other stage reads `controller` there.
 So do the encode pass's own stages, which name the shed of an encode request whose demand no encoder meets.
 `wires` and `vision` also name the controller's own shed of a gateway's reach and of an encode request's media, as they do in process.

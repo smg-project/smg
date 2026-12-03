@@ -77,8 +77,9 @@ fn names(binding: &BindingSpec, name: &str) -> bool {
 /// signal, in its sum or as its capacity, has the engine keep the
 /// document's signals ([`Admitted::name_signals`]).
 /// `reads_share` is the host's word of an admission's `share`: for a
-/// host that reads none each hold is built at the whole share, whatever
-/// the document states.
+/// host that reads none each hold is built at the whole share, and each
+/// limit's budget with the limit's whole amount, whatever the document
+/// states. Such a host counts for every gateway at once.
 ///
 /// # Errors
 ///
@@ -170,10 +171,13 @@ pub(super) fn admitted_of(
         }
         let places = || named.iter().map(|(place, _)| *place);
         if !admission.limits.is_empty() {
+            // A host that counts for every gateway at once reads no share:
+            // each budget there is the limit's whole amount.
+            let share = if reads_share { admission.share } else { 1.0 };
             let built = |limit: &AdmissionLimit| {
                 let (requests, tokens) = (limit.requests_per_minute, limit.tokens_per_minute);
                 let enforces = limit.mode == AdmissionMode::Enforce;
-                Limit::new(limit.by, requests, tokens, admission.share).enforcing(enforces)
+                Limit::new(limit.by, requests, tokens, share).enforcing(enforces)
             };
             admitted.limit(name, admission.limits.iter().map(built).collect(), places());
         }

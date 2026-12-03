@@ -12,8 +12,8 @@ use crate::{
     engine::{
         decision::{
             Decision, LiftedVeto, Pair, Pick, Queue, Shed, ShedReason, Survivors, Target, Targets,
-            Trace, ADMISSION, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS, PROFILE_OVERRIDE,
-            TARGET_WORKER, TRACE_TOP,
+            Trace, ADMISSION, ADMISSION_LIMIT, BINDING, CONTROLLER, DECODE_LATER, MAX_TARGETS,
+            PROFILE_OVERRIDE, TARGET_WORKER, TRACE_TOP,
         },
         decision_engine::{DecideOutcome, Leased, Request},
         demands::{Demands, References, UnmetDemand},
@@ -138,6 +138,10 @@ pub(crate) fn request(
         named_profile: Vec::new(),
         // The placing call states the ticket its request hands back.
         ticket: None,
+        // A frame made here alone states no size of its body. The placing
+        // call states its request's own over it, and a handle's own ask
+        // holds none to state.
+        body_tokens: 0,
         // The placing call says whether its host holds requests. A
         // handle's own ask says no: no call of a handle files a ticket.
         holds_requests: false,
@@ -264,7 +268,7 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
 /// The stage a shed keeps off the wire. A demand's stage stays by its
 /// name, as the door in process names it, since a host answers by it: a
 /// window that holds too little is the request's fault and none of the
-/// pool's. So do five names of the engine's own that a host answers by,
+/// pool's. So do six names of the engine's own that a host answers by,
 /// which no stage of a document bears. One is the name a request is
 /// declined under where no binding takes it ([`BINDING`]): a host answers
 /// that no retry changes it. Another is the name a request that names its
@@ -274,13 +278,16 @@ fn narrow<T: TryFrom<u32>>(number: u32, path: &'static str) -> Result<T, Unread>
 /// the later decode is declined under ([`DECODE_LATER`]): a host asks such
 /// a request again with no such word. The fourth is the name an admission
 /// sheds under at its cap ([`ADMISSION`]): a host answers it with the
-/// shed's retry hint. The last is the name a request is
+/// shed's retry hint. The fifth is the name a request is
 /// declined under where it names a profile its binding cannot take
 /// ([`PROFILE_OVERRIDE`]): a host answers it as its own engine's decline of
-/// that name. Any other stage is named by the controller's own document, and
-/// reads `controller`. `wires` and `vision` also name the controller's own
-/// shed of a gateway's reach and of an encode request's media, as they do
-/// in process: a frame that states no demand reads them by name too.
+/// that name. The last is the name a request is shed under where a limit
+/// of its admission refuses it ([`ADMISSION_LIMIT`]): a host answers that
+/// its caller is over a rate limit, with the shed's retry hint. Any other
+/// stage is named by the controller's own document, and reads
+/// `controller`. `wires` and `vision` also name the controller's own shed
+/// of a gateway's reach and of an encode request's media, as they do in
+/// process: a frame that states no demand reads them by name too.
 fn emptied_by(stage: &str) -> &'static str {
     successors(Some(UnmetDemand::Runtime), |demand| behind(*demand))
         .map(UnmetDemand::stage)
@@ -290,6 +297,7 @@ fn emptied_by(stage: &str) -> &'static str {
             DECODE_LATER,
             ADMISSION,
             PROFILE_OVERRIDE,
+            ADMISSION_LIMIT,
         ])
         .find(|kept| *kept == stage)
         .unwrap_or(CONTROLLER)

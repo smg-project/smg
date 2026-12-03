@@ -422,10 +422,9 @@ impl Controller {
     /// pushed spec that says `override: allowed`, by the field's path, and
     /// keeps the document it ran.
     ///
-    /// It counts no admission's limits yet: a controller's count is one
-    /// counter for every gateway, charged at the ask it decides. So the
-    /// validator refuses through it a limit of an admission that is on,
-    /// by the limits' path.
+    /// It counts an admission's limits for every gateway at once, each
+    /// request at the ask it decides. So it reads no `share`: a limit's
+    /// budget is built through it with the limit's whole amount.
     ///
     /// It reads no admission's `share`: it keeps one room for every
     /// gateway, and a share is the part of a room that a gateway may use
@@ -485,7 +484,6 @@ impl Controller {
             .naming_profiles()
             .following_first_decisions()
             .issuing_session_ids()
-            .without_counted_limits()
             .reading_no_share()
             .reading_no_holders_by_profile()
             .lending_no_rings()

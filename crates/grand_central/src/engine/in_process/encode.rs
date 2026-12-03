@@ -290,7 +290,8 @@ impl EncodeLists<'_> {
         // ahead of its pass: the ask stands here.
         if engine.document.admits {
             let asked = (&items, false);
-            let refused = asked_of_its_admission(engine, self, request, asked, loads, None, now);
+            let refused =
+                asked_of_its_admission(engine, self, request, asked, loads, None, None, now);
             if let Some(refused) = refused {
                 placed.clear();
                 return refused;
@@ -1010,6 +1011,14 @@ impl Loaded<'_, '_> {
     /// request under a document that names no shadow, which pays one test
     /// of that word. A caller that lends none has no side asked.
     ///
+    /// `asker` is what a controller says of the ask
+    /// ([`Asker`](super::hold::Asker)): its deciding thread hands the size
+    /// its frame states of the request's body (`DecideRequest.body_tokens`).
+    /// A limit of tokens charges the request that size at its first ask
+    /// ([`asked_of_its_admission`]), as a host's own placing call charges
+    /// its own. The word bears no ticket: this road issues none. A caller
+    /// that is no controller hands none.
+    ///
     /// # Errors
     ///
     /// As [`Self::decide_encode_at`].
@@ -1025,6 +1034,7 @@ impl Loaded<'_, '_> {
         maker: &impl LendsLists,
         items: EncodeItems<'_>,
         placed: &mut EncodePlaced,
+        asker: Option<&super::hold::Asker>,
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<Decision, DecisionRefused> {
@@ -1045,7 +1055,8 @@ impl Loaded<'_, '_> {
                 // lent to no call, and stay where the pass keeps them.
                 let copy = items;
                 let asked = (&copy, true);
-                let refused = asked_of_its_admission(self, lists, request, asked, loads, None, now);
+                let refused =
+                    asked_of_its_admission(self, lists, request, asked, loads, None, asker, now);
                 if let Some(refused) = refused {
                     placed.clear();
                     return refused;
@@ -1402,10 +1413,23 @@ fn held_from_a_later_decode(request: &Request<'_>, items: &EncodeItems<'_>) -> b
 /// So the pair's holding road has no twin here, and a request of a band
 /// that another model's admission holds is charged here all the same.
 ///
+/// The size a limit of tokens charges is the placing call's own where
+/// `late` is that call's request
+/// ([`body_tokens`](super::place::body_tokens)). Elsewhere it is the size
+/// that `asker` states: a controller's deciding thread hands its frame's
+/// (`DecideRequest.body_tokens`) in a word that bears no ticket, since
+/// this road issues none, and the lists' own decision hands no word. So a
+/// controller charges an encode request what a gateway that decides alone
+/// charges it.
+///
 /// Out of line and cold: a document that turns no admission on runs none
 /// of it.
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the asker's word stands beside the request as its call made it"
+)]
 fn asked_of_its_admission(
     own: Loaded<'_, '_>,
     lists: &EncodeLists<'_>,
@@ -1413,6 +1437,7 @@ fn asked_of_its_admission(
     (items, declines): (&EncodeItems<'_>, bool),
     loads: Option<&Arc<LoadSnapshot>>,
     late: Option<&super::place::Made<'_, '_>>,
+    asker: Option<&super::hold::Asker>,
     now: Instant,
 ) -> Option<Decision> {
     let cx = &request.constraints;
@@ -1441,13 +1466,14 @@ fn asked_of_its_admission(
             return None;
         }
     }
-    // Neither ask hands an asker's word: this road issues no ticket.
+    // Each ask hands its asker's word, which bears no ticket: this road
+    // issues none.
     match encoders {
         // The third list is the encoders': a line reads their pool, and
         // the list is asked its word here as the pair's two are.
         Some(encoders) if !items.keys.is_empty() => {
             let three = [prefill, decode, encoders];
-            super::admitted::unleased(own, facts, &three, late, None, loads, now)
+            super::admitted::unleased(own, facts, &three, late, asker, loads, now)
         }
         // No item, so no encoder: their pool is off this request's road.
         // Their list is asked its word, and the request is judged over its
@@ -1459,7 +1485,7 @@ fn asked_of_its_admission(
                 super::admitted::encoders_asked_over(own, encoders, place, loads, now);
             }
             let pair = [prefill, decode];
-            super::admitted::unleased(own, facts, &pair, late, None, loads, now)
+            super::admitted::unleased(own, facts, &pair, late, asker, loads, now)
         }
     }
 }
@@ -1515,7 +1541,7 @@ pub(super) fn decided<'p>(
         // call, and stay where the pass keeps them.
         let copy = items;
         let asked = (&copy, true);
-        let refused = asked_of_its_admission(own, lists, request, asked, loads, late, now);
+        let refused = asked_of_its_admission(own, lists, request, asked, loads, late, None, now);
         if let Some(refused) = refused {
             // Answered as a pair's refusal is: no lease, and no encoder.
             placed.clear();

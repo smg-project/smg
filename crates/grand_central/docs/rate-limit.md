@@ -1,7 +1,7 @@
 # A rate limit in a policy spec: a design
 
 **Status: proposed.
-[Build order](#build-order) says which pieces are built: a limit refuses in a host's own process, and not yet under a controller.**
+[Build order](#build-order) says which pieces are built: a limit counts and refuses in a host's own process and under a controller.**
 A named admission of [the admission step](admission.md) states its `limits`, and this page proposes what a limit there does.
 The SMG gateway's own tenant rate limiter stays as it is, and [Beside the gateway's own limiter](#beside-the-gateways-own-limiter) says how the two run together.
 [Decisions for the maintainer](#decisions-for-the-maintainer) lists every open choice.
@@ -44,7 +44,7 @@ No flag is new.
 | 5 | A meaning for a retry hint of zero, under that name alone: no retry helps. | Yes. The gateway then sends no `Retry-After`. |
 | 6 | An HTTP answer: 429 with `Retry-After`, under the code `policy_rate_limit_exceeded`. | Yes. |
 | 7 | Two series, with no tenant label. The first counts by `result`: `passed`, `refused`, `would-refuse`, `no-tenant`, `past-bound`. | As [listed](#log-only-and-what-an-operator-sees). |
-| 8 | A value on the wire: the client's door keeps the name `admission-limit`. No field, frame or protocol number is new. | Yes. |
+| 8 | A value and a field on the wire: the client's door keeps `admission-limit`, and an ask states its body's size. No frame or protocol number is new. | Yes. |
 | 9 | What a gateway states under a limit: each request's tenant, where main states one only under a spec that reads it, and each prompt's own size. | Yes. [What a gateway states](#what-a-gateway-states) says why. |
 
 ## Room and budget
@@ -106,7 +106,7 @@ The validator refuses these, each by its path:
 | `admissions.NAME` | An admission that is on with no line and no limit. |
 | `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no line: the first three where written, the last two where not at their default. |
 
-An SMG gateway and a host that links the library run the part of a spec below.
+An SMG gateway, a host that links the library and the standalone service run the part of a spec below.
 Every number in it is an example.
 
 ```yaml
@@ -267,23 +267,31 @@ Gateways with no controller each count alone.
 Set `share` to one over their number, or together they hand out that many budgets.
 
 **Under a controller, the controller keeps one counter for every gateway.**
-It charges a request at the ask that it decides.
-A gateway's own engine counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
+It charges a request at the ask that it decides, and a limit in `enforce` refuses the request there.
+Each budget is the limit's whole amount: the controller's count reads no `share`.
+Its validator still refuses `enforce` where an amount times `share` is under 1, a limit that it could count whole.
+Each gateway under it would refuse that spec, and keep the one before it.
+
+**A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
 So set `share` to one over the number of gateways there too.
 A tenant then gets two budgets at most: the controller's, and the gateways' together.
 
-- One value is new on the wire: the shed's name.
-  The client's door keeps `admission-limit` among the names it reads, as it keeps `binding`.
+- One value and one field are new on the wire.
+  The value is the shed's name: the client's door keeps `admission-limit` among the names it reads, as it keeps `binding`.
   A door without it reads `controller`, and its gateway answers 503, as today.
+
+- The field states the body's own size on an ask, beside the prompt's (`DecideRequest.body_tokens`).
+  A limit of tokens reads it where the controller counts, and nothing else does.
+  A gateway older than the field states none: its requests are charged no token.
 
 - The wire has a field for a request's tenant, size, attempt and phase, and for a lease's token counts.
   A gateway fills the size, attempt and phase.
   It fills a tenant under a spec that reads one (piece 6), and the token counts on the routes that piece 4 names.
 
-- A new leader starts every counter full.
+- A new leader starts each counter full, or as its own earlier lead left it, refilled.
   No counter is replicated.
   What a gateway decides alone reaches no controller's count.
-  A request whose answer came late may be charged twice: at the controller, and at its gateway.
+  A request whose answer came late or went unused may be charged twice: at the controller and at its gateway.
 
 ## What a gateway states
 
@@ -352,10 +360,10 @@ The request still charges every other limit that has room, so a limit under tria
 | More tenants than a limit counts. | Past 65,536 tenants a new one passes that limit uncounted, so no tenant pays for strangers. A limit `by: admission` still bounds them all. The bound's WARN says so. |
 | Many limits fill a host's memory. | Each limit's bound is its own. Under one bound for all, a road that decision 3 names, one admission's flood would take another's counters. [Cost](#cost) states the worst sum. |
 | A prompt's size is an estimate. | A limit charges what the host states. A gateway states its own limiter's count: an estimate on HTTP, exact on gRPC. The lease's end corrects it. |
-| A host states no body size. | Its requests are charged no token, so a limit of tokens bounds nothing for them. A host that links the library states the size with each request. |
+| A host states no body size. | Its requests are charged no token, so a limit of tokens bounds nothing for them. A host states the size on its placing call, and on no other call. |
 | A stream ends with no usage frame. | A chat or completions stream states its counts by its usage frame alone. Where it ends with none, the limit counts that request's prompt alone. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
-| A new leader starts every counter full. | A tenant can spend two budgets in the minute of a change. Not answered: no counter is replicated. |
+| A new leader has none of the old one's counters. | A tenant can spend two budgets in the minute of a change. Not answered: no counter is replicated. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
 | A gateway under a controller runs an older spec. | It states no tenant, and maybe no size. Its requests pass a limit by tenant uncounted, with no tokens counted. A limit `by: admission` of requests still bounds them. |
 
@@ -388,6 +396,11 @@ The request still charges every other limit that has room, so a limit under tria
 
 - **The cells to count**, head against parent: the `in_process` cells with no limit, and `asked_answered` under a controller with a limit.
   New cells show a charge by admission, one by tenant, and one pick against the whole decision.
+
+- **Under a controller**, on the asking host's thread at 64 workers, an ask with no limit pays no instruction more: 12.06 fewer of 9,862.14.
+  An ask that a limit counts pays no more there than one with no limit, and a refused one reads 6,574.62.
+
+- **The controller's own charge is not counted yet**: its deciding thread stands outside that cell.
 
 ## Decisions for the maintainer
 
@@ -431,7 +444,7 @@ The others:
     Under a controller a limit reads it at each gateway, where the hold reads it nowhere.
 
 19. Under a controller.
-    Recommended: one count for each asked request; a new leader starts full.
+    Recommended: one count for each asked request, and no counter replicated.
     A gateway counts what it decides alone, by `share`: refusing in a controller's silence is an outage.
     A request with no tenant stated passes a limit by tenant uncounted.
     The other road: one shared counter.
@@ -483,14 +496,14 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 6. **The counter, log-only**, in a host's own process.
    Built: both keys and the series, in an SMG gateway and a host that links the library.
    A limit by tenant asks a host for each request's tenant.
-   The standalone service refuses a limit until piece 8.
 
 7. **Enforce in a host's own process.**
    Built: the shed and its hint, the one charge a request, and the reason's docs and the contract's comment widened to a budget.
    The validator keeps one refusal: `enforce` where an amount times `share` is under 1.
 
 8. **Under a controller.**
-   The door's name, the controller's count, and a gateway alone.
+   Built: the door's name, the body's size on an ask, the controller's count, and a gateway alone.
+   An admission whose `mode` is `enforce` is still refused there, limits and all.
 
 9. **The true-up**, on piece 4.
 

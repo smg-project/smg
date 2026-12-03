@@ -260,13 +260,13 @@ It still calls the policy spec "the policy document".
 
 - A `consistent-hash` profile on a side of a `pd-pair` binding that names a canary, beside such a match.
 
-- An admission's `mode: enforce` and a limit that is on in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
+- An admission's `mode: enforce` in the standalone service, which runs an admission's lines under `log-only`: [the admission step](docs/admission.md) is the design.
 
 - An admission's hold in an SMG gateway under a controller.
 
 - Under the `epd` plan, an admission that holds requests, and a `sent.` term on a line of the encoders' pool.
 
-- An admission's rate limit in the standalone service, and a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
+- A limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 
 - A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority.
 

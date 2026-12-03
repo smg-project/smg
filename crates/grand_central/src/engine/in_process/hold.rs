@@ -101,8 +101,10 @@ use crate::{
 
 /// What a request's host says of the admission step beside the request.
 /// A host's own process says it by its placing call ([`Self::own`]). A
-/// controller says it of each ask of a gateway, at its own entry
-/// ([`Loaded::decide_without_lease_beside`]).
+/// controller says it of each ask of a gateway, at its own entries: a
+/// single request's and a pair's
+/// ([`Loaded::decide_without_lease_beside`]), and an encode request's
+/// ([`Loaded::decide_encode_without_lease`]), whose word bears no ticket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Asker {
     /// The number of the ticket the request hands back.
@@ -118,13 +120,20 @@ pub(crate) struct Asker {
     pub(crate) holds: bool,
     /// The gateway whose request it is ([`Asked::gateway`]).
     pub(crate) gateway: GatewayId,
+    /// The size of the request's body in tokens, as a controller's ask
+    /// states it (`DecideRequest.body_tokens`): what a limit of tokens
+    /// charges the request ([`super::admitted::charge`]). Zero where the
+    /// ask states none.
+    pub(crate) body_tokens: u32,
 }
 
 impl Asker {
     /// A host's own process: the ticket its placing call `carried`, a
     /// number under the host's own word, and a host that holds. A spec
     /// whose admission holds requests is refused for a host that does not
-    /// say so, so the step asks no second time.
+    /// say so, so the step asks no second time. It states no size here:
+    /// the limits' step reads a host's own off its placing call
+    /// ([`body_tokens`](super::place::body_tokens)).
     pub(crate) fn own(carried: Option<Ticket>) -> Self {
         Self {
             ticket: carried.map(|ticket| ticket.id),
@@ -132,6 +141,7 @@ impl Asker {
             minted_under: LeaseId::OWN,
             holds: true,
             gateway: GatewayId::LOCAL,
+            body_tokens: 0,
         }
     }
 }
