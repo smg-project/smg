@@ -5,10 +5,17 @@ Router:
   Metrics:  http://{{ $fullname }}-router:{{ .Values.router.metrics.port }}/metrics
   Policy:   {{ .Values.router.policy }}
 
-{{- if not (or .Values.auth.apiKey .Values.auth.existingSecret (.Values.auth.controlPlane).apiKeys (.Values.auth.controlPlane).existingSecret) }}
+{{- $sharedKey := or .Values.auth.apiKey .Values.auth.existingSecret }}
+{{- $controlPlaneKeys := or (.Values.auth.controlPlane).apiKeys (.Values.auth.controlPlane).existingSecret }}
+{{- if not (or $sharedKey $controlPlaneKeys) }}
 
 WARNING: the chart sets no API key (auth.apiKey, auth.existingSecret or auth.controlPlane): a router
-that takes no key another way answers every route, its control plane among them, without one.
+that takes no key another way answers the serving routes and the control plane without one.
+{{- else if not $sharedKey }}
+
+WARNING: the chart sets no shared API key (auth.apiKey or auth.existingSecret): a router that takes
+no key another way answers the serving routes without one; the control-plane keys guard the control
+plane alone.
 {{- end }}
 
 {{- if (.Values.grandCentral).enabled }}

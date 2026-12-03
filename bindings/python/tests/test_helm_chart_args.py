@@ -1598,6 +1598,7 @@ ADMIN_EXAMPLE = CHART / "examples" / "with-admin-plane.yaml"
 ADMISSION_EXAMPLE = CHART / "examples" / "with-admission-config.yaml"
 INGRESS_EXAMPLE = CHART / "examples" / "with-ingress.yaml"
 NO_KEY_WARNING = "WARNING: the chart sets no API key"
+NO_SHARED_KEY_WARNING = "WARNING: the chart sets no shared API key"
 CONTROL_PLANE_KEYS = "ops:Operations:admin:hunter2\nro:Read only:user:hunter3\n"
 
 
@@ -1805,6 +1806,19 @@ def test_the_ingress_example_keeps_the_control_plane_off_the_published_port():
     assert ports == {"http"}
 
 
+def test_the_ingress_example_makes_the_secret_it_names_before_the_install():
+    """The router pod waits for the Secret the example names: its usage lines
+    make that Secret, under the key the chart reads, ahead of the install."""
+    text = INGRESS_EXAMPLE.read_text()
+    secret = yaml.safe_load(text)["auth"]["existingSecret"]
+    key = yaml.safe_load((CHART / "values.yaml").read_text())["auth"]["apiKeySecretKey"]
+    usage = [line for line in text.splitlines() if line.startswith("#")]
+    create = f"kubectl create secret generic {secret} --from-literal={key}="
+    (made,) = [at for at, line in enumerate(usage) if create in line]
+    (installed,) = [at for at, line in enumerate(usage) if "helm install" in line]
+    assert made < installed
+
+
 @pytest.fixture
 def notes(tmp_path):
     """The chart's notes as an install prints them, by ``--set`` pairs and
@@ -1833,7 +1847,28 @@ def notes(tmp_path):
 
 @needs_helm
 def test_the_notes_warn_once_of_an_install_with_no_key(notes):
-    assert notes().count(NO_KEY_WARNING) == 1
+    printed = notes()
+    assert printed.count(NO_KEY_WARNING) == 1
+    assert NO_SHARED_KEY_WARNING not in printed
+
+
+@needs_helm
+@pytest.mark.parametrize(
+    "settings",
+    [
+        ("auth.controlPlane.apiKeys=ops:Operations:admin:example-key",),
+        ("auth.controlPlane.existingSecret=smg-control-plane",),
+    ],
+    ids=["control-plane keys", "their Secret"],
+)
+def test_the_notes_warn_of_the_serving_routes_where_only_control_plane_keys_are_set(
+    notes, settings
+):
+    """Control-plane keys guard the control plane alone: with no shared key
+    the serving routes take none, and the notes say so."""
+    printed = notes(*settings)
+    assert printed.count(NO_SHARED_KEY_WARNING) == 1
+    assert NO_KEY_WARNING not in printed
 
 
 @needs_helm
@@ -1842,14 +1877,14 @@ def test_the_notes_warn_once_of_an_install_with_no_key(notes):
     [
         (("auth.apiKey=example-key",), ()),
         (("auth.existingSecret=smg-auth",), ()),
-        (("auth.controlPlane.apiKeys=ops:Operations:admin:example-key",), ()),
-        (("auth.controlPlane.existingSecret=smg-control-plane",), ()),
         ((), (INGRESS_EXAMPLE,)),
     ],
-    ids=["a shared key", "its Secret", "control-plane keys", "their Secret", "the Ingress example"],
+    ids=["a shared key", "its Secret", "the Ingress example"],
 )
-def test_the_notes_carry_no_warning_where_the_chart_sets_a_key(notes, settings, files):
-    assert NO_KEY_WARNING not in notes(*settings, files=files)
+def test_the_notes_carry_no_warning_where_the_chart_sets_a_shared_key(notes, settings, files):
+    printed = notes(*settings, files=files)
+    assert NO_KEY_WARNING not in printed
+    assert NO_SHARED_KEY_WARNING not in printed
 
 
 @needs_helm
