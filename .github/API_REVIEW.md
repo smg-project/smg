@@ -19,7 +19,9 @@ The paths are defined in `scripts/api_review.cjs`.
 The first API evaluation posts one notification comment. Outstanding review
 requests are preserved, and a reviewer who has already reviewed the current
 commit is not requested again on every event. The check details show the
-current commit and qualifying approvals. PRs without an API change receive a
+current commit and qualifying approvals. Notification failures appear as workflow
+warnings and in the check summary; they do not override the approval verdict.
+PRs without an API change receive a
 passing check without notifications.
 
 ## Operation

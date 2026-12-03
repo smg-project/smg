@@ -109,7 +109,13 @@ async function evaluate({github, context, core}, number, expectedHead) {
         summaries.push(`PR #${pull_number}: at least one of ${eligible(target.user.login).join(', ')} must approve commit ${sha}. `
           + (approved.length ? `Approved by: ${approved.join(', ')}.` : 'No qualifying approval.')
           + (files.length !== target.changed_files ? ' Incomplete file list; review required conservatively.' : ''));
-        await notifyReviewers(github, repo, target, reviews);
+        try {
+          await notifyReviewers(github, repo, target, reviews);
+        } catch {
+          const warning = `PR #${pull_number}: reviewers could not be notified. Check reviewer access and rerun the workflow.`;
+          core.warning(warning);
+          summaries.push(warning);
+        }
       } else {
         summaries.push(`PR #${pull_number}: no changes in the monitored API surfaces.`);
       }
@@ -128,7 +134,7 @@ async function evaluate({github, context, core}, number, expectedHead) {
   } catch (error) {
     await github.rest.checks.update({
       ...repo, check_run_id: check.id, status: 'completed', conclusion: 'failure',
-      output: {title: CHECK, summary: 'API review could not be verified or reviewers could not be notified. Rerun after resolving the workflow error.'},
+      output: {title: CHECK, summary: 'API review could not be verified. Rerun after resolving the workflow error.'},
     });
     throw error;
   }

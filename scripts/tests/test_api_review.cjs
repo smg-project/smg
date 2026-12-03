@@ -9,7 +9,7 @@ function review(login, state, id = 1, commit = sha) {
 function fixture(files = [{filename: 'crates/protocols/src/chat.rs'}]) {
   const pr = {number: 1, state: 'open', head: {sha}, base: {sha: 'b'.repeat(40)}, user: {login: 'contributor'},
     changed_files: files.length, labels: [], requested_reviewers: []};
-  const state = {pr, files, reviews: [], comments: [], requested: [], checks: [], lookups: 0};
+  const state = {pr, files, reviews: [], comments: [], requested: [], checks: [], warnings: [], lookups: 0};
   const github = {rest: {
     pulls: {
       get: async () => ({data: ++state.lookups % 2 === 0 && state.current ? state.current : pr}),
@@ -23,7 +23,7 @@ function fixture(files = [{filename: 'crates/protocols/src/chat.rs'}]) {
       update: async params => {state.checks.push(params);}},
     repos: {listPullRequestsAssociatedWithCommit: 'associated'},
   }, paginate: async method => state[method] || []};
-  const core = {summary: {addHeading() {return this;}, addRaw() {return this;}, async write() {}}, setFailed() {}};
+  const core = {summary: {addHeading() {return this;}, addRaw() {return this;}, async write() {}}, warning(message) {state.warnings.push(message);}, setFailed() {}};
   return {state, github, core, context: {repo: {owner: 'smg-project', repo: 'smg'}}};
 }
 
@@ -168,4 +168,20 @@ test('a fork close event reevaluates a remaining peer on another branch and owne
   assert.deepEqual(numbers, [2]);
   await evaluate(f, numbers[0], sha);
   assert.equal(f.state.checks.at(-1).conclusion, 'success');
+});
+
+
+test('notification failures stay visible without overriding the approval verdict', async () => {
+  const f = fixture();
+  f.github.rest.pulls.requestReviewers = async () => {
+    throw Object.assign(new Error('Reviews may only be requested from collaborators'), {status: 422});
+  };
+  await evaluate(f, 1, sha);
+  assert.equal(f.state.checks.at(-1).conclusion, 'failure');
+  assert.match(f.state.checks.at(-1).output.summary, /reviewers could not be notified/);
+  f.state.reviews = [review('slin1237', 'APPROVED')];
+  await evaluate(f, 1, sha);
+  assert.equal(f.state.checks.at(-1).conclusion, 'success');
+  assert.match(f.state.checks.at(-1).output.summary, /reviewers could not be notified/);
+  assert.equal(f.state.warnings.length, 2);
 });
