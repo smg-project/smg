@@ -513,8 +513,9 @@ What the syntax says, and what the assembler does with it:
   close left out), after which every member would land inside the dropped element; and the
   call's end finding it, or an element inside it, before its text's close or its first child,
   where tags read as a value's text may hold members (a streamed string the end finds open is
-  dropped quietly, as the end closes one without the repeat). A third value goes as the second. The keys of the objects open are one list for the call, each object's run
-  walked at a tag and dropped at its close; past 64 keys an object's run moves to a set.
+  dropped quietly, as the end closes one without the repeat). A third value goes as the
+  second. The keys of the objects open are one list for the call, each object's run walked at a
+  tag and dropped at its close; past 64 keys an object's run moves to a set.
 - **A top-level null is never written.** The template leaves an argument whose value is `None`
   out (`for k, v in arguments.items() if v is not none`), so no output carries one; the
   parity test counts that as a corpus class.

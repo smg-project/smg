@@ -2133,6 +2133,27 @@ mod tests {
                     ("", MalformedReason::TagCutShort),
                 ],
             ),
+            // The same with a stray close in its text, and with the repeat nested in an object.
+            (
+                closed("<city>A</city><city>B</city2><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"city": "A""#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
+            (
+                closed("<loc><lat>1</lat><lat>2</loc><units>metric</units>"),
+                EngineFinish::Stop,
+                CallEnd::Closed,
+                r#"{"loc": {"lat": 1"#,
+                vec![
+                    ("", MalformedReason::KeyWrittenTwice),
+                    ("", MalformedReason::TagCutShort),
+                ],
+            ),
             // A close out of place under the second value (`</a>` with `<b>` open) is its own
             // and costs nothing: the model closes `<b>`, `<a>` and `<o>` after it.
             (
