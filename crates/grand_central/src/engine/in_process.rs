@@ -784,6 +784,22 @@ impl InProcess {
     /// request keeps one telling in its caller, and such a word is told
     /// here for the requests an apply finds in flight.
     ///
+    /// A lease of the document's own comes here with every word where the
+    /// document holds requests. It is tested first, and as in line
+    /// ([`Self::told_own`]): a word the document takes nowhere ends at
+    /// that test, before this door keeps anything for another road.
+    #[cold]
+    #[inline(never)]
+    fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        if held.lease.generation == document.spec.generation() {
+            return self.told_own(document, held, said);
+        }
+        self.told_elsewhere(document, held, said);
+    }
+
+    /// One word of a lease another document than `document` issued
+    /// ([`Self::told_older`]).
+    ///
     /// A lease of a later document than `document` is told by the
     /// document in force, read anew. A thread may keep a document for one
     /// entry more behind an apply ([`Self::in_force`]), and a request
@@ -792,7 +808,7 @@ impl InProcess {
     /// and a booking its request keeps ends by it.
     #[cold]
     #[inline(never)]
-    fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+    fn told_elsewhere(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         if held.lease.generation > document.spec.generation() {
             return self.told_apart(&self.document.load_full(), held, said);
         }
@@ -800,17 +816,25 @@ impl InProcess {
     }
 
     /// One word of a lease told by `document` out of line
-    /// ([`Self::told_older`]). The stages that stood by an earlier
+    /// ([`Self::told_elsewhere`]). The stages that stood by an earlier
     /// lease's generation hear its word ([`InForce::stood_at`]). A lease
-    /// of the document's own comes here where the document holds
-    /// requests, or where it was read anew: it is told as in line, to the
-    /// engine whole under the same test of what the document takes, and
-    /// with the ends of its request's booking ([`Holding`]).
+    /// of the document's own comes here where the document was read
+    /// anew ([`Self::told_own`]).
     fn told_apart(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         if held.lease.generation != document.spec.generation() {
             let stood = document.stood_at(held.lease.generation);
             return self.told_of(stood, document.spec.engine(), held, said);
         }
+        self.told_own(document, held, said);
+    }
+
+    /// One word of a lease of `document`'s own, out of line: it is told
+    /// as in line, to the engine whole under the same test of what the
+    /// document takes, and with the ends of its request's booking
+    /// ([`Self::told_held`]). The test stands in its caller, which hands
+    /// the word on as it took it.
+    #[inline(always)]
+    fn told_own(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         let kind = match said {
             Said::Dispatched(..) => EventKind::Dispatched,
             Said::Completed(_) => EventKind::Completed,
@@ -821,9 +845,17 @@ impl InProcess {
             _ => document.hears_leases(),
         };
         if taken {
-            let sends = document.spec.engine();
-            self.told_of(Holding(sends), sends, held, said);
+            self.told_held(document, held, said);
         }
+    }
+
+    /// One word that `document` takes, of a lease of its own, told with
+    /// the ends of its request's booking ([`Holding`]). Out of line, and
+    /// one body for its callers ([`Self::told_own`]).
+    #[inline(never)]
+    fn told_held(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        let sends = document.spec.engine();
+        self.told_of(Holding(sends), sends, held, said);
     }
 
     /// One word of a store's membership, said under the store's lock of its
