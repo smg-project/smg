@@ -1260,7 +1260,11 @@ These rules hold where a store tells the session table of its workers, as a stan
 
 - Under a rule with no expiry, a key that holds no pin can also leave when its request pins none.
   Such a request is shed, placed by a fallback with no pin, or refused at its commit by every target.
-  The key stays where another request read it.
+
+- The key stays where another request read it, or where a walk took its row out under its own request's decision.
+  It then holds its room with no pin until a request of the key pins a worker.
+
+- No such key leaves while a full table turns new keys away, unless its own request recorded it once room came back.
 
 - A gateway's own engine tells its table of no worker that left.
   So there a key that a sent request pinned leaves at its end alone.

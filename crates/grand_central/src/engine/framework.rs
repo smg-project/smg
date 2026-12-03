@@ -11019,7 +11019,10 @@ impl Engine {
             return Some(decision);
         };
         pick.session_verdict = SessionVerdict::Pinned;
-        match self.sessions.claim(key, pins, first, facts.now_micros) {
+        match self
+            .sessions
+            .claim(key, pins, first, facts.now_micros, rule)
+        {
             Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
             // A full table records nothing of the key: the pick says no
             // verdict, and its commit passes the table by.
@@ -11974,7 +11977,8 @@ impl Engine {
                     return decision;
                 }
                 let claim = if WRITE_SESSIONS {
-                    self.sessions.claim(key, pins, first, facts.now_micros)
+                    self.sessions
+                        .claim(key, pins, first, facts.now_micros, rule)
                 } else if handed && found.stood {
                     // The live decision's claim was not taken: its shadow
                     // reads the pins the table held there against its own
