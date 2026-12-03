@@ -313,9 +313,12 @@ malformed_reasons! {
     /// open: the model left the element's own close out, and
     /// the syntax closes it there with what it holds (its text as its value, nothing as the
     /// empty value of its declared type, its members as they stand), and the elements between
-    /// it and the one the tag names after it. Nothing is refused and the call stays whole. The
-    /// event carries no bytes and stands before the first fragment that closes an element. A
-    /// streamed string the call's marker found open says [`Self::OpenAtTheMarker`] instead.
+    /// it and the one the tag names after it. The call's close counts only an element that holds
+    /// text or nothing yet: a container it finds open closes with its members as every end of a
+    /// call closes one, uncounted. Inside a key written again ([`Self::KeyWrittenTwice`]) only
+    /// an element outside the repeated one counts. Nothing is refused and the call stays whole.
+    /// The event carries no bytes and stands before the first fragment that closes an element.
+    /// A streamed string the call's marker found open says [`Self::OpenAtTheMarker`] instead.
     OpenAtTheParentsClose => "an element left open at the close of its parent or of the call",
 }
 
