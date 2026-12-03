@@ -1,12 +1,13 @@
 //! The checks of a document's `admissions` and of the bindings that name
-//! one: an admission's name and each of its fields by the field's path, the
-//! name a binding writes, a line's side against the plan of each binding
-//! that names its admission, and the words the bindings of one model state
-//! alike. An admission that is off, and one that no binding names, is
-//! checked for its shape as any other is. No build runs an admission yet:
-//! one that is on is refused by name, behind every check of shape.
+//! one: an admission's name and each of its fields by the field's path, its
+//! limits, the name a binding writes, a line's side against the plan of each
+//! binding that names its admission, and the words the bindings of one model
+//! state alike. An admission that is off, and one that no binding names, is
+//! checked for its shape as any other is. No build runs an admission yet,
+//! and none counts a limit: one that is on is refused by name, behind every
+//! check of shape.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use super::{
     check_bounds, named_as_a_signal, named_term, profile::capacity_of, At, Deferred, Named,
@@ -14,9 +15,10 @@ use super::{
 };
 use crate::{
     document::spec::{
-        Admission, AdmissionLine, AdmissionMode, BindingAdmission, BindingSpec, Bounds, Capacity,
-        PlanName, PolicySpec, ProfileSpec, SpecError, COST_PARAMETER_LIMIT, MAX_ADMISSIONS,
-        MAX_ADMISSION_LINES, MAX_ADMISSION_WAIT_MS, SIDES,
+        Admission, AdmissionLimit, AdmissionLine, AdmissionMode, BindingAdmission, BindingSpec,
+        Bounds, Capacity, LimitBy, PlanName, PolicySpec, ProfileSpec, SpecError,
+        COST_PARAMETER_LIMIT, MAX_ADMISSIONS, MAX_ADMISSION_LIMITS, MAX_ADMISSION_LINES,
+        MAX_ADMISSION_WAIT_MS, SIDES,
     },
     engine::framework::{Binding, OfOneModel, RequestMatch},
     load::signals::SignalColumn,
@@ -48,8 +50,26 @@ const UNSET: &str = "unset";
 /// What the retry range is held to: both of its ends are written.
 const BOTH_ENDS: &str = "a range with both min and max";
 
-/// Why a list of `limits` that holds a rule is refused.
-const RESERVED_LIMITS: &str = "the list is reserved for a rate limit: write no rule in it";
+/// What this build lacks under an admission that is on and states a limit:
+/// no engine counts a limit yet.
+const LIMIT_ON: &str = "a limit of an admission that is on";
+
+/// What this build lacks under a host that states no request's tenant: a
+/// limit by tenant would count nobody there.
+const BY_TENANT_WITH_NO_TENANT: &str = "a limit by tenant, under a host that states no tenant";
+
+/// What a word of the hold that has no default is held to in an admission
+/// with no line: such an admission holds no request.
+const HOLD_WORD_WITH_NO_LINE: &str =
+    "left out: the word is the hold's, and an admission with no line holds no request";
+
+/// What a word of the hold that has a default is held to in an admission
+/// with no line.
+const HOLD_DEFAULT_WITH_NO_LINE: &str =
+    "its default: the word is the hold's, and an admission with no line holds no request";
+
+/// What an amount of a limit is held to.
+const LIMIT_AMOUNT: &str = "a whole number from 1 to 4294967295";
 
 /// The one word two bindings of one plan state apart: each names another
 /// admission. Two names would keep two orders over one pool.
@@ -70,6 +90,8 @@ pub(super) struct Host {
     pub(super) states_bands: bool,
     /// Whether the host holds a request on a ticket until its turn.
     pub(super) holds_requests: bool,
+    /// Whether the host states each request's tenant.
+    pub(super) states_tenants: bool,
 }
 
 /// Checks the admissions `spec` lists: their count, each name, which is
@@ -102,11 +124,20 @@ pub(super) fn check_admissions(
         if !admission.enabled {
             continue;
         }
-        if !host.states_bands {
+        // The band is the hold's word: an admission with no line asks none.
+        if !admission.lines.is_empty() && !host.states_bands {
             deferred.note(at.field("enabled"), ON_WITH_NO_BANDS);
         }
         if admission.mode == AdmissionMode::Enforce && !host.holds_requests {
             deferred.note(at.field("mode"), ENFORCE_WITH_NO_HOLD);
+        }
+        let unstated = |limit: &AdmissionLimit| !host.states_tenants && limit.by == LimitBy::Tenant;
+        if let Some(index) = admission.limits.iter().position(unstated) {
+            let path = format!("{}.limits[{index}].by", at.0);
+            deferred.note(path, BY_TENANT_WITH_NO_TENANT);
+        }
+        if !admission.limits.is_empty() {
+            deferred.note(at.field("limits"), LIMIT_ON);
         }
         deferred.note(at.field("enabled"), ADMISSION_ON);
     }
@@ -114,6 +145,9 @@ pub(super) fn check_admissions(
 }
 
 /// One admission's fields, in the order the policy spec page lists them.
+/// The words of the hold are held to their ranges where the admission has
+/// a line, and are refused where it has none. An admission that is on
+/// states a line, a limit or both.
 fn check_admission(
     admission: &Admission,
     spec: &PolicySpec,
@@ -122,12 +156,100 @@ fn check_admission(
 ) -> Result<(), SpecError> {
     check_bounds(&admission.priority, &at.sub("priority"))?;
     let lines = admission.lines.len();
-    if lines == 0 {
-        return Err(at.bad("lines", "[]", "a list of 1 to 4 lines"));
-    }
     if lines > MAX_ADMISSION_LINES {
-        return Err(at.bad("lines", format!("{lines} lines"), "a list of 1 to 4 lines"));
+        let written = format!("{lines} lines");
+        return Err(at.bad("lines", written, "a list of at most 4 lines"));
     }
+    if lines == 0 {
+        check_no_hold(admission, at)?;
+    } else {
+        check_hold(admission, spec, signals, at)?;
+    }
+    if !(admission.share > 0.0 && admission.share <= 1.0) {
+        return Err(at.bad("share", admission.share, "a number above 0, at most 1"));
+    }
+    check_limits(&admission.limits, at)?;
+    if admission.enabled && lines == 0 && admission.limits.is_empty() {
+        return Err(SpecError::BadField {
+            path: at.0.clone(),
+            value: "on, with no line and no limit".to_owned(),
+            reason: "an admission that states a line, a limit or both",
+        });
+    }
+    Ok(())
+}
+
+/// The words of the hold in an admission with no line: each is refused
+/// where it is written, or where it is not at its default. Such an
+/// admission holds no request, so a word of the hold would say nothing.
+fn check_no_hold(admission: &Admission, at: &At) -> Result<(), SpecError> {
+    if admission.mode == AdmissionMode::Enforce {
+        return Err(at.bad("mode", "enforce", HOLD_DEFAULT_WITH_NO_LINE));
+    }
+    if admission.priority != Admission::default_bands() {
+        let bands = written(&admission.priority);
+        return Err(at.bad("priority", bands, HOLD_DEFAULT_WITH_NO_LINE));
+    }
+    if let Some(ms) = admission.queue_timeout_ms {
+        return Err(at.bad("queue_timeout_ms", ms, HOLD_WORD_WITH_NO_LINE));
+    }
+    if let Some(held) = admission.queue_size {
+        return Err(at.bad("queue_size", held, HOLD_WORD_WITH_NO_LINE));
+    }
+    if let Some(range) = &admission.retry_after_s {
+        return Err(at.bad("retry_after_s", written(range), HOLD_WORD_WITH_NO_LINE));
+    }
+    Ok(())
+}
+
+/// A range as a document writes it, for a refusal's words.
+fn written<T: fmt::Display>(range: &Bounds<T>) -> String {
+    match (&range.min, &range.max) {
+        (Some(min), Some(max)) => format!("{{ min: {min}, max: {max} }}"),
+        (Some(min), None) => format!("{{ min: {min} }}"),
+        (None, Some(max)) => format!("{{ max: {max} }}"),
+        (None, None) => "{}".to_owned(),
+    }
+}
+
+/// An admission's limits under `at`: four at the most, each with an amount,
+/// and each amount a whole number from 1.
+fn check_limits(limits: &[AdmissionLimit], at: &At) -> Result<(), SpecError> {
+    if limits.len() > MAX_ADMISSION_LIMITS {
+        let written = format!("{} limits", limits.len());
+        return Err(at.bad("limits", written, "a list of at most 4 limits"));
+    }
+    for (index, limit) in limits.iter().enumerate() {
+        let at = At::new(format!("{}.limits[{index}]", at.0));
+        let amounts = [
+            ("requests_per_minute", limit.requests_per_minute),
+            ("tokens_per_minute", limit.tokens_per_minute),
+        ];
+        if amounts.iter().all(|(_, amount)| amount.is_none()) {
+            return Err(SpecError::BadField {
+                path: at.0,
+                value: "no amount".to_owned(),
+                reason: "a limit that states `requests_per_minute`, `tokens_per_minute` or both",
+            });
+        }
+        for (name, amount) in amounts {
+            if amount == Some(0) {
+                return Err(at.bad(name, 0, LIMIT_AMOUNT));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The words of the hold in an admission with a line: its lines, of which
+/// one counts the engine's own sends, then the longest wait, the cap and
+/// the retry range.
+fn check_hold(
+    admission: &Admission,
+    spec: &PolicySpec,
+    signals: &[SignalColumn],
+    at: &At,
+) -> Result<(), SpecError> {
     let mut counts_sends = false;
     for (index, line) in admission.lines.iter().enumerate() {
         let at = At::new(format!("{}.lines[{index}]", at.0));
@@ -167,20 +289,6 @@ fn check_admission(
             });
         }
     }
-    if !(admission.share > 0.0 && admission.share <= 1.0) {
-        return Err(at.bad("share", admission.share, "a number above 0, at most 1"));
-    }
-    // An empty list holds no rule and reads as the key left out.
-    if admission
-        .limits
-        .as_ref()
-        .is_some_and(|rules| !rules.is_empty())
-    {
-        return Err(SpecError::Reserved {
-            path: at.field("limits"),
-            reason: RESERVED_LIMITS,
-        });
-    }
     Ok(())
 }
 
@@ -188,14 +296,9 @@ fn check_admission(
 /// a second or more, the least at or under the most.
 fn check_retry_range(range: &Bounds<u16>, at: &At) -> Result<(), SpecError> {
     let (Some(min), Some(max)) = (range.min, range.max) else {
-        let written = match (range.min, range.max) {
-            (Some(min), _) => format!("{{ min: {min} }}"),
-            (_, Some(max)) => format!("{{ max: {max} }}"),
-            _ => "{}".to_owned(),
-        };
         return Err(SpecError::BadField {
             path: at.0.clone(),
-            value: written,
+            value: written(range),
             reason: BOTH_ENDS,
         });
     };
@@ -370,7 +473,8 @@ fn keep_one_tally(
 /// admission's three words alike ([`OfOneModel`]). Those of one plan name
 /// one admission among them: each names it, or names none. The bindings of
 /// one admission state the same `match.labels`, and their profiles of one
-/// side keep one tally of sends.
+/// side keep one tally of sends. An admission with no line keeps no order:
+/// a binding that names one counts as naming none here.
 ///
 /// A word that differs is refused at the later binding's `admission`, with
 /// the place of the earlier one. `specs` and `bindings` are the document's
@@ -385,12 +489,22 @@ pub(super) fn check_admissions_alike(
     bindings: &[Binding],
     asked: &[RequestMatch],
     profiles: &BTreeMap<String, ProfileSpec>,
+    admissions: &BTreeMap<String, Admission>,
 ) -> Result<(), SpecError> {
-    // The bindings that name an admission, each by its place and the name.
+    // The bindings that name an admission with a line, each by its place
+    // and the name.
+    let keeps_order = |name: &String| {
+        admissions
+            .get(name)
+            .is_some_and(|admission| !admission.lines.is_empty())
+    };
     let mut named = Vec::new();
     for (at, binding) in specs.iter().enumerate() {
-        if let Some(BindingAdmission::Named(name)) = &binding.admission {
-            named.push((at, name.as_str()));
+        match &binding.admission {
+            Some(BindingAdmission::Named(name)) if keeps_order(name) => {
+                named.push((at, name.as_str()));
+            }
+            _ => {}
         }
     }
     if named.len() < 2 {

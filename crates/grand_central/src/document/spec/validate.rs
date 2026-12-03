@@ -1959,10 +1959,11 @@ impl PolicySpec {
             build.push(built, asked);
         }
         // The admissions, behind the profiles and ahead of the bindings
-        // that name them. One that is on asks two words of the host.
+        // that name them. One that is on asks three words of the host.
         let host = Host {
             states_bands: stated.priorities,
             holds_requests: catalog.holds_requests(),
+            states_tenants: stated.tenants,
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // A binding addresses its profile by position in the built vector,
@@ -2061,7 +2062,13 @@ impl PolicySpec {
             check_holders_alike(&self.bindings, &beside, &holders)?;
             check_pairs_alike(&self.bindings, &beside)?;
         }
-        check_admissions_alike(&self.bindings, &bindings, &asked, &self.profiles)?;
+        check_admissions_alike(
+            &self.bindings,
+            &bindings,
+            &asked,
+            &self.profiles,
+            &self.admissions,
+        )?;
         if self.bindings.is_empty() {
             // One profile, refused above when there are more.
             bindings.push(Binding {

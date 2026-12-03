@@ -143,9 +143,10 @@ fn an_audit_over_a_standing_audit_replaces_it_and_the_same_audit_is_no_change() 
 /// An audit's document that writes its own line claims the number its
 /// composed document runs under: the next one, and the standing one once
 /// the audit stands. Sent again under that line it is no change, though
-/// the standing digest is the composed document's and not its own. Any
-/// other audit under the standing line is refused as changed under it, by
-/// the digest of what it composes.
+/// the standing digest is the composed document's and not its own. Nor is
+/// it under the line that is the next one by then. Any other audit under
+/// the standing line is refused as changed under it, by the digest of
+/// what it composes.
 #[test]
 fn an_audit_that_writes_its_line_is_no_change_when_it_is_sent_again() {
     let (dir, store, generations) = stored();
@@ -169,6 +170,8 @@ fn an_audit_that_writes_its_line_is_no_change_when_it_is_sent_again() {
     assert_eq!(first.0, 2);
     let again = audit(&generations, with_line(RANDOM, 2)).expect("no change");
     assert_eq!(again, first);
+    let under_the_next = audit(&generations, with_line(RANDOM, 3)).expect("no change");
+    assert_eq!(under_the_next, first);
     assert_eq!(names(dir.path()).len(), 2);
     assert_eq!(standing(&store), (2, Some(first.1)));
 

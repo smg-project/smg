@@ -464,9 +464,11 @@ impl RouterTrait for ExternalRouterAdapter {
         .await
     }
 
+    // A provider's realtime set-up reads no caller: no engine places it.
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         self.inner.route_realtime_session(headers, body).await
@@ -475,6 +477,7 @@ impl RouterTrait for ExternalRouterAdapter {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         self.inner.route_realtime_client_secret(headers, body).await
@@ -483,6 +486,7 @@ impl RouterTrait for ExternalRouterAdapter {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        _caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         self.inner

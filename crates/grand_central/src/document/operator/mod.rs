@@ -12,7 +12,7 @@
 //! document passes, an apply's too.
 
 mod answers;
-mod audit;
+pub(crate) mod audit;
 mod document_manager;
 pub(crate) mod reader;
 #[cfg(feature = "controller")]

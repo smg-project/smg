@@ -105,17 +105,19 @@ A spec lists its admissions at the top, by name, as it lists its profiles. A bin
 | `enabled` | The switch that main reserves. | | `false` |
 | `mode` | `log-only` judges and counts. `enforce` also holds. | The two words. | `log-only` |
 | `priority` | The bands the admission may hold: `min` and `max`, both inclusive. | `min` at or under `max`. | `{ max: -1 }` |
-| `lines` | The pressure lines. | 1 to 4. | Required |
+| `lines` | The pressure lines. With none, the admission holds no request. | At most 4. | None |
 | `lines[].pool` | The side whose pool the line reads. | A side of the plan of each binding that names the admission. | The one side of `single` |
 | `lines[].used` | Named values and their coefficients, as in `has-room`. | No `request.` or `candidate.` name. No zero coefficient, and none under zero on a `sent.` term. | Required |
 | `lines[].capacity` | One worker's capacity: a number, or `signal.<name>`. | Above zero. | Required |
 | `lines[].headroom` | The share of the capacity kept free. | 0 to under 1. | 0 |
 | `lines[].reopen` | The share of the limit at which a crossed line clears. | Above 0, at most 1. | 0.9 |
-| `queue_timeout_ms` | The longest a ticket waits, from its request's first decision. | 1 to 3599999. | Required |
-| `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required |
-| `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
+| `queue_timeout_ms` | The longest a ticket waits, from its request's first decision. | 1 to 3599999. | Required with a line |
+| `queue_size` | The most tickets the admission holds in one host. | 1 to 65535. | Required with a line |
+| `retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required with a line |
 | `share` | The part of a line's room one host may use, where several hosts decide alone. | Above 0, at most 1. | 1 |
-| `limits` | Reserved for a rate limit: see [Where a rate limit fits](#where-a-rate-limit-fits). | Refused when written. | Unset |
+| `limits` | The limits, each a budget for a minute. [The rate limit](rate-limit.md#the-spec) lists a limit's four words. | At most 4. | None |
+
+**An admission states `lines`, `limits` or both.** With no line it holds no request, and the hold's words stay out: `mode` and `priority` at their defaults, the last three unwritten. No build counts a limit yet: an admission that is on and states one is refused.
 
 **A binding's `admission` takes a name of that section.** The form main reserves is still read. `admission: { enabled: false }` names no admission, and so does the key with nothing under it. `admission: { enabled: true }` stays refused, and the refusal names the new form. So no spec that validates today is refused.
 
@@ -124,9 +126,13 @@ The validator refuses a field out of its bounds by the field's path. It also ref
 | Path | What is refused |
 |---|---|
 | `admissions.NAME.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
-| `admissions.NAME.enabled` | `true` under a host that states no band: every request there is in band 0. |
-| `admissions.NAME.lines` | An admission with no line that names a `sent.` term. |
-| `admissions.NAME.limits` | Any rule: the list is reserved. |
+| `admissions.NAME.enabled` | `true` with a line, under a host that states no band: every request there is in band 0. |
+| `admissions.NAME.lines` | Lines of which none names a `sent.` term. |
+| `admissions.NAME`'s `queue_timeout_ms`, `queue_size`, `retry_after_s`, `mode`, `priority` | A hold's word with no line: the first three where written, the last two where not at their default. |
+| `admissions.NAME` | An admission that is on with no line and no limit. |
+| `admissions.NAME.limits` | A fifth limit, and a limit of an admission that is on: no build counts one yet. |
+| `admissions.NAME.limits[N]` | A limit that states no amount. |
+| `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. |
 | `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a line reads a `load.` name, or that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A line's side that the binding's plan does not have, a pair's line that names none, and an admission that is on under `epd`. |
@@ -138,9 +144,10 @@ The validator refuses a field out of its bounds by the field's path. It also ref
 - The bindings of one admission that take one model's requests state the same `match.labels`: they read the same workers.
 - Their profiles of one side keep one tally of sends: the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
-Three notes more:
+Four notes more:
 
 - An admission with `enabled: false` is checked for shape and does nothing. So is one that no binding names.
+- An admission with no line keeps no order: a binding that names it counts as naming none in the three words above.
 - A line with a `sent.` term makes the profiles of its side keep their tally of sends, as a `least-cost` with such a term does.
 - The hold is the admission's. It stands for a canary's requests and for a request that names its profile. No request names an admission.
 
@@ -425,11 +432,11 @@ No build reads the lines below. They give three bands numbers of the scheduler's
 
 ## Where a rate limit fits
 
-**A note of fit, not a design.** A rate limit in a spec has a page of its own to come. This page reserves its place and builds none of it.
+**A note of fit, not a design.** A rate limit in a spec has [a page of its own](rate-limit.md). This page says where it stands beside the hold.
 
-- **The word `limits` is reserved beside `lines`.** A line guards a pool's room, and a limit is a budget. The validator refuses the word when written.
+- **The list `limits` stands beside `lines`.** A line guards a pool's room, and a limit is a budget. The validator holds a limit's shape, and no build counts one yet.
 - **Bindings that share one budget name one admission.** Two admissions are two budgets. One name is one hold, and its bindings agree as [The spec](#the-spec) says.
-- **One admission among a model's bindings of one plan is the rule of an order.** Whether two admissions that only limit may stand over one model is for the limit's own page to say.
+- **One admission among a model's bindings of one plan is the rule of an order.** An admission with no line keeps no order, so two that only limit may stand over one model.
 - **The gateway's own rate limiter stays.** A limit in a spec comes beside it. [The SMG gateway](#the-smg-gateway) says how that limiter meets the hold today.
 
 ## What an operator sees
@@ -527,7 +534,7 @@ The cells to count, head against parent:
 25. Where an admission is written. Recommended: in a section at the top, by name, at most 16 of them, and a binding names one. One name is one hold, and its bindings agree as [The spec](#the-spec) says. Under a binding, two bindings of one model would keep two orders.
 26. What a binding's `admission` still reads. Recommended: a name, and the form main reserves. `{ enabled: false }` names none, and `{ enabled: true }` stays refused. So no spec that validates today is refused. The cost: the field's type changes, this design's fifth break.
 27. A request that the hold refuses keeps its tenant's charge in the gateway's rate limiter. Recommended: yes. The limiter stays ahead of the hold, and the charge bounds a client that retries against a full hold. The cost: a tenant pays for a request that no worker served.
-28. The word `limits`, reserved beside `lines` for [a rate limit](#where-a-rate-limit-fits). Recommended: reserve it now and refuse it when written. Bindings that share one budget name one admission. The limit's design is a page of its own, and the gateway's own limiter stays.
+28. The word `limits`, reserved beside `lines` for [a rate limit](#where-a-rate-limit-fits). Recommended: reserve it now and refuse it when written. Bindings that share one budget name one admission. The limit's design is a page of its own, and the gateway's own limiter stays. [That page](rate-limit.md) since gave the word a shape.
 29. An admission's list `bands`: at most four entries, each for a range of bands inside `priority`. Recommended: yes. It is where an admission keeps the scheduler's words by class, and a plan's bindings still name one admission.
 30. A band's own `queue_size` and `queue_timeout_ms`. Recommended: yes. The admission's two are the default of every band, and its `queue_size` bounds them all together.
 31. A band's reserve, `reserved_share`. Recommended: a share of every line's limit, kept free but for a starved ticket, and no floor: a line's limit is no count of slots. The scheduler's road holds back only a reserve's unused part: it needs requests in flight counted by band, and preemption.

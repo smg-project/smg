@@ -537,6 +537,8 @@ impl StageRegistry {
     /// catalog, and a binding's canary by `tenants`. Over any other it
     /// refuses each field as not in this build: under a host that states
     /// no tenant such a binding, or such a canary, would take no request.
+    /// Over any other it also refuses a limit by tenant of an admission
+    /// that is on, at the limit's `by`: such a limit would count nobody.
     /// The word is said of every plan the host places: a pair's request
     /// states its tenant as a single request does, and a `pd-pair` binding
     /// matches by it.
