@@ -1963,7 +1963,8 @@ mod tests {
     /// took back the snapshot permit of a stream not read for its stall
     /// time) abandons the partial snapshot and backs off without counting
     /// against the worker's liveness: no transport failure noted, no veto.
-    /// `UNAVAILABLE` in the same place notes a transport failure.
+    /// `UNAVAILABLE` in the same place notes a transport failure, on which a
+    /// sweep vetoes the worker.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_snapshot_permit_taken_back_is_no_transport_failure() {
         let chunk = |sequence_number, index| KvEventBatch {
@@ -1999,6 +2000,10 @@ mod tests {
         );
         let state = worker.runtime_state().expect("a runtime state");
         assert!(!state.transport_failure_pending());
+        // A sweep at a zero stall threshold vetoes a worker silent since a
+        // transport failure at once: none here.
+        let long = Duration::from_secs(3_600);
+        liveness::sweep_with(&worker, Duration::ZERO, long, long);
         assert_eq!(worker.stall_reason(), None);
 
         let (worker, _engine) = connected(ended(Status::unavailable("the connection broke")));
@@ -2009,6 +2014,8 @@ mod tests {
         assert!(matches!(round, Round::Backoff));
         let state = worker.runtime_state().expect("a runtime state");
         assert!(state.transport_failure_pending(), "the control case");
+        liveness::sweep_with(&worker, Duration::ZERO, long, long);
+        assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
     }
 
     /// A subscribe call the engine refuses as out of range is an expired

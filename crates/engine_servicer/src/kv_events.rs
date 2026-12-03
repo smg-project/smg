@@ -1743,7 +1743,9 @@ impl SnapshotLease {
                     let revoked = {
                         let mut state = state.lock();
                         match state.idle_since.map(|since| since.elapsed()) {
-                            Some(idle) if idle >= stall => state.permit.take().map(|_| idle),
+                            Some(idle) if idle >= stall => {
+                                state.permit.take().map(|permit| (permit, idle))
+                            }
                             Some(idle) => {
                                 wait = stall - idle;
                                 continue;
@@ -1754,10 +1756,13 @@ impl SnapshotLease {
                             }
                         }
                     };
-                    if let Some(idle) = revoked {
+                    if let Some((permit, idle)) = revoked {
+                        // Counted before the permit goes back: whoever gets
+                        // it next finds the take-back counted.
                         if let Some(shared) = shared.upgrade() {
                             lock(&shared).counts.snapshot_permits_revoked += 1;
                         }
+                        drop(permit);
                         warn!(
                             endpoint = %endpoint,
                             idle_ms = ceil_ms(idle),
@@ -2168,10 +2173,10 @@ impl Subscriber {
                             return Some(Err(status));
                         }
                     }
-                    // Its poll is in flight: no stall to count yet (a fresh
-                    // lease cannot have been taken back).
-                    if let Some(lease) = self.snapshot.lease() {
-                        let _ = lease.busy();
+                    // Its poll is in flight. A thread descheduled past the
+                    // stall since the lease started may have lost it already.
+                    if self.snapshot.lease().is_some_and(|lease| !lease.busy()) {
+                        return Some(self.revoked());
                     }
                     continue;
                 }
