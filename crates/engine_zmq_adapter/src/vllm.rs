@@ -185,6 +185,8 @@ const COMPILE_FAILURE_PREFIX: &str = "Invalid structured outputs: ";
 
 /// A failed compile's `validation_error` is a refused constraint; any other is `InvalidArgument`.
 /// The prefix with nothing after it is a failed compile too, its trailing space trimmed or not.
+/// vLLM words every exception of the compile so, a worker-local one too: that is refused as the
+/// request's, not replayed elsewhere, as the prefix cannot tell the two apart.
 fn validation_error_status(message: &str) -> tonic::Status {
     let refused = message.starts_with(COMPILE_FAILURE_PREFIX)
         || message.trim_end() == COMPILE_FAILURE_PREFIX.trim_end();

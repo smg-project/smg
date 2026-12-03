@@ -214,6 +214,18 @@ def test_a_failed_compile_is_refused_in_words_naming_the_grammar(split_hierarchy
         errors.grpc_refusal_message(exc)
         == "Invalid structured outputs: the grammar failed to compile: Invalid range"
     )
+    # Cleaned as the Rust vLLM wire cleans it: no build path, address or traceback reaches the
+    # client.
+    exc = failure(
+        "Invalid structured outputs: [22:43:56] /project/cpp/json_schema_converter.cc:4944: "
+        "Invalid range in <Grammar at 0x7f00deadbeef>\n"
+        '  File "/usr/lib/python3/xgrammar/compiler.py", line 12, in compile\n'
+        "    raise RuntimeError(msg)"
+    )
+    assert errors.grpc_refusal_message(exc) == (
+        "Invalid structured outputs: the grammar failed to compile: "
+        "[22:43:56] <path>:4944: Invalid range in <Grammar>"
+    )
     # vLLM's VLLMError.message strips the space an empty reason leaves: still a failed compile.
     exc = failure("Invalid structured outputs:")
     assert errors.grpc_trailer_for(exc) == (("smg-constraint-refused", "worker"),)

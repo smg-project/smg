@@ -1,5 +1,6 @@
 """gRPC status codes for engine exceptions, following vLLM's client/server error split."""
 
+import re
 from http import HTTPStatus
 
 import grpc
@@ -65,11 +66,28 @@ def grpc_trailer_for(exc: BaseException) -> tuple[tuple[str, str], ...]:
     return ()
 
 
+# vLLM's ``sanitize_message`` (its HTTP frontend's cleaning of an error's words), as the Rust
+# vLLM wire applies it: memory addresses, tracebacks and file paths stripped.
+_SANITIZE_PATTERNS = (
+    (re.compile(r" at 0x[0-9a-fA-F]+>"), ">"),
+    (re.compile(r'\n?\s*File "[^"]+", line \d+, in \S+(\n\s+.*)?'), ""),
+    (re.compile(r"/(?:home|usr|opt|var|tmp|root|lib|mnt|srv)(?:/[\w.\-]+)+"), "<path>"),
+    (re.compile(r"(?:/[\w\-]+)+/[\w\-]+\.\w+"), "<path>"),
+)
+
+
+def _sanitize(message: str) -> str:
+    for pattern, replacement in _SANITIZE_PATTERNS:
+        message = pattern.sub(replacement, message)
+    return message.strip()
+
+
 def grpc_refusal_message(exc: BaseException) -> str:
     """A failed compile's message, saying the grammar failed to compile, from the failure
-    itself where an ``EngineGenerateError`` wraps it."""
+    itself where an ``EngineGenerateError`` wraps it, cleaned as the Rust vLLM wire cleans it.
+    Any other failure's message is its own, unchanged."""
     message = str(_engine_cause(exc))
     if not _names_a_failed_compile(message):
         return message
-    reason = message[len(_COMPILE_FAILURE_HEAD) :].strip()
+    reason = _sanitize(message[len(_COMPILE_FAILURE_HEAD) :])
     return f"{_COMPILE_FAILURE_HEAD} the grammar failed to compile: {reason}".rstrip()
