@@ -189,7 +189,7 @@ A host can add stages of its own in three ways:
 - A worker named by a number for a pair under a labelled binding, where the decode's side alone reads the number. The request is declined under `target-worker`.
 - A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.
 - A pair plan beside such a match, outside one case. A `pd-pair` or an `epd` binding can match on a prompt size or a header where the engine runs in its host's own process. The standalone service and `override: allowed` on such a binding stay refused.
-- A tenant, a priority or a sessions rule on an `epd` binding beside such a match. Every host refuses each. A `pd-pair` binding takes each where a binding of one profile does.
+- A tenant or a priority on an `epd` binding beside such a match. Every host refuses each. A `pd-pair` binding takes each where a binding of one profile does.
 - A decode profile or an encode profile chosen by the request. `pd-pair` or `epd` bindings that can take one model's requests name one decode profile, one encode profile, one `overload` block and the same labels. They differ in the rest of `match`, in the prefill profile and in `sessions`.
 - Two profiles with `prefix-affinity` or `warmup-slice` for one model's requests beside such a match, where the two read rows of their own. Two that read the same rows are taken, and so is one a model. No side of a `pd-pair` or an `epd` binding can name one.
 - An admission that is on in an SMG gateway and in the standalone service. Each refuses it until a gateway shows its counts. A host that links the library runs `mode: log-only`, unless its catalog says `keying_by_binding`.
