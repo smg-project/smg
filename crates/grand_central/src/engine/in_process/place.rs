@@ -476,8 +476,17 @@ pub struct PlaceRequest<'a> {
     /// they left. A later decision is given the budget less the time
     /// since that read, the time of a pick's rule call among it. The
     /// rule's calls for a request that names its worker come ahead of
-    /// the read. Each decision of a pair is given all of it, and each of
-    /// an encode request.
+    /// the read. A pair's call and an encode request's count as a single
+    /// request's does: the first decision is given all of it, and each
+    /// later one what the call has left. Where the rule of such a request
+    /// is asked of its pair's two lists ahead of that decision, the clock
+    /// is read ahead of those calls too. A call with none left when a
+    /// decision is due makes none: its request is shed under `budget`,
+    /// on no side. So is one whose first decision said the wait for a
+    /// prefill's room ([`Unplaced::PrefillsFull`]), once its rule was
+    /// asked: it does not wait. Where the decision due is the one held
+    /// to the prefills of a rule that takes no decode, the call answers
+    /// the rule's own shed.
     pub budget_micros: u32,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
@@ -635,9 +644,10 @@ pub struct PlaceRequest<'a> {
     /// decision is made over the lists whole, and the rule is asked of
     /// both lists again behind it. That first decision takes no turn of
     /// a list: under the crate's own `round-robin` its picks turn a
-    /// rotation of such requests' own. The time those calls take is
-    /// counted in no budget: each decision of a pair's call is given the
-    /// request's whole budget.
+    /// rotation of such requests' own. The time those calls take is the
+    /// request's: the call's clock is read ahead of the first of them,
+    /// and each decision is given what the call has left of the budget
+    /// ([`Self::budget_micros`]).
     ///
     /// For a single request that names its
     /// worker ([`InProcess::place`]) it is asked ahead of the call's
@@ -3078,7 +3088,8 @@ pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
 impl Call {
     /// Starts the count of the request's budget ahead of the call's first
     /// decision, for what the call does ahead of it: a rule asked of the
-    /// list there spends the request's time ([`hold_ahead`]). The first
+    /// list there spends the request's time ([`hold_ahead`]), and so does
+    /// one asked of a pair's two lists ([`pair::Ahead::of`]). The first
     /// decision is then given what is left ([`Self::left`]). No clock is
     /// read for a request that states no budget.
     fn begin(&mut self, request: &PlaceRequest<'_>) {
@@ -3741,8 +3752,9 @@ impl InProcess {
     /// prefill as its worker and the decode beside it. Where no target
     /// holds, the sides that could not be sent to are excluded, each by
     /// its own id, and a side that held stays a candidate of the next
-    /// decision, each given the request's whole budget. Behind the first
-    /// decision no target of which holds, or that sheds the request as
+    /// decision, which is given what the call has left of the request's
+    /// budget, as a single request's is. Behind the first decision no
+    /// target of which holds, or that sheds the request as
     /// saturated, the later decisions of a pair that states a rule are
     /// held to the workers the rule takes on each of its two lists, as a
     /// single request's are to those of its one: three decisions a call.
@@ -3751,11 +3763,15 @@ impl InProcess {
     /// filters leave its run nobody and a prefill with an open partner
     /// stands but for the caller's limit, the answer is
     /// [`Unplaced::PrefillsFull`], on which the caller waits for room and
-    /// places the request again. So it is where the pair's default takes a
-    /// prefill at that limit, under a profile that lists it as a hard
-    /// filter. Behind a first decision that answers so, a pair that
-    /// names no worker has its rule asked before the call waits, and its
-    /// later decisions are held to the rule's workers too.
+    /// places the request again: another call, for which its caller
+    /// states the request's budget anew. So it is where the pair's
+    /// default takes a prefill at that limit, under a profile that lists
+    /// it as a hard filter. Behind a first decision that answers so, a
+    /// pair that names no worker has its rule asked before the call
+    /// waits, and its
+    /// later decisions are held to the rule's workers too. A call none
+    /// of whose budget is left behind the rule's calls does not wait:
+    /// its request is shed under `budget`.
     ///
     /// A request with an encode request's three lists is decided over the
     /// three ([`InProcess::decide_encode_at`]), with the items it
@@ -3765,8 +3781,9 @@ impl InProcess {
     /// be sent to, the decision is given up and the engine decides again
     /// with that encoder excluded, and with each side of the pair that
     /// could not be sent to either. Behind a decision given up its call
-    /// makes three decisions at most, each given the request's whole
-    /// budget. Behind the first of them, and behind a first decision that
+    /// makes three decisions at most, each later one given what the call
+    /// has left of the request's budget. Behind the first of them, and
+    /// behind a first decision that
     /// sheds the request as saturated over a list of its pair, the rule
     /// is asked of the pair's two lists, and the later decisions are
     /// made among the workers it takes on each, as a pair's are. Its
