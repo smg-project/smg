@@ -1567,26 +1567,6 @@ fn engine_count_only_reaches_zmq_workers_in_a_mixed_fleet() {
     assert_eq!(spec_for("http://127.0.0.1:8000", &config).dp_size, None);
 }
 
-#[test]
-fn decode_zmq_engine_count_only_overrides_decode() {
-    for global_count in [None, Some(4)] {
-        let config = RouterConfig {
-            zmq_engine_count: global_count,
-            decode_zmq_engine_count: Some(16),
-            ..RouterConfig::default()
-        };
-        for (role, size) in [
-            (WorkerType::Prefill, global_count),
-            (WorkerType::Decode, Some(16)),
-        ] {
-            let mut spec = WorkerSpec::new("tcp://127.0.0.1:31000");
-            spec.worker_type = role;
-            apply_startup_worker_config(&mut spec, &config);
-            assert_eq!(spec.dp_size, size);
-        }
-    }
-}
-
 /// One engine is an ungrouped worker, not a group of one: the ZMQ client
 /// awaits a single engine by default, and `Some(1)` must not turn the
 /// worker into a dp-aware one.

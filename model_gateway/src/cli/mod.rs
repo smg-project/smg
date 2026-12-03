@@ -333,10 +333,6 @@ struct RoutingArgs {
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
     zmq_engine_count: Option<usize>,
 
-    /// DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.
-    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
-    decode_zmq_engine_count: Option<usize>,
-
     /// Seconds any one stage of a ZMQ engine's startup handshake (its HELLO,
     /// its READY, its input registration) may stay silent before the router
     /// gives the handshake up and binds again. The router did not launch the
