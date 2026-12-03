@@ -137,12 +137,12 @@ pub(crate) struct DiscoveryFlags {
     worker_startup_timeout_secs: Option<u64>,
 
     /// Grace period in seconds before the first startup check of a
-    /// discovered worker (default: 0)
+    /// discovered worker, at most 31536000, one year (default: 0)
     #[arg(long, help_heading = "Service Discovery")]
     worker_startup_delay: Option<u64>,
 
     /// Interval in seconds between the startup checks of a discovered
-    /// worker, positive (default: 30)
+    /// worker, positive and at most 31536000, one year (default: 30)
     #[arg(long, help_heading = "Service Discovery")]
     worker_startup_check_interval: Option<u64>,
 
@@ -296,6 +296,12 @@ impl fmt::Debug for ClientTls {
     }
 }
 
+/// The most seconds a start may state for the delay ahead of a found
+/// worker's first probe, and for the pause between two probes: one year.
+/// The workflow engine adds each to the instant it reads, and that sum
+/// panics where it overflows.
+const MAX_START_PAUSE_SECS: u64 = 365 * 24 * 60 * 60;
+
 /// How long a registration waits for a found worker that is still
 /// starting, in whole seconds: what the start's three timing flags state,
 /// under a gateway's names.
@@ -365,24 +371,45 @@ impl DiscoveryFlags {
     /// ([`StartTiming::default`]). A timeout or a check interval of zero is
     /// refused under its flag, as a gateway's validator refuses each. A
     /// delay of zero dials a found worker at once.
+    ///
+    /// A delay or a check interval over one year is refused under its flag
+    /// too ([`MAX_START_PAUSE_SECS`]). The workflow engine adds each to the
+    /// instant it reads, and that sum panics where it overflows: at a value
+    /// near the most a number holds. A gateway takes such a value under the
+    /// same flag. The timeout keeps its range: no sum of the engine's own
+    /// takes it, and a job's wait stops at the most a wait holds.
     fn start_timing(&self) -> Result<StartTiming, ConfigError> {
         let stock = StartTiming::default();
         let positive = |flag, stated: Option<u64>, stock| match stated {
             Some(0) => Err(refuse(flag, "must be positive")),
             stated => Ok(stated.unwrap_or(stock)),
         };
+        let within_a_year = |flag, secs: u64| {
+            if secs <= MAX_START_PAUSE_SECS {
+                return Ok(secs);
+            }
+            let most = format!("must be at most {MAX_START_PAUSE_SECS} (one year)");
+            Err(refuse(flag, most))
+        };
+        // Each flag is checked in the flags' own order: the first one a
+        // start states wrongly is the one refused.
+        let timeout_secs = positive(
+            "--worker-startup-timeout-secs",
+            self.worker_startup_timeout_secs,
+            stock.timeout_secs,
+        )?;
+        let delay = self.worker_startup_delay.unwrap_or(stock.delay_secs);
+        let delay_secs = within_a_year("--worker-startup-delay", delay)?;
+        let interval = "--worker-startup-check-interval";
+        let stated = positive(
+            interval,
+            self.worker_startup_check_interval,
+            stock.check_interval_secs,
+        )?;
         Ok(StartTiming {
-            timeout_secs: positive(
-                "--worker-startup-timeout-secs",
-                self.worker_startup_timeout_secs,
-                stock.timeout_secs,
-            )?,
-            delay_secs: self.worker_startup_delay.unwrap_or(stock.delay_secs),
-            check_interval_secs: positive(
-                "--worker-startup-check-interval",
-                self.worker_startup_check_interval,
-                stock.check_interval_secs,
-            )?,
+            timeout_secs,
+            delay_secs,
+            check_interval_secs: within_a_year(interval, stated)?,
         })
     }
 
