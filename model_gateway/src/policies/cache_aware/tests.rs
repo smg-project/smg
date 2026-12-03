@@ -3163,13 +3163,13 @@ fn a_worker_with_an_emptied_index_gets_the_warm_up_slice_whatever_its_age() {
     let rendered = handle.render();
     assert!(
         rendered.lines().any(|line| line
-            .starts_with("smg_cache_aware_policy_branch_total{branch=\"warmup_slice\"} ")),
+            .starts_with("smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"warmup_slice\"} ")),
         "no warm-up slice decision in:\n{rendered}"
     );
     for series in [
-        format!("smg_cache_aware_match_ratio_bucket{{le=\"0\"}} {sliced}"),
-        String::from("smg_cache_aware_match_ratio_bucket{le=\"0.1\"} 8"),
-        String::from("smg_cache_aware_match_ratio_count 8"),
+        format!("smg_cache_aware_match_ratio_bucket{{selection=\"cache-aware-default\",le=\"0\"}} {sliced}"),
+        String::from("smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.1\"} 8"),
+        String::from("smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 8"),
     ] {
         assert!(
             rendered.lines().any(|line| line == series),

@@ -1,6 +1,6 @@
 //! The class of a request's latest prefill or single-worker pick, carried from
 //! the cache-aware decision that made it to the stream that answers from that
-//! worker, where `smg_selection_ttft_seconds` files the answer's first token
+//! worker, where `smg_selection_time_to_first_token_seconds` files the answer's first token
 //! under it.
 //!
 //! The gRPC pipeline runs each request inside [`scope`]. A cache-aware
