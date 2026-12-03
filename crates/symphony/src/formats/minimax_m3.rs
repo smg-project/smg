@@ -2097,6 +2097,21 @@ mod tests {
         );
         assert!(reported(&events).is_empty(), "{:?}", reported(&events));
         assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
+
+        // The count is no match of names: an opening tag inside the markup that never closes
+        // (a generic's `<String>`) holds it up, so the separator-led close of the element
+        // around the string after it is the string's text, as every such close was before
+        // closes behind a separator were read; the invoke's close then ends the string.
+        let output = format!(
+            "</mm:think>{sep}<tool_call>\n{sep}<invoke name=\"typed\">{sep}<o>{sep}<k>{sep}<pre>\
+             Vec<String>{sep}</pre>{sep}</o>{sep}<i>5{sep}</i>{sep}</invoke>\n{sep}</tool_call>"
+        );
+        let events = read_past_a_slip(&output);
+        assert_eq!(
+            arguments(&events),
+            value!({"o": {"k": "<pre>Vec<String></pre></o><i>5</i>"}})
+        );
+        assert_eq!(reported(&events), [MalformedReason::OpenAtTheMarker]);
     }
 
     /// Whether a held value's text has the start of a tag in it is asked of each byte once: a
