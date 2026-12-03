@@ -58,6 +58,23 @@ The definition is the table below; the `Engine` runs it, and decides everything 
 The tests here are the engine's as much as this format's: they were written against the hand-written
 parser this table replaced, and hold the table to the same events.
 
+## Ripple (`ripple`)
+
+The markers are Qwen3's under the JSON syntax: an optional thought between `<think>` and
+`</think>` that the model opens itself, each tool call between `<tool_call>` and `</tool_call>`
+as one JSON object with `name` and `arguments`, everything else content. The turn opens with
+`<|im_start|>assistant`.
+
+What sets the table apart from `qwen3` is how the family reads a marker out of its place:
+
+- A call's marker inside a thought the model did not close ends the thought and opens the call.
+  `qwen3` reads the whole call as thought text, so the call is lost.
+- A second `<think>` inside the thought is dropped where it stands. `qwen3` shows it as thought
+  text.
+
+Everything else reads as under `qwen3`: a `</think>` in the content stays content, a call with no
+`arguments` member takes an empty object, and a turn with no thought is content.
+
 ## DeepSeek V4.1 (`deepseek_v4_1`)
 
 What this table says beyond the Qwen ones:

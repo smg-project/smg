@@ -310,7 +310,7 @@
   {"model": "grevinden/qwen3.8-27b-w4a16-autoround-rtx3090", "also": [], "table": "qwen3_tagged", "opener": null, "after": null},
   {"model": "Qwen/Qwen3.8-Flash-Next", "also": ["autotrust/Qwen3.8-Flash-Next-E384-FP4-Local", "nvidia/Qwen3.8-Flash-Next-FP4-Local"], "table": "qwen3_tagged", "opener": null, "after": null},
   {"model": "BAAI/Recon2Reason-Reasoning-4B", "also": [], "table": "qwen3", "opener": null, "after": null},
-  {"model": "ricursiveAI/Ripple-65B-Preview", "also": [], "table": "qwen3", "opener": null, "after": null},
+  {"model": "ricursiveAI/Ripple-65B-Preview", "also": [], "table": "ripple", "opener": null, "after": null},
   {"model": "openbmb/RLPR-Llama3.1-8B-Inst", "also": [], "table": "json", "opener": "<|start_header_id|>assistant<|end_header_id|>", "after": null},
   {"model": "inclusionAI/Rubicon-Preview", "also": [], "table": "qwen3", "opener": null, "after": null},
   {"model": "InternScience/Sage-A1.5", "also": [], "table": "qwen3_tagged", "opener": null, "after": null},
