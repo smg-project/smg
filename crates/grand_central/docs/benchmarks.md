@@ -1,6 +1,8 @@
 # Benchmarks and regression gates
 
-The crate's benchmarks time a decision and the work around it: the view build, the store's writes, placement, the plugins and the service. Seven regression gates each hold rows of one benchmark against a pull request's base. This page lists the benchmarks and the gates, and says how a gate judges.
+The crate's benchmarks time a decision and the work around it: the view build, the store's writes, placement, the plugins and the service.
+Seven regression gates each hold rows of one benchmark against a pull request's base.
+This page lists the benchmarks and the gates, and says how a gate judges.
 
 ## Run a benchmark
 
@@ -8,11 +10,21 @@ The crate's benchmarks time a decision and the work around it: the view build, t
 cargo bench -p smg-grand-central --locked --bench decision
 ```
 
-- `--bench` names one target of the tables below. Each is a `[[bench]]` entry of the crate's manifest.
-- Some targets need a Cargo feature, which their rows name. Add `--features` with that name.
-- `in_process`, `decide_stream`, `asked_placing`, `asked_answered` and `asked_decode` are programs of their own. The second reads environment variables and the others take arguments: the head of each file lists them.
-- The `in_process` cells named `host_...` and `pair_host_...` add a stage of the host's own to a preset. [What a stage costs](extending.md#what-a-stage-costs) reads them.
-- Every other target runs under Criterion. A filter after `--` is a regular expression: only the rows whose ids match it run.
+- `--bench` names one target of the tables below.
+  Each is a `[[bench]]` entry of the crate's manifest.
+
+- Some targets need a Cargo feature, which their rows name.
+  Add `--features` with that name.
+
+- `in_process`, `decide_stream`, `asked_placing`, `asked_answered` and `asked_decode` are programs of their own.
+  The second reads environment variables and the others take arguments: the head of each file lists them.
+
+- The `in_process` cells named `host_...` and `pair_host_...` add a stage of the host's own to a preset.
+  [What a stage costs](extending.md#what-a-stage-costs) reads them.
+
+- Every other target runs under Criterion.
+  A filter after `--` is a regular expression: only the rows whose ids match it run.
+
 - The head of each bench file says what its rows time.
 
 ```sh
@@ -85,7 +97,9 @@ Many rows come at three sizes: 8, 64 and 512 candidates, or members of a pool.
 
 ## The gates
 
-A gate is a file under `.github/bench-gates/`. It names the rows it runs, a threshold for each pattern of ids, and the bench source files the base side takes from the pull request. An entry can mark its ids `whole_pass`: such an id times a whole pass over many functions.
+A gate is a file under `.github/bench-gates/`.
+It names the rows it runs, a threshold for each pattern of ids, and the bench source files the base side takes from the pull request.
+An entry can mark its ids `whole_pass`: such an id times a whole pass over many functions.
 
 | Gate | Bench target | Rows it holds | Threshold by row |
 |---|---|---|---|
@@ -98,32 +112,63 @@ A gate is a file under `.github/bench-gates/`. It names the rows it runs, a thre
 | [Store journal](../../../.github/bench-gates/policy-store-journal.toml) | `store_journal` | Every row. | 10–30% |
 
 - Each gate file gives the reason for each threshold.
-- The gateway's own placement benchmark has a gate too, at 10%: [Gateway policy selection](../../../.github/bench-gates/policy-selection.toml). A change to this crate alone does not start it.
+
+- The gateway's own placement benchmark has a gate too, at 10%: [Gateway policy selection](../../../.github/bench-gates/policy-selection.toml).
+  A change to this crate alone does not start it.
 
 In this repository a gate runs for a pull request to `main` or to a release branch that changes one of these:
 
 - the crate's sources under `src/`;
+
 - the crate's manifest;
+
 - the bench sources its gate file names, the gate file or its workflow (the five engine gates share one workflow: a change to one's sources or file starts all five);
+
 - the gate script, `scripts/bench_gate.py`.
 
-The same workflows run each benchmark once on a push to `main` that changes one of those paths, each week and on demand. Those runs compare nothing. Where the base has no such bench file, the two store gates judge nothing either: the pull request's benchmark runs once. [Benchmark workflows](../../../CONTRIBUTING.md#benchmark-workflows) says how a fork turns the workflows on.
+The same workflows run each benchmark once on a push to `main` that changes one of those paths, each week and on demand.
+Those runs compare nothing.
+Where the base has no such bench file, the two store gates judge nothing either: the pull request's benchmark runs once.
+[Benchmark workflows](../../../CONTRIBUTING.md#benchmark-workflows) says how a fork turns the workflows on.
 
 ## How a gate judges
 
-1. The gate builds the benchmark twice: from the pull request and from its base. The base side takes the gate file's bench sources from the pull request. Where those do not build there, the base keeps its own.
-2. Two executables of the same bytes pass with no run. So do two whose loaded image the gate script reads as the same.
-3. Otherwise each side runs three times on one runner, the two sides' runs interleaved. A run gives a median for each id it measured.
-4. An id takes the threshold of the first pattern of the gate file that matches it. An id with no threshold is reported and cannot fail.
-5. An id with a threshold that both sides ran can fail only where two things hold. Its pull request median is slower than its base median by more than the threshold, or at all where the base median is zero. Every pull request run is slower than every base run.
-6. Such an id that meets both is measured once more on each side. Where that round reads no more than half the threshold, the id is a suspect.
-7. With `count = true` in its file, a gate then counts the instructions of an id that still fails, where its base median is not zero. The count runs under callgrind, where the runner has it and the run's budget has room. All but the store journal's gate set it.
-8. A count that reads level can take the failure back. The id is reported as a `placement`, or it is measured in full a second time where the run's budget has room. The rules stand in [the gate script](../../../scripts/bench_gate.py).
-9. An id with a threshold that the base ran and the pull request did not fails as `missing`. Take a benchmark's old id out of its gate pattern in the change that removes or renames it.
+1. The gate builds the benchmark twice: from the pull request and from its base.
+   The base side takes the gate file's bench sources from the pull request.
+   Where those do not build there, the base keeps its own.
+
+2. Two executables of the same bytes pass with no run.
+   So do two whose loaded image the gate script reads as the same.
+
+3. Otherwise each side runs three times on one runner, the two sides' runs interleaved.
+   A run gives a median for each id it measured.
+
+4. An id takes the threshold of the first pattern of the gate file that matches it.
+   An id with no threshold is reported and cannot fail.
+
+5. An id with a threshold that both sides ran can fail only where two things hold.
+   Its pull request median is slower than its base median by more than the threshold, or at all where the base median is zero.
+   Every pull request run is slower than every base run.
+
+6. Such an id that meets both is measured once more on each side.
+   Where that round reads no more than half the threshold, the id is a suspect.
+
+7. With `count = true` in its file, a gate then counts the instructions of an id that still fails, where its base median is not zero.
+   The count runs under callgrind, where the runner has it and the run's budget has room.
+   All but the store journal's gate set it.
+
+8. A count that reads level can take the failure back.
+   The id is reported as a `placement`, or it is measured in full a second time where the run's budget has room.
+   The rules stand in [the gate script](../../../scripts/bench_gate.py).
+
+9. An id with a threshold that the base ran and the pull request did not fails as `missing`.
+   Take a benchmark's old id out of its gate pattern in the change that removes or renames it.
 
 ## Read a gate's report
 
-The report stands in the job's summary and, as `bench-gate/gate.md`, in the job's artifact. In these workflows its first line says `PASS` or `FAIL`. Where the gate ran the benchmark, each id has a row that ends in one of these verdicts:
+The report stands in the job's summary and, as `bench-gate/gate.md`, in the job's artifact.
+In these workflows its first line says `PASS` or `FAIL`.
+Where the gate ran the benchmark, each id has a row that ends in one of these verdicts:
 
 | Verdict | What it says | Fails the job |
 |---|---|---|
@@ -139,17 +184,27 @@ The report stands in the job's summary and, as `bench-gate/gate.md`, in the job'
 | `new` | The pull request ran an id the base did not. | No |
 | `missing (report only)` | The pull request did not run an id that no pattern matches. | No |
 
-A failing row's verdict begins with `FAIL`. An id whose base median is zero has no percentage: any slower median reads as slower by more than the threshold, and any faster one as faster by more.
+A failing row's verdict begins with `FAIL`.
+An id whose base median is zero has no percentage: any slower median reads as slower by more than the threshold, and any faster one as faster by more.
 
 ## Add or change a benchmark
 
-- Leave a gated bench file's sources as they are unless the change is to what they measure. A row added there can change the inlining of the code the other rows time.
-- The engine's and the store's gate files say when a row may join their bench file. Any other new row goes to a bench target of its own: a `[[bench]]` entry in the manifest, and a row in the tables above.
+- Leave a gated bench file's sources as they are unless the change is to what they measure.
+  A row added there can change the inlining of the code the other rows time.
+
+- The engine's and the store's gate files say when a row may join their bench file.
+  Any other new row goes to a bench target of its own: a `[[bench]]` entry in the manifest, and a row in the tables above.
+
 - The crate's page test reads those tables against the manifest's `[[bench]]` entries, and the gates' table against the gate files.
+
 - A gate for a new target is a gate file of its own.
+
 - The contributing guide states the rule of a gated file's sources: [Benchmark workflows](../../../CONTRIBUTING.md#benchmark-workflows).
 
 ## What no gate holds
 
-- A target the gates' table does not name has no gate. Among them are the plugins' benchmarks and the service's.
-- A gate judges a change against its base on one runner. It sets no bound on a decision's absolute time.
+- A target the gates' table does not name has no gate.
+  Among them are the plugins' benchmarks and the service's.
+
+- A gate judges a change against its base on one runner.
+  It sets no bound on a decision's absolute time.
