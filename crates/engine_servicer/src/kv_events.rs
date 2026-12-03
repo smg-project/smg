@@ -1108,6 +1108,8 @@ impl KvEventRelay {
         let cursor = request.start_sequence_number;
         let records_before_first_batch = request.load_records_before_first_batch;
         let label = self.config.label();
+        // Declared before the lock's guard, so dropped after it.
+        let mut rejected_build = None;
         let (rx, serve) = {
             let mut shared = lock(&self.shared);
             if let Some(error) = &shared.failed {
@@ -1138,7 +1140,7 @@ impl KvEventRelay {
                     // channel (after the windows since the cut, for one
                     // that joins a build in flight).
                     shared.counts.served_snapshots += 1;
-                    match self.join_snapshot(&shared) {
+                    match self.join_snapshot(&shared, &mut rejected_build) {
                         Some((build, replay)) => Serve::Snapshot {
                             build,
                             replay,
@@ -1342,8 +1344,25 @@ impl KvEventRelay {
     /// restart, a window that no longer reaches back to its cut, or a rank
     /// whose unknown count settled otherwise since (a start replay that was
     /// still relaying at the cut).
-    fn join_snapshot(&self, shared: &Shared) -> Option<(Arc<SnapshotBuild>, Vec<EncodedBatch>)> {
+    /// A build it refuses goes to `rejected`, to be dropped after the lock:
+    /// it may be the last reference to a whole snapshot.
+    fn join_snapshot(
+        &self,
+        shared: &Shared,
+        rejected: &mut Option<Arc<SnapshotBuild>>,
+    ) -> Option<(Arc<SnapshotBuild>, Vec<EncodedBatch>)> {
         let build = shared.snapshot_build.upgrade()?;
+        match self.since_cut(shared, &build) {
+            Some(replay) => Some((build, replay)),
+            None => {
+                *rejected = Some(build);
+                None
+            }
+        }
+    }
+
+    /// What each rank relayed since `build`'s cut, when it can be joined.
+    fn since_cut(&self, shared: &Shared, build: &SnapshotBuild) -> Option<Vec<EncodedBatch>> {
         let failed = match &*build.built.borrow() {
             Some(built) => built.is_err(),
             // A build whose sender is gone without an outcome stopped.
@@ -1363,7 +1382,7 @@ impl KvEventRelay {
             };
             replay.extend(since);
         }
-        Some((build, replay))
+        Some(replay)
     }
 }
 
@@ -1423,14 +1442,19 @@ impl PendingCopy {
                     .map(|reason| (*reason).to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "a panic without a message".to_string());
-                lock(&self.shared).counts.snapshots_failed += 1;
+                {
+                    let mut shared = lock(&self.shared);
+                    shared.counts.snapshots_failed += 1;
+                    // Under the lock joins are decided under: no subscriber
+                    // joins the failed build after this.
+                    let _ = self.done.send(Some(Err(reason.clone())));
+                }
                 warn!(
                     endpoint = %self.endpoint,
                     reason,
                     "SubscribeKvEvents: the state snapshot build panicked; its subscribers end \
                      with INTERNAL"
                 );
-                let _ = self.done.send(Some(Err(reason)));
             }
         }
     }
@@ -1463,11 +1487,11 @@ impl PendingCopy {
             }
             let hold = Instant::now();
             let (complete, retired) = shared.state.copy_snapshot(copy, SNAPSHOT_COPY_STEP);
+            longest_hold = longest_hold.max(hold.elapsed());
             // A waiting publisher task or subscribe call takes the lock
             // before the next step; what the step retired is dropped after.
             MutexGuard::unlock_fair(shared);
             drop(retired);
-            longest_hold = longest_hold.max(hold.elapsed());
             steps += 1;
             if complete {
                 break;
