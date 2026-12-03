@@ -252,6 +252,8 @@ mod handles {
         pub(super) static STREAMS: RefCell<ByLabels<StreamLabels, StreamHandles>> = RefCell::new(FxHashMap::default());
         /// `smg_worker_selection_total` by its static labels, then the model.
         pub(super) static WORKER_SELECTIONS: RefCell<ByLabels<SelectionLabels, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_mm_request_images` by source class, then the model.
+        pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_cache_aware_policy_branch_total` by branch.
         pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_manual_policy_branch_total` by branch.
@@ -291,6 +293,7 @@ mod handles {
         HTTP_CONNECTIONS_ACTIVE.set(None);
         STREAMS.with_borrow_mut(HashMap::clear);
         WORKER_SELECTIONS.with_borrow_mut(HashMap::clear);
+        MM_REQUEST_IMAGES.with_borrow_mut(HashMap::clear);
         CACHE_AWARE_BRANCHES.with_borrow_mut(HashMap::clear);
         MANUAL_BRANCHES.with_borrow_mut(HashMap::clear);
         CONSISTENT_HASHING_BRANCHES.with_borrow_mut(HashMap::clear);
@@ -1990,13 +1993,25 @@ impl Metrics {
     /// family's count is the requests and its 0 bucket the ones without an
     /// image.
     pub fn record_mm_request_images(model_id: &str, source_class: &'static str, images: usize) {
-        let model = intern_model_label(model_id);
-        histogram!(
-            "smg_mm_request_images",
-            "model" => model,
-            "source_class" => source_class
-        )
-        .record(images as f64);
+        let build = |model: Arc<str>| {
+            histogram!(
+                "smg_mm_request_images",
+                "model" => model,
+                "source_class" => source_class
+            )
+        };
+        if !handles::keep_handles() {
+            build(intern_model_label(model_id)).record(images as f64);
+            return;
+        }
+        handles::MM_REQUEST_IMAGES.with_borrow_mut(|by_class| {
+            handles::with_model_handle(
+                by_class.entry(source_class).or_default(),
+                model_id,
+                build,
+                |seen| seen.record(images as f64),
+            );
+        });
     }
 
     /// One media fetch, as the tracker reports it: its time by outcome, and
