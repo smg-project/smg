@@ -250,7 +250,7 @@ class _LockstepGroupTurns:
 @pytest.mark.engine("mock")
 @pytest.mark.gpu(1)
 @pytest.mark.model(_MODEL)
-@pytest.mark.gateway(extra_args=["--zmq-engine-count", str(_LOCKSTEP_RANKS)])
+@pytest.mark.gateway(extra_args=["--engine-count", str(_LOCKSTEP_RANKS)])
 @pytest.mark.workers(extra_engine_args=_LOCKSTEP_WORKER_ARGS)
 @pytest.mark.parametrize("setup_backend", ["zmq"], indirect=True)
 class TestZmqLockstepGroup(_LockstepGroupTurns):
@@ -262,7 +262,7 @@ class TestZmqLockstepGroup(_LockstepGroupTurns):
 @pytest.mark.engine("mock")
 @pytest.mark.gpu(1)
 @pytest.mark.model(_MODEL)
-@pytest.mark.gateway(extra_args=["--zmq-engine-count", str(_LOCKSTEP_RANKS)])
+@pytest.mark.gateway(extra_args=["--engine-count", str(_LOCKSTEP_RANKS)])
 @pytest.mark.workers(
     extra_engine_args=[*_LOCKSTEP_WORKER_ARGS, "--zmq-add-delay-ms", str(_LATE_ADD_DELAY_MS)]
 )

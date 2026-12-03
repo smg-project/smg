@@ -1251,6 +1251,10 @@ impl CliArgs {
         let builder = routing
             .zmq_engine_count(self.routing.zmq_engine_count)
             .decode_zmq_engine_count(self.routing.decode_zmq_engine_count)
+            .engine_count(self.routing.engine_count)
+            .prefill_engine_count(self.routing.prefill_engine_count)
+            .decode_engine_count(self.routing.decode_engine_count)
+            .encode_engine_count(self.routing.encode_engine_count)
             .zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
             .host(&self.routing.host)
             .port(self.routing.port)

@@ -58,11 +58,15 @@
         },
         "replicas": { "type": "integer", "minimum": 1 },
         "progressDeadlineSeconds": { "type": "integer", "minimum": 1 },
+        "engineCount": { "type": ["integer", "null"], "minimum": 1 },
         "disaggregation": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "mode": { "type": "string", "enum": ["", "pd", "epd"] },
+            "prefillEngineCount": { "type": ["integer", "null"], "minimum": 1 },
+            "decodeEngineCount": { "type": ["integer", "null"], "minimum": 1 },
+            "encodeEngineCount": { "type": ["integer", "null"], "minimum": 1 },
             "prefillPolicy": {
               "type": "string",
               "enum": [

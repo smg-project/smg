@@ -2,6 +2,47 @@ use openai_protocol::worker::RuntimeType;
 
 use super::*;
 
+#[test]
+fn configured_engine_counts_must_be_positive_in_every_role() {
+    for field in [
+        "engine_count",
+        "prefill_engine_count",
+        "decode_engine_count",
+        "encode_engine_count",
+    ] {
+        let mut fields = serde_json::to_value(RouterConfig::default()).unwrap();
+        fields[field] = 0.into();
+        let config: RouterConfig = serde_json::from_value(fields).unwrap();
+        assert!(
+            config.validate().unwrap_err().to_string().contains(field),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn legacy_engine_counts_keep_their_transport_scope_when_a_config_is_saved() {
+    let mut fields = serde_json::to_value(RouterConfig::default()).unwrap();
+    fields["zmq_engine_count"] = 4.into();
+    fields["decode_zmq_engine_count"] = 16.into();
+    let config: RouterConfig = serde_json::from_value(fields).unwrap();
+    assert_eq!(
+        (config.zmq_engine_count, config.decode_zmq_engine_count),
+        (Some(4), Some(16))
+    );
+    assert!(config.engine_count.is_none());
+    let saved = serde_json::to_value(&config).unwrap();
+    assert_eq!(saved["zmq_engine_count"], 4);
+    assert_eq!(saved["decode_zmq_engine_count"], 16);
+    assert!(saved.get("engine_count").is_none());
+    let conflicting = RouterConfig {
+        engine_count: Some(8),
+        ..config
+    };
+    let err = conflicting.validate().unwrap_err().to_string();
+    assert!(err.contains("zmq_engine_count"), "{err}");
+}
+
 /// The prepared encoder speaks gRPC; ZMQ (`ipc://`/`tcp://`) and `https://` URLs are refused.
 #[test]
 fn prepared_encoder_requires_a_grpc_capable_url() {

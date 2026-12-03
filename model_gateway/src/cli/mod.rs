@@ -325,16 +325,30 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 200, value_parser = parse_job_queue_concurrency, help_heading = "Worker Configuration")]
     job_queue_concurrency: usize,
 
-    /// DP engines per startup ZMQ worker: each ipc:// or tcp:// worker given a
-    /// count above one registers as one worker per engine, which share one
-    /// socket set whose handshake awaits this many engines (default: one
-    /// worker, whose handshake awaits as many engines as the first to dial
-    /// declares, one for an engine that declares none).
+    /// DP engines per registered endpoint unless its worker spec sets dp_size.
+    /// On HTTP and gRPC this fills a missing width only where the worker can route
+    /// and report each rank.
+    /// A ZMQ count above one waits for that many engines and registers each rank.
+    /// With no count or a count of one, a ZMQ endpoint stays grouped.
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
-    zmq_engine_count: Option<usize>,
+    engine_count: Option<usize>,
 
-    /// DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.
+    /// DP engines per registered prefill endpoint. Overrides --engine-count for prefill.
     #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    prefill_engine_count: Option<usize>,
+
+    /// DP engines per registered decode endpoint. Overrides --engine-count for decode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    decode_engine_count: Option<usize>,
+
+    /// DP engines per registered encode endpoint. Overrides --engine-count for encode.
+    #[arg(long, value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    encode_engine_count: Option<usize>,
+
+    // Hidden startup options retain the transport scope of existing launch commands.
+    #[arg(long, hide = true, conflicts_with = "engine_count", value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
+    zmq_engine_count: Option<usize>,
+    #[arg(long, hide = true, conflicts_with = "decode_engine_count", value_parser = parse_positive_usize, help_heading = "Worker Configuration")]
     decode_zmq_engine_count: Option<usize>,
 
     /// Seconds any one stage of a ZMQ engine's startup handshake (its HELLO,
@@ -675,7 +689,7 @@ struct RoutingArgs {
     /// one engine of a grouped data-parallel worker (a ZMQ worker given no
     /// engine count, whose socket set as many engines dial as they declare),
     /// so a conversation keeps one engine's prefix cache. A worker given
-    /// --zmq-engine-count registers as one worker per engine, where the
+    /// --engine-count registers as one worker per engine, where the
     /// routing policy picks the engine and this option does nothing. The key
     /// is the sticky-session key: the first valid --routing-key-headers
     /// header, or the body rid under --routing-key-override
@@ -3507,26 +3521,41 @@ mod tests {
         ));
     }
 
-    /// A grouped ZMQ handshake needs at least one engine, so `0` (and any
-    /// non-positive value) must be rejected at parse time rather than silently
-    /// degrading to an ungrouped worker.
     #[test]
-    fn zmq_engine_count_rejects_non_positive() {
+    fn engine_counts_reach_the_config_and_reject_zero() {
+        let flags = [
+            "--engine-count",
+            "--prefill-engine-count",
+            "--decode-engine-count",
+            "--encode-engine-count",
+        ];
+        let args = cli_args_from(&[flags[0], "2", flags[1], "3", flags[2], "4", flags[3], "5"]);
+        let config = args.to_router_config(vec![], vec![]).unwrap();
         assert_eq!(
-            cli_args_from(&["--zmq-engine-count", "2"])
-                .routing
-                .zmq_engine_count,
-            Some(2)
+            [
+                config.engine_count,
+                config.prefill_engine_count,
+                config.decode_engine_count,
+                config.encode_engine_count
+            ],
+            [Some(2), Some(3), Some(4), Some(5)]
         );
-        assert_eq!(cli_args_from(&[]).routing.zmq_engine_count, None);
-
-        for bad in ["0", "-1"] {
-            let argv = ["smg", "--zmq-engine-count", bad];
-            assert!(
-                Cli::try_parse_from(argv).is_err(),
-                "--zmq-engine-count {bad} should be rejected"
-            );
+        for flag in flags {
+            for bad in ["0", "-1"] {
+                assert!(
+                    Cli::try_parse_from(["smg", flag, bad]).is_err(),
+                    "{flag} {bad}"
+                );
+            }
         }
+        let aliases = cli_args_from(&["--zmq-engine-count", "2", "--decode-zmq-engine-count", "4"]);
+        assert_eq!(
+            (
+                aliases.routing.zmq_engine_count,
+                aliases.routing.decode_zmq_engine_count
+            ),
+            (Some(2), Some(4))
+        );
     }
 
     /// The deprecated `--kv-index`, `--kv-indexer-ttl-secs` and

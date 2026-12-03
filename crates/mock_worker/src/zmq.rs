@@ -1962,7 +1962,7 @@ mod tests {
     }
 
     /// Two mock ranks dial one socket set — the grouped-worker topology the
-    /// gateway registers for `--zmq-engine-count`. Each rank must complete its
+    /// gateway registers for `--engine-count`. Each rank must complete its
     /// own rank-pinned request off the shared output socket, tagging its
     /// outputs with its own engine index.
     #[tokio::test]
