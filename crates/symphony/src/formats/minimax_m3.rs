@@ -2242,7 +2242,10 @@ mod tests {
     /// no whole value. Where only closing tags follow, they are ignored and the call
     /// closes whole with the shorter value, under `MisnamedClosingTag` alone: the one shape
     /// this reading delivers changed. Without the separator the same tags are the value's
-    /// text, and so is a pair of tags the value opened and closed behind separators.
+    /// text, and so is a pair of tags the value opened and closed behind separators. A tag a
+    /// string took as its text without the separator does not keep a separator-led close from
+    /// this reading, as the start of a tag in a held value does: a string's text streamed as it
+    /// came, and a `<` in it is as often the value's own (code, markup) as a tag left open.
     #[test]
     fn a_closing_tag_behind_the_separator_inside_a_value_ends_the_value_there() {
         let edit = || {
@@ -2292,6 +2295,19 @@ mod tests {
         );
         assert_eq!(refused(&events), "</nav></old_string>");
         assert_eq!(endings(&events), [(0, CallEnd::Closed)]);
+
+        // A string's own `<b>`, without the separator, leaves the separator-led `</b>` the
+        // misnamed close of the string all the same.
+        let events = read("^<content>a <b>x^</b> y^</content>");
+        assert_eq!(arguments_of(&events, 0), r#"{"content": "a <b>x""#);
+        assert_eq!(
+            reported(&events),
+            [
+                MalformedReason::MisnamedClosingTag,
+                MalformedReason::TextBetweenTags,
+                MalformedReason::StrayClosingTag,
+            ]
+        );
 
         // The same bytes without the separator before the inner tags are the value, whole.
         let events = read("^<old_string></ul>\n</nav>^</old_string>");
