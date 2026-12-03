@@ -845,7 +845,7 @@ fn a_stepped_snapshot_is_the_state_at_its_cut_whatever_lands_meanwhile() {
         if step == 6 {
             state.apply(&batch(10, Some(2), vec![removed(&chain[100..], device)]));
         }
-        if state.copy_snapshot(&mut copy, 37) {
+        if state.copy_snapshot(&mut copy, 37).0 {
             break;
         }
         step += 1;
@@ -873,11 +873,11 @@ fn an_abandoned_stepped_snapshot_releases_what_the_state_kept_for_it() {
         state.apply(&batch(1, rank, vec![stored(None, &chain, device)]));
     }
     let mut copy = state.begin_snapshot();
-    assert!(!state.copy_snapshot(&mut copy, 10));
+    assert!(!state.copy_snapshot(&mut copy, 10).0);
     state.apply(&batch(2, Some(0), vec![removed(&chain[50..], device)]));
     state.apply(&batch(2, Some(1), vec![cleared()]));
     assert_eq!(state.copies_in_flight(), 2);
-    state.abandon_snapshot(&copy);
+    drop(state.abandon_snapshot(&copy));
     assert_eq!(state.copies_in_flight(), 0);
     assert!(state.detached.is_empty());
     assert_eq!(state.entries(), 50);
@@ -894,9 +894,9 @@ fn a_slot_freed_before_the_cut_and_reused_mid_copy_is_copied_as_at_the_cut() {
     state.apply(&batch(2, Some(0), vec![removed(&[90], device)]));
     let at_cut = snapshot_view(state.snapshot());
     let mut copy = state.begin_snapshot();
-    assert!(!state.copy_snapshot(&mut copy, 10));
+    assert!(!state.copy_snapshot(&mut copy, 10).0);
     state.apply(&batch(3, Some(0), vec![stored(None, &[1_000], device)]));
-    assert!(state.copy_snapshot(&mut copy, 1_000));
+    assert!(state.copy_snapshot(&mut copy, 1_000).0);
     assert_eq!(snapshot_view(copy.finish()), at_cut);
     assert_eq!(state.copies(Some(0), device, 1_000), 1);
 }
@@ -915,7 +915,7 @@ fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
     }
     let first_cut = snapshot_view(state.snapshot());
     let mut first = state.begin_snapshot();
-    assert!(!state.copy_snapshot(&mut first, 30));
+    assert!(!state.copy_snapshot(&mut first, 30).0);
     state.apply(&batch(
         2,
         Some(0),
@@ -943,14 +943,14 @@ fn two_stepped_snapshots_in_flight_are_each_the_state_at_their_own_cut() {
             vec![stored(None, &[2_000 + step], device)],
         ));
         if step == 2 {
-            state.abandon_snapshot(&abandoned);
+            drop(state.abandon_snapshot(&abandoned));
         }
         if step == 3 {
             state.apply(&batch(20, Some(1), vec![cleared()]));
             state.apply(&batch(21, Some(1), vec![stored(None, &[77], device)]));
         }
-        first_done = first_done || state.copy_snapshot(&mut first, 23);
-        second_done = second_done || state.copy_snapshot(&mut second, 31);
+        first_done = first_done || state.copy_snapshot(&mut first, 23).0;
+        second_done = second_done || state.copy_snapshot(&mut second, 31).0;
         step += 1;
     }
     assert!(step > 5, "the copies took {step} steps");

@@ -1339,7 +1339,9 @@ impl KvEventRelay {
 
     /// The build in flight or served, and what each rank relayed since its
     /// cut; `None` when it cannot be joined: none, failed, cut before a
-    /// restart, or a window that no longer reaches back to its cut.
+    /// restart, a window that no longer reaches back to its cut, or a rank
+    /// whose unknown count settled otherwise since (a start replay that was
+    /// still relaying at the cut).
     fn join_snapshot(&self, shared: &Shared) -> Option<(Arc<SnapshotBuild>, Vec<EncodedBatch>)> {
         let build = shared.snapshot_build.upgrade()?;
         let failed = match &*build.built.borrow() {
@@ -1353,6 +1355,7 @@ impl KvEventRelay {
         let mut replay = Vec::new();
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
+                Some(cut) if cut.unknown_before != record.unknown_before() => return None,
                 Some(cut) => record.history.after(cut.through).ok()?,
                 None if record.history.is_empty() => Vec::new(),
                 None if record.history.complete_from_start() => record.history.all(),
@@ -1398,7 +1401,9 @@ struct PendingCopy {
 impl Drop for PendingCopy {
     fn drop(&mut self) {
         if let Some(copy) = self.copy.take() {
-            lock(&self.shared).state.abandon_snapshot(&copy);
+            // Dropped after the lock is released.
+            let retired = lock(&self.shared).state.abandon_snapshot(&copy);
+            drop(retired);
         }
     }
 }
@@ -1443,9 +1448,10 @@ impl PendingCopy {
             let copy = self.copy.as_mut()?;
             let mut shared = lock(&self.shared);
             if self.build.strong_count() == 0 {
-                shared.state.abandon_snapshot(copy);
+                let retired = shared.state.abandon_snapshot(copy);
                 shared.counts.snapshots_abandoned += 1;
                 drop(shared);
+                drop(retired);
                 self.copy = None;
                 info!(
                     endpoint = %self.endpoint,
@@ -1456,10 +1462,11 @@ impl PendingCopy {
                 return None;
             }
             let hold = Instant::now();
-            let complete = shared.state.copy_snapshot(copy, SNAPSHOT_COPY_STEP);
+            let (complete, retired) = shared.state.copy_snapshot(copy, SNAPSHOT_COPY_STEP);
             // A waiting publisher task or subscribe call takes the lock
-            // before the next step.
+            // before the next step; what the step retired is dropped after.
             MutexGuard::unlock_fair(shared);
+            drop(retired);
             longest_hold = longest_hold.max(hold.elapsed());
             steps += 1;
             if complete {

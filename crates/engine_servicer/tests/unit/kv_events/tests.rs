@@ -2690,8 +2690,10 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
         .await;
     wait_relayed(&lab.relay, 2 + 200 + 6).await;
     let mut late = lab.subscribe(0).expect("the same snapshot");
+    // Never read: it holds the build past the rollover below.
+    let held = lab.subscribe(0).expect("the same snapshot");
     let counts = lab.relay.counts();
-    assert_eq!((counts.served_snapshots, counts.snapshots_built), (2, 1));
+    assert_eq!((counts.served_snapshots, counts.snapshots_built), (3, 1));
 
     let since: Vec<_> = (101..=105)
         .map(|seq| (Some(0), seq))
@@ -2716,8 +2718,13 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
             .await;
     }
     wait_relayed(&lab.relay, 2 + 200 + 7 + 64).await;
+    assert!(
+        lock(&lab.relay.shared).snapshot_build.strong_count() > 0,
+        "the build is still held, so only the window keeps the third out"
+    );
     let mut third = lab.subscribe(0).expect("a fresh snapshot");
     assert_eq!(lab.relay.counts().snapshots_built, 2);
+    drop(held);
     let first_chunk = read(&mut third).await;
     assert_eq!(
         (first_chunk.dp_rank, first_chunk.sequence_number),
@@ -2893,6 +2900,25 @@ async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
         }
     }
     assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 100)]));
+    drop(held);
+}
+
+/// A rank whose unknown count settled since the cut (a start replay was
+/// still relaying at it) leaves the build unjoinable: a joiner would be told
+/// the count of the cut.
+#[tokio::test]
+async fn a_rank_whose_unknown_count_settled_since_the_cut_starts_a_new_snapshot() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    // Never read: it holds the build.
+    let held = lab.subscribe(0).expect("a snapshot");
+    {
+        let mut shared = lock(&lab.relay.shared);
+        shared.ranks[0].unknown_before = 7;
+        shared.ranks[0].cleared = false;
+    }
+    let _fresh = lab.subscribe(0).expect("a snapshot of its own");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
     drop(held);
 }
 

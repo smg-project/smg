@@ -565,8 +565,14 @@ impl LiveState {
     }
 
     /// Copy up to `slots` more slots of `copy` (at least one); whether it is
-    /// complete.
-    pub(crate) fn copy_snapshot(&mut self, copy: &mut SnapshotCopy, slots: usize) -> bool {
+    /// complete, and what the state kept for copies and no longer needs, for
+    /// the caller to drop outside its lock.
+    pub(crate) fn copy_snapshot(
+        &mut self,
+        copy: &mut SnapshotCopy,
+        slots: usize,
+    ) -> (bool, Retired) {
+        let mut retired = Retired::default();
         let mut budget = slots.max(1);
         while budget > 0 {
             let Some((rank, out)) = copy.ranks.get_mut(copy.at) else {
@@ -616,26 +622,41 @@ impl LiveState {
             budget -= end - log.next;
             log.next = end;
             if end == log.len {
-                copying.swap_remove(index);
-                self.detached
-                    .retain(|(_, blocks)| !blocks.copying.is_empty());
+                retired.logs.push(copying.swap_remove(index));
+                self.retire_detached(&mut retired);
                 copy.at += 1;
             }
         }
-        copy.at >= copy.ranks.len()
+        (copy.at >= copy.ranks.len(), retired)
     }
 
-    /// Drop what the state keeps for `copy`, which will not be finished.
-    pub(crate) fn abandon_snapshot(&mut self, copy: &SnapshotCopy) {
+    /// Move the ranks kept aside that no copy needs any more into `retired`.
+    fn retire_detached(&mut self, retired: &mut Retired) {
+        let mut at = 0;
+        while at < self.detached.len() {
+            if self.detached[at].1.copying.is_empty() {
+                retired.ranks.push(self.detached.swap_remove(at).1);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    /// Release what the state keeps for `copy`, which will not be
+    /// finished; returned for the caller to drop outside its lock.
+    pub(crate) fn abandon_snapshot(&mut self, copy: &SnapshotCopy) -> Retired {
+        let mut retired = Retired::default();
         for blocks in self
             .ranks
             .values_mut()
             .chain(self.detached.iter_mut().map(|(_, blocks)| blocks))
         {
-            blocks.copying.retain(|log| log.id != copy.id);
+            if let Some(index) = blocks.copying.iter().position(|log| log.id == copy.id) {
+                retired.logs.push(blocks.copying.swap_remove(index));
+            }
         }
-        self.detached
-            .retain(|(_, blocks)| !blocks.copying.is_empty());
+        self.retire_detached(&mut retired);
+        retired
     }
 
     /// Stepped copies the state still keeps slots for, over every rank.
@@ -647,6 +668,15 @@ impl LiveState {
             .map(|blocks| blocks.copying.len())
             .sum()
     }
+}
+
+/// What the state kept for stepped copies and released: dropping it frees
+/// the slots and blocks, which can be a whole rank's.
+#[derive(Default)]
+#[must_use = "drop it after releasing the lock the state is under"]
+pub(crate) struct Retired {
+    logs: Vec<CopyLog>,
+    ranks: Vec<RankBlocks>,
 }
 
 /// A snapshot cut by [`LiveState::begin_snapshot`] and being copied in
