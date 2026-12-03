@@ -371,8 +371,11 @@ impl SpecialTokenBoundaries {
     /// `before` (at the start of the input when `None`), every later one at
     /// the seed before it; each is encoded after the special token that ends
     /// its start, as it is in the whole text ([`Self::encode_segment_into`]),
-    /// so the order they are encoded in changes no id. Every id is copied
-    /// once, out of the encoder's own result. Gathered in order first, so
+    /// so the order they are encoded in changes no id. The ids of a segment
+    /// are taken out of its encoding on the worker that encoded it: a move
+    /// where the encoder returns its ids as a vector, so each id is copied
+    /// once, into `out`; a result of the tokenizers library is copied out
+    /// and dropped on that worker. Gathered in order first, so
     /// that the first segment that fails is the error returned, as in a loop
     /// over them, with `out` as it was. Every segment is encoded before an
     /// error is looked at: unlike a loop, a failure saves none of the work on
@@ -385,8 +388,8 @@ impl SpecialTokenBoundaries {
         encoder: &E,
         out: &mut Vec<TokenIdType>,
     ) -> anyhow::Result<Vec<usize>> {
-        // Each segment's encoding with the count of ids in front of it that
-        // are not its own: the id of the token it is encoded after.
+        // Each segment's ids with the count of ids in front of them that are
+        // not its own: the id of the token it is encoded after.
         let segments = seeds
             .par_iter()
             .enumerate()
@@ -394,26 +397,22 @@ impl SpecialTokenBoundaries {
                 |(at, seed)| match at.checked_sub(1).map_or(before, |before| seeds.get(before)) {
                     None => encoder
                         .encode(&input[..seed.end], false)
-                        .map(|segment| (segment, 0)),
+                        .map(|segment| (segment.into_token_ids(), 0)),
                     Some(from) => {
                         let (id, text) = self.led_by_token(from, input, seed.end)?;
-                        Self::behind_token(id, text, encoder).map(|segment| (segment, 1))
+                        Self::behind_token(id, text, encoder)
+                            .map(|segment| (segment.into_token_ids(), 1))
                     }
                 },
             )
             .collect::<Vec<_>>()
             .into_iter()
             .collect::<anyhow::Result<Vec<_>>>()?;
-        out.reserve(
-            segments
-                .iter()
-                .map(|(segment, token)| segment.token_ids().len() - token)
-                .sum(),
-        );
+        out.reserve(segments.iter().map(|(ids, token)| ids.len() - token).sum());
         Ok(segments
             .iter()
-            .map(|(segment, token)| {
-                out.extend_from_slice(&segment.token_ids()[*token..]);
+            .map(|(ids, token)| {
+                out.extend_from_slice(&ids[*token..]);
                 out.len()
             })
             .collect())
