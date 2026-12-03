@@ -626,8 +626,7 @@ impl RequestPipeline {
             // call's shape, PD rooms) for the new workers. Buffered decode
             // state from the failed attempt is reset. The reselection's pick
             // is the one the attempt's stream is filed under, never the
-            // failed attempt's.
-            selection_tag::clear();
+            // failed attempt's (reselect forgets that one first).
             self.stages
                 .worker_selection
                 .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)

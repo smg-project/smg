@@ -2690,7 +2690,9 @@ impl CacheAwarePolicy {
         let observe = |overlap: f64| {
             Metrics::record_cache_aware_match_ratio(selection, overlap / request_blocks);
         };
-        // The pick's class against the deepest holder the decision read.
+        // The pick's class against the deepest holder the decision read, by
+        // the index's own view: a prediction of the selection's accounting
+        // that a worker will hold more is not counted as held.
         let note = |idx: usize| {
             let outcome = selection_tag::outcome(overlap_of(idx), best_overlap, every_holder_read);
             self.note_pick(info, &workers[idx], outcome);
@@ -3126,7 +3128,7 @@ impl CacheAwarePolicy {
             selection: self.selection.name(),
             outcome,
         };
-        Metrics::record_selection_decision(class);
+        Metrics::record_selection_decision(worker.model_id(), class);
         selection_tag::note(worker, class);
     }
 

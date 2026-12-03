@@ -257,10 +257,10 @@ mod handles {
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_cache_aware_policy_branch_total` by selection policy and branch.
         pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_selection_decisions_total` by selection policy and outcome.
-        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<PickClass, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_selection_time_to_first_token_seconds` by selection policy and outcome.
-        pub(super) static SELECTION_TTFTS: RefCell<FxHashMap<PickClass, Histogram>> = RefCell::new(FxHashMap::default());
+        /// `smg_selection_decisions_total` by selection policy and outcome, then the model.
+        pub(super) static SELECTION_DECISIONS: RefCell<ByLabels<PickClass, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_selection_time_to_first_token_seconds` by selection policy and outcome, then the model.
+        pub(super) static SELECTION_TTFTS: RefCell<ByLabels<PickClass, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_manual_policy_branch_total` by branch.
         pub(super) static MANUAL_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_consistent_hashing_policy_branch_total` by branch.
@@ -1015,15 +1015,19 @@ pub(crate) fn init_metrics() {
     describe_counter!(
         "smg_selection_decisions_total",
         "Prefill and single-worker picks a cache-aware decision made in tree or event mode, by \
-         selection policy and outcome against the deepest prefix a worker the decision read \
-         holds: miss (no such worker holds one), deepest_holder, shallower_holder, non_holder \
-         (holds none, the decision having read every holder), not_deepest (none of the deepest \
-         holders, its own prefix unread: shorter or none)"
+         model, selection policy and outcome against the deepest prefix a worker the decision \
+         read holds, as the tree or KV index held it at the decision (blocks the selection's \
+         accounting only predicts are not held): miss (no such worker holds one), \
+         deepest_holder, shallower_holder, non_holder (holds none, the decision having read \
+         every holder), not_deepest (not among the deepest holders the decision gathered, its \
+         own prefix unread: shorter, none, or as deep where the gather drew a sample of many \
+         tied holders); picks, not requests: a pick a later pass of the same request replaces \
+         is counted too"
     );
     describe_histogram!(
         SELECTION_TIME_TO_FIRST_TOKEN_SECONDS,
-        "Time to first token of streamed answers by the selection policy and outcome of the \
-         prefill or single-worker pick they answered from (gRPC only; the clock of \
+        "Time to first token of streamed answers by model and the selection policy and outcome \
+         of the prefill or single-worker pick they answered from (gRPC only; the clock of \
          smg_router_ttft_seconds, on the buckets of smg_router_time_to_first_token_seconds)"
     );
     describe_counter!(
@@ -2191,7 +2195,7 @@ impl Metrics {
             selection,
         } = params;
         if let (Some(class), Some(ttft)) = (selection, ttft) {
-            Self::record_selection_first_token(class, ttft);
+            Self::record_selection_first_token(model_id, class, ttft);
         }
 
         // TPOT is only meaningful past the first token.
@@ -2643,37 +2647,54 @@ impl Metrics {
     }
 
     /// Record the class of a prefill or single-worker pick a cache-aware
-    /// decision made
-    pub fn record_selection_decision(class: PickClass) {
-        handles::with_static(
-            &handles::SELECTION_DECISIONS,
-            class,
-            || {
-                counter!(
-                    "smg_selection_decisions_total",
-                    "selection" => class.selection,
-                    "outcome" => class.outcome
-                )
-            },
-            |count| count.increment(1),
-        );
+    /// decision made for `model_id`
+    pub fn record_selection_decision(model_id: &str, class: PickClass) {
+        let build = |model: Arc<str>| {
+            counter!(
+                "smg_selection_decisions_total",
+                "model" => model,
+                "selection" => class.selection,
+                "outcome" => class.outcome
+            )
+        };
+        if !handles::keep_handles() {
+            build(intern_model_label(model_id)).increment(1);
+            return;
+        }
+        handles::SELECTION_DECISIONS.with_borrow_mut(|by_class| {
+            handles::with_model_handle(
+                by_class.entry(class).or_default(),
+                model_id,
+                build,
+                |count| count.increment(1),
+            );
+        });
     }
 
-    /// Record a streamed answer's time to first token under the class of the
-    /// pick it answered from
-    pub fn record_selection_first_token(class: PickClass, ttft: Duration) {
-        handles::with_static(
-            &handles::SELECTION_TTFTS,
-            class,
-            || {
-                histogram!(
-                    SELECTION_TIME_TO_FIRST_TOKEN_SECONDS,
-                    "selection" => class.selection,
-                    "outcome" => class.outcome
-                )
-            },
-            |first_token| first_token.record(ttft.as_secs_f64()),
-        );
+    /// Record a streamed answer's time to first token under its model and the
+    /// class of the pick it answered from
+    pub fn record_selection_first_token(model_id: &str, class: PickClass, ttft: Duration) {
+        let build = |model: Arc<str>| {
+            histogram!(
+                SELECTION_TIME_TO_FIRST_TOKEN_SECONDS,
+                "model" => model,
+                "selection" => class.selection,
+                "outcome" => class.outcome
+            )
+        };
+        let seconds = ttft.as_secs_f64();
+        if !handles::keep_handles() {
+            build(intern_model_label(model_id)).record(seconds);
+            return;
+        }
+        handles::SELECTION_TTFTS.with_borrow_mut(|by_class| {
+            handles::with_model_handle(
+                by_class.entry(class).or_default(),
+                model_id,
+                build,
+                |first_token| first_token.record(seconds),
+            );
+        });
     }
 
     /// Record a cache-aware affinity pick that the spill gate's swing-sized

@@ -959,6 +959,10 @@ impl WorkerSelectionStage {
         ctx: &mut DispatchContext,
         plan: &ExecutionPlan,
     ) -> Result<(), Response> {
+        // The failed attempt's pick is never the retry's: a reselection that
+        // notes no pick of its own (a policy that is not cache-aware, a
+        // placement) leaves its attempt untagged, even on the same worker.
+        selection_tag::clear();
         self.reselect_workers(ctx, plan).await.map_err(|refusal| {
             self.report_refusal(
                 "WorkerSelectionStage::reselect",
@@ -4786,6 +4790,10 @@ mod callers;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
 mod pair_callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/selection_tags.rs"]
+mod selection_tags;
 
 #[cfg(test)]
 mod tests {
