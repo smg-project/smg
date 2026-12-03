@@ -442,6 +442,9 @@ pub struct StageRegistry {
     /// Whether the host hands the engine the profile a request names
     /// (`Self::naming_profiles`, in a build with the `in-process` feature).
     names_profiles: bool,
+    /// Whether the host issues session ids (`Self::issuing_session_ids`,
+    /// in a build with the `in-process` feature).
+    issues_session_ids: bool,
     /// Whether the host holds a labelled binding's requests to the workers
     /// that carry its labels (`Self::holding_labels`, in a build with the
     /// `in-process` feature).
@@ -517,6 +520,7 @@ impl StageRegistry {
             lends_rings: false,
             keys_by_binding: false,
             names_profiles: false,
+            issues_session_ids: false,
             holds_labels: false,
             holds_requests: false,
             pairs_by_request: true,
@@ -765,6 +769,39 @@ impl StageRegistry {
     /// Whether the host hands the engine the profile a request names.
     pub(crate) fn names_profiles(&self) -> bool {
         self.names_profiles
+    }
+
+    /// The catalog of a host that issues session ids. The host owes two
+    /// things for the word. It lends each request an
+    /// `engine::IssuedSession` (`PlaceRequest::issued_session`), with the
+    /// name of the header that holds its own id of the request: the id is
+    /// derived of that id. And it hands the id to its client, which sends
+    /// it back under the header the binding names for it
+    /// (`KeySources::issues`).
+    ///
+    /// The validator takes a sessions rule that says `issue_session_id`
+    /// over this catalog. Over any other it refuses the word as not in
+    /// this build, so no host takes a word it does not keep. A build
+    /// without the `in-process` feature has no `IssuedSession`, and no
+    /// catalog that says so.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn issuing_session_ids(mut self) -> Self {
+        self.issues_session_ids = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's ([`Self::issuing_session_ids`]).
+    #[cfg(feature = "controller")]
+    pub(crate) fn issuing_no_session_id(mut self) -> Self {
+        self.issues_session_ids = false;
+        self
+    }
+
+    /// Whether the host issues session ids.
+    pub(crate) fn issues_session_ids(&self) -> bool {
+        self.issues_session_ids
     }
 
     /// The catalog of a host that holds a labelled binding's requests to
@@ -1205,9 +1242,10 @@ fn find<'a, T: ?Sized, B, F>(
 /// the table's number. The host says whether it states a request's tenant
 /// and its priority band, whether it lends its ring, whether it keys a
 /// request by its own binding, whether it hands the engine a profile's
-/// name, whether it holds a binding's labels, whether it finds a pair's
-/// binding by its request and whether it hands a later decode its pair's
-/// first decision. A factory has nothing to print.
+/// name, whether it issues session ids, whether it holds a binding's
+/// labels, whether it finds a pair's binding by its request and whether it
+/// hands a later decode its pair's first decision. A factory has nothing to
+/// print.
 impl fmt::Debug for StageRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StageRegistry")
@@ -1220,6 +1258,7 @@ impl fmt::Debug for StageRegistry {
             .field("lends_rings", &self.lends_rings)
             .field("keys_by_binding", &self.keys_by_binding)
             .field("names_profiles", &self.names_profiles)
+            .field("issues_session_ids", &self.issues_session_ids)
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)
             .field("pairs_by_request", &self.pairs_by_request)

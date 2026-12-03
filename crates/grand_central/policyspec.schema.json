@@ -2000,7 +2000,7 @@
           "default": 2
         },
         "issue_session_id": {
-          "description": "Issue a session id to a request that carries none (default false;\nnot in this build: set, it is refused by name).",
+          "description": "Whether a request that brings no key is issued a session id\n(default false). The id is the request's key. The request that\nbrings it back, in a header the binding reads its key from, follows\nthe pin. The word runs in a host that issues ids, and any other\nrefuses it. It is refused too where no header of the key takes an\nid's 32 bytes.",
           "type": "boolean",
           "default": false
         },

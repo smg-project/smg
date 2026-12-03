@@ -758,10 +758,10 @@ impl Engine {
     /// request is placed as under `min_load`, a shadow runs beside a whole
     /// decision, a canary decides the requests a fact of each draws, and
     /// labels hold a request to the workers that carry them: one pick does
-    /// none of these. A rule that issued a session id to a request that
-    /// states none would place that request itself, and says so
-    /// (`SessionRule::places_a_request_with_no_key`): no rule of this
-    /// build does (`issue_session_id` is refused by name).
+    /// none of these. A rule that placed a request that states no key
+    /// would say so (`SessionRule::places_a_request_with_no_key`): no rule
+    /// of this build does. A rule that issues a session id places none:
+    /// the request it issues one to states the id as its key.
     fn assigned_at_random(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
         let random = binding.sessions.as_ref().is_some_and(|rule| {

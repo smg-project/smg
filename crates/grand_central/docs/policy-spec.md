@@ -746,7 +746,7 @@ A binding with no block says the defaults.
 | `recovery` | `original` | Which pin leads once both of a key's pins are usable again. |
 | `rule_placed` | `told` | Whether a request the rule placed alone is the profile's own. |
 | `sides` | Left out: both sides | Under `pd-pair` and `epd`, the sides of the pair the rule covers: `prefill`, `decode` or both, each once. An empty list is refused. So is any list under `single`. |
-| `issue_session_id` | `false` | `true` is refused. |
+| `issue_session_id` | `false` | Whether a request that brings no key is issued a session id. See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 **The assignment.**
 
@@ -813,6 +813,51 @@ A binding with no block says the defaults.
 - Over any other catalog the validator refuses the rule by its path, `bindings[N].sessions`. A host that keys by the model would pin no request of a model whose first binding matches on such a fact.
 - A binding under `pd-pair` or `epd` states the rule there too, under such a host. Each of the pair's decisions reads the rule of the binding its request takes: the first one, and a decode picked after its prefill. So does an encode request's pass.
 - The SMG gateway says the word. Its catalog says the sum of the placing calls (`StageRegistry::asking_by_placing_calls`). The standalone controller says it too, by its clients' word: a decision takes the key a client's frame states. [The service page](service.md) says what a client owes for it.
+
+### A session id the engine issues
+
+A rule's `issue_session_id` says whether a request that brings no key is issued one.
+
+- The id is 32 lowercase hex digits. It is the request's routing key, and the rule pins it as it pins a key the request brought.
+- The id is derived of the host's own id of the request, and is no draw. Two requests that bear one own id are issued one session id, and both follow one pin.
+- A request that bears no own id of its host is issued nothing. It stays keyless.
+- A host's own id may be its client's: an SMG gateway takes an inbound request id as its own. The session id can be computed from the request's id, and neither is a secret.
+- The host hands the id to its client. A request that brings it back follows the pin. The request that was issued the id bears no such header: a stage that reads that header in the view sees none on it.
+- The id comes back under the first header the binding reads a session's key from that takes 32 bytes. A rule's own headers take them.
+- The target's header takes none where the key reads it too: its value names a worker. A rule is refused where no header of the key takes the id.
+- The id is read behind every source of the key. A request that brings a key is issued none. Neither is one that states its own id under a binding that reads it.
+- A request that brings a client's value alone is issued an id. The binding's `client` entries are not read for it: the id is its key.
+- The id is a routing key and no credential. A client that sends another session's id is placed with that session, as with any key.
+- A client that never sends its id back leaves one pin a request. The pin leaves at the rule's `ttl_s`, four hours by default. A table is full at 4,194,304 keys, and a full table records no new key.
+
+The word runs in a host that issues ids.
+No shipped host does yet.
+An SMG gateway and the standalone controller refuse a spec that writes it, in these words:
+
+<!-- refused -->
+```yaml
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  chat:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [least-load]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: chat
+    sessions:
+      sticky_header: x-session-id
+      issue_session_id: true
+```
+
+```text
+bindings[0].sessions.issue_session_id: issuing a session id is not in this build
+```
+
+A host that links the library says that it issues ids when it validates the spec.
+[Embed the engine](embedding.md) says what the host owes for the word.
 
 ### The request's key
 
@@ -1221,7 +1266,7 @@ The validator checks each reserved field for shape and refuses its active use.
 | `admissions.NAME.share` | A value under 1, on an admission that is on. | Above 0, at most 1. |
 | `admissions.NAME.limits` | A limit of an admission that is on. No build counts a limit yet. | See [Admissions](#admissions). |
 | `admissions.NAME.limits[N].by` | `tenant` in an admission that is on, under a host that states no tenant. | `tenant` or `admission`. |
-| `sessions.issue_session_id` | `true`. | |
+| `sessions.issue_session_id` | `true` in a host that issues no id. | See [A session id the engine issues](#a-session-id-the-engine-issues). |
 
 ## Plans
 

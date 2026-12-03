@@ -154,8 +154,8 @@ const BENCHMARKS_DOCUMENTS: usize = 0;
 const README_COMMANDS: usize = 4;
 
 /// The documents the pages show refused: two stand on the guarantees page
-/// and three on the policy spec's page.
-const REFUSALS: usize = 5;
+/// and four on the policy spec's page.
+const REFUSALS: usize = 6;
 
 /// The flags the standalone binary declares, at the least: a walk that
 /// finds fewer has lost the shape of a source file, and a change that

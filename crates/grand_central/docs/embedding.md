@@ -470,3 +470,16 @@ These calls belong to a host's own code, not to a spec.
 - `Engine::decide_decode` is handed no first decision. A pair with no key under `percent` is decided there by the binding's own decode profile, so a host on it does not say the word.
 - A pair says whether the canary decided it in its decode byte: `DecodePlacing::under_canary`. A placement labels each side by the profile that ran it, in `Placement::profile` and `Placement::decode_profile`.
 - [The policy spec](policy-spec.md#a-canary-profile) has the rules.
+
+**A session id the engine issues.**
+
+- A host says that it issues ids where it validates a spec: its catalog is `StageRegistry::builtin().issuing_session_ids()`. Over any other catalog the validator refuses `issue_session_id`.
+- The host lends each request a value: `request.issued_session = Some(&issued)`, where `issued` is `engine::IssuedSession::over(&headers, own)`. `own` names the header that holds the host's own id of the request.
+- The engine asks the value at one place: where the binding's rule issues ids and the request brings no key. The id is derived of that header's value, and it is the request's routing key.
+- A request that is lent no value is issued no id. It stays keyless, as under a rule that issues none.
+- The host owes that header for the word to act. A request that bears none is issued nothing and stays keyless.
+- A host that writes its own id onto a request for this word alone asks `InProcess::issues_session_ids` first: one load.
+- `IssuedSession::id` then holds the id. The host hands it to its client, which sends it back under the header that `KeySources::issues` names.
+- The host's owned answer takes both from the value: `Placed::issuing`. It says them where the host writes its response: `Placed::issued_session` and `Placed::issued_session_header`.
+- One own id is one session id. A host may lend a request a new value at each call: each answers the same id.
+- A request that was not placed may hold an id with no pin under it. [The policy spec](policy-spec.md#a-session-id-the-engine-issues) has the rules.

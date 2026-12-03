@@ -332,6 +332,9 @@ const STRICT: u8 = 2;
 /// The bit of [`InForce::words`] that is set where the document keeps a
 /// sample of its decisions.
 const SAMPLES: u8 = 0b100;
+/// The bit of [`InForce::words`] that is set where a binding of the
+/// document issues a session id.
+const ISSUES: u8 = 0b1000;
 
 /// The pairing the byte `words` says ([`InForce::words`]).
 pub(super) const fn pairing_of(words: u8) -> Pairing {
@@ -346,6 +349,12 @@ pub(super) const fn pairing_of(words: u8) -> Pairing {
 /// ([`InForce::words`]).
 pub(super) const fn samples_of(words: u8) -> bool {
     words & SAMPLES != 0
+}
+
+/// Whether the byte `words` says that a binding of its document issues a
+/// session id ([`InForce::words`]).
+pub(super) const fn issues_of(words: u8) -> bool {
+    words & ISSUES != 0
 }
 
 /// The bit of [`InForce::pair_asks`] that says some binding's pair draws.
@@ -424,18 +433,25 @@ impl InForce {
         }
     }
 
-    /// The two words of the document that an engine's host reads by one
+    /// The three words of the document that an engine's host reads by one
     /// load, in one byte ([`InProcess::pairing`],
-    /// [`InProcess::keeps_sample`]): the pairing in the bits of
-    /// [`PAIRING`], and [`SAMPLES`] where the document keeps a sample
-    /// ([`Self::samples`]).
+    /// [`InProcess::keeps_sample`], [`InProcess::issues_session_ids`]):
+    /// the pairing in the bits of [`PAIRING`], [`SAMPLES`] where the
+    /// document keeps a sample ([`Self::samples`]), and [`ISSUES`] where a
+    /// binding of it issues a session id.
     pub(super) fn words(&self) -> u8 {
         let pairing = match self.spec.pairing() {
             Pairing::Off => OFF,
             Pairing::Lenient => LENIENT,
             Pairing::Strict => STRICT,
         };
-        pairing | if self.samples { SAMPLES } else { 0 }
+        let samples = if self.samples { SAMPLES } else { 0 };
+        let issues = if self.spec.issues_session_ids() {
+            ISSUES
+        } else {
+            0
+        };
+        pairing | samples | issues
     }
 
     /// What decides a request of the binding at `binding` that names the
@@ -1177,7 +1193,7 @@ impl InProcess {
         // the standing document under the new number, keep it, and read
         // the cell again at its next entry.
         self.applied.store(number, Ordering::Release);
-        // The two words a host reads by one load, behind the number: an
+        // The words a host reads by one load, behind the number: an
         // entry made behind a read of the next word finds the next
         // document.
         self.words.store(words, Ordering::Release);

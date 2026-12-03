@@ -17,13 +17,14 @@ use self::{
 };
 use super::{
     selector, Admission, Assignment, BindingSpec, Bounds, CanarySpec, HashDepths, HeaderMatch,
-    IndexKind, IndexSpec, Match, NamedPlugin, Needs, OverloadSpec, Override, PlanName,
-    PluginFailure, PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec, SignalSpec,
-    SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, MAX_BLOCK_HASHES,
-    MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS,
-    MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
+    IndexKind, IndexSpec, KeySourceSpec, Match, NamedPlugin, Needs, OverloadSpec, Override,
+    PlanName, PluginFailure, PolicySpec, ProfileSpec, RoutingKeySpec, SessionsSpec, ShadowSpec,
+    SignalSpec, SpecError, ViewSpec, API_VERSION, DENIED_HEADERS, DENIED_KEY_HEADERS, KEY_BYTES,
+    MAX_BLOCK_HASHES, MAX_CLIENT_SOURCES, MAX_ENGINES, MAX_HEADERS, MAX_KEY_BYTES, MAX_KEY_SOURCES,
+    MAX_LABELS, MAX_SIGNALS, MAX_SIGNAL_NAME, MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
 use crate::{
+    document::routing_key::ISSUED_BYTES,
     engine::{
         decision::KEPT,
         framework::{
@@ -569,6 +570,9 @@ struct BindingContext<'a> {
     /// Whether the host hands the engine the profile a request names
     /// (`StageRegistry::naming_profiles`).
     names_profiles: bool,
+    /// Whether the host issues session ids
+    /// (`StageRegistry::issuing_session_ids`).
+    issues_session_ids: bool,
     /// Whether the host holds a labelled binding's requests to the workers
     /// that carry its labels (`StageRegistry::holding_labels`).
     holds_labels: bool,
@@ -1513,7 +1517,7 @@ fn check_binding_rules(
         let at = at.sub("sessions");
         check_sessions(sessions, b.routing_key.is_some(), cx, &at)?;
         if sessions.issue_session_id {
-            deferred.note(at.field("issue_session_id"), "issuing a session id");
+            check_issued_id(b, cx, &at, deferred)?;
         }
     }
     let shadow = match &b.shadow {
@@ -1542,6 +1546,47 @@ fn check_binding_rules(
     }
     check_binding_admission(b, cx.admissions, at)?;
     Ok(shadow)
+}
+
+/// A sessions rule that issues a session id to a request that brings no
+/// key (`issue_session_id`).
+///
+/// A host says on its catalog that it issues ids. One that issues none
+/// refuses the word in the words it always did, whatever else the rule
+/// says: it would take a word that does nothing there.
+///
+/// The id comes back in a request header. So a source of the binding's key
+/// is a header that takes an id's bytes, as a rule's own headers do. The
+/// target's header takes none where it is a session's source too: a request
+/// names a worker by the number under it, and an id is no number.
+fn check_issued_id(
+    b: &BindingSpec,
+    cx: &BindingContext<'_>,
+    at: &At,
+    deferred: &mut Deferred,
+) -> Result<(), SpecError> {
+    if !cx.issues_session_ids {
+        deferred.note(at.field("issue_session_id"), "issuing a session id");
+        return Ok(());
+    }
+    let Some(block) = b.routing_key.as_ref() else {
+        return Ok(());
+    };
+    let target = block.sources.iter().find(|source| source.target);
+    let target = target.and_then(|source| source.header.as_ref());
+    let takes = |source: &KeySourceSpec| {
+        let cap = usize::try_from(source.max_bytes.unwrap_or(KEY_BYTES));
+        let session = source.header.is_some() && !source.client && !source.target;
+        session && source.header.as_ref() != target && cap.is_ok_and(|cap| cap >= ISSUED_BYTES)
+    };
+    if !block.sources.iter().any(takes) {
+        return Err(SpecError::BadSessions {
+            index: cx.index,
+            name: "issue_session_id",
+            reason: "left out while no header of the key takes an id's 32 bytes",
+        });
+    }
+    Ok(())
 }
 
 /// The binding's plan and sides, resolved to profile positions.
@@ -2020,6 +2065,7 @@ impl PolicySpec {
                 matches_requests,
                 keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
+                issues_session_ids: catalog.issues_session_ids(),
                 holds_labels: catalog.holds_labels(),
                 pairs_by_request: catalog.finds_pairs_by_request(),
                 holders: &holders,

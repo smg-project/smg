@@ -98,9 +98,10 @@ impl SessionSides {
 impl SessionRule {
     /// Whether a request that states no key of the rule is the rule's to
     /// place. No rule of this build places one: a rule pins a key and
-    /// counts a key's requests, and a document that asks a rule to issue a
-    /// session id is refused by that field's name. A rule that issued one
-    /// would answer yes here, on its own data. The engine asks this one
+    /// counts a key's requests. A rule that issues a session id places
+    /// none either. The id is one more source of its binding's key, so the
+    /// request it is issued to states a key, at its maker's word
+    /// (`RequestMaker::states_session_key`). The engine asks this one
     /// question where one pick decides a request with no key ahead of its
     /// making (`Engine::one_pick`): under a rule that answered yes, such a
     /// request is made and decided whole.
@@ -108,7 +109,7 @@ impl SessionRule {
     #[must_use]
     #[expect(
         clippy::unused_self,
-        reason = "the rule's own question: a rule that issues a session id answers it by its fields"
+        reason = "the rule's own question: a rule that placed such a request would answer it by its fields"
     )]
     pub(crate) const fn places_a_request_with_no_key(&self) -> bool {
         false

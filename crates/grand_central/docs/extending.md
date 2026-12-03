@@ -53,6 +53,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | Call | What the host owes | The field it opens |
 |---|---|---|
 | `naming_profiles` | It places a request that names a profile with `InProcess::place_overriding`, and hands that call the name. | `override: allowed` on a binding. |
+| `issuing_session_ids` | It lends each request an `engine::IssuedSession` in `PlaceRequest::issued_session`, which names the header that holds its own id of the request. It hands the issued id to its client. | `issue_session_id` in a sessions rule. |
 | `stating_tenants` | It states each request's tenant in `PlaceRequest::tenant`, as its own check of the caller resolved it, or the tenant's fingerprint in `PlaceRequest::tenant_hash`. | `match.tenant` on a binding, and a canary by `tenants`. |
 | `stating_priorities` | It states each request's priority band in `PlaceRequest::priority`. A request of no class is in band 0. | `match.priority` on a binding. |
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
@@ -62,7 +63,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` binding. |
 | `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. No build holds a request yet. |
 
-Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls, the second where its priority scheduler is on. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
+Each call takes the catalog by value, and a catalog can say more than one: `StageRegistry::builtin().stating_tenants().stating_priorities()`. `naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is. The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels` and the two `stating` calls, the second where its priority scheduler is on. The standalone service says the two `stating` calls, `holding_labels` and `keying_by_binding` of itself, over every catalog it is bound over. Its clients' frames state both facts and each request's key, and it decides every frame through that engine.
 
 The two `stating` calls are said of every request the host places, under any plan. A pair's request states its tenant and its band too, and a `pd-pair` binding matches by them.
 
@@ -82,9 +83,9 @@ A host that links the library runs an admission under `mode: log-only`. This hol
 
 A word joins the sum only where those calls keep it by themselves, and a case through `InProcess::place` shows it. From that landing every host that says the sum takes what the word opens. A host with a maker or rows of its own says each word it keeps, by that word's own call.
 
-One entry is handed no first decision: `Engine::decide_decode`. A host that decides a later decode by it does not say `following_first_decisions`. The standalone service takes that word off every catalog. It decides a later decode off a file of leases, which keeps no word of the first decision.
+One entry is handed no first decision: `Engine::decide_decode`. A host that decides a later decode by it does not say `following_first_decisions`. The standalone service takes that word off every catalog. It decides a later decode off a file of leases, which keeps no word of the first decision. It takes `issuing_session_ids` off every catalog too: no frame of its clients asks an id.
 
-The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions). It has those of [a pair's canary](policy-spec.md#a-canary-profile) too.
+The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions). It has those of [a pair's canary](policy-spec.md#a-canary-profile) and of [an issued id](policy-spec.md#a-session-id-the-engine-issues) too.
 
 A lent ring places a profile whose scorers read a ring at one `prefix_tokens` and which no binding names as a shadow. Any other profile keys by its own blocks, and its depths are held to them. A shadow is held by its name alone, at its live profile's own depth too.
 

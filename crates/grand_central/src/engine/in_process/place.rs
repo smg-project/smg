@@ -100,6 +100,7 @@
 mod asked;
 mod decode_again;
 mod encode;
+pub(crate) mod issued;
 mod overriding;
 mod pair;
 pub(crate) mod target;
@@ -119,6 +120,7 @@ use smg_worker::{identity::basic::Worker, registry::Generation, runtime::Routing
 
 #[cfg(feature = "follower")]
 pub use self::asked::{Asked, DecodeAsked};
+use self::issued::IssuedSession;
 use super::{
     document::SingleFirst,
     encode::{splits, EncodeLists},
@@ -127,7 +129,7 @@ use super::{
 };
 use crate::{
     document::{
-        routing_key::{KeptName, SourceRead},
+        routing_key::{issued_under, KeptName, SourceRead},
         spec::{AppliedSpec, DecodePick},
         DerivedKey, DerivedKeys, KeySource, KeySources,
     },
@@ -225,12 +227,29 @@ impl HeaderRead for http::HeaderMap {
 /// its document writes: by the name the document keeps parsed
 /// ([`HeaderRead::header_by`]), and by its text where the document keeps
 /// none.
+///
+/// An issued id's source is such a name and no header's
+/// ([`ISSUED_SESSION`](crate::document::ISSUED_SESSION)). Under it the
+/// reader asks the value the request's host lends
+/// ([`PlaceRequest::issued_session`]), and the headers are asked nothing.
+/// A request that is lent none holds no value there.
 #[derive(Clone, Copy)]
-struct ByKeptName<'a>(&'a dyn HeaderRead);
+struct ByKeptName<'a>(&'a dyn HeaderRead, Option<&'a IssuedSession<'a>>);
+
+impl<'a> ByKeptName<'a> {
+    /// The reader of `request`: its headers, and the value its host lends
+    /// it for an issued id.
+    const fn of(request: &PlaceRequest<'a>) -> Self {
+        Self(request.headers, request.issued_session)
+    }
+}
 
 impl<'a> SourceRead<'a> for ByKeptName<'a> {
     fn by_name(&self, name: &str) -> Option<&'a [u8]> {
-        self.0.header(name)
+        match issued_under(name) {
+            Some(under) => self.1?.asked(under),
+            None => self.0.header(name),
+        }
     }
 
     fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
@@ -249,7 +268,8 @@ fn shown<'a>(
     read: &'a dyn HeaderRead,
     own: impl Fn(&str) -> Option<&'a str>,
 ) -> Vec<Header<'a>> {
-    let read = ByKeptName(read);
+    // A view lists headers alone: no name of it is an issued id's.
+    let read = ByKeptName(read, None);
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
         let value = match own(name) {
             Some(text) => text,
@@ -409,6 +429,13 @@ pub struct PlaceRequest<'a> {
     /// `headers`, for a request that states no id of its own. Under a
     /// document that keeps none, no request pays a read for it.
     pub explain_id_header: Option<&'a str>,
+    /// The value a host that issues session ids lends the request
+    /// ([`IssuedSession`]). The engine asks it for an id at one place
+    /// alone: where the request's binding says `issue_session_id` and no
+    /// source of its key holds a value. The id is then the request's
+    /// routing key. `None` lends none: there the request is issued no id
+    /// and stays keyless, as under a rule that issues none.
+    pub issued_session: Option<&'a IssuedSession<'a>>,
     /// The tenant the request is of.
     pub tenant: Option<&'a str>,
     /// The fingerprint of the request's tenant
@@ -663,9 +690,10 @@ pub struct PlaceRequest<'a> {
 
 impl<'a> PlaceRequest<'a> {
     /// A first attempt for `model` over `lists` that states no other fact:
-    /// no prompt, no header, no id, no tenant, no media, no demand, no
-    /// encode item, nothing tried, no budget, no second ask of a decode, no
-    /// count on a decode, no ring, no rule of its route and no ticket.
+    /// no prompt, no header, no id, no value for an issued id, no tenant,
+    /// no media, no demand, no encode item, nothing tried, no budget, no
+    /// second ask of a decode, no count on a decode, no ring, no rule of
+    /// its route and no ticket.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -676,6 +704,7 @@ impl<'a> PlaceRequest<'a> {
             request_id: None,
             explain_id: None,
             explain_id_header: None,
+            issued_session: None,
             tenant: None,
             tenant_hash: 0,
             priority: 0,
@@ -1292,7 +1321,7 @@ impl<'r, 'a> Made<'r, 'a> {
         let Some(sources) = sources.filter(|_| !unkeyed()) else {
             return DerivedKeys::default();
         };
-        let headers = ByKeptName(request.headers);
+        let headers = ByKeptName::of(request);
         let session = match said {
             Some(_) => None,
             None => sources.session(&headers, request.request_id),
@@ -1930,7 +1959,7 @@ impl RequestMaker for Made<'_, '_> {
         let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
             return false;
         };
-        let session = sources.session(&ByKeptName(request.headers), request.request_id);
+        let session = sources.session(&ByKeptName::of(request), request.request_id);
         self.said.set(session);
         self.said_under.set(Some(spec.generation()));
         session.is_some()
@@ -1954,7 +1983,7 @@ impl RequestMaker for Made<'_, '_> {
         let Some(sources) = spec.key_sources_for(request.model, request.phase()) else {
             return false;
         };
-        let client = sources.client(&ByKeptName(request.headers));
+        let client = sources.client(&ByKeptName::of(request));
         self.said_client.set(Some(client));
         client.is_some()
     }
