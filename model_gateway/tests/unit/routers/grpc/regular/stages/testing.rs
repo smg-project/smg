@@ -170,6 +170,7 @@ pub(crate) fn assert_fixed_request_plan(
         constraint,
         parser,
         first_token,
+        require_reasoning: _,
     }) = &stamp.tool_constraint
     else {
         panic!("the unshaped constraint on the stamp")
