@@ -466,6 +466,44 @@ mod tests {
         );
     }
 
+    /// What the tools declare at an element is asked once, at its opening tag, and kept while
+    /// the element is open: a container's first child tag, its opening fragment and an empty
+    /// element's close read the kind kept, however the output is cut.
+    #[test]
+    fn each_elements_declared_kind_is_asked_once() {
+        use crate::declared::KINDS_ASKED;
+
+        let output = format!(
+            "</mm:think>{}",
+            separated(concat!(
+                "<tool_call>\n<invoke name=\"alert\"><name>disk</name><points>",
+                "<item><x>1</x><label>a</label></item><item><x>2</x><label>b</label></item>",
+                "</points><options><id>7</id></options><tags></tags></invoke>\n</tool_call>",
+            ))
+        );
+        let characters: Vec<&str> = output.split_inclusive(|_| true).collect();
+        for pieces in [vec![output.as_str()], characters] {
+            KINDS_ASKED.with(|asked| asked.set(0));
+            let events = run_with(tools(), "", &pieces);
+            assert_eq!(
+                arguments(&events),
+                value!({
+                    "name": "disk",
+                    "points": [{"x": 1, "label": "a"}, {"x": 2, "label": "b"}],
+                    "options": {"id": "7"},
+                    "tags": [],
+                })
+            );
+            assert_eq!(
+                KINDS_ASKED.with(|asked| asked.get()),
+                11,
+                "one ask an element: name, points, two items of x and label, options, id, tags \
+                 ({} pieces)",
+                pieces.len()
+            );
+        }
+    }
+
     #[test]
     fn the_thought_is_the_models_to_write_or_to_close_empty() {
         let events = run("", &["<mm:think>A plan.</mm:think>Hello."]);

@@ -123,9 +123,20 @@ enum Stage {
 #[derive(Clone, Debug)]
 struct Element {
     key: String,
+    /// What the tools declare at the element's path, asked once, when its tag opened it
+    /// ([`Assembler::ask_kind`]).
+    kind: Option<Kind>,
     shape: Shape,
     /// Children written so far, once the element is a container.
     written: u32,
+}
+
+/// An open element stands for its key in the path the tools are asked about
+/// ([`Declared::kind_at`]).
+impl AsRef<str> for Element {
+    fn as_ref(&self) -> &str {
+        &self.key
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -556,10 +567,12 @@ impl Assembler {
         self.value.clear();
         self.open.push(Element {
             key: key.to_string(),
+            kind: None,
             shape: Shape::Open,
             written: 0,
         });
         self.released = false;
+        self.ask_kind(declared);
     }
 
     /// A closing tag: it closes the innermost element when it names it; inside a leaf, or under
@@ -709,15 +722,24 @@ impl Assembler {
         }
     }
 
-    /// The kind the tools declare for the innermost open element.
-    fn kind_here(&self, declared: &Declared) -> Option<Kind> {
-        let function = self.function.as_deref()?;
-        let path: Vec<&str> = self
-            .open
-            .iter()
-            .map(|element| element.key.as_str())
-            .collect();
-        declared.kind_at(function, &path)
+    /// The kind the tools declare for the innermost open element: asked once, at its tag
+    /// ([`Self::ask_kind`]), and kept with it, since an open element's path does not change.
+    fn kind_here(&self, _declared: &Declared) -> Option<Kind> {
+        self.open.last().and_then(|element| element.kind)
+    }
+
+    /// Asks the tools what they declare at the path of the element just opened, the open
+    /// elements read in place, and keeps the kind with it. A schema walk, out of line, so the
+    /// code every tag runs stays as small as it was.
+    #[inline(never)]
+    fn ask_kind(&mut self, declared: &Declared) {
+        let kind = self
+            .function
+            .as_deref()
+            .and_then(|function| declared.kind_at(function, &self.open));
+        if let Some(element) = self.open.last_mut() {
+            element.kind = kind;
+        }
     }
 
     /// A string that may be null is held while its text could still spell a null word; once it

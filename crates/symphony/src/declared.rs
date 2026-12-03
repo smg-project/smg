@@ -15,6 +15,13 @@ use serde_json::Value;
 
 use crate::tagged::value::{below, Kind};
 
+#[cfg(test)]
+thread_local! {
+    /// The paths [`Declared::kind_at`] was asked about: what reading the kinds a call's values
+    /// declare costs, for a test to count.
+    pub(crate) static KINDS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// What a request declares about its calls: the parameter types its tools declare, by function
 /// name and then parameter name, and the function its `tool_choice` forces, when it names one.
 /// The tools are read in place, shared with whoever else holds them ([`Declared::shared`]), and
@@ -110,12 +117,15 @@ impl Declared {
     /// below an object a segment selects that property's schema, below an array any segment
     /// selects the items' schema (MiniMax writes a list's elements as `<item>` elements, and a
     /// property may be named `item` too, so the schema's shape decides, not the segment). Nothing
-    /// when the path leads nowhere in the schema.
-    pub(crate) fn kind_at(&self, function: &str, path: &[&str]) -> Option<Kind> {
+    /// when the path leads nowhere in the schema. A segment is anything that reads as a key, so a
+    /// caller hands over the path it holds without copying it.
+    pub(crate) fn kind_at(&self, function: &str, path: &[impl AsRef<str>]) -> Option<Kind> {
+        #[cfg(test)]
+        KINDS_ASKED.with(|asked| asked.set(asked.get() + 1));
         let root = self.schema(function)?;
         let mut schema = root;
         for segment in path {
-            schema = below(root, schema, segment)?;
+            schema = below(root, schema, segment.as_ref())?;
         }
         Kind::of(root, schema)
     }
@@ -317,7 +327,7 @@ mod tests {
         assert_eq!(declared.kind_at("f", &["cart", "item"]), Some(Kind::String));
         assert_eq!(declared.kind_at("f", &["cart", "item", "x"]), None);
         assert_eq!(declared.kind_at("g", &["recipients"]), None);
-        assert_eq!(declared.kind_at("f", &[]), Some(Kind::Object));
+        assert_eq!(declared.kind_at("f", &[] as &[&str]), Some(Kind::Object));
     }
 
     #[test]
