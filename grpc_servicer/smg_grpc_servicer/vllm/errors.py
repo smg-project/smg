@@ -39,25 +39,37 @@ def grpc_code_for(exc: BaseException) -> grpc.StatusCode:
     return grpc.StatusCode.INTERNAL
 
 
-# How vLLM's scheduler words a grammar it failed to compile (RequestError "validation_error").
-_COMPILE_FAILURE_PREFIX = "Invalid structured outputs: "
+# How vLLM's scheduler words a grammar it failed to compile (RequestError "validation_error"):
+# this head, a space and the reason. vLLM's VLLMError.message strips the space an empty reason
+# leaves, so the head alone is a failed compile too.
+_COMPILE_FAILURE_HEAD = "Invalid structured outputs:"
+
+
+def _engine_cause(exc: BaseException) -> BaseException:
+    """The failure an ``EngineGenerateError`` wraps, or ``exc`` itself."""
+    if isinstance(exc, EngineGenerateError) and exc.__cause__ is not None:
+        return exc.__cause__
+    return exc
+
+
+def _names_a_failed_compile(message: str) -> bool:
+    """Whether ``message`` is the scheduler's words for a grammar it failed to compile."""
+    return message == _COMPILE_FAILURE_HEAD or message.startswith(_COMPILE_FAILURE_HEAD + " ")
 
 
 def grpc_trailer_for(exc: BaseException) -> tuple[tuple[str, str], ...]:
     """Trailing metadata for an engine failure: a refused constraint's for a failed compile."""
-    if isinstance(exc, EngineGenerateError) and exc.__cause__ is not None:
-        exc = exc.__cause__
-    if isinstance(exc, (VLLMClientError, ValueError)) and str(exc).startswith(
-        _COMPILE_FAILURE_PREFIX
-    ):
+    exc = _engine_cause(exc)
+    if isinstance(exc, CLIENT_ERRORS) and _names_a_failed_compile(str(exc)):
         return constraint_refused_trailer()
     return ()
 
 
-def grpc_refusal_message(message: str) -> str:
-    """A failed compile's message, saying the grammar failed to compile."""
-    head = _COMPILE_FAILURE_PREFIX.rstrip()
-    if not message.startswith(head):
+def grpc_refusal_message(exc: BaseException) -> str:
+    """A failed compile's message, saying the grammar failed to compile, from the failure
+    itself where an ``EngineGenerateError`` wraps it."""
+    message = str(_engine_cause(exc))
+    if not _names_a_failed_compile(message):
         return message
-    reason = message[len(head) :].lstrip()
-    return f"{head} the grammar failed to compile: {reason}".rstrip()
+    reason = message[len(_COMPILE_FAILURE_HEAD) :].strip()
+    return f"{_COMPILE_FAILURE_HEAD} the grammar failed to compile: {reason}".rstrip()

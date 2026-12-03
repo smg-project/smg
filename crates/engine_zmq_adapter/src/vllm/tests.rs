@@ -2423,6 +2423,7 @@ fn a_failed_compile_with_no_reason_is_still_a_refused_constraint() {
     for raw in [
         "Invalid structured outputs: ",
         "Invalid structured outputs:   ",
+        "Invalid structured outputs:",
     ] {
         let status = validation_error_status(raw);
         assert!(smg_grpc_client::is_constraint_refusal(&status), "{raw:?}");

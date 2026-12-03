@@ -189,18 +189,36 @@ def test_a_grammar_the_engine_core_failed_to_compile_is_a_refused_constraint(
         exc.__cause__ = compile_failure
     assert errors.grpc_code_for(exc) is grpc.StatusCode.INVALID_ARGUMENT
     assert errors.grpc_trailer_for(exc) == (("smg-constraint-refused", "worker"),)
+    # The words are the compile failure's, wrapped or not.
+    assert errors.grpc_refusal_message(exc) == (
+        "Invalid structured outputs: the grammar failed to compile: "
+        "json_schema_converter.cc:4944: Invalid range"
+    )
 
 
-def test_a_failed_compile_is_refused_in_words_naming_the_grammar(split_hierarchy):
+@pytest.mark.parametrize("wrapped", [False, True], ids=["raised", "wrapped"])
+def test_a_failed_compile_is_refused_in_words_naming_the_grammar(split_hierarchy, wrapped):
     # The refusal says the grammar failed to compile, not only that the outputs were invalid.
-    errors, _ = split_hierarchy
+    errors, classes = split_hierarchy
+
+    def failure(message):
+        exc = classes["VLLMValidationError"](message)
+        if wrapped:
+            exc, cause = classes["EngineGenerateError"](), exc
+            exc.__cause__ = cause
+        return exc
+
+    exc = failure("Invalid structured outputs: Invalid range")
+    assert errors.grpc_trailer_for(exc) == (("smg-constraint-refused", "worker"),)
     assert (
-        errors.grpc_refusal_message("Invalid structured outputs: Invalid range")
+        errors.grpc_refusal_message(exc)
         == "Invalid structured outputs: the grammar failed to compile: Invalid range"
     )
-    # vLLM's VLLMError.message strips the space an empty reason leaves.
+    # vLLM's VLLMError.message strips the space an empty reason leaves: still a failed compile.
+    exc = failure("Invalid structured outputs:")
+    assert errors.grpc_trailer_for(exc) == (("smg-constraint-refused", "worker"),)
     assert (
-        errors.grpc_refusal_message("Invalid structured outputs:")
+        errors.grpc_refusal_message(exc)
         == "Invalid structured outputs: the grammar failed to compile:"
     )
 
@@ -211,6 +229,7 @@ def test_any_other_failure_carries_no_trailer(split_hierarchy):
         classes["VLLMValidationError"]("prompt plus max_tokens over the model length"),
         classes["VLLMServerError"]("Invalid structured outputs: not a client error"),
         classes["VLLMValidationError"]("x: Invalid structured outputs: y"),
+        classes["VLLMValidationError"]("Invalid structured outputs:y"),
         RuntimeError("boom"),
     ]:
         assert errors.grpc_trailer_for(exc) == (), exc

@@ -826,7 +826,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             )
             # A grammar the engine core failed to compile is refused under the constraint trailer.
             if trailer:
-                await context.abort(code, grpc_refusal_message(str(e)), trailing_metadata=trailer)
+                await context.abort(code, grpc_refusal_message(e), trailing_metadata=trailer)
             else:
                 await context.abort(code, str(e))
         finally:
