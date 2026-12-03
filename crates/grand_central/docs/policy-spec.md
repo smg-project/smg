@@ -676,9 +676,13 @@ Here every `chat-` request uses `reserved`, on a worker whose `tier` label is `g
 - The standalone service and the SMG gateway take the field.
 - A gateway under the service asks it for a single request's worker and for a pair, and the service holds each to the labels. The gateway's own engine holds a request it decides itself.
 - A sessions rule's pin is followed among the workers that carry the labels. A pin on a worker outside them is not followed: the rule places the request among them, and the key keeps both pins.
-- A gateway of several routers draws a router family first. Under a labelled binding it draws the two regular families by the workers that carry the labels: a family that holds none takes no request.
-- Three draws keep the pools' sizes: a pair family's, a request that names no model, and a model whose first binding asks a fact of the request. The drawn family then holds the request, or sheds it.
-- Where no regular family holds a labelled worker, a pair family whose every pool has workers takes the model's every request. Its route refuses them where the spec binds no pair plan. With no such pair family the draw keeps the pools' sizes, and the drawn family sheds the request.
+- A gateway of several routers draws a router family first. Under a labelled binding it draws each family that the binding places by the workers that carry the labels. A family that holds none takes no request.
+- A single plan places a regular family, and `pd-pair` or `epd` a pair family.
+- A pair family weighs the labelled workers of its two sides together, where each side holds one.
+- A family with encoders adds its labelled encoders under `epd`, and is weighed by its pair alone under `pd-pair`. One whose encoders carry no label still takes requests: its route sheds a request that carries an item.
+- Two draws keep the pools' sizes: a request that names no model, and a model whose first binding asks a fact of the request. The drawn family then holds the request, or sheds it.
+- A family that the labelled binding does not place keeps its pools' sizes. Where the families it places hold no labelled worker, that family takes the model's every request. Its route refuses them where no binding places them.
+- With no such family the draw keeps the pools' sizes, and the drawn family sheds the request.
 - A provider's request reads no binding. Neither does a call the gateway sends to every worker, or to the first healthy one.
 - The gateway's regular HTTP router states a request that names no model under the one model it serves, typed or streamed through unread: that model's binding holds it. Where it serves several, it states the wildcard `unknown`, and a labelled binding that names a model does not take it.
 - A host that embeds the engine says on its stage catalog that it holds labels. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the call.
