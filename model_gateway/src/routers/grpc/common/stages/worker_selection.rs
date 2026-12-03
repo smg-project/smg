@@ -1700,7 +1700,8 @@ impl WorkerSelectionStage {
     /// answered holds nothing of it: the arm states it again where the
     /// answer is placed ([`Self::encode_by_engine`]). The three rules of
     /// this route, the encoders' places and the gateway's vetoes cross in
-    /// no frame: each is read at that placing, and none is stated here.
+    /// no frame of the ask: each is read at that placing, and none is
+    /// stated here.
     /// Out of line and cold: a gateway under no controller holds none of it.
     #[cold]
     #[inline(never)]
@@ -3147,16 +3148,18 @@ impl WorkerSelectionStage {
         demand: PairDemands,
         restated: impl FnOnce() -> placement::Stated,
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
-        // A pair no answer is held for: the one body with a literal none,
-        // which is the code this function was.
+        // A pair no answer is held for. Its two calls hold no data: the
+        // stated one borrows the demand, and the answer's is of no size.
+        // The selection so lays nothing down for the engine's road ahead
+        // of the test of who places, as before it took an answer.
         self.pd_pair_placed(
             model_id,
             inputs,
             wire,
             prefill_capacity,
             demand,
-            move || demand.stated(restated),
-            None,
+            || demand.stated(restated),
+            || None,
         )
     }
 
@@ -3190,20 +3193,23 @@ impl WorkerSelectionStage {
             prefill_capacity,
             demand,
             move || stated,
-            Some(answer),
+            move || Some(answer),
         )
     }
 
     /// The one body of [`Self::placed_pd_pair`] and
     /// [`Self::placed_pd_pair_asked`], built into each. `stated` states the
-    /// request to Grand Central, and `answer` is the controller's answer
-    /// where one is held: a literal in both callers, so neither tests it.
+    /// request to Grand Central, and `answer` hands the controller's answer
+    /// where one is held. Both are calls: `answer` is made where the
+    /// placement is called, and `stated` is handed on unmade, which the
+    /// engine's arm alone makes. A caller with no answer hands a call of
+    /// no size, so its selection holds no word of an answer.
     #[inline(always)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the pair selection's own arguments, its stated call and the controller's answer"
     )]
-    fn pd_pair_placed(
+    fn pd_pair_placed<'k>(
         &self,
         model_id: &str,
         inputs: PlacementInputs<'_>,
@@ -3211,7 +3217,7 @@ impl WorkerSelectionStage {
         prefill_capacity: Option<&PrefillSelectionContext<'_>>,
         demand: PairDemands,
         stated: impl FnOnce() -> placement::Stated,
-        answer: Option<placement::AskedPair<'_>>,
+        answer: impl FnOnce() -> Option<placement::AskedPair<'k>>,
     ) -> Result<PlacedPdPair, PdSelectionFailure> {
         // One snapshot answers both: the pair index, and what the windows
         // of its two pools leave of the context demand. Both pools derive
@@ -3243,7 +3249,7 @@ impl WorkerSelectionStage {
                 prefill_capacity,
                 inputs,
                 stated,
-                answer,
+                answer(),
             )
         })?;
         Ok((pair.prefill, pair.decode, pair.runtime))

@@ -1020,9 +1020,10 @@ pub(crate) struct OwnPlacer(pub(crate) Option<&'static InProcess>);
 impl OwnPlacer {
     /// Who decides a request this placer would place, a single request or
     /// a pair: the gateway's controller where the gateway runs an engine
-    /// and is under a controller it has not left, else this placer. A
-    /// pair's route asks this of the pair, and again of a decode it asks
-    /// behind the prefill's answer.
+    /// and is under a controller it has not left, else this placer. The
+    /// HTTP pair route asks this of the pair, and again of a decode it asks
+    /// behind the prefill's answer. The gRPC pair stage asks it of a pair
+    /// pinned to no wire.
     ///
     /// A route makes the placer of the registry's engine, read once as
     /// [`select_single`] reads it, and asks this under an engine alone. With
@@ -2496,8 +2497,8 @@ impl Asking {
     /// ahead of the admission, with no admission read and no claim, and
     /// the admission's first selection places the answer, as the pair
     /// arrives there. The host's lists, its vetoes, its pair classes and
-    /// its admission cross in no frame: each is read where the answer is
-    /// placed.
+    /// its admission cross in no frame of the ask: each is read where the
+    /// answer is placed.
     ///
     /// `encode` is what an encode request with items adds ([`EncodeAsk`]):
     /// the controller is then asked for the pair and each item's encoder
