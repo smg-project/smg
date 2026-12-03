@@ -8,8 +8,6 @@
 //! the queues on every release, capacity growth and starvation tick.
 
 use std::{
-    cmp::Reverse,
-    collections::HashMap,
     sync::{
         atomic::{AtomicU32, Ordering},
         Arc,
@@ -26,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::{
-    inflight::InflightHandle,
+    inflight::{AdmissionOrder, InflightHandle},
     queue::{ClassQueue, FifoClassQueue, Waiter},
     slots::SlotPool,
     Class, ClassRuntimeConfig, SchedulerSettings,
@@ -84,7 +82,9 @@ pub enum RejectionReason {
 pub struct PriorityScheduler {
     slot_pool: SlotPool,
     class_queues: [Arc<dyn ClassQueue>; 4],
-    inflight_registry: RwLock<HashMap<RequestId, Arc<InflightHandle>>>,
+    /// The requests in flight, each class in the order it admitted them.
+    /// Only [`Self::find_preemption_victim`] reads it.
+    inflight_registry: RwLock<[AdmissionOrder; 4]>,
     /// Per class, the in-flight requests still counted as ahead of their
     /// first byte. Never below the preemptible handles of that class in the
     /// registry: a handle is counted before it is inserted and leaves the
@@ -145,7 +145,7 @@ impl PriorityScheduler {
         Ok(Arc::new(Self {
             slot_pool: SlotPool::new(capacity, desired),
             class_queues,
-            inflight_registry: RwLock::new(HashMap::new()),
+            inflight_registry: RwLock::new(Class::ALL.map(|_| AdmissionOrder::new())),
             ahead_of_first_byte: Default::default(),
             release_notify: Arc::new(Notify::new()),
             class_config,
@@ -177,12 +177,11 @@ impl PriorityScheduler {
         // Counted before the registry shows it, so the count never reads
         // below the preemptible handles a walk could find.
         self.ahead_of_first_byte[class as usize].fetch_add(1, Ordering::AcqRel);
-        self.inflight_registry
-            .write()
-            .insert(handle.request_id().clone(), Arc::clone(&handle));
+        let place = self.inflight_registry.write()[class as usize].push(Arc::clone(&handle));
         SchedulerPermit {
             scheduler: Arc::clone(self),
             handle,
+            place,
         }
     }
 
@@ -328,8 +327,8 @@ impl PriorityScheduler {
 
     /// Remove a handle from the registry, release its slot, and notify
     /// the dispatcher. Called from [`SchedulerPermit`]'s `Drop`.
-    fn release_inflight(&self, handle: &InflightHandle) {
-        self.inflight_registry.write().remove(handle.request_id());
+    fn release_inflight(&self, handle: &InflightHandle, place: usize) {
+        self.inflight_registry.write()[handle.class() as usize].remove(place, handle);
         self.leave_ahead_count(handle);
         self.slot_pool.release(handle.class());
         self.release_notify.notify_one();
@@ -359,32 +358,39 @@ impl PriorityScheduler {
     /// pre-TTFT (`is_preemptible`). Among those, prefer the **lowest
     /// class** (cheapest to cancel) and, within that class, the
     /// **most-recently-admitted** request (least upstream work wasted).
-    /// `Reverse(class)` makes the lowest class sort highest under
-    /// `max_by_key`; `admitted_at` then breaks ties toward the newest.
+    /// The registry keeps each class in admission order, so the walk takes
+    /// the classes from the lowest, reads a class from its newest request
+    /// and stops at the first one that is eligible. A request it passes on
+    /// the way (past its first byte, or already preempted) can never be
+    /// eligible again and leaves the order there, so no later walk passes
+    /// it a second time.
     ///
-    /// Read-locks the registry only; never mutates. Callers gate this on
+    /// Write-locks the registry for that. Callers gate this on
     /// `class_config[class].can_preempt`, so it runs only on the
     /// contention path for a preempt-capable class — never the hot path.
     fn find_preemption_victim(&self, waiter_class: Class) -> Option<Arc<InflightHandle>> {
-        // No lower class holds a request ahead of its first byte, so the
-        // walk below could only answer `None`, one step per request in flight.
-        let any_ahead = Class::ALL
-            .iter()
-            .filter(|class| **class < waiter_class)
-            .any(|class| self.ahead_of_first_byte[*class as usize].load(Ordering::Acquire) > 0);
-        if !any_ahead {
+        // A class that holds no request ahead of its first byte could only
+        // answer `None`, one step per request it has in flight.
+        let ahead = |class: &Class| {
+            *class < waiter_class
+                && self.ahead_of_first_byte[*class as usize].load(Ordering::Acquire) > 0
+        };
+        if !Class::ALL.iter().any(ahead) {
             return None;
         }
-        self.inflight_registry
-            .read()
-            .values()
-            .filter(|h| {
-                #[cfg(test)]
-                victim_walk::step();
-                h.class() < waiter_class && h.is_preemptible()
+        let mut registry = self.inflight_registry.write();
+        Class::ALL
+            .iter()
+            .filter(|class| ahead(class))
+            .find_map(|class| {
+                registry[*class as usize]
+                    .newest_kept(|handle| {
+                        #[cfg(test)]
+                        victim_walk::step();
+                        handle.is_preemptible()
+                    })
+                    .cloned()
             })
-            .max_by_key(|h| (Reverse(h.class()), h.admitted_at()))
-            .cloned()
     }
 
     /// Poll the slot pool for up to `budget` for a slot to free under
@@ -870,6 +876,8 @@ fn queue_for(settings: &SchedulerSettings, class: Class) -> Arc<dyn ClassQueue> 
 pub struct SchedulerPermit {
     scheduler: Arc<PriorityScheduler>,
     handle: Arc<InflightHandle>,
+    /// Where the registry holds `handle` within its class.
+    place: usize,
 }
 
 impl SchedulerPermit {
@@ -915,7 +923,7 @@ impl std::fmt::Debug for SchedulerPermit {
 
 impl Drop for SchedulerPermit {
     fn drop(&mut self) {
-        self.scheduler.release_inflight(&self.handle);
+        self.scheduler.release_inflight(&self.handle, self.place);
     }
 }
 
