@@ -271,6 +271,22 @@ impl DispatchCredit {
             });
     }
 
+    /// [`Self::sent`] by the share the send states of what its worker
+    /// holds, as [`Self::dispatched_holding`] counts a lease's dispatch by
+    /// its decision's statement: a count that credits a remainder counts
+    /// the send at what is left to prefill ([`Self::remainder`]). The
+    /// engine tells an owed send this way to a count that credits one: the
+    /// count in force at the send may be a later document's than the one
+    /// that decided.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+        let held = sent.share.held_of(sent.size.tokens());
+        self.credits()
+            .sent(sent, present, |since, at_micros, size| {
+                since.record(at_micros, self.remainder(Side::Single, size, held));
+            });
+    }
+
     /// Counts one send whose worker holds `held` tokens of its prompt, by
     /// its decision's statement. A count that credits a remainder
     /// ([`Self::credits_remainder`]) counts the send at what is left to

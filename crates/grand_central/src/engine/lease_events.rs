@@ -98,22 +98,19 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
 /// ([`Pick::overlap`](super::decision::Pick::overlap)): the share stated,
 /// of the tokens `lease` states. The statement is of the pick's first
 /// target, so a dispatch that took another target states nothing
-/// ([`Lease::target_index`]). Nothing is stated either by a decision that
-/// states no share, or under a lease of no stated tokens. A controller
-/// lends the statement its file kept of the decision
-/// (`Sides::with_held_single`, `Sides::with_held_pair`). A count of sends
-/// that credits a send's remainder counts the send less this, and nothing
-/// else reads it.
+/// ([`Lease::target_index`]): the test a send owed under no lease states
+/// its share by ([`Pick::share_at`](super::decision::Pick::share_at)).
+/// Nothing is stated either by a decision that states no share, or under
+/// a lease of no stated tokens. A controller lends the statement its file
+/// kept of the decision (`Sides::with_held_single`,
+/// `Sides::with_held_pair`). A count of sends that credits a send's
+/// remainder counts the send less this, and nothing else reads it.
 fn holding(decision: &Decision, lease: &Lease) -> u32 {
-    let Some(pick) = decision.pick().filter(|_| lease.target_index == 0) else {
+    let Some(pick) = decision.pick() else {
         return 0;
     };
-    let overlap = pick.overlap();
-    if overlap.of == 0 {
-        return 0;
-    }
-    let held = u64::from(lease.tokens) * u64::from(overlap.blocks) / u64::from(overlap.of);
-    u32::try_from(held).map_or(lease.tokens, |held| held.min(lease.tokens))
+    let share = pick.share_at(usize::from(lease.target_index));
+    share.held_of(lease.tokens)
 }
 
 /// Who hears a lease's words, as the lease's host says it. The rule tells

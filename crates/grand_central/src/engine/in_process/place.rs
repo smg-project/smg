@@ -1685,7 +1685,9 @@ fn plain_of(
 /// ([`Made::bare`]: its tokens, and its text's bytes where it states
 /// none), and `now` on the engine's clock, the instant such a lease is
 /// issued at: a count of sends is so handed what the lease's dispatch
-/// would hand it. It reads the request and nothing of its making: the walk
+/// would hand it. A lease of the request made would state the same two:
+/// its facts take the size from the prompt and the instant from the
+/// decision. It reads the request and nothing of its making: the walk
 /// asks it while the call's record of its misses is lent. Out of line, in
 /// one call: the ask of a request whose placement owes no send keeps its
 /// body.
@@ -3873,9 +3875,11 @@ impl InProcess {
     /// and says what its host still owes of it
     /// ([`Placement::owes_events`]). Under a document where a count of
     /// sends is all that takes a word of a lease, and no sample is kept, a
-    /// plain single request the call decides with no request made is
-    /// issued no lease. Its placement owes its send, and counts it where
-    /// the send is said ([`Placement::sent`]).
+    /// single request the call decides is issued no lease: one decided
+    /// with no request made, and one the call made where no count credits
+    /// a send's remainder (`spill.uncached_credit`). Its placement owes
+    /// its send, and counts it where the send is said
+    /// ([`Placement::sent`]).
     ///
     /// Every decision of one call runs under the document in force where
     /// the call began. A document put in force during the call decides

@@ -269,12 +269,39 @@ impl Engine {
     /// Records a send that no lease states in each profile tally that
     /// stages read: the send of a placement that owes it under no lease
     /// ([`Self::owes_sends_alone`]). Each tally takes it as it takes a
-    /// lease's dispatch ([`Self::dispatched_sent`]), by the same function
-    /// and under the same test of a rank it does not know.
+    /// lease's dispatch ([`Self::dispatched_held`]), by the same function
+    /// and under the same test of a rank it does not know. One tally that
+    /// counts every send whole is told in line, as that dispatch tells it.
     #[cfg(feature = "in-process")]
     pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
+        let Some(first) = self.sent_credits.first() else {
+            return;
+        };
+        if self.one_whole_count {
+            debug_assert!(
+                self.sent_credits.len() == 1 && !first.credits_remainder(),
+                "one count, and it counts every send whole"
+            );
+            first.sent(sent, present);
+        } else {
+            self.credit_sent(sent, present);
+        }
+    }
+
+    /// Out of line, as [`Self::credit_dispatch`] is: a document of several
+    /// counts is rare, and so is one whose count credits a send's
+    /// remainder. Such a count takes the send less the share it states of
+    /// what its worker holds ([`DispatchCredit::sent_holding`]), and every
+    /// other count takes it whole.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    fn credit_sent(&self, sent: RankSend, present: impl Fn() -> bool) {
         for credit in &self.sent_credits {
-            credit.sent(sent, &present);
+            if credit.credits_remainder() {
+                credit.sent_holding(sent, &present);
+            } else {
+                credit.sent(sent, &present);
+            }
         }
     }
 

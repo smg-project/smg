@@ -2089,7 +2089,9 @@ scorer and under another picker.
    tokens, the length of its text in characters and in bytes, and the request's id. At one seed
    the decision names the same workers, issues the same lease and tells each stage the same as
    the decision over the built request. Under a document where a count of sends is all that
-   takes a lease's event, and no sample is kept, the bare decision issues no lease. No routing
+   takes a lease's event, and no sample is kept, the bare decision issues no lease. Neither does
+   the decision over a single request that the one call built, where no count credits a send's
+   remainder (section 6). No routing
    key is derived, no block is hashed, no ring is asked, and the decision reads no header. A
    document that keeps a sample keeps one as on the whole pass. The list's value keeps the
    place's answer beside the profile one pick decides (5.2). A host's own maker states its
@@ -2296,7 +2298,9 @@ On the short path a decision allocates only for what is kept for later decisions
 
 The one call (`InProcess::place`) allocates once more for the pick it places, where that pick is
 leased, on either path: the guard of its lease. Its placement keeps the guard behind a pointer and
-frees it at the request's end (section 8.2).
+frees it at the request's end (section 8.2). A pick that owes its send under no lease (section 6)
+costs one allocation as well: the room behind the pointer of its placement's encoders keeps the
+send.
 
 A draw that looked up load reports counts them toward its
 list's conversion where it takes the list's claim, which it tries and never waits for.
@@ -2390,11 +2394,17 @@ encode phase first, and the engine's answer for an encode decision carries that 
 
 A lease is the engine's note that a decision's request is on its way. For a single request it
 exists only where the document takes a lease event. Where a stage takes one, every pick has a
-lease. Where a count of sends is all that takes one and the document keeps no sample, a plain
-request the one call decides with no request made (section 5.6) has none: its placement owes its
-send. `sent` counts that send in every count of sends in force, by the function a lease's
-dispatch counts it by, with the same worker, rank, instant and size. Every other pick of such a
-document has a lease. Where the session table alone takes one, a pick the table is told nothing
+lease. Where a count of sends is all that takes one and the document keeps no sample, a single
+request the one call decides has none, with no request made (section 5.6) or with the request the
+call built: its placement owes its send. `sent` counts that send in every count of sends in
+force, by the function a lease's dispatch counts it by, with the same worker, rank, instant and
+size. A count that credits a send's remainder (`spill.uncached_credit`) reads one thing more of
+a dispatch, what the decision says the worker holds: under such a count a request the call built
+keeps its lease. A send owed under no lease states that share too, so a count of a later document
+that credits a remainder counts what is left of it. Every other pick of a document whose counts
+alone take a lease event has a lease: a pair's, a request decided beside a shadow profile, and
+the pick of a host that takes its own decisions.
+Where the session table alone takes one, a pick the table is told nothing
 of has none, a request with no session key among them. The short path's pick is one of them where
 its worker reads ready a second time, and has a lease where it does not (section 5.6). A pair's
 first pick has one where a stage or a count of sends takes a lease event, where the session table
