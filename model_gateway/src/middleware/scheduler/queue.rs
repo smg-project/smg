@@ -1,10 +1,7 @@
 //! Per-class waiter queue used by [`super::engine`] to hold admission
 //! candidates while their class is at capacity.
 
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use smg_auth::RequestId;
@@ -12,6 +9,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{engine::SchedulerPermit, Class};
+use crate::middleware::fifo::Fifo;
 
 /// A request waiting for admission in a class queue.
 ///
@@ -97,52 +95,14 @@ pub trait ClassQueue: Send + Sync {
 
 /// First-in, first-out per-class queue with a fixed maximum depth.
 pub struct FifoClassQueue {
-    fifo: Mutex<Fifo>,
+    fifo: Mutex<Fifo<Waiter>>,
     max: usize,
-}
-
-/// The places of a queue, in ticket order. A waiter that leaves empties
-/// its place where it stands, so the places behind it do not shift. An
-/// empty place is dropped when it reaches the head or when the empty
-/// places outnumber the waiting ones: every place is dropped once, the
-/// head is never empty and the queue holds at most twice its waiters.
-struct Fifo {
-    places: VecDeque<(u64, Option<Waiter>)>,
-    waiting: usize,
-    next_ticket: u64,
-}
-
-impl Fifo {
-    fn pop(&mut self) -> Option<Waiter> {
-        let waiter = self.places.pop_front()?.1?;
-        self.waiting -= 1;
-        self.settle();
-        Some(waiter)
-    }
-
-    /// Drop the empty places a pop or a leave may have left over.
-    fn settle(&mut self) {
-        if self.places.len() > 2 * self.waiting {
-            self.places.retain(|(_, waiter)| waiter.is_some());
-        }
-        while self
-            .places
-            .front()
-            .is_some_and(|(_, waiter)| waiter.is_none())
-        {
-            self.places.pop_front();
-        }
-    }
 }
 
 impl FifoClassQueue {
     pub fn new(max: usize) -> Self {
         Self {
-            fifo: Mutex::new(Fifo {
-                places: VecDeque::with_capacity(max.min(64)),
-                waiting: 0,
-                next_ticket: 0,
-            }),
+            fifo: Mutex::new(Fifo::with_capacity(max.min(64))),
             max,
         }
     }
@@ -150,35 +110,31 @@ impl FifoClassQueue {
     /// The places the queue holds, the empty ones among them.
     #[cfg(test)]
     fn places(&self) -> usize {
-        self.fifo.lock().places.len()
+        self.fifo.lock().places().len()
     }
 }
 
 impl ClassQueue for FifoClassQueue {
     fn try_enqueue(&self, waiter: Waiter) -> Result<u64, Waiter> {
         let mut fifo = self.fifo.lock();
-        if fifo.waiting >= self.max {
+        if fifo.waiting() >= self.max {
             return Err(waiter);
         }
-        let ticket = fifo.next_ticket;
-        fifo.next_ticket += 1;
-        fifo.places.push_back((ticket, Some(waiter)));
-        fifo.waiting += 1;
-        Ok(ticket)
+        Ok(fifo.push(waiter))
     }
 
     fn pop_eligible(&self) -> Option<Waiter> {
-        self.fifo.lock().pop()
+        self.fifo.lock().pop().map(|(_, waiter)| waiter)
     }
 
     fn head_age(&self) -> Option<Duration> {
         let fifo = self.fifo.lock();
-        let (_, head) = fifo.places.front()?;
-        head.as_ref().map(|waiter| waiter.queued_at.elapsed())
+        let (_, head) = fifo.front()?;
+        Some(head.queued_at.elapsed())
     }
 
     fn depth(&self) -> usize {
-        self.fifo.lock().waiting
+        self.fifo.lock().waiting()
     }
 
     fn capacity(&self) -> usize {
@@ -187,24 +143,20 @@ impl ClassQueue for FifoClassQueue {
 
     fn leave(&self, ticket: u64) {
         let mut fifo = self.fifo.lock();
-        let left = fifo
-            .places
+        if let Ok(at) = fifo
+            .places()
             .binary_search_by_key(&ticket, |(ticket, _)| *ticket)
-            .ok()
-            .and_then(|at| fifo.places.get_mut(at))
-            .and_then(|(_, place)| place.take());
-        if left.is_some() {
-            fifo.waiting -= 1;
-            fifo.settle();
+        {
+            fifo.leave_at(at);
         }
     }
 
     fn drop_cancelled_head(&self) {
         let mut fifo = self.fifo.lock();
-        while fifo.places.front().is_some_and(|(_, head)| {
-            head.as_ref()
-                .is_some_and(|waiter| waiter.cancel.is_cancelled())
-        }) {
+        while fifo
+            .front()
+            .is_some_and(|(_, head)| head.cancel.is_cancelled())
+        {
             fifo.pop();
         }
     }
