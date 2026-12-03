@@ -1658,7 +1658,7 @@ fn check_binding_rules(
         let at = at.sub("sessions");
         check_sessions(sessions, b.routing_key.is_some(), cx, &at)?;
         if sessions.issue_session_id {
-            check_issued_id(b, cx, &at, deferred)?;
+            check_issued_id(b, sessions, cx, &at, deferred)?;
         }
     }
     let shadow = match &b.shadow {
@@ -1706,6 +1706,7 @@ fn check_binding_rules(
 /// then pin no new session: such a rule takes no issued id.
 fn check_issued_id(
     b: &BindingSpec,
+    sessions: &SessionsSpec,
     cx: &BindingContext<'_>,
     at: &At,
     deferred: &mut Deferred,
@@ -1714,8 +1715,7 @@ fn check_issued_id(
         deferred.note(at.field("issue_session_id"), "issuing a session id");
         return Ok(());
     }
-    let never_expires = |sessions: &SessionsSpec| sessions.ttl_s == u32::MAX;
-    if b.sessions.as_ref().is_some_and(never_expires) {
+    if sessions.ttl_s == u32::MAX {
         return Err(SpecError::BadSessions {
             index: cx.index,
             name: "issue_session_id",

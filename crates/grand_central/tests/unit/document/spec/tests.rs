@@ -2382,7 +2382,9 @@ fn issue_session_id_is_refused_beside_a_rule_that_never_expires() {
     let for_ever = lasting(u32::MAX, true);
     let silent = lasting(u32::MAX, false);
     let unswept = r#""sessions":{"sticky_header":"x-session-id","ttl_s":4294967295,"sweep_s":4294967295,"issue_session_id":true}"#;
-    let keyed = r#""routing_key":{"sources":[{"header":"x-conversation"}]},"sessions":{"ttl_s":4294967295,"issue_session_id":true}"#;
+    // A key whose one header takes no id's 32 bytes: the word is refused
+    // there for two reasons, and the rule's own is the one it is told.
+    let keyed = r#""routing_key":{"sources":[{"header":"x-conversation","max_bytes":31}]},"sessions":{"ttl_s":4294967295,"issue_session_id":true}"#;
     let rules = [for_ever.as_str(), unswept, keyed];
     #[cfg(feature = "in-process")]
     {
