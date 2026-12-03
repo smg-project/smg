@@ -86,6 +86,28 @@ fn replacement_run(text: &str, ids: usize) -> bool {
         && text.chars().all(|character| character == '\u{FFFD}')
 }
 
+/// Whether `id` renders text in a window of `tokenizer`: a special token
+/// the stream skips and an id the vocabulary lacks render none, every
+/// other id does. An id that renders nothing alone may still render in a
+/// run, as a space byte does that a strip of the first space takes off a
+/// text of its own; such an id renders nothing alone also where no token is
+/// skipped, a skipped one does.
+fn renders_in_window(
+    tokenizer: &dyn TokenizerTrait,
+    id: TokenIdType,
+    skip_special_tokens: bool,
+) -> bool {
+    let alone = |skip| tokenizer.decode(&[id], skip).ok();
+    match alone(skip_special_tokens) {
+        Some(text) if !text.is_empty() => true,
+        Some(_) => {
+            tokenizer.id_to_token(id).is_some()
+                && (!skip_special_tokens || alone(false).is_some_and(|text| text.is_empty()))
+        }
+        None => false,
+    }
+}
+
 impl std::fmt::Debug for Sequence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sequence")
@@ -287,9 +309,10 @@ impl Sequence {
         let ids = &self.token_ids;
         let decode =
             |ids: &[TokenIdType]| self.tokenizer.decode(ids, self.skip_special_tokens).ok();
+        let (tokenizer, skip) = (self.tokenizer.as_ref(), self.skip_special_tokens);
         let renders: Vec<bool> = ids
             .iter()
-            .map(|&id| decode(&[id]).is_some_and(|text| !text.is_empty()))
+            .map(|&id| renders_in_window(tokenizer, id, skip))
             .collect();
         let rendering = |from: usize, to: usize| renders[from..to].iter().filter(|&&id| id).count();
         let (start, ahead) = (0..ids.len()).find_map(|start| {
@@ -320,10 +343,7 @@ impl Sequence {
             return;
         };
         if behind.open.len() < behind.pending + OPEN_IDS
-            && self
-                .tokenizer
-                .decode(&[token_id], self.skip_special_tokens)
-                .is_ok_and(|text| !text.is_empty())
+            && renders_in_window(self.tokenizer.as_ref(), token_id, self.skip_special_tokens)
         {
             behind.open.push(token_id);
         }
@@ -380,7 +400,9 @@ impl Sequence {
     ) -> Option<usize> {
         let decode =
             |ids: &[TokenIdType]| self.tokenizer.decode(ids, self.skip_special_tokens).ok();
-        let renders = |id: &TokenIdType| decode(&[*id]).is_some_and(|text| !text.is_empty());
+        let renders = |id: &TokenIdType| {
+            renders_in_window(self.tokenizer.as_ref(), *id, self.skip_special_tokens)
+        };
         let pending = pending.min(open.len());
         if marks == 0 {
             return None;
