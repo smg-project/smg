@@ -296,6 +296,13 @@ fn lfm2_5() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Lfm2_5.format(), Declared::default()))
 }
 
+fn lfm2_5_quoted() -> Box<dyn Parser> {
+    Box::new(Engine::new(
+        Table::Lfm2_5Quoted.format(),
+        Declared::default(),
+    ))
+}
+
 fn llama4() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Llama4.format(), recorded_tools()))
 }
@@ -969,6 +976,12 @@ const FORMATS: &[Subject] = &[
         new: lfm2_5,
         outputs: LFM_OUTPUTS,
         table: Some(Table::Lfm2_5),
+    },
+    Subject {
+        name: "lfm2.5_quoted",
+        new: lfm2_5_quoted,
+        outputs: LFM_OUTPUTS,
+        table: Some(Table::Lfm2_5Quoted),
     },
     Subject {
         name: "llama4",

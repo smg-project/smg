@@ -82,7 +82,7 @@ pub use json::json;
 pub use k2_horizon::k2_horizon;
 pub use kimi_k2::{kimi, kimi_k2};
 pub use kimi_k3::kimi_k3;
-pub use lfm2_5::lfm2_5;
+pub use lfm2_5::{lfm2_5, lfm2_5_quoted};
 pub use ling::ling;
 pub use llama4::llama4;
 pub use llama_nemotron::llama_nemotron;

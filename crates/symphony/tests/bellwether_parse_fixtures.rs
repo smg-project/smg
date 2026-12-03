@@ -593,6 +593,10 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // either thinking setting (its render set), and the model writes `<think>` itself or not.
     ("olmo-3-7b-instruct", GenerationPrompt::Plain),
     ("lfm2.5-1.2b-instruct", GenerationPrompt::ModelDecides),
+    // LFM2.5-VL-450M's template writes no thought marker and a string argument between double
+    // quotes as it is, no escape: the `lfm2.5_quoted` table reads its calls.
+    ("lfm2.5-vl-450m", GenerationPrompt::Plain),
+    ("lfm2.5-vl-450m-extract", GenerationPrompt::Plain),
     // LFM2.5-24B-A2B's template opens the thought in the prompt whatever the request says (`<think>`
     // after the assistant header, no newline, in both thinking settings of its render set).
     ("lfm2.5-24b-a2b", GenerationPrompt::AlwaysOpensTheThought),
@@ -960,14 +964,14 @@ impl Recorded for Table {
         )
     }
 
-    /// Whether the table's template writes every value between double quotes without escaping
-    /// a quote inside it (Llama 4's `"%s"`): what the template wrote for a string argument that
-    /// holds a `"` does not say where the value ends, so the parser reads it back only when the
-    /// quotes inside pair up with nothing between a pair that would end or reopen the value, and
-    /// a case that differs and whose reference holds one is counted apart from the differences
-    /// (`docs/tables.md`).
+    /// Whether the table's template writes a string between double quotes without escaping a
+    /// quote inside it (Llama 4's `"%s"` of every value, LFM2.5-VL-450M's of a string): what the
+    /// template wrote for a string argument that holds a `"` does not say where the value ends,
+    /// so the parser reads it back only when the quotes inside pair up with nothing between a
+    /// pair that would end or reopen the value, and a case that differs and whose reference holds
+    /// one is counted apart from the differences (`docs/tables.md`).
     fn quotes_values(self) -> bool {
-        matches!(self, Self::Llama4)
+        matches!(self, Self::Llama4 | Self::Lfm2_5Quoted)
     }
 
     /// Whether the table's list of calls stands bare after the content, so that the table reads
@@ -1026,6 +1030,7 @@ impl Recorded for Table {
             | Self::KimiK2
             | Self::Kimi
             | Self::Lfm2_5
+            | Self::Lfm2_5Quoted
             | Self::MinimaxM2
             | Self::Steptml
             | Self::MiniCpm5

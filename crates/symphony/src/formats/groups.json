@@ -171,6 +171,8 @@
   {"model": "LiquidAI/LFM2.5-VL-1.6B", "also": [], "table": "lfm2.5", "opener": null, "after": null},
   {"model": "LiquidAI/LFM2.5-VL-1.6B-Extract", "also": [], "table": "lfm2.5", "opener": null, "after": null},
   {"model": "LiquidAI/LFM2.5-VL-3B", "also": [], "table": "lfm2.5", "opener": null, "after": null},
+  {"model": "LiquidAI/LFM2.5-VL-450M", "also": [], "table": "lfm2.5_quoted", "opener": null, "after": null},
+  {"model": "LiquidAI/LFM2.5-VL-450M-Extract", "also": [], "table": "lfm2.5_quoted", "opener": null, "after": null},
   {"model": "LiquidAI/LFM3-1.7B", "also": [], "table": "qwen3_tagged", "opener": null, "after": ""},
   {"model": "LiquidAI/LFM3-1.7B-NVFP4", "also": [], "table": "qwen3_tagged", "opener": null, "after": ""},
   {"model": "LiquidAI/LFM3-Audio-2B", "also": [], "table": "qwen3_tagged", "opener": null, "after": ""},
