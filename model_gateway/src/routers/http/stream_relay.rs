@@ -40,6 +40,10 @@ use crate::routers::common::{
 /// relay (the decode side ends at the `[DONE]` sentinel).
 pub(crate) struct ChunkStep {
     pub(crate) bytes: Bytes,
+    /// What follows `bytes`, in order, each sent as it is: a hook hands a
+    /// buffer it shares between its steps here instead of copying it into
+    /// `bytes`. Empty for a hook that shares none.
+    pub(crate) rest: Vec<Bytes>,
     pub(crate) last: bool,
 }
 
@@ -249,21 +253,31 @@ where
                                         observer.feed(&bytes);
                                     }
                                 }
-                                let (bytes, last) = match &mut mode {
-                                    ChunkMode::Plain => (bytes, false),
-                                    ChunkMode::Rechunk(rechunker) => (rechunker.feed(bytes), false),
+                                let (bytes, rest, last) = match &mut mode {
+                                    ChunkMode::Plain => (bytes, Vec::new(), false),
+                                    ChunkMode::Rechunk(rechunker) => {
+                                        (rechunker.feed(bytes), Vec::new(), false)
+                                    }
                                     ChunkMode::Hook(hook) => {
                                         let step = hook.step(bytes);
-                                        (step.bytes, step.last)
+                                        (step.bytes, step.rest, step.last)
                                     }
                                 };
                                 mode.arm(&mut flush, timer.as_mut());
-                                if !bytes.is_empty() {
+                                let mut client_left = false;
+                                for bytes in std::iter::once(bytes).chain(rest) {
+                                    if bytes.is_empty() {
+                                        continue;
+                                    }
                                     relayed += bytes.len() as u64;
                                     note_sent(&mut sent_tail, &bytes);
                                     if tx.send(Ok(bytes)).await.is_err() {
+                                        client_left = true;
                                         break;
                                     }
+                                }
+                                if client_left {
+                                    break;
                                 }
                                 // The hook ended the stream (the decode side's
                                 // sentinel), or the observer did: its error
