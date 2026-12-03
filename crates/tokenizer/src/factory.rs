@@ -37,7 +37,7 @@ pub enum TokenizerType {
 /// - tekken.json: a tekken vocabulary, through the tiktoken backend
 /// - For testing: can return mock tokenizer
 ///
-/// It reads the files beside the tokenizer as [`Readings::Released`]: its
+/// It reads the files beside the tokenizer as `Readings::Released`: its
 /// callers run no remote code.
 pub fn create_tokenizer_from_file(file_path: &str) -> Result<Arc<dyn traits::Tokenizer>> {
     create_tokenizer_reading(file_path, None, Readings::Released)
@@ -46,7 +46,11 @@ pub fn create_tokenizer_from_file(file_path: &str) -> Result<Arc<dyn traits::Tok
 /// Create a tokenizer from a file path with an optional chat template.
 ///
 /// It reads the files beside the tokenizer as a gateway that runs remote code
-/// does: the worker bundle of such a gateway loads through it.
+/// does (`Readings::Current`): the worker bundle of such a gateway loads
+/// through it. Its siblings `create_tokenizer_from_file`, `create_tokenizer`,
+/// `create_tokenizer_async`, `create_tokenizer_async_with_chat_template` and
+/// `create_tokenizer_with_chat_template_blocking` read them as released
+/// (`Readings::Released`).
 pub fn create_tokenizer_with_chat_template(
     file_path: &str,
     chat_template_path: Option<&str>,
@@ -505,7 +509,7 @@ pub fn is_likely_openai_model(name: &str) -> bool {
 
 /// Factory function to create tokenizer with optional chat template (async
 /// version). It loads as the release before the Python chat renderer did (see
-/// [`Readings::Released`]): its callers run no remote code.
+/// `Readings::Released`): its callers run no remote code.
 pub async fn create_tokenizer_async_with_chat_template(
     model_name_or_path: &str,
     chat_template_path: Option<&str>,
@@ -847,7 +851,7 @@ pub fn create_tokenizer(model_name_or_path: &str) -> Result<Arc<dyn traits::Toke
 
 /// Factory function to create tokenizer with optional chat template (blocking version).
 ///
-/// A local path and a Hub id both read as [`Readings::Released`]: its callers
+/// A local path and a Hub id both read as `Readings::Released`: its callers
 /// run no remote code.
 pub fn create_tokenizer_with_chat_template_blocking(
     model_name_or_path: &str,
