@@ -961,21 +961,14 @@ impl StageRegistry {
     /// decisions, an encode request's pair among them, so a decode
     /// decided again follows its first decision. Over any other it
     /// refuses the canary as not in this build, by its path, so no host
-    /// takes a word it does not keep. The standalone controller takes the
-    /// word off the catalog it is handed: it decides a decode again off a
-    /// file of leases, and a lease keeps no word of the pair's first
-    /// decision.
+    /// takes a word it does not keep. The standalone controller says the
+    /// word of itself, over whatever catalog it is handed: it decides a
+    /// decode again off a file of leases, which keeps beside a pair's
+    /// decode side whether the binding's canary decided the pair, and the
+    /// decode call's decision follows that word.
     #[must_use]
     pub fn following_first_decisions(mut self) -> Self {
         self.follows_first_decisions = true;
-        self
-    }
-
-    /// The catalog less that word, whatever it was handed: the standalone
-    /// controller's ([`Self::following_first_decisions`]).
-    #[cfg(feature = "controller")]
-    pub(crate) fn following_no_first_decision(mut self) -> Self {
-        self.follows_first_decisions = false;
         self
     }
 

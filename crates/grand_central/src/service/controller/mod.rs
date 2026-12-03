@@ -370,7 +370,7 @@ impl Controller {
 
     /// The catalog a controller validates a policy document over: the
     /// stages `catalog` holds, with what the controller says of itself as
-    /// their host. Every controller says the same five words, over the
+    /// their host. Every controller says the same six words, over the
     /// stock build's stages and over a host's own.
     ///
     /// It finds a pair's binding by its model alone, so the validator
@@ -403,16 +403,17 @@ impl Controller {
     /// refuses a pushed sessions rule beside such a match, by the rule's
     /// path, and keeps the document it ran.
     ///
-    /// It takes one word off whatever catalog it is handed: that a decode
-    /// decided again is handed its pair's first decision. It decides that
-    /// decode off its file of leases, where a decode call names a lease
-    /// and no first decision: the validator refuses a pair's canary
-    /// through it, which follows that decision.
+    /// It hands a decode decided again its pair's first decision, by its
+    /// file of leases: a decode call names a lease, and the file keeps
+    /// beside the pair's decode side whether the binding's canary decided
+    /// the pair. The call's decode follows that word and asks the canary
+    /// nothing, whatever the call's frame states. So the validator takes
+    /// a pair's canary through it, over whatever catalog it is handed.
     ///
-    /// It takes a second word off as well: that the host issues session
-    /// ids. A decision takes the key its client's frame states, and no
-    /// frame asks an id. So the validator refuses through it a rule that
-    /// says `issue_session_id`.
+    /// It takes one word off whatever catalog it is handed: that the host
+    /// issues session ids. A decision takes the key its client's frame
+    /// states, and no frame asks an id. So the validator refuses through
+    /// it a rule that says `issue_session_id`.
     fn served_catalog(catalog: StageRegistry) -> StageRegistry {
         catalog
             .without_pairs_by_request()
@@ -420,7 +421,7 @@ impl Controller {
             .stating_priorities()
             .holding_labels()
             .keying_by_binding()
-            .following_no_first_decision()
+            .following_first_decisions()
             .issuing_no_session_id()
     }
 
@@ -445,7 +446,10 @@ impl Controller {
     /// is of none, and one that states no band is in band zero. A `single`
     /// binding's canary is served as in a host's own process: the frame
     /// carries the key or the seed its share is drawn by, and the tenant
-    /// a canary by tenants asks. One a binding of which lists labels is
+    /// a canary by tenants asks. A `pd-pair` binding's canary is served
+    /// too: the pair's first decision asks it of that frame's facts, and
+    /// the pair's decode call follows the word the file of leases keeps
+    /// of it. One a binding of which lists labels is
     /// served too: each of that binding's requests is held to the workers
     /// that carry them. One whose sessions rule stands beside a match on a
     /// fact of the request is served too: a decision pins by the key its

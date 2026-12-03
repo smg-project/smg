@@ -339,6 +339,32 @@ fn a_chosen_decode_stands_chosen_in_a_pair_filed_again() {
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
 }
 
+/// A pair filed again says its first decision's word of the canary: the
+/// deadline's end keeps the word with the pair it takes off the file, so
+/// the decode call behind a late dispatch follows the pair as it would
+/// have inside the deadline. A pair its canary left says none.
+#[cfg(feature = "controller")]
+#[test]
+fn a_pair_filed_again_says_its_first_decisions_word_of_the_canary() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let t0 = Instant::now();
+    MemoryStore::set_term(&store, 1);
+    let decided = |canary: bool| {
+        let (record, decode) = chosen_pair(0, p, &[d], t0);
+        let lease = store.issue_decided_pair(record, decode, canary, |_| ());
+        lease.expect("minted under the store's term").id
+    };
+    let (taken, left) = (decided(true), decided(false));
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 2, "each waited out its deadline");
+    for id in [taken, left] {
+        assert!(store.dispatched(GATEWAY, id, on(Side::Prefill, 0), end));
+    }
+    let says = |id: LeaseId| store.held_pair(GATEWAY, id).map(|(.., canary)| canary);
+    assert_eq!([says(taken), says(left)], [Ok(true), Ok(false)]);
+}
+
 /// A pair one side of which had ended leaves the file at the deadline's end
 /// of its other side, and is remembered. A decode issued with its prefill
 /// and ended by its own deadline behind that prefill's end is filed again
@@ -661,7 +687,7 @@ fn a_side_of_a_lease_on_file_that_bears_no_mark_is_not_taken_up() {
     assert_eq!(store.remembered(), (1, 1));
 
     let (record, decode) = pair(0, p, &[d], second);
-    let minted = store.issue_decided_pair(record, decode, |_| ());
+    let minted = store.issue_decided_pair(record, decode, false, |_| ());
     let minted = minted.expect("minted under the store's term");
     assert_eq!(minted.id, id, "the mint names the id filed first");
     let abandoned = ReleaseReason::Abandoned;

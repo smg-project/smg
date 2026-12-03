@@ -1478,7 +1478,10 @@ pub(crate) fn issue_pair(
         }
         stages.on_decision_issued(lease, decision);
     };
-    let lease = store.issue_decided_pair(record, side, told)?;
+    // The file keeps the decision's word of the binding's canary beside
+    // the decode side: a decode call's decision follows it.
+    let canary = chosen.decode_placing.under_canary();
+    let lease = store.issue_decided_pair(record, side, canary, told)?;
     Ok(Some((lease, (!later).then(|| side.lease(&lease)))))
 }
 
@@ -1497,9 +1500,15 @@ pub(crate) fn issue_pair(
 /// Then comes the instant the lease was issued at. A claim the call makes
 /// for its key is dated by it, as each word of the side it issues is.
 ///
-/// Last in `held` comes the word that first decision filed of the decode
-/// side: whether its sessions rule keeps the side from the profile. The
-/// call's decision keeps that word where it names the same decode.
+/// Then comes the word that first decision filed of the decode side:
+/// whether its sessions rule keeps the side from the profile. The call's
+/// decision keeps that word where it names the same decode.
+///
+/// Last in `held` comes whether the binding's canary decided the pair, as
+/// that first decision said it. The call's decode follows it and asks the
+/// canary nothing, whatever the call's own frame states: a pair its canary
+/// took runs the canary's decode profile, as the document in force names
+/// it, and a pair the canary left runs the binding's own.
 ///
 /// The decode side's list alone is the asking gateway's to take, by its
 /// reach, wires and standing vetoes: the held prefill was sent already, and
@@ -1540,7 +1549,7 @@ pub(crate) fn decide_decode(
     world: &StoreSnapshot,
     objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
-    (prefill, first, claimed, issued_micros, untold): HeldPair,
+    (prefill, first, claimed, issued_micros, untold, canary): HeldPair,
     buffers: &mut FrameBuffers,
     loads: &Arc<LoadSnapshot>,
     own: &Part,
@@ -1572,12 +1581,14 @@ pub(crate) fn decide_decode(
     let read = lists.of(frame);
     // The target the pair holds: its prefill, and the decode its first
     // decision chose for it, under that decision's word of the side. A
-    // decode decided again keeps the word where it names that decode.
+    // decode decided again keeps the word where it names that decode,
+    // and follows the decision's word of the canary.
     let decode_placing = if untold {
         DecodePlacing::RULE_UNTOLD
     } else {
         DecodePlacing::STAGES
     };
+    let decode_placing = decode_placing.decided_under(canary);
     let held = Target {
         id: prefill,
         pair: first.map(|(decode_id, decode_dp_rank)| Pair {

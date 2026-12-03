@@ -87,6 +87,11 @@ pub(super) struct Kept {
     /// Whether the lease counted for its key on file, as its filing said:
     /// filed again, it counts the same.
     pub(super) keyed: bool,
+    /// Whether the binding's canary decided the pair, as the door of the
+    /// pair's decision filed it beside the decode side. `sides` holds no
+    /// such word, so it is kept here: filed again, the pair's decode call
+    /// follows the same decision. No single's lease says it.
+    pub(super) canary: bool,
     /// When the deadline's pass ended it: its age counts from here.
     ended: Instant,
 }
@@ -116,11 +121,19 @@ const AGED_AN_END: usize = 2;
 
 impl Remembered {
     /// Keeps the lease the deadline's pass ended at `ended`, under `key`,
-    /// as the pass found it. Aged places leave first, [`AGED_AN_END`] of
-    /// them at most, then the oldest place where the file holds
-    /// [`REMEMBERED`]. `true` where the first place is new: its file's
-    /// pass is asked for it.
-    pub(super) fn keep(&mut self, key: Key, sides: Sides, keyed: bool, ended: Instant) -> bool {
+    /// as the pass found it: with `keyed`, and with `canary`, a pair's
+    /// word of its first decision ([`Kept::canary`]). Aged places leave
+    /// first, [`AGED_AN_END`] of them at most, then the oldest place where
+    /// the file holds [`REMEMBERED`]. `true` where the first place is new:
+    /// its file's pass is asked for it.
+    pub(super) fn keep(
+        &mut self,
+        key: Key,
+        sides: Sides,
+        keyed: bool,
+        canary: bool,
+        ended: Instant,
+    ) -> bool {
         self.let_aged_go(ended, AGED_AN_END);
         let places = self.0.as_deref().map_or(0, |tables| tables.order.len());
         if places >= REMEMBERED {
@@ -132,6 +145,7 @@ impl Remembered {
         let kept = Kept {
             sides,
             keyed,
+            canary,
             ended,
         };
         tables.leases.insert(key, Box::new(kept));
@@ -155,12 +169,14 @@ impl Remembered {
     /// bound of the places lets it go for no later end, and the dispatch
     /// its restore hands in the same step finds it ([`Self::take`]). Its
     /// age counts from `held` all the same. One the file remembers under
-    /// the key leaves its place behind, empty.
+    /// the key leaves its place behind, empty. A page lists single leases
+    /// alone, so a held lease says no canary.
     #[cfg(feature = "controller")]
     pub(super) fn hold(&mut self, key: Key, sides: Sides, keyed: bool, held: Instant) {
         let kept = Kept {
             sides,
             keyed,
+            canary: false,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
