@@ -307,7 +307,9 @@ pub enum CallEnd {
     /// object), or the stream's stop where the table's stop row stands for the closing marker
     /// the stop decoder hides. Or the output ended where a call with no delimiter of its own
     /// was whole: the forced arguments, which are the whole output, when their value is a
-    /// literal the bytes end on, or a number the model's own stop found.
+    /// literal the bytes end on, or a number the model's own stop found. Or the model's own
+    /// stop found an XML call whole but for its closing tag: a parameter written, and every
+    /// element the model opened closed.
     #[default]
     Closed,
     /// The model's own end of output found the call open, in a state the table has no stop row

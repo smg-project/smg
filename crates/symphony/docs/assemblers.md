@@ -542,6 +542,17 @@ What the syntax says, and what the assembler does with it:
   (`tagged::end_cut_call`); what an invoke that named no call held is refused as
   `UnterminatedRegion` too, so that the reader's release of a refused output that made no call
   takes the whole slice.
+- **The stop ends a call the model wrote whole.** The model's own stop (`EngineFinish::Stop`)
+  where a parameter was written, every element the model opened is closed, no tag is begun and
+  nothing was refused that costs the call (a stray closing tag costs nothing) is the call's
+  end: the call ends `CallEnd::Closed`, as at its closing tag, which carries nothing of the
+  arguments (`Assembler::whole_but_its_close`). The object closes as at any ending and the one
+  `Malformed { OpenAtTheStop }` event of no bytes still says the closing tag was missing. A stop
+  inside an element (a string, a held value, a container), or right after the invoke tag before
+  any parameter, still finds the call open, `Stop`, and a cut is a cut. A stop sequence of the
+  request's is no stop here: a driver hands it over as another finish, which ends the call as
+  a cut does (the stop row in `format`). The decision falls at the stop, so nothing streamed
+  before it changes.
 - **Every byte of the invoke lands in exactly one event**, with the tagged assemblers'
   accounting: the name's bytes in `ToolCallStart`, each tag's and value's bytes in the
   fragments they produce, text where the syntax has tags refused run by run

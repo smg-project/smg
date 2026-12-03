@@ -343,17 +343,34 @@ impl Assembler {
         // An element the stop found open before its first child or its text's close, or a tag it
         // found open between elements, is refused by the close below, and a call the syntax
         // refused bytes in gets no close: nothing to announce.
-        let whole = !self.refused
+        let whole = self.closes_whole();
+        if !string_closed && self.started() && !as_marker && whole {
+            super::open_at_the_stop(out);
+        }
+        self.close("", out);
+    }
+
+    /// Whether the call's end closes it whole: nothing refused that costs the call (`refused`; a
+    /// stray closing tag, which carries no member, costs nothing), no nesting past [`DEEPEST`],
+    /// no tag begun, and no element open but containers, which the end closes with brackets of
+    /// its own.
+    fn closes_whole(&self) -> bool {
+        !self.refused
             && !self.too_deep
             && self.tag.is_none()
             && self
                 .open
                 .iter()
-                .all(|element| matches!(element.shape, Shape::Object | Shape::List));
-        if !string_closed && self.started() && !as_marker && whole {
-            super::open_at_the_stop(out);
-        }
-        self.close("", out);
+                .all(|element| matches!(element.shape, Shape::Object | Shape::List))
+    }
+
+    /// Whether the call is whole but for the invoke's closing tag: a parameter written, every
+    /// element the model opened closed by its own tag, and the call's end would close it whole
+    /// ([`Self::closes_whole`]). The closing tag carries nothing of the arguments, so a call the
+    /// model's stop finds so is one it ended (`CallAssembler::ends_with_the_output`). An invoke
+    /// with no parameter yet is not: the model may have stopped before the first.
+    fn whole_but_its_close(&self) -> bool {
+        self.written > 0 && self.open.is_empty() && self.closes_whole()
     }
 
     /// A streamed string still open when the call ends, at its closing marker or at the stream's
@@ -985,6 +1002,17 @@ impl crate::engine::CallAssembler for Assembler {
             (*self).close("", out);
             false
         }
+    }
+
+    /// The model's own stop is the call's end where the call is whole but for the invoke's
+    /// closing tag (`Assembler::whole_but_its_close`): the model wrote every element it opened
+    /// to its close and then ended its output, so the call is complete as it stands. A stop
+    /// inside an element, after a tag begun or after bytes refused that cost the call still finds
+    /// the call open, and a cut never ends one. A stop sequence of the request's is no such stop:
+    /// a driver hands it over as another finish, which ends the call as a cut does (the stop row
+    /// in `format`).
+    fn ends_with_the_output(&self, cut: bool) -> bool {
+        !cut && self.whole_but_its_close()
     }
 
     fn finish(self: Box<Self>, out: &mut Events) {
