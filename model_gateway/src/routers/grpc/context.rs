@@ -397,10 +397,10 @@ pub(crate) struct RoutingSnapshot {
     pub routing_text: Option<String>,
     /// The body's `rid`, kept at first selection where a retry reads it: the
     /// sticky key derives from it again. It stands in the derived key's
-    /// place, so the dispatch context keeps its size class. The pair stage
-    /// of a gateway under a controller keeps it too where no key derives
-    /// from it, for the frame of a decode asked again behind its prefill:
-    /// a pair's retry drops that one, and neither of its calls states it.
+    /// place, so the dispatch context keeps its size class. A pair's stage
+    /// of a gateway that runs an engine keeps it too where no key derives
+    /// from it, for the call of a decode asked again behind its prefill: a
+    /// pair's retry drops that one, and neither of its calls states it.
     pub rid: Option<String>,
     /// The request's cache namespace, derived once at first selection.
     pub cache_namespace: Option<CacheNamespace>,
