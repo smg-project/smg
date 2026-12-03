@@ -4884,7 +4884,8 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
     let mut sums = plain_f32(out_w * BAND * 4);
     let (sums, _) = sums.as_chunks_mut::<4>();
     let (sums, _) = sums.as_chunks_mut::<BAND>();
-    // Each row of a strip is pushed by its first tap: no fill ahead of it.
+    // The first strip pushes each row by its first tap, so no fill runs
+    // ahead of the rows; a later strip overwrites them in place.
     let mut out = Vec::with_capacity(strip * out_w * 3);
     // The output rows done, and how many of them the strip holds.
     let (mut written, mut in_strip) = (0, 0);
@@ -4943,17 +4944,26 @@ fn torch_aa_passes<F: FnMut(&[f32])>(
                     .chunks_exact(row)
                     .chain(rows[..wrapped * row].chunks_exact(row)),
             );
-            if in_strip == 0 {
-                out.clear();
-            }
-            let base = out.len();
-            match taps.next() {
-                Some((&weight, src)) => {
-                    out.extend(src.iter().map(|&v| weight * v));
+            let base = in_strip * row;
+            let first = taps.next();
+            if out.len() == base {
+                match first {
+                    Some((&weight, src)) => out.extend(src.iter().map(|&v| weight * v)),
+                    None => out.resize(base + row, 0.0),
                 }
-                None => out.resize(base + row, 0.0),
+            } else {
+                let dst = &mut out[base..][..row];
+                match first {
+                    Some((&weight, src)) => {
+                        for (d, &v) in dst.iter_mut().zip(src) {
+                            *d = weight * v;
+                        }
+                    }
+                    // A strip holds the rows of the strip before.
+                    None => dst.fill(0.0),
+                }
             }
-            let dst = &mut out[base..];
+            let dst = &mut out[base..][..row];
             for (&weight, src) in taps.by_ref().take(torch_aa_plain_until(count)) {
                 for (d, &v) in dst.iter_mut().zip(src) {
                     *d += weight * v;
