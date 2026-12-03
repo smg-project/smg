@@ -418,6 +418,7 @@ is always there.
 | `metrics` | `metrics` | The label mechanism shared with a host's writers. With `runtime`: the worker's metric writers and their series store. |
 | `common_proto` | `proto` | The Rust types of `proto/common.proto`. |
 | `connection` | `runtime` | The engine handle a host implements, the HTTP client factory and the cache of worker-directed clients. |
+| `inference_pool` | | The key of the Gateway API `InferencePool` a worker belongs to (`{namespace}/{name}`) and the `smg.ai/inference-pool` label that carries it. With `runtime`: the reads of a worker's pool and the narrowing of a registry read to one pool. |
 | `jobs` | `runtime` | The worker jobs port, the jobs it submits, and the queue that dispatches and tracks a host's jobs. |
 | `load` | `runtime` | A worker's requests in flight, the load monitor, the snapshots it publishes, the fleet's capacity and the merge of scraped metrics. |
 | `pd` | | The prepared-input capability a worker reports and its pair rule. With `runtime`: what a prefill or decode worker says of its side of a pair, and the rules over workers that carry the capability. |
