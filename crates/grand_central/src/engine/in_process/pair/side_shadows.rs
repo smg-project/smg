@@ -11,7 +11,7 @@
 //! that module as they stand: [`Beside`] and its method `of`,
 //! [`decide_records`], [`decide_decode_records`] and [`first_decode`].
 
-use super::{decide_decode_records, decide_records, first_decode, Beside, Held};
+use super::{decide_decode_records, decide_records, first_decode, under_canary, Beside, Held};
 use crate::engine::{
     decision::{Decision, PairSide, Pick, ShadowKind},
     explain::shadow::{budget_left, ShadowSide, Shadowed, SHADOW_FLOOR},
@@ -141,7 +141,7 @@ fn side_shadows(
     // A pair its binding's canary decided asks no side's shadow, as a
     // single request does: a shadow's kinds answer against the binding's
     // own profiles. The canary is asked as the decision asked it.
-    if engine.pair_canary_takes(at, facts, Some(&facts.seed)) {
+    if engine.pair_canary_takes(at, facts) {
         return [None; 2];
     }
     let [prefills, decodes] = sides;
@@ -317,7 +317,7 @@ fn later_shadow(
     (cx, side): (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    ((held, first_seed), live): (Held<'_>, &Decision),
+    (held, live): (Held<'_>, &Decision),
     scratch: &mut Scratch,
 ) -> Option<Shadowed> {
     let engine = own.document.spec.engine();
@@ -327,9 +327,12 @@ fn later_shadow(
         return None;
     };
     // A decode its binding's canary decided is due no shadow, as its pair's
-    // first decision was due none ([`side_shadows`]).
-    if !engine.shadows_side(at, PairSide::Decode) || engine.pair_canary_takes(at, facts, first_seed)
-    {
+    // first decision was due none ([`side_shadows`]). The live call's rule
+    // is read again, and the canary is asked nothing: the pair it holds
+    // says whether it is its canary's, and the spec in force whether the
+    // binding names one now ([`Engine::decode_again`]).
+    let canarys = under_canary(held) && engine.pair_names_a_canary(at);
+    if !engine.shadows_side(at, PairSide::Decode) || canarys {
         return None;
     }
     let said = |kind, first| {

@@ -1326,9 +1326,10 @@ const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
 /// binding's own are handed ([`Engine::decides_a_share`],
 /// [`Engine::decides_a_pairs_share`]).
 ///
-/// A pair's canary decides both of the pair's decisions, so a decode
-/// decided again follows its first decision. A host says that it hands
-/// that decode the first decision
+/// A pair's canary is asked once, at the pair's first decision, and
+/// decides both of the pair's decisions. So a decode decided again follows
+/// its first decision: what the pair says, where its caller holds the
+/// pair. A host says that it hands that decode the first decision
 /// ([`StageRegistry::following_first_decisions`]). Under any other, the
 /// stock table's among them, a pair's canary is not in the build.
 ///

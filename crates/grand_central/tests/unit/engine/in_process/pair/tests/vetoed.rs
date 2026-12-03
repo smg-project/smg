@@ -468,9 +468,10 @@ fn showing_under_a_canary(side: &str) -> (Host, Seen, Arc<AtomicU64>) {
 /// scope once over its side's list, with the side's veto in the rows, and
 /// no target names a masked worker. A pair the canary leaves opens no
 /// scope: the binding's own profiles decide it beside the mask. The decode
-/// asked again follows the header of its own request. It opens the scope
-/// of the canary's decode profile, and none of its prefill profile: that
-/// side ran. `bits` are the vetoes of `side` as its rows carry them.
+/// asked again follows its pair, by the first decision's own target. For
+/// a pair the canary took it opens the scope of the canary's decode
+/// profile, and none of its prefill profile: that side ran. `bits` are
+/// the vetoes of `side` as its rows carry them.
 fn handed_its_mask_under_a_canary(side: &str, bits: &[(u32, bool)]) {
     let carried = [Header {
         name: 0,
@@ -502,19 +503,24 @@ fn handed_its_mask_under_a_canary(side: &str, bits: &[(u32, bool)]) {
         assert_eq!(said(), (0, vec![]), "seed {seed}: its own");
     }
     assert_eq!(named_by, ([false, true], [false, true, false]));
-    // The decode asked again behind the second prefill, for a pair the
-    // canary takes and for one it leaves.
-    let held = prefill_alone(worker_id(host.prefills[1].as_ref()));
+    // The decode asked again behind the second prefill holds its pair's
+    // first target: of a pair the canary took, and of one it left.
     let taken = RequestFacts {
         seed: 1,
         headers: &carried,
         ..facts()
     };
+    let first = host.decide_stated(&OPEN, (taken, None), free, [None; 2], vetoes);
+    assert_eq!(host.picked(&first), (1, 1));
+    assert_eq!(said(), (1, bits.to_vec()));
+    let held = first_target(&first);
     let again = host.decide_stated(&OPEN, (taken, Some(&held)), free, [None; 2], vetoes);
     assert_eq!(host.picked(&again), (1, 1));
     let decode = side == "decode";
     let shown = if decode { bits.to_vec() } else { vec![] };
     assert_eq!(said(), (u64::from(decode), shown));
+    let first = host.decide_vetoed(&OPEN, (1, None), free, [None; 2], vetoes);
+    let held = first_target(&first);
     let again = host.decide_vetoed(&OPEN, (1, Some(&held)), free, [None; 2], vetoes);
     assert_eq!(host.picked(&again), (1, 1), "its own");
     assert_eq!(said(), (0, vec![]), "its own");

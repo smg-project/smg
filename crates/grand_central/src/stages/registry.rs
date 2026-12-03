@@ -866,20 +866,22 @@ impl StageRegistry {
     /// The catalog of a host that hands a pair's decode decided again the
     /// pair's first decision. The host owes one thing for the word: that
     /// decode is asked with what its first decision held. A host that
-    /// places through `InProcess::place` keeps the word there: the call's
-    /// guard holds that decision. So does each placing call, and their sum
-    /// says the word (`StageRegistry::asking_by_placing_calls`): a named
+    /// places through `InProcess::place` keeps the word there: the pair's
+    /// target says whether its canary took the pair, and the call's guard
+    /// holds that target. So does each placing call, and their sum says
+    /// the word (`StageRegistry::asking_by_placing_calls`): a named
     /// request is decided under a document that holds no canary, both
     /// times, and a controller's answer is decided no decode again by this
-    /// engine. A host that decides over its own lists
+    /// engine. So does a host that hands the pair's first target to
+    /// `PairLists::decide`. A host that decides over raw ids
     /// hands the first decision's seed to `Engine::decide_decode_held`.
-    /// Two entries are handed no first decision, `PairLists::decide` and
-    /// `Engine::decide_decode`: a host that decides a later decode by
-    /// either does not say the word.
+    /// `Engine::decide_decode` alone is handed no first decision: a host
+    /// that decides a later decode by it does not say the word.
     ///
     /// The validator takes a `canary` on a `pd-pair` binding over this
-    /// catalog: a pair's canary decides both of the pair's decisions, so a
-    /// decode decided again follows its first decision. Over any other it
+    /// catalog: a pair's canary is asked once, at the pair's first
+    /// decision, and decides both of the pair's decisions, so a decode
+    /// decided again follows its first decision. Over any other it
     /// refuses the canary as not in this build, by its path, so no host
     /// takes a word it does not keep. The standalone controller takes the
     /// word off the catalog it is handed: it decides a decode again off a

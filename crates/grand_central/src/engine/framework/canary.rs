@@ -156,14 +156,16 @@ impl Canary {
         }
     }
 
-    /// Whether the canary decides a pair's decode decided again, as it
-    /// decided the pair's first decision ([`Self::takes`]). A key, a
-    /// tenant and a header are this call's request's, the same at both. A
-    /// request with no key fell to a share by its first decision's seed:
-    /// `first_seed`, which opens the canary's stream here and no other
-    /// draw of this call. A caller that holds no first decision hands
-    /// none, and the binding's own profile decides such a request: a
-    /// second draw would put a pair on both sides.
+    /// Whether the canary decides a decode decided again at one of the
+    /// engine's own two entries, which hold no pair: the canary is asked
+    /// again, of this call's request ([`Self::takes`]). A key, a tenant
+    /// and a header are what this call states. A request with no key fell
+    /// to a share by its first decision's seed: `first_seed`, which opens
+    /// the canary's stream here and no other draw of this call. A caller
+    /// that holds no first decision hands none, and the binding's own
+    /// profile decides such a request: a second draw would put a pair on
+    /// both sides. A road that holds the pair asks nothing here and
+    /// follows what the pair says ([`super::pair::FollowsBy`]).
     #[inline]
     pub(super) fn takes_again(&self, facts: &RequestFacts<'_>, first_seed: Option<u64>) -> bool {
         let unkeyed_share = matches!(self.by, CanaryBy::Share(_)) && facts.session_key.hash == 0;
@@ -307,8 +309,10 @@ impl Engine {
     /// at `at`: the prefill side's and the decode side's, each `None`
     /// where the canary leaves that side to the binding's own profile. It
     /// decides the pairs of the binding that `share` names
-    /// ([`Canary::takes`]): both sides at a pair's first decision
-    /// ([`Self::decide_pair`]), and the decode side decided again
+    /// ([`Canary::takes`]), asked once, at a pair's first decision
+    /// ([`Self::decide_pair`]): both sides there, and the decode side
+    /// decided again for a caller that holds the pair. The engine's own
+    /// two decode entries hold none and ask again
     /// ([`Self::decide_decode_held`]). The validator calls it, as it calls
     /// [`Self::decides_a_share`] for a binding of one profile.
     ///
@@ -437,20 +441,25 @@ impl Engine {
 
     /// Whether the canary of the pair's binding at `at`, in the spec's
     /// order, decides the pair of `facts`: as [`Self::decide_pair`] asks it
-    /// under the request's own seed, and as a decode decided again follows
-    /// it under its first decision's ([`Canary::takes_again`]). A host asks
-    /// it for the pair's shadows: a pair the canary decides asks none, as a
-    /// single request its canary decides asks none.
+    /// at the pair's first decision. A host asks it for that decision's
+    /// shadows: a pair the canary decides asks none, as a single request
+    /// its canary decides asks none.
     #[cfg(feature = "in-process")]
-    pub(crate) fn pair_canary_takes(
-        &self,
-        at: u32,
-        facts: &RequestFacts<'_>,
-        seed: Option<&u64>,
-    ) -> bool {
+    pub(crate) fn pair_canary_takes(&self, at: u32, facts: &RequestFacts<'_>) -> bool {
         let entry = self.bindings.get(at as usize);
         let canary = entry.and_then(|entry| entry.canary.as_ref());
-        canary.is_some_and(|canary| canary.takes_again(facts, seed.copied()))
+        canary.is_some_and(|canary| canary.takes(facts))
+    }
+
+    /// Whether the pair's binding at `at`, in the spec's order, names a
+    /// canary. A host asks it for the shadow of a decode decided again,
+    /// beside what the held pair says: that decode is its canary's where
+    /// the pair is and the spec in force names one
+    /// ([`Self::decode_again`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn pair_names_a_canary(&self, at: u32) -> bool {
+        let entry = self.bindings.get(at as usize);
+        entry.is_some_and(|entry| entry.canary.is_some())
     }
 
     /// The canary of the binding at `at`, in the spec's order, where it is

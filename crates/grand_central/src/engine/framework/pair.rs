@@ -87,6 +87,28 @@ fn states_more_than_its_lists(facts: &RequestFacts<'_>, cx: &Constraints<'_>) ->
     !facts.session_key.is_none() || carries_a_column(facts) || counts_no_place(cx)
 }
 
+/// What a decode decided again follows its pair's first decision by, under
+/// a binding that names a canary ([`Engine::decode_again`]). A pair is its
+/// canary's whole or the binding's own whole: the canary is asked once, at
+/// the pair's first decision, and a caller that holds the pair hands what
+/// the pair says. A caller that holds none asks the canary again, by what
+/// it does hold.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FollowsBy {
+    /// The pair the caller holds, which says whether its canary decided it
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)):
+    /// the engine over worker lists, which holds the first decision's
+    /// target.
+    #[cfg(feature = "in-process")]
+    Pair(bool),
+    /// The seed of the pair's first decision, which opens the canary's
+    /// stream again ([`Engine::decide_decode_held`]).
+    Seed(u64),
+    /// This call's own request: its key, its tenant, a header
+    /// ([`Engine::decide_decode`]).
+    Request,
+}
+
 impl Engine {
     /// The `pd-pair` plan, and the pair half of `epd`: the prefill profile
     /// over `prefills`, then the decode profile over the decodes of the
@@ -1813,12 +1835,16 @@ impl Engine {
     /// itself tells the side it issues under a lease that states that
     /// instant, or none ([`Lease::issued_micros`]).
     ///
-    /// Under a binding that names a canary the decode follows its pair's
-    /// first decision by what this call's request states: its key, its
-    /// tenant, a header. This entry is handed no first decision, so a
-    /// request with no key under a canary by a share is decided by the
-    /// binding's own decode profile here. A caller that holds the first
-    /// decision asks [`Self::decide_decode_held`].
+    /// Under a binding that names a canary this entry holds no pair, and
+    /// asks the canary again, of this call's request: its key, its tenant,
+    /// a header. A call that states another of them than the pair's first
+    /// decision did may so be decided by the other profile. The entry is
+    /// handed no first decision, so a request with no key under a canary
+    /// by a share is decided by the binding's own decode profile here. A
+    /// caller that holds the first decision's seed asks
+    /// [`Self::decide_decode_held`]. A road that holds the pair itself
+    /// asks nothing and follows what the pair says: a placement's later
+    /// decode, and `PairLists::decide` with the pair's first target.
     #[expect(
         clippy::too_many_arguments,
         reason = "the request and the pair's pools, beside the pair the call is held by"
@@ -1833,17 +1859,18 @@ impl Engine {
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        let held = (prefill, first_decode, None);
+        let held = (prefill, first_decode, FollowsBy::Request);
         self.decode_again(facts, pool, pools, held, decode_cx, scratch)
     }
 
-    /// [`Self::decide_decode`] for a caller that holds its pair's first
-    /// decision: `first_seed` is the seed of that decision
-    /// ([`Trace::seed`]). Under a binding that names a canary by a share, a
-    /// request with no key fell to its side by that seed, and the decode
-    /// follows it: the seed opens the canary's stream here and no other
-    /// draw of this call, which stay this request's own. Under a binding
-    /// that names no canary the seed is read nowhere, and the call is
+    /// [`Self::decide_decode`] for a caller that holds the seed of its
+    /// pair's first decision ([`Trace::seed`]): `first_seed`. Under a
+    /// binding that names a canary by a share, a request with no key fell
+    /// to its side by that seed, and the decode follows it: the seed opens
+    /// the canary's stream here and no other draw of this call, which stay
+    /// this request's own. A key, a tenant and a header are asked of this
+    /// call's request, as that entry asks them. Under a binding that names
+    /// no canary the seed is read nowhere, and the call is
     /// [`Self::decide_decode`].
     #[expect(
         clippy::too_many_arguments,
@@ -1860,21 +1887,21 @@ impl Engine {
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        let held = (prefill, first_decode, Some(&first_seed));
+        let held = (prefill, first_decode, FollowsBy::Seed(first_seed));
         self.decode_again(facts, pool, pools, held, decode_cx, scratch)
     }
 
     /// The decode decided again, for its two entries and for the engine
     /// over worker lists. `held` is what the caller holds of the pair: its
-    /// prefill, the decode its first decision named, and that decision's
-    /// seed.
+    /// prefill, the decode its first decision named, and what the call
+    /// follows that decision by ([`FollowsBy`]).
     #[inline]
     pub(crate) fn decode_again(
         &self,
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         pools: PairPools<'_>,
-        (prefill, first_decode, first_seed): (WorkerId, Option<(WorkerId, u16)>, Option<&u64>),
+        (prefill, first_decode, follows): (WorkerId, Option<(WorkerId, u16)>, FollowsBy),
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
@@ -1902,10 +1929,20 @@ impl Engine {
         };
         let binding = &entry.binding;
         // The decode side's profile is the binding's own, or its canary's
-        // for a pair the canary took at its first decision. This call's
-        // pairs state the answer of its own test.
+        // for a pair the canary took at its first decision. A caller that
+        // holds the pair hands what the pair says, and the canary is asked
+        // nothing here: the pair is its canary's whole, whatever this
+        // call's request states. The spec in force names the profile: a
+        // pair the canary took under a spec that names none now is decided
+        // by the binding's own. The engine's two entries hold no pair, and
+        // ask the canary again. This call's pairs state what decided it.
         let canary = entry.canary.as_ref();
-        let canary = canary.filter(|canary| canary.takes_again(facts, first_seed.copied()));
+        let canary = match follows {
+            #[cfg(feature = "in-process")]
+            FollowsBy::Pair(under) => canary.filter(|_| under),
+            FollowsBy::Seed(seed) => canary.filter(|canary| canary.takes_again(facts, Some(seed))),
+            FollowsBy::Request => canary.filter(|canary| canary.takes_again(facts, None)),
+        };
         let index = canary.map_or_else(|| live_sides(binding), |canary| canary.sides())[1];
         let Some(profile) = self.profiles.get(usize::from(index)) else {
             return shed(ShedReason::PolicyDeclined, BINDING, bare);

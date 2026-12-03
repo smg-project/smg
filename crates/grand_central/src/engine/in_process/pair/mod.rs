@@ -152,7 +152,9 @@ use crate::{
         },
         decision_engine::{DecideOutcome, HeldDecision, HeldDecode, Leased, Request},
         demands::{Demands, UnmetDemand},
-        framework::{pair_classes::PartnerClasses, Engine, Issuing, PairPools, Scratch, ShedOver},
+        framework::{
+            pair_classes::PartnerClasses, Engine, FollowsBy, Issuing, PairPools, Scratch, ShedOver,
+        },
         in_process::lists::LentList,
         lease_events,
         prompt_hashes::PromptHashes,
@@ -698,6 +700,22 @@ impl<'a> PairLists<'a> {
     /// entry over the prefill's partners, handed the decode the target
     /// names, which a profile that keeps its pick answers again.
     ///
+    /// Under a binding that names a canary the pair's first decision asks
+    /// the canary once, of that call's request, and writes the answer on
+    /// the pair's target
+    /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+    /// The decode decided again follows what `held` says, whatever this
+    /// call's request states: another key, tenant or header moves no pair.
+    /// So `held` is the first decision's own target. One made again from
+    /// ids (`Target::paired`, `Pair::of`) says no canary's bit and reads
+    /// as a pair its canary left: a host that keeps ids alone asks by
+    /// `Engine::decide_decode_held`.
+    /// The document in force names the profile. A pair its canary took is
+    /// decided by the canary's decode profile as that document names it,
+    /// and by the binding's own where it names no canary. Every other pair
+    /// is decided by the binding's own, also under a new document whose
+    /// canary would take the request.
+    ///
     /// `engine` decides it: under its document, on its clock, and over its
     /// own value of each list, which it asks of the list's cell.
     ///
@@ -763,7 +781,8 @@ impl<'a> PairLists<'a> {
         let counted = SessionCountedUnder::default;
         // No maker names an entry in a tree here: no tree is asked for.
         // The caller is handed the decision and may read its trace. The
-        // entry is handed a target and no first decision.
+        // entry is handed the target its pair holds, which says whether
+        // the pair is its canary's, and no first decision.
         self.decide_sides::<false>(
             engine,
             sides,
@@ -819,10 +838,11 @@ impl<'a> PairLists<'a> {
     ///
     /// The decode decided again is handed `held`, the target its pair
     /// holds, and `decided`, the pair's first decision where its caller
-    /// holds one, a guard's call. A binding's canary reads the seed of
-    /// that decision ([`Held`]). The count of the request's key reads its
-    /// decode session: a call that reads another key than that decision
-    /// read takes the request off no count of the key.
+    /// holds one, a guard's call. The target says whether the pair is its
+    /// canary's ([`Held`]), and a binding's canary is asked nothing again.
+    /// The count of the request's key reads the decode session of
+    /// `decided`: a call that reads another key than that decision read
+    /// takes the request off no count of the key.
     ///
     /// [`RequestMaker::sends_to`]: crate::engine::RequestMaker::sends_to
     /// [`RequestMaker::session_counted_under`]: crate::engine::RequestMaker::session_counted_under
@@ -1236,13 +1256,11 @@ impl<'a> PairLists<'a> {
                     }
                     (Some(held), None) => {
                         let (side, pool) = ((cx, decode_side), &decode_facts);
-                        let held = (held, decided.map(first_seed));
                         decide_decode_records(engine, facts, side, pool, pools, held, scratch)
                     }
                     // The decode's shadow alone: the prefill ran already.
                     (Some(held), Some(said)) => {
                         let (side, pool) = ((cx, decode_side), &decode_facts);
-                        let held = (held, decided.map(first_seed));
                         decide_decode_shadowed(
                             loaded, facts, side, pool, pools, held, scratch, said,
                         )
@@ -1829,10 +1847,13 @@ fn decide_decode_records(
     (cx, side): (&Constraints<'_>, Beside<'_>),
     pool: &PoolFacts<'_>,
     pools: PairPools<'_>,
-    (held, first_seed): Held<'_>,
+    held: Held<'_>,
     scratch: &mut Scratch,
 ) -> Decision {
     let prefill = held.id;
+    // The decode follows its pair: what the pair's first decision wrote on
+    // the target it holds, and no test of this call's request.
+    let follows = FollowsBy::Pair(under_canary(held));
     let facts = RequestFacts {
         phase: Phase::Decode,
         ..*facts
@@ -1842,7 +1863,7 @@ fn decide_decode_records(
             generation: pool.generation,
             ..PoolFacts::default()
         };
-        let (no_lists, held) = (PairPools::default(), (prefill, None, first_seed));
+        let (no_lists, held) = (PairPools::default(), (prefill, None, follows));
         return engine.decode_again(&facts, &none, no_lists, held, cx, scratch);
     }
     let listed = || pools.prefills.iter().any(|row| row.id == prefill);
@@ -1853,7 +1874,7 @@ fn decide_decode_records(
     if let Some(unmet) = side.unmet.filter(|_| listed()) {
         return unmet.answer(PairSide::Decode, facts.seed, pool.generation);
     }
-    let held = (prefill, first_decode(held), first_seed);
+    let held = (prefill, first_decode(held), follows);
     if side.states_nothing() {
         return engine.decode_again(&facts, pool, pools, held, cx, scratch);
     }
@@ -1862,19 +1883,22 @@ fn decide_decode_records(
 }
 
 /// What a decode decided again holds of its pair: the target the pair
-/// holds, and the seed of the pair's first decision where its caller holds
-/// that decision, a guard's call. Under a binding that names a canary the
-/// decode follows that decision by it
-/// ([`Engine::decide_decode_held`]). The seed is handed where it lies in
-/// that decision and read under a canary alone: a pair whose binding
-/// names none pays the hand-on of one word.
-pub(super) type Held<'a> = (&'a Target, Option<&'a u64>);
+/// holds. It names the pair's prefill and the decode its first decision
+/// named, and it says whether the canary of the pair's binding decided
+/// the pair ([`under_canary`]). Under a binding that names a canary the
+/// decode follows that word, and asks the canary nothing: a guard's call
+/// and a caller that hands a target alone are decided alike.
+pub(super) type Held<'a> = &'a Target;
 
-/// The seed of `first`, a pair's first decision as its guard holds it,
-/// where it lies in that decision: what the decode decided again hands its
-/// entry beside the target ([`Held`]).
-fn first_seed<'a>(first: &HeldDecision<'a>) -> &'a u64 {
-    &first.decision.trace().seed
+/// Whether the canary of its binding decided the pair `held`, the target
+/// the pair holds: what the pair's first decision wrote on it
+/// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
+/// A decode decided again follows it, whatever its own request states, and
+/// so does that decode's shadow.
+#[inline]
+pub(super) fn under_canary(held: &Target) -> bool {
+    held.pair
+        .is_some_and(|pair| pair.decode_placing.under_canary())
 }
 
 /// The decode the pair's first decision named, of `held`, the target the
@@ -2015,7 +2039,8 @@ pub(super) fn decide<'p>(
     // A host's own maker hashes its request itself, and its caller is
     // handed the decision: its trace may be read.
     let hashed = overlap::no_list;
-    // The entry is handed a target and no first decision.
+    // The entry is handed the target its pair holds, and no first
+    // decision.
     let held = (target, None);
     decide_with(
         own, lists, request, held, loads, now, token_key, hashed, sends_to, counted, None, false,
@@ -2196,12 +2221,12 @@ pub(super) fn decided<'p, 'h>(
     lends: Lends<'_>,
     unread: bool,
 ) -> DecideOutcome {
-    // A guard's decode call holds its pair's decision: the target taken,
-    // and the decision itself, for the seed a canary's share was drawn by
-    // ([`Held`]) and the session its host counts the request under. The
-    // decision reads that session as the holder of the host's guard says
-    // it ([`counted_as`]), and the pick's issue reads the first decision
-    // as it stands.
+    // A guard's decode call holds its pair's decision. The target taken is
+    // handed on: it says whether the pair is its canary's ([`Held`]). The
+    // decision itself is handed on for the session its host counts the
+    // request under. The decision reads that session as the holder of the
+    // host's guard says it ([`counted_as`]), and the pick's issue reads
+    // the first decision as it stands.
     let (held, key) = held.unzip();
     let lent = held.map(|held| counted_as(held, &request.facts, key.flatten()));
     let target = held.map(|held| held.target);
