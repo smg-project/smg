@@ -152,7 +152,8 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   A relay serves a few snapshot streams at once, building each chunk on the blocking pool, so a
   burst of gateways subscribing from zero takes little of the runtime the engine link shares; a
   stream past the cap waits for a served one's last chunk before it is cut. A stream not read for
-  30 s mid-snapshot gives its place to the next and ends `UNAVAILABLE`. Snapshot bytes can also be
+  30 s mid-snapshot gives its place to the next and ends `RESOURCE_EXHAUSTED` (the gateway subscribes
+  from zero again, with no mark against the worker's liveness). Snapshot bytes can also be
   paced across the streams (off by default): live batches wait behind a paced snapshot, so a rate
   too low for the history's horizon ends the stream with `DATA_LOSS` (logged as a warning naming
   the rate).

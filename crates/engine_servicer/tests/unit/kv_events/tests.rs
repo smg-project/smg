@@ -3610,7 +3610,7 @@ async fn a_queued_stream_served_from_the_history_gives_its_permit_back() {
 }
 
 /// A stream nobody reads for its stall time mid-snapshot loses its permit
-/// to the stream waiting for one, and ends with `UNAVAILABLE` when it is
+/// to the stream waiting for one, and ends with `RESOURCE_EXHAUSTED` when it is
 /// read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_not_read_for_its_stall_time_gives_its_permit_to_the_next() {
@@ -3625,7 +3625,40 @@ async fn a_stream_not_read_for_its_stall_time_gives_its_permit_to_the_next() {
     let chunks = read_snapshot(&mut next).await;
     assert!(chunks.len() > 2);
     let status = read_error(&mut stalled).await;
-    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
+    assert_eq!(relay.counts().snapshot_permits_revoked, 1);
+    read_end(&mut stalled).await;
+}
+
+/// A lease marked busy is never taken back, however long the poll runs;
+/// marked idle, it is taken back after the stall, and the next poll learns
+/// so. The watchdog and the poll decide under one lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_lease_is_not_taken_back_and_an_idle_one_is() {
+    const STALL: Duration = Duration::from_millis(50);
+    let relay = relay_with_snapshot(1, 0);
+    let permits = Arc::new(Semaphore::new(1));
+    let permit = Arc::clone(&permits)
+        .try_acquire_owned()
+        .expect("the one permit");
+    let lease = SnapshotLease::start(permit, STALL, &relay.shared, "test");
+    assert!(lease.busy());
+    tokio::time::sleep(STALL * 4).await;
+    assert_eq!(
+        permits.available_permits(),
+        0,
+        "a busy lease keeps its permit"
+    );
+    lease.idle();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while permits.available_permits() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the idle lease was never taken back"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!lease.busy(), "the poll after it learns the permit is gone");
     assert_eq!(relay.counts().snapshot_permits_revoked, 1);
 }
 
