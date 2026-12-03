@@ -220,11 +220,12 @@ impl MediaPlan {
 
     /// The plan's parts for the gateway's own pipeline. Where the model
     /// family sizes a part by a long-side cap (`sized_by_cap`), a part that
-    /// holds a cap and names none takes the cap the request states for its
-    /// modality: an image given by a URL or as base64 text the image cap, a
-    /// video given by a URL the clip cap. A part's own cap wins. Every other
-    /// part holds no cap and passes as it is: text, an image or a video
-    /// given as bytes, image embeddings and audio.
+    /// names neither `max_long_side_pixel` nor `detail` takes the cap the
+    /// request states for its modality: an image given by a URL or as base64
+    /// text takes the image cap, and a video given by a URL takes the clip cap.
+    /// Precedence is `part.max_long_side_pixel > part.detail > request_long_sides > default`.
+    /// Every other part holds no cap and passes as it is: text, an image or a
+    /// video given as bytes, image embeddings and audio.
     pub(crate) fn into_parts(mut self, sized_by_cap: bool) -> Vec<MediaContentPart> {
         let wide = |cap: Option<NonZeroU16>| cap.map(|cap| u32::from(cap.get()));
         let (image, video) = (
@@ -235,17 +236,20 @@ impl MediaPlan {
             for part in &mut self.parts {
                 match part {
                     MediaContentPart::ImageUrl {
+                        detail,
                         max_long_side_pixel,
                         ..
                     }
                     | MediaContentPart::ImageBase64 {
+                        detail,
                         max_long_side_pixel,
                         ..
-                    } => *max_long_side_pixel = max_long_side_pixel.or(image),
+                    } if detail.is_none() => *max_long_side_pixel = max_long_side_pixel.or(image),
                     MediaContentPart::VideoUrl {
+                        detail,
                         max_long_side_pixel,
                         ..
-                    } => *max_long_side_pixel = max_long_side_pixel.or(video),
+                    } if detail.is_none() => *max_long_side_pixel = max_long_side_pixel.or(video),
                     _ => {}
                 }
             }

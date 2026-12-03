@@ -90,6 +90,7 @@ fn media_urls(modality: Modality, count: usize) -> MediaPlan {
     match modality {
         Modality::Video => MediaPlan::new((0..count).map(|i| MediaContentPart::VideoUrl {
             url: format!("https://example.com/{i}.mp4").into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
@@ -810,6 +811,7 @@ async fn a_packed_spec_applies_only_to_a_fleet_that_reads_it() {
         },
         MediaContentPart::VideoUrl {
             url: "https://a/v.mp4".to_string().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,

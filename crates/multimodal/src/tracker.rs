@@ -365,6 +365,8 @@ impl AsyncMultiModalTracker {
         self
     }
 
+    /// Enqueue one normalized content part for concurrent fetching, validating
+    /// any per-part video parameters and applying model-specific detail/cap sizing.
     pub fn push_part(&mut self, part: MediaContentPart) -> MultiModalResult<()> {
         match part {
             MediaContentPart::Text { .. } => {}
@@ -432,19 +434,32 @@ impl AsyncMultiModalTracker {
             }
             MediaContentPart::VideoUrl {
                 url,
+                detail,
                 uuid,
                 fps,
                 max_long_side_pixel,
             } => {
                 let source = media_url_source(url, "data:video/");
-                self.enqueue_video(source, uuid, fps, max_long_side_pixel)?;
+                self.enqueue_video(
+                    source,
+                    detail.unwrap_or_default(),
+                    uuid,
+                    fps,
+                    max_long_side_pixel,
+                )?;
             }
             MediaContentPart::VideoData {
                 data,
                 mime_type: _,
                 uuid,
             } => {
-                self.enqueue_video(MediaSource::InlineBytes(data), uuid, None, None)?;
+                self.enqueue_video(
+                    MediaSource::InlineBytes(data),
+                    ImageDetail::Auto,
+                    uuid,
+                    None,
+                    None,
+                )?;
             }
         }
         Ok(())
@@ -529,6 +544,8 @@ impl AsyncMultiModalTracker {
         bucket.hashed.first_or_keep(source.digest(), next)
     }
 
+    /// Schedule an image fetch, resolving MiniMax per-item `detail` into a
+    /// long-side cap when no explicit `max_long_side_pixel` is set.
     fn enqueue_image(
         &mut self,
         source: MediaSource,
@@ -537,8 +554,9 @@ impl AsyncMultiModalTracker {
         max_long_side_pixel: Option<u32>,
     ) {
         let sglang = self.minimax_sglang_resize;
-        let minimax_cap = (self.minimax_image_resize || sglang)
-            .then_some(max_long_side_pixel.unwrap_or(minimax_resize::IMAGE_DEFAULT_LONG_SIDE));
+        let minimax_cap = (self.minimax_image_resize || sglang).then_some(
+            max_long_side_pixel.unwrap_or_else(|| minimax_resize::image_detail_long_side(detail)),
+        );
         let config = ImageFetchConfig {
             detail,
             max_long_side_pixel: if minimax_cap.is_some() {
@@ -573,21 +591,31 @@ impl AsyncMultiModalTracker {
         );
     }
 
+    /// Schedule a video fetch, resolving MiniMax per-item `detail` (`low` = 504,
+    /// `auto`/`default` = 672, `high` = 1288) when no explicit
+    /// `max_long_side_pixel` is set and enforcing the MiniMax video pixel budget
+    /// on aligned clips.
     fn enqueue_video(
         &mut self,
         source: MediaSource,
+        detail: ImageDetail,
         uuid: Option<String>,
         fps: Option<f64>,
         max_long_side_pixel: Option<u32>,
     ) -> MultiModalResult<()> {
+        let sglang = self.minimax_sglang_resize;
+        let aligned = self.minimax_image_resize;
+        let effective_cap = max_long_side_pixel.or_else(|| {
+            (aligned || sglang)
+                .then(|| minimax_resize::video_detail_long_side_override(detail))
+                .flatten()
+        });
         let mut cfg = video_fetch_config(
             fps,
-            max_long_side_pixel,
+            effective_cap,
             self.default_video_sample_fps,
             self.video_frame_sampling,
         )?;
-        let sglang = self.minimax_sglang_resize;
-        let aligned = self.minimax_image_resize;
         let key = FetchSettings::video(&cfg, sglang);
         if sglang {
             // Native MiniMax applies Pillow once, after source-resolution decode.
@@ -602,18 +630,18 @@ impl AsyncMultiModalTracker {
                 let mut clip = connector.fetch_video_from(&source, cfg).await?;
                 if sglang {
                     let clip = Arc::make_mut(&mut clip);
-                    clip.max_long_side_pixel = max_long_side_pixel;
+                    clip.max_long_side_pixel = effective_cap;
                     // Decode hashed source bytes and sampling without a resize cap.
                     // Domain-separate Pillow pixels and include the deferred cap.
                     let mut hash = blake3::Hasher::new();
                     hash.update(b"minimax-sglang-video-pillow-day0");
                     hash.update(clip.hash.as_bytes());
-                    hash.update(&max_long_side_pixel.unwrap_or(0).to_le_bytes());
+                    hash.update(&effective_cap.unwrap_or(0).to_le_bytes());
                     clip.hash = hash.finalize().to_hex().to_string();
                 } else if aligned {
                     // The processor sizes this family's frames by the aligned
-                    // rule: the identity carries that size, as an image's does.
-                    minimax_resize::clip(Arc::make_mut(&mut clip), max_long_side_pixel);
+                    // rule: check the pixel budget and carry the size in its identity.
+                    minimax_resize::clip(Arc::make_mut(&mut clip), effective_cap)?;
                 }
                 Ok(TrackedMedia::Video(clip))
             },
@@ -1174,6 +1202,7 @@ mod repeat_tests {
                 tracker
                     .push_part(MediaContentPart::VideoUrl {
                         url: format!("data:video/mp4;base64,{}", STANDARD.encode(&bytes)).into(),
+                        detail: None,
                         uuid: None,
                         fps: Some(1.0),
                         max_long_side_pixel: cap,
@@ -1202,6 +1231,82 @@ mod repeat_tests {
                 };
                 assert_eq!((frame.width, frame.height), expected);
             }
+        }
+    }
+
+    /// MiniMax video clips resolve per-item `detail` (`low` = 504, `auto` = default,
+    /// `high` = 1288) on both aligned and SGLang paths, with explicit
+    /// `max_long_side_pixel` taking precedence over `detail`. Runs where ffmpeg
+    /// and ffprobe are installed, skips elsewhere.
+    #[tokio::test]
+    async fn minimax_video_detail_tiers_and_cap_precedence() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        if !video_tools_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=1600x900:rate=2",
+                "-t",
+                "1",
+                "-filter_threads",
+                "1",
+                "-threads",
+                "1",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(path).unwrap();
+        let url: Arc<String> = format!("data:video/mp4;base64,{}", STANDARD.encode(&bytes)).into();
+
+        for (sglang, aligned) in [(true, false), (false, true)] {
+            let mut hashes = Vec::new();
+            for (detail, cap, expected_cap) in [
+                (Some(ImageDetail::Low), None, Some(504)),
+                (Some(ImageDetail::Auto), None, None),
+                (Some(ImageDetail::High), None, Some(1288)),
+                (Some(ImageDetail::Low), Some(1008), Some(1008)),
+            ] {
+                let mut tracker = tracker()
+                    .with_minimax_sglang_resize(sglang)
+                    .with_minimax_image_resize(aligned);
+                tracker
+                    .push_part(MediaContentPart::VideoUrl {
+                        url: Arc::clone(&url),
+                        detail,
+                        uuid: None,
+                        fps: Some(1.0),
+                        max_long_side_pixel: cap,
+                    })
+                    .unwrap();
+                let output = tracker.finalize().await.unwrap();
+                let TrackedMedia::Video(clip) = &output.data[&Modality::Video][0] else {
+                    panic!("video expected");
+                };
+                assert_eq!(
+                    clip.max_long_side_pixel(),
+                    expected_cap,
+                    "sglang={sglang} detail={detail:?} cap={cap:?}"
+                );
+                hashes.push(clip.hash.clone());
+            }
+            let unique: std::collections::HashSet<_> = hashes.iter().collect();
+            assert_eq!(
+                unique.len(),
+                hashes.len(),
+                "sglang={sglang} distinct hashes"
+            );
         }
     }
 

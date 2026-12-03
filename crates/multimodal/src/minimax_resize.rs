@@ -9,7 +9,7 @@ use image::{
 use crate::{
     buffer_pool,
     tracker::{MAX_VIDEO_LONG_SIDE, MIN_VIDEO_LONG_SIDE, VIDEO_LONG_SIDE_FACTOR},
-    types::{ImageFrame, ImageSize, VideoClip},
+    types::{ImageDetail, ImageFrame, ImageSize, VideoClip},
     vision::transforms::{resize_bicubic_torch_aa, round_half_to_even},
     MediaConnectorError,
 };
@@ -21,6 +21,9 @@ pub const MIN_SHORT_SIDE: u32 = 112;
 const ALIGNED_FLOOR: u32 = 168;
 /// Hard limit on aligned image pixels, checked before decoding.
 pub const IMAGE_MAX_TOTAL_PIXELS: u64 = 12_845_056;
+/// Hard limit on temporal-merged video pixels per request:
+/// `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`.
+pub const VIDEO_MAX_TOTAL_PIXELS: u64 = 301_056_000;
 /// Default image long-side cap.
 pub const IMAGE_DEFAULT_LONG_SIDE: u32 = 2016;
 /// Default long-side cap of a video frame's aligned size.
@@ -32,16 +35,48 @@ pub const RESIZED_KEY: &str = "minimax_media_resized";
 /// time stamps: the family's registry entry stamps a clip only under it.
 pub const SGLANG_RESIZE_KEY: &str = "minimax_sglang_resize";
 /// Long-side caps the model's processor gives the `detail` word of a request
-/// (`low`, `auto`, `high`), for an image.
+/// (`low`, `auto`/`default`, `high`), for an image.
 const IMAGE_DETAIL_LONG_SIDE: [u32; 3] = [672, IMAGE_DEFAULT_LONG_SIDE, 3584];
-/// The same three caps for the frames of a clip.
-const VIDEO_DETAIL_LONG_SIDE: [u32; 3] = [504, VIDEO_DEFAULT_LONG_SIDE, 2188];
+/// The same three caps for the frames of a clip (`low`, `default`/`auto`, `high`).
+const VIDEO_DETAIL_LONG_SIDE: [u32; 3] = [504, VIDEO_DEFAULT_LONG_SIDE, 1288];
+
+/// Map a per-image [`ImageDetail`] tier to MiniMax-M3's long-side pixel cap:
+/// `672` (`Low`), `2016` (`Auto`), or `3584` (`High`).
+pub const fn image_detail_long_side(detail: ImageDetail) -> u32 {
+    match detail {
+        ImageDetail::Low => IMAGE_DETAIL_LONG_SIDE[0],
+        ImageDetail::Auto => IMAGE_DETAIL_LONG_SIDE[1],
+        ImageDetail::High => IMAGE_DETAIL_LONG_SIDE[2],
+    }
+}
+
+/// Map a per-video [`ImageDetail`] tier to MiniMax-M3's per-frame long-side
+/// pixel cap: `504` (`Low`), `672` (`Auto`), or `1288` (`High`).
+pub const fn video_detail_long_side(detail: ImageDetail) -> u32 {
+    match detail {
+        ImageDetail::Low => VIDEO_DETAIL_LONG_SIDE[0],
+        ImageDetail::Auto => VIDEO_DETAIL_LONG_SIDE[1],
+        ImageDetail::High => VIDEO_DETAIL_LONG_SIDE[2],
+    }
+}
+
+/// Return an explicit per-frame long-side override for non-default video detail
+/// tiers (`Some(504)` for `Low`, `Some(1288)` for `High`), leaving `Auto` as
+/// `None` so the processor applies its default video cap.
+pub(crate) const fn video_detail_long_side_override(detail: ImageDetail) -> Option<u32> {
+    match detail {
+        ImageDetail::Low => Some(VIDEO_DETAIL_LONG_SIDE[0]),
+        ImageDetail::Auto => None,
+        ImageDetail::High => Some(VIDEO_DETAIL_LONG_SIDE[2]),
+    }
+}
 
 /// The long-side caps a request's own size words give its parts that name
 /// none: of an image, then of a clip's frames. `detail` picks a tier of each
-/// modality (`auto` where absent or empty); a stated `cap` goes ahead of it,
-/// but a cap equal to a modality's default counts as unstated there, as the
-/// model's processor reads it, so one word can bind images and not clips.
+/// modality (`auto` or `default` where absent or empty); a stated `cap` goes
+/// ahead of it, but a cap equal to a modality's default counts as unstated
+/// there, as the model's processor reads it, so one word can bind images and
+/// not clips.
 ///
 /// `None` leaves the parts of a modality sized as without the words: for the
 /// default itself; for a `detail` the processor refuses (both modalities);
@@ -52,7 +87,7 @@ const VIDEO_DETAIL_LONG_SIDE: [u32; 3] = [504, VIDEO_DEFAULT_LONG_SIDE, 2188];
 /// processor cuts it.
 pub fn request_long_sides(detail: Option<&str>, cap: Option<u32>) -> (Option<u32>, Option<u32>) {
     let tier = match detail {
-        None | Some("" | "auto") => 1,
+        None | Some("" | "auto" | "default") => 1,
         Some("low") => 0,
         Some("high") => 2,
         Some(_) => return (None, None),
@@ -208,6 +243,21 @@ pub(crate) fn sglang_dimensions(
     Ok((align(width), align(height)))
 }
 
+/// Reject a MiniMax video clip whose temporal-merged pixel volume exceeds
+/// [`VIDEO_MAX_TOTAL_PIXELS`]:
+/// `scaled_width * scaled_height * ceil(frame_count / 2) <= 301,056,000`.
+pub(crate) fn check_video_pixel_budget(
+    width: u32,
+    height: u32,
+    frame_count: usize,
+) -> Result<(), MediaConnectorError> {
+    let temporal_groups = (frame_count as u64).div_ceil(2);
+    let pixels = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(temporal_groups);
+    budget(pixels, VIDEO_MAX_TOTAL_PIXELS, "video")
+}
+
 /// Reject oversized output before allocating pixels.
 fn budget(pixels: u64, limit: u64, modality: &'static str) -> Result<(), MediaConnectorError> {
     if pixels > limit {
@@ -261,22 +311,27 @@ fn resized_hash(hash: &str, width: u32, height: u32, sglang: bool) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Include the size the processor gives a clip's frames in its identity, as
-/// [`image`] does for an image: a cache keyed off the identity then never
-/// answers for the same clip sized by another rule.
-pub(crate) fn clip(clip: &mut VideoClip, cap: Option<u32>) {
+/// Check the video total pixel budget and include the aligned frame size in the
+/// clip's identity, as [`image`] does for an image: a cache keyed off the
+/// identity then never answers for the same clip sized by another rule.
+pub(crate) fn clip(clip: &mut VideoClip, cap: Option<u32>) -> Result<(), MediaConnectorError> {
     let frame = clip
         .frames
         .first()
-        .map(|frame| (frame.width(), frame.height()))
+        .map(|frame| (frame.width(), frame.height(), clip.frames.len()))
         .or_else(|| {
-            let frame = clip.rgb_video.as_ref()?.frames.first()?;
-            Some((frame.width, frame.height))
+            let rgb = clip.rgb_video.as_ref()?;
+            let frame = rgb.frames.first()?;
+            Some((frame.width, frame.height, rgb.frames.len()))
         });
-    if let Some((width, height)) = frame.filter(|&(width, height)| width > 0 && height > 0) {
+    if let Some((width, height, frame_count)) =
+        frame.filter(|&(width, height, _)| width > 0 && height > 0)
+    {
         let (width, height) = clip_dimensions(width, height, cap);
+        check_video_pixel_budget(width, height, frame_count)?;
         clip.hash = resized_hash(&clip.hash, width, height, false);
     }
+    Ok(())
 }
 
 /// Plan from the original header while retaining lazy decode and transparency.

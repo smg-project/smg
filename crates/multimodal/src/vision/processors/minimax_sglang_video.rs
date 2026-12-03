@@ -3,7 +3,7 @@
 use super::MiniMaxM3VisionProcessor;
 use crate::{
     encoder_inputs::PreprocessedEncoderInputs,
-    minimax_resize::sglang_dimensions,
+    minimax_resize::{check_video_pixel_budget, sglang_dimensions},
     types::RgbFrameRef,
     vision::{
         processor::{reserve_video_buffer, VideoBuffer, VideoClipOptions, VisionPreProcessor},
@@ -45,12 +45,8 @@ impl MiniMaxM3VisionProcessor {
         let cap = clip.max_long_side_pixel.unwrap_or(cap as u32);
         let (stage_w, stage_h) = sglang_dimensions(width, height, cap)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
-        let total_pixels = u64::from(stage_w) * u64::from(stage_h) * frames.len() as u64;
-        if total_pixels > 301_056_000 {
-            return Err(TransformError::ShapeError(format!(
-                "MiniMax video has {total_pixels} pixels, exceeding 301056000"
-            )));
-        }
+        check_video_pixel_budget(stage_w, stage_h, frames.len())
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         let (stage_w, stage_h) = (stage_w as usize, stage_h as usize);
         let (out_h, out_w) = if self.inner.resizes() {
             self.inner
@@ -271,5 +267,39 @@ mod tests {
             .unwrap();
         assert_eq!(output.encoder_input.shape(), [64, 1176]);
         assert_eq!(output.feature_token_counts, [16]);
+    }
+
+    /// SGLang video preprocessing enforces the temporal-merged pixel budget
+    /// `scaled_w * scaled_h * ceil(frames / 2) <= 301,056,000`.
+    #[test]
+    fn sglang_video_enforces_temporal_pixel_budget() {
+        let mut config = PreProcessorConfig {
+            do_resize: Some(false),
+            ..PreProcessorConfig::default()
+        };
+        config.extra.insert(SGLANG_RESIZE_KEY.into(), true.into());
+        let processor = MiniMaxM3VisionProcessor::from_preprocessor_config(&config).unwrap();
+        let clip = VideoClipOptions {
+            sample_fps: 2.0,
+            max_long_side_pixel: Some(1288),
+        };
+        // 1288x1288 * ceil(364 / 2) = 301,927,808 > 301,056,000.
+        let one_frame = vec![0u8; 1288 * 1288 * 3];
+        let rgb = vec![
+            RgbFrameRef {
+                width: 1288,
+                height: 1288,
+                data: &one_frame,
+            };
+            364
+        ];
+        let err = processor
+            .preprocess_video_rgb(&rgb, &clip)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("301056000"),
+            "expected video pixel budget refusal, got: {err}"
+        );
     }
 }

@@ -835,6 +835,7 @@ fn hinted_image(url: &str, max_long_side_pixel: u32) -> MediaContentPart {
 fn hinted_video(url: &str, fps: Option<f64>, max_long_side_pixel: Option<u32>) -> MediaContentPart {
     MediaContentPart::VideoUrl {
         url: url.to_string().into(),
+        detail: None,
         uuid: None,
         fps,
         max_long_side_pixel,
@@ -1852,6 +1853,7 @@ fn assemble_keeps_prompt_order_and_maps_modalities() {
         image_url("https://a/1.png"),
         MediaContentPart::VideoUrl {
             url: "data:video/mp4;base64,AAAA".to_string().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,

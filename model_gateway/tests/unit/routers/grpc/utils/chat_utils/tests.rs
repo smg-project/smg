@@ -398,6 +398,7 @@ fn test_transform_messages_string_format_with_video_placeholder() {
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
                     url: "https://example.com/video.mp4".to_string().into(),
+                    detail: None,
                     fps: None,
                     max_long_side_pixel: None,
                 },

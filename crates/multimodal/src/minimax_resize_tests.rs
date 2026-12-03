@@ -467,7 +467,7 @@ fn a_clip_identity_carries_its_aligned_size() {
             crate::VideoSource::InlineBytes,
             "source".to_string(),
         );
-        clip(&mut video, cap);
+        clip(&mut video, cap).unwrap();
         video.hash
     };
     // 816x720 takes 672x588 under the default cap and 840x728 under 1008.
@@ -489,7 +489,7 @@ fn a_clip_identity_carries_its_aligned_size() {
         crate::VideoSource::InlineBytes,
         "source".to_string(),
     );
-    clip(&mut shared, None);
+    clip(&mut shared, None).unwrap();
     assert_eq!(shared.hash, identity(None));
 }
 
@@ -501,14 +501,15 @@ fn a_requests_size_words_give_each_modality_its_long_side() {
     for (detail, cap, image, video) in [
         (None, None, None, None),
         (Some("auto"), None, None, None),
+        (Some("default"), None, None, None),
         (Some(""), None, None, None),
         (Some("low"), None, Some(672), Some(504)),
-        (Some("high"), None, Some(3584), Some(2184)),
+        (Some("high"), None, Some(3584), Some(1288)),
         (None, Some(1008), Some(1008), Some(1008)),
         (Some("low"), Some(1008), Some(1008), Some(1008)),
         // A cap equal to one modality's default is unstated there alone.
         (Some("low"), Some(2016), Some(672), Some(2016)),
-        (Some("high"), Some(672), Some(672), Some(2184)),
+        (Some("high"), Some(672), Some(672), Some(1288)),
         (None, Some(2016), None, Some(2016)),
         (None, Some(672), Some(672), None),
         // Off the patch grid an image keeps the word and a clip is cut to it.
@@ -529,5 +530,154 @@ fn a_requests_size_words_give_each_modality_its_long_side() {
             (image, video),
             "{detail:?} {cap:?}"
         );
+    }
+}
+
+/// Per-item detail helpers map image and video tiers to their documented caps
+/// and accept `"default"` as an alias for `ImageDetail::Auto`.
+#[test]
+fn per_item_detail_tiers_and_parse_match_minimax_rules() {
+    assert_eq!(ImageDetail::parse("auto"), Some(ImageDetail::Auto));
+    assert_eq!(ImageDetail::parse("default"), Some(ImageDetail::Auto));
+    assert_eq!(ImageDetail::parse("DEFAULT"), Some(ImageDetail::Auto));
+    assert_eq!(ImageDetail::parse("low"), Some(ImageDetail::Low));
+    assert_eq!(ImageDetail::parse("HIGH"), Some(ImageDetail::High));
+    assert_eq!(ImageDetail::parse("medium"), None);
+
+    assert_eq!(image_detail_long_side(ImageDetail::Low), 672);
+    assert_eq!(image_detail_long_side(ImageDetail::Auto), 2016);
+    assert_eq!(image_detail_long_side(ImageDetail::High), 3584);
+
+    assert_eq!(video_detail_long_side(ImageDetail::Low), 504);
+    assert_eq!(video_detail_long_side(ImageDetail::Auto), 672);
+    assert_eq!(video_detail_long_side(ImageDetail::High), 1288);
+
+    assert_eq!(video_detail_long_side_override(ImageDetail::Low), Some(504));
+    assert_eq!(video_detail_long_side_override(ImageDetail::Auto), None);
+    assert_eq!(
+        video_detail_long_side_override(ImageDetail::High),
+        Some(1288)
+    );
+}
+
+/// Video pixel budget enforces `scaled_w * scaled_h * ceil(frames / 2) <= 301,056,000`
+/// across exact boundaries, even/odd frame counts, and documented 16:9 durations.
+#[test]
+fn video_pixel_budget_uses_temporal_patch_divisor_and_rejects_excess() {
+    // Exact boundary: 896 * 672 * (1000 / 2) == 602,112 * 500 == 301,056,000.
+    assert!(check_video_pixel_budget(896, 672, 1000).is_ok());
+    // 1001 and 1002 frames both require 501 temporal pairs (301,658,112 > 301,056,000).
+    for frames in [1001, 1002] {
+        assert!(
+            matches!(
+                check_video_pixel_budget(896, 672, frames),
+                Err(MediaConnectorError::PixelBudgetExceeded {
+                    modality: "video",
+                    pixels: 301_658_112,
+                    limit: VIDEO_MAX_TOTAL_PIXELS,
+                })
+            ),
+            "frames={frames}"
+        );
+    }
+    // Single-frame clip counts as one temporal group, not zero.
+    assert!(check_video_pixel_budget(672, 392, 1).is_ok());
+    // 19 min @ 2fps 16:9 default (672x392, 2280 frames) and 5 min @ 2fps high
+    // (1288x728, 600 frames) both fit under the `/ 2` temporal-merge rule
+    // (the raw un-halved product exceeded 301,056,000 for both).
+    assert!(check_video_pixel_budget(672, 392, 2280).is_ok());
+    assert!(check_video_pixel_budget(1288, 728, 600).is_ok());
+    assert!(check_video_pixel_budget(1288, 728, 644).is_err());
+
+    // `clip()` enforces the same budget on decoded clips without extra pixel copies.
+    let frame = crate::types::DecodedRgbFrame {
+        width: 896,
+        height: 672,
+        offset: 0,
+        len: 0,
+    };
+    let mut within = VideoClip::new_rgb(
+        crate::types::DecodedRgbVideo::new(bytes::Bytes::new(), vec![frame.clone(); 1000]),
+        bytes::Bytes::new(),
+        crate::VideoSource::InlineBytes,
+        "within".to_string(),
+    );
+    assert!(clip(&mut within, Some(896)).is_ok());
+
+    let mut over = VideoClip::new_rgb(
+        crate::types::DecodedRgbVideo::new(bytes::Bytes::new(), vec![frame; 1002]),
+        bytes::Bytes::new(),
+        crate::VideoSource::InlineBytes,
+        "over".to_string(),
+    );
+    assert!(matches!(
+        clip(&mut over, Some(896)),
+        Err(MediaConnectorError::PixelBudgetExceeded {
+            modality: "video",
+            ..
+        })
+    ));
+}
+
+/// Tracker applies per-image `detail` (`low` = 672, `auto` = 2016, `high` = 3584)
+/// on both aligned and SGLang MiniMax paths, with explicit `max_long_side_pixel`
+/// taking precedence over `detail`.
+#[tokio::test]
+async fn tracker_applies_per_image_detail_tiers_for_minimax() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    use crate::{
+        AsyncMultiModalTracker, MediaConnector, MediaConnectorConfig, MediaContentPart, Modality,
+        TrackedMedia,
+    };
+
+    let connector = Arc::new(
+        MediaConnector::new(http_client_builder(), MediaConnectorConfig::default()).unwrap(),
+    );
+    // 4000x2000 source is above every image tier so each tier yields a distinct size.
+    let source = encoded(4000, 2000);
+    let url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(&source.raw_bytes)
+    );
+
+    for sglang in [false, true] {
+        let mut tracker = AsyncMultiModalTracker::new(Arc::clone(&connector))
+            .with_minimax_image_resize(!sglang)
+            .with_minimax_sglang_resize(sglang);
+        for (detail, cap) in [
+            (Some(ImageDetail::Low), None),
+            (Some(ImageDetail::Auto), None),
+            (Some(ImageDetail::High), None),
+            (Some(ImageDetail::High), Some(1008)),
+        ] {
+            tracker
+                .push_part(MediaContentPart::ImageUrl {
+                    url: url.clone().into(),
+                    detail,
+                    uuid: None,
+                    max_long_side_pixel: cap,
+                })
+                .unwrap();
+        }
+        let mut result = tracker.finalize().await.unwrap();
+        let frames: Vec<_> = result
+            .data
+            .remove(&Modality::Image)
+            .unwrap()
+            .into_iter()
+            .map(|m| match m {
+                TrackedMedia::Image(f) => f,
+                _ => panic!("image expected"),
+            })
+            .collect();
+        // Long side matches 672 (low), 2016 (auto), 3584 (high), and 1008 (explicit cap).
+        assert_eq!(frames[0].size().width, 672, "sglang={sglang} low");
+        assert_eq!(frames[1].size().width, 2016, "sglang={sglang} auto");
+        assert_eq!(frames[2].size().width, 3584, "sglang={sglang} high");
+        assert_eq!(frames[3].size().width, 1008, "sglang={sglang} explicit cap");
+        assert_ne!(frames[0].hash, frames[1].hash);
+        assert_ne!(frames[1].hash, frames[2].hash);
+        assert_ne!(frames[2].hash, frames[3].hash);
     }
 }

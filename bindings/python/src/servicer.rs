@@ -612,24 +612,19 @@ fn worker_media_error_to_status(error: WorkerMediaError) -> tonic::Status {
     }
 }
 
-/// Parse an optional OpenAI image detail string (`auto`, `low`, `high`) into [`llm_multimodal::ImageDetail`].
+/// Parse an optional OpenAI or MiniMax detail string (`auto`, `default`, `low`, `high`)
+/// into [`llm_multimodal::ImageDetail`], mapping `"default"` to [`llm_multimodal::ImageDetail::Auto`].
 fn parse_image_detail(
     raw: Option<&str>,
 ) -> Result<Option<llm_multimodal::ImageDetail>, tonic::Status> {
     let Some(detail) = raw.filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    if detail.eq_ignore_ascii_case("auto") {
-        Ok(Some(llm_multimodal::ImageDetail::Auto))
-    } else if detail.eq_ignore_ascii_case("low") {
-        Ok(Some(llm_multimodal::ImageDetail::Low))
-    } else if detail.eq_ignore_ascii_case("high") {
-        Ok(Some(llm_multimodal::ImageDetail::High))
-    } else {
-        Err(tonic::Status::invalid_argument(format!(
-            "unsupported image detail option: {detail:?}"
-        )))
-    }
+    llm_multimodal::ImageDetail::parse(detail)
+        .map(Some)
+        .ok_or_else(|| {
+            tonic::Status::invalid_argument(format!("unsupported image detail option: {detail:?}"))
+        })
 }
 
 struct SmgSglangMediaProcessor {
@@ -2336,6 +2331,8 @@ mod media_processor_tests {
 mod managed_encoder_tests {
     use super::*;
 
+    /// Managed encoder conversion forwards `low`/`high`/`auto`/`default` detail
+    /// for both images and videos and rejects unknown detail strings.
     #[test]
     fn encoder_items_to_worker_items_forwards_image_detail_and_rejects_invalid() {
         let items = encoder_items_to_worker_items(
@@ -2354,17 +2351,37 @@ mod managed_encoder_tests {
                     detail: Some("auto".into()),
                 },
                 EncoderMediaItem {
+                    url: "https://example.test/c2.png".into(),
+                    detail: Some("default".into()),
+                },
+                EncoderMediaItem {
                     url: "https://example.test/d.png".into(),
                     detail: None,
                 },
             ],
         )
         .unwrap();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0].detail, Some(llm_multimodal::ImageDetail::Low));
         assert_eq!(items[1].detail, Some(llm_multimodal::ImageDetail::High));
         assert_eq!(items[2].detail, Some(llm_multimodal::ImageDetail::Auto));
-        assert_eq!(items[3].detail, None);
+        assert_eq!(items[3].detail, Some(llm_multimodal::ImageDetail::Auto));
+        assert_eq!(items[4].detail, None);
+
+        let video_items = encoder_items_to_worker_items(
+            EncoderModality::Video,
+            vec![EncoderMediaItem {
+                url: "https://example.test/clip.mp4".into(),
+                detail: Some("high".into()),
+            }],
+        )
+        .unwrap();
+        assert_eq!(video_items.len(), 1);
+        assert_eq!(video_items[0].modality, Modality::Video);
+        assert_eq!(
+            video_items[0].detail,
+            Some(llm_multimodal::ImageDetail::High)
+        );
 
         let err = encoder_items_to_worker_items(
             EncoderModality::Image,

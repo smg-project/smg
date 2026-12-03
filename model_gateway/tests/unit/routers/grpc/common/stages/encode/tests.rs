@@ -1179,6 +1179,52 @@ mod prepared_input_plan {
             ("video", 1, 2, 0)
         );
 
+        // Video detail forwards positional `ImageOption.detail` and alters routing digests.
+        let video_detailed = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4", "detail": "high"}},
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip2.mp4", "detail": "default"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        let video_default_only = prepare_chat_json(serde_json::json!({
+            "model": "qwen3-vl",
+            "messages": [{"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "https://example.test/clip.mp4", "detail": "default"}}
+            ]}]
+        }))
+        .unwrap()
+        .unwrap();
+        assert_ne!(video_detailed.hashes()[0], video_default_only.hashes()[0]);
+        let video_detailed_req = video_detailed
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .parts
+            .into_iter()
+            .next()
+            .unwrap()
+            .request;
+        assert_eq!(video_detailed_req.modality, "video");
+        assert_eq!(
+            video_detailed_req
+                .item_options
+                .iter()
+                .map(|o| o.detail.as_str())
+                .collect::<Vec<_>>(),
+            vec!["high", "auto"]
+        );
+        let video_default_req = video_default_only
+            .job(&mut base_gen_request(), &workers)
+            .unwrap()
+            .parts
+            .into_iter()
+            .next()
+            .unwrap()
+            .request;
+        assert!(video_default_req.item_options.is_empty());
+
         for (bad, expect_capability) in [
             (
                 serde_json::json!({"model": "qwen3-vl", "return_hidden_states": true, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}]}]}),

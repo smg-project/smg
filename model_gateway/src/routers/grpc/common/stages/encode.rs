@@ -613,7 +613,8 @@ pub(crate) fn plan_prepared_input(
     for part in plan.parts() {
         match part {
             MediaContentPart::ImageUrl { detail, .. }
-            | MediaContentPart::ImageBase64 { detail, .. } => details.push(*detail),
+            | MediaContentPart::ImageBase64 { detail, .. }
+            | MediaContentPart::VideoUrl { detail, .. } => details.push(*detail),
             MediaContentPart::AudioUrl { .. }
             | MediaContentPart::AudioBase64 { .. }
             | MediaContentPart::AudioData { .. } => {
@@ -672,6 +673,15 @@ pub(crate) fn plan_prepared_input(
         digests,
         deadline: Instant::now() + PREPARED_INPUT_TIMEOUT,
     }))
+}
+
+/// Convert a multimodal [`ImageDetail`] hint into the managed encoder wire enum.
+fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
+    match detail {
+        ImageDetail::Low => PreparedDetail::Low,
+        ImageDetail::High => PreparedDetail::High,
+        ImageDetail::Auto => PreparedDetail::Auto,
+    }
 }
 
 /// Compute a deterministic SHA-256 routing digest for one media item and its OpenAI detail level.
@@ -767,15 +777,14 @@ impl PreparedInputPlan {
             .zip(self.details)
             .map(|(item, detail)| {
                 if item.modality == common_proto::Modality::Video as i32 {
-                    PreparedMedia::Video { url: item.url }
+                    PreparedMedia::Video {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
                 } else {
                     PreparedMedia::Image {
                         url: item.url,
-                        detail: detail.map(|detail| match detail {
-                            ImageDetail::Low => PreparedDetail::Low,
-                            ImageDetail::High => PreparedDetail::High,
-                            ImageDetail::Auto => PreparedDetail::Auto,
-                        }),
+                        detail: detail.map(to_prepared_detail),
                     }
                 }
             });

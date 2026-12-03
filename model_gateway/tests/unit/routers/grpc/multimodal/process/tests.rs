@@ -1364,6 +1364,7 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
         ] {
             let plan = MediaPlan::new([MediaContentPart::VideoUrl {
                 url: url.clone(),
+                detail: None,
                 uuid: None,
                 fps: None,
                 max_long_side_pixel: None,

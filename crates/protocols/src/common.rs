@@ -619,8 +619,9 @@ pub struct ImageUrl {
     /// The image's URL or `data:` URL, shared with every reader of the
     /// request (the media plan among them) instead of copied.
     pub url: Arc<String>,
+    /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>, // "auto", "low", or "high"
+    pub detail: Option<String>,
     /// MiniMax-M3 extension: cap the image's long side before preprocessing.
     ///
     /// For M3 router preprocessing, any positive cap is accepted (default 2016).
@@ -658,6 +659,13 @@ pub struct InputAudio {
 pub struct VideoUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
     pub url: Arc<String>,
+    /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
+    ///
+    /// For MiniMax-M3 video clips without an explicit `max_long_side_pixel`,
+    /// maps to a per-frame long-side cap of 504 (`low`), 672 (`default`/`auto`),
+    /// or 1288 (`high`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// MiniMax-M3 extension: frames per second to sample the clip at.
     ///
     /// Valid range is 0.2 to 5.0 inclusive.
@@ -2669,6 +2677,7 @@ mod tests {
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
                     url: "u".to_string().into(),
+                    detail: Some("high".to_string()),
                     fps: None,
                     max_long_side_pixel: None,
                 },
