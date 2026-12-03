@@ -1094,7 +1094,19 @@ impl OwnPlacer {
     /// route's call states of the set-up: its caller. With no engine it
     /// answers nothing and makes no call: the route then runs the selection
     /// it ran before the engine, which is not a placement of this file.
+    ///
+    /// `answer` is the controller's answer the route holds for the set-up,
+    /// where it asked ([`Asking::ask`]). The set-up is placed by it over
+    /// the pool's list as the registry lends it behind the wait, as
+    /// [`Self::select_single_of`] places any single request by one: the
+    /// same arm, built for an answer, under the other word of its count. A
+    /// route that asked nobody hands a literal none, which reaches the
+    /// engine's own arm untested.
     #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the placement's own arguments, behind the placer"
+    )]
     pub(crate) fn select_single_uncounted(
         self,
         registry: &WorkerRegistry,
@@ -1103,10 +1115,17 @@ impl OwnPlacer {
         pool: RoutingPool,
         inputs: PlacementInputs<'_>,
         stated: impl FnOnce() -> Stated,
+        answer: Option<AskedSingle<'_>>,
     ) -> Option<Result<Placed, SingleMiss>> {
         let engine = self.0?;
-        Some(single_by_engine::<false>(
-            engine, registry, policies, model_id, pool, None, inputs, stated,
+        let Some(asked) = answer else {
+            return Some(single_by_engine::<false>(
+                engine, registry, policies, model_id, pool, None, inputs, stated,
+            ));
+        };
+        let snapshot = registry.get_routing_snapshot(model_id);
+        Some(single_of_by_engine::<false>(
+            engine, policies, model_id, &snapshot, pool, None, inputs, stated, asked,
         ))
     }
 
@@ -1197,7 +1216,8 @@ pub(crate) enum Decider {
     /// The gateway's controller: the route asks it, waits for its answer
     /// and places the request by it. A single request goes by
     /// [`Asking::ask`] and the route's own selection, which is handed the
-    /// answer ([`OwnPlacer::select_single_of`]), a pair by
+    /// answer ([`OwnPlacer::select_single_of`], or for a realtime
+    /// session's set-up [`OwnPlacer::select_single_uncounted`]), a pair by
     /// [`Asking::ask_pair`] and the pair placement, which is handed the
     /// answer, and a pair's decode again by [`Asking::ask_decode`] and
     /// [`Asking::decode_placed`].
@@ -1320,7 +1340,8 @@ impl From<Unasked> for Option<AskedSingle<'_>> {
 
 /// A controller's answer for one single request, waited for and not placed
 /// yet: the crate's answer and no more. The route hands it to its own
-/// selection behind the wait ([`OwnPlacer::select_single_of`]), which
+/// selection behind the wait ([`OwnPlacer::select_single_of`], or for a
+/// realtime session's set-up [`OwnPlacer::select_single_uncounted`]), which
 /// states the request again, and the one body of a single placement places
 /// the request by it ([`placed_by_engine`]).
 ///

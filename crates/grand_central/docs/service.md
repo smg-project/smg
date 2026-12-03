@@ -298,7 +298,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
 - Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so.
 - The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states. The gateway's 404 ends with that name.
-- Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. Its gRPC routes ask for a first attempt. Each waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
+- Its regular HTTP router asks the service for a single request's worker: typed, streamed through, a multipart transcription or a realtime session's set-up. Its gRPC routes ask for a first attempt. Each waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
 - The ask states the caller's tenant under a spec that matches by a tenant, and the band under one that matches by a band. The tenant crosses as the fingerprint of the gateway's key, never as its text ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait. It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there. Each side's dispatch and end are reported on the session.
 - Its gRPC pair stage asks alike, for a first attempt held to no runtime or transport.
@@ -330,10 +330,13 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The pair router's token count is not asked. It is a single request over the prefill workers. A `Decide` frame names no worker list, and the service would read the model's `single` workers for it. The gateway's own engine places it, and the service holds no lease of it.
 - On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring. The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
 - A decode asked again, a pair's or an encode request's, is the one exception. Its call states no hold, and the gateway holds the answer to the pair's runtime itself.
-- A realtime session's set-up is not asked either. The gateway's own engine places it as a `single` request of its model. The service holds no lease of it and counts no send of it.
+- A realtime session's set-up is asked as a `single` request of its model, with the same wait. Its lease is dispatched at the set-up and ends with the session, with no outcome. A shed or a queue is the set-up's answer.
+- The ask states no `realtime` label, so the service picks among every `single` worker of the model. The gateway takes the first of the answer's targets that advertises the label: the pick or an alternate. With none, the answer is given up and the gateway's own engine decides.
+- So the service's own pick stands only where it advertises the label. An answer that is given up costs the service one decision and one release.
+- A session whose gateway the service let go, or whose leader changed, runs on uncounted until the gateway's next `Hello`. That hello's pages list the session's lease as dispatched on its worker, and a service that offers protocol 3 holds it again.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
-- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`. The gateway takes it as it takes every pushed spec.
+- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`. The gateway checks it as it checks every pushed spec. It refuses an audit whose shadow it would load and never run, as it refuses such a spec below.
 - One reader takes the pushes. If it ends, the gateway logs one error and runs the spec in force until it starts again.
 - At its shutdown the gateway leaves the service behind its drain. It ends its reader and its link and waits for both, so the service reads the session's end then.
 - A pushed spec also rules how the gateway pairs and whether its routes shed: its `plans.pd-pair.pairing` and its bindings' `shed_when_all_vetoed`. Where the bindings differ on the shed word, the routes steer.
