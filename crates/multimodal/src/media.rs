@@ -993,17 +993,14 @@ impl MediaConnector {
         .await
     }
 
-    /// `GET` `url` under `budget`, from connecting to the last byte of the
-    /// body, with the body held to `limit` bytes. Running out of the budget
-    /// in either phase (before the headers, or while the body arrives) is
-    /// reported as the timeout it is, with the URL and the budget.
-    ///
     /// Fetch HTTP media bytes with bounded retries on transient failures.
     ///
-    /// Every attempt starts from `url`, re-validates every hop under the host
-    /// policy, and runs within `budget`. Byte reservations carry their peak
-    /// across retries so a broken mid-body transfer does not double-charge the
-    /// caller's request budget.
+    /// Runs up to `1 + fetch_retry.max_retries` attempts. Each attempt starts
+    /// from `url`, re-validates every hop under the host policy, and has its
+    /// own `budget`, with exponential backoff between failed attempts (worst-case
+    /// latency is `(1 + max_retries) * budget` plus backoff delays). Byte
+    /// reservations carry their peak across retries so a broken mid-body
+    /// transfer does not double-charge the caller's request budget.
     async fn fetch_http_bytes(
         &self,
         url: &Url,
@@ -1033,12 +1030,12 @@ impl MediaConnector {
                     let delay = self.fetch_retry.backoff_delay(attempt);
                     attempt += 1;
                     warn!(
-                        url = %url,
+                        url = %redact_url_for_log(url),
                         media,
                         attempt,
                         max_retries,
                         delay_ms = delay.as_millis() as u64,
-                        error = %err,
+                        reason = %retry_error_summary(&err),
                         "transient media fetch failure; retrying"
                     );
                     if !delay.is_zero() {
@@ -1050,7 +1047,10 @@ impl MediaConnector {
         }
     }
 
-    /// Execute one HTTP fetch attempt for `url` within `budget`.
+    /// `GET` `url` once under `budget`, from connecting to the last byte of the
+    /// body, with the body held to `limit` bytes. Running out of the budget in
+    /// either phase (before the headers, or while the body arrives) is reported
+    /// as the timeout it is, with the URL and the budget.
     ///
     /// Every hop is held to the connector's scheme rule and admitted under
     /// the host policy before it is connected: the URL the request named and
@@ -1469,11 +1469,46 @@ fn is_retryable_fetch_status(status: StatusCode) -> bool {
     )
 }
 
+/// Format a media URL for diagnostic logs without credentials, query
+/// parameters (such as presigned URL tokens), or fragments.
+fn redact_url_for_log(url: &Url) -> String {
+    let mut sanitized = url.clone();
+    let _ = sanitized.set_username("");
+    let _ = sanitized.set_password(None);
+    sanitized.set_query(None);
+    sanitized.set_fragment(None);
+    sanitized.into()
+}
+
+/// Summarize a retryable fetch error for diagnostic logs without embedding raw
+/// URLs or query-string credentials.
+fn retry_error_summary(error: &MediaConnectorError) -> String {
+    match error {
+        MediaConnectorError::Timeout { budget, .. } => format!("timed out after {budget:?}"),
+        MediaConnectorError::Http(err) => {
+            if let Some(status) = err.status() {
+                format!("HTTP {}", status.as_u16())
+            } else if err.is_timeout() {
+                "HTTP client timeout".to_string()
+            } else if err.is_body() {
+                "HTTP body transfer error".to_string()
+            } else if err.is_decode() {
+                "HTTP response decode error".to_string()
+            } else {
+                "HTTP transport error".to_string()
+            }
+        }
+        _ => "transient fetch error".to_string(),
+    }
+}
+
 /// Whether a media HTTP fetch error is transient and eligible for retry.
 ///
-/// Policy refusals, malformed URLs, unresolvable hosts, size caps, byte budget
-/// exhaustion, redirect errors, and non-retryable 4xx responses are never
-/// retried.
+/// Matches [`crate::MediaFault::Transient`] plus HTTP 408/429 and non-connect
+/// transport errors (such as stale keep-alive resets). Policy refusals,
+/// malformed URLs, unresolvable hosts, refused/TLS connect failures, size caps,
+/// byte budget exhaustion, redirect errors, and non-retryable 4xx responses are
+/// never retried.
 fn is_retryable_fetch_error(error: &MediaConnectorError) -> bool {
     match error {
         MediaConnectorError::Timeout { .. } => true,
@@ -1481,14 +1516,10 @@ fn is_retryable_fetch_error(error: &MediaConnectorError) -> bool {
             if let Some(status) = err.status() {
                 return is_retryable_fetch_status(status);
             }
-            if err.is_builder() || err.is_redirect() {
+            if err.is_builder() || err.is_redirect() || err.is_connect() {
                 return false;
             }
-            err.is_timeout()
-                || err.is_connect()
-                || err.is_body()
-                || err.is_decode()
-                || err.is_request()
+            err.is_timeout() || err.is_body() || err.is_decode() || err.is_request()
         }
         _ => false,
     }

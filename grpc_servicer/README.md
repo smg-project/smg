@@ -179,10 +179,10 @@ Media URL download budgets can be set with `--mm-fetch-timeout-ms` (images
 and audio, default **10000**) and `--mm-video-fetch-timeout-ms` (video,
 default **30000**). Both take positive integer milliseconds and cover one
 fetch attempt from connection through the last byte, not decoding or inference.
-Opt-in retries for transient HTTP fetch failures (timeouts, connection/stream
-errors, and HTTP 408/429/500/502/503/504) can be configured with
-`--mm-fetch-max-retries` (non-negative integer, default **0** to disable
-retries for backwards compatibility), `--mm-fetch-initial-backoff-ms` (positive
+Opt-in retries for transient HTTP fetch failures (per-attempt timeouts,
+transient transport/stream errors, and HTTP 408/429/500/502/503/504) can be
+configured with `--mm-fetch-max-retries` (non-negative integer, default **0**
+to disable retries for backwards compatibility), `--mm-fetch-initial-backoff-ms` (positive
 integer milliseconds, default **50**), and `--mm-fetch-max-backoff-ms`
 (positive integer milliseconds `>=` initial backoff, default **5000**), using
 exponential backoff with jitter. Set them on the process that downloads the

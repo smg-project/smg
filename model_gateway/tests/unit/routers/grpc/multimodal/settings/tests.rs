@@ -117,6 +117,22 @@ fn media_fetch_retry_precedence_and_validation() {
     assert_eq!(resolved.fetch_initial_backoff_ms.value, 25);
     assert_eq!(resolved.fetch_max_backoff_ms.value, 25);
 
+    // Explicit flags also win when the env reader fails (e.g., non-UTF-8 bytes).
+    let resolved_over_env_err = MultimodalSettings::resolve_with(&explicit, |name| {
+        if matches!(
+            name,
+            ENV_FETCH_MAX_RETRIES | ENV_FETCH_INITIAL_BACKOFF_MS | ENV_FETCH_MAX_BACKOFF_MS
+        ) {
+            anyhow::bail!("not Unicode")
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap();
+    assert_eq!(resolved_over_env_err.fetch_max_retries.value, 0);
+    assert_eq!(resolved_over_env_err.fetch_initial_backoff_ms.value, 25);
+    assert_eq!(resolved_over_env_err.fetch_max_backoff_ms.value, 25);
+
     // Zero is valid for SMG_MM_FETCH_MAX_RETRIES, negative/malformed are rejected.
     let zero_env =
         MultimodalSettings::resolve_with(&config, env(&[("SMG_MM_FETCH_MAX_RETRIES", "0")]))
@@ -174,6 +190,39 @@ fn media_fetch_retry_precedence_and_validation() {
             .contains("mm_fetch_max_backoff_ms (200) must be >= mm_fetch_initial_backoff_ms (500)"),
         "{err}"
     );
+}
+
+/// Inverted retry backoff bounds in embedded/unseeded use must fall back to
+/// their own defaults without wiping unrelated valid multimodal settings.
+#[test]
+fn unseeded_inverted_fetch_backoff_preserves_other_settings() {
+    let resolved = resolve_unseeded_with(env(&[
+        (ENV_ALLOW_PRIVATE_MEDIA_HOSTS, "true"),
+        (ENV_PROCESSING, "worker"),
+        (ENV_TURBOJPEG, "require"),
+        (ENV_FETCH_TIMEOUT_MS, "60000"),
+        (ENV_PIXEL_CACHE_MB, "32"),
+        (ENV_FETCH_MAX_RETRIES, "2"),
+        (ENV_FETCH_INITIAL_BACKOFF_MS, "500"),
+        (ENV_FETCH_MAX_BACKOFF_MS, "200"),
+    ]));
+    assert!(resolved.allow_private_media_hosts.value);
+    assert_eq!(
+        resolved.allow_private_media_hosts.source,
+        SettingSource::Env
+    );
+    assert_eq!(resolved.processing.value, MmProcessingMode::Worker);
+    assert_eq!(resolved.turbojpeg.value, TurboJpegPolicy::Require);
+    assert_eq!(resolved.fetch_timeout_ms.value, 60_000);
+    assert_eq!(resolved.pixel_cache_mb.value, 32);
+    assert_eq!(resolved.fetch_max_retries.value, 2);
+    assert_eq!(resolved.fetch_initial_backoff_ms.value, 50);
+    assert_eq!(
+        resolved.fetch_initial_backoff_ms.source,
+        SettingSource::Default
+    );
+    assert_eq!(resolved.fetch_max_backoff_ms.value, 5_000);
+    assert_eq!(resolved.fetch_max_backoff_ms.source, SettingSource::Default);
 }
 
 /// A bad timeout in embedded use must not relax other valid strict settings.

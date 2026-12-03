@@ -202,14 +202,22 @@ impl MultimodalSettings {
         let fetch_initial_backoff_ms = positive_ms_setting(
             config.mm_fetch_initial_backoff_ms,
             "mm_fetch_initial_backoff_ms",
-            env_nonempty(ENV_FETCH_INITIAL_BACKOFF_MS)?,
+            if config.mm_fetch_initial_backoff_ms.is_some() {
+                None
+            } else {
+                env_nonempty(ENV_FETCH_INITIAL_BACKOFF_MS)?
+            },
             ENV_FETCH_INITIAL_BACKOFF_MS,
             defaults.fetch_initial_backoff_ms,
         )?;
         let fetch_max_backoff_ms = positive_ms_setting(
             config.mm_fetch_max_backoff_ms,
             "mm_fetch_max_backoff_ms",
-            env_nonempty(ENV_FETCH_MAX_BACKOFF_MS)?,
+            if config.mm_fetch_max_backoff_ms.is_some() {
+                None
+            } else {
+                env_nonempty(ENV_FETCH_MAX_BACKOFF_MS)?
+            },
             ENV_FETCH_MAX_BACKOFF_MS,
             defaults.fetch_max_backoff_ms,
         )?;
@@ -325,7 +333,11 @@ impl MultimodalSettings {
             )?,
             fetch_max_retries: strict(
                 config.mm_fetch_max_retries,
-                env_nonempty(ENV_FETCH_MAX_RETRIES)?,
+                if config.mm_fetch_max_retries.is_some() {
+                    None
+                } else {
+                    env_nonempty(ENV_FETCH_MAX_RETRIES)?
+                },
                 ENV_FETCH_MAX_RETRIES,
                 None,
                 defaults.fetch_max_retries,
@@ -605,6 +617,24 @@ fn resolve_unseeded_with(env: impl Fn(&str) -> Result<Option<String>>) -> Multim
             } else {
                 env(name)
             }
+        })
+        .or_else(|_| {
+            // Two individually valid backoff bounds can still fail their
+            // cross-field `max >= initial` invariant together; drop both so
+            // unrelated valid settings (such as `allow_private_media_hosts`)
+            // survive.
+            MultimodalSettings::resolve_with(&config, |name| {
+                if invalid.contains(&name)
+                    || matches!(
+                        name,
+                        ENV_FETCH_INITIAL_BACKOFF_MS | ENV_FETCH_MAX_BACKOFF_MS
+                    )
+                {
+                    Ok(None)
+                } else {
+                    env(name)
+                }
+            })
         })
         .unwrap_or_default()
     })

@@ -15,7 +15,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use llm_multimodal::{
@@ -260,6 +260,35 @@ async fn does_not_retry_policy_refusals() {
         "{err}"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+/// Refused TCP connections (`MediaFault::Client`) are deterministic connect
+/// errors and fail immediately without sleeping through retry backoff.
+#[tokio::test]
+async fn does_not_retry_refused_connections() {
+    let refused = common::RefusedAddress::reserve();
+    let url = format!("http://{}/media.bin", refused.addr());
+    let connector = loopback_connector(
+        Duration::from_secs(5),
+        MediaFetchRetryConfig {
+            max_retries: 2,
+            initial_backoff_ms: 500,
+            max_backoff_ms: 1_000,
+            backoff_multiplier: 1.5,
+            jitter_factor: 0.0,
+        },
+    );
+    let started = Instant::now();
+    let err = connector
+        .fetch_image_bytes(MediaSource::Url(url.into()))
+        .await
+        .expect_err("refused port must fail");
+    let elapsed = started.elapsed();
+    assert_eq!(err.fault(), MediaFault::Client, "{err}");
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "refused connection must not sleep for retry backoff; elapsed={elapsed:?}"
+    );
 }
 
 /// Each retry attempt receives its own fetch timeout budget so a single stalled
