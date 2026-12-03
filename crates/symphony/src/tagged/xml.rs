@@ -128,9 +128,8 @@ impl Keys {
     }
 }
 
-/// Two bits of `key`'s hash, from its best-mixed top bits: an object holds the bits of its keys
-/// (`seen`), so a key whose bits are not all there is none of them, decided without walking
-/// the keys.
+/// Two bits of `key`'s hash: an object holds the bits of its keys (`seen`), so a key whose bits
+/// are not all there is none of them, decided without walking the keys.
 #[inline]
 fn key_bits(key: &str) -> u64 {
     let mut hasher = FxHasher::default();
