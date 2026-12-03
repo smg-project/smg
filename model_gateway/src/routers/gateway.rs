@@ -1227,6 +1227,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1237,7 +1238,7 @@ impl RouterTrait for Gateway {
         };
         let model = body.model.as_deref();
         self.dispatch(model, miss, |router| async move {
-            router.route_realtime_session(headers, body).await
+            router.route_realtime_session(headers, caller, body).await
         })
         .await
     }
@@ -1245,6 +1246,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1255,7 +1257,9 @@ impl RouterTrait for Gateway {
         };
         let model = body.session.model.as_deref();
         self.dispatch(model, miss, |router| async move {
-            router.route_realtime_client_secret(headers, body).await
+            router
+                .route_realtime_client_secret(headers, caller, body)
+                .await
         })
         .await
     }
@@ -1263,6 +1267,7 @@ impl RouterTrait for Gateway {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         let miss = || {
@@ -1274,7 +1279,7 @@ impl RouterTrait for Gateway {
         let model = body.model.as_deref();
         self.dispatch(model, miss, |router| async move {
             router
-                .route_realtime_transcription_session(headers, body)
+                .route_realtime_transcription_session(headers, caller, body)
                 .await
         })
         .await
@@ -1599,13 +1604,14 @@ mod tests {
             ),
             (
                 gateway
-                    .route_realtime_session(None, &body(json!({"type": "realtime"})))
+                    .route_realtime_session(None, None, &body(json!({"type": "realtime"})))
                     .await,
                 "No router available for realtime session request",
             ),
             (
                 gateway
                     .route_realtime_client_secret(
+                        None,
                         None,
                         &body(json!({"session": {"type": "realtime"}})),
                     )
@@ -1615,6 +1621,7 @@ mod tests {
             (
                 gateway
                     .route_realtime_transcription_session(
+                        None,
                         None,
                         &body(json!({"type": "transcription"})),
                     )

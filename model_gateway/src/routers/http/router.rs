@@ -450,12 +450,17 @@ impl Router {
     /// regular HTTP workers advertising the `realtime` label, so realtime
     /// traffic never lands on a worker that can't serve it. Such a set-up
     /// reads the registry's engine once and nothing more of the engine's.
-    async fn select_realtime_worker(
+    ///
+    /// `caller` looks up the record of the set-up's caller, which the
+    /// tenant's layer left on the request. The engine's arm alone makes that
+    /// call, and only under a spec that reads a caller.
+    async fn select_realtime_worker<'m>(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
+        caller: impl FnOnce() -> Option<&'m TenantRequestMeta>,
     ) -> Result<Arc<dyn ExternalWorker>, Response> {
-        if let Some(placed) = self.place_realtime_session(model_id, headers) {
+        if let Some(placed) = self.place_realtime_session(model_id, headers, caller) {
             return placed;
         }
         WorkerSelector::new(&self.worker_registry)
@@ -477,7 +482,8 @@ impl Router {
     /// single binding over the regular HTTP pool, among the workers
     /// advertising the `realtime` label, which is the route's rule
     /// ([`PlacementInputs::candidate_filter`]). It states its headers and
-    /// no text.
+    /// its caller, and no text. The caller's record is looked up where the
+    /// spec in force reads a caller, and nowhere else.
     ///
     /// The gateway's own placer decides it, under a controller too: the
     /// controller is not asked, holds no lease of the set-up and counts no
@@ -494,10 +500,11 @@ impl Router {
     /// is. A REST route resolved an alias already. A WebSocket upgrade and
     /// a WebRTC call name the model as the client wrote it, and with no
     /// engine a worker's card takes such a name.
-    fn place_realtime_session(
+    fn place_realtime_session<'m>(
         &self,
         model_id: &str,
         headers: Option<&HeaderMap>,
+        caller: impl FnOnce() -> Option<&'m TenantRequestMeta>,
     ) -> Option<Result<Arc<dyn ExternalWorker>, Response>> {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         // With no engine nothing more is read.
@@ -512,7 +519,12 @@ impl Router {
             ..PlacementInputs::default()
         };
         let pool = RoutingPool::HttpRegular;
-        let selected = own.select_single_uncounted(workers, policies, model_id, pool, inputs)?;
+        // The set-up's caller, for the engine alone: the placement makes
+        // this call, and the meta is looked up inside it.
+        let callers = policies.callers();
+        let stated = || callers.states_by(placement::Stated::nothing(), headers, caller);
+        let selected =
+            own.select_single_uncounted(workers, policies, model_id, pool, inputs, stated)?;
         let site = "Router::select_realtime_worker";
         let placed = self.selected_or_refusal(site, model_id, model_id, selected);
         Some(placed.map(|placed| GatewayWorker::placed(&placed, headers)))
@@ -521,6 +533,7 @@ impl Router {
     async fn route_realtime_rest<T: RealtimeRestRequest + Sync>(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &T,
         endpoint: &'static str,
         endpoint_label: &'static str,
@@ -528,7 +541,7 @@ impl Router {
         let requested_model = body.model().unwrap_or_default();
         let canonical_model = self.worker_registry.resolve_model_alias(requested_model);
         let model = canonical_model.as_deref().unwrap_or(requested_model);
-        let worker = self.select_realtime_worker(model, headers).await;
+        let worker = self.select_realtime_worker(model, headers, || caller).await;
 
         if let Some(canonical_model) = canonical_model.as_deref() {
             let mut body = body.clone();
@@ -3722,10 +3735,12 @@ impl RouterTrait for Router {
     async fn route_realtime_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeSessionCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/sessions",
             metrics_labels::ENDPOINT_REALTIME_SESSIONS,
@@ -3736,10 +3751,12 @@ impl RouterTrait for Router {
     async fn route_realtime_client_secret(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeClientSecretCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/client_secrets",
             metrics_labels::ENDPOINT_REALTIME_CLIENT_SECRETS,
@@ -3750,10 +3767,12 @@ impl RouterTrait for Router {
     async fn route_realtime_transcription_session(
         &self,
         headers: Option<&HeaderMap>,
+        caller: Option<&TenantRequestMeta>,
         body: &RealtimeTranscriptionSessionCreateRequest,
     ) -> Response {
         self.route_realtime_rest(
             headers,
+            caller,
             body,
             "/v1/realtime/transcription_sessions",
             metrics_labels::ENDPOINT_REALTIME_TRANSCRIPTION,
@@ -3774,8 +3793,11 @@ impl RouterTrait for Router {
         );
 
         let auth_header = header_utils::extract_auth_header(Some(&parts.headers), None);
+        // The caller's record stays on the request's parts: the selection
+        // looks it up where the engine decides.
+        let caller = || parts.extensions.get::<TenantRequestMeta>();
         let worker = self
-            .select_realtime_worker(model, Some(&parts.headers))
+            .select_realtime_worker(model, Some(&parts.headers), caller)
             .await;
 
         handle_realtime_ws(
@@ -3819,8 +3841,9 @@ impl RouterTrait for Router {
         );
 
         let auth_header = header_utils::extract_auth_header(Some(&parts.headers), None);
+        let caller = || parts.extensions.get::<TenantRequestMeta>();
         let worker = self
-            .select_realtime_worker(&parsed.model, Some(&parts.headers))
+            .select_realtime_worker(&parsed.model, Some(&parts.headers), caller)
             .await;
 
         let bind_addr = self

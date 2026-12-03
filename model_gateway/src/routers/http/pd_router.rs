@@ -4040,12 +4040,14 @@ impl RouterTrait for PDRouter {
     async fn route_messages_count_tokens(
         &self,
         headers: Option<&HeaderMap>,
-        _tenant_meta: &TenantRequestMeta,
+        tenant_meta: &TenantRequestMeta,
         body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
         // Counting generates nothing, so it takes one prefill worker (which
-        // holds the tokenizer and prompt template) and no KV handoff.
+        // holds the tokenizer and prompt template) and no KV handoff. It
+        // charges no tenant, and states its caller to Grand Central all the
+        // same, as the single router's count does.
         let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let model_id = canonical_model.as_deref().unwrap_or(model_id);
         // The request is never borrowed here: a borrowed local keeps its slot
@@ -4074,7 +4076,12 @@ impl RouterTrait for PDRouter {
                     candidate_filter: None,
                     tried: &[],
                 },
-                placement::Stated::nothing,
+                placement::stating(
+                    &self.policy_registry,
+                    headers,
+                    Some(tenant_meta),
+                    placement::Stated::nothing,
+                ),
             ) {
                 Ok(placed) => placed,
                 Err(miss) => {
@@ -4306,6 +4313,7 @@ mod tests {
         observability::logging::test_support::{test_subscriber, RefusalLineCounter},
         routers::{
             common::{
+                place_request::callers::{asking, callers_engine_on, OWN_TENANT},
                 placement::tests::{
                     engine_on, hearing_engine_on, hearing_pair_sides_on, hearing_pairs_on, Heard,
                     Refusing,
@@ -6857,6 +6865,36 @@ mod tests {
         assert_eq!(answered(Refusing::Nobody, 1).await, unavailable);
         for refusing in [Refusing::Unbound, Refusing::Faulted, Refusing::Nobody] {
             assert_eq!(answered(refusing, 0).await, unavailable, "{refusing:?}");
+        }
+    }
+
+    /// A token count states its caller to Grand Central, as the single
+    /// router's count does. The tenant's own profile takes the counts of its
+    /// tenant, and the bands' profile another tenant's count in a band over
+    /// `default`. The count charges no tenant all the same.
+    #[tokio::test]
+    async fn a_token_count_is_decided_by_the_binding_its_caller_names() {
+        let (prefill_url, _seen) = spawn_recording_stub(r#"{"input_tokens":42}"#).await;
+        let router = create_test_pd_router();
+        let prefill = create_test_worker(prefill_url, WorkerType::Prefill, true);
+        router
+            .worker_registry
+            .register_or_replace(Arc::from(prefill));
+        let said = callers_engine_on(&router.policy_registry);
+        let interactive = asking("interactive");
+        for (tenant, headers, profile) in [
+            (OWN_TENANT, None, "own"),
+            ("auth:other", None, "rest"),
+            ("auth:other", Some(&interactive), "high"),
+        ] {
+            let meta = TenantRequestMeta::new(TenantKey::new(tenant));
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            let body: CountMessageTokensRequest =
+                serde_json::from_value(body).expect("valid count_tokens request");
+            let count = router.route_messages_count_tokens(headers, &meta, body, UNKNOWN_MODEL_ID);
+            assert_eq!(count.await.status(), StatusCode::OK, "{tenant}");
+            let said = std::mem::take(&mut *said.lock().expect("the profiles said"));
+            assert_eq!(said, [profile], "{tenant}");
         }
     }
 

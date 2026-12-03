@@ -1076,10 +1076,10 @@ impl OwnPlacer {
     /// engine alone: the engine places it as any single request of the
     /// model, and the answer writes no row of the selection metric
     /// ([`placed_of`]). It runs the engine's arm of that front, the same
-    /// function under the other word of its count, and states nothing more
-    /// of the request. With no engine it answers nothing: the route then
-    /// runs the selection it ran before the engine, which is not a placement
-    /// of this file.
+    /// function under the other word of its count, and states what the
+    /// route's call states of the set-up: its caller. With no engine it
+    /// answers nothing and makes no call: the route then runs the selection
+    /// it ran before the engine, which is not a placement of this file.
     #[inline(always)]
     pub(crate) fn select_single_uncounted(
         self,
@@ -1088,17 +1088,11 @@ impl OwnPlacer {
         model_id: &str,
         pool: RoutingPool,
         inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> Stated,
     ) -> Option<Result<Placed, SingleMiss>> {
         let engine = self.0?;
         Some(single_by_engine::<false>(
-            engine,
-            registry,
-            policies,
-            model_id,
-            pool,
-            None,
-            inputs,
-            Stated::nothing,
+            engine, registry, policies, model_id, pool, None, inputs, stated,
         ))
     }
 
