@@ -1,0 +1,421 @@
+//! The attachment of HTTPRoutes to listeners and the resolution of their
+//! backends.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::Arc,
+};
+
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, LabelSelector, Time};
+use kube::ResourceExt;
+
+use super::{
+    conditions::{condition, reasons, types},
+    listeners::{AllowedFrom, GatewayPlan},
+    pools::PoolPlan,
+    rule::{self, RuleError},
+};
+use crate::{
+    crds::{
+        HTTPBackendRef, HTTPRoute, ParentReference, RouteParentStatus, CORE_GROUP,
+        GATEWAY_API_GROUP, INFERENCE_API_GROUP,
+    },
+    matcher::{
+        hostname, BackendTarget, CompiledRule, RequestMatcher, RouteEntry, RouteFilter,
+        WeightedBackend, WeightedBackends,
+    },
+    ObjectKey,
+};
+
+/// The largest weight a backend reference may carry.
+const MAX_WEIGHT: i32 = 1_000_000;
+
+/// What route attachment reads and updates.
+pub(crate) struct RouteContext<'a> {
+    pub controller_name: &'a str,
+    pub gateways: &'a mut BTreeMap<ObjectKey, GatewayPlan>,
+    pub pools: &'a BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
+    pub namespace_labels: &'a BTreeMap<String, BTreeMap<String, String>>,
+    /// The Gateways each pool is routed to from, filled in by attachment.
+    pub pool_parents: &'a mut BTreeMap<ObjectKey, BTreeSet<ObjectKey>>,
+    pub now: &'a Time,
+}
+
+/// A failed reference, as a reason and message.
+type RefError = (&'static str, String);
+
+/// The compiled rules of a route, each with the matches it lists.
+type Rules = Vec<(Arc<CompiledRule>, Vec<RequestMatcher>)>;
+
+/// The backend references of a route.
+#[derive(Default)]
+struct RouteRefs {
+    /// The first backend reference that did not resolve.
+    unresolved: Option<RefError>,
+    /// The pools the route sends traffic to, in its own namespace.
+    pools: BTreeSet<ObjectKey>,
+}
+
+fn resolve_backend(
+    backend: &HTTPBackendRef,
+    namespace: &str,
+    pools: &BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
+    filters: Arc<[RouteFilter]>,
+    referenced_pools: &mut BTreeSet<ObjectKey>,
+) -> Result<BackendTarget, RefError> {
+    let group = backend.group.as_deref().unwrap_or(CORE_GROUP);
+    let kind = backend.kind.as_deref().unwrap_or("Service");
+    let is_service = group == CORE_GROUP && kind == "Service";
+    let is_pool = group == INFERENCE_API_GROUP && kind == "InferencePool";
+    if !is_service && !is_pool {
+        return Err((
+            reasons::INVALID_KIND,
+            format!("backend kind {group}/{kind} is not supported"),
+        ));
+    }
+    if let Some(other) = backend.namespace.as_deref().filter(|ns| *ns != namespace) {
+        return Err((
+            reasons::REF_NOT_PERMITTED,
+            format!("backend {other}/{} is in another namespace", backend.name),
+        ));
+    }
+    if is_service {
+        let port = backend
+            .port
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p != 0);
+        let Some(port) = port else {
+            return Err((
+                reasons::BACKEND_NOT_FOUND,
+                format!("Service {} needs a valid port", backend.name),
+            ));
+        };
+        return Ok(BackendTarget::Service {
+            namespace: namespace.to_owned(),
+            name: backend.name.clone(),
+            port,
+            filters,
+        });
+    }
+    let key = ObjectKey::new(namespace, &backend.name);
+    match pools.get(&key) {
+        None => Err((
+            reasons::BACKEND_NOT_FOUND,
+            format!("InferencePool {key} does not exist"),
+        )),
+        Some((plan, _)) => {
+            referenced_pools.insert(key.clone());
+            match plan {
+                PoolPlan::Native(pool) => Ok(BackendTarget::InferencePool {
+                    namespace: key.namespace,
+                    name: key.name,
+                    app_protocol: pool.app_protocol,
+                    filters,
+                }),
+                PoolPlan::Rejected { reason, message } => {
+                    Err((reason, format!("InferencePool {key}: {message}")))
+                }
+            }
+        }
+    }
+}
+
+/// Compile the rules of a route and resolve its backends. Every rule is
+/// compiled even after one fails so the references of all are reported.
+fn compile_route(
+    route: &HTTPRoute,
+    key: &ObjectKey,
+    ctx: &RouteContext<'_>,
+) -> (Result<Rules, RuleError>, RouteRefs) {
+    let mut out = RouteRefs::default();
+    let mut rules = Vec::new();
+    let mut result = Ok(());
+    for (rule_index, r) in route.spec.rules.iter().flatten().enumerate() {
+        let mut backends = Vec::new();
+        for backend in r.backend_refs.iter().flatten() {
+            let weight = backend.weight.unwrap_or(1);
+            if !(0..=MAX_WEIGHT).contains(&weight) {
+                result = result.and_then(|()| {
+                    Err(RuleError::Invalid {
+                        what: "weight",
+                        value: weight.to_string(),
+                    })
+                });
+                continue;
+            }
+            let filters = match rule::compile_backend_filters(backend.filters.as_deref()) {
+                Ok(f) => Arc::from(f),
+                Err(e) => {
+                    result = result.and(Err(e));
+                    continue;
+                }
+            };
+            let target = match resolve_backend(
+                backend,
+                &key.namespace,
+                ctx.pools,
+                filters,
+                &mut out.pools,
+            ) {
+                Ok(target) => Some(target),
+                Err(e) => {
+                    out.unresolved.get_or_insert(e);
+                    None
+                }
+            };
+            backends.push(WeightedBackend {
+                weight: weight.unsigned_abs(),
+                target,
+            });
+        }
+        let compiled = (|| {
+            let matchers = rule::compile_matches(r.matches.as_deref())?;
+            let filters = rule::compile_filters(r.filters.as_deref())?;
+            let has_redirect = filters
+                .iter()
+                .any(|f| matches!(f, RouteFilter::RequestRedirect(_)));
+            if has_redirect && r.backend_refs.as_ref().is_some_and(|b| !b.is_empty()) {
+                return Err(RuleError::IncompatibleFilters(
+                    "RequestRedirect with backendRefs".to_owned(),
+                ));
+            }
+            rule::check_prefix_replacement(&matchers, &filters)?;
+            let timeouts = rule::compile_timeouts(r.timeouts.as_ref())?;
+            Ok::<_, RuleError>((matchers, filters, timeouts))
+        })();
+        match compiled {
+            Ok((matchers, filters, timeouts)) => rules.push((
+                Arc::new(CompiledRule {
+                    route: key.clone(),
+                    route_created: route.metadata.creation_timestamp.clone(),
+                    rule_index,
+                    rule_name: r.name.clone(),
+                    filters,
+                    backends: WeightedBackends::new(backends),
+                    timeouts,
+                }),
+                matchers,
+            )),
+            Err(e) => result = result.and(Err(e)),
+        }
+    }
+    (result.map(|()| rules), out)
+}
+
+fn selector_matches(selector: &LabelSelector, labels: &BTreeMap<String, String>) -> bool {
+    let labels_ok = selector
+        .match_labels
+        .iter()
+        .flatten()
+        .all(|(k, v)| labels.get(k) == Some(v));
+    let expressions_ok = selector.match_expressions.iter().flatten().all(|e| {
+        let values = e.values.as_deref().unwrap_or_default();
+        match e.operator.as_str() {
+            "In" => labels.get(&e.key).is_some_and(|v| values.contains(v)),
+            "NotIn" => labels.get(&e.key).is_none_or(|v| !values.contains(v)),
+            "Exists" => labels.contains_key(&e.key),
+            "DoesNotExist" => !labels.contains_key(&e.key),
+            _ => false,
+        }
+    });
+    labels_ok && expressions_ok
+}
+
+fn namespace_allowed(
+    from: &AllowedFrom,
+    route_ns: &str,
+    gateway_ns: &str,
+    labels: &BTreeMap<String, BTreeMap<String, String>>,
+) -> bool {
+    match from {
+        AllowedFrom::All => true,
+        AllowedFrom::Same => route_ns == gateway_ns,
+        AllowedFrom::Selector(selector) => labels
+            .get(route_ns)
+            .is_some_and(|l| selector_matches(selector, l)),
+        AllowedFrom::None => false,
+    }
+}
+
+/// The Gateway a parent reference names, when it names a Gateway.
+fn parent_gateway(parent: &ParentReference, route_ns: &str) -> Option<ObjectKey> {
+    let group = parent.group.as_deref().unwrap_or(GATEWAY_API_GROUP);
+    let kind = parent.kind.as_deref().unwrap_or("Gateway");
+    (group == GATEWAY_API_GROUP && kind == "Gateway").then(|| {
+        ObjectKey::new(
+            parent.namespace.as_deref().unwrap_or(route_ns),
+            &parent.name,
+        )
+    })
+}
+
+/// Attach a route to the listeners of this controller's Gateways that take
+/// it. Returns the route's status entries for those Gateways, or `None`
+/// when it names none of them.
+pub(crate) fn attach_route(
+    route: &HTTPRoute,
+    ctx: &mut RouteContext<'_>,
+) -> Option<Vec<RouteParentStatus>> {
+    let namespace = route.namespace().unwrap_or_default();
+    let key = ObjectKey::new(&namespace, route.name_any());
+    let generation = route.metadata.generation;
+    let parents: Vec<(&ParentReference, ObjectKey)> = route
+        .spec
+        .parent_refs
+        .iter()
+        .flatten()
+        .filter_map(|p| parent_gateway(p, &namespace).map(|g| (p, g)))
+        .filter(|(_, g)| ctx.gateways.contains_key(g))
+        .collect();
+    if parents.is_empty() {
+        return None;
+    }
+
+    let (rules, compiled) = compile_route(route, &key, &*ctx);
+    let now = ctx.now;
+    let resolved = match &compiled.unresolved {
+        None => condition(
+            types::RESOLVED_REFS,
+            true,
+            reasons::RESOLVED_REFS,
+            "",
+            generation,
+            now,
+        ),
+        Some((reason, message)) => condition(
+            types::RESOLVED_REFS,
+            false,
+            reason,
+            message.as_str(),
+            generation,
+            now,
+        ),
+    };
+    let route_hostnames = route.spec.hostnames.clone().unwrap_or_default();
+    let mut attached: HashSet<(ObjectKey, usize)> = HashSet::new();
+    let mut statuses = Vec::new();
+    for (parent, gateway_key) in parents {
+        let accepted: Condition = match &rules {
+            Err(e) => condition(
+                types::ACCEPTED,
+                false,
+                e.reason(),
+                e.to_string(),
+                generation,
+                now,
+            ),
+            Ok(rules) => {
+                let Some(gateway) = ctx.gateways.get_mut(&gateway_key) else {
+                    continue;
+                };
+                match attach_to_gateway(
+                    parent,
+                    gateway,
+                    &namespace,
+                    &route_hostnames,
+                    rules,
+                    ctx.namespace_labels,
+                    &mut attached,
+                ) {
+                    Ok(()) => {
+                        for pool in &compiled.pools {
+                            ctx.pool_parents
+                                .entry(pool.clone())
+                                .or_default()
+                                .insert(gateway_key.clone());
+                        }
+                        condition(
+                            types::ACCEPTED,
+                            true,
+                            reasons::ACCEPTED,
+                            "",
+                            generation,
+                            now,
+                        )
+                    }
+                    Err((reason, message)) => {
+                        condition(types::ACCEPTED, false, reason, message, generation, now)
+                    }
+                }
+            }
+        };
+        statuses.push(RouteParentStatus {
+            parent_ref: parent.clone(),
+            controller_name: ctx.controller_name.to_owned(),
+            conditions: vec![accepted, resolved.clone()],
+        });
+    }
+    Some(statuses)
+}
+
+fn attach_to_gateway(
+    parent: &ParentReference,
+    gateway: &mut GatewayPlan,
+    route_ns: &str,
+    route_hostnames: &[String],
+    rules: &Rules,
+    labels: &BTreeMap<String, BTreeMap<String, String>>,
+    attached: &mut HashSet<(ObjectKey, usize)>,
+) -> Result<(), RefError> {
+    let gateway_ns = gateway.key.namespace.clone();
+    let candidates: Vec<usize> = gateway
+        .listeners
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| parent.section_name.as_ref().is_none_or(|s| *s == l.name))
+        .filter(|(_, l)| parent.port.is_none_or(|p| i32::from(l.port) == p))
+        .filter(|(_, l)| l.programmed)
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.is_empty() {
+        return Err((
+            reasons::NO_MATCHING_PARENT,
+            "no programmed listener matches the parent reference".to_owned(),
+        ));
+    }
+    let allowed: Vec<usize> = candidates
+        .into_iter()
+        .filter(|&i| {
+            let l = &gateway.listeners[i];
+            l.allows_http_route && namespace_allowed(&l.allowed_from, route_ns, &gateway_ns, labels)
+        })
+        .collect();
+    if allowed.is_empty() {
+        return Err((
+            reasons::NOT_ALLOWED_BY_LISTENERS,
+            "no listener allows the route".to_owned(),
+        ));
+    }
+    let mut any = false;
+    for i in allowed {
+        let listener = &mut gateway.listeners[i];
+        let Some(hostnames) =
+            hostname::effective_hostnames(listener.hostname.as_deref(), route_hostnames)
+        else {
+            continue;
+        };
+        any = true;
+        if !attached.insert((gateway.key.clone(), i)) {
+            continue;
+        }
+        listener.attached_routes += 1;
+        for (rule, matchers) in rules {
+            for (match_index, matcher) in matchers.iter().enumerate() {
+                listener.entries.push(RouteEntry {
+                    rule: rule.clone(),
+                    match_index,
+                    matcher: matcher.clone(),
+                    hostnames: hostnames.clone(),
+                });
+            }
+        }
+    }
+    if any {
+        Ok(())
+    } else {
+        Err((
+            reasons::NO_MATCHING_LISTENER_HOSTNAME,
+            "no listener hostname matches the route's".to_owned(),
+        ))
+    }
+}
