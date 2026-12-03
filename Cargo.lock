@@ -8272,6 +8272,7 @@ dependencies = [
 name = "smg-service-discovery"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "axum",
  "blake3",

@@ -60,6 +60,8 @@
 mod config;
 #[cfg(feature = "consul")]
 mod consul;
+#[cfg(feature = "kubernetes")]
+pub mod endpoint_slice;
 #[cfg(feature = "file")]
 mod file;
 #[cfg(feature = "fs-watch")]
@@ -86,6 +88,12 @@ pub use config::{
 };
 #[cfg(feature = "consul")]
 pub use consul::ConsulProviderConfig;
+#[cfg(feature = "kubernetes")]
+pub use endpoint_slice::{
+    resolve_endpoint_slice, service_key_of, watch_endpoint_slices, EndpointAddress,
+    EndpointSliceStore, EndpointSnapshot, NamespaceEndpoints, ResolvedEndpoint, ServiceEndpoints,
+    ServiceKey, SERVICE_NAME_LABEL,
+};
 #[cfg(feature = "file")]
 pub use file::{export_manifest, FileProviderConfig, Manifest};
 pub use host::DiscoveryHost;
