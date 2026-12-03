@@ -262,7 +262,7 @@ It still calls the policy spec "the policy document".
 
 - An admission's hold in an SMG gateway under a controller.
 
-- The `epd` plan under an admission.
+- Under the `epd` plan, an admission that holds requests and a line that reads the encoders' pool.
 
 - An admission's rate limit in the standalone service, and a limit that counts a response's tokens: [the rate limit](docs/rate-limit.md) is the design.
 

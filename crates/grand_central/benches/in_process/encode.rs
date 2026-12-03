@@ -417,8 +417,14 @@ pub(super) fn runs(run: &Run) -> bool {
     let other = run.shadow == Shadowed::Other;
     assert!(!other, "an encode cell names no shadow at another model");
     assert!(run.labels == 0, "an encode cell lists no label");
-    let admits = run.admission.is_some() || run.limit.is_some();
-    assert!(!admits, "an encode cell names no admission");
+    // No admission holds a request under the plan `epd`: the validator
+    // refuses the two words of `enforced` there. The cell's requests state
+    // no tenant, and none is counted for a budget that refuses.
+    assert!(!run.enforced, "an encode cell's admission holds no request");
+    assert!(
+        !super::admitted::states_tenants(run) && !super::admitted::refuses(run),
+        "an encode cell's requests state no tenant, and each is placed"
+    );
     assert!(
         run.other_models == 0,
         "an encode cell states no other model"
@@ -458,7 +464,10 @@ pub(super) fn runs(run: &Run) -> bool {
     if run.shadow == Shadowed::Twin {
         pair::shadow_each_side(&mut document);
     }
-    let spec = AppliedSpec::validate(&document).expect("a valid document");
+    super::admitted::named(run, &mut document);
+    let validated =
+        |document: &PolicySpec| AppliedSpec::validate(document).expect("a valid document");
+    let spec = super::admitted::applied(run, validated, &document);
     let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
     behind(engine);
     // Every prefill pairs with every decode and names the one encode class.

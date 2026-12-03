@@ -22,8 +22,18 @@
 //! it does not hold.
 //! The count beside the same run without the switch is what a log-only
 //! admission costs the requests of its binding. A cell whose host adds no
-//! stage takes the switch. An encode request's cell and a cell of three
-//! sides do not: this build runs no admission under the plan `epd`.
+//! stage takes the switch. An encode request's cell takes `held`,
+//! `unheld` and the two words of `shared`, with a line for its prefills
+//! and one for its decodes. Under `shared` its request's booking ends at
+//! its step. It takes no word of `enforced`: no admission holds a request
+//! under the plan `epd`.
+//!
+//! `--admission elsewhere`: the admission is `unheld`'s, and a copy of the
+//! cell's binding under another model's name states it, ahead of the
+//! cell's own binding, which names none. No request of the run is that
+//! model's. The count beside the same run without the switch is what a
+//! document that turns an admission on costs a request whose binding names
+//! none. An encode request's cell alone takes the word.
 //!
 //! `--admission enforced-issue` and `enforced-turn` time a ticket. The
 //! admission holds band 0 under `enforce` by one line that a single
@@ -92,7 +102,9 @@ pub(super) fn ticketed(value: &str) -> Ticketed {
 
 /// Stops a run that times a ticket anywhere but in a single request's
 /// cell, by one caller at the one call: the line holds one request, so a
-/// second caller's turn would find it full.
+/// second caller's turn would find it full. And one that names its
+/// admission at another model's binding anywhere but in an encode
+/// request's cell.
 pub(super) fn fits(run: &Run) {
     let by_its_file = ["pair_", "encode_"]
         .iter()
@@ -101,6 +113,10 @@ pub(super) fn fits(run: &Run) {
     assert!(
         run.ticketed == Ticketed::No || fits,
         "--admission enforced-issue and enforced-turn: a single request's cell, one caller, --entry place"
+    );
+    assert!(
+        !run.elsewhere || run.cell.name.starts_with("encode_"),
+        "--admission elsewhere: an encode request's cell"
     );
 }
 
@@ -187,12 +203,14 @@ pub(super) fn refuses(run: &Run) -> bool {
 }
 
 /// Writes the run's admission into `document` and names it at the cell's
-/// binding, the first: nothing where the run asks for none.
+/// binding, the first: nothing where the run asks for none. Under
+/// `elsewhere` a copy of that binding under another model's name states
+/// it, ahead of the cell's own.
 pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     if run.admission.is_none() && run.limit.is_none() {
         return;
     }
-    let binding = &mut document.bindings[0];
+    let binding = &document.bindings[0];
     let mut written = vec![r#""enabled":true"#.to_owned()];
     if let Some(held) = run.admission {
         // One line a side of the plan: a single request's one pool, or a
@@ -242,7 +260,23 @@ pub(super) fn named(run: &Run, document: &mut PolicySpec) {
     }
     let written = format!("{{{}}}", written.join(","));
     let admission = serde_json::from_str(&written).expect("an admission");
-    binding.admission = Some(BindingAdmission::Named("batch".to_owned()));
+    let named = Some(BindingAdmission::Named("batch".to_owned()));
+    if run.elsewhere {
+        // A copy of the cell's binding and of each profile it names, under
+        // another model's name and ahead of the cell's own.
+        let mut other = document.bindings[0].clone();
+        "another-model".clone_into(&mut other.matcher.model);
+        for (side, live) in &mut other.profiles {
+            let copy = format!("{side}-elsewhere");
+            let profile = document.profiles[&*live].clone();
+            document.profiles.insert(copy.clone(), profile);
+            *live = copy;
+        }
+        other.admission = named;
+        document.bindings.insert(0, other);
+    } else {
+        document.bindings[0].admission = named;
+    }
     document.admissions.insert("batch".to_owned(), admission);
 }
 
@@ -337,6 +371,7 @@ pub(super) fn word(run: &Run) -> String {
         Some(true) if run.enforced => " admission=enforced",
         Some(true) if run.shared => " admission=shared",
         Some(true) => " admission=held",
+        Some(false) if run.elsewhere => " admission=elsewhere",
         Some(false) if run.enforced => " admission=enforced-unheld",
         Some(false) if run.shared => " admission=shared-unheld",
         Some(false) => " admission=unheld",

@@ -123,6 +123,44 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
 
+/// An admission on a binding of the plan `epd` is taken under `log-only`.
+/// Its lines read the pool of the binding's prefills and of its decodes,
+/// as a pair's do, and the engine keeps them. One that holds requests is
+/// refused there by the binding's path, as a thing that is not in this
+/// build, under a host that holds requests too: an encode request's road
+/// issues no ticket.
+#[test]
+fn an_epd_bindings_admission_is_taken_unless_it_holds_requests() {
+    let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
+    let sides = json!([
+        { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+    ]);
+    let logged = admitting(presets.expect("presets"), sides);
+    let taken = validated(&logged).expect("in this build");
+    let admitted = taken.engine().admitted().expect("an admission is on");
+    assert!(admitted.has_lines() && !admitted.holds());
+    assert_eq!(admitted.of_binding(0), Some(0));
+
+    let mut enforce = logged;
+    for admission in enforce.admissions.values_mut() {
+        admission.mode = AdmissionMode::Enforce;
+    }
+    let holds = StageRegistry::builtin()
+        .stating_priorities()
+        .holding_requests();
+    let Err(refused) = AppliedSpec::validate_in(&enforce, &holds, &[]) else {
+        panic!("an admission that holds requests is taken under `epd`");
+    };
+    let SpecError::NotInBuild { path, what } = refused else {
+        panic!("another refusal: {refused}");
+    };
+    assert_eq!(
+        (path.as_str(), what),
+        ("bindings[0].admission", ON_UNDER_EPD)
+    );
+}
+
 /// A line that names a signal, in its sum or as its capacity, is built.
 /// No stage of the document reads a signal, so it asks its host no
 /// cells beside a decision's rows: a line's values come with the load
@@ -157,10 +195,10 @@ fn a_line_that_names_a_signal_is_built() {
 }
 
 /// What this build does not run of an admission that is on is refused by
-/// its path, as a thing that is not in this build: the plan `epd`, and two
-/// bindings whose profiles keep two counts of sends on one side. A `share`
-/// under 1 beside `log-only` is taken, and a binding that lists labels
-/// keeps its admission.
+/// its path, as a thing that is not in this build: a line of the `encode`
+/// pool, and two bindings whose profiles keep two counts of sends on one
+/// side. A `share` under 1 beside `log-only` is taken, and a binding that
+/// lists labels keeps its admission.
 #[test]
 fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     let on = admitting(single(), sends());
@@ -168,12 +206,15 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let sides = json!([
         { "pool": "prefill", "used": { "sent.requests": 1 }, "capacity": 4 },
-        { "pool": "decode", "used": { "sent.requests": 1 }, "capacity": 4 },
+        { "pool": "encode", "used": { "sent.requests": 1 }, "capacity": 4 },
     ]);
     let three_sided = admitting(presets.expect("presets"), sides);
     assert_eq!(
         lacks(&three_sided),
-        ("bindings[0].admission".to_owned(), ON_UNDER_EPD)
+        (
+            "admissions.batch.lines[1].pool".to_owned(),
+            super::ENCODE_LINE
+        )
     );
 
     // A share under 1 is a part of the room between a host's own sends
@@ -304,8 +345,8 @@ fn an_admission_with_no_line_is_turned_on_with_its_limits_alone() {
 
 /// An admission of lines and limits is turned on with both: the engine
 /// keeps its lines as before, and its limits beside them. A limit under
-/// the plan `epd` is noted as a line is: no decision of that plan charges
-/// one yet.
+/// the plan `epd` is taken as a line is: an encode request is charged at
+/// its first decision, as its pair is.
 #[test]
 fn an_admission_of_lines_and_limits_is_turned_on_with_both() {
     let mut both = admitting(single(), sends());
@@ -328,10 +369,9 @@ fn an_admission_of_lines_and_limits_is_turned_on_with_both() {
 
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
     let three_sided = limiting(presets.expect("presets"), limits, 1.0);
-    assert_eq!(
-        lacks(&three_sided),
-        ("bindings[0].admission".to_owned(), ON_UNDER_EPD)
-    );
+    let charged = validated(&three_sided).expect("in this build");
+    let admitted = charged.engine().admitted();
+    assert!(admitted.is_some_and(|admitted| admitted.has_limits() && !admitted.has_lines()));
 }
 
 /// A sessions rule that keeps its picks from the profile tells no count of

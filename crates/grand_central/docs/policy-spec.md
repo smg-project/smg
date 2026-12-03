@@ -516,7 +516,11 @@ An admission that is on is refused as not in this build in these cases:
 
 - A limit's `mode: enforce`, where an amount times the `share` is under 1.
 
-- A binding of the `epd` plan that names it.
+- A binding of the `epd` plan that names it, where it has a line under `mode: enforce`.
+  No admission holds an encode request yet.
+
+- A line that reads the `encode` pool.
+  Under `epd` a line reads the `prefill` pool or the `decode` pool.
 
 - Two bindings that name it whose profiles of one side state another `sent_ttl_ms` or `sent_report_delay_ms`, where it has a line.
 

@@ -139,7 +139,8 @@ impl PoolMembers {
 /// same room. One that keeps a booking is not judged here: the
 /// answer is its lines, for the road that keeps the booking behind the
 /// decision ([`super::hold`]) or ends it where no lease is issued
-/// ([`pair_unleased`]). `None` for every other request: no
+/// ([`pair_unleased`]), or where no lease's word ends one yet: an encode
+/// request's ask ([`super::encode`]). `None` for every other request: no
 /// admission holds it ([`held_by`]), it is not its call's first decision,
 /// or it was judged here.
 ///
@@ -288,11 +289,12 @@ pub(super) fn pair(
 /// holds.
 ///
 /// It stands ahead of the judge and of the hold, at a request's first
-/// ask: a single request's ([`super::signals::decide`]), and a pair's in
-/// the one body every entry of a pair runs ahead of its decision
-/// ([`judged`]). `late` is the request as the engine's own call made it,
-/// and `pools` are the pools its plan books, a single request's one or
-/// a pair's two: a ticket bears them.
+/// ask: a single request's ([`super::signals::decide`]), a pair's in the
+/// one body every entry of a pair runs ahead of its decision
+/// ([`judged`]), and an encode request's in the ask every entry of its
+/// lists makes ([`super::encode`]). `late` is the request as the engine's
+/// own call made it, and `pools` are the pools its plan books, a single
+/// request's one or a pair's two: a ticket bears them.
 ///
 /// What it skips is said here, once, and no caller tests it. A retry: its
 /// first attempt was charged. A decision that a placing call makes again
