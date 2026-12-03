@@ -34,7 +34,7 @@ use super::{
     command, deepseek_v3, deepseek_v3_1, deepseek_v3_2, deepseek_v4, deepseek_v4_1, dots3, ergo,
     function_gemma, gemma4, glm, glm4, gpt_oss, hy4, hy_v3, inkling, inkling2, iquest, json,
     k2_horizon, kimi, kimi_k2, kimi_k3, lfm2_5, ling, llama4, llama_nemotron, longcat, minicpm5,
-    minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain, qwen2_5, qwen3,
+    minimax_m2, minimax_m3, mistral, mistral_v13, muse_spark, olmo3, plain, qwen2_5, qwen3, ripple,
     seed_oss, steptml, xlam,
 };
 use crate::{
@@ -165,6 +165,8 @@ tables! {
     };
     /// [`ergo()`].
     Ergo => "ergo", ergo;
+    /// [`ripple()`].
+    Ripple => "ripple", ripple;
 }
 
 /// A table's row in the registry: the table, its name and the function that builds it. The rows

@@ -367,6 +367,10 @@ fn ergo() -> Box<dyn Parser> {
     Box::new(Engine::new(Table::Ergo.format(), Declared::default()))
 }
 
+fn ripple() -> Box<dyn Parser> {
+    Box::new(Engine::new(Table::Ripple.format(), Declared::default()))
+}
+
 fn forced() -> Box<dyn Parser> {
     Box::new(Engine::new(
         formats::forced(),
@@ -842,6 +846,12 @@ fn shaped_tags() -> Box<dyn Parser> {
 }
 
 const FORMATS: &[Subject] = &[
+    Subject {
+        name: "ripple",
+        new: ripple,
+        outputs: RIPPLE_OUTPUTS,
+        table: Some(Table::Ripple),
+    },
     Subject {
         name: "qwen3",
         new: qwen3,
@@ -2101,6 +2111,23 @@ const QWEN3_TAGGED_OUTPUTS: &[&str] = &[
      </parameter>\n</function>\n</tool_call>",
 ];
 
+/// The Ripple table: a thought, content and a call; a call inside a thought the model did not
+/// close; a second thought opener in the thought and a thought closer in the content; a call
+/// without its `arguments`; an answer alone; a thought and an answer; text after a call; a call
+/// cut short; a thought the end cuts; and nothing.
+const RIPPLE_OUTPUTS: &[&str] = &[
+    "<think>\nThe user asks about Paris.\n</think>\nLet me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    "<think>\nI ask the tool.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+    "<think>\none <think>two\n</think>\nthree </think>four",
+    "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>",
+    "Hello!",
+    "<think>\nThe user greets me.\n</think>\nHello!",
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\nDone.",
+    "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Par",
+    "<think>\nThe user gre",
+    "",
+];
+
 const QWEN3_OUTPUTS: &[&str] = &[
     "<tool_call>\n{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}}\n</tool_call>",
     "",
@@ -2995,6 +3022,7 @@ fn calls_are_numbered_from_zero_in_order_with_ids_that_count_from_a_nonce_of_the
 const CALLS_WITHOUT_ARGUMENTS: &[(&str, &str)] = &[
     ("qwen3", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>\n"),
     ("qwen2.5", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
+    ("ripple", "<tool_call>\n{\"name\": \"get_weather\"}\n</tool_call>"),
     (
         "qwen3 tagged",
         "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",
