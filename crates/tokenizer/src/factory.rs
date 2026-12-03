@@ -147,7 +147,12 @@ pub fn create_tokenizer_with_chat_template(
         Some("json") if tekken::is_tekken_file(path) => Ok(Arc::new(
             TiktokenTokenizer::from_tekken_file_with_chat_template(path, chat_template_path)?,
         ) as Arc<dyn traits::Tokenizer>),
-        Some("json") => create_huggingface_tokenizer(file_path, chat_template_path),
+        Some("json") => {
+            let tokenizer =
+                HuggingFaceTokenizer::from_file_with_chat_template(file_path, chat_template_path)?;
+
+            Ok(Arc::new(tokenizer) as Arc<dyn traits::Tokenizer>)
+        }
         Some("model") | Some("tiktoken") => {
             // Check if it's a tiktoken file (tiktoken.model / *.tiktoken) before assuming SentencePiece
             if is_tiktoken_file(path) {
@@ -165,7 +170,7 @@ pub fn create_tokenizer_with_chat_template(
         }
         _ => {
             // Try to auto-detect by reading file content
-            auto_detect_tokenizer(file_path, chat_template_path)
+            auto_detect_tokenizer(file_path)
         }
     };
 
@@ -186,10 +191,7 @@ fn has_qwen2_tokenizer_class(dir: &Path) -> bool {
 }
 
 /// Auto-detect tokenizer type by examining file content
-fn auto_detect_tokenizer(
-    file_path: &str,
-    chat_template_path: Option<&str>,
-) -> Result<Arc<dyn traits::Tokenizer>> {
+fn auto_detect_tokenizer(file_path: &str) -> Result<Arc<dyn traits::Tokenizer>> {
     let mut file = File::open(file_path)?;
     let mut buffer = vec![0u8; 512]; // Read first 512 bytes for detection
     let bytes_read = file.read(&mut buffer)?;
@@ -197,7 +199,8 @@ fn auto_detect_tokenizer(
 
     // Check for JSON (HuggingFace format)
     if is_likely_json(&buffer) {
-        return create_huggingface_tokenizer(file_path, chat_template_path);
+        let tokenizer = HuggingFaceTokenizer::from_file(file_path)?;
+        return Ok(Arc::new(tokenizer));
     }
 
     // Check for GGUF magic number
@@ -215,17 +218,6 @@ fn auto_detect_tokenizer(
     Err(Error::msg(format!(
         "Unable to determine tokenizer type for file: {file_path}"
     )))
-}
-
-fn create_huggingface_tokenizer(
-    file_path: &str,
-    chat_template_path: Option<&str>,
-) -> Result<Arc<dyn traits::Tokenizer>> {
-    let tokenizer = match chat_template_path {
-        Some(path) => HuggingFaceTokenizer::from_file_with_chat_template(file_path, Some(path))?,
-        None => HuggingFaceTokenizer::from_file(file_path)?,
-    };
-    Ok(Arc::new(tokenizer))
 }
 
 /// Check if the buffer likely contains JSON data

@@ -585,7 +585,7 @@ async fn a_load_from_files_parses_off_the_runtime_thread() {
     factory::create_tokenizer_with_chat_template(source, None).unwrap();
     assert!(lines.swap(0, Ordering::SeqCst) > 0);
 
-    load_from_source(source, None, false).await.unwrap();
+    load_from_source(source, None, None).await.unwrap();
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
@@ -619,7 +619,7 @@ async fn a_load_that_panics_on_the_pool_unwinds_its_step() {
 /// did before: the hub is not asked for it.
 #[tokio::test]
 async fn a_path_that_is_not_there_fails_as_it_did_on_the_runtime() {
-    let error = load_from_source("/no/such/tokenizer", None, false)
+    let error = load_from_source("/no/such/tokenizer", None, None)
         .await
         .err()
         .expect("nothing stands at the path");
@@ -876,4 +876,49 @@ async fn a_names_chat_template_and_cache_stay_its_own() {
         .as_any()
         .downcast_ref::<CachedTokenizer>()
         .is_none());
+}
+
+/// A local load that fails on its chat template falls through to the
+/// workers, as every other local failure does, where the gateway runs
+/// without remote code.
+#[tokio::test]
+async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
+    let dir = test_support::tokenizer_dir();
+    std::fs::write(dir.path().join("chat_template.jinja"), [0xff_u8, 0xfe]).unwrap();
+    let app_context = app_context(WorkerRegistry::new());
+    let mut context = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(request("unreadable", dir.path()), Arc::clone(&app_context)),
+    );
+
+    let error = LoadTokenizerStep
+        .execute(&mut context)
+        .await
+        .expect_err("no worker serves a tokenizer")
+        .to_string();
+
+    assert!(error.contains("and remotely from worker"), "{error}");
+}
+
+/// A model with no chat template answers the error it answered before the
+/// Python renderer, where the gateway runs without remote code.
+#[tokio::test]
+async fn a_model_with_no_template_answers_its_error_without_remote_code() {
+    use llm_tokenizer::chat_template::ChatTemplateParams;
+
+    let dir = test_support::tokenizer_dir();
+    let app_context = app_context(WorkerRegistry::new());
+    let entry = registered(&app_context, request("templateless", dir.path())).await;
+
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let error = entry
+        .tokenizer
+        .apply_chat_template(&messages, ChatTemplateParams::default())
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "The model has no chat template. One must be configured for the model; \
+         a request cannot supply it."
+    );
 }
