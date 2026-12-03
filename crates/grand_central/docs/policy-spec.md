@@ -1347,6 +1347,9 @@ A rule's `issue_session_id` says whether a request that brings no key is issued 
   The pin leaves at the rule's `ttl_s`, four hours by default.
   A table is full at 4,194,304 keys, and a full table records no new key.
 
+- A rule with no expiry takes no issued id: under `ttl_s: 4294967295` no such pin would leave.
+  The validator refuses the word there, at `bindings[N].sessions.issue_session_id`.
+
 The word runs in a host that issues ids.
 No shipped host does yet.
 An SMG gateway and the standalone controller refuse a spec that writes it, in these words:

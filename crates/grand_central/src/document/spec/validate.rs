@@ -1658,7 +1658,7 @@ fn check_binding_rules(
         let at = at.sub("sessions");
         check_sessions(sessions, b.routing_key.is_some(), cx, &at)?;
         if sessions.issue_session_id {
-            check_issued_id(b, cx, &at, deferred)?;
+            check_issued_id(b, sessions, cx, &at, deferred)?;
         }
     }
     let shadow = match &b.shadow {
@@ -1700,8 +1700,13 @@ fn check_binding_rules(
 /// is a header that takes an id's bytes, as a rule's own headers do. The
 /// target's header takes none where it is a session's source too: a request
 /// names a worker by the number under it, and an id is no number.
+///
+/// A client that never sends its id back leaves one pin a request. A rule
+/// that never expires sweeps none of them, so its table would fill and
+/// then pin no new session: such a rule takes no issued id.
 fn check_issued_id(
     b: &BindingSpec,
+    sessions: &SessionsSpec,
     cx: &BindingContext<'_>,
     at: &At,
     deferred: &mut Deferred,
@@ -1709,6 +1714,13 @@ fn check_issued_id(
     if !cx.issues_session_ids {
         deferred.note(at.field("issue_session_id"), "issuing a session id");
         return Ok(());
+    }
+    if sessions.ttl_s == u32::MAX {
+        return Err(SpecError::BadSessions {
+            index: cx.index,
+            name: "issue_session_id",
+            reason: "left out while ttl_s is 4294967295: an issued id's pin would never leave",
+        });
     }
     let Some(block) = b.routing_key.as_ref() else {
         return Ok(());
