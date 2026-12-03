@@ -5152,7 +5152,7 @@ An answer can be as short as the numbers with their letters.
 | 16 | `least_load`'s count of a request that is never sent | decided 2026-11-24: (a) the engine counts a send at its dispatch; turned for a pair's decode alone: (b) it is counted where its side is issued | rule 6, for `least_load` where a route refuses a request behind its selection |
 | 17 | The pick among workers that tie at the fewest requests | decided 2026-11-25: (a) the engine draws among them | rule 6, for `prefix_hash` where it places a request by load |
 | 18 | The workers a tree decision reads over a large list | decided 2026-11-26: (a) the engine reads a draw of 16 and the workers its host names | rule 6, for `cache_aware` in a tree over more than 32 workers, with its `kv-pressure` gate off |
-| 19 | A worker whose card states a context window of 0 | recorded, the answer is open: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself |
+| 19 | A worker whose card states a context window of 0 | decided 2026-12-03: (a) a window of 0 states none, and such a card gives its worker's row no window | rule 6, for a found worker whose card states 0 itself |
 
 ### Decision 1: the name of a cache partition
 
@@ -5718,8 +5718,8 @@ Stated as the largest number, the demand is met by a worker of that window, and 
 | (a) No field: a window of 0 states none. | The two differ for a card that states 0 itself, by this decision. The gateway's fill writes no window of 0: such a card was given with it. |
 | (b) The wire's field gains presence, and the engine's fact a third state. | The two agree for that card. The contract's field, its generated type and a public field of the engine change: a marked break for a card given with 0. |
 
-**Recorded, not decided.** (a) is on main.
-The maintainer's answer is open.
+**Decided 2026-12-03: (a).**
+A window of 0 states none.
 
 ## 16. The order of work
 
