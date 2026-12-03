@@ -26,6 +26,7 @@ const PLAIN: &[&str] = &[
     "connection_mode",
     "startup_worker_runtime_type",
     "zmq_engine_count",
+    "decode_zmq_engine_count",
     "policy",
     "cache_boundaries",
     "routing_key_override",

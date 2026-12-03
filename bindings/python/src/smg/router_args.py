@@ -418,6 +418,7 @@ class RouterArgs:
     decode_policy: str | None = None  # Specific policy for decode nodes in PD mode
     decode_selector: dict[str, str] = dataclasses.field(default_factory=dict)
     decode_urls: list[str] = dataclasses.field(default_factory=list)
+    decode_zmq_engine_count: int | None = None
     disable_circuit_breaker: bool = False
     disable_health_check: bool = False
     # Restore the conditional load-monitor poll gate (default: poll always)
@@ -2954,6 +2955,12 @@ class RouterArgs:
                 "engines as the first to dial declares, one for an engine that "
                 "declares none)"
             ),
+        )
+        backend_group.add_argument(
+            f"--{prefix}decode-zmq-engine-count",
+            type=_positive_int,
+            default=RouterArgs.decode_zmq_engine_count,
+            help="DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.",
         )
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",
