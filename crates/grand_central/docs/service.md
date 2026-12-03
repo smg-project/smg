@@ -392,8 +392,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The controller pushes its policy spec behind every `Welcome` where it holds one, and again at each generation that enters. A session welcomed ahead of the spec's bytes is pushed them when they arrive. It waits for no `SpecAck`.
 - A `SpecAck` ends nothing. The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
 - A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`. The controller restores the single leases they list, and `Welcome.leases_restored` counts them.
-- No pin is restored, and no pair's lease. [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
-- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3.
+- It restores the session pins they list behind the leases, and `Welcome.pins_restored` counts them. Nothing of a pair is restored. [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
+- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3. It lists no pin yet.
 
 **`Decide`.**
 
@@ -510,8 +510,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A key tells one row for each pin a decision at the call finds: its preferred worker first, its failover behind it. A key the controller does not hold tells none, and neither does one past its end.
 - The session rows come in the order the keys are asked, a key asked twice told once, and `limit` keeps the first. Models name no session: the slice tells each key whatever models are asked.
 - A session row's `idle_ms` counts from the last decision that read its key. Its `dp_rank` is the rank its worker's row states, and 0 where that worker left. Its `model` reads empty.
+- Of a pin restored from a gateway's page and not read since, `idle_ms` counts from that gateway's last request of the key. A request older than the replica's clock counts from the clock's start: a lower bound.
 - Reading a key holds one shard of the session table for one lookup. The read renews no key's idle time and makes no key.
-- The pins are the ones this replica's own decisions made: no entry of the log carries a pin.
+- The pins are the ones this replica's own decisions made, and the ones it restored from a gateway's pages: no entry of the log carries a pin.
 - The cache index's summary is five counts and no row. It sums the indexes the workers' cache events write, one a model, and with models named it sums theirs alone.
 - It counts the blocks the rows hold, a block two rows hold counted twice. Its `workers` are the rows that publish cache events: a rank of a data-parallel engine is a row. An index holds 1,024 rows, and a row stated past that is in no count.
 - A row heard from is live, or it is resyncing: a replay was asked whose batches have not arrived, or a gap left its set partial. A row not heard from yet is in neither count. A row that a resync started over reads live until its next batch.

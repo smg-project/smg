@@ -59,7 +59,7 @@ This page says what a decision books and what the service refuses. It also cover
 | The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
 | The wait for all the pages of a `Hello` | 30 seconds |
 | The leases a `Hello` counts for its pages | 65,536, held until the last page in 6 MiB |
-| The pins a `Hello` counts for its pages | 65,536, none of them kept |
+| The pins a `Hello` counts for its pages | 65,536, held until the last page in 1.5 MiB |
 | A gateway's grace after a disconnect | 10 seconds |
 | The gateways in the table | 4,096 |
 | The vetoes of a gateway | 4,096, and 8 kinds a worker |
@@ -242,6 +242,18 @@ A leader keeps its leases in memory, and no standby follows them. A replica that
 - A page says no more of its request: no tenant, no profile, and nothing a stage kept of its decision.
 - No stage of this controller decided it. The stages hear its issue and its dispatch at the restore, as they hear any lease's. A count of sends keeps the dispatch for its time limit from there, and `bucket` books the stated tokens on its worker.
 
+**What a restored pin carries.**
+
+- Behind the leases, the controller restores the session pins the pages list: a single request's pin, on a worker it lists at the page's rank. `Welcome.pins_restored` counts the pins that stand.
+- The key then holds that one worker, read last where its page says: `idle_ms` before the controller read the last page.
+- The pin ends as a key of the shortest idle time among the spec's sessions rules does. That is the rule's next sweep once the time has run out, counted from that read.
+- A pin past that end is not restored, and a key of a longer rule can be forgotten early.
+- Where no rule states an idle time the pin has no end. Under a spec with no sessions rule no pin is restored.
+- The first decision that reads the key renews it under its own rule.
+- A key that a decision of this controller began to follow keeps its pins until the controller forgets the key: no stated pin is written over them. That holds for a key it followed in an earlier term of its own, and for a key a decision claims.
+- Of two pins stated for one key, the one of the later request stands. A decision's read of a restored pin counts as a request at its instant. A pin stated on a worker the key holds already moves the key's dates alone: its pins stand in their order.
+- A pin that names no key, no worker or a rank past sixteen bits is read and not restored. Neither is a pin of a key the session table has no room for.
+
 **What a gateway that follows a controller through this crate lists.**
 
 - Its link keeps each single request's lease, from the answer the request took until the report of the lease's end leaves the link. Each `Hello` to a replica whose `Leader` answer offers protocol 3 counts them, and its pages list them.
@@ -255,7 +267,8 @@ A leader keeps its leases in memory, and no standby follows them. A replica that
 
 **What is not restored yet.**
 
-- A session's pin, idle or of a request in flight. Behind a change of leader a session is placed anew at its next request.
+- A session's pin where its gateway lists none, and no build lists a pin yet. Behind a change of leader such a session is placed anew at its next request.
+- A pair's pin. The pages list a single request's alone.
 - A pair's two sides, a chosen decode side, an encode request's lease and a lease the gateway's own engine minted. The link lists none of them.
 
 ## Updating a spec
