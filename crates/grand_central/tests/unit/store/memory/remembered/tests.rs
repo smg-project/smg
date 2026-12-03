@@ -47,7 +47,7 @@ fn single(key: Key, now: Instant) -> Sides {
 /// place is the first.
 fn keep(table: &mut Remembered, id: u64, ended: Instant) -> bool {
     let key = key(1, id);
-    table.keep(key, single(key, ended), false, ended)
+    table.keep(key, single(key, ended), false, false, ended)
 }
 
 /// Whether `table` answers gateway 1's lease `id` at `now`.
@@ -129,10 +129,11 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         keep(&mut table, id, t0);
     }
     let other = key(2, 9);
-    table.keep(other, single(other, t0), true, t0);
+    table.keep(other, single(other, t0), true, true, t0);
     // A dispatch takes the lease out, with what its filing said.
     let taken = table.take(&key(1, 1)).expect("remembered");
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
+    assert!(!taken.canary);
     assert!(!remembers(&mut table, 1, t0), "taken once");
     // A release or an end forgets it.
     table.forget(&key(1, 2));
@@ -141,7 +142,7 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
     table.forget_gateways(&[GatewayId(1)]);
     assert!(!remembers(&mut table, 3, t0) && !remembers(&mut table, 4, t0));
     let kept = table.take(&other).expect("another gateway's stands");
-    assert!(kept.keyed);
+    assert!(kept.keyed && kept.canary);
     // Each place stands until the front reaches it, whoever took its lease.
     assert_eq!(table.held(), (0, 5));
     // Its file is emptied.

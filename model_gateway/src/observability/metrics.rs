@@ -914,7 +914,7 @@ pub(crate) fn init_metrics() {
     );
     describe_gauge!(
         "smg_pd_admission_window",
-        "Running window the PD admission gate bounds a decode worker by; 0 when the engine reports none and admission is off for that worker"
+        "Running window the PD admission gate bounds a decode worker by; 0 when admission is off for that worker"
     );
 
     // Layer 3: Worker metrics

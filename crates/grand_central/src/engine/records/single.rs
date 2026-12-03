@@ -66,7 +66,8 @@ impl PoolRecords {
     /// writes it. The look-ups the draw made are paid toward the
     /// conversion of the list's reports at its end ([`super::LookUps`]).
     /// [`decide`] asks it of no request held to places: no draw answers
-    /// one, and its list is written whole.
+    /// one, and the whole pass decides it over the records at its places
+    /// ([`Self::write_held`]).
     ///
     /// `rows` is the buffer the decision lends: it grows to the list's
     /// length here where it is shorter.
@@ -156,6 +157,82 @@ impl PoolRecords {
         );
         self.paid(&singly);
         claimed
+    }
+
+    /// [`decide`]'s whole pass for a request held to places under a
+    /// profile that draws and whose filters the engine folds into its one
+    /// test of a row, as its caller has asked ([`Engine::folds`]). The
+    /// records at the places alone are written ([`Self::write_held`]). The
+    /// pass opens its set with the places, and what its looks at every row
+    /// of the list read of a row at no place moves no answer under such a
+    /// profile. The engine's whole decision then runs over the rows as it
+    /// does behind the whole write ([`Self::pass`]).
+    ///
+    /// Out of line, and handed the thread's buffers whole as [`decide`]
+    /// was: a decision held to no places holds none of this, computes
+    /// nothing for it and keeps its registers. A request held to places
+    /// pays one call. Its places are read here and not by the caller,
+    /// which asks this of a held request alone: held to none, a request
+    /// is written whole.
+    #[inline(never)]
+    fn held<const ASKED: bool>(
+        &self,
+        engine: &Engine,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        cx: &Constraints<'_>,
+        buffers: &mut Buffers,
+    ) -> Decision {
+        let Buffers {
+            whole,
+            stands,
+            scratch,
+            ..
+        } = buffers;
+        let (rows, pool_facts) = match cx.places {
+            Some(places) => self.write_held(workers, live, whole, stands, places),
+            None => self.write_over::<true, false>(workers, live, whole, stands),
+        };
+        self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
+    }
+
+    /// The engine's whole decision over `rows`, the records written for
+    /// it: [`Engine::decide`], or under `ASKED` the decision that asks the
+    /// canary of the binding it finds ([`Engine::decide_by_request`]).
+    ///
+    /// The word of the rows written whole is read where a pass kept every
+    /// row ([`Self::whole_rows`]). A request held to places keeps them all
+    /// only where its places are the whole list, and every row was written
+    /// then. A standing veto stated beside the records is written into
+    /// them first ([`vetoes::written`]).
+    // In line at both callers: a decision written whole pays no call for
+    // it.
+    #[inline(always)]
+    fn pass<const ASKED: bool>(
+        &self,
+        engine: &Engine,
+        facts: &RequestFacts<'_>,
+        pool_facts: &PoolFacts<'_>,
+        rows: &mut [Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        if engine.turns_a_set() {
+            scratch.whole(self.whole_rows(rows));
+        }
+        let written;
+        let cx = if cx.stalled.is_empty() {
+            cx
+        } else {
+            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
+            &written
+        };
+        if ASKED {
+            engine.decide_by_request(facts, pool_facts, rows, cx, scratch)
+        } else {
+            engine.decide(facts, pool_facts, rows, cx, scratch)
+        }
     }
 
     /// Whether the list rests for a request under `cx`: every worker of it
@@ -274,9 +351,20 @@ impl PoolRecords {
 /// decision is handed every worker's record ([`PoolRecords::write`]), and
 /// so is a draw that kept no worker. Both give the pick the whole write
 /// gives: a stage that answers row by row reads no other row. A request
-/// held to places ([`Constraints::places`]) is handed every record at
-/// once, at every size of its list: the whole pass opens its set with the
-/// places, and no draw answers it.
+/// held to places ([`Constraints::places`]) is the whole pass's at every
+/// size of its list: the pass opens its set with the places, and no draw
+/// answers it. Where its profile's draw would answer the request but for
+/// the places, every stage of the profile reads a row alone. So, where
+/// the engine folds the profile's filters into one test of a row and the
+/// places are a third of the list or fewer, the records at the places
+/// alone are written, over the rows the thread's last whole write of the
+/// list left: a row at no place keeps what a worker object said then.
+/// The decision still looks at every row in two places. Its rule for a
+/// list a hard filter leaves nobody of asks whether any row is over its
+/// thresholds or doubted, and a caller that reads the first target alone
+/// is answered by rank where every row's report is current. An older row
+/// moves neither answer under such a profile. Every other request held
+/// to places is handed every record at once.
 ///
 /// `facts` are the request's, as its host made them. The decision's instant
 /// is written into them here ([`RequestFacts::now_micros`]): the one `live`
@@ -449,13 +537,25 @@ fn decide_as<const ASKED: bool, const RETRY: bool>(
             // A request held to places is asked no draw at any size of its
             // list: the whole pass opens its set with the places, so no
             // draw answers it, and the draw would write every record one
-            // by one on its way there. It is written whole below, as it is
-            // under the draw's floor. The test stands here for the draw's
+            // by one on its way there. The test stands here for the draw's
             // own, which asks none ([`Engine::decide_drawn`]).
             if cx.places.is_none() {
                 return pool.draw(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                 );
+            }
+            // Its profile is one that draws. Every stage of such a profile
+            // reads a row alone, by its own word, and is handed rows
+            // written when they are asked about. The pass opens its set
+            // with the places, so their records alone are written where
+            // the engine folds the profile's filters, out of line
+            // ([`PoolRecords::held`]): the pass's looks at every row of
+            // the list then move no answer. The call takes the buffers
+            // whole and reads the places itself: the draw above computes
+            // nothing for it. Under any other profile the request is
+            // written whole below, as one held to no places is.
+            if engine.folds(drawn) {
+                return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
             }
         } else if let Some(decision) = drawn.and_then(|drawn| {
             // A key with no pin takes the list's turn, and the turn's
@@ -468,21 +568,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool>(
             return decision;
         }
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
-        if engine.turns_a_set() {
-            scratch.whole(pool.whole_rows(rows));
-        }
-        let written;
-        let cx = if cx.stalled.is_empty() {
-            cx
-        } else {
-            written = vetoes::written(engine, facts.model, facts.phase, rows, cx);
-            &written
-        };
-        if ASKED {
-            engine.decide_by_request(facts, &pool_facts, rows, cx, scratch)
-        } else {
-            engine.decide(facts, &pool_facts, rows, cx, scratch)
-        }
+        pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
     };
     with_buffers(decide)
 }

@@ -247,10 +247,10 @@ impl InProcess {
 /// ([`Engine::BY_REQUEST`]), under a document a binding of which matches
 /// by a fact of the request. No shadow stands there. Such a request is
 /// decided here alone, by its own word ([`single::ByRequest`]): named its
-/// holders where the profile that decides it reads them
-/// ([`Engine::names_holders`]), and by the whole pass with nothing kept
-/// of its prompt where another does. A request of any other model never
-/// asks.
+/// holders from the rows the profile that decides it reads
+/// ([`Engine::names_holders`]), the list's own table or a later set's,
+/// and by the whole pass with nothing kept of its prompt where that
+/// profile reads none. A request of any other model never asks.
 ///
 /// A second such word stands for a model one of whose bindings names a
 /// canary ([`Engine::SECOND_BY_REQUEST`]): its request is decided here

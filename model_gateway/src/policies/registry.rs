@@ -1052,7 +1052,8 @@ impl PolicyRegistry {
     /// Stores again the three answers the registry keeps of the spec in
     /// force on `engine`, behind the start and behind each later spec: what
     /// a pair's two decisions read, what its bindings ask of a request's
-    /// caller ([`Callers::read_spec`]), and the text questions' answer.
+    /// caller with whether it limits tokens ([`Callers::read_spec`]), and
+    /// the text questions' answer.
     /// Nothing else of the spec is kept here: every other read asks the
     /// engine at its call, the pairing word and whether the spec keeps a
     /// sample among them (`InProcess::pairing`, `InProcess::keeps_sample`).
@@ -1060,7 +1061,7 @@ impl PolicyRegistry {
         let spec = engine.spec();
         let pairs = TextNeeds::of_pairs(spec.engine());
         self.pair_text_needs.store(pairs.0, Ordering::Release);
-        self.callers.read_spec(spec.engine());
+        self.callers.read_spec(&spec);
         self.refresh_text_needs();
     }
 

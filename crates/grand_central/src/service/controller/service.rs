@@ -71,7 +71,7 @@ use super::{
     generations::{
         Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
     },
-    hello_pages::{self, Asserted, Pages},
+    hello_pages::{self, Asserted, Pages, Pinned},
     lifecycle::{self, OwnFailed},
     membership::MembershipCalls,
     principal::{self, Layer, Principal},
@@ -800,6 +800,13 @@ impl LeaseHand {
         hello_pages::restore(&self.store, &self.hand, listed, step, now)
     }
 
+    /// One step of the restore of those pages' pins at `now`
+    /// ([`hello_pages::restore_pins`]): how many of the step's pins stand.
+    pub(crate) fn pinned(&self, step: &[Pinned], now: Instant) -> u32 {
+        let listed = |id, rank| self.objects.lists_rank(id, rank);
+        hello_pages::restore_pins(&self.store, listed, step, now)
+    }
+
     /// Gives `leased` up under `reason`, for an answer that does not leave
     /// ([`wire::Leased::given_up`]).
     pub(crate) fn given_up(&self, leased: &wire::Leased, reason: ReleaseReason) {
@@ -1391,9 +1398,9 @@ impl GrandCentral for Service {
             }
         }
         let taken = self.shared.snapshot(asked, term).await?;
-        let stood = self.told_under(Instant::now())?;
+        let stood @ (leads_now, _) = self.told_under(Instant::now())?;
         if stood != under {
-            let why = if stood.0 { TAKE_OVER } else { TERM_STARTED };
+            let why = if leads_now { TAKE_OVER } else { TERM_STARTED };
             return Err(Status::unavailable(why));
         }
         Ok(Response::new(taken))

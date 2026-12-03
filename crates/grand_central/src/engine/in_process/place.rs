@@ -109,6 +109,8 @@ use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
     fmt,
+    future::Future,
+    num::NonZeroU16,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
     time::Instant,
@@ -135,7 +137,8 @@ use crate::{
     },
     engine::{
         decision::{
-            Decision, PairSide, Pick, ShedReason, Target, ADMITS, BUDGET, ENCODE_ITEMS, MAX_TARGETS,
+            Decision, PairSide, Pick, ShedReason, Target, ADMISSION_LIMIT, ADMITS, BUDGET,
+            ENCODE_ITEMS, MAX_TARGETS,
         },
         decision_engine::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
@@ -449,6 +452,13 @@ pub struct PlaceRequest<'a> {
     pub streaming: bool,
     /// The most tokens the answer may hold. Zero states none.
     pub max_output_tokens: u32,
+    /// The size in tokens of the request's body, every prompt of it, as
+    /// its host states it apart from the prompt
+    /// ([`Stated::sized`](crate::tracking::Stated::sized)). Zero states
+    /// none. No build reads it yet: the stages, a binding's match and a
+    /// send's count read the size of the prompt itself
+    /// ([`RequestFacts::prompt_size`]), which this word does not change.
+    pub body_tokens: u32,
     /// The media the request carries, by count.
     pub media: MediaCounts,
     /// What the request demands of the worker that takes it.
@@ -476,8 +486,17 @@ pub struct PlaceRequest<'a> {
     /// they left. A later decision is given the budget less the time
     /// since that read, the time of a pick's rule call among it. The
     /// rule's calls for a request that names its worker come ahead of
-    /// the read. Each decision of a pair is given all of it, and each of
-    /// an encode request.
+    /// the read. A pair's call and an encode request's count as a single
+    /// request's does: the first decision is given all of it, and each
+    /// later one what the call has left. Where the rule of such a request
+    /// is asked of its pair's two lists ahead of that decision, the clock
+    /// is read ahead of those calls too. A call with none left when a
+    /// decision is due makes none: its request is shed under `budget`,
+    /// on no side. So is one whose first decision said the wait for a
+    /// prefill's room ([`Unplaced::PrefillsFull`]), once its rule was
+    /// asked: it does not wait. Where the decision due is the one held
+    /// to the prefills of a rule that takes no decode, the call answers
+    /// the rule's own shed.
     pub budget_micros: u32,
     /// Whether the caller asks a pair's decode again behind its prefill's
     /// answer. Where the document picks the decode after the prefill, such
@@ -635,9 +654,10 @@ pub struct PlaceRequest<'a> {
     /// decision is made over the lists whole, and the rule is asked of
     /// both lists again behind it. That first decision takes no turn of
     /// a list: under the crate's own `round-robin` its picks turn a
-    /// rotation of such requests' own. The time those calls take is
-    /// counted in no budget: each decision of a pair's call is given the
-    /// request's whole budget.
+    /// rotation of such requests' own. The time those calls take is the
+    /// request's: the call's clock is read ahead of the first of them,
+    /// and each decision is given what the call has left of the budget
+    /// ([`Self::budget_micros`]).
     ///
     /// For a single request that names its
     /// worker ([`InProcess::place`]) it is asked ahead of the call's
@@ -684,16 +704,16 @@ pub struct PlaceRequest<'a> {
     /// The ticket the request waited on, where an admission held it
     /// ([`Unplaced::Held`]) and its turn came ([`InProcess::turn`]): the
     /// request is placed again by the same call, with its ticket. `None`
-    /// for a request no admission held. No build reads it yet.
+    /// for a request no admission held.
     pub ticket: Option<Ticket>,
 }
 
 impl<'a> PlaceRequest<'a> {
     /// A first attempt for `model` over `lists` that states no other fact:
     /// no prompt, no header, no id, no value for an issued id, no tenant,
-    /// no media, no demand, no encode item, nothing tried, no budget, no
-    /// second ask of a decode, no count on a decode, no ring, no rule of
-    /// its route and no ticket.
+    /// no size of its body, no media, no demand, no encode item, nothing
+    /// tried, no budget, no second ask of a decode, no count on a decode,
+    /// no ring, no rule of its route and no ticket.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -710,6 +730,7 @@ impl<'a> PlaceRequest<'a> {
             priority: 0,
             streaming: false,
             max_output_tokens: 0,
+            body_tokens: 0,
             media: MediaCounts::NONE,
             demands: Demands::default(),
             encode: None,
@@ -2095,6 +2116,12 @@ impl LendsLists for Made<'_, '_> {
 }
 
 impl Made<'_, '_> {
+    /// The ticket the request's host hands back with it, at the ticket's
+    /// turn ([`PlaceRequest::ticket`]).
+    pub(super) fn ticket(&self) -> Option<Ticket> {
+        self.request.ticket
+    }
+
     /// Whether the call sends to the worker at `place` of `list`, one
     /// worker of a target ([`RequestMaker::sends_to`]). The answer is kept
     /// in `kept`.
@@ -2251,8 +2278,9 @@ pub enum Unplaced {
         /// A caller answers by two of these names, each a constant of
         /// the crate: [`BINDING`](crate::engine::decision::BINDING), and
         /// [`TARGET_WORKER`](crate::engine::decision::TARGET_WORKER),
-        /// under which a shed is a decline whatever its reason. A
-        /// caller's refusal line can name it.
+        /// under which a shed is a decline whatever its reason. The name
+        /// of a limit's refusal is read as a type instead
+        /// ([`Unplaced::refusal`]). A caller's refusal line can name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
         /// retry hint.
@@ -2301,7 +2329,9 @@ pub enum Unplaced {
     /// ([`StageRegistry::holding_requests`](crate::stages::StageRegistry::holding_requests))
     /// keeps the request and its connection, waits for the ticket's turn
     /// ([`InProcess::turn`]) and places the request again with the ticket
-    /// ([`PlaceRequest::ticket`]). No build answers this yet.
+    /// ([`PlaceRequest::ticket`]). The ticket is one this engine's own
+    /// admission issued: a queue that a controller answers reads
+    /// [`Self::Queued`].
     Held(Ticket),
     /// The caller's admission limit alone left a pair's request no prefill
     /// ([`PairAdmission::has_capacity`](crate::engine::PairAdmission::has_capacity)):
@@ -2347,6 +2377,43 @@ pub enum Unplaced {
     /// deciding side's own and not the fleet's state: a caller answers
     /// that the decision failed, and gives no retry hint.
     Refused(DecisionRefused),
+}
+
+/// What a caller answers by where the name a request was shed under says
+/// more than its reason ([`Unplaced::refusal`]). A later name of the engine
+/// joins here, and a caller that reads this type reads no name itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// A limit of the spec in force refused the request: the engine shed
+    /// it under [`ADMISSION_LIMIT`]. A caller answers that the request is
+    /// over a rate limit.
+    Limit {
+        /// The seconds after which a retry may pass the limit: a caller's
+        /// retry hint. `None` where no retry helps, which the engine says
+        /// as a hint of zero under this name.
+        retry_after: Option<NonZeroU16>,
+    },
+}
+
+impl Unplaced {
+    /// The engine's typed word of this refusal, where the name the request
+    /// was shed under has one. The name alone decides: a shed for the same
+    /// reason under another name answers `None`, as every other answer
+    /// does, and its caller answers by the reason.
+    #[must_use]
+    pub fn refusal(&self) -> Option<Refusal> {
+        match *self {
+            Self::Shed {
+                emptied_by: ADMISSION_LIMIT,
+                retry_after_secs,
+                ..
+            } => Some(Refusal::Limit {
+                retry_after: NonZeroU16::new(retry_after_secs),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Whether `worker` can be sent to now: ready, and let through by its
@@ -2423,7 +2490,10 @@ pub(super) fn decide(
 }
 
 /// The pick of a whole decision, or why the decision placed nothing: its
-/// shed, with the reason and the stage that left nobody, or its queue.
+/// shed, with the reason and the stage that left nobody, or its queue. A
+/// queue is answered as queued whatever number it names: a controller's
+/// answer is read here, and no call of this engine knows a ticket its own
+/// admission did not issue ([`picked_own`]).
 pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
     match decision {
         Decision::Pick(pick) => Ok(pick),
@@ -2434,6 +2504,21 @@ pub(super) fn picked(decision: &Decision) -> Result<&Pick, Unplaced> {
             side: shed.side,
         }),
         Decision::Queue(_) => Err(Unplaced::Queued),
+    }
+}
+
+/// [`picked`] of a decision this engine made itself, as its own walk of a
+/// decision's targets reads it. A queue there is the hold of an admission
+/// of the engine's own spec: it hands the ticket on ([`Unplaced::Held`]),
+/// and the engine's calls of a ticket know it.
+fn picked_own(decision: &Decision) -> Result<&Pick, Unplaced> {
+    match decision {
+        Decision::Pick(pick) => Ok(pick),
+        Decision::Queue(queue) => Err(Unplaced::Held(Ticket {
+            id: queue.ticket,
+            max_wait_micros: queue.max_wait_micros,
+        })),
+        Decision::Shed(_) => picked(decision),
     }
 }
 
@@ -2509,7 +2594,9 @@ pub(super) fn walk_naming_side<'a>(
     owes: impl FnOnce((WorkerId, u16)) -> Encoders,
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
-    let pick = picked(&decided.decision)?;
+    // The decision is the engine's own: the asked road places a
+    // controller's pick by its own reads, and comes here for none.
+    let pick = picked_own(&decided.decision)?;
     let mut failed = [[None; 2]; MAX_TARGETS];
     let mut ask = || {
         for (index, target) in pick.targets.iter().enumerate() {
@@ -3078,7 +3165,8 @@ pub(super) fn first_ask(late: Option<&Made<'_, '_>>) -> bool {
 impl Call {
     /// Starts the count of the request's budget ahead of the call's first
     /// decision, for what the call does ahead of it: a rule asked of the
-    /// list there spends the request's time ([`hold_ahead`]). The first
+    /// list there spends the request's time ([`hold_ahead`]), and so does
+    /// one asked of a pair's two lists ([`pair::Ahead::of`]). The first
     /// decision is then given what is left ([`Self::left`]). No clock is
     /// read for a request that states no budget.
     fn begin(&mut self, request: &PlaceRequest<'_>) {
@@ -3741,8 +3829,9 @@ impl InProcess {
     /// prefill as its worker and the decode beside it. Where no target
     /// holds, the sides that could not be sent to are excluded, each by
     /// its own id, and a side that held stays a candidate of the next
-    /// decision, each given the request's whole budget. Behind the first
-    /// decision no target of which holds, or that sheds the request as
+    /// decision, which is given what the call has left of the request's
+    /// budget, as a single request's is. Behind the first decision no
+    /// target of which holds, or that sheds the request as
     /// saturated, the later decisions of a pair that states a rule are
     /// held to the workers the rule takes on each of its two lists, as a
     /// single request's are to those of its one: three decisions a call.
@@ -3751,11 +3840,15 @@ impl InProcess {
     /// filters leave its run nobody and a prefill with an open partner
     /// stands but for the caller's limit, the answer is
     /// [`Unplaced::PrefillsFull`], on which the caller waits for room and
-    /// places the request again. So it is where the pair's default takes a
-    /// prefill at that limit, under a profile that lists it as a hard
-    /// filter. Behind a first decision that answers so, a pair that
-    /// names no worker has its rule asked before the call waits, and its
-    /// later decisions are held to the rule's workers too.
+    /// places the request again: another call, for which its caller
+    /// states the request's budget anew. So it is where the pair's
+    /// default takes a prefill at that limit, under a profile that lists
+    /// it as a hard filter. Behind a first decision that answers so, a
+    /// pair that names no worker has its rule asked before the call
+    /// waits, and its
+    /// later decisions are held to the rule's workers too. A call none
+    /// of whose budget is left behind the rule's calls does not wait:
+    /// its request is shed under `budget`.
     ///
     /// A request with an encode request's three lists is decided over the
     /// three ([`InProcess::decide_encode_at`]), with the items it
@@ -3765,8 +3858,9 @@ impl InProcess {
     /// be sent to, the decision is given up and the engine decides again
     /// with that encoder excluded, and with each side of the pair that
     /// could not be sent to either. Behind a decision given up its call
-    /// makes three decisions at most, each given the request's whole
-    /// budget. Behind the first of them, and behind a first decision that
+    /// makes three decisions at most, each later one given what the call
+    /// has left of the request's budget. Behind the first of them, and
+    /// behind a first decision that
     /// sheds the request as saturated over a list of its pair, the rule
     /// is asked of the pair's two lists, and the later decisions are
     /// made among the workers it takes on each, as a pair's are. Its
@@ -3962,44 +4056,43 @@ impl InProcess {
     /// Waits for `ticket`'s turn. It ends at the turn, at the ticket's
     /// longest wait or at the close of the step
     /// ([`Self::close_admission`]). Dropped before it ends, it gives the
-    /// ticket up.
+    /// ticket up, as a host does whose client left. The wait stands from
+    /// this call: one dropped before its first poll gives the ticket up
+    /// too. A ticket whose turn is never asked ends five seconds behind
+    /// its turn or, with no turn, behind its longest wait. It counts
+    /// among its admission's tickets until then: [`Self::give_up`] is the
+    /// host's word for it.
     ///
-    /// No build issues a ticket yet, so no host holds one: the answer is
-    /// the turn, at once.
-    #[expect(
-        clippy::unused_async,
-        reason = "the wait of a later build: a host awaits it from the first"
-    )]
-    pub async fn turn(&'static self, ticket: Ticket) -> Turn {
-        let _ = ticket;
-        Turn::Now
+    /// The wait arms one timer, for the ticket's longest wait: a host
+    /// polls it on a runtime that has one, and arms none of its own. A
+    /// ticket that is on file no more has its turn at once: the request
+    /// asked again with it is a new arrival.
+    pub fn turn(&'static self, ticket: Ticket) -> impl Future<Output = Turn> {
+        self.turn_of(ticket.id)
     }
 
     /// Gives `ticket` up, by `reason`: its client left
     /// ([`ReleaseReason::ClientGone`]), or its host's wait was dropped
-    /// ([`ReleaseReason::Abandoned`]). The ticket ends, and the tickets
-    /// behind it move up. A ticket holds no lease, so every other reason
-    /// ends it as abandoned.
-    ///
-    /// No build issues a ticket yet: nothing is given up.
-    #[expect(
-        clippy::unused_self,
-        reason = "the engine's step of a later build: a host calls it on its engine from the first"
-    )]
+    /// ([`ReleaseReason::Abandoned`]). The ticket ends, a turn it held
+    /// frees what it booked, and the tickets behind it move up. A ticket
+    /// holds no lease, so every other reason ends it as abandoned. A
+    /// ticket that is on file no more gives nothing up: a second call is
+    /// safe. No count reads `reason` yet.
     pub fn give_up(&self, ticket: Ticket, reason: ReleaseReason) {
-        let _ = (ticket, reason);
+        let _ = reason;
+        self.given_up(ticket.id);
     }
 
     /// Ends every ticket and holds no new one: the first step of a host's
     /// shutdown. Behind it [`Self::place`] sheds a request that would take
     /// a ticket, under [`ADMISSION_CLOSED`](crate::engine::decision::ADMISSION_CLOSED).
-    ///
-    /// No build holds a ticket yet: nothing ends.
-    #[expect(
-        clippy::unused_self,
-        reason = "the engine's step of a later build: a host calls it on its engine from the first"
-    )]
-    pub fn close_admission(&self) {}
+    /// A ticket whose turn came stands: its host places its request, or
+    /// gives it up. A second close ends nothing, and any thread may call
+    /// it. The tickets are this engine's own: one a controller issued is
+    /// its controller's to end.
+    pub fn close_admission(&self) {
+        self.close_tickets();
+    }
 
     /// Places `request` by the controller's answer its host holds for it,
     /// and by this engine where it holds none: one placing call for a host

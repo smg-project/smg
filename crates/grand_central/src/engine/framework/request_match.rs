@@ -309,7 +309,9 @@ fn first(bindings: &[Entry], model: &str, phase: Phase) -> Option<usize> {
 /// Two checks of a document ask it. A host keeps one table of a list's
 /// holders. So two bindings that share a request name there one profile
 /// that reads who holds a prompt, or two that are named alike
-/// ([`Self::second_holders`]).
+/// ([`Self::second_holders`]). A host that reads holders by the profile
+/// keeps a table for each set of rows, and is told the sets
+/// ([`Self::rows_apart`]).
 ///
 /// And a host asks what a pair's plan decides of a model alone, ahead of
 /// a request's facts. A decode decided after its prefill may state a
@@ -406,26 +408,69 @@ impl<'a> BesideAPair<'a> {
     /// that would stand a second such profile for its model is one the
     /// binding cannot take.
     pub(crate) fn second_holders(&self, named: &[Option<HoldersNamed>]) -> Option<usize> {
+        (0..self.bindings.len()).find(|&second| {
+            let later = |&phase: &Phase| self.later_at(named, second, phase).is_some();
+            PHASES.iter().any(later)
+        })
+    }
+
+    /// The profile the binding at `second` names for `phase`, by its
+    /// place, where it is the later of two that read who holds a prompt
+    /// by rows of their own: a binding ahead that shares a request of the
+    /// phase with it ([`Self::share_at`]) names another such profile, and
+    /// the two are not named alike ([`HoldersNamed`]).
+    fn later_at(&self, named: &[Option<HoldersNamed>], second: usize, phase: Phase) -> Option<u16> {
         // The profile the binding at `at` resolves `phase` to, by its
         // place, with its words: where it reads holders.
-        let reads = |at: usize, phase: Phase| {
+        let reads = |at: usize| {
             let index = profile_index(&self.bindings[at], phase)?;
             let by = named.get(usize::from(index))?.as_ref()?;
             Some((index, by))
         };
+        let (other, as_named) = reads(second)?;
         // Two profiles at the phase, each reads holders, by rows of its own.
-        let apart = |first: usize, second: usize, phase: Phase| {
-            let two = reads(first, phase).zip(reads(second, phase));
-            two.is_some_and(|((own, by), (other, as_named))| own != other && !by.alike(as_named))
+        let apart = |first: usize| {
+            reads(first).is_some_and(|(own, by)| own != other && !by.alike(as_named))
         };
-        (0..self.bindings.len()).find(|&second| {
-            (0..second).any(|first| {
-                let shared = |&phase: &Phase| {
-                    apart(first, second, phase) && self.share_at(first, second, phase)
+        let shared = |first: usize| apart(first) && self.share_at(first, second, phase);
+        (0..second).any(shared).then_some(other)
+    }
+
+    /// The set of rows each profile reads, by the profile's place, for an
+    /// engine whose host keeps a table of holders by the profile
+    /// ([`Engine::rows_apart`]): zero for a profile that reads the table a
+    /// list keeps by its model, and a set's number, from one, for each
+    /// later profile of two that read rows of their own
+    /// ([`Self::later_at`]). Later profiles that are named alike share a
+    /// set.
+    ///
+    /// A profile left at zero reads the list's own table rightly. Each
+    /// binding ahead of its own that shares a request with it names that
+    /// profile, one named alike, or one that reads no holder. And the
+    /// first of a model's bindings whose profile reads holders names the
+    /// list's table ([`Engine::asked_holders`]).
+    pub(crate) fn rows_apart(&self, named: &[Option<HoldersNamed>]) -> Vec<u16> {
+        let mut sets = vec![0; named.len()];
+        // The first profile of each set, by the set's place.
+        let mut firsts: Vec<u16> = Vec::new();
+        let words = |at: u16| named.get(usize::from(at)).and_then(Option::as_ref);
+        for second in 0..self.bindings.len() {
+            for &phase in &PHASES {
+                let Some(later) = self.later_at(named, second, phase) else {
+                    continue;
                 };
-                PHASES.iter().any(shared)
-            })
-        })
+                let alike = |first: &u16| {
+                    let two = words(*first).zip(words(later));
+                    *first == later || two.is_some_and(|(first, by)| first.alike(by))
+                };
+                let set = firsts.iter().position(alike).unwrap_or_else(|| {
+                    firsts.push(later);
+                    firsts.len() - 1
+                });
+                sets[usize::from(later)] = u16::try_from(set + 1).unwrap_or(u16::MAX);
+            }
+        }
+        sets
     }
 }
 
@@ -802,9 +847,10 @@ impl Engine {
     /// binding of the request's phase reads the holders, and the profile
     /// the request resolves to reads them by its own stages
     /// ([`Self::profile_reads_affinity`] by a request). A model's requests
-    /// are decided by more profiles than one there, and a host keeps one
-    /// table of holders a list: a request another profile decides is named
-    /// no holder, and nothing is kept of where its prompt went. `false`
+    /// are decided by more profiles than one there: a request whose profile
+    /// reads none is named no holder, and nothing is kept of where its
+    /// prompt went. The answer is the word of the request's rows
+    /// ([`Self::resolves_to_holders`]): zero where it is named none, and
     /// where no binding takes the request.
     ///
     /// A host asks it of a request whose list keeps the word of such a
@@ -821,8 +867,12 @@ impl Engine {
     )]
     #[cold]
     #[inline(never)]
-    pub(crate) fn names_holders(&self, facts: &RequestFacts<'_>) -> bool {
-        self.phase_needs[slot(facts.phase)].affinity && self.resolves_to_holders(facts)
+    pub(crate) fn names_holders(&self, facts: &RequestFacts<'_>) -> u16 {
+        if self.phase_needs[slot(facts.phase)].affinity {
+            self.resolves_to_holders(facts)
+        } else {
+            0
+        }
     }
 
     /// [`Self::names_holders`] for a request whose list keeps the word of
@@ -833,7 +883,7 @@ impl Engine {
     #[cfg(feature = "in-process")]
     #[cold]
     #[inline(never)]
-    pub(crate) fn reads_holders_itself(&self, facts: &RequestFacts<'_>) -> bool {
+    pub(crate) fn reads_holders_itself(&self, facts: &RequestFacts<'_>) -> u16 {
         debug_assert!(
             self.phase_needs[slot(facts.phase)].affinity,
             "the list's word says a binding of the phase reads holders"
@@ -841,12 +891,15 @@ impl Engine {
         self.resolves_to_holders(facts)
     }
 
-    /// Whether the profile the request of `facts` resolves to reads who
-    /// holds a prompt by its own stages.
+    /// The rows the request of `facts` is named its holders from, by the
+    /// profile it resolves to: `0` where that profile reads no holder by
+    /// its own stages, and where no binding takes the request; `1` for
+    /// the table a host keeps of a list by its model; above it a set of
+    /// rows of the profile's own ([`Self::rows_apart`]).
     #[inline(always)]
-    fn resolves_to_holders(&self, facts: &RequestFacts<'_>) -> bool {
+    fn resolves_to_holders(&self, facts: &RequestFacts<'_>) -> u16 {
         self.resolve_of(facts, facts.phase)
-            .is_some_and(|(_, index, _)| self.profile_needs[usize::from(index)].affinity)
+            .map_or(0, |(_, index, _)| self.rows_word[usize::from(index)])
     }
 
     /// The binding that names `model` and `phase` first, with its place,

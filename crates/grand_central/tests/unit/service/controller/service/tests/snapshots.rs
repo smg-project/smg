@@ -118,21 +118,6 @@ impl Pair {
     }
 }
 
-/// The leader's address that the `NotLeader` of `refused` names. The
-/// details say the refusal's code and words again beside it.
-fn holder(refused: &Status) -> String {
-    let details = RpcStatus::decode(refused.details()).expect("a google.rpc.Status");
-    assert_eq!(
-        (details.code, details.message.as_str()),
-        (refused.code() as i32, refused.message())
-    );
-    let [detail] = details.details.as_slice() else {
-        panic!("one detail: {details:?}");
-    };
-    let named = proto::NotLeader::decode(detail.value.as_slice()).expect("a NotLeader");
-    named.leader_address
-}
-
 /// The operators' snapshot on the leader, under a spec store: the
 /// header, the rows as an operator reads them and the spec's status. A
 /// row registered under a URL with userinfo is told by the id and the

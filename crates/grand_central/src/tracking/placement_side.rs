@@ -175,6 +175,10 @@ struct Told {
     of: Of,
     /// What a handle last reported.
     reported: Option<End>,
+    /// The tokens the side's readers stated ([`SideEnd::add_tokens`]): the
+    /// request's and its answer's, each summed.
+    tokens_in: u32,
+    tokens_out: u32,
     /// The instant the side was dropped at, where its placement still owed
     /// an event then.
     dropped: Option<Instant>,
@@ -324,13 +328,18 @@ impl Of {
 impl Drop for Told {
     /// The side's end, once the side and every handle on it are gone: with
     /// the outcome last reported, or with none at the instant the side was
-    /// dropped at. Nothing is said where the placement owed no event at
-    /// that drop.
+    /// dropped at. An outcome carries the tokens the side's readers stated,
+    /// added to what its reporter wrote there. Nothing is said where the
+    /// placement owed no event at that drop.
     fn drop(&mut self) {
         let Some(at) = self.dropped else {
             return;
         };
-        let end = self.reported.unwrap_or(End { at, outcome: None });
+        let mut end = self.reported.unwrap_or(End { at, outcome: None });
+        if let Some(outcome) = &mut end.outcome {
+            outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
+            outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
+        }
         self.of.ended(self.side, end);
     }
 }
@@ -454,6 +463,8 @@ impl PlacementSide {
             side,
             of,
             reported: None,
+            tokens_in: 0,
+            tokens_out: 0,
             dropped: None,
         }));
         Self {
@@ -810,6 +821,21 @@ impl SideEnd {
             at,
             outcome: Some(outcome),
         });
+    }
+
+    /// The answer this handle's holder read took `tokens_in` tokens of its
+    /// request and gave `tokens_out`: what a host says through its own
+    /// handle ([`RequestEnd::add_tokens`](super::RequestEnd::add_tokens)).
+    /// Each call adds, saturating, so each reader of a side states its
+    /// part. The outcome the side ends with carries the two sums. A side
+    /// that ends with no outcome states none.
+    pub(crate) fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
+        let Some(told) = &self.0 else {
+            return;
+        };
+        let mut told = told.lock();
+        told.tokens_in = told.tokens_in.saturating_add(tokens_in);
+        told.tokens_out = told.tokens_out.saturating_add(tokens_out);
     }
 }
 

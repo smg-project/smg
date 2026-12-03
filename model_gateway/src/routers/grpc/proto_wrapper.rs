@@ -309,6 +309,47 @@ impl ProtoGenerateResponse {
         }
     }
 
+    /// The prompt's and the output's token counts a `Complete` reports.
+    /// `None` for a chunk and for an empty response.
+    pub(crate) fn complete_counts(&self) -> Option<(u32, u32)> {
+        macro_rules! of_complete {
+            ($wire:ident, $response:expr) => {
+                match &$response.response {
+                    Some($wire::generate_response::Response::Complete(complete)) => {
+                        Some((complete.prompt_tokens, complete.completion_tokens))
+                    }
+                    Some($wire::generate_response::Response::Chunk(_)) | None => None,
+                }
+            };
+        }
+        match self {
+            Self::Sglang(response) => of_complete!(sglang, response),
+            Self::Vllm(response) => of_complete!(vllm, response),
+            Self::Trtllm(response) => of_complete!(trtllm, response),
+            Self::Mlx(response) => of_complete!(mlx, response),
+            Self::TokenSpeed(response) => of_complete!(tokenspeed, response),
+        }
+    }
+
+    /// The output tokens a chunk of a `Delta` stream carries
+    /// ([`ChunkSemantics`]): such a stream's chunks are its output's count,
+    /// and its `Complete` states the last chunk's tokens again. `None` for a
+    /// `Complete`, for an empty response, and for a chunk of a `Cumulative`
+    /// stream, whose `Complete` reports the output whole. Which shape
+    /// carries deltas is `chunk_semantics`' to say, and a case holds this
+    /// to it.
+    pub(crate) fn delta_tokens(&self) -> Option<u32> {
+        match self {
+            Self::Vllm(response) => match &response.response {
+                Some(vllm::generate_response::Response::Chunk(chunk)) => {
+                    Some(chunk.token_ids.len() as u32)
+                }
+                Some(vllm::generate_response::Response::Complete(_)) | None => None,
+            },
+            Self::Sglang(_) | Self::Trtllm(_) | Self::Mlx(_) | Self::TokenSpeed(_) => None,
+        }
+    }
+
     /// The prepared layout a prefill side exports ahead of its output (SGLang
     /// only): the bytes of a control item, one with neither a chunk nor a
     /// complete, that carries any. `None` for an item with output, for a
@@ -777,25 +818,77 @@ pub enum ProtoStream {
 /// tells nothing: a client that left, a reading the gateway gave up. The
 /// engine then hears that end as it did before. A stream that is one of a
 /// batch's tells through the end the batch shares ([`SharedEnd`]).
+///
+/// A clean end states the request's tokens ahead of its report
+/// ([`RequestEnd::add_tokens`]): the prompt's count and the output's, as
+/// the frames the stream passed stated them. A failure states none.
+/// Neither does a stream its reader's own stop ended: the frames that
+/// passed ahead of the stop are not its whole count. One of a batch's
+/// streams adds its part through the end the batch shares, and one that
+/// states none leaves the batch's count a lower bound.
 pub struct ReportedStream {
     inner: ProtoStream,
-    end: RequestEnd,
+    end: CountedEnd,
     /// The end a batch's streams share, where this is one of them: its own
     /// handle is empty then.
     among: Option<Arc<SharedEnd>>,
 }
 
+/// The handle a layer tells its stream's end through, beside the tokens
+/// the frames that passed stated. They are counted by the rules a
+/// request's usage is made by: the prompt's once, the greatest a choice
+/// reports, and the choices' outputs summed. An answer read whole and a
+/// `Cumulative` stream state each choice's output on its `Complete`
+/// (`TokenCounts::of`). A `Delta` stream's output is the tokens its chunks
+/// carried: its `Complete` states the last chunk's again and adds nothing
+/// (`ChatStreamUsage`). The counts are the engine's own: a choice it
+/// streamed on past its reader's stop, to that choice's end, counts its
+/// tail too.
+#[derive(Default)]
+struct CountedEnd {
+    handle: RequestEnd,
+    tokens_in: u32,
+    tokens_out: u32,
+    /// Whether a chunk of a `Delta` stream passed: the output is then the
+    /// chunks' count, and no `Complete` adds to it.
+    by_chunks: bool,
+}
+
 impl ReportedStream {
-    /// The stream met `item`: an end is told, a response is not looked at.
+    /// The stream met `item`. A `Complete` is read for its two counts and
+    /// a chunk of a `Delta` stream for the tokens it carries: no other
+    /// response is looked at. An end is told, a clean one behind the counts
+    /// it states.
     #[inline]
     fn met(&mut self, item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) {
         let failure = match item {
-            Some(Ok(_)) => return,
+            Some(Ok(response)) => {
+                if let Some((prompt, output)) = response.complete_counts() {
+                    self.end.tokens_in = self.end.tokens_in.max(prompt);
+                    // Behind a `Delta` stream's chunks a `Complete` states
+                    // the last chunk's tokens again: the chunks were the count.
+                    if !self.end.by_chunks {
+                        self.end.tokens_out = self.end.tokens_out.saturating_add(output);
+                    }
+                } else if let Some(delta) = response.delta_tokens() {
+                    self.end.by_chunks = true;
+                    self.end.tokens_out = self.end.tokens_out.saturating_add(delta);
+                }
+                return;
+            }
             Some(Err(status)) => Some(status),
             None => None,
         };
-        let mut end = std::mem::take(&mut self.end);
-        if let Some(shared) = self.among.take() {
+        let counted = std::mem::take(&mut self.end);
+        let mut end = counted.handle;
+        let shared = self.among.take();
+        if failure.is_none() {
+            match &shared {
+                Some(shared) => shared.add_tokens(counted.tokens_in, counted.tokens_out),
+                None => end.add_tokens(counted.tokens_in, counted.tokens_out),
+            }
+        }
+        if let Some(shared) = shared {
             end = shared.take(failure.is_some());
         }
         match failure {
@@ -1487,6 +1580,10 @@ impl ProtoStream {
         // Nothing unwinds between the take and the write that follows it.
         let empty = Self::Fanout(FanoutStream::new(Vec::new()));
         let inner = std::mem::replace(over, empty);
+        let end = CountedEnd {
+            handle: end,
+            ..CountedEnd::default()
+        };
         let mut layer = ReportedStream { inner, end, among };
         if let Some(held) = held {
             layer.met(held.as_ref());
@@ -1496,8 +1593,9 @@ impl ProtoStream {
 
     /// The reader's own stop ended the generation while the engine streamed
     /// on. The answer is whole, so the stream tells Grand Central the
-    /// worker's 200 as at a clean end ([`ReportedStream`]). It is then
-    /// dropped un-marked, which aborts the engine's tail.
+    /// worker's 200 as at a clean end ([`ReportedStream`]), with no tokens:
+    /// the frames that passed are not its whole count. It is then dropped
+    /// un-marked, which aborts the engine's tail.
     ///
     /// A streaming reader's stream over a classic request is the watch for
     /// its client over the tracked layer over its worker's own stream, and
@@ -1531,6 +1629,7 @@ impl ProtoStream {
     #[inline(never)]
     fn tell_stop(&mut self) {
         if let Some(reported) = self.reported() {
+            (reported.end.tokens_in, reported.end.tokens_out) = (0, 0);
             reported.met(None);
         }
     }
@@ -2100,6 +2199,10 @@ mod tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/proto_wrapper/watched_tests.rs"]
 mod watched_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/grpc/proto_wrapper/token_tests.rs"]
+mod token_tests;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/grpc/proto_wrapper/output_logprob_tests.rs"]

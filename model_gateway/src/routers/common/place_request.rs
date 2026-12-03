@@ -24,9 +24,12 @@ use std::sync::{
 };
 
 use axum::http::HeaderMap;
-use smg_grand_central::engine::{
-    fingerprint, worker_id, Engine, FixedFacts, HashSeeds, HeaderRead, PlaceRequest, PromptEntry,
-    TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
+use smg_grand_central::{
+    document::AppliedSpec,
+    engine::{
+        fingerprint, worker_id, FixedFacts, HashSeeds, HeaderRead, PlaceRequest, PromptEntry,
+        TextKey, TokenKey, WorkerId, WorkerLists, WorkerRule,
+    },
 };
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
 
@@ -49,7 +52,9 @@ use crate::{
 ///
 /// It reads each of a request only where a binding of the spec in force
 /// matches by it, or for the tenant where a canary names its requests by
-/// their tenants ([`Engine::asks_of_callers`]). A tenant is stated by the
+/// their tenants
+/// ([`Engine::asks_of_callers`](smg_grand_central::engine::Engine::asks_of_callers)).
+/// A tenant is stated by the
 /// fingerprint of its key, hashed at that read. A band is the class of the
 /// request's priority header under its tenant's highest class, the two
 /// steps admission resolves it by ([`Class::admitted`]), by its number
@@ -57,10 +62,17 @@ use crate::{
 /// one test of one word, in the engine's arm, and nothing of its caller is
 /// looked up: a classic placement never makes the call that asks
 /// ([`Stated`]).
+///
+/// The same word says whether an admission of the spec in force states a
+/// limit of tokens ([`AppliedSpec::limits_tokens`]). A route that holds its
+/// request's body and charges it to a tenant then states the body's own
+/// size beside its caller ([`Self::states_sized`]), and under every other
+/// spec the body is not walked for it. A route that would send a body on
+/// unread hands the request back to be read ([`Self::states_unread`]).
 #[derive(Default)]
 pub(crate) struct Callers {
-    /// What a binding of the spec in force matches by: [`Self::TENANTS`],
-    /// [`Self::BANDS`], both, or zero for neither.
+    /// What the spec in force asks: [`Self::TENANTS`], [`Self::BANDS`],
+    /// [`Self::SIZES`], any of them together, or zero for none.
     asked: AtomicU8,
     /// Each tenant's highest class, by the priority scheduler's settings:
     /// set once, at the start of a gateway whose scheduler is on.
@@ -73,15 +85,19 @@ impl Callers {
     const TENANTS: u8 = 1;
     /// A binding of the spec in force matches by a priority band.
     const BANDS: u8 = 2;
+    /// An admission of the spec in force states a limit of tokens.
+    const SIZES: u8 = 4;
 
-    /// Reads again what the spec in force on `engine` asks of a caller: at
-    /// the start, behind each spec a worker's label puts in force, and
-    /// behind each spec this gateway's controller pushes.
-    pub(crate) fn read_spec(&self, engine: &Engine) {
-        let (tenants, bands) = engine.asks_of_callers();
+    /// Reads again what `spec`, the spec in force, asks of a caller and
+    /// whether it limits tokens: at the start, behind each spec a worker's
+    /// label puts in force, and behind each spec this gateway's controller
+    /// pushes. The three answers are stored as one word.
+    pub(crate) fn read_spec(&self, spec: &AppliedSpec) {
+        let (tenants, bands) = spec.engine().asks_of_callers();
         let tenants = if tenants { Self::TENANTS } else { 0 };
         let bands = if bands { Self::BANDS } else { 0 };
-        self.asked.store(tenants | bands, Ordering::Release);
+        let sizes = if spec.limits_tokens() { Self::SIZES } else { 0 };
+        self.asked.store(tenants | bands | sizes, Ordering::Release);
     }
 
     /// Takes the priority scheduler's word of each tenant's highest class,
@@ -104,7 +120,8 @@ impl Callers {
     }
 
     /// [`Self::states`] for a route that looks its request's meta up:
-    /// `caller` is called only under a spec that matches by a caller.
+    /// `caller` is called only under a spec that matches by a caller or
+    /// limits tokens, the specs whose word is not zero.
     #[inline]
     pub(crate) fn states_by<'m>(
         &self,
@@ -118,12 +135,53 @@ impl Callers {
         }
     }
 
+    /// [`Self::states`] for a route that holds its request's body. Under a
+    /// spec with a limit of tokens the record states the body's own size
+    /// too: `tokens`, the route's count of the body, is called under such
+    /// a spec and under no other. The test is the one [`Self::states`]
+    /// makes: a spec that asks nothing pays that one word for the caller
+    /// and the size together.
+    #[inline]
+    pub(crate) fn states_sized(
+        &self,
+        stated: Stated,
+        headers: Option<&HeaderMap>,
+        caller: Option<&RouteRequestMeta>,
+        tokens: impl FnOnce() -> u32,
+    ) -> Stated {
+        match self.asked.load(Ordering::Relaxed) {
+            0 => stated,
+            asked if asked & Self::SIZES == 0 => self.read(stated, asked, headers, caller),
+            asked => self.read(stated.sized(tokens()), asked, headers, caller),
+        }
+    }
+
+    /// [`Self::states_by`] for a route that would send its request's body
+    /// on unread. `None` under a spec with a limit of tokens: the limit
+    /// charges the body's own size, which a header must not set, so the
+    /// route hands the request back to be read. The test is the one
+    /// [`Self::states`] makes.
+    #[inline]
+    pub(crate) fn states_unread<'m>(
+        &self,
+        stated: Stated,
+        headers: Option<&HeaderMap>,
+        caller: impl FnOnce() -> Option<&'m RouteRequestMeta>,
+    ) -> Option<Stated> {
+        match self.asked.load(Ordering::Relaxed) {
+            0 => Some(stated),
+            asked if asked & Self::SIZES != 0 => None,
+            asked => Some(self.read(stated, asked, headers, caller())),
+        }
+    }
+
     /// [`Self::states`] under a spec that matches by a tenant or by a
     /// band, `asked` saying which. A request whose route hands no meta
     /// states no caller: it is of no tenant and in band zero. A class is
     /// never read unclamped: where the scheduler's settings were not
-    /// handed, every request is in band zero. Out of line: a spec that
-    /// matches by neither never comes here.
+    /// handed, every request is in band zero. Under a spec that asks a
+    /// body's size alone the caller's two facts stay zero. Out of line: a
+    /// spec that asks nothing never comes here.
     #[cold]
     #[inline(never)]
     fn read(
@@ -351,6 +409,11 @@ pub(crate) fn stated_facts(workers: &[Arc<dyn Worker>]) -> Box<[FixedFacts]> {
 ///   as the route states them for the engine alone ([`Stated::tenant`],
 ///   [`Stated::priority`]): each where the spec in force matches by it
 ///   ([`Callers`]), and zero under every other spec, which states none.
+/// - The size of the request's body, as the route states it for the engine
+///   alone ([`Stated::body_tokens`]): under a spec with a limit of tokens,
+///   where the gateway's own limiter charges the route, and zero everywhere
+///   else. It rides beside the prompt, which stays what the stages place
+///   the request by.
 ///
 /// Neither the inputs nor what a route states hold a media count or a
 /// budget, so this function states none. The maker of an encode request
@@ -383,6 +446,7 @@ pub(crate) fn place_request<'a>(
         .candidate_filter
         .map(|rule| -> WorkerRule<'a> { rule });
     request.max_output_tokens = stated.max_output_tokens;
+    request.body_tokens = stated.body_tokens;
     request.tenant_hash = stated.tenant;
     request.priority = stated.priority;
     request.explain_id_header = Some(request_id::OWN_REQUEST_ID.as_str());
@@ -430,9 +494,9 @@ mod tests {
 
     /// Each input a placement function takes reaches the engine under the
     /// field that names it, over the list its caller hands, with the output
-    /// limit its route states for the engine alone and the name of the
-    /// header that holds the gateway's own id of the request, and the
-    /// request states nothing else.
+    /// limit and the body's size its route states for the engine alone and
+    /// the name of the header that holds the gateway's own id of the
+    /// request, and the request states nothing else.
     #[test]
     fn a_request_states_what_its_placement_inputs_hold() {
         let tokens = [7_u32, 8, 9];
@@ -463,7 +527,7 @@ mod tests {
             candidate_filter: Some(&filter),
             tried: &engines,
         };
-        let stated = Stated::of_limit(Some(256));
+        let stated = Stated::of_limit(Some(256)).sized(48);
         let request = place_request(
             MODEL,
             WorkerLists::Single(lent),
@@ -501,8 +565,10 @@ mod tests {
         let admits = request.admits.expect("a rule");
         assert!(!admits(fleet[0].as_ref()) && admits(fleet[1].as_ref()));
 
-        // The body's output limit, as the route stated it for the engine.
+        // The body's output limit, as the route stated it for the engine,
+        // and the body's own size, apart from the prompt of three ids.
         assert_eq!(request.max_output_tokens, 256);
+        assert_eq!(request.body_tokens, 48);
         // The gateway's own id of the request, by the name of the header
         // that holds it and by no word: the engine reads the value off the
         // request's headers, and finds none where the route hands no
@@ -544,6 +610,7 @@ mod tests {
         assert!(request.prompt.tokens.is_none());
         assert_eq!(request.prompt.seeds, seeds);
         assert_eq!(request.max_output_tokens, 0, "a route that states no limit");
+        assert_eq!(request.body_tokens, 0, "a route that states no size");
 
         // A request pinned to a wire states the number of that wire's
         // runtime and transport as its one demand. What else the wire holds

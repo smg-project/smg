@@ -310,8 +310,13 @@ impl Authority {
 
     /// A certificate for `127.0.0.1` and its key, as PEM.
     fn issue(&self, name: &str) -> (String, String) {
+        self.issue_to("127.0.0.1", name)
+    }
+
+    /// A certificate that names `host` alone, and its key, as PEM.
+    fn issue_to(&self, host: &str, name: &str) -> (String, String) {
         let key = KeyPair::generate().unwrap();
-        let mut params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        let mut params = CertificateParams::new(vec![host.to_owned()]).unwrap();
         params.distinguished_name.push(DnType::CommonName, name);
         let cert = params.signed_by(&key, &self.issuer).unwrap();
         (cert.pem(), key.serialize_pem())
@@ -363,6 +368,141 @@ async fn a_keeper_authenticates_with_the_configured_tls_files() {
     })
     .await
     .expect("the keeper takes a snapshot over mutual TLS within five seconds");
+}
+
+/// A block that decodes and is no certificate.
+const NO_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+
+/// The file at `path` as the root of a dial, under the name a host set it
+/// by.
+fn root_at(path: &std::path::Path) -> PemFile {
+    PemFile::of("--root-file", path.to_str().unwrap().to_owned())
+}
+
+/// The files a host may name as the root of its dial, under `dir`, where
+/// `root` is an authority's certificate. Each stands with the words the
+/// check says of it behind its setting and its path, and a file a dial can
+/// use stands with none. They are a path nobody can read, a file of words,
+/// a block that decodes and is no certificate, a block cut short behind the
+/// root, the root, and the root beside a block that is no certificate. The
+/// block cut short is the root's first four lines again, with no end.
+fn root_files(dir: &std::path::Path, root: &str) -> Vec<(std::path::PathBuf, Option<String>)> {
+    let missing = dir.join("missing.pem");
+    let reason = std::fs::read(&missing).unwrap_err();
+    let cut: Vec<&str> = root.lines().take(4).collect();
+    let cut = format!("{root}\n{}\n", cut.join("\n"));
+    let none = " holds no certificate";
+    let written = [
+        ("words.pem", "words that are no certificate\n", Some(none)),
+        ("hollow.pem", NO_CERTIFICATE, Some(none)),
+        ("cut.pem", &cut, Some(" holds a block that does not decode")),
+        ("root.pem", root, None),
+        ("beside.pem", &format!("{root}\n{NO_CERTIFICATE}"), None),
+    ];
+    let mut files = vec![(missing, Some(format!(": {reason}")))];
+    for (name, text, fault) in written {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        files.push((path, fault.map(str::to_owned)));
+    }
+    files
+}
+
+/// The check of a root file refuses each file no dial can use in words of
+/// the setting and the path, with the fault behind them: the system's
+/// reason for a path nobody can read, no certificate, or a block that does
+/// not decode. The words hold nothing of the file. It passes the root, and
+/// the root beside a block that is no certificate.
+#[test]
+fn the_check_of_a_root_file_refuses_in_words_of_its_setting_and_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Authority::mint("controller-ca").pem;
+    for (path, fault) in root_files(dir.path(), &root) {
+        let shown = path.to_str().unwrap();
+        let said = fault.map_or(Ok(()), |fault| Err(format!("--root-file {shown:?}{fault}")));
+        let checked = root_at(&path).check_as_root();
+        assert_eq!(checked.map_err(|refused| refused.to_string()), said);
+    }
+}
+
+/// A replica that leads under a certificate of `authority` that names
+/// `host` alone. It asks no certificate of its caller.
+async fn leading_as(authority: &Authority, host: &str) -> Leading {
+    let (cert, key) = authority.issue_to(host, "controller");
+    let tls = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
+    Leading::under(Some(tls), |_| quiet()).await
+}
+
+/// A dial of `address` under `root` alone, as far as it gets: whether the
+/// keeper's own endpoint builds over the file, and whether it reaches the
+/// controller there, with the line of the failure where it does not.
+async fn dial(address: SocketAddr, root: &std::path::Path) -> (bool, Result<(), String>) {
+    let settings = WorkerFollowerSettings {
+        tls: Some(Tls::of(root_at(root), None)),
+        ..settings(address)
+    };
+    match settings.endpoint(&settings.address).await {
+        Err(error) => (false, Err(with_sources(&error))),
+        Ok(endpoint) => {
+            let reached = endpoint.connect().await;
+            (
+                true,
+                reached.map(drop).map_err(|error| with_sources(&error)),
+            )
+        }
+    }
+}
+
+/// The check passes the files under which a dial reaches its controller,
+/// and no other. The controller serves under a certificate of the
+/// authority whose root the files hold. A file with no certificate is the
+/// check's alone to refuse: the dial's own endpoint builds over it with an
+/// empty store, and proves no controller.
+#[tokio::test]
+async fn the_check_passes_the_root_files_a_dial_reaches_its_controller_under() {
+    time::timeout(WAIT, async {
+        install_crypto_provider();
+        let authority = Authority::mint("controller-ca");
+        let leader = leading_as(&authority, "127.0.0.1").await;
+        let dir = tempfile::tempdir().unwrap();
+        for (path, fault) in root_files(dir.path(), &authority.pem) {
+            let checked = root_at(&path).check_as_root().is_ok();
+            let (built, reached) = dial(leader.address, &path).await;
+            assert_eq!(checked, reached.is_ok(), "{path:?}: {reached:?}");
+            let empty = fault.as_deref() == Some(" holds no certificate");
+            assert_eq!(built, checked || empty, "{path:?}: {reached:?}");
+        }
+    })
+    .await
+    .expect("six dials end within five seconds");
+}
+
+/// A dial holds its controller's certificate to the host of the address it
+/// dials. Two controllers serve under certificates of one authority, and
+/// both dials trust that authority's root. The dial reaches the controller
+/// whose certificate names the address's host, and not the one whose
+/// certificate names another host alone: its endpoint builds, and the dial
+/// fails at the certificate.
+#[tokio::test]
+async fn a_dial_reaches_no_controller_whose_certificate_lacks_the_dialed_host() {
+    time::timeout(WAIT, async {
+        install_crypto_provider();
+        let authority = Authority::mint("controller-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.pem");
+        std::fs::write(&root, &authority.pem).unwrap();
+
+        let named = leading_as(&authority, "127.0.0.1").await;
+        let (_, reached) = dial(named.address, &root).await;
+        assert_eq!(reached, Ok(()), "a certificate that names the dialed host");
+
+        let other = leading_as(&authority, "controller.example").await;
+        let (built, reached) = dial(other.address, &root).await;
+        let line = reached.expect_err("a certificate that names another host alone");
+        assert!(built && line.contains("certificate"), "{line}");
+    })
+    .await
+    .expect("two dials end within five seconds");
 }
 
 fn grpc<T: prost::Message>(

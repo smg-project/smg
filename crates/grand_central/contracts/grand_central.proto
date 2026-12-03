@@ -271,8 +271,7 @@ message Locality {
 // A controller of this build reads the pages, each within the Hello's
 // deadline of the frame before it and all within six such deadlines of the
 // Hello, and restores the leases they list
-// (LeaseAssertion). It reads past `pins` and restores none: a session's
-// pin, idle or of a request in flight, is lost at a change of leader. The
+// (LeaseAssertion), then the pins (Pin). No build lists a pin yet. The
 // Welcome follows the last page. A frame of another kind in a page's place
 // ends the session with FAILED_PRECONDITION, and a page behind a Welcome
 // with UNIMPLEMENTED. A page that reads wrong ends it with
@@ -352,7 +351,32 @@ message LeaseAssertion {
   bool chosen = 7;
 }
 
-// A session pin the gateway holds.
+// A session pin the gateway holds: the requests of the key went to this
+// worker, the last one `idle_ms` ago.
+//
+// A controller of this build restores the pin of a single request's key
+// where it lists the worker at this rank. A key that a decision of its own
+// began to follow keeps its pins until the controller forgets the key, and
+// so does a key a decision claims: no stated pin is written there. Of two
+// pins stated for one key the one of the later request stands, and a
+// decision's read of a restored pin counts as a request at its instant. A
+// pin stated on a worker the key holds already moves the key's dates
+// alone: its pins stand in their order, as behind a request the controller
+// itself sent to a pin the key held.
+//
+// The key's own rule is not known until a decision reads it. So the pin
+// ends as a key of the shortest idle time among the sessions rules of the
+// document in force does: at that rule's first sweep at or after the end
+// of its idle time, counted from that last request. The controller dates
+// that request `idle_ms` before its read of the last page, so a pin can
+// stand longer by the time its pages took. One past that end is not
+// restored, and a key of a longer rule can be forgotten early. Where no
+// rule states an idle time the pin has no end.
+//
+// A pin that names no key, no worker or a rank past sixteen bits is read
+// and not restored: no field of a pin ends the session. No pin is restored
+// under a document with no sessions rule, nor for a key the session table
+// has no room for.
 message Pin {
   // The session's value (Identity in policy_plugin.proto: the key within
   // `model` and its phase), never the key's own fingerprint.
@@ -360,6 +384,7 @@ message Pin {
   fixed64 worker_id = 2;
   uint32 dp_rank = 3;
   uint32 idle_ms = 4;
+  // Not read: the key is within its model already.
   string model = 5;
 }
 
@@ -455,7 +480,9 @@ message Welcome {
   // already, filed again, or remembered for their Dispatched. 0 where the
   // Hello sent no page.
   uint32 leases_restored = 12;
-  // No build restores a pin: 0.
+  // How many of the pins the Hello's pages listed stand restored: written
+  // to the session table, or held there already on the worker the page
+  // names. 0 where the Hello sent no page.
   uint32 pins_restored = 13;
   // How many of the Hello's vetoes the controller holds: fewer than listed
   // when an entry had nothing remaining, repeated another, or named a worker
@@ -1057,7 +1084,7 @@ message WorkerRow {
   // field. A row whose wire is not HTTP states none, and so does a row
   // under TLS, where the transport's own negotiation picks. A number this
   // contract does not name reads as unset. A reader that knows no such
-  // field reads every row as unset. No build writes or reads it yet.
+  // field reads every row as unset.
   HttpVersion http_version = 34;
 }
 
@@ -1556,8 +1583,10 @@ message SessionRow {
   // The rank the worker's row states. 0 where the worker left: its pin
   // stands for a time behind it.
   uint32 dp_rank = 3;
-  // Since the last decision that read the key. The field's largest value
-  // stands for a longer time.
+  // Since the last decision that read the key. Of a key restored from a
+  // gateway's page and not read since: since that gateway's last request
+  // of it (Pin.idle_ms). The field's largest value stands for a longer
+  // time.
   uint32 idle_ms = 4;
   // Empty in a snapshot's row: the table keeps the session's value, which
   // holds its model's name no more.

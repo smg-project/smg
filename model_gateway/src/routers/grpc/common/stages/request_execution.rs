@@ -8253,8 +8253,12 @@ pub(crate) mod tests {
         // streams read to their end, in that order, and the end heard.
         let orders: [([&'static str; 2], &[usize], &str); 4] = [
             (["13", "0"], &[0, 1], "completed ServerError 500"),
-            (["0", "13"], &[0, 1], "completed ServerError 500"),
-            (["0", "0"], &[0, 1], "completed Ok 200"),
+            (
+                ["0", "13"],
+                &[0, 1],
+                "completed ServerError 500 in 1 out 12",
+            ),
+            (["0", "0"], &[0, 1], "completed Ok 200 in 2 out 24"),
             (["0", "0"], &[1], "completed Cancelled"),
         ];
         for (statuses, read, end_heard) in orders {

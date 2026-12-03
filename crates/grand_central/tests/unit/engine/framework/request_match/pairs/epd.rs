@@ -263,13 +263,19 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
 /// as a pair's does: an encode request's pass decides its pair under the
 /// binding its request takes. A host that says the sum of the placing
 /// calls says that word, and takes the rule alike. The stock catalog
-/// refuses the rule in the words of every plan, by its path. An `epd`
-/// binding's canary is refused by the canary's path, in the words of every
-/// document.
+/// refuses the rule in the words of every plan, by its path.
+///
+/// An `epd` binding's canary stays refused beside a match, by the
+/// canary's path and in words that name the plan, as a pair's is: a host
+/// that hands a later decode its pair's first decision takes it in a
+/// document that asks nothing. A host that does not say that word refuses
+/// the canary by its own word, beside a match and beside none.
 #[test]
 fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refused() {
     const EVERY_PLAN: &str = "a sessions rule in a document that matches by a fact of the request";
     const SESSIONS: &str = r#","sessions":{"sticky_header":"x-tier"}"#;
+    const CANARY: &str =
+        "a canary on a binding of the epd plan in a document that matches by a fact of the request";
     let stock = StageRegistry::builtin();
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let profiles = r#"{"encode":"first","prefill":"second","decode":"third"}"#;
@@ -308,20 +314,27 @@ fn an_epd_bindings_sessions_rule_stands_beside_a_match_and_its_canary_stays_refu
         }
     }
 
-    // The canary, under a host that hands a later decode its first
-    // decision, beside a match and beside none. Its profile decides for no
-    // other request.
+    // The canary. A host that hands a later decode its first decision
+    // takes it beside no match, and refuses it beside one.
     let says = StageRegistry::builtin().following_first_decisions();
     let two = r#"{"encode":"first","prefill":"second","decode":"second"}"#;
     let canary = r#","canary":{"profiles":{"decode":"third"},"percent":5}"#;
     let sided = rest(two, canary);
     let asks = format!(r#"{{{SIZED},"plan":"epd","profiles":{two}}}"#);
+    let beside = format!("{asks},{sided}");
+    assert!(document(&sided).validate_in(&says, &[]).is_ok(), "{sided}");
+    assert_eq!(
+        lacks(refusal(&beside, &says)),
+        ("bindings[1].canary".to_owned(), CANARY),
+        "{beside}"
+    );
+    // The stock catalog does not say the word.
     for (bindings, path) in [
-        (sided.clone(), "bindings[0].canary"),
-        (format!("{asks},{sided}"), "bindings[1].canary"),
+        (&sided, "bindings[0].canary"),
+        (&beside, "bindings[1].canary"),
     ] {
         assert_eq!(
-            lacks(refusal(&bindings, &says)),
+            lacks(refusal(bindings, &stock)),
             (path.to_owned(), "a canary under the epd plan"),
             "{bindings}"
         );

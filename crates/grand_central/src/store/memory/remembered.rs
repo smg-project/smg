@@ -15,10 +15,20 @@
 //! a lease on file: the record's own side, or a pair's decode where its
 //! prefill had ended.
 //!
-//! Two pairs are not kept. A pair with a side in flight stays on file by
-//! that side, and the side its deadline ended there takes no later
-//! dispatch. A pair a side of which an earlier word released as abandoned
-//! leaves the file as it did: a lease filed again is told by that state.
+//! **A pair with a side in flight** stays on file by that side, and is
+//! kept too, as the end found it: the side that waited reads issued, and
+//! the other dispatched. While the lease stands on file, a dispatch on the
+//! side its deadline ended takes that side up again there, and the kept
+//! lease leaves. Where the side in flight ends first, the lease leaves the
+//! file and its end is written here ([`Remembered::settle`]): from there it
+//! is a lease that left the file, as above. A kept lease whose side still
+//! reads dispatched while no lease stands on file left the file whole, by
+//! a release, a record filed over it or its gateway's end: it files
+//! nothing, and leaves at the dispatch that names it.
+//!
+//! One pair is not kept: a pair a side of which another word released as
+//! abandoned. It leaves the file as it did: a lease filed again is told by
+//! that state.
 //!
 //! **Two bounds, whichever comes first.** A file remembers a lease for
 //! [`REMEMBERED_FOR`] from its end, and the last [`REMEMBERED`] ends at
@@ -58,8 +68,11 @@ use rustc_hash::FxHashMap;
 
 use super::Key;
 use crate::{
-    store::{leases::Sides, GatewayId},
-    tracking::lease::{REMEMBERED, REMEMBERED_FOR},
+    store::{
+        leases::{LeaseState, Sides},
+        GatewayId,
+    },
+    tracking::lease::{Side, REMEMBERED, REMEMBERED_FOR},
 };
 
 /// One lease as the end of its dispatch deadline found it: both its parts,
@@ -67,11 +80,18 @@ use crate::{
 /// when that end came.
 pub(super) struct Kept {
     /// Both parts as the end found them: each side that waited still reads
-    /// issued, so the lease is filed again as it stood.
+    /// issued, so the lease is filed again as it stood. A side that was in
+    /// flight reads dispatched until its end is written
+    /// ([`Remembered::settle`]).
     pub(super) sides: Sides,
     /// Whether the lease counted for its key on file, as its filing said:
     /// filed again, it counts the same.
     pub(super) keyed: bool,
+    /// Whether the binding's canary decided the pair, as the door of the
+    /// pair's decision filed it beside the decode side. `sides` holds no
+    /// such word, so it is kept here: filed again, the pair's decode call
+    /// follows the same decision. No single's lease says it.
+    pub(super) canary: bool,
     /// When the deadline's pass ended it: its age counts from here.
     ended: Instant,
 }
@@ -101,11 +121,19 @@ const AGED_AN_END: usize = 2;
 
 impl Remembered {
     /// Keeps the lease the deadline's pass ended at `ended`, under `key`,
-    /// as the pass found it. Aged places leave first, [`AGED_AN_END`] of
-    /// them at most, then the oldest place where the file holds
-    /// [`REMEMBERED`]. `true` where the first place is new: its file's
-    /// pass is asked for it.
-    pub(super) fn keep(&mut self, key: Key, sides: Sides, keyed: bool, ended: Instant) -> bool {
+    /// as the pass found it: with `keyed`, and with `canary`, a pair's
+    /// word of its first decision ([`Kept::canary`]). Aged places leave
+    /// first, [`AGED_AN_END`] of them at most, then the oldest place where
+    /// the file holds [`REMEMBERED`]. `true` where the first place is new:
+    /// its file's pass is asked for it.
+    pub(super) fn keep(
+        &mut self,
+        key: Key,
+        sides: Sides,
+        keyed: bool,
+        canary: bool,
+        ended: Instant,
+    ) -> bool {
         self.let_aged_go(ended, AGED_AN_END);
         let places = self.0.as_deref().map_or(0, |tables| tables.order.len());
         if places >= REMEMBERED {
@@ -117,6 +145,7 @@ impl Remembered {
         let kept = Kept {
             sides,
             keyed,
+            canary,
             ended,
         };
         tables.leases.insert(key, Box::new(kept));
@@ -140,12 +169,14 @@ impl Remembered {
     /// bound of the places lets it go for no later end, and the dispatch
     /// its restore hands in the same step finds it ([`Self::take`]). Its
     /// age counts from `held` all the same. One the file remembers under
-    /// the key leaves its place behind, empty.
+    /// the key leaves its place behind, empty. A page lists single leases
+    /// alone, so a held lease says no canary.
     #[cfg(feature = "controller")]
     pub(super) fn hold(&mut self, key: Key, sides: Sides, keyed: bool, held: Instant) {
         let kept = Kept {
             sides,
             keyed,
+            canary: false,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
@@ -173,6 +204,25 @@ impl Remembered {
     pub(super) fn forget(&mut self, key: &Key) {
         if let Some(tables) = &mut self.0 {
             tables.leases.remove(key);
+        }
+    }
+
+    /// Writes the end `side` took into the pair remembered under `key`:
+    /// the lease was kept while that side was in flight on file, and it
+    /// left the file at that side's end, `ended`. From here it reads as a
+    /// lease that left the file, at its own age: the side its deadline
+    /// ended reads issued, and `side` as it ended. A file that remembers
+    /// no lease under the key writes nothing: the lease passed a bound.
+    pub(super) fn settle(&mut self, key: &Key, side: Side, ended: LeaseState) {
+        let Some(tables) = &mut self.0 else {
+            return;
+        };
+        let Some(kept) = tables.leases.get_mut(key) else {
+            return;
+        };
+        match &mut kept.sides.decode {
+            Some(decode) if side == Side::Decode => decode.state = ended,
+            _ => kept.sides.record.state = ended,
         }
     }
 

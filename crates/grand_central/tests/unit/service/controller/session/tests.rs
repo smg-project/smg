@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     document::{AppliedSpec, PolicySpec},
-    engine::view::{Role, WireModes, WorkerId},
+    engine::view::{Role, Session, WireModes, WorkerId},
     service::{
         controller::{
             config::Scope,
@@ -48,7 +48,7 @@ use crate::{
             },
             generations::{tests::switched, Format},
             hello_pages::{
-                tests::{page, single},
+                tests::{keyed_document, page, pin, single},
                 LEASES_MAX,
             },
             lifecycle::tests::{a_completed, a_dispatched, a_released, worker},
@@ -1362,6 +1362,70 @@ async fn a_new_leader_restores_the_leases_its_gateways_pages_list_ahead_of_its_w
     assert_eq!(state(1), None, "its end found the lease");
     assert!(matches!(state(3), Some(LeaseState::Dispatched { .. })));
     assert_eq!(load(), 2);
+}
+
+/// A leader that took none of a gateway's decisions learns its session
+/// pins from the pages too, behind the leases. The `Welcome` counts the
+/// pins that stand, and the session table holds each key on its page's
+/// worker. A pin on a worker this replica does not list is read and not
+/// restored.
+#[tokio::test]
+async fn a_new_leader_restores_the_pins_its_gateways_pages_list_behind_the_leases() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let running = AppliedSpec::validate(&keyed_document(600, 60)).expect("a valid document");
+    bed.store.apply(running).expect("above the unbound start");
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let Some(Frame::Hello(said)) = hello(GATEWAY).frame else {
+        panic!("a Hello");
+    };
+    let counts = proto::Hello {
+        lease_count: 1,
+        pin_count: 3,
+        ..said
+    };
+    let listed = proto::HelloPage {
+        pins: vec![
+            pin(41, served.0, 30),
+            pin(42, served.0 + 1, 30),
+            pin(43, served.0, 5),
+        ],
+        ..page(
+            vec![proto::LeaseAssertion {
+                worker_id: served.0,
+                dispatched: true,
+                ..single(1)
+            }],
+            true,
+        )
+    };
+
+    let mut session = open(bed.addr).await;
+    session.send(frame(0, Some(Frame::Hello(counts)))).await;
+    session.send(frame(0, Some(Frame::HelloPage(listed)))).await;
+    let answer = session.frame().await;
+    let Some(controller_frame::Frame::Welcome(welcome)) = answer.frame else {
+        panic!("a Welcome answers the last page: {answer:?}");
+    };
+    assert_eq!((welcome.leases_restored, welcome.pins_restored), (1, 2));
+    let pinned = |key: u64| {
+        let key = Session::from_raw(key);
+        MemoryStore::with_snapshot(&bed.store, |world| {
+            world.spec().engine().sessions().pins(key)
+        })
+    };
+    assert_eq!(pinned(41), Some([served, WorkerId(0)]));
+    assert_eq!(pinned(42), None, "on a worker that is not listed");
+    assert_eq!(pinned(43), Some([served, WorkerId(0)]));
 }
 
 /// A stream that is let go once its pages are restored, ahead of its

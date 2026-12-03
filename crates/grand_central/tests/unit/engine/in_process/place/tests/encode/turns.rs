@@ -6,7 +6,7 @@
 use super::{
     super::pair::{
         rows::{partners, stated, Answer, SATURATED},
-        turns::{by_size, LONG, SHORT},
+        turns::{by_size, turn_about, LONG, SHORT},
     },
     *,
 };
@@ -150,6 +150,55 @@ fn a_ruled_encode_request_is_held_ahead_where_its_facts_choose_its_binding() {
             }
         }
     }
+}
+
+/// The hold reads an `epd` binding's canary as it reads a pair binding's:
+/// the canary is the request's pair's. Under a binding whose own pickers
+/// keep no order and a canary whose prefill profile takes turns, a rule
+/// that refuses the first of three prefills sends six requests the canary
+/// takes to the two others turn about, with an item or with none.
+#[test]
+fn a_ruled_encode_request_is_held_ahead_where_its_bindings_canary_takes_turns() {
+    let stages = StageRegistry::builtin().following_first_decisions();
+    let preset = "power_of_two";
+    let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
+    document.generation = 1;
+    document.view.headers.insert(0, "x-canary".to_owned());
+    let mut lent = PolicySpec::preset("round_robin").expect("a built-in preset");
+    let next = lent.profiles.remove("round_robin");
+    let next = next.expect("the preset's profile");
+    document.profiles.insert("next-prefill".into(), next);
+    let sides = r#"{ "prefill": "next-prefill" }"#;
+    let canary = format!(r#"{{ "profiles": {sides}, "header": {{ "name": "x-canary" }} }}"#);
+    document.bindings[0].canary = serde_json::from_str(&canary).ok();
+    assert!(document.bindings[0].canary.is_some(), "{canary}");
+    let spec = AppliedSpec::validate_in(&document, &stages, &[]);
+    let engine = hosted(InProcess::new(spec.expect("a valid document")));
+    let carried: &dyn HeaderRead = &[("x-canary", "on")];
+    let keys = [Identity::plain("item")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    for (kind, item) in KINDS {
+        let three = Three::of([3, 3, 2], |_, _| false);
+        let first = three.id(0, 0);
+        let admits = |worker: &dyn Worker| worker_id(worker) != first;
+        let placed = |_| {
+            let lists = three.lists((&[PLAIN; 2], &[1, 1, 1]));
+            let request = PlaceRequest {
+                admits: Some(&admits),
+                encode: item.then_some(items),
+                headers: carried,
+                ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
+            };
+            let placement = engine.place(&request).expect("a placement");
+            three.places(&placement).0
+        };
+        let six: Vec<usize> = (0..6).map(placed).collect();
+        assert!(turn_about(&six), "{kind}: {six:?}");
+    }
+    assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
 /// An encode request whose rule takes no worker of a list of its pair

@@ -184,21 +184,20 @@ A host can add stages of its own in three ways:
 
 - An SMG gateway that asks a standalone service for an encode request that names its worker or carries no item, or for an encode request's later decode. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription, a pair and a pair's later decode.
 - An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt but the encode requests named above, and for a pair's later decode.
-- An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
+- An SMG gateway under a standalone service that presents its client certificate to a followed worker. HTTP/2 on a clear-text URL to a followed worker that discovery did not find by an `http://` address.
 - An SMG gateway that presents a certificate of its own to a standalone service. Under `--grand-central-ca-cert-path` it proves the service's certificate, and the service takes the gateway's name as told.
-- A worker named by a number for a pair under a labelled binding, where the decode's side alone reads the number. The request is declined under `target-worker`.
 - A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.
 - A pair plan beside such a match, outside one case. A `pd-pair` or an `epd` binding can match on a prompt size or a header where the engine runs in its host's own process. The standalone service and `override: allowed` on such a binding stay refused.
 - A tenant or a priority on an `epd` binding beside such a match. Every host refuses each. A `pd-pair` binding takes each where a binding of one profile does.
 - A decode profile or an encode profile chosen by the request. `pd-pair` or `epd` bindings that can take one model's requests name one decode profile, one encode profile, one `overload` block and the same labels. They differ in the rest of `match`, in the prefill profile and in `sessions`.
-- Two profiles with `prefix-affinity` or `warmup-slice` for one model's requests beside such a match, where the two read rows of their own. Two that read the same rows are taken, and so is one a model. No side of a `pd-pair` or an `epd` binding can name one.
-- An admission that is on in an SMG gateway and in the standalone service. Each refuses it until a gateway shows its counts. A host that links the library runs `mode: log-only`, unless its catalog says `keying_by_binding`.
-- An admission's `enforce` mode. It is refused, with a `share` under 1, a line that reads a signal, the `epd` plan and a binding's labels. So is an admission beside a `rule_placed: untold` sessions rule. A judged request books no part of a line ahead of its send.
+- In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own. An SMG gateway takes them. Two that read the same rows are taken everywhere. No side of a `pd-pair` or an `epd` binding can name one.
+- An admission that is on in an SMG gateway and in the standalone service. Each refuses it until a gateway shows its counts. A host that links the library runs one, unless its catalog says `keying_by_binding`: under `log-only`, and `enforce` where it holds requests. [The admission step](docs/admission.md) is the design.
+- An admission's `share` under 1 beside `log-only`, a line that reads a signal, the `epd` plan and a binding's labels. Each is refused. So is an admission beside a `rule_placed: untold` sessions rule. Under `log-only` a judged request books no part of a line ahead of its send.
 - An admission's rate limits. A spec lists them under `limits`, and each is checked for its shape. No build counts one yet, so an admission that is on and states a limit is refused. [The rate limit](docs/rate-limit.md) is the design.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
-- A `canary` under `epd`.
-- A pair's `canary` in the standalone service. A host takes it where its catalog says that a later decode is handed its pair's first decision (`StageRegistry::following_first_decisions`). An SMG gateway says so. The standalone service takes that word off every catalog, and refuses a spec that writes one.
-- A pair's `canary` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
+- A `canary` profile for the encode side of `epd`. A canary under `epd` decides its pair, and each item's encoder runs the binding's own encode profile.
+- A `canary` under `epd` by `tenants`. An encode request states no caller yet, so every host refuses a spec that writes one.
+- A `canary` under `pd-pair` or `epd` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 - A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 

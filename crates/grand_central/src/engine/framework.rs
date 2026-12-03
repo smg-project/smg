@@ -93,7 +93,7 @@ use canary::{OWN, TAKEN};
 pub use encode::{EncodeItems, EncodePlaced, EncodePool, EncoderFacts};
 use engines::{run_engines, run_owned};
 #[cfg(feature = "in-process")]
-pub(crate) use issuing::{Issuing, Stood};
+pub(crate) use issuing::{Holding, Issuing, Stated, Stood};
 pub use keyed::PoolRows;
 #[cfg(feature = "in-process")]
 pub(crate) use pair::FollowsBy;
@@ -1941,9 +1941,11 @@ impl Buffers {
 
     /// The one row `number` reaches among the rows kept, left as the set's
     /// one row ([`named_row`]): `false`, and no row, where it reaches none.
+    /// `counted` are the rows the number counts where they are more than
+    /// the rows kept ([`Counted`]).
     #[inline(always)]
-    fn name_row(&mut self, number: u32) -> bool {
-        named_row(&mut self.kept, number)
+    fn name_row(&mut self, number: u32, counted: Option<Counted<'_>>) -> bool {
+        named_row(&mut self.kept, number, counted)
     }
 
     /// The combined scores of the rows kept, a pass's survivors or the rows
@@ -2918,7 +2920,10 @@ fn only(classes: &[u32]) -> Option<u32> {
 /// states a number beside its places opens with the one row the number
 /// reaches among those its classes keep
 /// ([`Constraints::target_worker`]), here and so in every pass that asks
-/// this half again: `target-worker` where it reaches none.
+/// this half again: `target-worker` where it reaches none. Where its host
+/// counts the number over more places than the side's
+/// ([`Constraints::counted`]), the number counts the rows at those that
+/// the classes keep, and reaches a row only where it is one of the side's.
 ///
 /// A pool a hard filter empties is put to the set's all-vetoed rule before
 /// its stage is returned ([`vetoed::emptied`]). Where the rule steers, the
@@ -2953,8 +2958,11 @@ fn filter(
             // The decode a pair's request names: the row its number reaches
             // among these, and the side's one row. A number past them
             // leaves no row, and none for the all-vetoed rule to steer to.
+            // So does a number that reaches a place its host counts and the
+            // side may not take ([`Constraints::counted`]).
             if let Some(number) = cx.target_worker {
-                if !buf.name_row(number) {
+                let counted = cx.counted.map(|places| (places, candidates, classes));
+                if !buf.name_row(number, counted) {
                     return Some(TARGET_WORKER);
                 }
             }
@@ -4812,6 +4820,27 @@ const PICKS_IN_ORDER: &str = "passthrough";
 /// ([`Engine::made_by_a_catalog`]).
 const DRAWS_ONE: [&str; 2] = ["best", "random"];
 
+/// The crate's own pickers, by name, that read no score: the rotation
+/// takes its turn, `random` draws, and `passthrough` takes the first row
+/// its test keeps, whatever a scorer wrote of a row. So a scorer beside
+/// one of them moves no pick. `best` is not listed: it takes the best
+/// score, and draws only among scores that tie. The names are read as the
+/// rotation's is ([`TURNS_ITS_SET`]): only for an engine whose builder
+/// says a catalog made its pickers ([`Engine::made_by_a_catalog`]).
+const PICKS_BY_NO_SCORE: [&str; 3] = ["passthrough", "random", "round-robin"];
+
+/// The crate's own scorer, by name, that only scores: `least-cost` as a
+/// document's build makes it where no term of it names a send or a
+/// signal. That type's own doc says what puts it here. Under a picker
+/// that reads no score ([`PICKS_BY_NO_SCORE`]) nothing reads what such a
+/// scorer writes, so the engine leaves it unasked at a single request's
+/// place ([`Engine::leave_unasked`]). The name does not tell the type: a
+/// build makes another under it for a term that names a send, and a third
+/// for one that names a signal. The one reader of this list tells them
+/// apart by what the builder says of the profile. The name is read as the
+/// pickers' are: only for an engine a catalog made.
+const ONLY_SCORES: &str = "least-cost";
+
 /// Which of the crate's own pickers a profile's picker is, of the three
 /// kinds that pick among a part of a list as among a list: one kind at the
 /// most. The builder that made the pickers says it
@@ -4882,6 +4911,46 @@ impl Engine {
                 *in_order = profile.picker.name() == PICKS_IN_ORDER;
             }
         }
+    }
+
+    /// Says which profiles' scorers are left unasked at a single request's
+    /// place, as the document road does behind its build ([`Self::built`]).
+    /// Such a profile's picker is one of the crate's own that read no
+    /// score ([`PICKS_BY_NO_SCORE`]), and each of its scorers is the
+    /// crate's own that only scores ([`ONLY_SCORES`]). The scorer's name
+    /// stands for three types, and two of them do more than score.
+    /// `sent_of` says, beside each profile, the count of sends a stage of
+    /// it asked its build for: the build makes the type that reads sends
+    /// where a term names one. A profile any stage of which asked for
+    /// that count is asked whole. The type that reads a signal says that
+    /// it reads the signal cells ([`Needs::signal_cells`]). A profile of
+    /// no scorer is said the same word, and nothing reads it there: no
+    /// scorer of it can stand in the way.
+    ///
+    /// The one reader of the two lists, asked once a build. An engine
+    /// built in code is not asked: a stage of any name there may be its
+    /// host's own.
+    pub(crate) fn leave_unasked(&mut self, sent_of: &[Option<usize>]) {
+        let only_scores = |stage: &WeightedScorer| {
+            stage.scorer.name() == ONLY_SCORES && !stage.scorer.needs().signal_cells
+        };
+        let profiles = self.profiles.iter().zip(sent_of);
+        for (unasked, (profile, sent)) in self.unasked.iter_mut().zip(profiles) {
+            *unasked = PICKS_BY_NO_SCORE.contains(&profile.picker.name())
+                && sent.is_none()
+                && profile.scorers.iter().all(only_scores);
+        }
+    }
+
+    /// Whether the scorers of the profile at `position` are left unasked
+    /// at a single request's place ([`Self::leave_unasked`]): one pick
+    /// decides such a place as it decides a place of no scorer
+    /// ([`Self::place_for`]). No for a position past this document's
+    /// profiles, and for every profile of an engine built in code.
+    #[inline]
+    pub(crate) fn scorers_unasked(&self, position: u16) -> bool {
+        let unasked = self.unasked.get(usize::from(position));
+        unasked.is_some_and(|unasked| *unasked)
     }
 
     /// Which of the crate's own pickers that pick among a part of a list
@@ -5835,29 +5904,29 @@ impl Glob {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct NamedBy {
     /// The cap of each list: `0` where the profile is named no row.
-    cap: u32,
+    pub(crate) cap: u32,
     /// The one ruling its warm-up stages rule by: `None` where it holds
     /// no such stage, and where two of them rule by different numbers.
-    rule: Option<WarmUpRule>,
+    pub(crate) rule: Option<WarmUpRule>,
     /// Whether its pool keeps the record of sent prefixes for it: a stage
     /// of it reads them, in the rows it is named or in the column it is
     /// handed whole.
-    sent: bool,
+    pub(crate) sent: bool,
     /// Whether it reads a request's holders from the record of sent
     /// prefixes alone: a scorer of it reads the record and none reads the
     /// holders from the index.
-    sent_alone: bool,
+    pub(crate) sent_alone: bool,
     /// Whether it reads a request's holders in a tree alone: its scorers
     /// read sent prefixes alone, and no filter of it nor its picker reads
     /// the holders from the index. Read under a tree index, where the
     /// index then names it nothing.
-    tree_alone: bool,
+    pub(crate) tree_alone: bool,
     /// Its accounting time in milliseconds, the longest any prefix stage
     /// of it writes above zero: `0` where none does. Under it the record
     /// of sent prefixes speaks for every worker of a list whose model's
     /// index holds a block, while a placement is inside the time
     /// ([`Engine::accounting_for`]).
-    accounting: u32,
+    pub(crate) accounting: u32,
     /// The test a naming that fills its cap is held to: the profile's
     /// filters, asked of a row ahead of its naming.
     held: Held,
@@ -6306,6 +6375,16 @@ pub struct Engine {
     /// ([`Self::reads_sent_for`], [`Self::reads_sent_alone_for`]) and
     /// the test a full cap is held to ([`Self::keeps_for`]).
     named_by: Vec<NamedBy>,
+    /// Per profile, the rows a request it decides is named its holders
+    /// from, under a document that matches by a fact of the request
+    /// ([`Self::names_holders`]): `0` where the profile reads no holder,
+    /// `1` for the table a host keeps of a list by its model
+    /// ([`Self::holders`]), and above it a set of rows of the profile's
+    /// own ([`Self::rows_apart`]).
+    rows_word: Vec<u16>,
+    /// The highest word of [`Self::rows_word`]: 2 and above where a
+    /// profile reads rows of its own.
+    most_rows: u16,
     /// Per profile, its filters as one test of a row, where the engine
     /// holds every one itself ([`RowTests::of`]). A decision that draws
     /// first asks it about a row in place of a call a filter, a whole
@@ -6319,6 +6398,12 @@ pub struct Engine {
     /// kind at the most. A labelled place reads this one word
     /// ([`Self::own_picker`]). No profile's is in an engine built in code.
     own_pickers: Box<[Option<OwnPicker>]>,
+    /// Per profile, whether its scorers are left unasked at a single
+    /// request's place ([`Self::scorers_unasked`]): its picker reads no
+    /// score and each of its scorers only scores, by the word of the
+    /// builder that made the stages ([`Self::leave_unasked`]). No
+    /// profile's are in an engine built in code.
+    unasked: Box<[bool]>,
     /// Each mask a binding is held to ([`Self::hold_to_labels`]), once and
     /// ascending, kept as the validator holds each binding. A list reads
     /// the order of its cuts here ([`Self::label_masks`]), and a labelled
@@ -7585,13 +7670,31 @@ fn carries_a_column(facts: &RequestFacts<'_>) -> bool {
     !facts.affinity.is_empty() || facts.named.is_some()
 }
 
+/// The rows a decode's number counts where its host counts it over more
+/// places than the side may take ([`Constraints::counted`]): those places,
+/// the side's list, and the classes its chosen prefill pairs with.
+type Counted<'a> = (&'a [u32], &'a [Candidate], &'a [u32]);
+
 /// The one row `number` reaches among `kept`, left as the set's one row:
-/// `false`, and no row, where it reaches none. Cold and out of line: a
-/// side that states no number runs one test of the word.
+/// `false`, and no row, where it reaches none. Under `counted` the number
+/// counts the rows at the counted places that the side's classes keep, in
+/// the list's order, and reaches a row only where it is one of `kept`,
+/// which ascend: a place the side may not take names no row. Cold and out
+/// of line: a side that states no number runs one test of the word.
 #[cold]
 #[inline(never)]
-fn named_row(kept: &mut Vec<u32>, number: u32) -> bool {
-    let named = kept.get(number as usize).copied();
+fn named_row(kept: &mut Vec<u32>, number: u32, counted: Option<Counted<'_>>) -> bool {
+    let named = match counted {
+        None => kept.get(number as usize).copied(),
+        Some((places, candidates, classes)) => {
+            let of_class = |at: &u32| {
+                let row = candidates.get(*at as usize);
+                row.is_some_and(|row| classed(classes, row.pair_class))
+            };
+            let reached = places.iter().copied().filter(of_class).nth(number as usize);
+            reached.filter(|at| kept.binary_search(at).is_ok())
+        }
+    };
     kept.clear();
     kept.extend(named);
     named.is_some()
@@ -7950,6 +8053,7 @@ impl Engine {
         // may be a host's, whatever name it answers.
         let own_pickers: Box<[Option<OwnPicker>]> = profiles.iter().map(|_| None).collect();
         let set_turns: Box<[bool]> = profiles.iter().map(|_| false).collect();
+        let unasked = set_turns.clone();
         #[cfg(feature = "in-process")]
         let picks_in_order = set_turns.clone();
         #[cfg(feature = "in-process")]
@@ -8289,10 +8393,16 @@ impl Engine {
             assignment: AssignmentStages::default(),
             marks,
             head_places,
+            rows_word: profile_needs
+                .iter()
+                .map(|own| own.affinity.into())
+                .collect(),
+            most_rows: u16::from(profile_needs.iter().any(|own| own.affinity)),
             profile_needs,
             named_by,
             row_tests,
             own_pickers,
+            unasked,
             #[cfg(feature = "in-process")]
             held_masks: Vec::new(),
             set_turns,
@@ -9068,13 +9178,19 @@ impl Engine {
 
     /// `hears` with the dispatch a count of sends takes. A count takes a
     /// pair's decode at its issue too, under the lease that dispatch holds
-    /// the pair to (`Engine::decode_issued`).
+    /// the pair to (`Engine::decode_issued`). Under an admission that holds
+    /// requests a release is taken too: a request given up ahead of its
+    /// send books its part no more ([`admission::Admitted::unbook`]).
     fn with_sends(&self, hears: EventSet) -> EventSet {
         if self.sent_credits.is_empty() {
-            hears
-        } else {
-            hears.with(EventKind::Dispatched)
+            return hears;
         }
+        let hears = hears.with(EventKind::Dispatched);
+        #[cfg(feature = "in-process")]
+        if self.admitted.as_ref().is_some_and(|held| held.holds()) {
+            return hears.with(EventKind::Released);
+        }
+        hears
     }
 
     pub(crate) fn set_explain_sample(&mut self, sample: u32) {
@@ -9746,7 +9862,10 @@ impl Engine {
     /// ruling. Where the model's first binding asks a fact of the request
     /// the ruling is that of the first profile of its bindings that reads
     /// who holds a prompt. The validator holds every such profile of them
-    /// to one ruling, so a pool still has one.
+    /// to one ruling, so a pool still has one. Over a catalog that says its
+    /// host reads holders by the profile it does not: a later profile may
+    /// rule by another, in a table of its own, and this answer is the
+    /// first profile's.
     pub fn warm_up_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
         let (_, index, _) = self.holders(model, phase)?;
         self.named_by[usize::from(index)].rule
@@ -9937,6 +10056,41 @@ impl Engine {
         }
     }
 
+    /// Says which profiles read who holds a prompt by rows of their own,
+    /// under a document that matches by a fact of the request: `sets`
+    /// holds, by a profile's place, zero or the number of the profile's
+    /// set, from one. The profiles of a set are named alike, and a host
+    /// keeps a table of holders for each set beside the one it keeps of a
+    /// list by its model. The validator calls it behind the build, over a
+    /// catalog that says its host reads holders by the profile
+    /// (`StageRegistry::reading_holders_by_profile`). An engine it is not
+    /// called on names each profile's rows from the list's one table.
+    pub(crate) fn rows_apart(&mut self, sets: &[u16]) {
+        for (word, &set) in self.rows_word.iter_mut().zip(sets) {
+            if set != 0 {
+                *word = set + 1;
+                self.most_rows = self.most_rows.max(set + 1);
+            }
+        }
+    }
+
+    /// The words a host names the later set of rows `rows` by
+    /// ([`Self::rows_apart`]): those of the set's first profile, as every
+    /// profile of a set is named alike. `None` where no profile reads
+    /// such a set.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn rows_named_by(&self, rows: u16) -> Option<&NamedBy> {
+        let at = self.rows_word.iter().position(|&word| word == rows)?;
+        self.named_by.get(at)
+    }
+
+    /// The highest word of rows a profile of the document has: 2 and
+    /// above where a profile reads rows of its own ([`Self::rows_apart`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn most_rows(&self) -> u16 {
+        self.most_rows
+    }
+
     /// The accounting time, in milliseconds, of the profile a decision of
     /// `phase` for `model` resolves to: `0` where it writes none, and
     /// where no binding matches. Under a time the engine over worker
@@ -9991,7 +10145,9 @@ impl Engine {
     /// is that of the first profile of its bindings that reads who holds
     /// a prompt, as every word a host reads a list's table of holders by
     /// is. The validator holds every such profile of them to the same
-    /// words.
+    /// words. Over a catalog that says its host reads holders by the
+    /// profile it does not: a later profile may read rows of its own, and
+    /// this answer is the first profile's.
     pub fn affinity_rows_cap(&self, model: &str, phase: Phase) -> u32 {
         self.holders(model, phase)
             .map_or(0, |(_, index, _)| self.named_by[usize::from(index)].cap)
@@ -10200,6 +10356,13 @@ impl Engine {
     ///
     /// The engine in process asks it of the holders a lent placement map
     /// names, ahead of the decision.
+    ///
+    /// With `by_request`, under a document whose profiles read rows of
+    /// their own ([`Self::rows_apart`]), the profile is the one the request
+    /// of `facts` resolves to: its holders are named from that profile's
+    /// rows. A caller says it as a constant, where its requests are named
+    /// their holders by the request: one that says `false` holds no test of
+    /// the document.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(
@@ -10209,11 +10372,15 @@ impl Engine {
     )]
     pub(crate) fn keeps_for<'a>(
         &'a self,
+        by_request: bool,
         model: &str,
         phase: Phase,
         facts: &'a RequestFacts<'a>,
         cx: &'a Constraints<'a>,
     ) -> Option<RowTest<'a>> {
+        if by_request && self.most_rows > 1 {
+            return self.keeps_at(self.resolve_of(facts, phase)?.1, facts, cx);
+        }
         let (_, index, _) = self.holders(model, phase)?;
         self.keeps_at(index, facts, cx)
     }
@@ -10278,7 +10445,8 @@ impl Engine {
     /// ([`Self::asked_holders`]): a host keeps one table of holders a list,
     /// and reads it by that profile's cap, record and ruling. Each such
     /// profile of the model's bindings is named alike
-    /// ([`BesideAPair::second_holders`]). A request of such a model is named
+    /// ([`BesideAPair::second_holders`]), or reads a table of its own
+    /// ([`Self::rows_apart`]). A request of such a model is named
     /// its holders where its own profile reads them
     /// ([`Self::names_holders`]).
     #[inline]
@@ -10608,6 +10776,30 @@ impl Engine {
         })
     }
 
+    /// Whether the filters of the profile `drawn` draws for fold into the
+    /// engine's one test of a row ([`RowTests::of`]): each is a filter of
+    /// the crate, known by its type. The host of the records asks it of a
+    /// request held to places, before it writes the records at the places
+    /// alone.
+    ///
+    /// Two looks of [`Self::decide`] read every row of a list, also of one
+    /// held to places. The rule for a list a hard filter leaves nobody of
+    /// asks whether any row is over its thresholds and whether any is
+    /// doubted ([`vetoed::emptied`]). A caller that reads the first target
+    /// alone is answered by rank where every row's report is current
+    /// ([`reports_stand`]). Under such a profile a row at no place moves
+    /// neither answer. A pass that lifts a veto keeps a place only where
+    /// the place's own row carries that veto, so a look that an older row
+    /// alone answers opens a pass that keeps nobody, and that pass ends at
+    /// the stage the pass before it ended at. The ranked pass reads the
+    /// rows kept. A host's own hard filter may answer otherwise in the
+    /// rule's passes, which set the tried list aside: under a profile that
+    /// holds one, every record is written.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn folds(&self, drawn: Drawn) -> bool {
+        self.row_tests[usize::from(drawn.index)].is_some()
+    }
+
     /// [`Self::decide`] for a decision that is a draw's ([`Self::drawn_for`]
     /// said so of these facts and this pool), by a host that keeps the
     /// fixed half of its rows and writes a row's record when the decision
@@ -10628,12 +10820,16 @@ impl Engine {
     ///
     /// The host asks it of no request held to places
     /// ([`Constraints::places`]). The whole pass opens its set with the
-    /// places, so no draw answers such a request: the host writes its list
-    /// whole and asks [`Self::decide`], as it does where
-    /// [`Self::drawn_for`] says no draw. That question reads no
-    /// constraint, so the host asks this one of its own. A debug build
-    /// asserts it, and [`Self::decide_claimed`] leaves such a request
-    /// before it comes here.
+    /// places, so no draw answers such a request: the host asks
+    /// [`Self::decide`], as it does where [`Self::drawn_for`] says no
+    /// draw. That question reads no constraint, so the host asks this
+    /// one of its own. A debug build asserts it, and
+    /// [`Self::decide_claimed`] leaves such a request before it comes
+    /// here. Under a profile that draw is found for, every stage reads a
+    /// row alone, and [`Self::decide`] opens its set with the places. Its
+    /// looks at every row of the list move no answer where the profile's
+    /// filters fold into one test of a row ([`Self::folds`]): there its
+    /// host may write the records at the places alone.
     #[cfg(feature = "in-process")]
     #[expect(
         clippy::too_many_arguments,

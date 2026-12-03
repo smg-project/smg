@@ -7,13 +7,17 @@
 //! less the headroom, its reopen mark, the pool of its side and that
 //! side's count of sends.
 //!
+//! An admission under `enforce` holds requests, under a host that says it
+//! holds them: the engine keeps the words of its hold beside its lines
+//! ([`Hold`]).
+//!
 //! What this build does not run is noted by its path, behind the checks
 //! of the admissions' shape and of what they ask of a host
-//! ([`check_admissions`](super::admission::check_admissions)): an
-//! admission in `enforce`, a `share` under 1, a line that reads a signal,
-//! an admission under the plan `epd`, one on a binding that lists labels,
-//! one whose bindings keep two counts of sends on one side, and one beside
-//! a sessions rule that keeps its picks from the profile.
+//! ([`check_admissions`](super::admission::check_admissions)): a `share`
+//! under 1 beside `log-only`, a line that reads a signal, an admission
+//! under the plan `epd`, one on a binding that lists labels, one whose
+//! bindings keep two counts of sends on one side, and one beside a
+//! sessions rule that keeps its picks from the profile.
 
 use std::sync::Arc;
 
@@ -26,14 +30,11 @@ use crate::{
         AdmissionMode, BindingAdmission, BindingSpec, Capacity, PlanName, PolicySpec, RulePlaced,
         SpecError,
     },
-    engine::framework::admission::{Admitted, LineRule},
+    engine::framework::admission::{Admitted, Hold, LineRule},
     load::signals::SignalColumn,
     stages::cost_terms::Coefficients,
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
-
-/// What this build lacks under `enforce`: no engine holds a request yet.
-pub(super) const ENFORCE: &str = "an admission in `enforce`";
 
 /// What this build lacks under a line that reads a signal, in its sum or
 /// as its capacity.
@@ -58,10 +59,12 @@ const SECOND_TALLY: &str = "an admission that is on, whose bindings' profiles of
 const ON_BESIDE_UNTOLD: &str =
     "an admission that is on, beside a `sessions.rule_placed` of `untold`";
 
-/// What this build lacks under a `share` below 1: no line keeps a host's
-/// own sends apart from what the reports state, and a share is a part of
-/// the room between the two.
-const SHARE_UNDER_ONE: &str = "an admission that is on, whose `share` is under 1";
+/// What this build lacks under a `share` below 1 beside `log-only`: the
+/// judge of that mode reads no share. The step that holds requests reads
+/// it (`mode: enforce`): it keeps what this host added to a line apart
+/// from what the reports state, and a share is a part of the room
+/// between the two.
+const SHARE_UNDER_ONE: &str = "an admission that is on under `log-only`, whose `share` is under 1";
 
 /// Whether `binding` names the admission `name`.
 fn names(binding: &BindingSpec, name: &str) -> bool {
@@ -98,10 +101,8 @@ pub(super) fn admitted_of(
             continue;
         };
         let at = At::new(format!("admissions.{name}"));
-        if admission.mode == AdmissionMode::Enforce {
-            deferred.note(at.field("mode"), ENFORCE);
-        }
-        if admission.share < 1.0 {
+        let enforce = admission.mode == AdmissionMode::Enforce;
+        if !enforce && admission.share < 1.0 {
             deferred.note(at.field("share"), SHARE_UNDER_ONE);
         }
         for (place, binding) in &named {
@@ -162,7 +163,20 @@ pub(super) fn admitted_of(
         }
         let bands = &admission.priority;
         let bands = (bands.min.unwrap_or(i32::MIN), bands.max.unwrap_or(i32::MAX));
-        admitted.admit(name, bands, rules, named.iter().map(|(place, _)| *place));
+        // The shape's check refused an admission that leaves one of the
+        // three out: each is read with a word that holds nothing.
+        let retry = admission.retry_after_s.as_ref();
+        let least = retry.and_then(|retry| retry.min).unwrap_or(1);
+        let most = retry.and_then(|retry| retry.max).unwrap_or(least);
+        let hold = Hold {
+            enforce,
+            share: admission.share,
+            queue_timeout_ms: admission.queue_timeout_ms.unwrap_or(0),
+            queue_size: admission.queue_size.unwrap_or(0),
+            retry_after_s: (least, most.max(least)),
+        };
+        let places = named.iter().map(|(place, _)| *place);
+        admitted.admit(name, bands, rules, hold, places);
         any = true;
     }
     Ok(any.then_some(admitted))

@@ -22,6 +22,7 @@ A host decides at one of two levels: the engine alone, or the engine with bookin
 - A pick's lease books the pick's first target.
 - A single request's pick may come with no lease. The engine issues one where something under the spec in force would hear the lease's words.
 - The host takes a target, then reports its dispatch, and its completion or its release.
+- A host that tells a request's end through a handle (`RequestEnd`) states the answer's tokens once, ahead of that end: `RequestEnd::add_tokens`, or `SharedEnd::add_tokens` for one of several readers. The outcome a stage hears carries the sums. A zero says that none was stated.
 - Of a pick with no lease the host owes the engine no word. It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
 - A host that hands a single list asks the engine itself, with `Decides::decide_under`. A place alone can answer it (`Decided::Alone`): the host sends to that worker and owes the engine no word.
 - A whole answer (`Decided::Whole`) is held with `DecisionGuard::holding`. A guard has nothing to hold of a place: `DecisionGuard::decide_under` answers one as `DecisionRefused::Faulted`.
@@ -242,8 +243,10 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 - A dispatch on a chosen side can also book a target from the original pick. An index outside the pick books none, and the side stays chosen.
 - `MemoryStore::expire` returns both sides as the sweep left them. For example, a completed decode stays `Completed` when its prefill is released as abandoned.
 - A lease the sweep took off its file stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most. A dispatch in that time files it again, books each side that waited and answers `true`.
-- A pair takes its prefill's dispatch for that, or its decode's where the prefill had ended. A pair with a side in flight stays on file: the side the sweep ended there takes no later dispatch.
-- A pair with a side released as `ReleaseReason::Abandoned` ahead of the sweep is not kept so.
+- A pair takes its prefill's dispatch for that, or its decode's where the prefill had ended. A pair with a side in flight stays on file and is kept too: a dispatch of the side the sweep ended takes that side up again there.
+- Where the side in flight ends first, the lease is kept as it left the file. A release or a completion that names the side the sweep ended ends what the file keeps of it.
+- A pair with a side released as `ReleaseReason::Abandoned` is not kept so. That holds for a release ahead of the sweep, and for one that ends the side in flight behind it.
+- A release of the whole lease behind the sweep leaves nothing to file again either.
 - A dispatch that names `Side::Encode` on a pair's lease dispatches no side. Said while the prefill waits, it keeps the lease out of `MemoryStore::expire` until the prefill's dispatch, a release or the end of its gateway.
 
 `issue_decode` refuses with a reason:
@@ -256,6 +259,25 @@ For example, after the prefill is sent, call `guard.dispatched(sent_at)` and the
 | `DecodeStands` | Its chosen side has already been issued or dispatched, or its gateway ended it, or it took as many calls as one lease takes. |
 
 A guard answers the same four from its own note of the pair. Over a link the guard's own call asks its controller nothing and is refused. A placement made by a controller's answer asks that decode again over the link in two halves: `Placement::decode_asked`, then `decode_placed`.
+
+## A request an admission holds
+
+An admission under `mode: enforce` can make a request of a held band wait. A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`. That word promises the four steps below. A line that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a line spawns it.
+
+1. `InProcess::place` answers `Unplaced::Held(ticket)`. The host keeps the request and its connection, and sends its client nothing.
+2. The host awaits `InProcess::turn(ticket)`, on a runtime that has a timer. The wait arms one timer and ends by itself. A wait dropped before it ends gives the ticket up.
+3. At `Turn::Now` the host places the request again within five seconds, with the ticket in `PlaceRequest::ticket`. The request passes on the room its turn booked, or is shed as any request is. At `Turn::Waited` and at `Turn::Closed` the host refuses the request, with the retry hint.
+4. The host gives up a ticket whose client left, with `InProcess::give_up`. It calls `InProcess::close_admission` as the first step of its shutdown.
+
+`Unplaced::Held` names a ticket that this engine's own admission issued. A queue that a controller answers still reads `Unplaced::Queued`. A ticket that is on file no more has its turn at once, and giving it up twice is safe. A ticket handed back with a request of another model is given up, and that request is judged as a new one.
+
+A turn has the bound a lease has for its dispatch, five seconds. A request placed later than that finds its ticket ended: it is judged as a new one and may wait again, for the wait its first ticket was told. A request whose admission a later spec renamed or replaced passes at its turn with nothing booked.
+
+A ticket whose turn is never asked ends five seconds behind its turn or, with no turn, behind its longest wait. Until then a waiting ticket counts toward `queue_size`, and a turned one keeps the part its turn booked: `InProcess::give_up` is the host's word for it.
+
+A request that passes books its part on the admission's lines until its send is counted. The words of its lease end the booking: `Placement::sent`, a release and the placement's drop. A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up. Such a request is in no line from that decision to its send.
+
+The placing calls alone take a ticket back. A request that a host decides by its own lists passes the same hold, and that call hands no ticket back. Such a host gives up each ticket it is answered, with `InProcess::give_up`.
 
 ## Signals a decision can read
 
@@ -461,7 +483,7 @@ These calls belong to a host's own code, not to a spec.
 
 **A pair's canary.**
 
-- A host says that it hands a pair's later decode the pair's first decision where it validates a spec: its catalog is `StageRegistry::builtin().following_first_decisions()`. Over any other catalog the validator refuses a `canary` on a `pd-pair` binding.
+- A host says that it hands a pair's later decode the pair's first decision where it validates a spec: its catalog is `StageRegistry::builtin().following_first_decisions()`. Over any other catalog the validator refuses a `canary` on a `pd-pair` or an `epd` binding.
 - The canary is asked once, at the pair's first decision, and the pair's target keeps the answer. A host that places through `InProcess::place` keeps the word there: `Placement::decode_again` decides the decode by what the placement's pair says. A guard's own decode call does the same.
 - Each placing call keeps the word so. A host that asks the engine by them alone says their sum, `StageRegistry::asking_by_placing_calls`, and no single word. An SMG gateway does.
 - So does `PairLists::decide` with the pair's first target. On these roads a later call that states another key, tenant or header moves no pair.

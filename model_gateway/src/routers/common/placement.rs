@@ -12,7 +12,7 @@
 //! refresh-on-miss that the provider and realtime paths use; this is the
 //! policy-registry path over the self-hosted routing pools.
 
-use std::{fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{fmt, future::Future, num::NonZeroU16, pin::Pin, sync::Arc, time::Duration};
 
 use axum::{
     http::{header::RETRY_AFTER, HeaderMap, HeaderValue},
@@ -27,8 +27,8 @@ pub(crate) use smg_grand_central::tracking::{
 use smg_grand_central::{
     engine::{
         Asked, EncodeItems, EncodeLists, InProcess, LentList, MediaCounts, OverlapSource,
-        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References, ShedReason, Unplaced,
-        WorkerLists, BINDING, TARGET_WORKER,
+        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, References,
+        Refusal as EngineRefusal, ShedReason, Unplaced, WorkerLists, BINDING, TARGET_WORKER,
     },
     policies::consistent_hashing::LentRing,
     tracking::{Placement, PlacementSide},
@@ -357,6 +357,11 @@ pub(crate) enum PlacementFailure {
     /// the fleet's state, judged from no pool. Carries the refusal
     /// ([`decision_failed`]).
     DecisionFailed(Response),
+    /// Grand Central refused the request by a typed word of its own
+    /// ([`EngineRefusal`]): a limit of the policy spec in force. The spec's
+    /// verdict, judged from no pool. Carries the answer
+    /// ([`refusal_answer`]).
+    Refused(Response),
     /// Candidates exist and are not shed whole for overload, and Grand
     /// Central shed the request under this name, the one its answer
     /// carries. A route answers its client as for [`Self::Unavailable`],
@@ -617,6 +622,10 @@ pub(crate) enum Unnamed {
     Unbound,
     /// Grand Central refused the decision ([`Unplaced::Refused`]).
     Refused,
+    /// Grand Central refused the request by a typed word of its own
+    /// ([`Unplaced::refusal`]), which the miss keeps whole: a limit of the
+    /// policy spec in force, with its retry hint.
+    Typed(EngineRefusal),
 }
 
 impl SingleMiss {
@@ -624,8 +633,12 @@ impl SingleMiss {
     pub(crate) const UNSAID: Self = Self::Unnamed(Unnamed::Unsaid);
 
     /// What a route answers by, of the engine's answer for a request it
-    /// placed nowhere.
+    /// placed nowhere. The engine's typed word is read first: the gateway
+    /// reads no name for what that word says.
     fn of(unplaced: &Unplaced) -> Self {
+        if let Some(refusal) = unplaced.refusal() {
+            return Self::Unnamed(Unnamed::Typed(refusal));
+        }
         match *unplaced {
             Unplaced::Refused(_) => Self::Unnamed(Unnamed::Refused),
             Unplaced::Shed { emptied_by, .. } => match declined(unplaced) {
@@ -1647,8 +1660,9 @@ pub(crate) fn single_failure(
 /// token count asks it only of a miss that says something. A pool nobody
 /// is in keeps its answer, whatever the engine says: a classic pass answers
 /// a model nobody serves the same. Then Grand Central's own verdict, judged
-/// from no pool: no plan bound ([`no_plan_bound`]), or a decision it
-/// refused ([`decision_failed`]). Then the pool's state ([`failure_from`]),
+/// from no pool: no plan bound ([`no_plan_bound`]), a decision it refused
+/// ([`decision_failed`]), or a limit's refusal of the policy spec
+/// ([`rate_limited`]). Then the pool's state ([`failure_from`]),
 /// and where that is neither empty nor a shed, the word the engine shed
 /// the request under ([`PlacementFailure::ShedUnder`]). A miss that says
 /// nothing answers what [`failure_from`] answers. `shedding` is
@@ -1669,6 +1683,13 @@ pub(crate) fn miss_failure(
         }
         SingleMiss::Unnamed(Unnamed::Refused) => {
             return PlacementFailure::DecisionFailed(decision_failed(model_id));
+        }
+        // A typed word this gateway has no answer for is judged by the
+        // pool's state below, as a miss that says nothing.
+        SingleMiss::Unnamed(Unnamed::Typed(refusal)) => {
+            if let Some(answer) = refusal_answer(refusal) {
+                return PlacementFailure::Refused(answer);
+            }
         }
         SingleMiss::Unnamed(Unnamed::Unsaid) | SingleMiss::Shed(_) => {}
     }
@@ -1780,6 +1801,42 @@ pub(crate) fn no_plan_bound(model_id: &str, plan: &'static str) -> Response {
     let mut response = error::not_implemented(NO_PLAN_BOUND_CODE, message.clone());
     response.extensions_mut().insert(RefusalReason(message));
     response
+}
+
+/// The client-visible code of [`rate_limited`]: a limit of the policy spec
+/// in force refused the request. The gateway's own tenant limiter answers
+/// under a code of its own, so a client can tell the two apart.
+pub(crate) const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
+
+/// The 429 for a request a limit of the policy spec in force refused
+/// ([`EngineRefusal::Limit`]), with the engine's retry hint as `Retry-After`. A
+/// hint of `None` says that no retry helps, and sends no header. It is
+/// marked terminal for the retry layer, which retries a 429: a limit judges
+/// a request's first decision alone, so a retry inside the gateway would
+/// pass unjudged.
+pub(crate) fn rate_limited(retry_after: Option<NonZeroU16>) -> Response {
+    let mut response = error::too_many_requests(
+        POLICY_RATE_LIMIT_CODE,
+        "A rate limit of the policy spec in force refused this request",
+    );
+    mark_non_retryable(&mut response);
+    if let Some(secs) = retry_after {
+        let hint = HeaderValue::from(secs.get());
+        response.headers_mut().insert(RETRY_AFTER, hint);
+    }
+    response
+}
+
+/// The answer for a request Grand Central refused by a typed word of its
+/// own ([`Unplaced::refusal`]), built here once for every route. `None` for
+/// a word this gateway answers by no status of its own: its judge reads the
+/// pool's state, as for a shed it has no word of. An admission's hold adds
+/// its answers here.
+fn refusal_answer(refusal: EngineRefusal) -> Option<Response> {
+    match refusal {
+        EngineRefusal::Limit { retry_after } => Some(rate_limited(retry_after)),
+        _ => None,
+    }
 }
 
 /// The client-visible code of [`decision_failed`].
@@ -2954,6 +3011,8 @@ fn with_pair_request<'e, R>(
 /// classic pass has none for: it reads no spec. Under any other name it is
 /// [`PlacementFailure::PolicyDeclined`] with the engine's name, where a
 /// classic pass names its policy, for the side the engine's refusal names.
+/// A limit's refusal of the policy spec is [`PlacementFailure::Refused`],
+/// read ahead of a decline and for no side ([`rate_limited`]).
 /// Any other miss is judged from the pools, as a classic pass judges its own
 /// ([`failure_from`]). Where a pair stands over the vetoes alone
 /// ([`pairs_over_vetoes`]) no side is read as closed, and the role is the
@@ -3050,11 +3109,13 @@ fn pair_by_engine<'k>(
 /// the items were placed as one. The route's rule is the pair's: the engine
 /// asks it of no encoder.
 ///
-/// Three misses of an encode request are answered here, and none writes a
+/// Four misses of an encode request are answered here, and none writes a
 /// row of a traced request's record. Prefills all at the admission limit
 /// answer as a pair's do, and the route waits. A decision the engine
 /// refused is [`PlacementFailure::DecisionFailed`], as a pair's is: judged
-/// from no pool and for no side. A request the engine declined because
+/// from no pool and for no side. A limit's refusal of the policy spec is
+/// [`PlacementFailure::Refused`], as a pair's is ([`rate_limited`]). A
+/// request the engine declined because
 /// the policy spec in force binds its model no plan with an encode side
 /// ([`declined`]) answers [`PlacementFailure::NoPlanBound`], as a pair
 /// with no pair plan does, in the words of its own plan. Any other miss is
@@ -3157,6 +3218,11 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
             if let Unplaced::Refused(_) = refused {
                 let verdict = PlacementFailure::DecisionFailed(decision_failed(model_id));
                 return Err(fail(WorkerRole::Single, verdict));
+            }
+            // A refusal by the engine's typed word, a limit of the spec:
+            // no side's either, and judged from no pool.
+            if let Some(answer) = refused.refusal().and_then(refusal_answer) {
+                return Err(fail(WorkerRole::Single, PlacementFailure::Refused(answer)));
             }
             // The spec's own verdict, judged from no pool: the pair's
             // whole, as an unbound pair's is.
@@ -3270,6 +3336,11 @@ fn pair_unplaced(
         WorkerRole::Prefill => engine_row(prefill_seen, || side_row(PREFILL_ROW, ""), None),
         WorkerRole::Single => {}
     };
+    // A refusal by the engine's typed word, a limit of the spec, names no
+    // side: the spec's verdict on the pair's whole, judged from no pool.
+    if let Some(answer) = unplaced.refusal().and_then(refusal_answer) {
+        return fail(WorkerRole::Single, PlacementFailure::Refused(answer));
+    }
     match declined(unplaced) {
         Some(Declined::Unbound) => {
             let refusal = no_plan_bound(model_id, "pair");
@@ -8016,13 +8087,21 @@ pub(crate) mod tests {
 
         fn on_completed(&self, lease: &Lease, outcome: &Outcome) {
             // An end nobody reported states no status, and is noted by its
-            // class alone.
+            // class alone. One that states tokens is noted with the two
+            // counts behind it (`completed Ok 200 in 7 out 9`).
             let status = match outcome.status {
                 0 => String::new(),
                 status => format!(" {status}"),
             };
+            let tokens = match (outcome.tokens_in, outcome.tokens_out) {
+                (0, 0) => String::new(),
+                (tokens_in, tokens_out) => format!(" in {tokens_in} out {tokens_out}"),
+            };
             let side = self.side(lease);
-            self.note(format!("completed{side} {:?}{status}", outcome.class));
+            self.note(format!(
+                "completed{side} {:?}{status}{tokens}",
+                outcome.class
+            ));
         }
 
         fn on_released(&self, lease: &Lease, reason: ReleaseReason) {
@@ -13015,3 +13094,11 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/holders_by_profile.rs"]
+mod holders_by_profile;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/limit_refusal.rs"]
+mod limit_refusal;

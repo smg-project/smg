@@ -59,6 +59,25 @@ use crate::{
     tracking::lease::{EventKind, EventSet, Membership},
 };
 
+/// What a pair's entry does beside its decision
+/// ([`InForce::pair_beside`]): one byte for a shadow and for an admission
+/// that holds requests, so that a document of neither pays one test for
+/// the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PairBeside {
+    /// Nothing: the pair is decided and issued.
+    Nothing,
+    /// A binding of the document names a shadow, and none of its
+    /// admissions holds requests: each side's shadow is asked and what
+    /// it said is counted.
+    Shadows,
+    /// An admission of the document holds requests (`mode: enforce`): a
+    /// pair of a band one of them holds takes a road of its own, and so
+    /// does the decode call of a pair that booked its part. The sides'
+    /// shadows are asked where a binding names one.
+    Holds,
+}
+
 /// What the engine holds of one policy document: the document, its number,
 /// what is read of the document once, where the value is made
 /// ([`Self::of`]), the shadow decisions counted under it and the decisions
@@ -182,9 +201,40 @@ pub(in crate::engine) struct InForce {
     /// decision under any other document reads no snapshot of the engine's.
     pub(super) reads_loads: bool,
     /// Whether a binding of the document names a shadow profile
-    /// ([`SHADOWS`]), read once, here. A pair's decision pays one test of
-    /// it.
+    /// ([`SHADOWS`]), read once, here.
     pub(super) any_shadow: bool,
+    /// What a pair's entry does beside its decision ([`PairBeside`]),
+    /// read once, here: a pair's decision pays one test of this word for
+    /// a shadow and for an admission that holds requests.
+    pub(super) pair_beside: PairBeside,
+    /// The bands that the document's admissions which hold requests hold,
+    /// as one range, both ends inclusive
+    /// ([`Admitted::held_bands`](crate::engine::framework::admission::Admitted::held_bands)):
+    /// an empty range where none does. Read behind [`Self::pair_beside`]
+    /// alone ([`Self::holds_band`]).
+    held_bands: (i32, i32),
+    /// The generation whose leases the engine tells their words in line
+    /// ([`DecisionEngine::say`]): the document's own. A word of a lease
+    /// that bears another number takes the door out of line, as a lease of
+    /// an earlier document always did.
+    ///
+    /// Under a document one of whose admissions holds requests it is a
+    /// number no lease told under the document bears ([`Self::behind`]):
+    /// every word of a lease takes that door, where a lease of the
+    /// document's own is told with the ends of its request's booking
+    /// ([`Holding`](crate::engine::framework::Holding)). So the test a
+    /// word pays in line is the one compare it always paid, and the rule
+    /// it runs in line holds no instruction of a booking. The issue of a
+    /// pair's decode side at its decode call is told by the same word.
+    ///
+    /// [`DecisionEngine::say`]: crate::engine::DecisionEngine::say
+    tells_in_line: u64,
+    /// A number that no document of the engine bears, before this one or
+    /// behind it, where one is known: a number below the first document's,
+    /// or one strictly between two documents in a row. Each document's
+    /// number is above the one before, so no later one bears either. None
+    /// under an engine whose documents bore every number from zero up.
+    unborne: Option<u64>,
     /// Whether a binding of the document names a second profile: a shadow
     /// or a canary ([`SHADOWS`], [`CANARIES`]), read once, here. A whole
     /// decision of a single request pays one test of it, and a place
@@ -388,6 +438,7 @@ impl InForce {
         let any_second = seat_flags & (SHADOWS | CANARIES) != 0
             || (spec.engine().matches_requests() && needs.affinity);
         let engine = spec.engine();
+        let held_bands = engine.admitted().and_then(|admitted| admitted.held_bands());
         let holds_labels = engine.holds_labels();
         let fronts_first_asks = engine.fronts_by_rank()
             && !any_shadow
@@ -419,6 +470,15 @@ impl InForce {
             keepers_read_signals: engine.keepers_read_signals(),
             reads_loads: needs.loads || needs.signal_cells,
             any_shadow,
+            pair_beside: match (held_bands, any_shadow) {
+                (Some(_), _) => PairBeside::Holds,
+                (None, true) => PairBeside::Shadows,
+                (None, false) => PairBeside::Nothing,
+            },
+            // No band lies in a range whose ends are crossed.
+            held_bands: held_bands.unwrap_or((1, 0)),
+            tells_in_line: spec.generation(),
+            unborne: None,
             any_second,
             admits,
             pair_asks: u8::from(engine.pairs_drawn()) | (u8::from(admits) << 1),
@@ -431,6 +491,54 @@ impl InForce {
             named,
             thread_keeps_under: applied,
         }
+    }
+
+    /// The document as it stands behind `standing`, the one it takes the
+    /// place of: `None` for an engine's first document. It keeps a number
+    /// that no document of the engine bears, where one is known
+    /// ([`Self::unborne`]).
+    ///
+    /// Under a document one of whose admissions holds requests, no lease
+    /// is told in line ([`Self::tells_in_line`]): the word stands at the
+    /// number above the document's own, which no lease told under the
+    /// document bears. Each document's number is above the one before.
+    /// And the apply of a document that bears this very number stores the
+    /// engine's number ahead of the document, so no thread that kept this
+    /// one is told a lease of the next ([`InProcess::apply`]). The last
+    /// number a document can bear has none above it: the word stands at
+    /// the number no document bears. An engine that bore every number has
+    /// none, and tells in line. A document held for a profile a request
+    /// may name issues its pairs' decode sides itself: it tells by the
+    /// same number.
+    pub(super) fn behind(mut self, standing: Option<&Self>) -> Self {
+        let own = self.spec.generation();
+        self.unborne = match standing {
+            None => own.checked_sub(1),
+            Some(stood) => {
+                let below = own.checked_sub(1);
+                let between = below.filter(|below| *below > stood.spec.generation());
+                stood.unborne.or(between)
+            }
+        };
+        let unborne = self.unborne;
+        let apart = |own: u64| own.checked_add(1).or(unborne).unwrap_or(own);
+        if self.pair_beside == PairBeside::Holds {
+            self.tells_in_line = apart(own);
+        }
+        let named = self.named.iter_mut();
+        for named in named.filter_map(|named| named.document.as_mut()) {
+            if named.pair_beside == PairBeside::Holds {
+                named.tells_in_line = apart(named.spec.generation());
+            }
+        }
+        self
+    }
+
+    /// The generation whose leases are told their words in line
+    /// ([`Self::tells_in_line`]).
+    #[inline(always)]
+    pub(super) const fn tells_in_line(&self) -> u64 {
+        self.tells_in_line
     }
 
     /// The three words of the document that an engine's host reads by one
@@ -592,6 +700,16 @@ impl InForce {
     pub(super) fn hears_leases_of_pair(&self, keyed: bool) -> bool {
         self.hears_beside_table.intersects(EventSet::LEASE)
             || (keyed && self.hears.intersects(EventSet::LEASE))
+    }
+
+    /// Whether an admission of the document that holds requests may hold
+    /// a request of the band `priority`: the band lies in the one range
+    /// over those admissions' bands. A request of a band outside it is
+    /// held by none of them, and is decided as under a document that
+    /// holds nothing.
+    #[inline]
+    pub(super) const fn holds_band(&self, priority: i32) -> bool {
+        self.held_bands.0 <= priority && priority <= self.held_bands.1
     }
 
     /// The label of the profile at `position` in the document, and the
@@ -1167,7 +1285,7 @@ impl InProcess {
         let ids = self.members.standing_ids();
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
-        let next = Arc::new(InForce::of(spec));
+        let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
         // The stages built new hear the workers that stand before a
         // decision reads them: each as joined, then the list of them, as
         // the task's whole read of the registry says it. A stage kept
@@ -1184,6 +1302,18 @@ impl InProcess {
             self.told(&new, &Membership::Snapshot(ids));
         }
         let (number, words) = (next.applied, next.words());
+        // A standing document that holds requests tells no lease in line
+        // by the number above its own ([`InForce::behind`]). Where this
+        // document bears that number, the engine's number is stored ahead
+        // of the document: stored behind it, a thread that kept the
+        // standing document for an entry more could be told a lease of
+        // this one in that line. An entry between the two stores reads
+        // the standing document of the cell once more, and every lease
+        // of this document is issued behind its store.
+        let number_first = standing.tells_in_line() == offered;
+        if number_first {
+            self.applied.store(number, Ordering::Release);
+        }
         self.document.store(next);
         // The document first, its number second: an entry that reads the
         // new number finds the new document in the cell. Until the number
@@ -1192,13 +1322,19 @@ impl InProcess {
         // Stored the other way round, an entry between the two would read
         // the standing document under the new number, keep it, and read
         // the cell again at its next entry.
-        self.applied.store(number, Ordering::Release);
+        if !number_first {
+            self.applied.store(number, Ordering::Release);
+        }
         // The words a host reads by one load, behind the number: an
         // entry made behind a read of the next word finds the next
         // document.
         self.words.store(words, Ordering::Release);
         self.members.owe_read();
         self.loads.handed_again();
+        // A ticket stays with the admission of its name: the document
+        // that stands now says whether it still waits.
+        self.tickets
+            .applied(&*self.document.load_full(), Instant::now());
         Ok(())
     }
 

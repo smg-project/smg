@@ -289,3 +289,108 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
     let turns = [1, 1, 0].map(|list| stood(list, &mut kept));
     assert_eq!(turns, [false, true, false], "another list's rows");
 }
+
+/// A write held to places writes the records at its places over the rows
+/// that stand, and reads no other worker: a row at no place keeps what
+/// the write before left, until a write reads it. Over rows that do not
+/// stand for it the write is the whole one: a thread's first, the first
+/// under a new snapshot or under none, and one that reads another count
+/// of sessions than the rows carry. So is a write held to more than a
+/// third of its list.
+#[test]
+fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
+    const PLACES: [u32; 2] = [1, 4];
+    let clock = DecisionClock::new();
+    let spec = applied("least_load");
+    let workers = fleet(6);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (first, _) = reports(&[10, 20, 30, 40, 50, 60], Duration::from_millis(5));
+    let (second, _) = reports(&[60, 50, 40, 30, 20, 10], Duration::from_millis(5));
+    let mut at = Instant::now();
+    let (mut rows, mut stands) = (Vec::new(), Standing::default());
+    // One write, each later than the one before: held to `places`, or the
+    // whole one. How many records it wrote, its rows, and the rows a whole
+    // write into a fresh buffer gives at the same instant.
+    let mut write = |loads: Option<&Arc<LoadSnapshot>>,
+                     counted_key: Option<&'static str>,
+                     places: Option<&[u32]>| {
+        at += Duration::from_micros(1);
+        let live = Live {
+            counted_key,
+            ..Live::at(spec.engine(), &clock, at, loads, None)
+        };
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let (written, _) = match places {
+            Some(places) => pool.write_held(&workers, &live, &mut rows, &mut stands, places),
+            None => pool.write_over::<true, false>(&workers, &live, &mut rows, &mut stands),
+        };
+        let texts: Vec<_> = written.iter().map(text).collect();
+        let read = RECORDS_WRITTEN.with(Cell::get);
+        (read, texts, fresh(&pool, &workers, &live))
+    };
+    let held = Some(&PLACES[..]);
+
+    // No rows stand in a thread's buffer at its first write of a list.
+    let (read, whole, fresh_rows) = write(Some(&first), None, held);
+    assert_eq!((read, &whole), (6, &fresh_rows), "the first write is whole");
+
+    // A worker at a place and one at none take a request each. The write
+    // reads the two at its places: the other's row stands as it was left.
+    workers[1].increment_load();
+    workers[2].increment_load();
+    let (read, written, fresh_rows) = write(Some(&first), None, held);
+    assert_eq!(read, 2, "the records at the two places");
+    for place in [1, 4] {
+        assert_eq!(written[place], fresh_rows[place], "place {place}");
+    }
+    for place in [0, 2, 3, 5] {
+        assert_eq!(written[place], whole[place], "the row at {place} stands");
+    }
+    assert_ne!(
+        written[2], fresh_rows[2],
+        "a worker at no place is not read"
+    );
+
+    // The whole write behind it reads every worker, over the same rows.
+    let (read, written, fresh_rows) = write(Some(&first), None, None);
+    assert_eq!(
+        (read, &written),
+        (6, &fresh_rows),
+        "every row, written again"
+    );
+
+    // Held to more than a third of its list a write is the whole one: its
+    // sweep of the list is the cheaper write there.
+    let (read, written, fresh_rows) = write(Some(&first), None, Some(&[1, 2, 4][..]));
+    assert_eq!((read, &written), (6, &fresh_rows), "three places of six");
+
+    // A place past the list's end names no row.
+    let (read, written, fresh_rows) = write(Some(&first), None, Some(&[4, 99][..]));
+    assert_eq!(read, 1, "the one place on the list");
+    assert_eq!(written[4], fresh_rows[4]);
+
+    // A new snapshot's rows, the list's fixed rows where a decision reads
+    // no snapshot, and rows that carry a count of sessions: each is
+    // written whole once, and at the places from then on.
+    workers[4].increment_routing_key_load("key-a");
+    for (loads, key) in [
+        (Some(&second), None),
+        (None, None),
+        (Some(&second), None),
+        (Some(&second), Some("key-a")),
+    ] {
+        let (read, written, fresh_rows) = write(loads, key, held);
+        assert_eq!((read, &written), (6, &fresh_rows), "whole: {key:?}");
+        let (read, written, fresh_rows) = write(loads, key, held);
+        assert_eq!(read, 2, "at its places: {key:?}");
+        for place in [1, 4] {
+            assert_eq!(written[place], fresh_rows[place], "place {place}");
+        }
+    }
+    // Another key's count is written over the rows at the places.
+    let (read, written, fresh_rows) = write(Some(&second), Some("key-b"), held);
+    assert_eq!(read, 2, "the rows carry a key's count already");
+    for place in [1, 4] {
+        assert_eq!(written[place], fresh_rows[place], "place {place}");
+    }
+}
