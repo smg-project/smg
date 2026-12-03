@@ -4319,6 +4319,27 @@ pub(crate) fn resize_bicubic_torch_aa(
     out_w: u32,
     out_h: u32,
 ) -> DynamicImage {
+    resize_torch_aa(image, out_w, out_h, PilResizeFilter::Bicubic)
+}
+
+/// The torchvision `uint8` BILINEAR resize of
+/// [`resize_bilinear_torch_aa_rgb_bytes`] for a decoded image, in a buffer
+/// of the image's own.
+pub(crate) fn resize_bilinear_torch_aa(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> DynamicImage {
+    resize_torch_aa(image, out_w, out_h, PilResizeFilter::Bilinear)
+}
+
+/// The torchvision `uint8` resize of a decoded image's RGB bytes by `filter`.
+fn resize_torch_aa(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    filter: PilResizeFilter,
+) -> DynamicImage {
     let (in_w, in_h, data) = rgb_bytes(image);
     let output = resize_torch_uint8_rgb(
         &data,
@@ -4326,7 +4347,7 @@ pub(crate) fn resize_bicubic_torch_aa(
         in_h as u32,
         out_w,
         out_h,
-        PilResizeFilter::Bicubic,
+        filter,
         Buffers::Fresh,
     );
     #[expect(
@@ -4354,6 +4375,33 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
     origin: (u32, u32),
     crop: (u32, u32),
 ) -> DynamicImage {
+    resize_torch_aa_cropped(image, out_w, out_h, origin, crop, PilResizeFilter::Bicubic)
+}
+
+/// [`resize_bilinear_torch_aa`] to `out_w` x `out_h` followed by the crop of
+/// `crop` (width, height) at `origin` (left, top), on the routes of
+/// [`resize_bicubic_torch_aa_cropped`] with the triangle kernel. The same
+/// bytes as the whole resize and the crop.
+pub(crate) fn resize_bilinear_torch_aa_cropped(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    origin: (u32, u32),
+    crop: (u32, u32),
+) -> DynamicImage {
+    resize_torch_aa_cropped(image, out_w, out_h, origin, crop, PilResizeFilter::Bilinear)
+}
+
+/// The torchvision `uint8` resize by `filter` and the crop in one: the
+/// window form on x86-64, the whole resize and a cut of it elsewhere.
+fn resize_torch_aa_cropped(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+    origin: (u32, u32),
+    crop: (u32, u32),
+    filter: PilResizeFilter,
+) -> DynamicImage {
     let (in_w, in_h, data) = rgb_bytes(image);
     let output = if cfg!(target_arch = "x86_64") {
         resize_pil_bytes_window::<3>(
@@ -4361,7 +4409,7 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
             (in_w as u32, in_h as u32),
             (out_w, out_h),
             (origin.0, origin.1, crop.0, crop.1),
-            PilResizeFilter::Bicubic,
+            filter,
             KernelQuantization::TorchUint8,
         )
     } else {
@@ -4371,7 +4419,7 @@ pub(crate) fn resize_bicubic_torch_aa_cropped(
             in_h as u32,
             out_w,
             out_h,
-            PilResizeFilter::Bicubic,
+            filter,
             Buffers::Fresh,
         );
         crop_bytes::<3>(
@@ -6146,26 +6194,43 @@ mod tests {
         }
     }
 
-    /// The cropped entry point equals the resize followed by the crop on
+    /// The cropped entry points equal the resize followed by the crop on
     /// whichever route this target takes (the window form on x86-64, the
-    /// torch rows and a crop elsewhere): the LLaVA 1.5 pair.
+    /// torch rows and a crop elsewhere), with the bicubic and the triangle
+    /// kernel: the LLaVA 1.5 pair.
     #[test]
     fn the_cropped_torch_resize_equals_the_resize_and_the_crop() {
+        type Whole = fn(&DynamicImage, u32, u32) -> DynamicImage;
+        type Cropped = fn(&DynamicImage, u32, u32, (u32, u32), (u32, u32)) -> DynamicImage;
+        let kernels: [(&str, Whole, Cropped); 2] = [
+            (
+                "bicubic",
+                resize_bicubic_torch_aa,
+                resize_bicubic_torch_aa_cropped,
+            ),
+            (
+                "bilinear",
+                resize_bilinear_torch_aa,
+                resize_bilinear_torch_aa_cropped,
+            ),
+        ];
         let cases = [
             (1920, 1080, 597, 336, (130, 0, 336, 336)),
             (1080, 1920, 336, 597, (0, 130, 336, 336)),
         ];
-        for (seed, &(in_w, in_h, out_w, out_h, (x, y, w, h))) in cases.iter().enumerate() {
-            let data = gradient_rgb(in_w as usize, in_h as usize, seed * 11 + 5);
-            let image = DynamicImage::ImageRgb8(RgbImage::from_raw(in_w, in_h, data).unwrap());
-            let whole = resize_bicubic_torch_aa(&image, out_w, out_h).into_rgb8();
-            assert_same_bytes(
-                resize_bicubic_torch_aa_cropped(&image, out_w, out_h, (x, y), (w, h))
-                    .into_rgb8()
-                    .as_raw(),
-                crop_rgb(&whole, x, y, w, h).as_raw(),
-                &format!("{in_w}x{in_h} -> {out_w}x{out_h}, crop {w}x{h} at {x},{y}"),
-            );
+        for (kernel, resized, cropped) in kernels {
+            for (seed, &(in_w, in_h, out_w, out_h, (x, y, w, h))) in cases.iter().enumerate() {
+                let data = gradient_rgb(in_w as usize, in_h as usize, seed * 11 + 5);
+                let image = DynamicImage::ImageRgb8(RgbImage::from_raw(in_w, in_h, data).unwrap());
+                let whole = resized(&image, out_w, out_h).into_rgb8();
+                assert_same_bytes(
+                    cropped(&image, out_w, out_h, (x, y), (w, h))
+                        .into_rgb8()
+                        .as_raw(),
+                    crop_rgb(&whole, x, y, w, h).as_raw(),
+                    &format!("{kernel}, {in_w}x{in_h} -> {out_w}x{out_h}, crop {w}x{h} at {x},{y}"),
+                );
+            }
         }
     }
 
