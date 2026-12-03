@@ -143,7 +143,7 @@ fn the_namings_test_is_the_draws_own() {
                 ..Constraints::default()
             };
             for (built, engine) in [("folded", &folded), ("a host's", &each)] {
-                let keeps = engine.keeps_for(facts.model, facts.phase, &facts, &cx);
+                let keeps = engine.keeps_for(false, facts.model, facts.phase, &facts, &cx);
                 let keeps = keeps.expect("every filter answers row by row");
                 for row in &pool {
                     let want = asked.iter().all(|filter| filter.keep(&facts, row, &cx));
@@ -220,7 +220,7 @@ fn the_namings_test_is_none_where_the_pass_alone_can_say() {
         ..plain
     };
     let tests = |engine: &Engine, facts: &RequestFacts<'_>| {
-        let keeps = engine.keeps_for(facts.model, facts.phase, facts, &cx);
+        let keeps = engine.keeps_for(false, facts.model, facts.phase, facts, &cx);
         keeps.is_some()
     };
     let whole = engine_of(vec![Box::new(Whole)], Box::new(Random));

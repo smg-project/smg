@@ -13023,3 +13023,7 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/holders_by_profile.rs"]
+mod holders_by_profile;

@@ -592,14 +592,25 @@ pub(super) trait WholeDecision {
     /// holds the one test of a retry it held and no code of that road.
     const TURNS_RETRIES: bool = false;
 
-    /// Whether the request is named who holds its prompt, where a binding
-    /// of its phase reads them. Every form says so of its type but two,
-    /// which say their request's own word ([`ByRequest`],
-    /// [`SecondByRequest`]): a form that names every request holds no test
-    /// of this.
+    /// Whether the form's requests are named their holders by the request
+    /// ([`Self::rows`]). The lookup says it to the holders' test of a lent
+    /// placement map ([`Engine::keeps_for`]), which then asks the request's
+    /// own profile where the document's profiles read rows of their own. A
+    /// constant of the form: under a form that says nothing the test is
+    /// the model's, with no word of the document read.
+    const BY_REQUEST: bool = false;
+
+    /// The rows the request is named who holds its prompt from, where a
+    /// binding of its phase reads them ([`Engine::names_holders`]): zero
+    /// for a request that is named none, one for the list's own table,
+    /// and above it a later set of rows
+    /// ([`overlap::PoolAffinity::of_rows`]). Every form says the list's
+    /// own table of its type but two, which say their request's own word
+    /// ([`ByRequest`], [`SecondByRequest`]): a form that names every
+    /// request holds no test of this.
     #[inline(always)]
-    fn names_holders(&self) -> bool {
-        true
+    fn rows(&self) -> u16 {
+        1
     }
 
     /// The engine's whole decision over `records`, the records of
@@ -655,16 +666,19 @@ impl WholeDecision for WithoutShadow {
 /// ([`Engine::names_by_request`]): under a document a binding of which
 /// matches by a fact of the request, the model's bindings name more
 /// profiles than one, and one of them reads who holds a prompt. The value
-/// says whether the profile that decides this request is that one
-/// ([`Engine::names_holders`]). A request another profile decides takes
-/// the whole pass, and nothing is kept of where its prompt went.
-pub(super) struct ByRequest(pub(super) bool);
+/// is the word of the profile that decides this request
+/// ([`Engine::names_holders`]): the rows it is named its holders from,
+/// the list's own table or a later set where two such profiles read rows
+/// of their own. A request whose profile reads none takes the whole pass,
+/// and nothing is kept of where its prompt went.
+pub(super) struct ByRequest(pub(super) u16);
 
 impl WholeDecision for ByRequest {
     const TURNS_RETRIES: bool = true;
+    const BY_REQUEST: bool = true;
 
     #[inline(always)]
-    fn names_holders(&self) -> bool {
+    fn rows(&self) -> u16 {
         self.0
     }
 
@@ -689,17 +703,18 @@ impl WholeDecision for ByRequest {
 /// the binding its own lookup finds, and that canary takes the request or
 /// leaves it ([`records::decide_by_request`]). No key's rows answer ahead:
 /// they would say the binding's own profile's word of a request its canary
-/// may take. The value is [`ByRequest`]'s: whether the binding's own
-/// profile reads who holds a prompt. It names the request its holders
-/// whichever profile decides, as under the canary of a binding that asks
-/// nothing.
-pub(super) struct SecondByRequest(pub(super) bool);
+/// may take. The value is [`ByRequest`]'s: the word of the binding's own
+/// profile, the rows it reads who holds a prompt from. It names the
+/// request its holders whichever profile decides, as under the canary of
+/// a binding that asks nothing.
+pub(super) struct SecondByRequest(pub(super) u16);
 
 impl WholeDecision for SecondByRequest {
     const KEYED: bool = false;
+    const BY_REQUEST: bool = true;
 
     #[inline(always)]
-    fn names_holders(&self) -> bool {
+    fn rows(&self) -> u16 {
         self.0
     }
 
@@ -884,7 +899,7 @@ pub(super) fn decide(
     let decision = if facts.tried.is_empty()
         || !(records.has_ranks() || (turns_retries(&whole) && turned()))
     {
-        by_facts::<false>(
+        by_facts::<false, _>(
             own, members, records, &live, facts, cx, maker, late, now, whole,
         )
     } else {
@@ -929,7 +944,7 @@ pub(super) fn decide(
     clippy::too_many_arguments,
     reason = "a decision's inputs, the request's maker, the request its call made, the decision's instant and the whole decision"
 )]
-fn by_facts<const RETRY: bool>(
+fn by_facts<const RETRY: bool, W: WholeDecision>(
     own: Loaded<'_, '_>,
     members: &PoolMembers,
     records: &PoolRecords,
@@ -939,10 +954,13 @@ fn by_facts<const RETRY: bool>(
     maker: &(impl RequestMaker + ?Sized),
     late: Option<&Made<'_, '_>>,
     now: Instant,
-    mut whole: impl WholeDecision,
+    mut whole: W,
 ) -> Decision {
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
+    // The rows the request is named its holders from: a constant under
+    // every form but the two that say their request's own word.
+    let rows = whole.rows();
     // A keyed request is decided by the rows its key names, where they say
     // what the whole pass would: its key's pin, or its ring's walk.
     // Read ahead of the keyed entry: a leave told behind a pin's choice is
@@ -965,7 +983,23 @@ fn by_facts<const RETRY: bool>(
         // and nothing is kept of where its prompt went.
         Some(keyed) if !lease_events::stages_hear(&keyed, Side::Single) => keyed,
         // A pin that is the profile's own goes through the same lookup with
-        // its answer made.
+        // its answer made: through the table of a later set of rows here,
+        // for a request that is named its holders from one.
+        Some(keyed) if rows > 1 => overlap::decide_behind(
+            &own.affinity,
+            members.affinity().of_rows(rows, spec),
+            spec,
+            workers,
+            records.ids(),
+            facts,
+            |page| maker.token_key(page),
+            || maker.text_key(),
+            |target| maker.sends_to(target),
+            || late?.hashed_whole(spec),
+            || now,
+            leaves,
+            keyed,
+        ),
         Some(keyed) => handed_on(
             own, members, records, facts, maker, late, keyed, leaves, now,
         ),
@@ -977,9 +1011,9 @@ fn by_facts<const RETRY: bool>(
         // request that is named no holder takes the whole pass too: its
         // form says so, and a form that names every request holds no
         // test of it.
-        None if !whole.names_holders() || !engine.needs_for_phase(facts.phase).affinity => {
+        None if rows == 0 || !engine.needs_for_phase(facts.phase).affinity => {
             debug_assert!(
-                !whole.names_holders() || !engine.needs_for(facts.model, facts.phase).affinity,
+                rows == 0 || !engine.needs_for(facts.model, facts.phase).affinity,
                 "a phase's needs hold the needs of each of its decisions"
             );
             // A retry's instance asks the records' decision of a retry,
@@ -997,7 +1031,7 @@ fn by_facts<const RETRY: bool>(
         // tree is recorded nowhere.
         None => overlap::decide_hashed(
             &own.affinity,
-            members.affinity(),
+            members.affinity().of_rows(rows, spec),
             spec,
             workers,
             records.ids(),
@@ -1013,8 +1047,10 @@ fn by_facts<const RETRY: bool>(
             // keeps. Where none of its named holders is one, the head's
             // word is said out of line (`refused`). The test is made anew
             // for each head asked: one more lookup of the request's binding.
+            // The form says, as a constant, whether the request's own
+            // profile is asked where profiles read rows of their own.
             &|facts, holders| {
-                let test = engine.keeps_for(facts.model, facts.phase, facts, cx)?;
+                let test = engine.keeps_for(W::BY_REQUEST, facts.model, facts.phase, facts, cx)?;
                 let read = |place: u32| records.read(workers, live, place);
                 let keeps = |at: u32| read(at).is_some_and(|row| test.keeps(&row));
                 if holders.iter().any(|holder| keeps(holder.row)) {
@@ -1173,7 +1209,7 @@ fn retried(
         tried: tried.as_deref().unwrap_or(facts.tried),
         ..*facts
     };
-    let decision = by_facts::<true>(
+    let decision = by_facts::<true, _>(
         own,
         members,
         records,

@@ -976,7 +976,9 @@ fn note_beside_request_match(
 /// ([`BesideAPair::second_holders`]). A host keeps one table of a list's
 /// holders, read by one profile's cap, record, ruling and test of a row.
 /// Where two read rows of their own, the later binding is refused by the
-/// field the document names its profile in. `specs` are the document's
+/// field the document names its profile in. A host that reads holders by
+/// the profile is not held to it: the validator asks which profiles read
+/// rows of their own instead (`BesideAPair::rows_apart`). `specs` are the document's
 /// bindings, place for place with the built ones `beside` asks, and
 /// `holders` the words of each such profile by its place.
 ///
@@ -2139,10 +2141,18 @@ impl PolicySpec {
         // Each built binding stands at its place in the document, so each
         // rule reads a binding's fields off the document by that place.
         // Both ask which two bindings one request can be taken by, the
-        // profiles that read who holds a prompt first.
+        // profiles that read who holds a prompt first. A host that reads
+        // holders by the profile keeps a table for each set of rows: no
+        // second such profile is refused, and the engine is told each
+        // profile's set behind its build.
+        let mut apart = Vec::new();
         if matches_requests {
             let beside = BesideAPair::of(&bindings, &asked);
-            check_holders_alike(&self.bindings, &beside, &holders)?;
+            if catalog.reads_holders_by_profile() {
+                apart = beside.rows_apart(&holders);
+            } else {
+                check_holders_alike(&self.bindings, &beside, &holders)?;
+            }
             check_pairs_alike(&self.bindings, &beside)?;
         }
         check_admissions_alike(
@@ -2196,6 +2206,7 @@ impl PolicySpec {
         for (at, within) in accounted {
             engine.accounts_within(at, within);
         }
+        engine.rows_apart(&apart);
         // Each built binding stands at its place in the document: the
         // deferred check above passed.
         if matches_requests {

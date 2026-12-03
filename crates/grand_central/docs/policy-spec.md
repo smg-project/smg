@@ -559,7 +559,7 @@ In this build a spec that states one of the four is refused where it also holds 
 | A binding with `sessions`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
 | A binding with a `shadow`. | `bindings[N].shadow` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
-| A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own. | `bindings[N].profile` or `bindings[N].profiles.single`, the later binding |
+| A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile` or `bindings[N].profiles.single`, the later binding |
 
 Such a spec holds its profiles that read who holds a prompt by model. Bindings of models that share no id can each name one. Two bindings that one model's requests can take can each name one too, where both read the same rows. The model then keeps one record, and a request of either profile reads it and is written to it.
 
@@ -567,16 +567,22 @@ Two such profiles read the same rows where these match:
 
 - Their filters. The engine compares the filters it builds itself: two profiles that hold a filter of another kind can be refused though they hold the same.
 - The rows each is named: every holder, a `sample` of the same size, or none. A profile with a plugin stage is named none. [`best` with a sample](stages.md#best-with-a-sample) says which stages keep a profile on its sample.
-- The `source` and the `accounting_ttl_ms` of `prefix-affinity`.
+- The `source` of `prefix-affinity`, and its `accounting_ttl_ms` under `source: merged`. Another source reads no time.
 - The `secs`, `blocks` and `thin_ratio` of `warmup-slice`.
 
-A profile that draws a `sample` is still named every holder where its `prefix-affinity` sets a `temperature`, a `decay` or an `accounting_ttl_ms` above zero.
+A profile that draws a `sample` is still named every holder where its `prefix-affinity` sets a `temperature` or a `decay` above zero, or an `accounting_ttl_ms` above zero under `source: merged`.
 
 The rest can differ. Every `weight` can, and so can the `threshold` and `spill` of `prefix-affinity` and the `share`, `divert_every` and `miss_share` of `warmup-slice`. A `temperature`, a `decay` and the other scorers can differ where both profiles are still named the same rows.
 
-Where the two read rows of their own, the later binding is refused. A profile that no binding names counts for no model.
+Where the two read rows of their own, a host that asks by the placing calls takes both, and an SMG gateway is one. It names each request its holders by the profile that decides it: by that profile's filters, sample, source and warm-up rule. Any other host refuses the later binding. A profile that no binding names counts for no model.
 
-The engine names a request its holders where a profile that reads them decides it. A request that another profile decides is not recorded. A profile that reads holders learns of such a prompt from the workers' cache events alone.
+Three limits stand for two profiles that read rows of their own:
+
+- What the engine keeps of sent prompts is the model's: one record, and one tree or map its host lends. A profile with `source: merged` or `source: predictor` writes its sends there and reads the other's. One with `source: index` writes none, and reads cache events alone.
+- Each profile's `warmup-slice` diverts its own share of its own requests. So a warming worker can take both shares.
+- The host reads one more table of the model's workers for each such profile, once a second while that profile's requests come.
+
+The engine names a request its holders where a profile that reads them decides it. A request that a profile reading none decides is not recorded. A profile that reads holders learns of such a prompt from the workers' cache events alone.
 
 A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profile) says how its requests are drawn there.
 
@@ -1233,7 +1239,7 @@ A request that names no profile is decided by `chat`.
 
 - That binding is the first in the spec's order that names the request's model and phase and whose every request field holds for it.
 - Where it says `allowed`, the named profile decides the request. Where it says `locked`, the name is ignored. A name it cannot take declines the request.
-- A name that would give one model's requests a second profile with `prefix-affinity` or `warmup-slice`, which reads rows of its own, is one the binding cannot take.
+- A name can give one model's requests a second profile with `prefix-affinity` or `warmup-slice` that reads rows of its own. A host that asks by the placing calls takes that name. In any other host the binding cannot take it.
 - Several bindings can take one model's requests there. Where one of them says the word, the engine tells its host every profile's needs for that model.
 - A `pd-pair` binding of such a spec cannot say the word yet. The spec is refused by `bindings[N].override`, and a pair's name is ignored there.
 
