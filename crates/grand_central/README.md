@@ -189,6 +189,7 @@ A host can add stages of its own in three ways:
 - A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a `consistent-hash` scorer, a target source in a routing key, or a shadow profile with `prefix-affinity` or `warmup-slice`.
 - A pair plan beside such a match, outside one case. A `pd-pair` or an `epd` binding can state such a match where the engine runs in its host's own process. The standalone service and `override: allowed` on such a binding stay refused.
 - A decode profile or an encode profile chosen by the request. `pd-pair` or `epd` bindings that can take one model's requests name one decode profile, one encode profile, one `overload` block and the same labels. They differ in the rest of `match`, in the prefill profile and in `sessions`.
+- A canary's decode profile chosen by the request. A `pd-pair` canary names a decode profile of its own only where each `pd-pair` binding that can take the model's requests names a canary with it.
 - In the standalone service, two profiles with `prefix-affinity` or `warmup-slice` for one model beside such a match, where both read rows of their own. An SMG gateway takes them. Two that read the same rows are taken everywhere. No side of a `pd-pair` or an `epd` binding can name one.
 - A routing key or a shadow on a `pd-pair` or an `epd` binding beside such a match. Every host refuses each.
 - An admission that is on in the standalone service, which refuses it. An SMG gateway runs one under `mode: log-only`, shows the counts and refuses `enforce`. A host that links the library runs one under `log-only`, and under `enforce` where it holds requests. [The admission step](docs/admission.md) is the design.
@@ -196,7 +197,7 @@ A host can add stages of its own in three ways:
 - An admission's rate limits. A spec lists them under `limits`, and each is checked for its shape. No build counts one yet, so an admission that is on and states a limit is refused. [The rate limit](docs/rate-limit.md) is the design.
 - `override: allowed` in an SMG gateway and in the standalone service. Neither hands the engine a profile's name yet, and each refuses a spec that writes the word. A host that links the library can run it.
 - A `canary` profile for the encode side of `epd`. A canary under `epd` decides its pair, and each item's encoder runs the binding's own encode profile.
-- A `canary` under `pd-pair` or `epd` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
+- A `canary` under `epd` in a spec that matches on a prompt size, a header, a tenant or a priority. Every host refuses it.
 - A plugin loaded with no host code. A policy spec names a plugin that host code loaded.
 - A prefill-decode pair with `manual` on one side and sticky sessions (`--routing-key-override`) on the other. A binding holds one sessions rule, so the gateway refuses to start. Run `manual` on both sides, run `consistent_hashing` in its place, or switch the override off.
 

@@ -796,11 +796,12 @@ const SHADOW_UNDER_A_PAIR: &str =
 /// document that matches by a fact of the request, as a refusal prints it
 /// behind the field's path ([`note_beside_request_match`]), with the words
 /// of an overload block and of labels that differ ([`check_pairs_alike`]).
-/// Each names the plan the binding states.
+/// Each names the plan the binding states. A canary has a word under the
+/// `epd` plan alone: a binding of the `pd-pair` plan takes one.
 struct UnderAPlan {
     holders: &'static str,
     named_profile: &'static str,
-    canary: &'static str,
+    canary: Option<&'static str>,
     overload: &'static str,
     labels: &'static str,
 }
@@ -809,14 +810,14 @@ impl UnderAPlan {
     const PD_PAIR: Self = Self {
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
         named_profile: "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request",
-        canary: "a canary on a binding of the pd-pair plan in a document that matches by a fact of the request",
+        canary: None,
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
         labels: "labels chosen by a fact of the request under the pd-pair plan",
     };
     const EPD: Self = Self {
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
         named_profile: "a profile a request names on a binding of the epd plan in a document that matches by a fact of the request",
-        canary: "a canary on a binding of the epd plan in a document that matches by a fact of the request",
+        canary: Some("a canary on a binding of the epd plan in a document that matches by a fact of the request"),
         overload: "an overload block chosen by a fact of the request under the epd plan",
         labels: "labels chosen by a fact of the request under the epd plan",
     };
@@ -838,6 +839,8 @@ impl UnderAPlan {
 const PLAN_BY_REQUEST: &str = "a plan chosen by a fact of the request";
 const DECODE_PROFILE_BY_REQUEST: &str = "a decode profile chosen by a fact of the request";
 const ENCODE_PROFILE_BY_REQUEST: &str = "an encode profile chosen by a fact of the request";
+const CANARY_DECODE_PROFILE_BY_REQUEST: &str =
+    "a canary's decode profile chosen by a fact of the request";
 
 /// What this build lacks where the bindings one request can be taken by
 /// name different sources for its key, under a host that may key a
@@ -932,13 +935,16 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// fact: the host's word is said of each request, a pair's and an encode
 /// request's too.
 ///
-/// A canary stands refused on such a binding too, by the canary's path and
-/// in words that name its plan. A pair's canary decides both of the pair's
-/// decisions, and a later decode whose request no binding takes goes by the
-/// canary of the first binding its model's requests can take, which may be
-/// another binding's, or none. An encode request's pair is decided as a
-/// pair is. Under a host that takes no pair's canary the canary's own
-/// check refuses it first ([`canary_lacks`]).
+/// A canary is taken on a `pd-pair` binding. The pair's first decision
+/// asks the canary of the request's own binding, and a decode decided
+/// again follows what the pair says. Its own request may find another
+/// binding than that first decision did, so the canaries of the bindings
+/// one model's requests can take name one decode profile
+/// ([`check_pairs_alike`]). An `epd` binding's canary stands refused, by
+/// the canary's path and in words that name its plan: no encode
+/// request's pair is decided under one beside such a match yet. Under a
+/// host that takes no pair's canary the canary's own check refuses it
+/// first ([`canary_lacks`]).
 fn note_beside_request_match(
     b: &BindingSpec,
     cx: &BindingContext<'_>,
@@ -995,8 +1001,9 @@ fn note_beside_request_match(
     if b.profile_override == Override::Allowed {
         deferred.note(at.field("override"), under.named_profile);
     }
-    if b.canary.is_some() {
-        deferred.note(at.field("canary"), under.canary);
+    // The `epd` plan's alone: a pair's binding takes a canary.
+    if let Some(lacks) = under.canary.filter(|_| b.canary.is_some()) {
+        deferred.note(at.field("canary"), lacks);
     }
 }
 
@@ -1039,18 +1046,31 @@ fn check_holders_alike(
 /// several sides one decode profile, one encode profile, one overload
 /// block and one set of labels (`match.labels`). A model's pair bindings
 /// then differ in what their `match` asks of a request, in their prefill
-/// profile and in their sessions rule alone, and the first of them
-/// answers for each such question. The encode profile is the `epd`
-/// plan's: a host reads what it feeds a model's encoders ahead of a
-/// request, of the first of them. The labels a pair or an encode request
-/// is held to are asked of the model too, ahead of the request's facts
-/// ([`Engine::pair_labels`]).
+/// profile, in their sessions rule and in their canaries alone, and the
+/// first of them answers for each such question. The encode profile is
+/// the `epd` plan's: a host reads what it feeds a model's encoders ahead
+/// of a request, of the first of them. The labels a pair or an encode
+/// request is held to are asked of the model too, ahead of the request's
+/// facts ([`Engine::pair_labels`]).
+///
+/// Those canaries name one decode profile. A decode decided again
+/// follows its pair for the canary's word, whatever its own request
+/// states, and that request may find another of those bindings than the
+/// pair's first decision did. A pair a canary took is decided there by
+/// that binding's canary, and by its own decode profile where it names
+/// none. So a canary that leaves its decode side out names its binding's
+/// own decode profile, and a binding that names no canary names its own
+/// too: a canary names another profile only where each of those bindings
+/// names it. A binding of the `epd` plan names no canary in a document
+/// that comes here: its canary is refused beside a request match, ahead
+/// of this ([`note_beside_request_match`]). So it counts by its own
+/// decode profile too.
 ///
 /// A field that differs is refused by its path on the later binding, with
 /// the place of the earlier one. `specs` are the document's bindings,
 /// place for place with the built ones `beside` asks.
 ///
-/// Each binding's five words get one number, so one compare tells two
+/// Each binding's six words get one number, so one compare tells two
 /// bindings that state them alike. Two that differ are asked whether one
 /// request can be taken by both, and no list of them is kept. So a
 /// document of many bindings that ask is checked in little time.
@@ -1072,6 +1092,7 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
             b.profiles.get("encode"),
             overload(b),
             labels(b),
+            canary_decode_profile(b),
         );
         let known = stated.iter().position(|kept| *kept == words);
         numbers.push(known.unwrap_or_else(|| {
@@ -1118,9 +1139,24 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
                     return differs(path, under.labels);
                 }
             }
+            // A pair a canary took may be decided again under the other
+            // binding: by its canary, or by its own decode profile.
+            if canary_decode_profile(earlier) != canary_decode_profile(later) {
+                let path = at.sub("canary").sub("profiles").field("decode");
+                return differs(path, CANARY_DECODE_PROFILE_BY_REQUEST);
+            }
         }
     }
     Ok(())
+}
+
+/// The decode profile that a pair a canary took runs under `b`, by name:
+/// its canary's, and the binding's own where the canary leaves its decode
+/// side out or the binding names no canary.
+fn canary_decode_profile(b: &BindingSpec) -> Option<&String> {
+    let canary = b.canary.as_ref();
+    let named = canary.and_then(|canary| canary.profiles.get("decode"));
+    named.or_else(|| b.profiles.get("decode"))
 }
 
 /// Holds the bindings one request can be taken by to name one key, under

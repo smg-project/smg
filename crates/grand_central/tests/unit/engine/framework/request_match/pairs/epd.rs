@@ -275,7 +275,7 @@ fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
 /// rule both state.
 ///
 /// An `epd` binding's canary stays refused beside a match, by the
-/// canary's path and in words that name the plan, as a pair's is: a host
+/// canary's path and in words that name the plan: a host
 /// that hands a later decode its pair's first decision takes it in a
 /// document that asks nothing. A host that does not say that word refuses
 /// the canary by its own word, beside a match and beside none.

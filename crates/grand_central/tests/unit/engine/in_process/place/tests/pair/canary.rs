@@ -183,10 +183,10 @@ fn a_placements_labels_follow_its_first_decision_to_its_decode_call() {
 
 /// A canary by `tenants` takes the pair of a request whose host states the
 /// tenant by its fingerprint alone ([`PlaceRequest::tenant_hash`]): a pair's
-/// request is made as a single request's is. A decode decided again reads
-/// the tenant off its own call's request, so the host states it at both
-/// calls. A request of another tenant is the binding's own, and so is one
-/// that states none.
+/// request is made as a single request's is. A decode decided again follows
+/// what its pair says and asks the canary nothing, whatever tenant its own
+/// call states. A request of another tenant is the binding's own, and so is
+/// one that states none.
 #[test]
 fn a_canary_by_tenants_takes_a_pair_whose_tenant_is_stated_by_its_fingerprint() {
     let engine = canaried([true; 2], r#""tenants": ["gold"]"#);
