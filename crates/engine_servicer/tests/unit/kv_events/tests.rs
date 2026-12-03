@@ -3344,7 +3344,7 @@ fn relay_with_snapshot_of(
     relay
 }
 
-fn subscribe_from_zero(relay: &KvEventRelay) -> BoxStream<common::KvEventBatch> {
+fn subscribe_from_zero(relay: &Arc<KvEventRelay>) -> BoxStream<common::KvEventBatch> {
     relay
         .subscribe(common::SubscribeKvEventsRequest {
             start_sequence_number: 0,
@@ -3409,39 +3409,100 @@ async fn snapshot_streams_past_the_cap_wait_for_a_served_one_to_finish() {
     assert!(counts.snapshot_permit_wait_ms >= 300, "{counts:?}");
 }
 
-/// A single-chunk stream keeps its permit while its chunk waits out the pacer.
+/// A stream past the cap is cut when it gets its permit, not when it
+/// subscribed: what was relayed while it waited is in its snapshot, not
+/// owed to it from a history that may have rolled past its old cut.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stream_keeps_its_permit_while_its_last_chunk_is_paced() {
-    const RATE: u64 = 64 << 10;
-    let relay = relay_with_snapshot_of(1, RATE, 4);
+async fn a_queued_stream_is_cut_when_it_gets_its_permit() {
+    let relay = relay_with_snapshot(1, u64::MAX);
     let mut first = subscribe_from_zero(&relay);
     let mut second = subscribe_from_zero(&relay);
+    relay.preload((200..210).map(|seq| synthetic_batch(seq, 64)));
+    let first_chunks = read_snapshot(&mut first).await;
+    assert_eq!(
+        first_chunks.last().map(|chunk| chunk.sequence_number),
+        Some(199)
+    );
+    drop(first);
+    let chunks = read_snapshot(&mut second).await;
+    assert_eq!(
+        chunks.last().map(|chunk| chunk.sequence_number),
+        Some(209),
+        "cut at its turn"
+    );
+    assert_eq!(relay.counts().snapshots_built, 2);
+}
+
+/// A single-chunk stream keeps its permit while its chunk waits out the
+/// pacer; the stream behind it is cut only once it gets the permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_keeps_its_permit_while_its_last_chunk_is_paced() {
+    const RATE: u64 = 16 << 10;
+    let relay = relay_with_snapshot_of(1, RATE, 4);
+    // The permit is taken at the subscribe call, with the cut.
+    let mut first = subscribe_from_zero(&relay);
+    assert_eq!(relay.snapshot_permits.available_permits(), 0);
+    let mut second = subscribe_from_zero(&relay);
+    assert_eq!(
+        relay.counts().snapshots_built,
+        1,
+        "the second is not cut yet"
+    );
     #[expect(
         clippy::disallowed_methods,
         reason = "the first stream's read is awaited below"
     )]
     let first = tokio::spawn(async move { read(&mut first).await });
-    let started = Instant::now();
-    while relay.snapshot_permits.available_permits() > 0 {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the first stream takes the permit"
-        );
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
     let chunk = read(&mut second).await;
     let marker = chunk.snapshot.as_ref().expect("a snapshot chunk");
     assert_eq!(marker.count, 1, "one chunk");
     let paced = Duration::from_secs_f64(prost::Message::encoded_len(&chunk) as f64 / RATE as f64)
         .saturating_sub(SNAPSHOT_BURST);
     assert!(
-        paced > Duration::from_millis(300),
+        paced > Duration::from_millis(1_000),
         "the chunk waits {paced:?}"
     );
     let _ = first.await.expect("the first stream's chunk");
     let counts = relay.counts();
     assert_eq!(counts.snapshot_permit_waits, 1, "{counts:?}");
-    assert!(counts.snapshot_permit_wait_ms >= 200, "{counts:?}");
+    assert!(
+        Duration::from_millis(counts.snapshot_permit_wait_ms) >= paced / 2,
+        "{counts:?}"
+    );
+}
+
+/// A stream that leaves while it waits for a permit is counted with the
+/// time it waited, and a stream that leaves while its chunk is paced gives
+/// that chunk's time back: the next stream is not held behind bytes nobody
+/// sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streams_that_leave_while_waiting_are_counted_and_owe_the_pacer_nothing() {
+    const RATE: u64 = 16 << 10;
+    let relay = relay_with_snapshot_of(1, RATE, 4);
+    let mut first = subscribe_from_zero(&relay);
+    let mut queued = subscribe_from_zero(&relay);
+    assert!(timeout(Duration::from_millis(100), queued.next())
+        .await
+        .is_err());
+    drop(queued);
+    let counts = relay.counts();
+    assert_eq!(counts.snapshot_permit_waits, 1, "{counts:?}");
+    assert!(counts.snapshot_permit_wait_ms >= 100, "{counts:?}");
+    // The first stream's chunk is paced past a second; it leaves meanwhile.
+    assert!(timeout(Duration::from_millis(100), first.next())
+        .await
+        .is_err());
+    drop(first);
+    let started = Instant::now();
+    let mut next = subscribe_from_zero(&relay);
+    let chunk = read(&mut next).await;
+    let paced = Duration::from_secs_f64(prost::Message::encoded_len(&chunk) as f64 / RATE as f64)
+        .saturating_sub(SNAPSHOT_BURST);
+    assert!(
+        started.elapsed() < paced + paced / 2,
+        "the next stream waited {:?}, owing the left stream's {paced:?} too",
+        started.elapsed()
+    );
 }
 
 /// The relay sends its snapshot bytes no faster than its rate, past one burst.
@@ -3474,38 +3535,45 @@ fn the_pacer_spaces_bytes_past_one_burst_at_its_rate() {
         rate: RATE,
         clock: parking_lot::Mutex::new(None),
     };
-    let tolerance = Duration::from_millis(50);
+    let now = Instant::now();
     let burst_bytes = (RATE as f64 * SNAPSHOT_BURST.as_secs_f64()) as usize;
-    assert!(
-        pacer.delay(burst_bytes) <= tolerance,
+    assert_eq!(
+        pacer.delay_at(burst_bytes, now),
+        Duration::ZERO,
         "a burst goes at once"
     );
-    let second = pacer.delay(RATE as usize);
+    let close = |got: Duration, want: Duration| got.abs_diff(want) < Duration::from_millis(1);
+    let second = pacer.delay_at(RATE as usize, now);
     assert!(
-        second + tolerance >= Duration::from_secs(1) && second <= Duration::from_secs(1),
+        close(second, Duration::from_secs(1)),
         "a second's bytes past the burst wait a second: {second:?}"
     );
-    let third = pacer.delay(RATE as usize / 2);
+    let third = pacer.delay_at(RATE as usize / 2, now);
     assert!(
-        third + tolerance >= Duration::from_millis(1_500) && third <= Duration::from_millis(1_500),
+        close(third, Duration::from_millis(1_500)),
         "the next half second's wait behind them: {third:?}"
     );
+    // Bytes never sent give their time back.
+    pacer.refund(RATE as usize / 2);
+    let again = pacer.delay_at(RATE as usize / 2, now);
+    assert!(close(again, Duration::from_millis(1_500)), "{again:?}");
 }
 
 /// Time the pacer sat idle banks no credit past one burst: after a quiet spell the next bytes wait their rate.
 #[test]
 fn an_idle_pacer_banks_no_credit_past_one_burst() {
     const RATE: u64 = 1 << 20;
-    let quiet_since = Instant::now()
+    let now = Instant::now();
+    let quiet_since = now
         .checked_sub(Duration::from_secs(10))
         .expect("a clock ten seconds old");
     let pacer = SnapshotPacer {
         rate: RATE,
         clock: parking_lot::Mutex::new(Some(quiet_since)),
     };
-    let delay = pacer.delay(2 * RATE as usize);
+    let delay = pacer.delay_at(2 * RATE as usize, now);
     assert!(
-        delay >= Duration::from_secs(2) - SNAPSHOT_BURST,
+        delay.abs_diff(Duration::from_secs(2) - SNAPSHOT_BURST) < Duration::from_millis(1),
         "two seconds' bytes after ten idle seconds wait {delay:?}"
     );
 }
