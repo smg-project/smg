@@ -3682,7 +3682,13 @@ fn pil_resample_both<const C: usize>(
 /// Pillow-exact BICUBIC resize (RGB8), matching
 /// `PIL.Image.resize(.., BICUBIC)`.
 pub fn resize_bicubic_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Bicubic)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bicubic,
+        Buffers::Fresh,
+    )
 }
 
 /// `image` as RGB8 (read where it stands when it already is), resized the
@@ -3692,16 +3698,15 @@ fn resize_pil_image(
     out_w: u32,
     out_h: u32,
     filter: PilResizeFilter,
+    buffers: Buffers,
 ) -> DynamicImage {
     let (in_w, in_h, rgb) = rgb_bytes(image);
-    let output = resize_pil_bytes::<3>(
+    let output = resize_pil_bytes_in::<3>(
         &rgb,
-        in_w as u32,
-        in_h as u32,
-        out_w,
-        out_h,
-        filter,
-        KernelQuantization::Pillow,
+        (in_w as u32, in_h as u32),
+        (out_w, out_h),
+        (filter, KernelQuantization::Pillow),
+        buffers,
     );
     #[expect(
         clippy::expect_used,
@@ -3863,7 +3868,13 @@ fn mul_div_255(value: u8, alpha: u8) -> u8 {
 /// Pillow-exact LANCZOS resize (RGB8), matching
 /// `PIL.Image.resize(.., LANCZOS)`.
 pub fn resize_lanczos_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Lanczos)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Lanczos,
+        Buffers::Fresh,
+    )
 }
 
 /// Pillow-exact BILINEAR resize (RGB8), matching
@@ -3873,7 +3884,30 @@ pub fn resize_lanczos_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> Dynam
 /// interpolation, and so what an image processor that resizes the decoded
 /// image before converting it to a tensor runs.
 pub fn resize_bilinear_pil(image: &DynamicImage, out_w: u32, out_h: u32) -> DynamicImage {
-    resize_pil_image(image, out_w, out_h, PilResizeFilter::Bilinear)
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bilinear,
+        Buffers::Fresh,
+    )
+}
+
+/// [`resize_bilinear_pil`] with the result and the passes' band buffers
+/// taken from the crate's pool, for a caller that offers the image back to
+/// the pool once it has read it.
+pub(crate) fn resize_bilinear_pil_pooled(
+    image: &DynamicImage,
+    out_w: u32,
+    out_h: u32,
+) -> DynamicImage {
+    resize_pil_image(
+        image,
+        out_w,
+        out_h,
+        PilResizeFilter::Bilinear,
+        Buffers::Pooled,
+    )
 }
 
 /// `data` (`in_w` x `in_h` interleaved pixels of `C` channels) resampled to
