@@ -30,7 +30,7 @@ use super::*;
 use crate::{
     store::{MemoryStore, Overload, ProviderKeyError, Registrant, WorkerFacts, WorkerStatus},
     worker_host::{
-        facts,
+        facts, found,
         membership_writer::tests::{HolderDoor, StoreDoor},
         objects::tests::lay_standing,
         Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter, Objects, Over,
@@ -187,7 +187,7 @@ impl Fixture {
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.door
             .found(maker, Precondition::Any, worker.url(), &|old| {
-                facts(worker, old)
+                found::stated(worker, old, None)
             })
     }
 
@@ -398,7 +398,7 @@ async fn a_registration_writes_one_row_a_worker_under_its_askers_maker() {
             .expect("the row for this worker");
         let expected = WorkerFacts {
             incarnation: row.facts.incarnation,
-            ..facts(worker.as_ref(), None)
+            ..found::stated(worker.as_ref(), None, None)
         };
         assert_eq!(row.facts, expected);
         assert_eq!(row.maker, maker);
@@ -728,7 +728,7 @@ async fn a_create_only_job_adds_a_row_and_fails_where_one_stands() {
     // tried again, and it lays the first rank.
     let f = Fixture::new();
     let ranks = ranked_workers(2);
-    f.laid(facts(ranks[1].as_ref(), None));
+    f.laid(found::stated(ranks[1].as_ref(), None, None));
     let mut cx = f.registration(WorkerJobAsker::Api, ranks);
     cx.data.registration_mode = WorkerRegistrationMode::CreateOnly;
     f.write()
@@ -755,7 +755,7 @@ async fn an_add_tried_again_reads_a_standing_rank_as_an_upsert_does() {
         .expect("the default window in a row's width");
     let f = Fixture::new();
     let ranks = ranked_workers(2);
-    let own = facts(ranks[1].as_ref(), None);
+    let own = found::stated(ranks[1].as_ref(), None, None);
     assert_eq!(own.drain_settle_secs, None);
     let standing = WorkerFacts {
         drain_settle_secs: Some(number),

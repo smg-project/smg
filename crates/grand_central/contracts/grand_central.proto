@@ -1044,7 +1044,7 @@ message WorkerRow {
   // field. A row whose wire is not HTTP states none, and so does a row
   // under TLS, where the transport's own negotiation picks. A number this
   // contract does not name reads as unset. A reader that knows no such
-  // field reads every row as unset. No build writes or reads it yet.
+  // field reads every row as unset.
   HttpVersion http_version = 34;
 }
 

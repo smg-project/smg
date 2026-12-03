@@ -184,7 +184,7 @@ A host can add stages of its own in three ways:
 
 - An SMG gateway that asks a standalone service for an encode request that names its worker or carries no item, or for an encode request's later decode. Its HTTP routers ask for a single request, typed or streamed through, a multipart transcription, a pair and a pair's later decode.
 - An SMG gateway that asks a standalone service for a gRPC retry, or for a gRPC first attempt held to one runtime and transport. Its gRPC routes ask for every other first attempt but the encode requests named above, and for a pair's later decode.
-- An SMG gateway under a standalone service that presents its client certificate to a followed worker, or speaks HTTP/2 to one on a clear-text URL.
+- An SMG gateway under a standalone service that presents its client certificate to a followed worker. HTTP/2 on a clear-text URL to a followed worker that discovery did not find by an `http://` address.
 - An SMG gateway that presents a certificate of its own to a standalone service. Under `--grand-central-ca-cert-path` it proves the service's certificate, and the service takes the gateway's name as told.
 - A worker named by a number for a pair under a labelled binding, where the decode's side alone reads the number. The request is declined under `target-worker`.
 - A match on a prompt size, a header, a tenant or a priority beside three things. A spec with one is refused if it also has a routing key, a shadow or a `consistent-hash` scorer.

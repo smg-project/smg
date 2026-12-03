@@ -965,6 +965,10 @@ fn the_worker_rows_page_states_the_bounds_of_its_table_as_the_crate_holds_them()
             grouped(WorkerFacts::PRIORITY),
             grouped(WorkerFacts::DRAIN_WINDOW)
         ),
+        format!(
+            "- A row that states the HTTP version its worker answered weighs {} bytes more.",
+            grouped(WorkerFacts::HTTP_VERSION)
+        ),
     ];
     lost.extend(
         weights

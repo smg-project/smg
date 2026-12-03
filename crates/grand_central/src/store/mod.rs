@@ -71,9 +71,9 @@ pub use memory::{AtWork, Hand, LookOutcome, MemoryStore, StoreCheckpoint, StoreS
 pub(crate) use memory::{DecodeIssue, Listed};
 pub use snapshot::StoreSnapshot;
 pub use workers::{
-    identity, identity_of, token, HealthPolicy, MembershipChange, Overload, ProviderKey,
-    ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch, WorkerRow,
-    WorkerStatus,
+    identity, identity_of, token, HealthPolicy, HttpVersion, MembershipChange, Overload,
+    ProviderKey, ProviderKeyError, Reachability, Registrant, Signals, WorkerFacts, WorkerPatch,
+    WorkerRow, WorkerStatus,
 };
 
 // What stands in this file itself: a record that several modules of the

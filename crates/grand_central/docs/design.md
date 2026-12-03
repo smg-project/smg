@@ -4535,7 +4535,7 @@ tells the data once more:
 |---|---|---|
 | the worker record | the store's table of records (`store/memory.rs`) | the code that keeps the objects, among its reads: a record's status where a leader's log tells it, and a first copy, for the status the log told of each record; and the store itself, for its published copy and the membership log's event |
 | the worker object | the worker-crate registry | the health checker, the follower of cache events, a decision, and a watcher's, a standby's and an operator's first copy |
-| the remainder: 18 of the 24 facts and one bit of a nineteenth, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
+| the remainder: 19 of the 25 facts and one bit of a twentieth, with the record's id and revision | beside each worker object (`worker_host/remainder.rs`) | a decision, for the record's id, whether the worker takes images, its wire modes and from where it is reached. A pair's classes read the worker's engine kind, as the worker crate reads a name it knows, and its pairing descriptor too, and for a record that states no descriptor the pairing facts its worker object derives of its labels. What the worker states for a request's hard demands is lent with the list, and a frame that states a demand is held to it. The follower of cache events asks here whether a worker's events are indexed: its signals stand here and its models on the object (`worker_host/kv_feed.rs:182`, through `Objects::row_of`) |
 | the published copy: of a record its id alone, in a controller's list of the members and in a gateway's vetoes; with them the generation and the clock | the store | a decision, for its gateway's vetoes and to test its pick against the list of members; every other loader reads the generation; no row of a record stands in it and no request is decided over it. A pick's booking reads no copy: the lease's file asks the code that keeps the objects for the worker's count, and keeps the handle it is answered |
 | the membership log's event | `service/replication/log.rs` | a watcher behind its first copy; a standby |
 
@@ -4568,13 +4568,13 @@ engine kind, as a gateway reads them of its own worker. The controller's door la
 descriptor, since its log holds none, so a controller's workers pair by their labels; its
 reading of a worker's spec lays the pairing protocol and the KV connector the spec holds
 among those labels. The controller's registration calls decide a write over a
-whole record read back (step 1 below). Of the 24 facts a worker's record holds:
+whole record read back (step 1 below). Of the 25 facts a worker's record holds:
 
 - Six stand on the object whole: the address, the role, the models, the labels, the cache
   block size and the bootstrap port. So does the status. The remainder holds one of the six
   too, the models as the record stated them. A gateway's refresh of a worker's cards sets the
   object's and writes no record, and a write decides by the models the record stated.
-- Eight stand twice, in a narrower form on the object and as stated in the remainder; of the
+- Nine stand twice, in a narrower form on the object and as stated in the remainder; of the
   engine's address the remainder holds one bit, whether a registration named one. The rank
   and the width share a line:
 
@@ -4587,6 +4587,7 @@ whole record read back (step 1 below). Of the 24 facts a worker's record holds:
 | the health policy | the checks in whole seconds, each threshold at least one, off where the controller cannot dial the worker | a part of a second, a threshold of none, and the policy of a worker built with its checks off |
 | the overload thresholds | where a program asks for them, as the controller's does, an engine's worker's own over the program's defaults, and its own alone for an external worker or while the document in force switches the defaults off | which of them an engine's worker stated |
 | the drain window | the window in force | a window stated equal to the object's default, which reads back as none |
+| the HTTP version | the version its host dials it by: HTTP/2 where the record states it and the host's own clients are built for HTTP/2 upstreams | what the worker answered where its host dials another way, and HTTP/1.1 apart from none found |
 
 - Ten are not carried to the worker object: the incarnation, the zone, the pairing facts, the
   encode offer, vision, the admission window, the priority, from where the worker is reached,
@@ -5190,10 +5191,13 @@ A followed HTTP worker is dialed with a client of the gateway's settings, as a w
 registers is: its request timeout, the idle timeout of a pooled connection and its private CAs.
 For its followed workers the gateway makes a second client cache, of those settings and with no
 client certificate, and hands it to the holder of worker objects (`Objects::with_http_clients`):
-each object that dials over HTTP takes its client there. Two things of that client are not
-built. The gateway presents no client certificate to a followed worker and gives it no key: it
-did not write the list. And a followed worker on a clear-text URL is dialed over HTTP/1.1, also
-under `--upstream-http2`: the list states no HTTP version, and the gateway probes none.
+each object that dials over HTTP takes its client there. One thing of that client is not
+built: the gateway presents no client certificate to a followed worker and gives it no key,
+since it did not write the list. Under `--upstream-http2` a followed worker on a clear-text URL
+is dialed over HTTP/2 where its record states that it answered HTTP/2. The controller's own
+registration probes for the version where the worker's address states `http://`, and the list
+tells it (`WorkerRow.http_version`). The gateway probes none, and a record that states no HTTP/2
+is dialed over HTTP/1.1: a control call's, and one found by an address with no scheme.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then
 `Asked::place`). It stands in two halves around the wait, because a `PlaceRequest` is not `Send`:
