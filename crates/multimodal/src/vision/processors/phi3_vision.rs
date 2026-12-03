@@ -210,7 +210,7 @@ impl Phi3VisionProcessor {
         // at its default interpolation, which is `PIL.Image.resize(BILINEAR)`:
         // Pillow's triangle filter widened by the downscale factor, in its
         // fixed point, two passes.
-        let resized = transforms::resize_bilinear_pil(&img, new_w, new_h);
+        let resized = transforms::resize_bilinear_pil_pooled(&img, new_w, new_h);
 
         // Pad height to multiple of 336
         let padded = self.padding_336(resized.into_rgb8());
@@ -264,7 +264,10 @@ impl Phi3VisionProcessor {
             clippy::expect_used,
             reason = "the canvas holds exactly width * target_h * 3 bytes by construction"
         )]
-        RgbImage::from_raw(width, target_h, canvas).expect("padded canvas size")
+        let padded = RgbImage::from_raw(width, target_h, canvas).expect("padded canvas size");
+        // The resized bytes came from the pool and are read for the last time here.
+        buffer_pool::recycle(image.into_raw());
+        padded
     }
 
     /// Create global image by bicubic interpolation to 336x336.
@@ -461,6 +464,29 @@ mod tests {
 
     use super::*;
     use crate::test_support::{create_test_image, lcg_bytes};
+
+    /// The HD resize takes its buffers from the pool, which hands back the
+    /// bytes of a previous request: every byte is written, so an image resized
+    /// on buffers primed with the sentinel equals one resized on fresh ones.
+    #[test]
+    fn the_hd_resize_writes_every_byte_of_a_pooled_buffer() {
+        use crate::buffer_pool::{with_pool, BufferPool, SENTINEL, SMALLEST};
+        let processor = Phi3VisionProcessor::new();
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(500, 300, |x, y| {
+            Rgb([x as u8, y as u8, (x ^ y) as u8])
+        }));
+        let fresh: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+        let expected = with_pool(fresh, || processor.hd_transform(&image));
+        let primed: &'static BufferPool = Box::leak(Box::new(BufferPool::new()));
+        for class in 0..8 {
+            primed.recycle(vec![SENTINEL; SMALLEST << class]);
+        }
+        let resized = with_pool(primed, || processor.hd_transform(&image));
+        assert!(
+            resized.to_rgb8().as_raw() == expected.to_rgb8().as_raw(),
+            "a byte of a pooled buffer was left unwritten"
+        );
+    }
 
     #[test]
     fn test_phi3_vision_processor_default() {
@@ -877,7 +903,8 @@ mod tests {
     /// request's (the sentinel in a debug build), so the image's rows and
     /// the two white bands must cover every one of them; and a request
     /// returns the buffer, for a wide image (the canvas is the HD image) and
-    /// for a tall one (the canvas is transposed back, then returned).
+    /// for a tall one (the canvas is transposed back, then returned), with
+    /// the resized image, which also comes from the pool.
     #[test]
     fn the_padded_canvas_is_taken_from_the_pool_and_returned_to_it() {
         static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
@@ -906,10 +933,16 @@ mod tests {
             for (width, height) in [(1920, 1080), (1080, 1920)] {
                 let image = create_test_image(width, height, Rgb([90, 120, 150]));
                 processor.preprocess(&[&image]).expect("a photo");
+                let held = POOL.held();
+                assert!(
+                    held > class,
+                    "{width}x{height}: the request returned the canvas and the resized image"
+                );
+                processor.preprocess(&[&image]).expect("a photo again");
                 assert_eq!(
                     POOL.held(),
-                    class,
-                    "{width}x{height}: the request returned the canvas"
+                    held,
+                    "{width}x{height}: a second request takes and returns the same buffers"
                 );
             }
         });
