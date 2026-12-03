@@ -24,6 +24,25 @@ hf-hub = ["dep:hf-hub"]
 # out; AAC clips then go to the ffmpeg fallback.
 aac = ["symphonia/aac"]
 opencv-video = ["dep:opencv"]
+# Optional HEIF/HEIC/AVIF image decoding via `libheif-rs` (`embedded-libheif` + `image`).
+#
+# `libheif` itself is compiled from vendored source (`embedded-libheif`), so system
+# `libheif-dev` is not required.
+#
+# Build tools required: `cmake`, a C++ compiler (`g++` or `clang++`), and `pkg-config`.
+# System codec packages required for decoding (Debian/Ubuntu):
+# - Build time: `libde265-dev` (HEIF/HEIC/HEVC) and `libdav1d-dev` and/or `libaom-dev` (AVIF/AV1).
+# - Runtime (hosts running a binary built with those codecs): the matching shared libraries
+#   (`libde265-0`, `libdav1d7` and/or `libaom3`, `libstdc++6`, plus any optional helper libraries
+#   detected by `libheif`'s CMake at build time such as `libsharpyuv0` and `libjpeg8`).
+#
+# If codec `-dev` libraries are not installed at build time, compilation still succeeds and
+# runtime decoding of HEIF/HEIC/AVIF cleanly returns an error instead of crashing.
+#
+# Licensing note: enabling this opt-in feature statically links vendored `libheif` (LGPL-3.0)
+# and dynamically links any detected system codecs (e.g. `libde265`, LGPL-3.0). Keep `heif`
+# disabled (the default) for pure Apache-2.0 builds.
+heif = ["dep:libheif-rs"]
 
 [dependencies]
 # Not used directly: constrains resolution. zune-core 0.5.2 breaks
@@ -35,12 +54,13 @@ base64 = "0.23"
 hf-hub = { version = "0.5.0", default-features = false, features = ["tokio", "rustls-tls"], optional = true }
 bytes = { workspace = true, features = ["serde"] }
 fast_image_resize = { version = "6.0.0", features = ["image"] }
-# The image containers the crate decodes. AVIF is not among them: its decoder
-# is a native library, and such a file is refused with a typed error that
-# names the format. Neither is TGA: its files carry no signature, so the
-# reader that guesses the format never names one. `rayon` keeps the threads
-# of the OpenEXR decoder.
+# The image containers the crate decodes by default. HEIF/HEIC/AVIF decoding is
+# opt-in via the `heif` feature (`libheif-rs`); without it, those formats are
+# refused with a typed error. TGA is not included: its files carry no signature,
+# so the reader that guesses the format never names one. `rayon` keeps the
+# threads of the OpenEXR decoder.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp", "dds", "exr", "ff", "hdr", "pnm", "qoi", "rayon"] }
+libheif-rs = { version = "3.0.0", optional = true, features = ["embedded-libheif", "image"] }
 libloading = "0.8"
 ndarray = "0.17"
 once_cell = "1.21.4"

@@ -1,3 +1,5 @@
+#[cfg(feature = "heif")]
+use std::sync::Once;
 use std::{
     collections::HashSet,
     io::Write,
@@ -16,6 +18,8 @@ use image::{
     codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
     ImageDecoder as _,
 };
+#[cfg(feature = "heif")]
+use libheif_rs::integration::image::register_all_decoding_hooks;
 #[cfg(feature = "opencv-video")]
 use opencv::{
     core::{Mat, Vector},
@@ -1022,6 +1026,17 @@ impl MediaConnector {
             .await
     }
 
+    /// Validate and wrap encoded image bytes into an [`ImageFrame`] for lazy pixel decoding.
+    ///
+    /// Standard image formats enabled on the `image` crate (PNG, JPEG, GIF, BMP, ICO, TIFF,
+    /// WebP, PNM, farbfeld, QOI, Radiance HDR, DDS, OpenEXR) are supported by default.
+    /// Enabling the optional `heif` Cargo feature adds HEIF, HEIC, and AVIF decoding via
+    /// `libheif-rs` (`embedded-libheif` + `image`), where `libheif` is compiled from vendored
+    /// source (LGPL-3.0) and codec decoding uses system libraries (`libde265-dev` for
+    /// HEIF/HEIC/HEVC and `libdav1d-dev` / `libaom-dev` for AVIF/AV1 at build time, with
+    /// matching runtime shared libraries on deployment hosts). Without the `heif` feature—or
+    /// if codec development libraries were absent at build time—HEIF/HEIC/AVIF inputs cleanly
+    /// return [`MediaConnectorError::Image`] instead of crashing.
     pub fn decode_image(
         bytes: Bytes,
         detail: ImageDetail,
@@ -5930,6 +5945,57 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
     Ok(())
 }
 
+/// Registers optional image format decoding hooks with the `image` crate once per process.
+///
+/// Under the optional `heif` feature (`libheif-rs` with `embedded-libheif` + `image`), this
+/// installs the HEIF, HEIC, and AVIF decoding hooks so [`open_image_reader`] can probe headers
+/// and decode those containers. Without `heif`, this is a no-op.
+///
+/// When `heif` is enabled, `libheif` is built from vendored source (LGPL-3.0; no system
+/// `libheif-dev` required), while codec decoding uses system libraries installed at build time
+/// (on Debian/Ubuntu: `libde265-dev` for HEIF/HEIC/HEVC and `libdav1d-dev` and/or `libaom-dev`
+/// for AVIF/AV1, with matching runtime shared libraries `libde265-0`, `libdav1d7`/`libaom3`,
+/// `libstdc++6`, plus any optional helper libraries detected by `libheif`'s CMake at build
+/// time such as `libsharpyuv0` and `libjpeg8`). If codec development libraries are absent at
+/// build time, compilation still succeeds and decoding HEIF/HEIC/AVIF returns
+/// [`MediaConnectorError::Image`] cleanly.
+fn ensure_image_decoders_registered() {
+    #[cfg(feature = "heif")]
+    {
+        static REGISTER_HEIF_DECODERS: Once = Once::new();
+        REGISTER_HEIF_DECODERS.call_once(register_all_decoding_hooks);
+    }
+}
+
+/// Opens an `image::ImageReader` over `bytes` with guessed format after registering any
+/// optional decoding hooks.
+fn open_image_reader(
+    bytes: &[u8],
+) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, MediaConnectorError> {
+    ensure_image_decoders_registered();
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(MediaConnectorError::Io)
+}
+
+/// Rejects degenerate zero-dimension images before allocating or invoking `read_image`.
+fn reject_zero_dimensions(
+    width: u32,
+    height: u32,
+    format: Option<image::ImageFormat>,
+) -> Result<(), MediaConnectorError> {
+    if width == 0 || height == 0 {
+        let hint = format.map_or(
+            image::error::ImageFormatHint::Unknown,
+            image::error::ImageFormatHint::Exact,
+        );
+        return Err(MediaConnectorError::Image(image::ImageError::Decoding(
+            image::error::DecodingError::new(hint, "image has zero width or height"),
+        )));
+    }
+    Ok(())
+}
+
 /// Downscale so the longer side is at most `max_long_side_pixel`.
 ///
 /// Images already within the bound are returned untouched, so the cap only
@@ -5959,9 +6025,9 @@ fn validate_max_long_side_pixel(value: Option<u32>) -> Result<(), MediaConnector
 /// the JPEG class of cost); without it, or for an animation, the `image`
 /// crate's decoder takes it, with the same pixels on the files checked.
 /// An icon file is read as the PNG its chosen entry holds, when it holds one
-/// (`ico_png_entry`). AVIF is not decoded: no decoder for it is among the
-/// crate's dependencies, and such a file is refused with a typed error that
-/// names the format.
+/// (`ico_png_entry`). HEIF/HEIC/AVIF decoding requires the optional `heif`
+/// feature (and matching system codec libraries at build time); otherwise such
+/// files are refused with [`MediaConnectorError::Image`].
 ///
 /// `header_orientation` is the tag [`read_image_header`] read from these
 /// bytes, when the caller holds it: the JPEG path then applies it without
@@ -6016,12 +6082,13 @@ pub(crate) fn decode_frame_bytes(
                     oriented(image, webp_orientation(bytes))
                 }
                 None => {
-                    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-                        .with_guessed_format()
-                        .map_err(MediaConnectorError::Io)?;
-                    let is_png = reader.format() == Some(image::ImageFormat::Png);
-                    let is_bmp = reader.format() == Some(image::ImageFormat::Bmp);
+                    let reader = open_image_reader(bytes)?;
+                    let format = reader.format();
+                    let is_png = format == Some(image::ImageFormat::Png);
+                    let is_bmp = format == Some(image::ImageFormat::Bmp);
                     let mut decoder = reader.into_decoder()?;
+                    let (width, height) = decoder.dimensions();
+                    reject_zero_dimensions(width, height, format)?;
                     // `ImageReader::decode` reserves the decoded buffer against the
                     // crate's allocation limit (512 MiB by default) before it
                     // decodes; `into_decoder` does not, so the reservation is made
@@ -6038,7 +6105,7 @@ pub(crate) fn decode_frame_bytes(
                     // decoder's own reading of the header and the reservation
                     // above; any other one stays with the decoder.
                     let plain_bmp = if is_bmp {
-                        plain_bmp_into_pool(bytes, decoder.dimensions())
+                        plain_bmp_into_pool(bytes, (width, height))
                     } else {
                         None
                     };
@@ -6653,14 +6720,13 @@ pub(crate) fn encoded_image_size(
 fn header_of(
     bytes: &[u8],
 ) -> Result<((u32, u32), image::metadata::Orientation, image::ColorType), MediaConnectorError> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(MediaConnectorError::Io)?;
+    let reader = open_image_reader(bytes)?;
+    let format = reader.format();
     // A JPEG's header is walked first. Where every segment of it keeps the
     // rules its decoder parses by, the walk states what that decoder would
     // and the decoder is not built: it copies what it is handed and builds a
     // lookup table for each Huffman definition, which no decode here reads.
-    let walked = if reader.format() == Some(image::ImageFormat::Jpeg) {
+    let walked = if format == Some(image::ImageFormat::Jpeg) {
         walked_jpeg_header(bytes)
     } else {
         None
@@ -6674,13 +6740,15 @@ fn header_of(
         return Ok((size, orientation, color));
     }
     let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    reject_zero_dimensions(width, height, format)?;
     // The decoder has parsed a JPEG's header by now; its own orientation call
     // would parse every table of it a second time.
     let orientation = walked
         .map(|header| header.orientation)
         .or_else(|| decoder.orientation().ok())
         .unwrap_or(image::metadata::Orientation::NoTransforms);
-    Ok((decoder.dimensions(), orientation, decoder.color_type()))
+    Ok(((width, height), orientation, decoder.color_type()))
 }
 
 /// The EXIF orientation of a JPEG, from its header alone; absent or

@@ -1,6 +1,7 @@
 mod cut_jpeg;
 mod decode_limit;
 mod exif_orientation;
+mod heif;
 mod hop_budget;
 mod ico_png_entry;
 mod max_long_side_pixel;

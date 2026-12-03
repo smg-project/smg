@@ -89,8 +89,9 @@ checkpoints in the reference tensor layout, image and video through
   libjpeg-turbo and a still WebP through libwebp where the host has the library; both
   are loaded at runtime and nothing links against them. Without them the pure-Rust
   decoders of the `image` crate take the file, and a JPEG's pixels then differ from
-  libjpeg-turbo's by a few levels. AVIF has no decoder here and is refused with a typed
-  error.
+  libjpeg-turbo's by a few levels. HEIF, HEIC and AVIF decoding is opt-in via the `heif`
+  feature; without it (or without matching codec libraries at build time), those formats
+  are refused with a typed error.
 - **Video.** A clip is decoded by the `ffmpeg` executable on the path; with the
   `opencv-video` feature OpenCV is tried first. `SMG_VIDEO_DECODE_BACKEND` (`auto`,
   `opencv`, `ffmpeg`) picks one. Frames are sampled by the family's own rule
@@ -144,6 +145,16 @@ The test run has two settings of its own (`SMG_REQUIRE_TURBOJPEG` and
   in-process decoder fails on does while `SMG_AUDIO_DECODE_BACKEND` is `auto`.
 - `opencv-video` – the OpenCV video backend; it needs OpenCV's headers and libraries at
   build time.
+- `heif` – optional HEIF, HEIC and AVIF image decoding via `libheif-rs`
+  (`embedded-libheif` + `image`). `libheif` is compiled from vendored source (requires
+  `cmake`, a C++ compiler and `pkg-config`; no system `libheif-dev` needed), while codec
+  decoding uses system libraries detected at build time (on Debian/Ubuntu: `libde265-dev`
+  for HEIF/HEIC/HEVC and `libdav1d-dev` and/or `libaom-dev` for AVIF/AV1, with matching
+  runtime shared libraries on deployment hosts). If codec development libraries are absent
+  at build time, the crate still compiles and HEIF/HEIC/AVIF inputs return a typed error
+  at runtime. Enabling `heif` statically links vendored `libheif` (LGPL-3.0) and links
+  optional codec libraries such as `libde265` (LGPL-3.0); keep it off for pure Apache-2.0
+  builds.
 
 ## Testing
 

@@ -26,6 +26,7 @@ jemalloc-profiling = [
     "tikv-jemalloc-ctl/profiling",
 ]
 opencv-video = ["llm-multimodal/opencv-video"]
+heif = ["llm-multimodal/heif"]
 mm-rdma = ["smg-mm-rdma/nixl"]
 # Third-party provider routers, one feature each. A build picks the providers
 # it serves; IGW mode registers every router compiled in, and a worker that
