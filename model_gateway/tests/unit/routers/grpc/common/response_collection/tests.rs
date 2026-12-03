@@ -781,6 +781,10 @@ async fn a_constraint_refusal_on_the_sequential_prefill_drain_is_the_requests_40
     let request = ProtoGenerateRequest::Vllm(Box::default());
     for streaming in [false, true] {
         let refusal = smg_grpc_client::constraint_refused_status(why);
+        // The drain samples the breaker only for a status that has a sample:
+        // a refusal has none. (A 400 is no breaker failure under the default
+        // retryable codes, so the breaker's state alone would not show it.)
+        assert_eq!(refusal.breaker_status(), None, "{streaming}");
         let (stream, _server) = status_stream(&refusal).await;
         let ledger = AttemptLedger::default();
         let Err(response) = sequential_prefill_side(
