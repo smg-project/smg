@@ -210,8 +210,9 @@ use parking_lot::{Condvar, Mutex};
 use smg_grand_central::{
     document::{AppliedSpec, IndexKind, PolicySpec, RulePlaced, ScoreSpec, ShadowSpec},
     engine::{
-        Decided, FixedFacts, Identity, InProcess, LendsLists, Phase, Plain, PromptEntry,
-        PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId, WorkerLists,
+        Decided, FixedFacts, Identity, InProcess, InTheWay, LendsLists, Phase, Place, Plain,
+        PromptEntry, PublishedList, Request, RequestFacts, RequestMaker, TokenKey, WorkerId,
+        WorkerLists,
     },
     policies::{
         consistent_hashing::{Head, LentRing},
@@ -1011,6 +1012,11 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "round_robin_cost",
+        document: round_robin_cost,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "round_robin_on_runtime",
         document: || preset("round_robin"),
         behind: states_runtimes,
@@ -1279,6 +1285,21 @@ fn credited() -> PolicySpec {
     let plain = stage(r#"{"prefix-affinity":{"weight":4}}"#);
     assert_eq!(*slot, plain, "the preset's second scorer");
     *slot = stage(r#"{"prefix-affinity":{"weight":4,"spill":{"uncached_credit":true}}}"#);
+    document
+}
+
+/// The `round_robin_cost` cell's document: the `round_robin` preset with a
+/// `least-cost` scorer over the tokens a worker's report says wait in its
+/// queue. The rotation reads no score, and the scorer only scores: a plain
+/// request of the cell is decided by one pick, with the scorer left
+/// unasked.
+fn round_robin_cost() -> PolicySpec {
+    let mut document = preset("round_robin");
+    let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+        "unreported":"missing-as-zero"}}"#;
+    let profile = document.profiles.get_mut("round_robin");
+    let profile = profile.expect("the preset's profile");
+    profile.score = vec![serde_json::from_str(cost).expect("a scorer")];
     document
 }
 
@@ -2126,7 +2147,23 @@ fn measure(
         }
         black_box(decide(mix(probe)));
     }
-    assert!(read(), "the engine's task keeps the reports at hand");
+    // One pick reads no report. Where it decides the cell's request, or
+    // nothing but the binding's labels stands between the two, a spec may
+    // state loads for a whole decision that no request of the cell asks.
+    // No request then converts the list's reports, and none is waited for.
+    let spec = host.engine.spec();
+    let one_pick = matches!(
+        spec.place_for(MODEL, Phase::Single),
+        Place::Alone(_)
+            | Place::NotAlone {
+                in_the_way: InTheWay::Labels,
+                ..
+            }
+    );
+    assert!(
+        read() || one_pick,
+        "the engine's task keeps the reports at hand"
+    );
     let _upkeep = turned(run, upkeep);
     // The list's first requests, untimed: what they build once.
     for turn in 0..(run.workers as u64 * 8).max(4_096) {

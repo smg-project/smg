@@ -1956,6 +1956,9 @@ A scorer says which phases' requests it orders
 (`Scorer::orders_at`). Of the built-in scorers, `bucket` alone leaves a phase out: it orders a
 prefill's workers and no other request's. On main four pickers pick so: round robin, `random`,
 `passthrough` and `best`. So the `bucket` preset decides a single request by one pick.
+A `least-cost` scorer with no send term and no signal term orders no single request's workers
+under round robin, `random` or `passthrough`, which read no score: the engine leaves it unasked
+there.
 
 A binding that names an admission that is on is decided by none: wherever this section asks for
 no shadow and no canary, it asks for no such admission too.
@@ -6196,6 +6199,7 @@ the one before.
 | 14 | A pair is decided with the host's load reports, as a single request is | a case that fails before; the bench's pair cell |
 | 15 | A request with no routing key and no client's value, at a place whose one scorer is the hash ring keyed by a key's own text, is decided by one pick | cases that hold the request unmade and its pick the short path's, failing before; the bench's cell; a keyed request's pick unmoved |
 | 16 | A plain single request at a place whose stages read of a request its seed and the decision's instant alone is decided with no request built | cases that hold each built-in stage that says so to its word, and the decision with its lease to the built request's at one seed; the bench's cell |
+| 17 | A plain single request under round robin, `random` or `passthrough`, at a place whose scorers are `least-cost` with no send term and no signal term, is decided by one pick | cases that hold each picker and the scorer to the word that lists it, and the build's answer, failing before; the bench's cell; a host's own scorer unmoved |
 
 One more change ran beside them: the types both engines share moved out of the old engine's file
 and the store's lease file into the kept engine's modules, with no behaviour change (section 5.7).
