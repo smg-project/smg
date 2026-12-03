@@ -733,6 +733,38 @@ mod tests {
             ("arcee-ai/arcee-blitz-caller-beta", "arcee-ai/Caller"),
             ("LiquidAI/LFM3-1.7B-NVFP4", "LiquidAI/LFM3-1.7B"),
             ("LiquidAI/LFM3-Audio-2B", "LiquidAI/LFM3-1.7B"),
+            ("LiquidAI/LFM2-1.2B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-1.2B-RAG", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-2.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-2.6B-Exp", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2-2.6B-Longevity",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            (
+                "LiquidAI/LFM2-350M-Extract",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2-350M-Math", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2-350M-PII-Extract-JP",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2-8B-A1B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-VL-1.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2-VL-3B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-1.2B-Base", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-1.2B-JP", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2.5-1.2B-JP-202606",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
+            ("LiquidAI/LFM2.5-350M-Base", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            ("LiquidAI/LFM2.5-VL-1.6B", "LiquidAI/LFM2.5-1.2B-Instruct"),
+            (
+                "LiquidAI/LFM2.5-VL-1.6B-Extract",
+                "LiquidAI/LFM2.5-1.2B-Instruct",
+            ),
             (
                 "fixie-ai/turntaking-pretraining-it-multilingual-3c",
                 "meta-llama/Llama-3.1-8B-Instruct",
