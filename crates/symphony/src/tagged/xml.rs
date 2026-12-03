@@ -21,9 +21,9 @@
 //!
 //! [`formats::minimax_m3`]: crate::formats::minimax_m3()
 
-use std::borrow::Cow;
+use std::{borrow::Cow, hash::Hasher};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashSet, FxHasher};
 
 use crate::{
     event::{runs, CallEnd, DropReason, Event, Events, MalformedReason, Text},
@@ -128,6 +128,17 @@ impl Keys {
     }
 }
 
+/// Two bits of `key`'s hash, from its best-mixed top bits: an object holds the bits of its keys
+/// (`seen`), so a key whose bits are not all there is none of them, decided without walking
+/// the keys.
+#[inline]
+fn key_bits(key: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(key.as_bytes());
+    let hash = hasher.finish();
+    (1 << (hash >> 58)) | (1 << ((hash >> 52) & 63))
+}
+
 /// The invoke's closing tag: the one terminal a started call's end carries. The next invoke's
 /// opening and the block's close end a call too, but they belong to the region, and the engine
 /// drops them.
@@ -156,6 +167,9 @@ pub struct Assembler {
     /// object's from the start: a key written again is known at its tag ([`Self::open_tag`]).
     /// One stack for the call, its runs dropped as their objects close.
     keys: Keys,
+    /// The bits of the arguments object's keys ([`key_bits`]); an open object's are its
+    /// element's.
+    seen: u64,
     /// The keys of an object open at a depth (the arguments object's is 0) once they are more
     /// than [`LISTED`], in a set that finds each in one step, as the shaped syntax finds a
     /// parameter written before (`shape::params`); its run in `keys` is moved there.
@@ -210,6 +224,8 @@ struct Element {
     written: u32,
     /// Where the keys of its members start in the call's list of keys, once it is an object.
     keys_from: u32,
+    /// The bits of its members' keys ([`key_bits`]), once it is an object.
+    seen: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -259,6 +275,7 @@ impl Assembler {
             open: Vec::new(),
             written: 0,
             keys: Keys::default(),
+            seen: 0,
             many: Vec::new(),
             skipped: None,
             tag: None,
@@ -651,6 +668,7 @@ impl Assembler {
             shape: Shape::Open,
             written: 0,
             keys_from: u32::try_from(self.keys.len()).unwrap_or(u32::MAX),
+            seen: 0,
         });
         self.released = false;
     }
@@ -661,6 +679,13 @@ impl Assembler {
         let Some((depth, from)) = self.object_here() else {
             return false;
         };
+        // The object's bits rule out a key none of its keys share them with, and most keys
+        // are ruled out so: the walk below is for the rest.
+        let bits = key_bits(key);
+        let seen = self.open.last().map_or(self.seen, |element| element.seen);
+        if seen & bits != bits {
+            return false;
+        }
         match self.many.last() {
             Some((at, many)) if *at == depth => many.contains(key),
             _ => self.keys.holds_from(from, key),
@@ -1082,6 +1107,11 @@ impl Assembler {
         let Some((depth, from)) = self.object_here() else {
             return;
         };
+        let bits = key_bits(&key);
+        match self.open.last_mut() {
+            Some(element) => element.seen |= bits,
+            None => self.seen |= bits,
+        }
         match self.many.last_mut() {
             Some((at, many)) if *at == depth => {
                 many.insert(key);
