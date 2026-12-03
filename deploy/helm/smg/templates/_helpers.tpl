@@ -238,8 +238,10 @@ router.grandCentralCaCert names, and empty when it names none: the router
 then dials its controller in clear. The router pod mounts the Secret's one
 key as /etc/smg/grand-central-ca/ca.crt, and smg.routerArgs passes that
 path. Refused at render: a root with no router.grandCentralAddress, which
-the gateway refuses at its start, and a Secret named with no key. The value
-is absent when an upgrade reuses the values of a release from before it.
+the gateway refuses at its start, and a Secret named with an empty key. The
+value is absent when an upgrade reuses the values of a release from before
+it, and so is its key when such an upgrade names the Secret alone: a key
+that is absent is not empty (smg.grandCentralCaKey).
 */}}
 {{- define "smg.grandCentralCaSecret" -}}
 {{- $root := .Values.router.grandCentralCaCert | default dict -}}
@@ -247,11 +249,21 @@ is absent when an upgrade reuses the values of a release from before it.
 {{- if not $.Values.router.grandCentralAddress -}}
 {{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralAddress: the root proves a controller's certificate, and the gateway refuses it with no controller's address" -}}
 {{- end -}}
-{{- if not $root.secretKey -}}
-{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralCaCert.secretKey: the key of that Secret which holds the root as a PEM file" -}}
+{{- if and (kindIs "string" $root.secretKey) (not $root.secretKey) -}}
+{{- fail "router.grandCentralCaCert.existingSecret needs router.grandCentralCaCert.secretKey: the key of that Secret which holds the root as a PEM file. Leave the value out for ca.crt" -}}
 {{- end -}}
 {{- . -}}
 {{- end -}}
+{{- end }}
+
+{{/*
+The key of that Secret which holds the root: router.grandCentralCaCert.secretKey,
+and ca.crt where the value is absent or null, as an upgrade that reuses the
+values of an older release leaves it.
+*/}}
+{{- define "smg.grandCentralCaKey" -}}
+{{- $root := .Values.router.grandCentralCaCert | default dict -}}
+{{- $root.secretKey | default "ca.crt" -}}
 {{- end }}
 
 {{/*

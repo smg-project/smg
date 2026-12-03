@@ -1223,13 +1223,49 @@ def test_a_secrets_key_is_mounted_as_the_root_of_the_controllers_certificate():
 
 
 @needs_helm
-def test_the_roots_key_is_ca_crt_where_none_is_named():
+@pytest.mark.parametrize("key", [(), ("router.grandCentralCaCert.secretKey=null",)])
+def test_the_roots_key_is_ca_crt_where_none_is_named(key):
+    """The key is ``ca.crt`` where the values name none, and where the value
+    is absent: an upgrade that reuses an older release's values and names
+    the Secret alone leaves it so, as the null does here."""
     _, documents = render(
         f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
         "router.grandCentralCaCert.existingSecret=controller-ca",
+        *key,
     )
     volume = named(router_pod(documents)["spec"]["volumes"], "grand-central-ca")
     assert volume["secret"]["items"] == [{"key": "ca.crt", "path": "ca.crt"}]
+
+
+@needs_helm
+def test_a_secret_and_a_key_that_read_as_numbers_stay_strings(tmp_path):
+    """The pod names the Secret and its key as strings, also where each
+    reads as a number: the cluster refuses a number in either place."""
+    values = tmp_path / "values.yaml"
+    values.write_text(
+        "router:\n"
+        f'  grandCentralAddress: "{CONTROLLER_ADDRESS}"\n'
+        "  grandCentralCaCert:\n"
+        '    existingSecret: "123"\n'
+        '    secretKey: "456"\n'
+    )
+    _, documents = render(files=(values,))
+    volume = named(router_pod(documents)["spec"]["volumes"], "grand-central-ca")
+    assert volume["secret"] == {
+        "secretName": "123",
+        "items": [{"key": "456", "path": "ca.crt"}],
+    }
+
+
+@needs_helm
+def test_a_key_the_roots_block_does_not_know_is_refused_by_the_schema():
+    """A misspelled key of the block would render no root and leave the dial
+    in clear: the schema refuses it at render, by the key's name."""
+    error = render_error(
+        f"router.grandCentralAddress={CONTROLLER_ADDRESS}",
+        "router.grandCentralCaCert.existingSecretName=controller-ca",
+    )
+    assert "existingSecretName" in error
 
 
 @needs_helm
@@ -1274,8 +1310,8 @@ def test_without_a_root_the_router_dials_its_controller_as_before(settings):
 )
 def test_a_root_the_gateway_would_refuse_is_refused_at_render(settings, message):
     """The gateway refuses a root with no controller's address at its start,
-    and a Secret named with no key mounts no file: the chart refuses each at
-    render, by the value's name."""
+    and a Secret named with an empty key mounts no file: the chart refuses
+    each at render, by the value's name."""
     assert message in render_error(*settings)
 
 
