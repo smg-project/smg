@@ -1061,10 +1061,13 @@ impl Format {
     /// How the model's chat template writes a turn of this table where the response template's
     /// patterns leave the text open ([`Layout`]), as whoever compiled the table learned it from a
     /// rendering. Parsing does not read it. The structural tags of a shaped call are written from
-    /// it, and every table's tags write a thought and an answer as it does
-    /// ([`Format::grammar_for`], [`Format::answer_grammar`]). [`Layout::check`] says whether it
-    /// fits the table; a shaped call whose layout does not fit has no tag. Given again, it
-    /// replaces the one before.
+    /// it, a call under the JSON syntax takes its header and its trailer from it where the call
+    /// it writes fits (the family's spelling otherwise), and every table's tags write a thought
+    /// and an answer as it does ([`Format::grammar_for`], [`Format::answer_grammar`]).
+    /// [`Layout::check`] says whether it fits the table; a shaped call whose layout does not fit
+    /// has no tag, and a call under the JSON syntax is not shaped by one whose call does not
+    /// fit. The text of that call's header is the giver's to get right: nothing reads it back.
+    /// Given again, it replaces the one before.
     #[must_use]
     pub fn with_layout(mut self, layout: Layout) -> Self {
         self.layout = Some(Box::new(layout));
