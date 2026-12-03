@@ -2195,7 +2195,21 @@ scorer and under another picker.
    written, and so has a worker that another request claimed for the key meanwhile. Where they
    refuse it, or the worker the draw's own turn lands on, every worker's record is written
    (decision 15).
-   For a request held to places no worker is drawn first: every worker's record is written.
+   For a request held to places no worker is drawn first. Where its profile is one that draws
+   and its filters are one test of a worker's record, over a list of 16 workers or more, and its
+   places are a third of the list or fewer, the records of the workers at its places are written
+   and no other worker is read: every stage of such a profile reads one record at a time, and
+   the pass opens with the places. They are written over the records the thread wrote for its
+   last decision that read the whole list, so the first such decision of a thread, and the first
+   behind a new snapshot of load reports, writes every worker's record. The decision still looks
+   at every record in two places. Where a hard filter refuses every place, its rule asks whether
+   any worker is over its thresholds or doubted. For a caller that reads the first target alone
+   it asks whether every report is current. A worker at no place answers by its older record,
+   and that moves neither answer under such filters: a veto is lifted for a place only where the
+   place's own record carries it. A host's own hard filter may answer otherwise there, so a
+   profile that holds one has every record written. A record written on its own costs about
+   twice a record of the whole write, so a request held to more of its list is written whole.
+   For every other request held to places every worker's record is written.
    Under a binding that names a shadow every worker's record is written, for the two decisions.
 8. **Filters.** Each filter removes records. If a filter leaves nothing, the binding's rule for a
    list wholly over its thresholds may still pick among the workers the overload filter removed.
@@ -6071,8 +6085,11 @@ of the drawn workers, where classic weighs it against the mean of all. And the h
 
 At 32 workers or fewer both read every worker. Both do too where the gate is on, a `spread` or a
 `ceiling` of `kv-pressure` under 1: that gate reads every worker. The engine does too where a draw
-gives no pick, and for a request held to places. Where classic decides by events over more than
-32 workers with its gate off, it draws 16 workers the same way (`FLEET_SAMPLE` in
+gives no pick. One request reads fewer, from 16 workers on and with the gate off: a request that
+names holders or warming workers and is held to places, a third of its list or fewer, has the
+workers at its places read and no other, as under every profile that draws. Any other request
+held to places has every worker read. Where classic decides by events over more than 32 workers
+with its gate off, it draws 16 workers the same way (`FLEET_SAMPLE` in
 `model_gateway/src/policies/cache_aware.rs`).
 
 | Option | Cost |
