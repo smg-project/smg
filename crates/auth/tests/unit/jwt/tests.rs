@@ -70,7 +70,8 @@ async fn a_token_of_another_algorithm_naming_an_unusable_key_reads_the_mismatch(
     let mut header = Header::new(Algorithm::HS256);
     header.kid = Some("oct-1".to_string());
     let claims = json!({ "iss": ISSUER, "aud": "smg", "sub": "alice", "exp": now() + 3600 });
-    let token = encode(&header, &claims, &EncodingKey::from_secret(b"secret")).unwrap();
+    let key = EncodingKey::from_secret(b"secret").unwrap();
+    let token = encode(&header, &claims, &key).unwrap();
 
     let err = validator.validate(&token).await.unwrap_err();
 

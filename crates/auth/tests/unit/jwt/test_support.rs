@@ -8,9 +8,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rsa::{
     pkcs8::{EncodePrivateKey, LineEnding},
-    rand_core::OsRng,
     traits::PublicKeyParts,
-    RsaPrivateKey,
+    Generate, PrivateKey,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -30,14 +29,14 @@ struct TestKeyPair {
 }
 
 static TEST_KEYS: LazyLock<TestKeyPair> = LazyLock::new(|| {
-    let private_key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+    let private_key = PrivateKey::generate();
     let jwk = json!({
         "kty": "RSA",
         "use": "sig",
         "alg": "RS256",
         "kid": KID,
-        "n": URL_SAFE_NO_PAD.encode(private_key.n().to_bytes_be()),
-        "e": URL_SAFE_NO_PAD.encode(private_key.e().to_bytes_be()),
+        "n": URL_SAFE_NO_PAD.encode(private_key.n_bytes()),
+        "e": URL_SAFE_NO_PAD.encode(private_key.e_bytes()),
     });
     let private_key_pem = private_key
         .to_pkcs8_pem(LineEnding::LF)

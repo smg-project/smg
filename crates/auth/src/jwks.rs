@@ -330,6 +330,9 @@ pub(crate) fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, JwtValidatorError> 
         AlgorithmParameters::OctetKeyPair(_) => {
             Err(JwtValidatorError::UnsupportedAlgorithm(Algorithm::EdDSA))
         }
+        _ => Err(JwtValidatorError::ValidationFailed(
+            "Unsupported JWK key type".to_string(),
+        )),
     }
 }
 

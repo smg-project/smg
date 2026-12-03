@@ -513,3 +513,21 @@ async fn the_client_names_identity_so_a_server_compressing_unasked_answers_in_th
     let key = provider.get_key("k1").await.unwrap();
     assert_eq!(key.jwk.common.key_id.as_deref(), Some("k1"));
 }
+
+/// An unknown JWK `kty` deserializes into `AlgorithmParameters::Other` under
+/// `jsonwebtoken` 12 and is rejected by `decoding_key` as a validation failure.
+#[test]
+fn decoding_key_rejects_unknown_jwk_key_type() {
+    let jwk: Jwk = serde_json::from_value(json!({
+        "kty": "AKP",
+        "kid": "unknown-1",
+        "alg": "RS256"
+    }))
+    .unwrap();
+
+    let err = decoding_key(&jwk).unwrap_err();
+    assert!(
+        matches!(err, JwtValidatorError::ValidationFailed(_)),
+        "expected ValidationFailed for unknown JWK key type, got {err:?}"
+    );
+}
