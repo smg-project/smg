@@ -302,7 +302,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A pair that arrives while another waits finds the admission's capacity hidden, so no pick holds for it. While a queue stands, every pair the service picks for costs it one decision and one release.
 - Under `plans.pd-pair.decode: after-prefill` the pair states its later decode, and the service issues the prefill's lease alone. Behind the prefill's answer the HTTP pair router asks the service for that decode again, with the same wait, and sends the decode the answer names.
 - That router asks once. Where the call takes no decode, it sends the decode the first answer named. A call that reaches the service ahead of the prefill's dispatch report is refused so, and the service books that decode at its send.
-- A gRPC pair's later decode is not asked again. Behind the prefill's answer the gRPC route sends the decode the first answer named.
+- The gRPC pair route asks for that decode again too, behind the prefill's answer and with the same wait. Its call states no runtime and no transport. The route holds each decode the answer names to the request it built, and sends the first decode where none holds.
 - A pair is asked under the request's own id, the body's `rid`, and so is a decode asked again. The gateway's own engine is stated the same id where it decides the pair. So a spec that reads `rid: true` keys a pair as it keys a single request.
 - A pair's ask states the caller as a single request's does, in the same two fields. The service takes no pair plan in a spec that matches on the request, so no binding there reads them for a pair.
 - Its gRPC encode stage asks the service for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait. It asks ahead of the stage's prefill admission, as the pair router does.
@@ -314,6 +314,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - An encode request with no item is not asked: it is its pair alone, and the gateway's own engine decides it. So it does the pair of the pair router's deep health probe.
 - The pair router's token count is not asked. It is a single request over the prefill workers. A `Decide` frame names no worker list, and the service would read the model's `single` workers for it. The gateway's own engine places it, and the service holds no lease of it.
 - On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring. The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
+- A pair's decode asked again is the one exception. Its call states no hold, and the gateway holds the answer to the pair's runtime itself.
 - A realtime session's set-up is not asked either. The gateway's own engine places it as a `single` request of its model. The service holds no lease of it and counts no send of it.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
