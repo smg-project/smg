@@ -545,12 +545,11 @@ The gateway reads a band's class by the priority scheduler's settings. Where it 
 
 Under any other spec the gateway starts and says one warning. A spec its controller pushes later is not held to the refusal: every request is in band 0 under it.
 
-Five limits stand.
+Four limits stand.
 
 - A tenant is compared by a 64-bit fingerprint of its key. The gateway hands the engine no text of it, and a plugin sees the fingerprint alone. Where the gateway asks its controller, the ask states that fingerprint and the band, and no text of the key.
 - The gateway reads a caller only where the spec reads it. A plugin sees a tenant's fingerprint under a spec with a `match.tenant` or a canary by `tenants`. It sees a band under one with a `match.priority` or an admission that is on. Under any other spec it sees neither.
 - A request of a route that resolves no tenant states no caller, as a deep health probe does. It is of no tenant and in band 0.
-- An encode request states no caller yet. It is of no tenant and in band 0. So a binding under `epd` takes neither field yet: [the refusals](#a-pair-beside-a-match-on-the-request).
 - If the scheduler fails to start, the gateway admits by its plain limit. A request's band is still its header's class under its tenant's `max_class`.
 
 ### What a match on the request changes
@@ -601,7 +600,7 @@ A binding of such a spec can state a `sessions` rule. A host whose catalog says 
 
 ### A pair beside a match on the request
 
-A binding under `pd-pair` can state any of the four request fields, where the engine runs in its host's own process. `match.tenant` and `match.priority` need a host that states the fact, as under `single`. A binding under `epd` can state `match.prompt_tokens` or `match.header` there.
+A binding under `pd-pair` or `epd` can state any of the four request fields, where the engine runs in its host's own process. `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -633,14 +632,13 @@ Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `l
 - The bindings that can take one model's requests state the same plan. Under `pd-pair` and `epd` they also name the same `profiles.decode`, state the same `overload` block and list the same `match.labels`. Under `epd` they name the same `profiles.encode` too.
 - So such bindings differ in what `match` asks of a request, in `profiles.prefill` and in `sessions` alone. No fact of a request chooses its decode profile, its encode profile or its labels yet.
 - A decode picked after its prefill runs that one decode profile, whatever size its call states. Where no binding takes the request its call states, the first binding that names the model decides it.
-- An SMG gateway states an encode request's prompt size and headers, and no caller. So a binding under `epd` matches on those two there.
+- An SMG gateway states an encode request's prompt size, its headers and its caller. So a binding under `epd` matches on any of the four fields there.
 
 In this build such a spec is refused where it holds one of these:
 
 | What the spec holds | The refusal names |
 |---|---|
 | A `pd-pair` or `epd` binding, in the standalone service. | `bindings[N].plan` |
-| An `epd` binding that states `match.tenant` or `match.priority`. | `bindings[N].match.tenant` or `bindings[N].match.priority` |
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A `pd-pair` or `epd` binding that says `override: allowed`. | `bindings[N].override` |
 | A `pd-pair` or `epd` binding with a `canary`, in any host. | `bindings[N].canary` |

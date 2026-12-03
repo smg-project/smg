@@ -784,12 +784,8 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
 /// document that matches by a fact of the request, as a refusal prints it
 /// behind the field's path ([`note_beside_request_match`]), with the words
 /// of an overload block and of labels that differ ([`check_pairs_alike`]).
-/// Each names the plan the binding states. A match by a tenant or by a
-/// priority band has a word under the `epd` plan alone: a binding of the
-/// `pd-pair` plan takes both.
+/// Each names the plan the binding states.
 struct UnderAPlan {
-    tenant: Option<&'static str>,
-    priority: Option<&'static str>,
     holders: &'static str,
     named_profile: &'static str,
     canary: &'static str,
@@ -799,8 +795,6 @@ struct UnderAPlan {
 
 impl UnderAPlan {
     const PD_PAIR: Self = Self {
-        tenant: None,
-        priority: None,
         holders: "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request",
         named_profile: "a profile a request names on a binding of the pd-pair plan in a document that matches by a fact of the request",
         canary: "a canary on a binding of the pd-pair plan in a document that matches by a fact of the request",
@@ -808,8 +802,6 @@ impl UnderAPlan {
         labels: "labels chosen by a fact of the request under the pd-pair plan",
     };
     const EPD: Self = Self {
-        tenant: Some("a tenant match on a binding of the epd plan"),
-        priority: Some("a priority match on a binding of the epd plan"),
         holders: "a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request",
         named_profile: "a profile a request names on a binding of the epd plan in a document that matches by a fact of the request",
         canary: "a canary on a binding of the epd plan in a document that matches by a fact of the request",
@@ -897,12 +889,10 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// model's requests can take name one decode profile
 /// ([`check_pairs_alike`]).
 ///
-/// A binding of the `pd-pair` plan matches by a tenant or a priority band
-/// as a binding of one profile does, under a host that states that fact:
-/// the host's word is said of each request, a pair's too. A binding of
-/// the `epd` plan stands refused with either, by the field's path: no
-/// shipped host both states that fact of an encode request and finds the
-/// request's binding by its request.
+/// A binding of a plan of several sides matches by a tenant or a priority
+/// band as a binding of one profile does, under a host that states that
+/// fact: the host's word is said of each request, a pair's and an encode
+/// request's too.
 ///
 /// A canary stands refused on such a binding too, by the canary's path and
 /// in words that name its plan. A pair's canary decides both of the pair's
@@ -937,19 +927,6 @@ fn note_beside_request_match(
     let Some(under) = UnderAPlan::of(plan) else {
         return;
     };
-    let matcher = at.sub("match");
-    // The `epd` plan's alone: a pair's binding takes a caller's match.
-    let tenant = cx.stated.tenants && b.matcher.tenant.is_some();
-    let priority = cx.stated.priorities && b.matcher.priority.is_some();
-    let callers = [
-        ("tenant", under.tenant, tenant),
-        ("priority", under.priority, priority),
-    ];
-    for (field, lacks, stated) in callers {
-        if let Some(lacks) = lacks.filter(|_| stated) {
-            deferred.note(matcher.field(field), lacks);
-        }
-    }
     for (side, profile) in &b.profiles {
         let place = cx.profiles.get(profile.as_str()).copied();
         let named = place.and_then(|place| cx.holders.get(usize::from(place)));
