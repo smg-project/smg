@@ -688,7 +688,10 @@ impl Assembler {
     /// The element is read as any other, so it ends where it would, and everything it would
     /// have written leaves as its bytes, `Dropped { MalformedCall }`, as they arrive
     /// ([`Self::push_fragment`]). Nothing inside it is counted again or makes the call less
-    /// whole ([`Self::report`]). The whitespace carried before the tag is the template's.
+    /// whole ([`Self::report`]), but for a nesting past [`DEEPEST`], which refuses every byte
+    /// from its tag on ([`Self::end_skip`]), and a close that leaves the element with an inner
+    /// close left out ([`Self::close_tag`]). The whitespace carried before the tag is the
+    /// template's.
     #[cold]
     #[inline(never)]
     fn skip_repeated(&mut self, out: &mut Events) {
@@ -761,7 +764,20 @@ impl Assembler {
                 ..
             }) => self.text(Cow::Owned(bytes), declared, out),
             Some(_) if self.open.iter().any(|element| element.key == name) => {
+                // Naming the element of a key written again or one around it, the close leaves
+                // that element with an inner close left out: what follows lands inside it and
+                // is lost with its bytes, so the refusal is counted and costs the call, as it
+                // does without the repeat. Under it the refusal is the element's own.
+                let left = self
+                    .skipped
+                    .filter(|&at| self.open[..=at].iter().any(|element| element.key == name));
+                if left.is_some() {
+                    self.skipped = None;
+                }
                 self.refuse_between(&bytes, MalformedReason::TagOutOfPlace, out);
+                if left.is_some() {
+                    self.skipped = left;
+                }
             }
             Some(_) | None => self.refuse_stray_close(&bytes, out),
         }
@@ -1020,8 +1036,8 @@ impl Assembler {
         }
     }
 
-    /// The keys' side of an element's close: the keys of its members go with it, the element of a key written again ends the skip, and any other is a
-    /// member its object now holds.
+    /// The keys' side of an element's close: the keys of its members go with it, the element of
+    /// a key written again ends the skip, and any other is a member its object now holds.
     fn member_closed(&mut self, closed: Element) {
         self.keys.truncate(closed.keys_from as usize);
         if self
