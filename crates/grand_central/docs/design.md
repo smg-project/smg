@@ -4191,11 +4191,14 @@ Of the 25 facts a worker's record holds:
 - Ten are not carried to the worker object: the incarnation, the zone, the pairing facts, the encode offer, vision, the admission window, the priority, from where the worker is reached, how its signals arrive and the demand facts.
   The remainder holds the ten, with the record's id and revision, who registered it and when.
 
-Four of the ten have a place of the object's own that a record does not fill.
+Five of the ten have a place of the object's own that a record does not fill.
 The object's priority is unsigned where a record's is signed.
 The object derives its pairing facts when it is built, and its admission window too, from a label.
-Its cards state context windows of their own.
-Of the four a found worker's row takes the last alone: the widest window its cards state, where it is dialed over gRPC and every card states one above 0.
+Its cards state context windows of their own, and its `supports_vision` label states whether it takes images.
+
+Of the five a found worker's row takes the last two.
+It takes the widest window its cards state, where it is dialed over gRPC and every card states one above 0.
+It takes the image bit of that label: no images where the label says `false`, images for any other value and for no label.
 
 A fact leaves the remainder when the worker object gets a field that holds it as stated (decision 10).
 

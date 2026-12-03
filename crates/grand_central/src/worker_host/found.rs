@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use smg_worker::{
     identity::basic::Worker,
+    labels::SUPPORTS_VISION_LABEL,
     pd::pairing::PAIRING_PROTOCOL_LABEL,
     worker::{ConnectionMode, ConstrainedDecoding, HealthCheckConfig, WorkerSpec},
 };
@@ -53,6 +54,15 @@ fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
     (ids, widest.filter(|&window| window > 0))
 }
 
+/// Whether a worker of `spec` takes images, as a gateway's own selection
+/// reads its labels: every worker but one whose `supports_vision` label
+/// says `false`. A worker under no such label takes them, and so does one
+/// whose label says anything else.
+fn takes_images(spec: &WorkerSpec) -> bool {
+    let says = spec.labels.get(SUPPORTS_VISION_LABEL);
+    says.is_none_or(|says| says != "false")
+}
+
 /// The facts a provider states of a worker it found, from the object to the
 /// row as the module's table describes. Facts the object does not carry
 /// come from the standing row, or from the store's defaults. The models are
@@ -72,6 +82,14 @@ fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
 /// zero, this reading keeps the standing row's window, and a door that
 /// writes a replacement by id states none past it. The block's other parts
 /// are the standing row's: the object states none of them.
+///
+/// Whether the worker takes images is the worker's own word, and no
+/// standing row's. This reading takes it of the worker's `supports_vision`
+/// label, as a gateway's own selection reads that label: a worker takes
+/// images unless the label says `false`. So a registration whose label
+/// moves the bit writes it in place, whatever the standing row states,
+/// and a bit laid on a standing row by another hand does not outlast
+/// this reading.
 ///
 /// The pairing descriptor is the standing row's here too. A host that
 /// states the worker's own reads it of the worker ([`pairing_descriptor`]).
@@ -117,7 +135,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         zone: standing.zone.clone(),
         pairing: standing.pairing.clone(),
         encode: standing.encode.clone(),
-        vision: standing.vision,
+        vision: takes_images(spec),
         max_running: standing.max_running,
         kv_block_size: spec
             .kv_block_size

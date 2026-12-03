@@ -9,7 +9,7 @@
 //! its own vision bit, whether it processes media by reference, and whether
 //! by the gateway's own pipeline.
 //! The labels a row also records are the gateway's source of those facts,
-//! and the replay reads none. A request states its media as hard demands
+//! and this replay reads none. A request states its media as hard demands
 //! ([`Demands`]): `any` worker that processes references, `only` one that
 //! runs the gateway's pipeline, or `never` one.
 //!
@@ -21,9 +21,19 @@
 //!
 //! A refusal replays in the gateway's words ([`refusal`]): each media
 //! demand that leaves a pool nobody has words of its own.
+//!
+//! The rows replay a second way ([`Found`]). There each worker is built as
+//! a worker object under the `supports_vision` label its row records, or
+//! under none, and its vision bit is the one the crate's own reading takes
+//! of that object ([`facts`]): what a controller states of a worker it
+//! finds.
 
 use serde::Deserialize;
-use smg_grand_central::engine::{Constraints, DemandFacts, Demands, References, ShedReason};
+use smg_grand_central::{
+    engine::{Constraints, DemandFacts, Demands, References, ShedReason},
+    worker_host::facts,
+};
+use smg_worker::{identity::builder::BasicWorkerBuilder, labels::SUPPORTS_VISION_LABEL};
 
 use super::demand_bed::{
     self, pool_refusal, wire_of, Answer, Bed, Pooled, Refusal, Replayed, Runtimes, State, Wire,
@@ -43,6 +53,24 @@ struct Worker {
     /// Whether it applies the per-item hints a request's references carry.
     applies_hints: bool,
     vision: bool,
+    /// The label the gateway reads the vision bit of, where the worker
+    /// registered one.
+    supports_vision: Option<String>,
+}
+
+impl Worker {
+    /// Whether the worker takes images by the crate's own reading: the
+    /// worker is built as a worker object under the `supports_vision`
+    /// label its row records, or under none, and the reading takes that
+    /// object over no standing row.
+    fn found_vision(&self) -> bool {
+        let object = <BasicWorkerBuilder>::new("grpc://found:9000");
+        let object = match &self.supports_vision {
+            Some(says) => object.label(SUPPORTS_VISION_LABEL, says),
+            None => object,
+        };
+        facts(&object.build(), None).vision
+    }
 }
 
 /// The pipeline pin of a request's plan.
@@ -119,13 +147,21 @@ impl Replayed for Row {
     }
 
     fn replay(&self) -> Result<Vec<Answer>, String> {
+        self.replay_by(|worker| worker.vision)
+    }
+}
+
+impl Row {
+    /// The row's answers over workers that each state the vision bit
+    /// `vision` reads of them.
+    fn replay_by(&self, vision: impl Fn(&Worker) -> bool) -> Result<Vec<Answer>, String> {
         let mut runtimes = Runtimes::default();
         let mut pooled = Vec::with_capacity(self.workers.len());
         for worker in &self.workers {
             pooled.push(Pooled {
                 wire_modes: wire_of(&worker.transport)?,
                 state: worker.state,
-                vision: worker.vision,
+                vision: vision(worker),
                 facts: {
                     let mut demand_facts = DemandFacts::default();
                     demand_facts.runtime = runtimes.number(&worker.runtime);
@@ -167,6 +203,32 @@ impl Replayed for Row {
 /// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Row>(text, source, POLICY)
+}
+
+/// A row replayed the second way: its workers state the vision bits the
+/// crate's own reading takes of their worker objects
+/// ([`Worker::found_vision`]).
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+pub struct Found(Row);
+
+impl Replayed for Found {
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    fn recorded(&self) -> &[Answer] {
+        &self.0.answers
+    }
+
+    fn replay(&self) -> Result<Vec<Answer>, String> {
+        self.0.replay_by(Worker::found_vision)
+    }
+}
+
+/// [`replay_rows`] the second way ([`Found`]).
+pub fn replay_rows_found(text: &str, source: &str) -> (usize, Vec<String>) {
+    demand_bed::replay_rows::<Found>(text, source, POLICY)
 }
 
 /// The recorded sheet, whole: its rows are few. Each runtime's spelling is
