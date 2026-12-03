@@ -5843,29 +5843,29 @@ impl Glob {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct NamedBy {
     /// The cap of each list: `0` where the profile is named no row.
-    cap: u32,
+    pub(crate) cap: u32,
     /// The one ruling its warm-up stages rule by: `None` where it holds
     /// no such stage, and where two of them rule by different numbers.
-    rule: Option<WarmUpRule>,
+    pub(crate) rule: Option<WarmUpRule>,
     /// Whether its pool keeps the record of sent prefixes for it: a stage
     /// of it reads them, in the rows it is named or in the column it is
     /// handed whole.
-    sent: bool,
+    pub(crate) sent: bool,
     /// Whether it reads a request's holders from the record of sent
     /// prefixes alone: a scorer of it reads the record and none reads the
     /// holders from the index.
-    sent_alone: bool,
+    pub(crate) sent_alone: bool,
     /// Whether it reads a request's holders in a tree alone: its scorers
     /// read sent prefixes alone, and no filter of it nor its picker reads
     /// the holders from the index. Read under a tree index, where the
     /// index then names it nothing.
-    tree_alone: bool,
+    pub(crate) tree_alone: bool,
     /// Its accounting time in milliseconds, the longest any prefix stage
     /// of it writes above zero: `0` where none does. Under it the record
     /// of sent prefixes speaks for every worker of a list whose model's
     /// index holds a block, while a placement is inside the time
     /// ([`Engine::accounting_for`]).
-    accounting: u32,
+    pub(crate) accounting: u32,
     /// The test a naming that fills its cap is held to: the profile's
     /// filters, asked of a row ahead of its naming.
     held: Held,
@@ -6314,6 +6314,16 @@ pub struct Engine {
     /// ([`Self::reads_sent_for`], [`Self::reads_sent_alone_for`]) and
     /// the test a full cap is held to ([`Self::keeps_for`]).
     named_by: Vec<NamedBy>,
+    /// Per profile, the rows a request it decides is named its holders
+    /// from, under a document that matches by a fact of the request
+    /// ([`Self::names_holders`]): `0` where the profile reads no holder,
+    /// `1` for the table a host keeps of a list by its model
+    /// ([`Self::holders`]), and above it a set of rows of the profile's
+    /// own ([`Self::rows_apart`]).
+    rows_word: Vec<u16>,
+    /// The highest word of [`Self::rows_word`]: 2 and above where a
+    /// profile reads rows of its own.
+    most_rows: u16,
     /// Per profile, its filters as one test of a row, where the engine
     /// holds every one itself ([`RowTests::of`]). A decision that draws
     /// first asks it about a row in place of a call a filter, a whole
@@ -8315,6 +8325,11 @@ impl Engine {
             assignment: AssignmentStages::default(),
             marks,
             head_places,
+            rows_word: profile_needs
+                .iter()
+                .map(|own| own.affinity.into())
+                .collect(),
+            most_rows: u16::from(profile_needs.iter().any(|own| own.affinity)),
             profile_needs,
             named_by,
             row_tests,
@@ -9772,7 +9787,10 @@ impl Engine {
     /// ruling. Where the model's first binding asks a fact of the request
     /// the ruling is that of the first profile of its bindings that reads
     /// who holds a prompt. The validator holds every such profile of them
-    /// to one ruling, so a pool still has one.
+    /// to one ruling, so a pool still has one. Over a catalog that says its
+    /// host reads holders by the profile it does not: a later profile may
+    /// rule by another, in a table of its own, and this answer is the
+    /// first profile's.
     pub fn warm_up_rule_for(&self, model: &str, phase: Phase) -> Option<WarmUpRule> {
         let (_, index, _) = self.holders(model, phase)?;
         self.named_by[usize::from(index)].rule
@@ -9963,6 +9981,41 @@ impl Engine {
         }
     }
 
+    /// Says which profiles read who holds a prompt by rows of their own,
+    /// under a document that matches by a fact of the request: `sets`
+    /// holds, by a profile's place, zero or the number of the profile's
+    /// set, from one. The profiles of a set are named alike, and a host
+    /// keeps a table of holders for each set beside the one it keeps of a
+    /// list by its model. The validator calls it behind the build, over a
+    /// catalog that says its host reads holders by the profile
+    /// (`StageRegistry::reading_holders_by_profile`). An engine it is not
+    /// called on names each profile's rows from the list's one table.
+    pub(crate) fn rows_apart(&mut self, sets: &[u16]) {
+        for (word, &set) in self.rows_word.iter_mut().zip(sets) {
+            if set != 0 {
+                *word = set + 1;
+                self.most_rows = self.most_rows.max(set + 1);
+            }
+        }
+    }
+
+    /// The words a host names the later set of rows `rows` by
+    /// ([`Self::rows_apart`]): those of the set's first profile, as every
+    /// profile of a set is named alike. `None` where no profile reads
+    /// such a set.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn rows_named_by(&self, rows: u16) -> Option<&NamedBy> {
+        let at = self.rows_word.iter().position(|&word| word == rows)?;
+        self.named_by.get(at)
+    }
+
+    /// The highest word of rows a profile of the document has: 2 and
+    /// above where a profile reads rows of its own ([`Self::rows_apart`]).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn most_rows(&self) -> u16 {
+        self.most_rows
+    }
+
     /// The accounting time, in milliseconds, of the profile a decision of
     /// `phase` for `model` resolves to: `0` where it writes none, and
     /// where no binding matches. Under a time the engine over worker
@@ -10017,7 +10070,9 @@ impl Engine {
     /// is that of the first profile of its bindings that reads who holds
     /// a prompt, as every word a host reads a list's table of holders by
     /// is. The validator holds every such profile of them to the same
-    /// words.
+    /// words. Over a catalog that says its host reads holders by the
+    /// profile it does not: a later profile may read rows of its own, and
+    /// this answer is the first profile's.
     pub fn affinity_rows_cap(&self, model: &str, phase: Phase) -> u32 {
         self.holders(model, phase)
             .map_or(0, |(_, index, _)| self.named_by[usize::from(index)].cap)
@@ -10226,6 +10281,13 @@ impl Engine {
     ///
     /// The engine in process asks it of the holders a lent placement map
     /// names, ahead of the decision.
+    ///
+    /// With `by_request`, under a document whose profiles read rows of
+    /// their own ([`Self::rows_apart`]), the profile is the one the request
+    /// of `facts` resolves to: its holders are named from that profile's
+    /// rows. A caller says it as a constant, where its requests are named
+    /// their holders by the request: one that says `false` holds no test of
+    /// the document.
     #[cfg_attr(
         not(any(test, feature = "in-process")),
         expect(
@@ -10235,11 +10297,15 @@ impl Engine {
     )]
     pub(crate) fn keeps_for<'a>(
         &'a self,
+        by_request: bool,
         model: &str,
         phase: Phase,
         facts: &'a RequestFacts<'a>,
         cx: &'a Constraints<'a>,
     ) -> Option<RowTest<'a>> {
+        if by_request && self.most_rows > 1 {
+            return self.keeps_at(self.resolve_of(facts, phase)?.1, facts, cx);
+        }
         let (_, index, _) = self.holders(model, phase)?;
         self.keeps_at(index, facts, cx)
     }
@@ -10304,7 +10370,8 @@ impl Engine {
     /// ([`Self::asked_holders`]): a host keeps one table of holders a list,
     /// and reads it by that profile's cap, record and ruling. Each such
     /// profile of the model's bindings is named alike
-    /// ([`BesideAPair::second_holders`]). A request of such a model is named
+    /// ([`BesideAPair::second_holders`]), or reads a table of its own
+    /// ([`Self::rows_apart`]). A request of such a model is named
     /// its holders where its own profile reads them
     /// ([`Self::names_holders`]).
     #[inline]

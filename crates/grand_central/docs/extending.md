@@ -59,7 +59,7 @@ A catalog also says what its host does for a request. The validator takes a fiel
 | `lending_rings` | It hands every request a ring places its ring and the request's place on it, in `PlaceRequest::ring`. | No field. It lifts a bound: in a profile the lent ring places, `prefix_tokens` and the view's `boundaries` are held to no block. |
 | `holding_labels` | It decides every request through the engine over worker lists (`InProcess`). That engine holds a binding's requests to the workers that carry its labels. | `match.labels` on a binding. |
 | `keying_by_binding` | It reads a request's key by the binding that takes the request: through `InProcess::place` or `InProcess::place_overriding`, or by `AppliedSpec::key_sources_of` in its own maker. | A `sessions` rule in a spec that matches on a fact of the request. |
-| `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked` and what their answers hand on. No maker of its own makes a request. | What its sum opens. Today that is what `keying_by_binding` and `following_first_decisions` open. |
+| `asking_by_placing_calls` | It asks the engine by the placing calls alone: `InProcess::place`, `InProcess::place_by`, `InProcess::place_overriding`, `InProcess::place_asked` and what their answers hand on. No maker of its own makes a request. | What its sum opens: what `keying_by_binding` and `following_first_decisions` open, and two profiles of one model that read who holds a prompt by rows of their own. |
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` or an `epd` binding. |
 | `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. No build holds a request yet. |
 
@@ -67,7 +67,7 @@ Each call takes the catalog by value, and a catalog can say more than one: `Stag
 
 The two `stating` calls are said of every request the host places, under any plan. A pair's request states its tenant and its band too, and a `pd-pair` binding matches by them.
 
-`asking_by_placing_calls` is a sum. It says each word the placing calls keep with nothing more asked of their host. Today those are `keying_by_binding` and `following_first_decisions`.
+`asking_by_placing_calls` is a sum. It says each word the placing calls keep with nothing more asked of their host. Today those are `keying_by_binding`, `following_first_decisions` and one word with no call of its own. By that word the engine over worker lists keeps a table of holders for each profile that reads rows of its own.
 
 A catalog that says `keying_by_binding` is refused an admission that is on, as the SMG gateway and the standalone service are. The word stands in for those two hosts until a gateway shows an admission's counts.
 

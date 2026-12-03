@@ -341,6 +341,20 @@ const CELLS: &[Cell] = &[
         words: conversations::words,
         ..Cell::PLAIN
     },
+    // The `cache_aware_by_size` cell where the binding that asks names a
+    // profile that reads holders by rows of its own. The preset's own
+    // binding stands later, so each turn is named its holders from the
+    // table its list keeps for that profile, beside the list's own.
+    Cell {
+        name: "cache_aware_by_rows",
+        document: by_rows,
+        behind: conversations::lends,
+        caller: Some(conversations::caller),
+        fits: conversations::fits,
+        validated: by_profile,
+        words: conversations::words,
+        ..Cell::PLAIN
+    },
     // The `cache_aware` cell behind a binding that asks a prompt's size:
     // each turn's binding is found by its request, at each lookup its
     // decision makes, and the turn is named its holders by its own word.
@@ -1091,6 +1105,26 @@ fn by_size() -> PolicySpec {
     long.matcher.prompt_tokens = serde_json::from_str(r#"{"min":1000000}"#).ok();
     document.bindings.insert(0, long);
     document
+}
+
+/// The `cache_aware_by_rows` cell's document: [`by_size`]'s, whose binding
+/// of prompts of a million tokens and more names the preset's profile
+/// under a sample of one. That profile is named other rows than the
+/// preset's, so the preset's own binding, the later of the two, reads a
+/// table of its own.
+fn by_rows() -> PolicySpec {
+    let mut document = by_size();
+    let mut narrow = document.profiles["cache_aware"].clone();
+    narrow.pick = serde_json::from_str(r#"{"best":{"sample":1}}"#).expect("a picker");
+    document.profiles.insert("plain".to_owned(), narrow);
+    document
+}
+
+/// [`by_rows`] as a host of the placing calls applies it: the sum of its
+/// catalog says that it reads holders by the profile.
+fn by_profile(document: &PolicySpec) -> AppliedSpec {
+    let catalog = smg_grand_central::stages::StageRegistry::builtin().asking_by_placing_calls();
+    AppliedSpec::validate_in(document, &catalog, &[]).expect("a valid document")
 }
 
 /// The `power_of_two_by_size` cell's document: the `power_of_two` preset

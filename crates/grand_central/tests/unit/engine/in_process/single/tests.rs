@@ -1746,6 +1746,52 @@ fn a_heads_holders_are_asked_the_test_of_the_requests_own_binding() {
     }
 }
 
+/// Under a host that reads holders by the profile, a head's holders are
+/// asked the test of the profile that decides the request, where that
+/// profile reads rows of its own ([`Engine::keeps_for`]). The document
+/// gives prompts of 4,096 tokens or more to the stock profile, and every
+/// other request to the profile with the room rule, later in the
+/// document: the first profile of the model has no such rule. A holder
+/// over the rule is passed for the first head's holder, which has room,
+/// as under a document of that one profile
+/// ([`a_head_a_soft_filter_alone_refuses_stands_where_the_filter_steps_aside`]).
+/// By the first profile's test the deepest head would stand, the pass
+/// would drop its holder, and the turn would go to a worker with no
+/// request in flight.
+///
+/// [`Engine::keeps_for`]: crate::engine::Engine::keeps_for
+#[test]
+fn a_heads_holders_are_asked_the_test_of_the_profile_whose_rows_they_are() {
+    let mut document = roomed_document();
+    let stock = hashed_document(None).profiles["cache_aware"].clone();
+    let roomed = document.profiles.insert("cache_aware".to_owned(), stock);
+    let roomed = roomed.expect("the profile with the room rule");
+    document.profiles.insert("roomed".to_owned(), roomed);
+    let rest = document.bindings[0].clone();
+    document.bindings[0].matcher.prompt_tokens = serde_json::from_str(r#"{"min":4096}"#).ok();
+    assert!(document.bindings[0].matcher.prompt_tokens.is_some());
+    document.bindings.push(rest);
+    document.bindings[1].profile = Some("roomed".to_owned());
+    let sum = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &sum, &[]).expect("the sum takes it");
+    assert_eq!(spec.engine().most_rows(), 2, "the later profile's rows");
+    let (engine, _) = lending_map_of(spec);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let said: Vec<u32> = (0..256).collect();
+    let deep = sent_by_map(&engine, &members, &said, 0, None);
+    // Two hundred requests in flight leave the deep holder no room.
+    (0..200).for_each(|_| list[deep as usize].increment_load());
+    let other = sharing_the_first_head();
+    let shallow = sent_by_map(&engine, &members, &other, 2, None);
+    assert_ne!(shallow, deep);
+    (0..5).for_each(|_| list[shallow as usize].increment_load());
+    for seed in 0..8 {
+        let went = sent_by_map(&engine, &members, &said, seed, None);
+        assert_eq!(went, shallow, "seed {seed}: the holder that has room");
+    }
+}
+
 /// A head whose holders a soft filter alone refuses is passed while
 /// another worker passes every filter, and stands where none does: the
 /// pass then lets the filter step aside ([`Engine::keeps_for`]). The
