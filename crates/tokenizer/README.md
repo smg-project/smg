@@ -291,12 +291,13 @@ The caching subsystem provides multi-level caching for tokenizer results:
 
 ### What an L1 key is and what a longer text costs
 
-- **Keys.** A lookup scans the input once for the tokenizer's special tokens and takes a key at every
+- **Keys.** A lookup scans the input for the tokenizer's special tokens and takes a key at every
   boundary: the blake3 digest of the text since the boundary before, keyed by that boundary's key (the
   first key is a digest of the `add_special_tokens` flag). A key names the flag and every segment up to
   its boundary, so two inputs share a key where they share that prefix. The scan and the keys run on the
-  calling thread: every lookup reads the whole input once, a cost that grows with the length of the text
-  and that the encoder's thread pool does not shorten.
+  calling thread: every lookup reads the whole input in the scan and reads it again up to its deepest
+  boundary for the keys, a cost that grows with the length of the text and that the encoder's thread
+  pool does not shorten.
 - **A hit** reuses the ids of the deepest boundary it finds and encodes only the text behind it, on the
   thread pool where that text is long enough. It also stores up to two prefixes: the next boundary behind
   the match and the deepest boundary of the input, where the next turn can match.
@@ -308,11 +309,16 @@ The caching subsystem provides multi-level caching for tokenizer results:
   stores its conversation's history again, so a conversation takes room in proportion to its length
   times its turns; a full cache makes room for an insert by evicting the oldest of a sample of entries,
   as many times as it takes.
-- **When it pays.** It saves the encode of the earlier turns when the next turn of a conversation
-  reaches the same process while the turn before is still cached. A new conversation, a turn served by
-  another replica, or a turn whose prefix was evicted pays the lookup and the stores on top of encoding
-  most of the text, and can take longer than with the cache off. `cargo bench -p llm-tokenizer --bench
-  prefix_cache` measures these cases against the cache off.
+- **When it pays.** A hit saves the encode of the prefix it matches: the earlier turns, when the next
+  turn of a conversation reaches the same process while the turn before is still cached, or a system
+  prompt (with its tool schemas) that many requests share, which the first requests that carry it store
+  and later ones match. A request whose cached prefix is short against its text (a new conversation
+  behind a shared system prompt, a turn served by another replica, a turn whose prefix was evicted)
+  pays the lookup and the stores on top of encoding most of the text, and can take longer than with the
+  cache off. `cargo bench -p llm-tokenizer --bench prefix_cache` measures the next turn, the miss and a
+  working set twice the budget against the cache off; `PREFIX_BENCH_SCENARIOS=agent` runs instead the
+  group of long conversations, with rows for the turn before missing, for the shared system prompt
+  alone cached and for turns split between two caches.
 
 ## Testing
 - Unit tests cover the mock tokenizer, the `Tokenizer` wrapper, incremental decoding helpers, and
