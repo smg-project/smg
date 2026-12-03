@@ -653,18 +653,19 @@ impl WorkerSelectionStage {
         let meets_partition = |worker: &dyn Worker| partition.met_by(worker);
         let placement = inputs.placement(inputs.media_refs.then_some(&accepts_refs));
         let sticky_key = ctx.state.sticky_key.as_deref();
+        // The request's caller, for Grand Central alone: a first selection
+        // states it off the request's input, where the engine decides. The
+        // call rides with two references. A single request and a pair
+        // state their caller by this one call.
+        let (policies, input) = (&self.policy_registry, &ctx.input);
+        let caller = move || {
+            let (headers, meta) = (&input.headers, &input.tenant_request_meta);
+            let stated = placement::Stated::nothing();
+            let callers = policies.callers();
+            callers.states(stated, headers.as_ref(), meta.as_ref())
+        };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
-                // The request's caller, for Grand Central alone: a first
-                // selection states it off the request's input, where the
-                // engine decides. The call rides with two references.
-                let (policies, input) = (&self.policy_registry, &ctx.input);
-                let caller = move || {
-                    let (headers, meta) = (&input.headers, &input.tenant_request_meta);
-                    let stated = placement::Stated::nothing();
-                    let callers = policies.callers();
-                    callers.states(stated, headers.as_ref(), meta.as_ref())
-                };
                 let admits = partition
                     .any()
                     .then_some(&meets_partition as CandidateFilter<'_>);
@@ -771,8 +772,8 @@ impl WorkerSelectionStage {
                             media,
                             inputs.demand,
                             // A first selection states the budget its
-                            // demand holds, and nothing again.
-                            placement::Stated::nothing,
+                            // demand holds, and the request's caller.
+                            caller,
                         ),
                     )
                     .await?;
@@ -1043,18 +1044,25 @@ impl WorkerSelectionStage {
                     candidate_filter: Some(&pinned),
                     tried: &ctx.tried,
                 };
-                // What the attempt before stated to Grand Central, as
-                // its decode's answer kept it. The body dropped at the
-                // build, and the encode mode's snapshot keeps no budget.
+                // What the attempt before stated to Grand Central of its
+                // body, as its decode's answer kept it. The body dropped at
+                // the build, and the encode mode's snapshot keeps no budget.
+                // A pair's caller is stated again off the meta the build
+                // kept, under the spec in force at this attempt, as a
+                // single retry states it. An encode request states none.
                 // The placement makes this call only where the engine
-                // decides and the snapshot holds no budget. The call takes
-                // its one reference by value.
+                // decides, and lays the demand's budget over it where it
+                // holds one. The call takes its references by value.
                 let before = &ctx.workers;
+                let policies = &self.policy_registry;
+                let pair = self.mode == WorkerSelectionMode::PrefillDecode;
+                let caller = ctx.caller.as_ref().filter(|_| pair);
                 let restated = move || {
-                    before
+                    let kept = before
                         .as_ref()
                         .and_then(WorkerSelection::decode)
-                        .map_or_else(placement::Stated::nothing, Placed::stated)
+                        .map_or_else(placement::Stated::nothing, Placed::stated);
+                    policies.callers().states(kept, headers, caller)
                 };
                 let (pair, guard) = self
                     .admit_pd_pair(
@@ -1270,12 +1278,13 @@ impl WorkerSelectionStage {
     /// queued request commits to a worker only once it is admitted. The
     /// prefill's load is held ahead of its send ([`PrefillAhead`]): the
     /// dispatch says the send where the prefill goes out.
-    /// `restated` is what a retry states again to Grand Central
-    /// ([`placement::Stated`]) where `demand` holds no budget: the
+    /// `restated` is what the request states to Grand Central
+    /// ([`placement::Stated`]) beside the budget `demand` holds: the
     /// placement makes that call where the engine decides, and a classic
-    /// selection never makes it. A first selection hands
-    /// [`placement::Stated::nothing`], a function that is no data: its
-    /// admission holds and passes what it did before it took a call.
+    /// selection never makes it. A first selection hands the call that
+    /// states the request's caller, which rides with two references. A
+    /// retry hands what its first answer kept of the body, and states a
+    /// pair's caller again under the spec in force at that attempt.
     ///
     /// Under a controller a pair pinned to no wire is asked ahead of the
     /// admission ([`Self::ask_pd_pair`]), and the wait is awaited here,
@@ -1320,7 +1329,7 @@ impl WorkerSelectionStage {
         };
         // The selection borrows what this admission holds, as it did before
         // it took a call, and takes the call itself by value: a first
-        // selection's is a function item, which is no data in it.
+        // selection's holds two references.
         let (stage, model, inputs, wire, demand) = (self, &model_id, &inputs, &wire, &demand);
         let admitted = match asked {
             // A pair nobody was asked for: the admission as it stood.
@@ -1722,16 +1731,13 @@ struct PairDemands {
 
 impl PairDemands {
     /// What a pair states of its request to Grand Central
-    /// ([`placement::Stated`]): the budget this demand holds, which is the
-    /// body's, and where it holds none what `restated` answers. The
-    /// selection states it where the engine decides, and the ask of a
-    /// controller states the same.
+    /// ([`placement::Stated`]): what `restated` answers, which holds the
+    /// request's caller, under the budget this demand holds where it holds
+    /// one, which is the body's. The selection states it where the engine
+    /// decides, and the ask of a controller states the same.
     #[inline(always)]
     fn stated(&self, restated: impl FnOnce() -> placement::Stated) -> placement::Stated {
-        match self.context.output_tokens() {
-            None => restated(),
-            budget => placement::Stated::of_limit(budget),
-        }
+        restated().limited(self.context.output_tokens())
     }
 
     /// The demand of a request that carries pixel media (`pixel_media`, see
@@ -2896,8 +2902,8 @@ impl WorkerSelectionStage {
     ///
     /// Each worker is answered as the placement answers it ([`Placed`]):
     /// the route makes that side's load guard from it. Grand Central
-    /// is told the budget `demand` holds, which is the body's, and where it
-    /// holds none what `restated` answers (see [`Self::admit_pd_pair`]).
+    /// is told what `restated` answers (see [`Self::admit_pd_pair`]), under
+    /// the budget `demand` holds where it holds one, which is the body's.
     ///
     /// Out of line, as it stood before it took that call: built into the
     /// admission's selection, as a function over a call would be, it made
@@ -4439,6 +4445,10 @@ impl SelectionBench {
 mod callers;
 
 #[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
+mod pair_callers;
+
+#[cfg(test)]
 mod tests {
     mod hints;
     mod lora;
@@ -4498,7 +4508,7 @@ mod tests {
             .and_then(|value| value.to_str().ok())
     }
 
-    fn register_pd_workers(
+    pub(super) fn register_pd_workers(
         registry: &WorkerRegistry,
         model_id: &str,
         n: usize,
@@ -14918,7 +14928,7 @@ mod tests {
     }
 
     /// [`prepared_ctx`] for the generate request `body` states.
-    fn prepared_ctx_of(
+    pub(super) fn prepared_ctx_of(
         registry: Arc<WorkerRegistry>,
         accepted: Option<Instant>,
         body: serde_json::Value,
@@ -15200,7 +15210,9 @@ mod tests {
 
     /// A prefill/decode stage over `worker_registry` with independent round-robin
     /// prefill and decode policies and no admission.
-    fn round_robin_pd_stage(worker_registry: Arc<WorkerRegistry>) -> WorkerSelectionStage {
+    pub(super) fn round_robin_pd_stage(
+        worker_registry: Arc<WorkerRegistry>,
+    ) -> WorkerSelectionStage {
         let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
         policy_registry
             .set_prefill_policy(PolicyFactory::create_from_config(&PolicyConfig::RoundRobin));

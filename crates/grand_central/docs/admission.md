@@ -57,7 +57,7 @@ Two places for the class were weighed:
 
 | Place | What it needs | Verdict |
 |---|---|---|
-| (a) The match: a binding of its own for the class, by `match.priority`. | A band in a pair's match is refused on main. A binding that names an admission would hold every request it takes. | Not the class's place. |
+| (a) The match: a binding of its own for the class, by `match.priority`. | A pair's match takes a band in a host's own process alone. A binding that names an admission would hold every request it takes. | Not the class's place. |
 | (b) The admission names its bands. | Nothing new in the match. The default holds no unmarked request, and the range is written once. | Recommended. |
 
 **What `match.priority` is for beside them.** A match chooses a request's binding, and so its profile and its admission: the admission's range then says which bands of those requests may wait. So a held request is one whose binding names the admission and whose band is in its range. A binding that takes one class by a header can name an admission that its neighbour does not. [The SMG gateway](#the-smg-gateway) says how that gateway states a band.

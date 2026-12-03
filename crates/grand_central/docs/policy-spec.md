@@ -454,7 +454,7 @@ A binding can take requests by their tenant or by their priority band. Both fiel
 - So a spec that matches by a tenant loads there under clients that state none, and takes none of their requests. Each goes to the next binding that takes it.
 - A host that embeds the engine says what it states on its stage catalog. [The extending page](extending.md#what-a-host-says-on-its-catalog) names the two calls.
 
-An SMG gateway states the tenant, and the band where its priority scheduler is on. A tenant id is the gateway's own key for the caller, in one of four forms.
+An SMG gateway states the tenant, and the band where its priority scheduler is on. A pair's request states both as a single request does, on the HTTP pair routes and on the gRPC pair route. A tenant id is the gateway's own key for the caller, in one of four forms.
 
 | Form | The caller |
 |---|---|
@@ -487,8 +487,8 @@ Six limits stand.
 - The gateway reads a caller only where the spec reads it. A plugin sees a tenant's fingerprint under a spec with a `match.tenant` or a canary by `tenants`. It sees a band under one with a `match.priority`. Under any other spec it sees neither.
 - A request of a route that resolves no tenant states no caller, as a deep health probe does. It is of no tenant and in band 0.
 - A realtime session's set-up states no caller yet. It is of no tenant and in band 0, so a binding that matches by a tenant or a higher band does not take it. Give its model a binding that takes such a request, or the set-up is refused.
+- An encode request states no caller yet. Neither does a token count on the HTTP pair router, which takes one prefill worker. Each is of no tenant and in band 0.
 - If the scheduler fails to start, the gateway admits by its plain limit. A request's band is still its header's class under its tenant's `max_class`.
-- A pair's binding takes neither field yet, in a gateway as in any host. A pair's request states no caller, and [A pair beside a match on the request](#a-pair-beside-a-match-on-the-request) lists the refusal.
 
 ### What a match on the request changes
 
@@ -533,7 +533,7 @@ A binding of such a spec can state a `sessions` rule in a host whose catalog say
 
 ### A pair beside a match on the request
 
-A binding under `pd-pair` can state `match.prompt_tokens` or `match.header`, where the engine runs in its host's own process.
+A binding under `pd-pair` can state any of the four request fields, where the engine runs in its host's own process. `match.tenant` and `match.priority` need a host that states the fact, as under `single`.
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -570,7 +570,6 @@ In this build such a spec is refused where it holds one of these:
 | What the spec holds | The refusal names |
 |---|---|
 | A `pd-pair` binding, in the standalone service. | `bindings[N].plan` |
-| A `pd-pair` binding that states `match.tenant` or `match.priority`. | `bindings[N].match.tenant` or `bindings[N].match.priority` |
 | A `pd-pair` side whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill` or `bindings[N].profiles.decode` |
 | A `pd-pair` binding that says `override: allowed`. | `bindings[N].override` |
 | A `pd-pair` binding with a `canary`, in any host. | `bindings[N].canary` |
@@ -991,7 +990,6 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - `tenants` lists tenant ids, as in `canary: { profile: next, tenants: [acme] }`. The canary decides the requests of those tenants. An id is compared byte for byte, and an empty one is refused.
 - A request that states no tenant is decided by the binding's own profile.
 - `tenants` needs a host that states each request's tenant, as [`match.tenant`](#the-tenant-and-the-priority-band) does. An SMG gateway states it, and an id there is a tenant key, by that section's rules. The standalone service states it.
-- A pair is the exception in an SMG gateway. Its pair routes state no request's caller yet, so it refuses a pair's `canary` by `tenants` at `canary.tenants`.
 - `header` names a header and its values, as in `canary: { profile: next, header: { name: x-canary, values: ["on"] } }`. The canary decides the requests that carry it.
 - The header is read as [`match.header`](#a-header) reads it. It is listed in `view.headers`. With no `values` its presence is enough, an empty value too.
 - A header whose value is not text counts as absent. Where a request sends the header twice, the first one is read.

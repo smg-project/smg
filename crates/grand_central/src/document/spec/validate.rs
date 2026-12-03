@@ -781,8 +781,6 @@ const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
 const EPD_BESIDE_A_REQUEST_MATCH: &str =
     "the epd plan in a document that matches by a fact of the request";
-const TENANT_MATCH_UNDER_A_PAIR: &str = "a tenant match on a binding of the pd-pair plan";
-const PRIORITY_MATCH_UNDER_A_PAIR: &str = "a priority match on a binding of the pd-pair plan";
 const HOLDERS_ON_A_SIDE_BESIDE_A_REQUEST_MATCH: &str =
     "a pair's side whose profile reads who holds a prompt in a document that matches by a fact of the request";
 const OVERRIDE_UNDER_A_PAIR: &str =
@@ -844,14 +842,15 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// that binding's rule.
 ///
 /// A binding of the `pd-pair` plan is decided there, by the request's own
-/// binding at each of its decisions. Three things stand refused on it. A
-/// match by a tenant or a priority band: no shipped host both states that
-/// fact and finds a pair's binding by its request. A side whose profile
-/// reads who holds a prompt (`holders` of the context): a host asks a
-/// pair's holders of its model alone. And a profile a request names: the
-/// document held for a name writes it on that one binding's decode side,
-/// where the bindings one model's requests can take name one decode
-/// profile ([`check_pairs_alike`]).
+/// binding at each of its decisions. It matches by a tenant or a priority
+/// band as a binding of one profile does, under a host that states that
+/// fact: the host's word is said of each request, a pair's too. Two
+/// things stand refused on it. A side whose profile reads who holds a
+/// prompt (`holders` of the context): a host asks a pair's holders of its
+/// model alone. And a profile a request names: the document held for a
+/// name writes it on that one binding's decode side, where the bindings
+/// one model's requests can take name one decode profile
+/// ([`check_pairs_alike`]).
 ///
 /// A canary stands refused on it too, by the canary's path. A pair's
 /// canary decides both of the pair's decisions, and a later decode whose
@@ -887,13 +886,6 @@ fn note_beside_request_match(
     }
     if plan != PlanName::PdPair {
         return;
-    }
-    let matcher = at.sub("match");
-    if cx.stated.tenants && b.matcher.tenant.is_some() {
-        deferred.note(matcher.field("tenant"), TENANT_MATCH_UNDER_A_PAIR);
-    }
-    if cx.stated.priorities && b.matcher.priority.is_some() {
-        deferred.note(matcher.field("priority"), PRIORITY_MATCH_UNDER_A_PAIR);
     }
     for (side, profile) in &b.profiles {
         let place = cx.profiles.get(profile.as_str()).copied();
