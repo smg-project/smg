@@ -110,6 +110,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     fmt,
     future::Future,
+    num::NonZeroU16,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
     time::Instant,
@@ -136,7 +137,8 @@ use crate::{
     },
     engine::{
         decision::{
-            Decision, PairSide, Pick, ShedReason, Target, ADMITS, BUDGET, ENCODE_ITEMS, MAX_TARGETS,
+            Decision, PairSide, Pick, ShedReason, Target, ADMISSION_LIMIT, ADMITS, BUDGET,
+            ENCODE_ITEMS, MAX_TARGETS,
         },
         decision_engine::{
             AlonePick, DecideOutcome, DecisionRefused, Plain, Request, RequestMaker, TextKey,
@@ -2276,8 +2278,9 @@ pub enum Unplaced {
         /// A caller answers by two of these names, each a constant of
         /// the crate: [`BINDING`](crate::engine::decision::BINDING), and
         /// [`TARGET_WORKER`](crate::engine::decision::TARGET_WORKER),
-        /// under which a shed is a decline whatever its reason. A
-        /// caller's refusal line can name it.
+        /// under which a shed is a decline whatever its reason. The name
+        /// of a limit's refusal is read as a type instead
+        /// ([`Unplaced::refusal`]). A caller's refusal line can name it.
         emptied_by: &'static str,
         /// The seconds after which a retry may find room: a caller's
         /// retry hint.
@@ -2374,6 +2377,43 @@ pub enum Unplaced {
     /// deciding side's own and not the fleet's state: a caller answers
     /// that the decision failed, and gives no retry hint.
     Refused(DecisionRefused),
+}
+
+/// What a caller answers by where the name a request was shed under says
+/// more than its reason ([`Unplaced::refusal`]). A later name of the engine
+/// joins here, and a caller that reads this type reads no name itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// A limit of the spec in force refused the request: the engine shed
+    /// it under [`ADMISSION_LIMIT`]. A caller answers that the request is
+    /// over a rate limit.
+    Limit {
+        /// The seconds after which a retry may pass the limit: a caller's
+        /// retry hint. `None` where no retry helps, which the engine says
+        /// as a hint of zero under this name.
+        retry_after: Option<NonZeroU16>,
+    },
+}
+
+impl Unplaced {
+    /// The engine's typed word of this refusal, where the name the request
+    /// was shed under has one. The name alone decides: a shed for the same
+    /// reason under another name answers `None`, as every other answer
+    /// does, and its caller answers by the reason.
+    #[must_use]
+    pub fn refusal(&self) -> Option<Refusal> {
+        match *self {
+            Self::Shed {
+                emptied_by: ADMISSION_LIMIT,
+                retry_after_secs,
+                ..
+            } => Some(Refusal::Limit {
+                retry_after: NonZeroU16::new(retry_after_secs),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Whether `worker` can be sent to now: ready, and let through by its

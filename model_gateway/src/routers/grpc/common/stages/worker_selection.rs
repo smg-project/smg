@@ -2395,7 +2395,8 @@ impl WorkerSelectionStage {
         ) {
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
-            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            | PlacementFailure::DecisionFailed(refusal)
+            | PlacementFailure::Refused(refusal) => refusal,
             // The client's words stay, and the line names the engine's word.
             PlacementFailure::ShedUnder(name) => {
                 Self::workers_unavailable_because(model_id, placement::shed_under(name, None))
@@ -2451,7 +2452,8 @@ impl WorkerSelectionStage {
             match verdict {
                 PlacementFailure::AllOverloaded(refusal)
                 | PlacementFailure::NoPlanBound(refusal)
-                | PlacementFailure::DecisionFailed(refusal) => return refusal,
+                | PlacementFailure::DecisionFailed(refusal)
+                | PlacementFailure::Refused(refusal) => return refusal,
                 PlacementFailure::Unavailable
                 | PlacementFailure::ShedUnder(_)
                 | PlacementFailure::PolicyDeclined(_)
@@ -2548,7 +2550,8 @@ impl WorkerSelectionStage {
             ) {
                 PlacementFailure::AllOverloaded(refusal)
                 | PlacementFailure::NoPlanBound(refusal)
-                | PlacementFailure::DecisionFailed(refusal) => return refusal,
+                | PlacementFailure::DecisionFailed(refusal)
+                | PlacementFailure::Refused(refusal) => return refusal,
                 PlacementFailure::Unavailable
                 | PlacementFailure::ShedUnder(_)
                 | PlacementFailure::PolicyDeclined(_)
@@ -2767,7 +2770,8 @@ impl WorkerSelectionStage {
             // Each was built where it was judged.
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
-            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            | PlacementFailure::DecisionFailed(refusal)
+            | PlacementFailure::Refused(refusal) => refusal,
             PlacementFailure::Unavailable => Self::workers_unavailable(model_id),
             // The client reads the 503's usual message; the line names the
             // engine's word, and the side the answer is for.
@@ -3572,7 +3576,7 @@ impl WorkerSelectionStage {
     /// supplied spec whose encode profile is another policy the count
     /// still names the settings' one.
     ///
-    /// Three misses are the placement's own to answer
+    /// Four misses are the placement's own to answer
     /// ([`placement::pair_and_encoders_by_engine`]), and one test names
     /// them ([`placement_answers`]). Prefills all at the admission limit
     /// answer as a pair's do, and the route waits. A policy spec that binds
@@ -3584,7 +3588,9 @@ impl WorkerSelectionStage {
     /// number it refuses, or one that reaches nobody, is a miss the classic
     /// lines answer. A decision the engine refused is the gateway's own
     /// fault: the request is refused with the 500 a pair's route answers
-    /// ([`placement::decision_failed`]). Any other miss goes to the
+    /// ([`placement::decision_failed`]). A limit's refusal of the policy
+    /// spec is the spec's word: the request is refused with the 429 of
+    /// that limit ([`placement::rate_limited`]). Any other miss goes to the
     /// classic lines themselves ([`Self::encode_selection_over`]). They
     /// name the gap as they name it for a classic request. Where they name
     /// none, they make this arm's ask once more with their own filter of
@@ -3679,7 +3685,7 @@ impl WorkerSelectionStage {
         };
         match ask(&ruled) {
             Ok(placed) => Ok(placed),
-            // The placement's own three answers are the request's, and so is
+            // The placement's own four answers are the request's, and so is
             // its controller's refusal.
             Err(failure) if refused || placement_answers(&failure) => {
                 Err(EpdSelectionFailure::Placement(failure))
@@ -4024,7 +4030,7 @@ impl WorkerSelectionStage {
                 Ok(placed) => return Ok(placed),
                 // The placement's own answers are this ask's as they are
                 // the first's, but for the wait at the prefills' limit. No
-                // pool explains the other two, and the pair alone, asked
+                // pool explains the other three, and the pair alone, asked
                 // below, is no encode request and would not say them again.
                 Err(failure) if placement_answers(&failure) && !failure.is_at_capacity() => {
                     return Err(EpdSelectionFailure::Placement(failure));
@@ -4406,10 +4412,10 @@ fn one_key(item_hashes: &[Vec<u8>]) -> Vec<u8> {
 /// Whether a miss of Grand Central's ask of an encode request with items is
 /// the placement's own to answer
 /// ([`placement::pair_and_encoders_by_engine`]): the wait at the prefills'
-/// limit, and the spec's verdict and a decision the engine refused, which
-/// no pool explains. The arm's first ask hands on each of the three
+/// limit, and the spec's two verdicts and a decision the engine refused,
+/// which no pool explains. The arm's first ask hands on each of the four
 /// ([`WorkerSelectionStage::encode_by_engine`]). The ask made again behind
-/// a miss hands on the two that no pool explains
+/// a miss hands on the three that no pool explains
 /// ([`WorkerSelectionStage::encode_selection_over`]).
 fn placement_answers(failure: &PairFailure) -> bool {
     matches!(
@@ -4417,6 +4423,7 @@ fn placement_answers(failure: &PairFailure) -> bool {
         PlacementFailure::PrefillAtCapacity
             | PlacementFailure::NoPlanBound(_)
             | PlacementFailure::DecisionFailed(_)
+            | PlacementFailure::Refused(_)
     )
 }
 
@@ -19040,6 +19047,31 @@ mod tests {
             error::extract_error_code_from_response(&nobody),
             placement::MODEL_NOT_FOUND_CODE
         );
+    }
+
+    /// A limit's refusal of the policy spec is the placement's own answer,
+    /// at the arm's first ask and at the ask made again: no pool explains
+    /// it, and it is no wait. The stage hands on the answer it carries: the
+    /// 429, its code and its hint.
+    #[tokio::test]
+    async fn a_limits_refusal_is_the_placements_own_answer_and_is_handed_on() {
+        let secs = std::num::NonZeroU16::new(5);
+        let refused = || PairFailure {
+            role: WorkerRole::Single,
+            verdict: PlacementFailure::Refused(placement::rate_limited(secs)),
+        };
+        assert!(placement_answers(&refused()));
+        assert!(!refused().is_at_capacity());
+
+        let stage = regular_stage(Arc::new(WorkerRegistry::new()));
+        let answer = stage.pair_failure("test-model", refused());
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            error::extract_error_code_from_response(&answer),
+            placement::POLICY_RATE_LIMIT_CODE
+        );
+        let hint = answer.headers().get(RETRY_AFTER);
+        assert_eq!(hint.and_then(|hint| hint.to_str().ok()), Some("5"));
     }
 
     /// A pair placement the policy declined, or one every prefill is at its

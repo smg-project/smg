@@ -16,6 +16,7 @@ mod no_hash_cell;
 mod overriding;
 mod pair;
 mod prompt_entry;
+mod refusal;
 mod request;
 mod request_match;
 mod ring_owner;
