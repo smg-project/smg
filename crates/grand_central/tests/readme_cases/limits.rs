@@ -99,7 +99,7 @@ const LIMITS: [Limit; 25] = [
     ),
     (
         "The pins a `Hello` counts for its pages",
-        "65,536, none of them kept",
+        "65,536, held until the last page in 1.5 MiB",
         &[(
             "service/controller/hello_pages.rs",
             "pub(crate) const LEASES_MAX: u32 = 2 * decide::MAX_STREAMS * decide::WINDOW;",

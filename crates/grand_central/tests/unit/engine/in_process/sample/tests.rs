@@ -709,3 +709,35 @@ fn a_document_put_in_force_starts_with_an_empty_ring() {
     let kept = ["b-1", "b-2"].map(|id| engine.explained(id.as_bytes()).is_some());
     assert_eq!(kept, [false, true]);
 }
+
+/// A plain request whose profile holds a scorer that its picker leaves
+/// unasked is one pick's, and is kept as that pick: the record names the
+/// one worker the request was placed on, at no score, as the record of a
+/// place under the preset does. No row was scored for it.
+#[test]
+fn a_kept_place_under_a_scorer_left_unasked_names_its_worker_at_no_score() {
+    let mut document = sampling("round_robin", 1);
+    let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+        "unreported":"missing-as-zero"}}"#;
+    let profile = document.profiles.get_mut("round_robin");
+    let profile = profile.expect("the preset's profile");
+    profile.score = vec![serde_json::from_str(cost).expect("a scorer")];
+    let engine = hosted(&document);
+    let handle = engine.spec();
+    let alone = handle.place_for(MODEL, Phase::Single);
+    assert!(matches!(alone, Place::Alone(_)), "{alone:?}");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    for n in 0..4 {
+        let id = format!("r-{n}");
+        let place = placed(engine, &list, &members, Some(id.as_str()));
+        let record = engine.explained(id.as_bytes()).expect("a kept record");
+        let pick = record.decision.pick().expect("a pick");
+        assert_eq!(pick.targets.len(), 1, "no alternate");
+        let worker = worker_id(list[place].as_ref());
+        assert!(pick.trace.drew_first(), "a drawn pick's trace");
+        assert_eq!(pick.trace.survivors.get(), None, "no survivor counted");
+        assert_eq!(pick.trace.top_len, 1, "the one worker");
+        assert_eq!(pick.trace.top[0], (worker, 0.0), "at no score");
+    }
+}

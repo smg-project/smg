@@ -57,6 +57,7 @@ mod budget;
 mod by_canary;
 mod document;
 pub(super) mod encode;
+mod hold;
 mod keys;
 mod labels;
 pub(super) mod lent_trees;
@@ -72,6 +73,7 @@ mod single;
 mod stands_alone;
 pub(super) mod start;
 mod task;
+mod tickets;
 mod told_loads;
 mod with_shadow;
 
@@ -110,8 +112,8 @@ use super::{
     },
     explain::shadow::Shadowed,
     framework::{
-        release, AloneAsks, AloneProfile, Canary, Engine, Issuing, NotAlone, OwnPicker, Picker,
-        Place, PoolWord, ShadowRows,
+        release, AloneAsks, AloneProfile, Canary, Engine, Holding, Issuing, NotAlone, OwnPicker,
+        Picker, Place, PoolWord, ShadowRows,
     },
     lease_events,
     prompt_hashes::{HashSeeds, PromptHashes},
@@ -257,6 +259,11 @@ pub struct InProcess {
     /// The host's worker lists, once it handed them ([`Self::set_lists`]):
     /// the engine's own task fills their cells ahead of their requests.
     lists: HandedLists,
+    /// The tickets the document's admissions hold ([`tickets::Tickets`]):
+    /// who waits, in what order, and whose turn has come. The engine's
+    /// own, for its life: a ticket stays with the admission of its name
+    /// across the documents put in force.
+    tickets: tickets::Tickets,
 }
 
 /// The workers a request may be sent to, as its host lends them for one
@@ -586,10 +593,11 @@ impl InProcess {
         // engine takes the pointer.
         let sessions = Arc::new(SessionTable::new(0).with_shards(shards_for_this_host()));
         spec.share_sessions(Arc::clone(&sessions));
-        let document = InForce::of(spec);
+        let document = InForce::of(spec).behind(None);
         Self {
             applied: AtomicU64::new(document.applied),
             words: AtomicU8::new(document.words()),
+            tickets: tickets::Tickets::under(&document),
             document: ArcSwap::from_pointee(document),
             telling: Mutex::new(()),
             epochs: AtomicU64::new(0),
@@ -769,16 +777,53 @@ impl InProcess {
         self.word_caught(|| lease_events::sent_of_host(document.spec.engine(), sent));
     }
 
-    /// [`Self::told_of`] for a lease an earlier document than `document`
-    /// issued: the stages that stood by the lease's generation hear its
-    /// word ([`InForce::stood_at`]). Out of line: such a word is told for
-    /// the requests an apply finds in flight, and a word of the document
-    /// in force keeps one telling in its caller.
+    /// [`Self::told_of`] for a lease that `document` does not tell in
+    /// line ([`InForce::tells_in_line`]): one an earlier document issued,
+    /// any lease under a document that holds requests, and one a later
+    /// document issued. Out of line: a word of a document that holds no
+    /// request keeps one telling in its caller, and such a word is told
+    /// here for the requests an apply finds in flight.
+    ///
+    /// A lease of a later document than `document` is told by the
+    /// document in force, read anew. A thread may keep a document for one
+    /// entry more behind an apply ([`Self::in_force`]), and a request
+    /// decided on another thread in that moment bears the next document's
+    /// number. That document issued the lease: its stages hear the word,
+    /// and a booking its request keeps ends by it.
     #[cold]
     #[inline(never)]
     fn told_older(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
-        let stood = document.stood_at(held.lease.generation);
-        self.told_of(stood, document.spec.engine(), held, said);
+        if held.lease.generation > document.spec.generation() {
+            return self.told_apart(&self.document.load_full(), held, said);
+        }
+        self.told_apart(document, held, said);
+    }
+
+    /// One word of a lease told by `document` out of line
+    /// ([`Self::told_older`]). The stages that stood by an earlier
+    /// lease's generation hear its word ([`InForce::stood_at`]). A lease
+    /// of the document's own comes here where the document holds
+    /// requests, or where it was read anew: it is told as in line, to the
+    /// engine whole under the same test of what the document takes, and
+    /// with the ends of its request's booking ([`Holding`]).
+    fn told_apart(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        if held.lease.generation != document.spec.generation() {
+            let stood = document.stood_at(held.lease.generation);
+            return self.told_of(stood, document.spec.engine(), held, said);
+        }
+        let kind = match said {
+            Said::Dispatched(..) => EventKind::Dispatched,
+            Said::Completed(_) => EventKind::Completed,
+            Said::Released(..) => EventKind::Released,
+        };
+        let taken = match held.lease.side {
+            Side::Single => document.takes(kind),
+            _ => document.hears_leases(),
+        };
+        if taken {
+            let sends = document.spec.engine();
+            self.told_of(Holding(sends), sends, held, said);
+        }
     }
 
     /// One word of a store's membership, said under the store's lock of its
@@ -2104,11 +2149,10 @@ impl Loaded<'_, '_> {
                 let counted = || maker.session_counted_under();
                 let spec = &self.document.spec;
                 let lends = |shadow| maker.shadow_ring(spec, shadow);
-                let decided = pair::decided(
+                pair::decided(
                     self,
                     &lists,
                     &mut request,
-                    None,
                     loads,
                     now,
                     |page| maker.token_key(page),
@@ -2120,10 +2164,14 @@ impl Loaded<'_, '_> {
                     // decision is kept behind a placement, so the best rows
                     // of its trace are read under a document that keeps a
                     // sample or takes the issue, and under no other. The
-                    // call says by it whether the decision is its first ask.
+                    // call says by it whether the decision is its first ask,
+                    // and names the ticket its host hands back.
                     late,
+                    // Each road of the pair's entry writes the caller's
+                    // room by itself.
+                    &mut *whole,
+                    &|whole: &mut Option<_>, decided| *whole = Some((decided, later)),
                 );
-                *whole = Some((decided, later));
                 sample::whole(self, maker, &request, now, whole.as_ref(), None);
                 return Ok(None);
             }
@@ -2199,8 +2247,8 @@ impl InProcess {
     /// `held` is the pair's first decision, beside the key the host's load
     /// guard counts the request under on its first decode, as a
     /// placement's call hands it (`InProcess::decode_placed`): the pair's
-    /// decision reads that decode by it ([`pair::decided`]). The entry a
-    /// guard asks states no key.
+    /// decision reads that decode by it ([`pair::decided_again`]). The
+    /// entry a guard asks states no key.
     #[inline(always)]
     fn decode_decided(
         &self,
@@ -2227,8 +2275,8 @@ impl InProcess {
                     // itself, or a copy that states the key the holder of
                     // the host's guard says ([`pair::counted_as`]). The
                     // copy is made here, where a key is said: a pair's
-                    // first decision shares the body below and pays for
-                    // none.
+                    // first decision shares the body behind the call below
+                    // and pays for none.
                     let (first, key) = held;
                     let keyed;
                     let lent = match key {
@@ -2238,11 +2286,11 @@ impl InProcess {
                         }
                         None => first,
                     };
-                    pair::decided(
+                    pair::decided_again(
                         own,
                         &lists,
                         &mut request,
-                        Some((first, lent)),
+                        (first, lent),
                         loads,
                         now,
                         |page| maker.token_key(page),
@@ -2283,8 +2331,11 @@ impl DecisionEngine for InProcess {
         // outlived a stage that stood. Its dispatch is counted by every
         // count of sends in force: a send is a fact of its worker,
         // whatever document decided it.
+        // A document that holds requests tells no lease in line: each
+        // word of one goes by the same door, where the ends of a booking
+        // are told ([`InForce::tells_in_line`]).
         let document = self.in_force();
-        if held.lease.generation != document.spec.generation() {
+        if held.lease.generation != document.tells_in_line() {
             self.told_older(&document, held, said);
         } else if match held.lease.side {
             Side::Single => document.takes(kind),
@@ -2299,11 +2350,14 @@ impl DecisionEngine for InProcess {
     // word or drop. The session keys past their end leave the engine's
     // table here, off the path of a request: from this pass's first run no
     // read of a key sweeps the table. The records of sent prefixes take a
-    // bounded step of the work they left waiting.
+    // bounded step of the work they left waiting. A ticket's turn that no
+    // ask followed ends here, and each order of tickets is woken: time is
+    // no event of an admission's lines.
     fn sweep(&self, now: Instant) {
         self.sessions.sweep_due(self.clock.micros(now));
         self.affinity.sweep();
         self.admitted_swept(now);
+        self.tickets.sweep(&*self.in_force(), now);
     }
 
     fn with_spec<R>(&self, read: impl FnOnce(&AppliedSpec) -> R) -> R {

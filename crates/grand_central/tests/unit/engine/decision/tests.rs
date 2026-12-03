@@ -391,6 +391,10 @@ fn each_side_of_a_pair_states_its_own_word_of_who_placed_it() {
                 Placing::Stages => {}
                 Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
                 Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
+                #[cfg(feature = "in-process")]
+                Placing::StagesBooked | Placing::RuleBooked => {
+                    panic!("no decision's list bears a booked word")
+                }
             }
             pick.targets
                 .pair_under(&target(2), SessionVerdict::None, prefill, false);
@@ -487,6 +491,10 @@ fn a_pairs_decode_byte_says_its_canary_beside_each_word() {
             Placing::Stages => {}
             Placing::Rule => pick.targets.by_rule(RulePlaced::Told),
             Placing::RuleUntold => pick.targets.by_rule(RulePlaced::Untold),
+            #[cfg(feature = "in-process")]
+            Placing::StagesBooked | Placing::RuleBooked => {
+                panic!("no decision's list bears a booked word")
+            }
         }
         let (prefill, verdict) = (Target::default(), SessionVerdict::None);
         pick.targets
@@ -897,15 +905,15 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 /// spells such a name there: a refusal reads a constant of the list or a
 /// stage's own name. A new word written at one of those places then enters
 /// by the list. No other file of the two folders declares a constant of
-/// one bare word but eight, none a name of the engine's own: the names of
+/// one bare word but nine, none a name of the engine's own: the names of
 /// the stock filter `has-capacity`, of the stock pickers `round-robin`,
 /// `manual`, `best` and `passthrough` and of the stock scorers
-/// `consistent-hash` and `bucket`, which the stock table holds, and a
-/// header's name.
+/// `consistent-hash`, `bucket` and `least-cost`, which the stock table
+/// holds, and a header's name.
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     // Each by its file and what the guard says of it behind the line.
-    const OTHER_WORDS: [(&str, &str); 8] = [
+    const OTHER_WORDS: [(&str, &str); 9] = [
         (
             "src/engine/framework.rs:",
             ": the constant TURNS_ITS_SET spells \"round-robin\"",
@@ -929,6 +937,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/engine/framework.rs:",
             ": the constant PICKS_THE_BEST_SCORE spells \"best\"",
+        ),
+        (
+            "src/engine/framework.rs:",
+            ": the constant ONLY_SCORES spells \"least-cost\"",
         ),
         (
             "src/engine/in_process/pair/mod.rs:",

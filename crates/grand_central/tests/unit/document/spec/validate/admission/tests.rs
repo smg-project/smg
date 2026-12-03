@@ -174,22 +174,19 @@ fn an_admission_that_is_on_is_refused_by_what_its_host_lacks() {
 }
 
 /// Under a host that states bands and holds requests, an admission in
-/// `enforce` meets this build's own lack alone: no engine holds a request
-/// yet.
+/// `enforce` is taken: the engine over worker lists holds its requests.
 #[cfg(feature = "in-process")]
 #[test]
-fn an_admission_in_enforce_under_a_host_that_holds_is_not_in_this_build_yet() {
+fn an_admission_in_enforce_under_a_host_that_holds_is_taken() {
     let holds = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();
     let on = holding(admission(json!({ "enabled": true, "mode": "enforce" })));
-    assert_eq!(
-        on.validate_in(&holds, &[]).expect_err("refused"),
-        SpecError::NotInBuild {
-            path: "admissions.held.mode".to_owned(),
-            what: super::super::lines::ENFORCE,
-        }
-    );
+    let taken = on
+        .validate_in(&holds, &[])
+        .expect("the host holds requests");
+    let admitted = taken.admitted();
+    assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
 
 /// Each range the schema states for an admission is the validator's too:

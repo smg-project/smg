@@ -465,6 +465,55 @@ fn a_pair_that_states_a_demand_and_places_of_its_own_is_declined_under_the_place
     }
 }
 
+/// A pair's request that names its decode by a number beside no places of
+/// its decodes is declined under the number's name, and a hard demand it
+/// states is not judged ahead of that, at its first decision and at its
+/// decode decided again: a demand's cut would state places that the
+/// decodes' host never lent, and the number would count them. The request
+/// reads what it reads with no demand, whichever side its demand would
+/// leave nobody.
+#[test]
+fn a_pairs_number_beside_no_places_is_declined_ahead_of_its_demand() {
+    let numbered = |demands| Constraints {
+        target_worker: Some(0),
+        ..demanding(demands)
+    };
+    let pixels = Demands {
+        vision: true,
+        ..Demands::default()
+    };
+    let declined = ((ShedReason::PolicyDeclined, "target-worker"), None);
+    // No prefill takes images, then every prefill and the second decode
+    // alone, then no worker.
+    let fleets: [fn(usize, usize) -> bool; 3] = [
+        |side, _| side == 1,
+        |side, at| side == 0 || at == 1,
+        |_, _| false,
+    ];
+    for (fleet, sees) in fleets.into_iter().enumerate() {
+        let host = stating(2, 2, |side, at| FixedFacts {
+            vision: sees(side, at),
+            ..FixedFacts::default()
+        });
+        let held = prefill_alone(worker_id(host.prefills[0].as_ref()));
+        for (demands, stated) in [(pixels, "a demand"), (Demands::default(), "no demand")] {
+            let cx = numbered(demands);
+            let first = host.decide_among(&OPEN, 0, None, cx, [None, None]);
+            assert_eq!(
+                (shed_of(&first), side_of(&first)),
+                declined,
+                "{fleet}, {stated}"
+            );
+            let again = host.decide_among(&OPEN, 0, Some(&held), cx, [None, None]);
+            assert_eq!(
+                (shed_of(&again), side_of(&again)),
+                declined,
+                "{fleet}, {stated}, again"
+            );
+        }
+    }
+}
+
 /// Both sides of a pair take the hash ring their caller lends, each
 /// over its own list. The gateway hands a pair its model's one ring
 /// where either side's policy reads it
@@ -1516,7 +1565,8 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     // One state of a side over a pool's records, under each start of its
     // list. The empty part hands it back, with the unmet demand it names
     // or none, and leaves its list. A part that states something holds it
-    // and its list as a single request's rule does.
+    // and its list as a single request's rule does. Neither touches the
+    // places its number counts.
     let told = |records: &PoolRecords, (places, stalled, held): Stated<'_>| {
         for start in starts {
             for unmet in [None, Some(Unmet::Demand(UnmetDemand::Vision))] {
@@ -1524,18 +1574,21 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                     places,
                     stalled,
                     held,
+                    counted: places,
                     unmet,
                 };
                 let mut kept = start.to_vec();
                 let side = stated.meeting(records, none, &mut kept);
                 let back = (side.places, side.stalled, side.held, side.unmet);
                 assert_eq!(back, (places, stalled, held, unmet), "{start:?}");
+                assert_eq!(side.counted, places, "{start:?}");
                 assert_eq!(kept, start, "{places:?}, {stalled:?}, {held:?}");
             }
             let stated = Beside {
                 places,
                 stalled,
                 held,
+                counted: places,
                 unmet: None,
             };
             for part in parts {
@@ -1553,6 +1606,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                 let side = stated.meeting(records, part, &mut kept);
                 let back = (side.places, side.stalled, side.held, side.unmet);
                 assert_eq!(back, (rule.0, stalled, held, rule.1), "{start:?}, {part:?}");
+                assert_eq!(side.counted, places, "{start:?}, {part:?}");
                 assert_eq!(kept, ruled, "{places:?}, {start:?}, {part:?}");
             }
         }
@@ -1659,6 +1713,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
             places,
             stalled: &[],
             held: &[],
+            counted: None,
             unmet: None,
         };
         let mut kept = vec![MARK];

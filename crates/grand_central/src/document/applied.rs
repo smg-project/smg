@@ -21,8 +21,8 @@ use crate::{
     document::{
         routing_key::{KeptName, KeySources},
         spec::{
-            DecodePick, Digest, HashDepth, HashDepths, Needs, OverloadSwitch, Pairing, PolicySpec,
-            SpecError, ViewLists, ViewSpec, STOCK,
+            Admission, AdmissionLimit, DecodePick, Digest, HashDepth, HashDepths, Needs,
+            OverloadSwitch, Pairing, PolicySpec, SpecError, ViewLists, ViewSpec, STOCK,
         },
     },
     engine::{
@@ -136,6 +136,9 @@ pub struct AppliedSpec {
     /// Whether a binding names a target source
     /// ([`AppliedSpec::names_target`]).
     names_target: bool,
+    /// Whether an admission that is on states a limit of tokens
+    /// ([`AppliedSpec::limits_tokens`]).
+    limits_tokens: bool,
     /// The profiles a request may name, for each binding that says
     /// `override: allowed`, by the binding's place and then by name
     /// ([`AppliedSpec::take_named`]). Empty under a document none of whose
@@ -253,6 +256,7 @@ impl AppliedSpec {
                 .map(|name| (name.as_str().into(), KeptName::of(name)))
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
+            limits_tokens: limits_tokens(document.admissions.values()),
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: key_sources
@@ -381,6 +385,7 @@ impl AppliedSpec {
             #[cfg(feature = "in-process")]
             names_key_source: false,
             names_target: false,
+            limits_tokens: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: true,
@@ -447,6 +452,11 @@ impl AppliedSpec {
     /// profile decides with one set of stages, whichever binding's request
     /// names it.
     ///
+    /// Each one's document takes this generation's admissions as well
+    /// ([`Engine::share_admitted`]): a request that names its profile is
+    /// judged over the lines every request of its binding reads, and is
+    /// held by them.
+    ///
     /// A document that kept another object for a profile is let go, and a
     /// request that names its profile is declined. A word of a lease
     /// reaches this generation's stages alone: a second set would hear a
@@ -463,6 +473,9 @@ impl AppliedSpec {
                 return true;
             };
             spec.keep_from(self);
+            // One set of admissions too: the hold is the admission's,
+            // whichever profile a request names.
+            spec.engine.share_admitted(&self.engine);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
             kept.len() == own.len()
                 && kept
@@ -768,6 +781,21 @@ impl AppliedSpec {
         self.names_target
     }
 
+    /// Whether an admission of this generation that is on states a limit
+    /// of tokens, decided when the document was applied: a budget that a
+    /// request is charged against by the size of its body. A host that
+    /// hands the engine less than a body as the prompt states that size
+    /// apart (`Stated::sized`) for every request while this generation
+    /// stands, and reads a body that it would send on unread. An admission
+    /// no binding names counts too.
+    ///
+    /// No generation answers yes yet: the validator refuses a limit of an
+    /// admission that is on.
+    #[must_use]
+    pub const fn limits_tokens(&self) -> bool {
+        self.limits_tokens
+    }
+
     /// What the bindings of this generation say of the overload switch,
     /// taken together ([`OverloadSwitch`]), decided when the document was
     /// applied. A host that builds its workers with a default set of
@@ -834,6 +862,13 @@ impl AppliedSpec {
     pub(crate) const fn hands_keys_whole(&self) -> bool {
         self.keys_whole
     }
+}
+
+/// Whether one of `admissions` is on and states a limit of tokens: a limit
+/// that writes `tokens_per_minute`.
+fn limits_tokens<'a>(mut admissions: impl Iterator<Item = &'a Admission>) -> bool {
+    let of_tokens = |limit: &AdmissionLimit| limit.tokens_per_minute.is_some();
+    admissions.any(|admission| admission.enabled && admission.limits.iter().any(of_tokens))
 }
 
 #[cfg(test)]

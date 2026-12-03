@@ -30,7 +30,10 @@ const NEVER: Duration = Duration::from_secs(3600);
 const LATE: Duration = Duration::from_millis(150);
 
 /// Both sides of a pair ended well.
-const BOTH_GOOD: [&str; 2] = ["completed Decode Ok 200", "completed Prefill Ok 200"];
+const BOTH_GOOD: [&str; 2] = [
+    "completed Decode Ok 200 in 2 out 1",
+    "completed Prefill Ok 200",
+];
 /// A decode that was sent and dropped untold, and one that was never sent.
 const DECODE_DROPPED: &str = "completed Decode Cancelled";
 const DECODE_NEVER_SENT: &str = "released Decode Abandoned";
@@ -364,18 +367,24 @@ fn silent() -> GatedScheduler {
 #[tokio::test]
 async fn the_engine_hears_both_ends_of_a_pair() {
     let bodies = [
-        ("one sample", serde_json::json!({"prompt": "Hello world"})),
+        (
+            "one sample",
+            serde_json::json!({"prompt": "Hello world"}),
+            "completed Decode Ok 200 in 2 out 1",
+        ),
         (
             "three samples",
             serde_json::json!({"prompt": "Hello world", "n": 3}),
+            "completed Decode Ok 200 in 2 out 3",
         ),
         (
             "two prompts",
             serde_json::json!({"prompt": ["Hello world", "Hello again"]}),
+            "completed Decode Ok 200 in 3 out 2",
         ),
     ];
     for shape in SHAPES {
-        for (what, body) in &bodies {
+        for (what, body, decode) in &bodies {
             // A request of several samples fans out where both sides go
             // out at once. The other wire's engine samples them itself.
             if shape == Shape::Sequential && *what == "three samples" {
@@ -392,7 +401,7 @@ async fn the_engine_hears_both_ends_of_a_pair() {
                 assert_eq!(response.status(), http::StatusCode::OK, "{row}");
                 read(response).await;
 
-                assert_eq!(ends_at(&heard, 2).await, BOTH_GOOD, "{row}");
+                assert_eq!(ends_at(&heard, 2).await, [*decode, BOTH_GOOD[1]], "{row}");
             }
         }
     }
@@ -835,7 +844,7 @@ async fn a_pairs_retry_is_a_pair_of_its_own() {
         ends_at(&heard, 4).await,
         [
             DECODE_DROPPED,
-            "completed Decode Ok 200",
+            "completed Decode Ok 200 in 2 out 1",
             "completed Prefill Ok 200",
             "completed Prefill ServerError 503",
         ]

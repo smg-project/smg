@@ -32,7 +32,7 @@ use axum::{
     body::Body,
     http::{
         header::{CONTENT_LENGTH, CONTENT_TYPE},
-        HeaderMap, HeaderValue, Method, Request, StatusCode,
+        HeaderMap, HeaderValue, Method, Request, StatusCode, Version,
     },
 };
 use bytes::Bytes;
@@ -52,7 +52,7 @@ use smg_grand_central::{
         proto::GatewayAckRow,
         worker_follower::WorkerFollowerSettings,
     },
-    store::{token, HealthPolicy, MemoryStore, Registrant, WorkerFacts},
+    store::{token, HealthPolicy, HttpVersion, MemoryStore, Registrant, WorkerFacts},
     worker_host::{self, Objects},
 };
 use smg_worker::{
@@ -2696,6 +2696,104 @@ fn the_followers_client_settings_hold_no_client_certificate() {
     assert!(followed.upstream_http2);
     assert_eq!(followed.request_timeout_secs, 21);
     assert_eq!(followed.pool_idle_timeout_secs, 22);
+}
+
+/// A loopback worker that answers every `/generate` over HTTP/1.1, and
+/// over HTTP/2 by prior knowledge. Beside its address: the HTTP version of
+/// each request it was sent, in the order they came.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn version_worker() -> (String, mpsc::Receiver<Version>) {
+    let (seen, versions) = mpsc::channel();
+    let answer = move |request: Request<Body>| {
+        let _ = seen.send(request.version());
+        async { ([(CONTENT_TYPE, "application/json")], r#"{"text":"ok"}"#) }
+    };
+    let answers = axum::Router::new().route("/generate", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move {
+        axum::serve(listener, answers)
+            .await
+            .expect("the stub serves");
+    });
+    (format!("http://{address}"), versions)
+}
+
+/// A gateway under `--upstream-http2` speaks HTTP/2 to a followed worker on
+/// a clear-text URL whose row states that the worker answered it. A gateway
+/// without the switch speaks HTTP/1.1 to the same worker. The controller is
+/// told the worker and the version, as its own registration states one,
+/// and two gateways follow it, the second under the switch. Each sends the
+/// worker one request. The first gateway's own object says HTTP/1.1, and
+/// the worker reads its request so. The second's says HTTP/2, and the
+/// worker reads that request over HTTP/2.
+#[tokio::test]
+async fn a_followed_worker_whose_row_states_http2_is_dialed_so_under_the_switch_alone() {
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    controller
+        .identity_as_told("gateway")
+        .expect("a listener of the configuration");
+    let address = controller
+        .addresses()
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateways = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (url, versions) = version_worker().await;
+        let stated = WorkerFacts {
+            key: url.clone(),
+            engine: url.clone(),
+            incarnation: 1,
+            role: Role::Single,
+            models: vec![MODEL.to_owned()],
+            dp_size: 1,
+            health: HealthPolicy {
+                probes: false,
+                ..HealthPolicy::default()
+            },
+            http_version: HttpVersion::Http2,
+            ..WorkerFacts::default()
+        };
+        let id = holder
+            .upsert(&store, stated, Registrant::Control)
+            .expect("the controller's store takes the row")
+            .id();
+        let revision = holder.read_row(id).expect("the row stands").revision;
+        holder.connect_row(&store, id, revision);
+
+        for (switch, read) in [(false, Version::HTTP_11), (true, Version::HTTP_2)] {
+            // Each gateway under a port of its own, and so under its own name.
+            let settings = RouterConfig {
+                upstream_http2: switch,
+                port: RouterConfig::default().port + u16::from(switch),
+                ..RouterConfig::default()
+            };
+            let app = gateway_of(settings, address, &url).await;
+            let object = &app.worker_registry.get_all()[0];
+            assert_eq!(object.http2(), switch, "the gateway's own object");
+            let router = Router::new(&app).await.expect("the HTTP router");
+            assert_eq!(generate(&router).await, StatusCode::OK);
+            assert_eq!(versions.try_recv(), Ok(read), "what the worker read");
+        }
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
 }
 
 /// A followed HTTP worker is dialed with the gateway's own request timeout,

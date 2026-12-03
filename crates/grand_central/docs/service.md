@@ -252,6 +252,9 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - A registration waits for a worker that is still starting as a gateway's does, under the gateway's three flags: `--worker-startup-timeout-secs`, `--worker-startup-delay` and `--worker-startup-check-interval`. With none of them it takes a gateway's defaults: no delay, 30 seconds between two probes, and a timeout of 1800 seconds.
 - A timeout or a check interval of 0 is refused at the start, under its flag. A delay of 0 probes a found worker at once.
 - A delay or a check interval over one year, 31,536,000 seconds, is refused at the start too, under its flag. A gateway takes such a value under the same flag: the controller differs from it there. The timeout keeps its range.
+- A registration finds the HTTP version of a worker whose address states `http://`. It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered. No flag turns that probe off.
+- An address with no scheme is probed over HTTP/1.1 alone, beside gRPC: a gRPC server answers the HTTP/2 probe with a status of success. Such a worker's row states HTTP/1.1 where it speaks HTTP.
+- A registration's own reads of a worker follow the version its probe found. The object that stands for the worker's row is dialed over HTTP/1.1.
 - A found worker's row states the worker crate's default health checks.
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them. The spec is asked for the worker's first model, in the phase of the worker's role.
 - Behind a spec applied later, the leader's discovery states that word again for the rows it made. A row whose word moved is written once in place, with its id. Each replica then starts the worker's stream again: with its cache events, or with its load records alone.
@@ -292,7 +295,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Its `/loads` and `/get_loads` answer 409 `LOADS_CONTROLLER_OWNED`: this gateway polls no worker's load. A parent gateway that registered it as a worker counts each load poll of it as failed.
 - Its admin routes refuse a worker write with 409 `WORKER_CONTROLLER_OWNED`: add, change and remove workers at the service.
 - Its `/readiness` answers 503 until the service's first worker list has arrived.
-- Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so. The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states.
+- Its `/policy/explain/{id}` reads the decisions of the gateway's own engine alone. A request the service placed has no record there, and the 404 says so.
+- The service's `Explain` call reads a decision the service kept, by the request's ID and the gateway's ID: the name the gateway states. The gateway's 404 ends with that name.
 - Its regular HTTP router asks the service for a single request's worker: a typed request, one it streams through and a multipart transcription. Its gRPC routes ask for a first attempt. Each waits 5 ms for the answer. The request's dispatch and its end are reported on the session.
 - The ask states the caller's tenant under a spec that matches by a tenant, and the band under one that matches by a band. The tenant crosses as the fingerprint of the gateway's key, never as its text ([the tenant and the priority band](policy-spec.md#the-tenant-and-the-priority-band)).
 - Its HTTP pair router asks the service for both workers of a pair at once, with the same wait. It asks ahead of the route's prefill admission, and the answer is read as the pair arrives there. Each side's dispatch and end are reported on the session.
@@ -303,7 +307,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - Under `plans.pd-pair.decode: after-prefill` the pair states its later decode, and the service issues the prefill's lease alone. Behind the prefill's answer the HTTP pair router asks the service for that decode again, with the same wait, and sends the decode the answer names.
 - That router asks once. Where the call takes no decode, it sends the decode the first answer named. A call that reaches the service ahead of the prefill's dispatch report is refused so, and the service books that decode at its send.
 - The gRPC pair route asks for that decode again too, behind the prefill's answer and with the same wait. Its call states no runtime and no transport. The route holds each decode the answer names to the request it built, and sends the first decode where none holds.
-- A pair is asked under the request's own id, the body's `rid`, and so is a decode asked again. The gateway's own engine is stated the same id where it decides the pair. So a spec that reads `rid: true` keys a pair as it keys a single request.
+- A pair is asked under the request's own id, the body's `rid`, and so is a decode asked again. The gateway's own engine is stated the same id where it decides either. So a spec that reads `rid: true` keys a pair as it keys a single request.
 - A pair's ask states the caller as a single request's does, in the same two fields. The service takes no pair plan in a spec that matches on the request, so no binding there reads them for a pair.
 - Its gRPC encode stage asks the service for an encode request that carries an item: its pair and each item's encoder in one ask, with the same wait. It asks ahead of the stage's prefill admission, as the pair router does.
 - An encode request's ask states no caller. Every host refuses an `epd` binding that matches by a tenant or a priority, so no binding would read one.
@@ -338,7 +342,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A worker of the list takes the gateway's own breaker settings, as a worker it registers does: `--cb-failure-threshold`, `--cb-success-threshold`, `--cb-timeout-duration-secs`, `--cb-window-duration-secs` and `--disable-circuit-breaker`. With none stated, 10 failures in a row open its breaker for 60 seconds.
 - The service keeps a breaker of its own for each worker, by [its own numbers](#what-each-call-does). No option of a gateway reaches that one, so two breakers judge one worker.
 - The gateway presents no client certificate to a worker of the list and calls it with no key. `--client-cert-path` and `--client-key-path` reach no such worker, and `--api-key` is no such worker's key.
-- A worker of the list on a clear-text URL is dialed over HTTP/1.1, also under `--upstream-http2`. The list states no HTTP version, and the gateway probes none.
+- Under `--upstream-http2`, a worker of the list on a clear-text URL is dialed over HTTP/2 where its row states that it answered HTTP/2. The gateway probes none. A row that states no HTTP/2 is dialed over HTTP/1.1: a control call's row, and one found by an address with no scheme.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.
 - Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place". Each gateway's retry warning then says that another gateway states its name, with the name as `gateway_id`.
 
@@ -392,8 +396,8 @@ A gateway you host can call the standalone service. Use the generated client or 
 - The controller pushes its policy spec behind every `Welcome` where it holds one, and again at each generation that enters. A session welcomed ahead of the spec's bytes is pushed them when they arrive. It waits for no `SpecAck`.
 - A `SpecAck` ends nothing. The session keeps the last one, and `GetPolicySpec` lists it for each gateway whose session stands.
 - A `Hello` on protocol 3 that counts a lease or a pin is followed by its `HelloPage` frames, ahead of the `Welcome`. The controller restores the single leases they list, and `Welcome.leases_restored` counts them.
-- No pin is restored, and no pair's lease. [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
-- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3.
+- It restores the session pins they list behind the leases, and `Welcome.pins_restored` counts them. Nothing of a pair is restored. [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the rules.
+- A gateway that follows a controller through this crate lists its single leases on those pages, to a replica whose `Leader` answer offers protocol 3. It lists no pin yet.
 
 **`Decide`.**
 
@@ -403,6 +407,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A frame's model is read as the worker registry reads a request's. The wildcard `unknown` names every model's workers: a host states it for a request that names no model. A frame whose name nobody serves is shed `NoEndpoints`.
 - For a request that names no model, typed or streamed through unread, an SMG gateway's regular HTTP router states the one model its workers name. Where they name none, or more than one, it states the wildcard.
 - A `single` binding's canary decides its requests there too, by the key, the seed, the tenant and the headers the frame carries: see [a canary profile](policy-spec.md#a-canary-profile).
+- A `pd-pair` or an `epd` binding's canary decides a pair there too, at the pair's first frame: under `epd`, the encode request's. The lease keeps whether the canary took the pair, and the decode call that names the lease follows it, whatever that call's frame states.
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
 - A `Dispatched` on `Session` that names the encode side of a pair's lease says that the request's encode is out. While the pair's prefill waits, the controller keeps the lease past its dispatch deadline. The hold ends at the prefill's `Dispatched`, at a `Released`, or with the gateway.
@@ -510,8 +515,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A key tells one row for each pin a decision at the call finds: its preferred worker first, its failover behind it. A key the controller does not hold tells none, and neither does one past its end.
 - The session rows come in the order the keys are asked, a key asked twice told once, and `limit` keeps the first. Models name no session: the slice tells each key whatever models are asked.
 - A session row's `idle_ms` counts from the last decision that read its key. Its `dp_rank` is the rank its worker's row states, and 0 where that worker left. Its `model` reads empty.
+- Of a pin restored from a gateway's page and not read since, `idle_ms` counts from that gateway's last request of the key. A request older than the replica's clock counts from the clock's start: a lower bound.
 - Reading a key holds one shard of the session table for one lookup. The read renews no key's idle time and makes no key.
-- The pins are the ones this replica's own decisions made: no entry of the log carries a pin.
+- The pins are the ones this replica's own decisions made, and the ones it restored from a gateway's pages: no entry of the log carries a pin.
 - The cache index's summary is five counts and no row. It sums the indexes the workers' cache events write, one a model, and with models named it sums theirs alone.
 - It counts the blocks the rows hold, a block two rows hold counted twice. Its `workers` are the rows that publish cache events: a rank of a data-parallel engine is a row. An index holds 1,024 rows, and a row stated past that is in no count.
 - A row heard from is live, or it is resyncing: a replay was asked whose batches have not arrived, or a gap left its set partial. A row not heard from yet is in neither count. A row that a resync started over reads live until its next batch.
@@ -788,6 +794,7 @@ For example, the watch may start again while a request is running. Its lease sta
 `LinkKeeper::start` does the following and the dialing above in one task, for a host that asks a controller for its decisions.
 
 - It takes the settings of the dial, the store, the host's `Objects` and a function it calls after each event the store takes.
+- `PemFile::check_as_root()` reads a root file once, for a host to call at its start, ahead of the first dial. It refuses a file nobody can read, one with a block that does not decode, and one that holds no certificate: under such a root every dial fails.
 - `link()` is the host's one link, there from the start. With no session standing, an ask on it answers `DecisionUnavailable::Ended` and a report waits for the next session.
 - The keeper opens the watch on the link's channel, so one session stands for the gateway id.
 - After a session's end, or a dial that fails, it waits and dials the link again in place. The wait is 250 ms at first and doubles each time, up to five seconds.

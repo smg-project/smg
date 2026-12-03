@@ -90,7 +90,8 @@ metrics-exporter-prometheus = { version = "0.18.3", default-features = false, op
 # the build script writes from the contract files names both.
 prost = { workspace = true, optional = true }
 # The process TLS crypto provider, installed once before the first listener;
-# the gateway, the servicer and the mock worker install the same one.
+# the gateway, the servicer and the mock worker install the same one. And
+# the root store that the check of a dial's root file fills (`follower`).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 tokio = { workspace = true, features = ["sync"], optional = true }
 tonic = { workspace = true, features = ["tls-ring"], optional = true }
@@ -187,12 +188,14 @@ controller = [
 # a pushed policy spec is applied in process (`operator`), and the host's
 # own engine decides (`in-process`). The blocking client drives its
 # connection on a runtime of its own, one worker thread
-# (`tokio/rt-multi-thread`).
+# (`tokio/rt-multi-thread`). The check of a dial's root file reads its
+# certificates into the TLS library's own store (`dep:rustls`).
 follower = [
     "in-process",
     "operator",
     "protocol",
     "worker-host",
+    "dep:rustls",
     "dep:tokio-stream",
     "tokio/fs",
     "tokio/rt-multi-thread",

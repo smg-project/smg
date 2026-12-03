@@ -586,11 +586,11 @@ impl<'a> SelectionInputs<'a> {
     /// re-select from these.
     ///
     /// The body's `rid` is kept where the sticky key derives from it, and
-    /// where `asked_again` says that the request's decode may be asked of
-    /// the gateway's controller behind its prefill
-    /// ([`WorkerSelectionStage::keeps_the_id_for_a_decode_call`]). That
-    /// call is made for a body that states a `rid` no key derives from,
-    /// and for no other request.
+    /// where `asked_again` says that the request's decode may be asked
+    /// again behind its prefill, of the gateway's own engine or of its
+    /// controller ([`WorkerSelectionStage::keeps_the_id_for_a_decode_call`]).
+    /// That call is made for a body that states a `rid` no key derives
+    /// from, and for no other request.
     fn snapshot(&self, asked_again: impl FnOnce() -> bool) -> RoutingSnapshot {
         RoutingSnapshot {
             context_requirements: self.context_requirements,
@@ -675,15 +675,23 @@ impl WorkerSelectionStage {
         let placement = inputs.placement(inputs.media_refs.then_some(&accepts_refs));
         let sticky_key = ctx.state.sticky_key.as_deref();
         // The request's caller, for Grand Central alone: a first selection
-        // states it off the request's input, where the engine decides. The
-        // call rides with two references. A single request and a pair
-        // state their caller by this one call.
+        // states it off the request's input, where the engine decides.
+        // Under a limit of tokens it states the body's own size too, where
+        // the tenant rate limiter's reserve charges a tenant
+        // (`RateLimitReserveStage`: the route handed it a cell, and the
+        // request a tenant): the count of every prompt's token ids, the
+        // reserve's own number. The call rides with three references. A
+        // single request and a pair state their caller by this one call.
         let (policies, input) = (&self.policy_registry, &ctx.input);
         let caller = move || {
             let (headers, meta) = (&input.headers, &input.tenant_request_meta);
             let stated = placement::Stated::nothing();
             let callers = policies.callers();
-            callers.states(stated, headers.as_ref(), meta.as_ref())
+            if input.rate_limit_cell.is_none() || meta.is_none() {
+                return callers.states(stated, headers.as_ref(), meta.as_ref());
+            }
+            let size = || u32::try_from(prep.total_input_token_count()).unwrap_or(u32::MAX);
+            callers.states_sized(stated, headers.as_ref(), meta.as_ref(), size)
         };
         let (workers, prefill_guard) = match self.mode {
             WorkerSelectionMode::Regular => {
@@ -1173,10 +1181,8 @@ impl WorkerSelectionStage {
     /// picked holds none, and reads nothing.
     ///
     /// The encode stage asks no controller for a decode again: a controller
-    /// is asked once for an encode request, and the stage keeps no id for a
-    /// decode's call ([`Self::keeps_the_id_for_a_decode_call`]). Its
-    /// dispatch makes the gateway's own engine's call
-    /// ([`Self::decode_again`]).
+    /// is asked once for an encode request. Its dispatch makes the
+    /// gateway's own engine's call ([`Self::decode_again`]).
     pub(crate) fn decode_decider(&self) -> placement::Decider {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         if self.mode == WorkerSelectionMode::PrefillDecode {
@@ -1187,22 +1193,20 @@ impl WorkerSelectionStage {
     }
 
     /// Whether the routing snapshot keeps the body's `rid` for a pair's
-    /// decode call ([`Self::ask_decode`]): this is the pair stage, and its
-    /// gateway stands under a controller. The call's frame states the id
-    /// the pair's ask stated, and the body is gone where the call is made.
-    /// The encode stage asks for no decode again ([`Self::decode_decider`]),
-    /// and keeps nothing.
+    /// decode call ([`Self::decode_call`]): this is a pair's stage, the
+    /// pair stage or the encode stage, and its gateway runs an engine. The
+    /// call states the id the pair's placement stated, to the gateway's
+    /// own engine and to its controller alike, and the body is gone where
+    /// the call is made. One request has one id: a spec that keys by it
+    /// keys the decode decided again as its pair.
     ///
     /// The selection asks this for a body that states a `rid` no sticky key
     /// derives from ([`SelectionInputs::snapshot`]). Such a request pays
-    /// the test of the stage's mode, and under the pair stage one read of
-    /// who decides. No other request pays for it.
+    /// the test of the stage's mode, and at a pair's stage one read of the
+    /// registry's engine. Under an engine it pays the id's copy too. No
+    /// other request pays for it, and a classic gateway copies nothing.
     fn keeps_the_id_for_a_decode_call(&self) -> bool {
-        self.mode == WorkerSelectionMode::PrefillDecode
-            && matches!(
-                self.pair_decider(None),
-                Some(placement::Decider::Controller(_))
-            )
+        self.mode != WorkerSelectionMode::Regular && self.policy_registry.engine().is_some()
     }
 
     /// The first half of a pair's decode asked of the gateway's controller
@@ -2391,7 +2395,8 @@ impl WorkerSelectionStage {
         ) {
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
-            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            | PlacementFailure::DecisionFailed(refusal)
+            | PlacementFailure::Refused(refusal) => refusal,
             // The client's words stay, and the line names the engine's word.
             PlacementFailure::ShedUnder(name) => {
                 Self::workers_unavailable_because(model_id, placement::shed_under(name, None))
@@ -2447,7 +2452,8 @@ impl WorkerSelectionStage {
             match verdict {
                 PlacementFailure::AllOverloaded(refusal)
                 | PlacementFailure::NoPlanBound(refusal)
-                | PlacementFailure::DecisionFailed(refusal) => return refusal,
+                | PlacementFailure::DecisionFailed(refusal)
+                | PlacementFailure::Refused(refusal) => return refusal,
                 PlacementFailure::Unavailable
                 | PlacementFailure::ShedUnder(_)
                 | PlacementFailure::PolicyDeclined(_)
@@ -2544,7 +2550,8 @@ impl WorkerSelectionStage {
             ) {
                 PlacementFailure::AllOverloaded(refusal)
                 | PlacementFailure::NoPlanBound(refusal)
-                | PlacementFailure::DecisionFailed(refusal) => return refusal,
+                | PlacementFailure::DecisionFailed(refusal)
+                | PlacementFailure::Refused(refusal) => return refusal,
                 PlacementFailure::Unavailable
                 | PlacementFailure::ShedUnder(_)
                 | PlacementFailure::PolicyDeclined(_)
@@ -2763,7 +2770,8 @@ impl WorkerSelectionStage {
             // Each was built where it was judged.
             PlacementFailure::AllOverloaded(refusal)
             | PlacementFailure::NoPlanBound(refusal)
-            | PlacementFailure::DecisionFailed(refusal) => refusal,
+            | PlacementFailure::DecisionFailed(refusal)
+            | PlacementFailure::Refused(refusal) => refusal,
             PlacementFailure::Unavailable => Self::workers_unavailable(model_id),
             // The client reads the 503's usual message; the line names the
             // engine's word, and the side the answer is for.
@@ -3568,7 +3576,7 @@ impl WorkerSelectionStage {
     /// supplied spec whose encode profile is another policy the count
     /// still names the settings' one.
     ///
-    /// Three misses are the placement's own to answer
+    /// Four misses are the placement's own to answer
     /// ([`placement::pair_and_encoders_by_engine`]), and one test names
     /// them ([`placement_answers`]). Prefills all at the admission limit
     /// answer as a pair's do, and the route waits. A policy spec that binds
@@ -3580,7 +3588,9 @@ impl WorkerSelectionStage {
     /// number it refuses, or one that reaches nobody, is a miss the classic
     /// lines answer. A decision the engine refused is the gateway's own
     /// fault: the request is refused with the 500 a pair's route answers
-    /// ([`placement::decision_failed`]). Any other miss goes to the
+    /// ([`placement::decision_failed`]). A limit's refusal of the policy
+    /// spec is the spec's word: the request is refused with the 429 of
+    /// that limit ([`placement::rate_limited`]). Any other miss goes to the
     /// classic lines themselves ([`Self::encode_selection_over`]). They
     /// name the gap as they name it for a classic request. Where they name
     /// none, they make this arm's ask once more with their own filter of
@@ -3675,7 +3685,7 @@ impl WorkerSelectionStage {
         };
         match ask(&ruled) {
             Ok(placed) => Ok(placed),
-            // The placement's own three answers are the request's, and so is
+            // The placement's own four answers are the request's, and so is
             // its controller's refusal.
             Err(failure) if refused || placement_answers(&failure) => {
                 Err(EpdSelectionFailure::Placement(failure))
@@ -4020,7 +4030,7 @@ impl WorkerSelectionStage {
                 Ok(placed) => return Ok(placed),
                 // The placement's own answers are this ask's as they are
                 // the first's, but for the wait at the prefills' limit. No
-                // pool explains the other two, and the pair alone, asked
+                // pool explains the other three, and the pair alone, asked
                 // below, is no encode request and would not say them again.
                 Err(failure) if placement_answers(&failure) && !failure.is_at_capacity() => {
                     return Err(EpdSelectionFailure::Placement(failure));
@@ -4402,10 +4412,10 @@ fn one_key(item_hashes: &[Vec<u8>]) -> Vec<u8> {
 /// Whether a miss of Grand Central's ask of an encode request with items is
 /// the placement's own to answer
 /// ([`placement::pair_and_encoders_by_engine`]): the wait at the prefills'
-/// limit, and the spec's verdict and a decision the engine refused, which
-/// no pool explains. The arm's first ask hands on each of the three
+/// limit, and the spec's two verdicts and a decision the engine refused,
+/// which no pool explains. The arm's first ask hands on each of the four
 /// ([`WorkerSelectionStage::encode_by_engine`]). The ask made again behind
-/// a miss hands on the two that no pool explains
+/// a miss hands on the three that no pool explains
 /// ([`WorkerSelectionStage::encode_selection_over`]).
 fn placement_answers(failure: &PairFailure) -> bool {
     matches!(
@@ -4413,6 +4423,7 @@ fn placement_answers(failure: &PairFailure) -> bool {
         PlacementFailure::PrefillAtCapacity
             | PlacementFailure::NoPlanBound(_)
             | PlacementFailure::DecisionFailed(_)
+            | PlacementFailure::Refused(_)
     )
 }
 
@@ -7682,6 +7693,61 @@ mod tests {
         let guards = LoadGuards::new(&plain, None);
         assert_eq!((worker.load(), worker.routing_key_load()), (1, 0));
         drop(guards);
+    }
+
+    /// A pair's stage of a gateway that runs an engine keeps the body's
+    /// `rid` where no sticky key derives from it: the pair stage and the
+    /// encode stage alike. The decode's call behind the prefill then states
+    /// that id, as the pair's placement stated it: one request has one id.
+    /// A classic gateway keeps none at either stage, and its decode's call
+    /// states none.
+    #[tokio::test]
+    async fn a_pairs_stage_keeps_the_bodys_id_for_the_engines_own_decode_call() {
+        const ID: &str = "conversation-1_t2";
+        /// One turn of a pair's stage in `mode` for a body that states
+        /// [`ID`]: what the snapshot keeps of the id, and what the decode's
+        /// call states of it.
+        async fn turn(mode: WorkerSelectionMode, engine: bool) -> [Option<String>; 2] {
+            let registry = Arc::new(WorkerRegistry::new());
+            for (url, side) in [
+                ("grpc://127.0.0.1:8000", WorkerType::Prefill),
+                ("grpc://127.0.0.1:8100", WorkerType::Decode),
+            ] {
+                registry.register(worker(url, side)).unwrap();
+            }
+            let policies = Arc::new(epd_policies(None, engine, false));
+            let no_key = policies.derive_rid_key(Some(ID)).is_none();
+            assert!(no_key, "the sticky override is off");
+            let stage = WorkerSelectionStage::new(Arc::clone(&registry), policies, mode, None);
+            let body = serde_json::json!({"model": "test-model", "text": "Hello", "rid": ID});
+            let mut ctx = prepared_ctx_of(registry, None, body);
+            stage.execute(&mut ctx).await.expect("a pair for the model");
+            let workers = ctx.state.workers.take().expect("the selection");
+            let routing = ctx.state.routing_snapshot.take().expect("the snapshot");
+            let ledger = AttemptLedger::default();
+            let request = RequestAgain {
+                model_id: "test-model",
+                routing: &routing,
+                headers: None,
+                tokens: &[1, 2, 3],
+                wire: grpc_wire(RuntimeType::Sglang),
+                tried: &[],
+                ledger: &ledger,
+                claimed: false,
+            };
+            let decode = workers.decode().expect("a pair's decode");
+            let (stated, _) =
+                stage.decode_call(&request, decode, |call| call.inputs.rid.map(str::to_owned));
+            [routing.rid.clone(), stated]
+        }
+
+        let pair = WorkerSelectionMode::PrefillDecode;
+        let encode = WorkerSelectionMode::EncodePrefillDecode;
+        for mode in [pair, encode] {
+            let id = Some(ID.to_owned());
+            assert_eq!(turn(mode, true).await, [id.clone(), id], "{mode:?}");
+            assert_eq!(turn(mode, false).await, [None, None], "{mode:?}, classic");
+        }
     }
 
     /// The gRPC transport must shed an all-overloaded model with the same
@@ -12043,6 +12109,152 @@ mod tests {
                 assert_eq!(encoders, usize::from(pictured), "{shape}");
             }
         }
+    }
+
+    /// The encode mode places an encode request under its binding's canary.
+    /// The gateway's own check takes a spec whose `epd` binding names a
+    /// canary by a header: the mode states a request's headers. Through
+    /// the stage's entry point, a request that carries `x-canary: on` is
+    /// traced under the labels of the canary's two profiles: `next` for
+    /// its prefill, then `after` for a decode booked with it. Every other
+    /// request is traced under the binding's own, `live` and `later`. That
+    /// holds for a request that carries an image and for one that carries
+    /// none: each is traced by both rows, the prefill's and then the
+    /// decode's. The mode states no caller, so the check refuses the
+    /// canary by `tenants`, by its path.
+    #[tokio::test]
+    async fn an_encode_request_is_placed_by_its_bindings_canary_by_a_header() {
+        use smg_grand_central::document::PolicySpec;
+
+        use crate::{
+            config::{
+                types::{RoutingKeyOverrideConfig, RoutingMode},
+                RouterConfig,
+            },
+            observability::cache_trace,
+            routers::common::placement::tests::engine_on,
+        };
+
+        let turns = r#"{"filter":["healthy"],"pick":"round-robin"}"#;
+        let document = |by: &str| -> PolicySpec {
+            let canary = format!(r#"{{"profiles":{{"prefill":"next","decode":"after"}},{by}}}"#);
+            let text = format!(
+                r#"{{"apiVersion":"smg.policy/v1","view":{{"headers":["x-canary"]}},
+                    "profiles":{{"after":{turns},"items":{turns},"later":{turns},
+                                 "live":{turns},"next":{turns}}},
+                    "bindings":[{{"plan":"epd","canary":{canary},
+                      "profiles":{{"encode":"items","prefill":"live","decode":"later"}}}}]}}"#
+            );
+            serde_json::from_str(&text).expect("the spec parses")
+        };
+        let config = RouterConfig {
+            mode: RoutingMode::EncodePrefillDecode {
+                encode_urls: vec![],
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                encode_policy: None,
+                prefill_policy: None,
+                decode_policy: None,
+            },
+            policy: PolicyConfig::RoundRobin,
+            connection_mode: ConnectionMode::Grpc,
+            ..RouterConfig::default()
+        };
+        let stages = config.stage_table(None);
+        let by_tenants = document(r#""tenants":["auth:acme"]"#);
+        let refused = config.hosted_policy(&by_tenants, &stages);
+        let said = refused.err().map(|refused| refused.to_string());
+        let said = said.unwrap_or_default();
+        let begins = "bindings[0].canary.tenants: a canary by tenants on a binding of the epd plan";
+        assert!(said.starts_with(begins), "{said}");
+        let by_header = document(r#""header":{"name":"x-canary","values":["on"]}"#);
+        let spec = config.hosted_policy(&by_header, &stages);
+        let spec = spec.expect("the gateway's check takes a canary under the epd plan");
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        engine_on(&policies, spec);
+        let registry = ec_registry(
+            "test-model",
+            &[
+                (9070, WorkerType::Encode, "ECCPUConnector"),
+                (9071, WorkerType::Prefill, "ECCPUConnector"),
+                (9072, WorkerType::Decode, "ECCPUConnector"),
+            ],
+        );
+        let stage = WorkerSelectionStage::new(
+            Arc::clone(&registry),
+            Arc::new(policies),
+            WorkerSelectionMode::EncodePrefillDecode,
+            None,
+        );
+        for (carried, labels) in [
+            (Some("on"), ["next", "after"]),
+            (Some("off"), ["live", "later"]),
+            (None, ["live", "later"]),
+        ] {
+            for pictured in [true, false] {
+                let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+                if let Some(carried) = carried {
+                    let mut headers = HeaderMap::new();
+                    headers.insert("x-canary", carried.parse().expect("a header value"));
+                    ctx.input.headers = Some(headers);
+                }
+                if pictured {
+                    ctx.state.multimodal_intermediate = Some(image_intermediate(None));
+                }
+                let rows = cache_trace::scope(true, async {
+                    let placed = stage.execute(&mut ctx).await;
+                    assert!(placed.is_ok(), "the engine places the request");
+                    cache_trace::captured_selections()
+                })
+                .await;
+                let shape = format!("{carried:?}, an image {pictured}");
+                let traced = rows.iter().filter_map(|row| row["policy"].as_str());
+                let traced: Vec<&str> = traced.collect();
+                assert_eq!(traced, labels, "{shape}");
+            }
+        }
+    }
+
+    /// Under a limit of tokens a gRPC request states its body's own size to
+    /// Grand Central, at its first selection, where the tenant rate
+    /// limiter's reserve charges a tenant: the count of its token ids, the
+    /// reserve's own number. A request whose route handed the limiter no
+    /// cell states none, and under a spec with no such limit none does. A
+    /// pair's decode answer keeps what its request stated, so the case
+    /// reads the size there. No spec that validates states such a limit in
+    /// an admission that is on yet, so the word is set by hand.
+    #[tokio::test]
+    async fn a_grpc_request_states_its_bodys_size_under_a_limit_of_tokens_alone() {
+        use crate::routers::common::{
+            place_request::callers::limiting_tokens_on, placement::tests::hearing_pairs_on,
+            rate_limit_cell::RateLimitCell,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        register_pd_workers(&registry, "test-model", 1);
+        let stage = round_robin_pd_stage(Arc::clone(&registry));
+        let _heard = hearing_pairs_on(&stage.policy_registry, false);
+        let mut sizes = Vec::new();
+        // No limit, then a limit: for a request that the limiter charges,
+        // and for one whose route handed the limiter no cell.
+        for (limited, charged) in [(false, true), (true, true), (true, false)] {
+            if limited {
+                limiting_tokens_on(&stage.policy_registry);
+            }
+            let mut ctx = prepared_ctx(Arc::clone(&registry), None);
+            ctx.input.rate_limit_cell = charged.then(|| Arc::new(RateLimitCell::new()));
+            stage
+                .execute(&mut ctx)
+                .await
+                .expect("the engine places the pair");
+            let decode = ctx.state.workers.as_ref().and_then(WorkerSelection::decode);
+            sizes.push(decode.expect("a pair").stated().body_tokens);
+        }
+        // The prepared request holds three token ids.
+        assert_eq!(sizes, [0, 3, 0]);
     }
 
     /// A retry of the encode mode states the request's budget again. The
@@ -18835,6 +19047,31 @@ mod tests {
             error::extract_error_code_from_response(&nobody),
             placement::MODEL_NOT_FOUND_CODE
         );
+    }
+
+    /// A limit's refusal of the policy spec is the placement's own answer,
+    /// at the arm's first ask and at the ask made again: no pool explains
+    /// it, and it is no wait. The stage hands on the answer it carries: the
+    /// 429, its code and its hint.
+    #[tokio::test]
+    async fn a_limits_refusal_is_the_placements_own_answer_and_is_handed_on() {
+        let secs = std::num::NonZeroU16::new(5);
+        let refused = || PairFailure {
+            role: WorkerRole::Single,
+            verdict: PlacementFailure::Refused(placement::rate_limited(secs)),
+        };
+        assert!(placement_answers(&refused()));
+        assert!(!refused().is_at_capacity());
+
+        let stage = regular_stage(Arc::new(WorkerRegistry::new()));
+        let answer = stage.pair_failure("test-model", refused());
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            error::extract_error_code_from_response(&answer),
+            placement::POLICY_RATE_LIMIT_CODE
+        );
+        let hint = answer.headers().get(RETRY_AFTER);
+        assert_eq!(hint.and_then(|hint| hint.to_str().ok()), Some("5"));
     }
 
     /// A pair placement the policy declined, or one every prefill is at its

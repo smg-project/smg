@@ -78,30 +78,35 @@ use crate::{
 /// them answers: they name one decode profile
 /// ([`Engine::decode_profile_of`](crate::engine::framework::Engine::decode_profile_of)).
 /// The empty label where no binding matches.
-pub(super) fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str {
+fn decode_label(engine: Loaded<'_, '_>, model: &str) -> &'static str {
     let position = engine.document.spec.engine().decode_profile_of(model);
     position.map_or("", |position| engine.label_at(position))
 }
 
 /// [`decode_label`] of a pair that says whether the binding's canary decided
 /// it (`canary`: [`under_canary`]): for a pair it decided, the canary's
-/// profile of the decode side.
-fn decode_label_under(engine: Loaded<'_, '_>, model: &str, canary: bool) -> &'static str {
+/// profile of the decode side. An encode request's pair is labelled by it
+/// too.
+pub(super) fn decode_label_under(
+    engine: Loaded<'_, '_>,
+    model: &str,
+    canary: bool,
+) -> &'static str {
     let spec = engine.document.spec.engine();
     let canary = canary.then(|| spec.canary_decode(model)).flatten();
     canary.map_or_else(|| decode_label(engine, model), |at| engine.label_at(at))
 }
 
-/// Whether the binding's canary decided the pairs of the decision in
-/// `whole`: one decision makes a pick's pairs, and each says so by its own
-/// word
+/// Whether the binding's canary decided the pairs of the decision `first`:
+/// one decision makes a pick's pairs, and each says so by its own word
 /// ([`DecodePlacing::under_canary`](crate::engine::DecodePlacing::under_canary)).
 /// Asked under a spec a pair binding of which names a canary, out of line,
 /// of the decision where its call left it: a read of it once it is moved,
-/// ahead of its issue, costs every pair a copy of it.
+/// ahead of its issue, costs every pair a copy of it. An encode request's
+/// decision is asked the same of its pair.
 #[inline(never)]
-fn under_canary(whole: Option<&(DecideOutcome, bool)>) -> bool {
-    let pair = whole.and_then(|(first, _)| first.decision.pick()?.targets.first()?.pair);
+pub(super) fn under_canary(first: Option<&DecideOutcome>) -> bool {
+    let pair = first.and_then(|first| first.decision.pick()?.targets.first()?.pair);
     pair.is_some_and(|pair| pair.decode_placing.under_canary())
 }
 
@@ -158,6 +163,20 @@ fn side_trees(engine: Loaded<'_, '_>, lists: &PairLists<'_>) -> bool {
 ///
 /// # Errors
 ///
+/// The shed of a request none of whose budget is left when this ask is
+/// due ([`Call::left`]): under `budget`, on no side, with no decision
+/// made. It answers the call: it goes to no rule
+/// ([`goes_to_the_rule`]). It answers so behind a first decision's shed
+/// as saturated too, once the rule was asked: that shed does not stand
+/// in its place, as none stands for a single request's call. Nor does a
+/// first decision's wait for a prefill's room
+/// ([`Unplaced::PrefillsFull`]), once the rule was asked: the call does
+/// not wait. Behind a
+/// rule that takes prefills and no decode, where one decision more is
+/// held to those prefills alone ([`again`]), that decision is then not
+/// made and the call answers the rule's own shed, as where that decision
+/// sheds nothing.
+///
 /// The decision's shed, its queue or its refusal. Where the prefill
 /// side's filters leave its run nobody and a prefill with an open
 /// partner stands but for the caller's admission limit, the decision is
@@ -193,9 +212,15 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     lent: &WorkerLists<'_>,
     call: &mut Call,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
+    // One budget a call: this ask is given what the call has left of it,
+    // by the count a single request's ask reads ([`Call::left`]). The
+    // call's first ask is given all of it and keeps its instant, or what
+    // a hold ahead of it left ([`Ahead::of`]), and a request that states
+    // none reads no clock.
     let mut made = Made {
         lists: lent,
         named_decode: call.named_decode,
+        budget_micros: call.left(request)?,
         side_trees: side_trees(engine, lists),
         ..Made::asked(engine, request, call)
     };
@@ -216,7 +241,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     // One test under a spec no pair binding of which names a canary. Under
     // any other the decision is asked where the call left it.
     let named = engine.document.spec.engine().seat_flags() & PAIR_CANARIES != 0;
-    let canary = named && under_canary(whole.as_ref());
+    let canary = named && under_canary(whole.as_ref().map(|(first, _)| first));
     // A pair's decision is whole: no one pick decides a place of two lists.
     let (None, Some((decided, later))) = (alone, whole) else {
         return Err(Unplaced::Refused(DecisionRefused::Faulted));
@@ -346,7 +371,9 @@ pub(super) fn place<'a>(
 /// which would answer the same ([`again`]). Behind an ask none of whose
 /// targets holds, that routine goes on as before.
 ///
-/// The hold is none of the call's asks ([`Call::again`]). The rule is
+/// The hold is none of the call's asks ([`Call::again`]), and its time is
+/// the request's: the count of the budget starts ahead of it
+/// ([`Ahead::of`]). The rule is
 /// asked of a target's two workers all the same, and its answer there
 /// decides. Out of line: a pair with no rule runs none of it.
 #[inline(never)]
@@ -356,7 +383,7 @@ fn held_first<'a>(
     lists: &PairLists<'_>,
     call: &mut Call,
 ) -> Result<Placement<'a>, Unplaced> {
-    let ahead = Ahead::of(engine, request, lists);
+    let ahead = Ahead::of(engine, request, lists, call);
     if ahead.takes_of_both {
         call.named = super::Named::ByRule;
     }
@@ -596,15 +623,23 @@ pub(super) struct Ahead {
 impl Ahead {
     /// Asks `request`'s rule of `lists` ahead of its call's first ask,
     /// where a picker that may decide a side of its pair takes turns.
+    ///
+    /// The time the rule takes here is the request's, as a single
+    /// request's hold spends it: the count of `call`'s budget starts ahead
+    /// of the rule's first call ([`Call::begin`]), and the call's first
+    /// ask is given what the rule left ([`Call::left`]). Where nothing is
+    /// asked here, no clock is read.
     pub(super) fn of(
         engine: Loaded<'_, '_>,
         request: &PlaceRequest<'_>,
         lists: &PairLists<'_>,
+        call: &mut Call,
     ) -> Self {
         let spec = engine.document.spec.engine();
         if !spec.pair_turns_for(request.model) || nothing_pairs(lists) {
             return Self::default();
         }
+        call.begin(request);
         let prefills = taken_ahead(request, lists.prefill, lists.prefill_places);
         // Of the prefills it takes, none pairs with a decode: so it is
         // where it takes no prefill.
@@ -745,7 +780,9 @@ pub(super) fn asks<'a, const RULE: bool, const TURNLESS: bool>(
 /// the rule is asked before the call waits. Where it takes no worker of a
 /// list the request is shed. Else the next decision, made among the
 /// rule's workers, answers the call: the wait again where the rule's
-/// prefills stand at their limit. A hard demand does not keep the wait:
+/// prefills stand at their limit. A call none of whose budget is left
+/// behind the rule's calls makes no such decision: the budget's shed
+/// answers it ([`ask`]). A hard demand does not keep the wait:
 /// the reason above is the shed with no endpoint's alone. An encode
 /// request's wait goes there as its pair's does, with an item and with
 /// none. That selection counts a prefill only while its filter takes it,

@@ -748,6 +748,56 @@ fn aware() -> ProfileSpec {
     profiles.next().expect("its profile")
 }
 
+/// Over a catalog that says its host reads holders by the profile, the
+/// later of two profiles that read rows of their own is taken, and the
+/// engine is told the rows each profile reads. The first such profile of
+/// a model's bindings reads the table a list keeps by its model. Each
+/// profile that a binding ahead reads apart from has a later set, and
+/// later profiles that are named alike share one. A request states the
+/// word of the profile that decides it, and zero where that profile
+/// reads no holder.
+#[test]
+fn profiles_that_read_rows_of_their_own_are_told_their_sets() {
+    let sized = |least: u32, profile: &str| {
+        format!(
+            r#"{{"match":{{"model":"m","prompt_tokens":{{"min":{least}}}}},"profile":"{profile}"}}"#
+        )
+    };
+    let bindings = [
+        sized(9, "held"),
+        sized(5, "apart"),
+        sized(3, "twin"),
+        sized(1, "unruled"),
+        r#"{"match":{"model":"m"},"profile":"first"}"#.to_owned(),
+    ];
+    let mut spec = document(&bindings.join(","));
+    let mut apart = aware();
+    apart.filter.truncate(1);
+    let mut unruled = aware();
+    unruled.score.remove(0);
+    for (name, profile) in [
+        ("held", aware()),
+        ("apart", apart.clone()),
+        ("twin", apart),
+        ("unruled", unruled),
+    ] {
+        spec.profiles.insert(name.to_owned(), profile);
+    }
+    let by_profile = StageRegistry::builtin().reading_holders_by_profile();
+    let engine = spec.validate_in(&by_profile, &[]).expect("taken");
+    let rows = |tokens: u32| {
+        engine.names_holders(&RequestFacts {
+            model: "m",
+            prompt_tokens: tokens,
+            ..RequestFacts::default()
+        })
+    };
+    assert_eq!(
+        [rows(9), rows(5), rows(3), rows(1), rows(0)],
+        [1, 2, 2, 3, 0]
+    );
+}
+
 /// A document that matches by a fact of the request holds its profiles
 /// that read who holds a prompt by model: a host keeps one table of a
 /// list's holders, read by one profile's words. Two bindings that one
@@ -983,6 +1033,26 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
                     16,
                 ),
             ),
+            (
+                "indexed-timed",
+                drawn(
+                    "",
+                    r#""source":"index","accounting_ttl_ms":200"#,
+                    "",
+                    "least-load",
+                    16,
+                ),
+            ),
+            (
+                "indexed-timed-tempered",
+                drawn(
+                    "",
+                    r#""source":"index","accounting_ttl_ms":200,"temperature":0.5"#,
+                    "",
+                    "least-load",
+                    16,
+                ),
+            ),
         ] {
             document.profiles.insert(name.to_owned(), profile);
         }
@@ -998,6 +1068,15 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     // either writes.
     let engine = sampled("timed-plain", "timed-tempered").expect("the document validates");
     assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
+    // A source that reads no time keeps a profile on its sample, whatever
+    // time it writes: the time is no word of the naming there, and a
+    // temperature beside it still parts the two.
+    let engine = sampled("indexed", "indexed-timed").expect("the document validates");
+    assert_eq!(engine.affinity_rows_cap("m", Phase::Single), 16);
+    assert_eq!(
+        sampled("indexed-timed", "indexed-timed-tempered").map(|_| ()),
+        refused(1, "profile")
+    );
     for later in [
         "tempered", "decayed", "narrower", "indexed", "younger", "gated",
     ] {
@@ -1157,7 +1236,7 @@ fn the_holders_of_a_matched_model_are_asked_of_its_one_profile_that_reads_them()
             model,
             prompt_tokens: tokens,
             ..RequestFacts::default()
-        })
+        }) != 0
     };
     for (model, tokens, holders) in [
         ("chat-1", 4096, true),

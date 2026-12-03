@@ -471,6 +471,7 @@ fn refusal(failure: EpdSelectionFailure) -> Answer {
                 PlacementFailure::PrefillAtCapacity => "at_capacity",
                 PlacementFailure::NoPlanBound(_) => "no_plan_bound",
                 PlacementFailure::DecisionFailed(_) => "decision_failed",
+                PlacementFailure::Refused(_) => "refused",
                 PlacementFailure::ShedUnder(_) => "shed_under",
             }),
         },

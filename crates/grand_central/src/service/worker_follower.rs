@@ -28,9 +28,13 @@
 //! and empties the cell where it stops: a request behind the stop asks no
 //! controller, and one in flight keeps its own.
 
-use std::{future::Future, io, pin::pin, sync::Arc, time::Duration};
+use std::{fmt, future::Future, io, pin::pin, sync::Arc, time::Duration};
 
 use parking_lot::RwLock;
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer},
+    RootCertStore,
+};
 use smg_worker::registry::Generation;
 use tokio::{
     sync::{oneshot, watch},
@@ -82,6 +86,77 @@ impl PemFile {
     #[must_use]
     pub fn of(setting: &'static str, path: String) -> Self {
         Self { setting, path }
+    }
+
+    /// Reads the file once as the root of a keeper's dial, and says whether
+    /// that dial could use it. The dial reads the file again at each dial
+    /// and holds it to the same two things. Every block of the file
+    /// decodes: the dial fails on one that does not. And a root store takes
+    /// one of its certificates at least: the store passes over a
+    /// certificate it cannot parse, and a dial whose store is empty trusts
+    /// no controller. A certificate that the store passes over beside one
+    /// it takes refuses nothing: the dial trusts the ones it takes.
+    ///
+    /// A host calls it at its start, ahead of the first dial: a keeper
+    /// under a root its dial cannot use fails at every dial and holds no
+    /// worker. The call blocks on the file's read, as a start may.
+    ///
+    /// # Errors
+    ///
+    /// [`RootUnusable`] for a path nobody can read, for a block that does
+    /// not decode, and for a file of which the store takes no certificate.
+    pub fn check_as_root(&self) -> Result<(), RootUnusable> {
+        let unusable = |why| RootUnusable {
+            setting: self.setting,
+            path: self.path.clone(),
+            why,
+        };
+        let pem = std::fs::read(&self.path).map_err(|error| unusable(RootFault::Unread(error)))?;
+        // The reader's error stays out of the words: it can quote a line
+        // of the file.
+        let blocks = CertificateDer::pem_reader_iter(pem.as_slice()).collect::<Result<Vec<_>, _>>();
+        let Ok(blocks) = blocks else {
+            return Err(unusable(RootFault::Undecoded));
+        };
+        let (taken, _passed_over) = RootCertStore::empty().add_parsable_certificates(blocks);
+        if taken == 0 {
+            return Err(unusable(RootFault::NoCertificate));
+        }
+        Ok(())
+    }
+}
+
+/// Why a file is no root that a keeper's dial could use
+/// ([`PemFile::check_as_root`]). Its words name the setting and the path,
+/// then the fault: the read's own error, a block that does not decode, or
+/// no certificate. They hold nothing of the file.
+#[derive(Debug, thiserror::Error)]
+#[error("{setting} {path:?}{why}")]
+pub struct RootUnusable {
+    setting: &'static str,
+    path: String,
+    why: RootFault,
+}
+
+/// What of a root file its dial could not use, in the words
+/// [`RootUnusable`] says behind the setting and the path.
+#[derive(Debug)]
+enum RootFault {
+    /// The file could not be read.
+    Unread(io::Error),
+    /// A block of the file does not decode.
+    Undecoded,
+    /// A root store takes none of the file's certificates.
+    NoCertificate,
+}
+
+impl fmt::Display for RootFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unread(error) => write!(f, ": {error}"),
+            Self::Undecoded => f.write_str(" holds a block that does not decode"),
+            Self::NoCertificate => f.write_str(" holds no certificate"),
+        }
     }
 }
 

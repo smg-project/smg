@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 use super::{
-    ENFORCE, ON_BESIDE_LABELS, ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE,
+    ON_BESIDE_LABELS, ON_BESIDE_UNTOLD, ON_UNDER_EPD, SECOND_TALLY, SHARE_UNDER_ONE,
     SIGNAL_IN_A_LINE,
 };
 use crate::{
@@ -102,27 +102,37 @@ fn an_admission_that_is_off_or_unnamed_builds_nothing() {
     }
 }
 
-/// What this build does not run of an admission that is on is refused by
-/// its path, as a thing that is not in this build: `enforce`, under a host
-/// that holds requests too, a line that reads a signal in its sum or as
-/// its capacity, the plan `epd`, a binding that lists labels, a sessions
-/// rule that keeps its picks from the profile, and two bindings whose
-/// profiles keep two counts of sends on one side.
+/// An admission in `enforce` is built under a host that holds requests:
+/// the engine keeps the words of its hold, and says that it holds. A
+/// `share` under 1 is built with it: the step that holds requests reads
+/// one. Under `log-only` the engine holds nothing.
 #[test]
-fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
+fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     let on = admitting(single(), sends());
-    let mut enforce = on.clone();
+    let logged = validated(&on).expect("under log-only");
+    let admitted = logged.engine().admitted();
+    assert!(admitted.is_some_and(|admitted| !admitted.holds()));
+    let mut enforce = on;
     for admission in enforce.admissions.values_mut() {
         admission.mode = AdmissionMode::Enforce;
+        admission.share = 0.5;
     }
     let holds = StageRegistry::builtin()
         .stating_priorities()
         .holding_requests();
-    let refused = AppliedSpec::validate_in(&enforce, &holds, &[]).map(|_| ());
-    let path = "admissions.batch.mode".to_owned();
-    let what = ENFORCE;
-    assert_eq!(refused, Err(SpecError::NotInBuild { path, what }));
+    let held = AppliedSpec::validate_in(&enforce, &holds, &[]).expect("the host holds requests");
+    let admitted = held.engine().admitted();
+    assert!(admitted.is_some_and(|admitted| admitted.holds()));
+}
 
+/// What this build does not run of an admission that is on is refused by
+/// its path, as a thing that is not in this build: a line that reads a
+/// signal in its sum or as its capacity, the plan `epd`, a binding that
+/// lists labels, a sessions rule that keeps its picks from the profile,
+/// and two bindings whose profiles keep two counts of sends on one side.
+#[test]
+fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
+    let on = admitting(single(), sends());
     let declare = |mut document: PolicySpec| {
         let held = SignalSpec {
             unit: "tokens".into(),
@@ -157,8 +167,8 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     );
 
     // A share under 1 is a part of the room between a host's own sends
-    // and what the reports state: no line of this build keeps the two
-    // apart, so the field would be read by nothing: it is refused.
+    // and what the reports state. The judge of `log-only` reads none, so
+    // the field would be read by nothing there: it is refused.
     let mut shared = on.clone();
     for admission in shared.admissions.values_mut() {
         admission.share = 0.5;

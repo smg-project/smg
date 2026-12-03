@@ -1648,6 +1648,12 @@ pub struct Constraints<'a> {
     /// no row the pair's decision is shed under `target-worker`, and asks
     /// the partners of no other prefill.
     ///
+    /// Under a binding that lists labels the engine's own door holds the
+    /// side to the decodes that carry them, and the number goes on
+    /// counting the places its host lent, whatever their labels. A number
+    /// that reaches a decode the labels leave out is shed under
+    /// `target-worker` too.
+    ///
     /// It is the count the gateway's own pair selection makes only where
     /// the host states, as the decode side's places, the decodes that
     /// selection counts: the ones the request can be sent to. So a number
@@ -1668,6 +1674,21 @@ pub struct Constraints<'a> {
     /// a controller states it for a pair's frame whose decode side alone
     /// reads the number the frame names its worker by.
     pub target_worker: Option<u32>,
+    /// The places a decode's number counts ([`Self::target_worker`]) where
+    /// they are more than the side may take: ascending, each once, with
+    /// every place of [`Self::places`] among them. The number then counts
+    /// the rows at these places that the side's classes keep, and reaches
+    /// a row only at a place the side may take: at any other the pair's
+    /// decision is shed under `target-worker`. Nothing else reads them.
+    /// The side's set, the classes with an open partner and the pair's
+    /// default for a pool its vetoes refuse read the side's own places.
+    /// `None`: the number counts those.
+    ///
+    /// Private to the crate. Its one writer is the door of a pair whose
+    /// binding lists labels: the labels cut the side's places, and the
+    /// number goes on counting the places the pair's host lent that meet
+    /// the request's demand, as it counts them under any binding.
+    pub(crate) counted: Option<&'a [u32]>,
 }
 
 impl Constraints<'_> {

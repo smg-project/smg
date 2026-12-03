@@ -418,10 +418,12 @@ class RouterArgs:
     decode_policy: str | None = None  # Specific policy for decode nodes in PD mode
     decode_selector: dict[str, str] = dataclasses.field(default_factory=dict)
     decode_urls: list[str] = dataclasses.field(default_factory=list)
+    decode_zmq_engine_count: int | None = None
     disable_circuit_breaker: bool = False
     disable_health_check: bool = False
     # Restore the conditional load-monitor poll gate (default: poll always)
     disable_load_monitoring: bool = False
+    disable_pd_admission: bool = False
     disable_retries: bool = False
     # Disable automatic tokenizer loading at startup and worker registration
     disable_tokenizer_autoload: bool = False
@@ -1616,6 +1618,11 @@ class RouterArgs:
                 " for the retries that take a failed transcription to another"
                 " worker; 0 disables both kinds of buffering"
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}disable-pd-admission",
+            action="store_true",
+            help="Let the decode engine admit PD requests without a gateway limit on its running window.",
         )
         routing_group.add_argument(
             f"--{prefix}pd-admission-wait-secs",
@@ -2954,6 +2961,12 @@ class RouterArgs:
                 "engines as the first to dial declares, one for an engine that "
                 "declares none)"
             ),
+        )
+        backend_group.add_argument(
+            f"--{prefix}decode-zmq-engine-count",
+            type=_positive_int,
+            default=RouterArgs.decode_zmq_engine_count,
+            help="DP engines per startup ZMQ decode endpoint. Overrides --zmq-engine-count for decode.",
         )
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",

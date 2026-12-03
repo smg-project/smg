@@ -279,6 +279,9 @@ impl WorkerFacts {
     /// What a row is charged beside its numbers where its worker states a
     /// drain window: the wire's number at its widest.
     pub const DRAIN_WINDOW: usize = 7;
+    /// What a row is charged beside its numbers where it states the HTTP
+    /// version its worker answered: the wire's number.
+    pub const HTTP_VERSION: usize = 3;
     /// What a text is charged beside its own bytes.
     pub const FRAME: usize = 5;
     /// The most a row weighs.
@@ -313,6 +316,9 @@ impl WorkerFacts {
         }
         if self.drain_settle_secs.is_some() {
             bytes += Self::DRAIN_WINDOW;
+        }
+        if self.http_version != super::HttpVersion::Unknown {
+            bytes += Self::HTTP_VERSION;
         }
         if let Some(zone) = &self.zone {
             bytes += text(zone);

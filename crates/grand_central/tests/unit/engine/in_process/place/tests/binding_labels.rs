@@ -559,6 +559,11 @@ fn a_keyless_request_under_a_rule_is_decided_among_the_labelled_workers() {
 /// and those of every other model to `tier=gold`. With `sampled`, every
 /// decision is kept as a sample.
 pub(super) fn turned_among_gold(sampled: bool) -> &'static InProcess {
+    holding(&gold_turns(sampled))
+}
+
+/// The document of [`turned_among_gold`].
+fn gold_turns(sampled: bool) -> PolicySpec {
     let explain = if sampled {
         r#""explain":{"sample":1},"#
     } else {
@@ -573,7 +578,22 @@ pub(super) fn turned_among_gold(sampled: bool) -> &'static InProcess {
               {{"match":{{"model":"zoned-*","labels":["zone","tier=gold"]}},"profile":"live"}},
               {{"match":{{"model":"*","labels":["tier=gold"]}},"profile":"live"}}]}}"#
     );
-    holding(&serde_json::from_str(&text).expect("a well-formed document"))
+    serde_json::from_str(&text).expect("a well-formed document")
+}
+
+/// [`turned_among_gold`] with the scorer that only scores behind the
+/// rotation: `least-cost` over the tokens a worker's report says wait in
+/// its queue. The rotation reads no score, so the engine leaves the scorer
+/// unasked at a single request's place. Nothing but the labels then stands
+/// between such a place and one pick, as under no scorer. A request made
+/// is decided whole, and its decision asks the scorer.
+fn costed_among_gold() -> &'static InProcess {
+    let mut document = gold_turns(false);
+    let cost = r#"{"least-cost":{"terms":{"load.waiting_uncached_tokens":1},
+        "unreported":"missing-as-zero"}}"#;
+    let live = document.profiles.get_mut("live");
+    live.expect("the live profile").score = vec![serde_json::from_str(cost).expect("a scorer")];
+    holding(&document)
 }
 
 /// The labelled place the engine's value of `members` finds for a single
@@ -607,9 +627,37 @@ fn labelled_over(engine: &'static InProcess, members: &PublishedList, model: &st
 /// keeps a record under a document that keeps none.
 #[test]
 fn a_labelled_place_under_the_rotation_takes_one_pick_among_its_workers() {
+    one_pick_among_gold(turned_among_gold(false));
+}
+
+/// The rotation's law of a labelled place holds with the scorer that only
+/// scores behind it ([`costed_among_gold`]). A first attempt is one pick's
+/// among the labelled workers, and no request is made for it. A later
+/// attempt is a request made, and its whole decision asks the scorer. The
+/// two still take the turns of one rotation. A caller of picks alone is
+/// still named the labels, where it was named the scorer.
+#[test]
+fn a_labelled_place_under_a_scorer_left_unasked_takes_one_pick_among_its_workers() {
+    use crate::engine::framework::{InTheWay, Place};
+
+    let engine = costed_among_gold();
+    let rules = engine.standing_spec().engine();
+    let place = rules.place_for(MODEL, Phase::Single);
+    let labels = Place::NotAlone {
+        profile: "live",
+        in_the_way: InTheWay::Labels,
+    };
+    assert!(place == labels, "{place:?}");
+    assert!(engine.loaded().document.picks_labelled);
+    one_pick_among_gold(engine);
+}
+
+/// The law of a labelled place under the rotation, asked of `engine`: the
+/// two cases above ask it, of the rotation with no scorer and with one
+/// left unasked.
+fn one_pick_among_gold(engine: &'static InProcess) {
     use crate::engine::decision::Overlap;
 
-    let engine = turned_among_gold(false);
     let list = six();
     let members = PublishedList::new(Arc::clone(&list));
     // `tier=gold` is the first of the document's masks, ascending, and
@@ -693,8 +741,24 @@ fn a_labelled_place_under_the_rotation_takes_one_pick_among_its_workers() {
 /// order is the survivors' rotation alone.
 #[test]
 fn a_turn_that_lands_on_a_labelled_worker_out_of_service_is_passed_on() {
+    a_missed_turn_among_gold(|| turned_among_gold(false));
+}
+
+/// A missed turn of the cut is passed on by the same law with the scorer
+/// that only scores behind the rotation ([`costed_among_gold`]): the pick,
+/// the pass behind it and a request made, whose whole decision asks the
+/// scorer, turn the rotations they turn under no scorer.
+#[test]
+fn a_missed_turn_is_passed_on_among_labelled_workers_under_a_scorer_left_unasked() {
+    a_missed_turn_among_gold(costed_among_gold);
+}
+
+/// The law of a missed turn among labelled workers, asked of the engines
+/// `fresh` makes: the two cases above ask it, of the rotation with no
+/// scorer and with one left unasked.
+fn a_missed_turn_among_gold(fresh: fn() -> &'static InProcess) {
     let order = |attempts: [u8; 2], requests: u8| {
-        let engine = turned_among_gold(false);
+        let engine = fresh();
         let list = six();
         list[1].set_status(WorkerStatus::NotReady);
         let members = PublishedList::new(Arc::clone(&list));
@@ -732,7 +796,7 @@ fn a_turn_that_lands_on_a_labelled_worker_out_of_service_is_passed_on() {
 
     // The pass behind a missed turn and a request made turn one rotation,
     // the survivors': by turns, the two take both survivors each time.
-    let engine = turned_among_gold(false);
+    let engine = fresh();
     let list = six();
     list[1].set_status(WorkerStatus::NotReady);
     let members = PublishedList::new(Arc::clone(&list));

@@ -1247,6 +1247,7 @@ impl CliArgs {
 
         let builder = routing
             .zmq_engine_count(self.routing.zmq_engine_count)
+            .decode_zmq_engine_count(self.routing.decode_zmq_engine_count)
             .zmq_startup_timeout_secs(self.routing.zmq_startup_timeout_secs)
             .host(&self.routing.host)
             .port(self.routing.port)
@@ -1277,6 +1278,7 @@ impl CliArgs {
             .worker_wedge_secs(self.workers.worker_wedge_secs)
             .worker_stale_secs(self.workers.worker_stale_secs)
             .pd_admission_wait_secs(self.workers.pd_admission_wait_secs)
+            .disable_pd_admission(self.workers.disable_pd_admission)
             .disable_load_monitoring(self.workers.disable_load_monitoring)
             .engine_metrics(self.workers.engine_metrics)
             .multimodal_tensor_transport(self.workers.multimodal_tensor_transport)

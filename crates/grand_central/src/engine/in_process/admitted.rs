@@ -10,10 +10,12 @@
 //! there. A host that decides over rows of its own, by `Engine::decide`
 //! or `Engine::decide_pair`, has no request judged. This build runs an
 //! admission in a host that links the library, and an SMG gateway and
-//! the standalone service refuse one that is on. The judge counts the
-//! answer and places the request at once. A document that turns no
-//! admission on runs none of it: a single request's whole decision holds
-//! no instruction of an admission.
+//! the standalone service refuse one that is on. Under `log-only` the
+//! judge counts the answer and places the request at once. Under
+//! `enforce` the answer goes to the step that holds requests
+//! ([`super::hold`]). A document that turns no admission on runs none of
+//! it: a single request's whole decision holds no instruction of an
+//! admission.
 //!
 //! **A list's word.** The lines of an admission and a model are one value
 //! of the document's engine, which outlives every list. A list keeps a
@@ -40,7 +42,7 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{InProcess, Loaded, PoolMembers};
 use crate::engine::{
-    framework::admission::{AdmissionCount, AdmissionLineUse, Judged, Lines},
+    framework::admission::{AdmissionCount, AdmissionLineUse, Lines},
     view::{Phase, RequestFacts},
 };
 
@@ -65,7 +67,7 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
-    ) -> Option<(&Lines, bool)> {
+    ) -> Option<(&Arc<Lines>, bool)> {
         let find = || {
             let spec = &own.document.spec;
             let engine = spec.engine();
@@ -85,10 +87,12 @@ impl PoolMembers {
 
 /// Judges the request `facts` state against its admission's lines, ahead
 /// of its decision: `pools` are the lists of its plan's pools, a single
-/// request's one or a pair's prefills and decodes. `None` for a request no
-/// admission holds: its model's bindings name none that is on, its band
-/// is outside the admission's, its own binding names none, or it is not
-/// its call's first decision.
+/// request's one or a pair's prefills and decodes. A request an admission
+/// holds under `log-only` is judged and counted here. One whose admission
+/// holds requests (`mode: enforce`) is not: the answer is its lines, for
+/// the step that holds it ([`super::hold`]). `None` for every other
+/// request: no admission holds it ([`held_by`]), it is not its call's
+/// first decision, or it was judged here.
 ///
 /// A request of a band that is not held pays its lists' words and one
 /// compare of its band. Out of line and cold: a document that turns no
@@ -96,19 +100,49 @@ impl PoolMembers {
 /// own registers on the road that does not call it.
 #[cold]
 #[inline(never)]
-pub(super) fn judge(
+pub(super) fn judge<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    pools: &[&PoolMembers],
+    pools: &[&'m PoolMembers],
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
-) -> Option<Judged> {
+) -> Option<&'m Arc<Lines>> {
+    let lines = held_by(own, facts, pools, loads, now)?;
+    if lines.hold().enforce {
+        return Some(lines);
+    }
+    let _judged = lines.judge(facts);
+    None
+}
+
+/// The lines of the admission that holds the request `facts` state, over
+/// `pools`, the lists of its plan's pools. `None` for a request no
+/// admission holds: its model's bindings name none that is on, its band
+/// is outside the admission's, or its own binding names none.
+///
+/// In line at its two callers, the judge and a pair's step under an
+/// admission that holds requests ([`super::hold::pair`]): the judge runs
+/// as it did with these lines its own.
+#[inline(always)]
+pub(super) fn held_by<'m>(
+    own: Loaded<'_, '_>,
+    facts: &RequestFacts<'_>,
+    pools: &[&'m PoolMembers],
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<&'m Arc<Lines>> {
     let loads = loads.map(|loads| &**loads);
     let place = (facts.model, facts.phase);
-    // Every list is asked: a list's first ask enters its workers.
-    let asked = pools.iter().enumerate();
-    let words = asked.map(|(pool, members)| members.lines(own, place, pool, loads, now));
-    let (lines, every) = words.fold(None, Option::or)?;
+    // Every list is asked: a list's first ask enters its workers. The
+    // walk is a loop of this function's own. As an iterator's fold it was
+    // one function for both callers, out of line: 37 instructions a
+    // request of an admission that is on, counted with Callgrind.
+    let mut found = None;
+    for (pool, members) in pools.iter().enumerate() {
+        let word = members.lines(own, place, pool, loads, now);
+        found = found.or(word);
+    }
+    let (lines, every) = found?;
     if !lines.holds(facts.priority) {
         return None;
     }
@@ -118,7 +152,7 @@ pub(super) fn judge(
         let at = engine.binding_position_of(facts, facts.phase)?;
         engine.admitted()?.of_binding(at)?;
     }
-    lines.judge(facts)
+    Some(lines)
 }
 
 impl InProcess {
@@ -165,9 +199,14 @@ impl InProcess {
     /// it takes of its host's channel, and nothing else does in this
     /// build: a host that runs no such task feeds its lines no report. A
     /// snapshot told twice restates nothing the second time.
+    ///
+    /// A report may open room: each order of tickets is woken behind it,
+    /// on the lines as the report left them.
     pub(crate) fn admitted_loads(&self, loads: &LoadSnapshot, now: Instant) {
-        if let Some(admitted) = self.in_force().spec.engine().admitted() {
+        let document = self.in_force();
+        if let Some(admitted) = document.spec.engine().admitted() {
             admitted.reported(loads, &self.clock, now);
+            self.tickets.reported(&*document, now);
         }
     }
 

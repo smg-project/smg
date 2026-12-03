@@ -508,6 +508,8 @@ impl Checked {
             // The number a pair's decision counts is its maker's to state
             // ([`FrameRequest::naming_decode`]): this reader states none.
             target_worker: None,
+            // The places a number counts are the pair's door's to state.
+            counted: None,
         }
     }
 }
