@@ -592,6 +592,26 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     // LFM2.5-24B-A2B's template opens the thought in the prompt whatever the request says (`<think>`
     // after the assistant header, no newline, in both thinking settings of its render set).
     ("lfm2.5-24b-a2b", GenerationPrompt::AlwaysOpensTheThought),
+    // The LFM2 line and LFM2.5's base, Japanese and vision checkpoints: their templates end the
+    // generation prompt at the assistant header and write no thought marker; LFM2.5's table
+    // reads the Python calls the four with a tool template write.
+    ("lfm2-1.2b", GenerationPrompt::Plain),
+    ("lfm2-1.2b-rag", GenerationPrompt::Plain),
+    ("lfm2-2.6b", GenerationPrompt::Plain),
+    ("lfm2-2.6b-exp", GenerationPrompt::Plain),
+    ("lfm2-2.6b-longevity", GenerationPrompt::Plain),
+    ("lfm2-350m-extract", GenerationPrompt::Plain),
+    ("lfm2-350m-math", GenerationPrompt::Plain),
+    ("lfm2-350m-pii-extract-jp", GenerationPrompt::Plain),
+    ("lfm2-8b-a1b", GenerationPrompt::Plain),
+    ("lfm2-vl-1.6b", GenerationPrompt::Plain),
+    ("lfm2-vl-3b", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-base", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-jp", GenerationPrompt::Plain),
+    ("lfm2.5-1.2b-jp-202606", GenerationPrompt::Plain),
+    ("lfm2.5-350m-base", GenerationPrompt::Plain),
+    ("lfm2.5-vl-1.6b", GenerationPrompt::Plain),
+    ("lfm2.5-vl-1.6b-extract", GenerationPrompt::Plain),
     // Llama 4's list stands bare in the turn after the content, every value between double
     // quotes; the template has no thought and ends the generation prompt with the opener and two
     // newlines, which the shared tail does not write and the replay does not need.
