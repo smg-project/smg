@@ -533,8 +533,9 @@ fn stands_ready<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn 
 /// Says the host's veto of the breaker's kind on the record `row` over the
 /// link, for what is left of the open window of `worker`'s breaker
 /// ([`open_window_left`]). The controller then answers the host that
-/// worker no more until the veto ends: it ends by its length or with its
-/// session, and no lift is sent. One frame says it a window in one
+/// worker no more until the veto ends: by its length, with its session,
+/// or sooner by the lift of the host's follower
+/// ([`Link::say_breaker_vetoes`]). One frame says it a window in one
 /// session ([`Link::veto_window`]). A worker that states no window says
 /// nothing.
 ///
@@ -601,8 +602,9 @@ fn says_refused<G: Generation>(found: Found<'_, G>, row: WorkerId, worker: &dyn 
 /// engine and the controller's read it of the request itself, over the
 /// list left to it. So a request that no worker beside `worker` can take
 /// is shed by either while the breaker refuses `worker`, veto or none.
-/// The veto ends by its length or with its session: where the breaker
-/// lets a trial through sooner, such a request is shed until that end.
+/// The veto ends by its length, with its session, or by the lift of the
+/// host's follower: where the breaker lets a trial through sooner, such
+/// a request is shed until that end.
 fn stands_beside<G: Generation>(
     found: Found<'_, G>,
     row: WorkerId,

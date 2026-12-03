@@ -319,13 +319,14 @@ A gateway you host can call the standalone service. Use the generated client or 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
 - It says the veto of its own circuit breaker. Where an answer names a worker that breaker refuses, the gateway passes the target over. It tells the service where another worker stands. It says no veto of the liveness kind.
-- The service then answers that gateway the worker no more until the breaker's open window ends, and answers every other gateway as before. No lift is said: a breaker that lets requests through sooner leaves the veto standing until then.
+- The service then answers that gateway the worker no more while the veto stands, and answers every other gateway as before. The veto ends with the breaker's open window, or sooner by the gateway's lift.
+- The gateway lifts the veto where a status the service tells puts its breaker on trial. Behind each event of the worker it lays, it takes the veto back once that breaker lets a request through.
 - The window is the gateway's `--cb-timeout-duration-secs`: 60 seconds where none is stated. With `--disable-circuit-breaker` no breaker opens, so the gateway says no veto.
 - Another worker stands where the service can still answer it to this gateway. It is ready by its status, the gateway dials it, it states every wire the refused worker states, and it bears no veto of this gateway.
 - The request's own list is read. For a worker of several models, so are each model's workers of its role.
 - A worker the veto would leave alone says nothing: the service answers it on, and the gateway passes it over as before.
-- While a veto stands, the list's other workers can go out: by a leave, by their status, or behind the service's own breaker. The service then sheds that gateway's requests of the list until the veto ends.
-- A breaker that lets a request through sooner leaves the veto standing. Until its end the service sheds a request that the refused worker alone can take: one whose binding holds it to labels that worker alone carries. The gateway's own engine would place it.
+- While a veto stands, the list's other workers can go out: by a leave, by their status, or behind the service's own breaker. The service then sheds that gateway's requests of the list until the veto ends or is lifted.
+- A breaker that lets a request through with nothing told of its worker keeps its veto. Until its end the service sheds a request that the refused worker alone can take: one whose binding holds it to labels that worker alone carries. The gateway's own engine would place it.
 - An encode request with no item is not asked: it is its pair alone, and the gateway's own engine decides it. So it does the pair of the pair router's deep health probe.
 - The pair router's token count is not asked. It is a single request over the prefill workers. A `Decide` frame names no worker list, and the service would read the model's `single` workers for it. The gateway's own engine places it, and the service holds no lease of it.
 - On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring. The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
@@ -502,7 +503,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - The health and the loads slices tell of the workers the worker rows name, under the same limit.
 - One page's bytes bound a worker's row, its health and its sample together, so every slice asked ends at the same worker.
-- A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it. An SMG gateway's breaker veto counts there until its window ends.
+- A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it. An SMG gateway's breaker veto counts there until its window ends or the gateway lifts it.
 - Its `probe_failures` counts the worker's failed probes in a row. A passed probe sets the count to 0, and so does a health verdict. A replica that never probed the worker reads 0.
 - The verdict on a ready worker and on a not ready one stands on that count. A pending worker's verdict counts all of its probes, not this run. A failed worker's count grows until a probe passes.
 - Its `since_ms` is how long the worker's status has stood at this replica, at least. It reads 0 while the status moves, and the field's largest value for a longer time.
@@ -683,7 +684,8 @@ let placement = asked.place(&request)?;
 - Another worker stands where it is ready by its status and the host dials it. It states every wire the refused worker states, and the link holds no veto of any kind on it.
 - The list the target was found in is read. For a worker of several models, so are each model's workers of its role in the holder's registry.
 - A veto the host says itself can land on the other worker while the breaker's stands. The list is then empty for the host, and the controller sheds its requests of the list until a veto ends.
-- A breaker that lets a request through sooner leaves the veto standing. Until its end the controller sheds a request that the refused worker alone can take, by a demand its frame states or by its binding's labels. The host's own engine would place it.
+- The host's link keeper lifts the veto behind an event of the worker it lays, once that breaker lets a request through. A host that holds a bare link lifts it itself, by a veto of length zero.
+- A breaker that lets a request through with nothing told of its worker leaves the veto standing. Until its end the controller sheds a request that the refused worker alone can take, by a demand its frame states or by its binding's labels. The host's own engine would place it.
 - A worker the veto would leave alone says nothing: the controller answers it on, and each such target is passed over.
 - A target passed over for its status or for a missing object says nothing. Neither does one the route's rule refuses while its breaker lets it through. A worker both refuse says the breaker's veto.
 - An encode request's items go to the encoders the answer names beside its pair. Each must stand in the host's encoder list, be ready, and take the items by the host's own word of it.

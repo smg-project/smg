@@ -576,6 +576,9 @@ impl Link {
     /// A host that turned the saying of its breaker vetoes on leaves the
     /// breaker's kind to the crate ([`Self::say_breaker_vetoes`]): a veto
     /// of that kind said here and the crate's own move each other's end.
+    /// A link keeper lifts a veto of that kind too, one said here among
+    /// them: behind an event it lays of the worker, where that worker's
+    /// breaker lets a request through.
     /// Each stands for one session then: the one that takes its frame.
     /// The link's next session is seated with neither and its hello lists
     /// neither, so one said here with no session standing and none seated
@@ -609,8 +612,8 @@ impl Link {
     /// object refuses it. That is what a host alone knows of a worker at
     /// the instant of a send. The veto is of the breaker's kind and stands
     /// for what is left of the breaker's open window. So the controller
-    /// answers the host that worker no more until that window's end, and
-    /// it answers every other host as before.
+    /// answers the host that worker no more while the veto stands, and it
+    /// answers every other host as before.
     ///
     /// The veto is said only where another worker stands for the host. A
     /// controller sheds a request all of whose workers its host vetoed,
@@ -631,10 +634,18 @@ impl Link {
     /// under a veto the host says itself. The controller then sheds the
     /// host's requests of that list until the veto ends.
     ///
-    /// The veto ends by its length or with its session, and no lift is
-    /// sent. A breaker that lets requests through ahead of its window, as
-    /// one whose worker turned ready again, leaves the veto standing to
-    /// that window's end.
+    /// The veto ends by its length or with its session. A host whose link
+    /// keeper follows the controller's workers takes it back sooner
+    /// ([`LinkKeeper`](crate::service::worker_follower::LinkKeeper)). A
+    /// worker's status that the watch tells is laid on the host's object,
+    /// and a status that turns ready puts an open breaker on trial ahead
+    /// of its window. Behind each event of a worker it lays, and behind a
+    /// snapshot, the keeper lifts the veto of a worker whose breaker lets
+    /// a request through again. The lift follows the breaker and not the
+    /// status: a lay that leaves the breaker open says nothing. A breaker
+    /// that lets requests through with nothing told of its worker, as one
+    /// its host closes by hand, leaves the veto standing to the window's
+    /// end.
     /// Until then the controller sheds a request that the refused worker
     /// alone can take, by a demand its frame states or by the labels of
     /// its binding, where the host's own engine would place it.
@@ -660,9 +671,10 @@ impl Link {
     ///
     /// A host that turns the saying on leaves the breaker's kind to the
     /// crate. A veto of that kind it says itself ([`Self::veto`]) is moved
-    /// by the crate's next one where that one ends later, its lift lifts
-    /// the crate's, and it ends with its session as the crate's does. The
-    /// liveness kind stays the host's own, and every hello lists it.
+    /// by the crate's next one where that one ends later. Its lift lifts
+    /// the crate's, the keeper's lift lifts its own, and it ends with its
+    /// session as the crate's does. The liveness kind stays the host's
+    /// own, and every hello lists it.
     pub fn say_breaker_vetoes(&self) {
         self.shared.says_breaker.store(true, Ordering::Relaxed);
     }
@@ -745,6 +757,21 @@ impl Link {
         let state = self.shared.state.lock();
         let stands = state.open.is_some();
         stands.then(|| (state.session, state.gateway()))
+    }
+
+    /// The workers the link holds a veto of the breaker's kind on whose
+    /// end has not passed. A veto of the other kind names none here. The
+    /// follower of the controller's workers asks it behind an event it
+    /// lays, to lift the veto of a worker whose breaker lets a request
+    /// through again ([`Self::say_breaker_vetoes`]). One lock and one walk
+    /// of the link's vetoes. A link that holds none builds no list.
+    pub(crate) fn breaker_vetoes(&self) -> Vec<WorkerId> {
+        let now = Instant::now();
+        let state = self.shared.state.lock();
+        let stands = |(&(worker, kind), end): (&(WorkerId, gateway_veto::Kind), &Instant)| {
+            (kind == gateway_veto::Kind::Breaker && *end > now).then_some(worker)
+        };
+        state.vetoes.iter().filter_map(stands).collect()
     }
 
     /// Gives back the leases of a decision its host could not read.
