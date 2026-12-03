@@ -483,6 +483,16 @@ impl Assembler {
         self.written > 0 && self.open.is_empty() && self.closes_whole()
     }
 
+    /// Whether the arguments object holds every parameter `declared` lists as `required` for the
+    /// call's function ([`Declared::required`]), asked once the call is whole but for its close,
+    /// when nothing below the arguments object is open and its keys are the object's own. A
+    /// function no tool declares, or whose schema lists nothing required, has nothing to miss.
+    fn wrote_required(&self, declared: &Declared) -> bool {
+        self.function
+            .as_deref()
+            .is_none_or(|function| declared.required(function).all(|name| self.holds_key(name)))
+    }
+
     /// A streamed string still open when the call ends, at its closing marker or at the stream's
     /// stop: the model wrote nothing more of the value after the call's end, so its bytes are the
     /// value whole, and the start of a tag held is its text too, since no tag followed. The string
@@ -1376,14 +1386,17 @@ impl crate::engine::CallAssembler for Assembler {
     }
 
     /// The model's own stop is the call's end where the call is whole but for the invoke's
-    /// closing tag (`Assembler::whole_but_its_close`): the model wrote every element it opened
-    /// to its close and then ended its output, so the call is complete as it stands. A stop
-    /// inside an element, after a tag begun or after bytes refused that cost the call still finds
-    /// the call open, and a cut never ends one. A stop sequence of the request's is no such stop:
-    /// a driver hands it over as another finish, which ends the call as a cut does (the stop row
-    /// in `format`).
-    fn ends_with_the_output(&self, cut: bool) -> bool {
-        !cut && self.whole_but_its_close()
+    /// closing tag (`Assembler::whole_but_its_close`) and holds every parameter its function's
+    /// schema lists as `required` (`Assembler::wrote_required`): the model wrote every element it
+    /// opened to its close and then ended its output, so the call is complete as it stands. A
+    /// stop inside an element, after a tag begun or after bytes refused that cost the call still
+    /// finds the call open, and so does a stop before a required parameter: the model may have
+    /// stopped before it, and a stop that takes no more than optional parameters ends a call no
+    /// reader can tell from one that left them out. A cut never ends one. A stop sequence of the
+    /// request's is no such stop: a driver hands it over as another finish, which ends the call
+    /// as a cut does (the stop row in `format`).
+    fn ends_with_the_output(&self, cut: bool, declared: &Declared) -> bool {
+        !cut && self.whole_but_its_close() && self.wrote_required(declared)
     }
 
     fn finish(self: Box<Self>, out: &mut Events) {

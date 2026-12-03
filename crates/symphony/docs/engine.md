@@ -159,8 +159,9 @@ is a later step).
   end on), as the object that closed at its brace does: at the model's stop for either, and at
   a cut for a literal alone, since a cut may have taken a number's next digit (`12` of `123`),
   so a number the cut found is a call the cut found open, its bytes delivered. The XML syntax
-  (MiniMax M3) ends at the model's stop where a parameter was written and every element the
-  model opened is closed, since the invoke's closing tag carries nothing of the arguments. The
+  (MiniMax M3) ends at the model's stop where a parameter was written, every element the model
+  opened is closed and every parameter the function's schema lists as `required` is written,
+  since the invoke's closing tag carries nothing of the arguments. The
   events and their order are what they were, so a driver that does not read the field sees no
   change. One that must not hand on a call the model did not finish reads it there. A block
   that named no call has no end to carry the word: the output's end that found it open refuses
