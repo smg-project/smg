@@ -1941,9 +1941,11 @@ impl Buffers {
 
     /// The one row `number` reaches among the rows kept, left as the set's
     /// one row ([`named_row`]): `false`, and no row, where it reaches none.
+    /// `counted` are the rows the number counts where they are more than
+    /// the rows kept ([`Counted`]).
     #[inline(always)]
-    fn name_row(&mut self, number: u32) -> bool {
-        named_row(&mut self.kept, number)
+    fn name_row(&mut self, number: u32, counted: Option<Counted<'_>>) -> bool {
+        named_row(&mut self.kept, number, counted)
     }
 
     /// The combined scores of the rows kept, a pass's survivors or the rows
@@ -2918,7 +2920,10 @@ fn only(classes: &[u32]) -> Option<u32> {
 /// states a number beside its places opens with the one row the number
 /// reaches among those its classes keep
 /// ([`Constraints::target_worker`]), here and so in every pass that asks
-/// this half again: `target-worker` where it reaches none.
+/// this half again: `target-worker` where it reaches none. Where its host
+/// counts the number over more places than the side's
+/// ([`Constraints::counted`]), the number counts the rows at those that
+/// the classes keep, and reaches a row only where it is one of the side's.
 ///
 /// A pool a hard filter empties is put to the set's all-vetoed rule before
 /// its stage is returned ([`vetoed::emptied`]). Where the rule steers, the
@@ -2953,8 +2958,11 @@ fn filter(
             // The decode a pair's request names: the row its number reaches
             // among these, and the side's one row. A number past them
             // leaves no row, and none for the all-vetoed rule to steer to.
+            // So does a number that reaches a place its host counts and the
+            // side may not take ([`Constraints::counted`]).
             if let Some(number) = cx.target_worker {
-                if !buf.name_row(number) {
+                let counted = cx.counted.map(|places| (places, candidates, classes));
+                if !buf.name_row(number, counted) {
                     return Some(TARGET_WORKER);
                 }
             }
@@ -7585,13 +7593,31 @@ fn carries_a_column(facts: &RequestFacts<'_>) -> bool {
     !facts.affinity.is_empty() || facts.named.is_some()
 }
 
+/// The rows a decode's number counts where its host counts it over more
+/// places than the side may take ([`Constraints::counted`]): those places,
+/// the side's list, and the classes its chosen prefill pairs with.
+type Counted<'a> = (&'a [u32], &'a [Candidate], &'a [u32]);
+
 /// The one row `number` reaches among `kept`, left as the set's one row:
-/// `false`, and no row, where it reaches none. Cold and out of line: a
-/// side that states no number runs one test of the word.
+/// `false`, and no row, where it reaches none. Under `counted` the number
+/// counts the rows at the counted places that the side's classes keep, in
+/// the list's order, and reaches a row only where it is one of `kept`,
+/// which ascend: a place the side may not take names no row. Cold and out
+/// of line: a side that states no number runs one test of the word.
 #[cold]
 #[inline(never)]
-fn named_row(kept: &mut Vec<u32>, number: u32) -> bool {
-    let named = kept.get(number as usize).copied();
+fn named_row(kept: &mut Vec<u32>, number: u32, counted: Option<Counted<'_>>) -> bool {
+    let named = match counted {
+        None => kept.get(number as usize).copied(),
+        Some((places, candidates, classes)) => {
+            let of_class = |at: &u32| {
+                let row = candidates.get(*at as usize);
+                row.is_some_and(|row| classed(classes, row.pair_class))
+            };
+            let reached = places.iter().copied().filter(of_class).nth(number as usize);
+            reached.filter(|at| kept.binary_search(at).is_ok())
+        }
+    };
     kept.clear();
     kept.extend(named);
     named.is_some()

@@ -1009,29 +1009,30 @@ fn a_named_decode_no_decode_of_which_can_be_sent_to_takes_the_lists_turn() {
     assert_eq!((plain, named), ([0, 600, 600], [0, 0, 600]));
 }
 
-/// A labelled pair whose decode's side alone reads the name is declined
-/// under the target's name where its request names a worker, whichever
-/// decode the number reaches: the number counts the decodes the labels
-/// leave out too, and no decision counts it under labels. A request that
-/// names no worker is placed among the workers that carry the labels.
+/// A labelled pair whose decode's side alone reads the name counts its
+/// decodes as any pair does: the number counts the decodes the labels
+/// leave out too. A number that reaches a decode that carries them is
+/// placed there, behind a prefill that carries them. One that reaches a
+/// decode they leave out is shed under the target's name, for the decodes,
+/// and so is a number past the count. A request that names no worker is
+/// placed among the workers that carry the labels.
 #[test]
-fn a_labelled_pair_whose_decode_alone_is_named_is_declined() {
+fn a_labelled_pair_whose_decode_alone_is_named_counts_the_decodes_its_labels_leave_out() {
     let engine = gold("round_robin", "consistent_hashing");
     // Prefills 0 and 1 carry the label, and decodes 1 and 2.
     let lists = carrying([&[true, true, false], &[false, true, true]]);
     let classes = lists.every();
-    for number in ["0", "1", "2", "7"] {
+    for (number, reached) in [("1", 1), ("2", 2)] {
+        for _ in 0..4 {
+            let answer = named(engine, &lists, lists.under(&classes, &Open), number);
+            let (prefill, decode) = answer.expect("a placement");
+            assert!(prefill < 2, "names {number}: prefill {prefill}");
+            assert_eq!(decode, reached, "names {number}");
+        }
+    }
+    for number in ["0", "3", "7"] {
         let answer = named(engine, &lists, lists.under(&classes, &Open), number);
-        let declined = matches!(
-            answer,
-            Err(Unplaced::Shed {
-                reason: ShedReason::PolicyDeclined,
-                emptied_by: "target-worker",
-                side: None,
-                ..
-            })
-        );
-        assert!(declined, "names {number}: {answer:?}");
+        assert_eq!(answer, Err(missed_on(PairSide::Decode)), "names {number}");
     }
     for _ in 0..6 {
         let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
