@@ -17,8 +17,8 @@ use crate::tagged::value::{below, Kind};
 
 #[cfg(test)]
 thread_local! {
-    /// The paths [`Declared::kind_at`] was asked about: what reading the kinds a call's values
-    /// declare costs, for a test to count.
+    /// How many paths [`Declared::kind_at`] was asked about: what reading the kinds a call's
+    /// values declare costs, for a test to count.
     pub(crate) static KINDS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
