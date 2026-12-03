@@ -635,12 +635,18 @@ fn a_part_without_a_cap_takes_the_requests() {
                 "messages": [{"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
                     {"type": "image_url", "image_url": {
+                        "url": "https://example.com/a-auto.png", "detail": "auto"
+                    }},
+                    {"type": "image_url", "image_url": {
                         "url": "https://example.com/b.png", "max_long_side_pixel": 1008
                     }},
                     {"type": "image_url", "image_url": {
                         "url": "https://example.com/c.png", "detail": "high"
                     }},
                     {"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}},
+                    {"type": "video_url", "video_url": {
+                        "url": "https://example.com/a-default.mp4", "detail": "default"
+                    }},
                     {"type": "video_url", "video_url": {
                         "url": "https://example.com/b.mp4", "detail": "high"
                     }}
@@ -669,9 +675,11 @@ fn a_part_without_a_cap_takes_the_requests() {
         caps(true),
         [
             (None, Some(672)),
+            (Some(ImageDetail::Auto), Some(672)),
             (None, Some(1008)),
             (Some(ImageDetail::High), None),
             (None, Some(504)),
+            (Some(ImageDetail::Auto), Some(504)),
             (Some(ImageDetail::High), None),
         ]
     );
@@ -679,9 +687,11 @@ fn a_part_without_a_cap_takes_the_requests() {
         caps(false),
         [
             (None, None),
+            (Some(ImageDetail::Auto), None),
             (None, Some(1008)),
             (Some(ImageDetail::High), None),
             (None, None),
+            (Some(ImageDetail::Auto), None),
             (Some(ImageDetail::High), None),
         ]
     );

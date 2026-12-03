@@ -467,7 +467,7 @@ fn a_clip_identity_carries_its_aligned_size() {
             crate::VideoSource::InlineBytes,
             "source".to_string(),
         );
-        clip(&mut video, cap).unwrap();
+        clip(&mut video, cap);
         video.hash
     };
     // 816x720 takes 672x588 under the default cap and 840x728 under 1008.
@@ -489,7 +489,7 @@ fn a_clip_identity_carries_its_aligned_size() {
         crate::VideoSource::InlineBytes,
         "source".to_string(),
     );
-    clip(&mut shared, None).unwrap();
+    clip(&mut shared, None);
     assert_eq!(shared.hash, identity(None));
 }
 
@@ -589,34 +589,22 @@ fn video_pixel_budget_uses_temporal_patch_divisor_and_rejects_excess() {
     assert!(check_video_pixel_budget(1288, 728, 600).is_ok());
     assert!(check_video_pixel_budget(1288, 728, 644).is_err());
 
-    // `clip()` enforces the same budget on decoded clips without extra pixel copies.
+    // `clip()` hashes aligned identity without prematurely rejecting clips whose
+    // processor config (e.g. explicit `max_pixels`) will downscale them.
     let frame = crate::types::DecodedRgbFrame {
-        width: 896,
-        height: 672,
+        width: 1288,
+        height: 1288,
         offset: 0,
         len: 0,
     };
-    let mut within = VideoClip::new_rgb(
-        crate::types::DecodedRgbVideo::new(bytes::Bytes::new(), vec![frame.clone(); 1000]),
-        bytes::Bytes::new(),
-        crate::VideoSource::InlineBytes,
-        "within".to_string(),
-    );
-    assert!(clip(&mut within, Some(896)).is_ok());
-
-    let mut over = VideoClip::new_rgb(
-        crate::types::DecodedRgbVideo::new(bytes::Bytes::new(), vec![frame; 1002]),
+    let mut clip_over_default = VideoClip::new_rgb(
+        crate::types::DecodedRgbVideo::new(bytes::Bytes::new(), vec![frame; 364]),
         bytes::Bytes::new(),
         crate::VideoSource::InlineBytes,
         "over".to_string(),
     );
-    assert!(matches!(
-        clip(&mut over, Some(896)),
-        Err(MediaConnectorError::PixelBudgetExceeded {
-            modality: "video",
-            ..
-        })
-    ));
+    clip(&mut clip_over_default, Some(1288));
+    assert_ne!(clip_over_default.hash, "over");
 }
 
 /// Tracker applies per-image `detail` (`low` = 672, `auto` = 2016, `high` = 3584)

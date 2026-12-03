@@ -1313,5 +1313,28 @@ mod tests {
             err.contains("301056000"),
             "expected video pixel budget refusal, got: {err}"
         );
+
+        // An explicit processor `max_pixels` downscales those same frames to a
+        // size that fits the temporal-merged pixel budget, so admission passes.
+        let mut bounded_config = m3_config();
+        bounded_config.max_pixels = Some(3_136);
+        let bounded = MiniMaxM3VisionProcessor::from_preprocessor_config(&bounded_config).unwrap();
+        let small_frame = vec![0u8; 400 * 40 * 3];
+        let small_rgb = vec![
+            RgbFrameRef {
+                width: 400,
+                height: 40,
+                data: &small_frame,
+            };
+            4
+        ];
+        // Direct budget check on 3340 frames of 400x40 under max_pixels=3136:
+        // aligned(400, 40, 1288) = 1288x140 (301,134,400 > 301,056,000), but
+        // explicit max_pixels=3136 shrinks each frame to 168x28 (7,855,680).
+        let for_bounded = bounded.for_clip(&clip, Some((400, 40)));
+        assert!(for_bounded
+            .check_video_budget(Some((400, 40)), 3340)
+            .is_ok());
+        assert!(bounded.preprocess_video_rgb(&small_rgb, &clip).is_ok());
     }
 }

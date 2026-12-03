@@ -45,6 +45,8 @@ impl MiniMaxM3VisionProcessor {
         let cap = clip.max_long_side_pixel.unwrap_or(cap as u32);
         let (stage_w, stage_h) = sglang_dimensions(width, height, cap)
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        // Enforce MiniMax's API video pixel budget (`temporal_patch_size = 2`):
+        // `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`.
         check_video_pixel_budget(stage_w, stage_h, frames.len())
             .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         let (stage_w, stage_h) = (stage_w as usize, stage_h as usize);
@@ -54,6 +56,16 @@ impl MiniMaxM3VisionProcessor {
         } else {
             (stage_h, stage_w)
         };
+        if (out_w, out_h) != (stage_w, stage_h) {
+            let (Ok(out_w_u32), Ok(out_h_u32)) = (u32::try_from(out_w), u32::try_from(out_h))
+            else {
+                return Err(TransformError::ShapeError(
+                    "MiniMax video output dimensions overflow u32".into(),
+                ));
+            };
+            check_video_pixel_budget(out_w_u32, out_h_u32, frames.len())
+                .map_err(|error| TransformError::ShapeError(error.to_string()))?;
+        }
         let output_frames = out_w.saturating_mul(out_h).saturating_mul(frames.len());
         // Only the current frame's first resize can overlap the materialized output frames.
         let intermediate = if (stage_w, stage_h) == (out_w, out_h) {
@@ -300,6 +312,42 @@ mod tests {
         assert!(
             err.contains("301056000"),
             "expected video pixel budget refusal, got: {err}"
+        );
+
+        // When `do_resize = true` and `min_pixels` enlarges staged frames beyond
+        // the temporal-merged budget (504x504 -> 672x672 over 1340 frames =
+        // 302,561,280 > 301,056,000), the final dimensions are rejected before
+        // buffer allocation.
+        let mut enlarging_config = PreProcessorConfig {
+            do_resize: Some(true),
+            min_pixels: Some(451_584),
+            ..PreProcessorConfig::default()
+        };
+        enlarging_config
+            .extra
+            .insert(SGLANG_RESIZE_KEY.into(), true.into());
+        let enlarging =
+            MiniMaxM3VisionProcessor::from_preprocessor_config(&enlarging_config).unwrap();
+        let small_clip = VideoClipOptions {
+            sample_fps: 2.0,
+            max_long_side_pixel: Some(504),
+        };
+        let small_frame = vec![0u8; 504 * 504 * 3];
+        let small_rgb = vec![
+            RgbFrameRef {
+                width: 504,
+                height: 504,
+                data: &small_frame,
+            };
+            1340
+        ];
+        let enlarged_err = enlarging
+            .preprocess_video_rgb(&small_rgb, &small_clip)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            enlarged_err.contains("301056000"),
+            "expected enlarged video pixel budget refusal, got: {enlarged_err}"
         );
     }
 }

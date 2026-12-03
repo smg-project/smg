@@ -21,8 +21,11 @@ pub const MIN_SHORT_SIDE: u32 = 112;
 const ALIGNED_FLOOR: u32 = 168;
 /// Hard limit on aligned image pixels, checked before decoding.
 pub const IMAGE_MAX_TOTAL_PIXELS: u64 = 12_845_056;
-/// Hard limit on temporal-merged video pixels per request:
-/// `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`.
+/// Hard limit on temporal-merged video pixels per request from MiniMax's
+/// multimodal API specification (MiniMax-M3 / M3.1-Flash):
+/// `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`
+/// (`temporal_patch_size = 2` merges frame pairs, matching 384,000 vision
+/// tokens at `28 x 28` pixels per token).
 pub const VIDEO_MAX_TOTAL_PIXELS: u64 = 301_056_000;
 /// Default image long-side cap.
 pub const IMAGE_DEFAULT_LONG_SIDE: u32 = 2016;
@@ -311,27 +314,24 @@ fn resized_hash(hash: &str, width: u32, height: u32, sglang: bool) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Check the video total pixel budget and include the aligned frame size in the
-/// clip's identity, as [`image`] does for an image: a cache keyed off the
-/// identity then never answers for the same clip sized by another rule.
-pub(crate) fn clip(clip: &mut VideoClip, cap: Option<u32>) -> Result<(), MediaConnectorError> {
+/// Include the size the processor gives a clip's frames in its identity, as
+/// [`image`] does for an image: a cache keyed off the identity then never
+/// answers for the same clip sized by another rule. Output pixel-budget
+/// admission is deferred to [`MiniMaxM3VisionProcessor`], which knows explicit
+/// `max_pixels` / `min_pixels` processor overrides.
+pub(crate) fn clip(clip: &mut VideoClip, cap: Option<u32>) {
     let frame = clip
         .frames
         .first()
-        .map(|frame| (frame.width(), frame.height(), clip.frames.len()))
+        .map(|frame| (frame.width(), frame.height()))
         .or_else(|| {
-            let rgb = clip.rgb_video.as_ref()?;
-            let frame = rgb.frames.first()?;
-            Some((frame.width, frame.height, rgb.frames.len()))
+            let frame = clip.rgb_video.as_ref()?.frames.first()?;
+            Some((frame.width, frame.height))
         });
-    if let Some((width, height, frame_count)) =
-        frame.filter(|&(width, height, _)| width > 0 && height > 0)
-    {
+    if let Some((width, height)) = frame.filter(|&(width, height)| width > 0 && height > 0) {
         let (width, height) = clip_dimensions(width, height, cap);
-        check_video_pixel_budget(width, height, frame_count)?;
         clip.hash = resized_hash(&clip.hash, width, height, false);
     }
-    Ok(())
 }
 
 /// Plan from the original header while retaining lazy decode and transparency.

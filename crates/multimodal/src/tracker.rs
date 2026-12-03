@@ -593,8 +593,8 @@ impl AsyncMultiModalTracker {
 
     /// Schedule a video fetch, resolving MiniMax per-item `detail` (`low` = 504,
     /// `auto`/`default` = 672, `high` = 1288) when no explicit
-    /// `max_long_side_pixel` is set and enforcing the MiniMax video pixel budget
-    /// on aligned clips.
+    /// `max_long_side_pixel` is set and including the aligned size in the
+    /// clip's identity.
     fn enqueue_video(
         &mut self,
         source: MediaSource,
@@ -640,8 +640,10 @@ impl AsyncMultiModalTracker {
                     clip.hash = hash.finalize().to_hex().to_string();
                 } else if aligned {
                     // The processor sizes this family's frames by the aligned
-                    // rule: check the pixel budget and carry the size in its identity.
-                    minimax_resize::clip(Arc::make_mut(&mut clip), effective_cap)?;
+                    // rule: carry the size in its identity; pixel-budget
+                    // admission runs in the processor where config overrides
+                    // (`max_pixels` / `min_pixels`) are known.
+                    minimax_resize::clip(Arc::make_mut(&mut clip), effective_cap);
                 }
                 Ok(TrackedMedia::Video(clip))
             },

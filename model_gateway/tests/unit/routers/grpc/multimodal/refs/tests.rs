@@ -1287,6 +1287,83 @@ fn a_hinted_image_that_sets_its_detail_keeps_the_router_pipeline() {
     }
 }
 
+/// A video or image with non-default `detail` (`low` / `high`) stays on the
+/// router pipeline for ordinary workers in both `auto` and `worker` modes
+/// (whether or not sizing hints like `fps` are present), while forwarding to
+/// SGLang `PreparedInput` encode pools that carry `ImageOption.detail`.
+#[test]
+fn non_default_image_and_video_detail_respects_worker_transport_capability() {
+    let placeholders = image_and_video_placeholders();
+    let vllm_fleet = registry_with(vec![
+        applies_hints("grpc://127.0.0.1:9940"),
+        applies_hints("grpc://127.0.0.1:9941"),
+    ]);
+    let sglang_epd_fleet = registry_with(vec![Arc::new(
+        BasicWorkerBuilder::new("grpc://127.0.0.1:9942")
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .label(MM_PROCESSOR_LABEL, "smg")
+            .build(),
+    )]);
+
+    let video = |detail, fps| {
+        plan(vec![MediaContentPart::VideoUrl {
+            url: "https://a/1.mp4".to_string().into(),
+            detail,
+            uuid: None,
+            fps,
+            max_long_side_pixel: None,
+        }])
+    };
+    let image = |detail| {
+        plan(vec![MediaContentPart::ImageUrl {
+            url: "https://a/1.png".to_string().into(),
+            detail,
+            uuid: None,
+            max_long_side_pixel: None,
+        }])
+    };
+
+    for mode in [MmProcessingMode::Auto, MmProcessingMode::Worker] {
+        let comp = components(mode);
+        // Ordinary vLLM workers have no `MediaRef.detail` field yet: non-default
+        // detail on video (with or without fps) or image must stay on router.
+        for (p, expected) in [
+            (
+                video(Some(ImageDetail::High), Some(2.0)),
+                MmProcessing::Router,
+            ),
+            (video(Some(ImageDetail::Low), None), MmProcessing::Router),
+            (video(Some(ImageDetail::High), None), MmProcessing::Router),
+            (image(Some(ImageDetail::High)), MmProcessing::Router),
+            (video(Some(ImageDetail::Auto), None), MmProcessing::Worker),
+            (video(None, None), MmProcessing::Worker),
+        ] {
+            assert_eq!(
+                resolve_mm_processing(&comp, &vllm_fleet, MODEL, &p, &placeholders).ok(),
+                Some(expected),
+                "vllm mode={mode:?}"
+            );
+        }
+        // SGLang Managed EPD (`PreparedInput`) carries `ImageOption.detail` for
+        // unhinted images and videos in both `auto` and `worker` modes.
+        for p in [
+            video(Some(ImageDetail::High), None),
+            video(Some(ImageDetail::Low), None),
+            image(Some(ImageDetail::High)),
+        ] {
+            assert_eq!(
+                resolve_mm_processing(&comp, &sglang_epd_fleet, MODEL, &p, &placeholders).ok(),
+                Some(MmProcessing::Worker),
+                "sglang epd mode={mode:?}"
+            );
+        }
+    }
+}
+
 /// A hinted image of a family the engine's processor does not expand is
 /// pinned to the gateway's own pipeline, whose forwarding needs every media
 /// worker on it. A fleet whose media workers all say they apply hints, one
