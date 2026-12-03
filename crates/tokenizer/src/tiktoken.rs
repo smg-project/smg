@@ -1604,15 +1604,13 @@ fn encode_piece(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
-    if allow_special {
-        let (ids_of_piece, _) = bpe
-            .get()?
-            .encode(piece, allowed)
-            .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
-        ids.extend(ids_of_piece);
-    } else {
-        ids.extend(bpe.get()?.encode_ordinary(piece));
-    }
+    let none = HashSet::new();
+    let recognized = if allow_special { allowed } else { &none };
+    let (ids_of_piece, _) = bpe
+        .get()?
+        .encode(piece, recognized)
+        .map_err(|e| Error::msg(format!("tiktoken encode failed: {e}")))?;
+    ids.extend(ids_of_piece);
     Ok(())
 }
 
@@ -2139,6 +2137,25 @@ mod tests {
         sequence::Sequence,
         traits::{Decoder, Encoder, Tokenizer},
     };
+
+    /// A limit of the file's own pattern engine met on a text piece answers
+    /// the encode error, as it does on a control piece.
+    #[test]
+    fn a_limit_of_the_own_pattern_engine_answers_an_error() {
+        let ranks: FxHashMap<Vec<u8>, Rank> =
+            (0u8..=255).map(|b| (vec![b], Rank::from(b))).collect();
+        let core = CoreBPE::new(
+            ranks,
+            FxHashMap::default(),
+            r"\d{1,3}(?=(?:\d{3})*\b)|[a-z]+|\s",
+        )
+        .unwrap();
+        let bpe = OwnEncoder::built(core);
+        let piece = "7".repeat(10_000) + "x";
+        let mut ids = Vec::new();
+        let encoded = encode_piece(&bpe, None, &HashSet::new(), &piece, false, &mut ids);
+        assert!(encoded.is_err());
+    }
 
     const MINIMAL_TIKTOKEN_MODEL: &str = "YQ== 0\nYg== 1\n";
 
