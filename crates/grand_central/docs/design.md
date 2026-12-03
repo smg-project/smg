@@ -5093,8 +5093,9 @@ A pair that must wait for a slot is the gateway's own, as on the HTTP pair route
 A gRPC pair's later decode is asked again too. Behind the prefill's answer the gRPC route makes
 the call's two halves around the same wait, as the HTTP pair router does. The call's frame
 states no runtime and no transport, as the pair's own ask states none. The route's rule holds
-each decode the answer names to the request it built. The call states the body's own id: the
-pair stage of a gateway under a controller keeps that id for it.
+each decode the answer names to the request it built. The call states the body's own id: a
+pair's stage of a gateway that runs an engine keeps that id for it. The gateway's own engine is
+stated the same id where it decides a gRPC pair's decode again, as on the HTTP pair router.
 
 The gRPC encode stage asks the controller for an encode request that carries an item: its pair
 and each item's encoder in one ask, once, with the same wait. The ask goes out ahead of the

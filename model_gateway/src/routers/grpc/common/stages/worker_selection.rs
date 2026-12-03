@@ -586,11 +586,11 @@ impl<'a> SelectionInputs<'a> {
     /// re-select from these.
     ///
     /// The body's `rid` is kept where the sticky key derives from it, and
-    /// where `asked_again` says that the request's decode may be asked of
-    /// the gateway's controller behind its prefill
-    /// ([`WorkerSelectionStage::keeps_the_id_for_a_decode_call`]). That
-    /// call is made for a body that states a `rid` no key derives from,
-    /// and for no other request.
+    /// where `asked_again` says that the request's decode may be asked
+    /// again behind its prefill, of the gateway's own engine or of its
+    /// controller ([`WorkerSelectionStage::keeps_the_id_for_a_decode_call`]).
+    /// That call is made for a body that states a `rid` no key derives
+    /// from, and for no other request.
     fn snapshot(&self, asked_again: impl FnOnce() -> bool) -> RoutingSnapshot {
         RoutingSnapshot {
             context_requirements: self.context_requirements,
@@ -1173,10 +1173,8 @@ impl WorkerSelectionStage {
     /// picked holds none, and reads nothing.
     ///
     /// The encode stage asks no controller for a decode again: a controller
-    /// is asked once for an encode request, and the stage keeps no id for a
-    /// decode's call ([`Self::keeps_the_id_for_a_decode_call`]). Its
-    /// dispatch makes the gateway's own engine's call
-    /// ([`Self::decode_again`]).
+    /// is asked once for an encode request. Its dispatch makes the
+    /// gateway's own engine's call ([`Self::decode_again`]).
     pub(crate) fn decode_decider(&self) -> placement::Decider {
         let own = placement::OwnPlacer(self.policy_registry.engine());
         if self.mode == WorkerSelectionMode::PrefillDecode {
@@ -1187,22 +1185,20 @@ impl WorkerSelectionStage {
     }
 
     /// Whether the routing snapshot keeps the body's `rid` for a pair's
-    /// decode call ([`Self::ask_decode`]): this is the pair stage, and its
-    /// gateway stands under a controller. The call's frame states the id
-    /// the pair's ask stated, and the body is gone where the call is made.
-    /// The encode stage asks for no decode again ([`Self::decode_decider`]),
-    /// and keeps nothing.
+    /// decode call ([`Self::decode_call`]): this is a pair's stage, the
+    /// pair stage or the encode stage, and its gateway runs an engine. The
+    /// call states the id the pair's placement stated, to the gateway's
+    /// own engine and to its controller alike, and the body is gone where
+    /// the call is made. One request has one id: a spec that keys by it
+    /// keys the decode decided again as its pair.
     ///
     /// The selection asks this for a body that states a `rid` no sticky key
     /// derives from ([`SelectionInputs::snapshot`]). Such a request pays
-    /// the test of the stage's mode, and under the pair stage one read of
-    /// who decides. No other request pays for it.
+    /// the test of the stage's mode, and at a pair's stage one read of the
+    /// registry's engine. Under an engine it pays the id's copy too. No
+    /// other request pays for it, and a classic gateway copies nothing.
     fn keeps_the_id_for_a_decode_call(&self) -> bool {
-        self.mode == WorkerSelectionMode::PrefillDecode
-            && matches!(
-                self.pair_decider(None),
-                Some(placement::Decider::Controller(_))
-            )
+        self.mode != WorkerSelectionMode::Regular && self.policy_registry.engine().is_some()
     }
 
     /// The first half of a pair's decode asked of the gateway's controller
@@ -7682,6 +7678,61 @@ mod tests {
         let guards = LoadGuards::new(&plain, None);
         assert_eq!((worker.load(), worker.routing_key_load()), (1, 0));
         drop(guards);
+    }
+
+    /// A pair's stage of a gateway that runs an engine keeps the body's
+    /// `rid` where no sticky key derives from it: the pair stage and the
+    /// encode stage alike. The decode's call behind the prefill then states
+    /// that id, as the pair's placement stated it: one request has one id.
+    /// A classic gateway keeps none at either stage, and its decode's call
+    /// states none.
+    #[tokio::test]
+    async fn a_pairs_stage_keeps_the_bodys_id_for_the_engines_own_decode_call() {
+        const ID: &str = "conversation-1_t2";
+        /// One turn of a pair's stage in `mode` for a body that states
+        /// [`ID`]: what the snapshot keeps of the id, and what the decode's
+        /// call states of it.
+        async fn turn(mode: WorkerSelectionMode, engine: bool) -> [Option<String>; 2] {
+            let registry = Arc::new(WorkerRegistry::new());
+            for (url, side) in [
+                ("grpc://127.0.0.1:8000", WorkerType::Prefill),
+                ("grpc://127.0.0.1:8100", WorkerType::Decode),
+            ] {
+                registry.register(worker(url, side)).unwrap();
+            }
+            let policies = Arc::new(epd_policies(None, engine, false));
+            let no_key = policies.derive_rid_key(Some(ID)).is_none();
+            assert!(no_key, "the sticky override is off");
+            let stage = WorkerSelectionStage::new(Arc::clone(&registry), policies, mode, None);
+            let body = serde_json::json!({"model": "test-model", "text": "Hello", "rid": ID});
+            let mut ctx = prepared_ctx_of(registry, None, body);
+            stage.execute(&mut ctx).await.expect("a pair for the model");
+            let workers = ctx.state.workers.take().expect("the selection");
+            let routing = ctx.state.routing_snapshot.take().expect("the snapshot");
+            let ledger = AttemptLedger::default();
+            let request = RequestAgain {
+                model_id: "test-model",
+                routing: &routing,
+                headers: None,
+                tokens: &[1, 2, 3],
+                wire: grpc_wire(RuntimeType::Sglang),
+                tried: &[],
+                ledger: &ledger,
+                claimed: false,
+            };
+            let decode = workers.decode().expect("a pair's decode");
+            let (stated, _) =
+                stage.decode_call(&request, decode, |call| call.inputs.rid.map(str::to_owned));
+            [routing.rid.clone(), stated]
+        }
+
+        let pair = WorkerSelectionMode::PrefillDecode;
+        let encode = WorkerSelectionMode::EncodePrefillDecode;
+        for mode in [pair, encode] {
+            let id = Some(ID.to_owned());
+            assert_eq!(turn(mode, true).await, [id.clone(), id], "{mode:?}");
+            assert_eq!(turn(mode, false).await, [None, None], "{mode:?}, classic");
+        }
     }
 
     /// The gRPC transport must shed an all-overloaded model with the same
