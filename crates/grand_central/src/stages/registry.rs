@@ -742,6 +742,10 @@ impl StageRegistry {
     /// the model is then answered the key those bindings name alike
     /// ([`AppliedSpec::key_sources_for`]).
     ///
+    /// The validator takes a routing key in such a document over this
+    /// catalog too, on a binding of one profile. Over any other it refuses
+    /// the key as not in this build, by its own path.
+    ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the key its
     /// client's frame states, and the controller derives none. So the word

@@ -404,6 +404,8 @@ impl Controller {
     /// not say the word on its own catalog refuses a pushed document
     /// whose bindings name two keys for one request, by the rule's path,
     /// and keeps the document it ran.
+    /// It refuses one that states a routing key beside a match on such
+    /// a fact too, by the key's path, with one key or with two.
     ///
     /// Its load reports restate no admission's lines: its store runs the
     /// engine's upkeep and no task of the engine, which alone tells the

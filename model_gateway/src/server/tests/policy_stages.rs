@@ -245,6 +245,95 @@ async fn the_start_takes_a_spec_that_matches_by_a_tenant() {
     }
 }
 
+/// The gateway's catalog says the sum of the placing calls, which read a
+/// request's key off the binding that takes the request. So the start
+/// takes a spec that names a routing key, a sessions rule and a shadow
+/// beside a match on the request, over the stock table and over a host's
+/// own. A request is placed by the binding its prompt's size names: the
+/// first binding's shadow is counted once for each long prompt, and never
+/// for a short one. A target source beside such a match ends the start by
+/// the source's path, in the validator's words.
+#[tokio::test]
+async fn the_start_takes_a_routing_key_and_a_shadow_beside_a_match() {
+    const KEY: &str = "x-smg-routing-key";
+    let keyed = |sources: serde_json::Value| {
+        let document: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "default": { "pick": "random" },
+                "twin": { "pick": "round-robin" },
+            },
+            "bindings": [
+                {
+                    "match": { "model": "*", "prompt_tokens": { "min": 8 } },
+                    "profile": "default",
+                    "routing_key": { "sources": sources },
+                    "sessions": { "ttl_s": 600 },
+                    "shadow": "twin",
+                },
+                { "match": { "model": "*" }, "profile": "default" },
+            ],
+        }))
+        .expect("a policy spec");
+        RouterConfig {
+            grand_central: true,
+            policy_spec: Some(document),
+            ..RouterConfig::default()
+        }
+    };
+    for host in tables() {
+        let config = keyed(serde_json::json!([{ "header": KEY }]));
+        let app = build_app_context(&ServerConfig::minimal(config), host)
+            .await
+            .expect("the gateway keys a request by its binding");
+        let engine = app.policy_registry.engine().expect("the engine started");
+        register_workers(&app);
+        let shadowed = || {
+            let mut counted = 0;
+            let _ = engine.shadow_counts(|count| {
+                if count.binding == 0 {
+                    counted += count.count;
+                }
+            });
+            counted
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(KEY, HeaderValue::from_static("conversation-1"));
+        let tokens = [7_u32; 8];
+        for (prompt, counted) in [(&tokens[..], 1), (&tokens[..7], 1), (&tokens[..], 2)] {
+            let inputs = PlacementInputs {
+                tokens: Some(prompt),
+                headers: Some(&headers),
+                ..PlacementInputs::default()
+            };
+            let placed = select_single(
+                &app.worker_registry,
+                &app.policy_registry,
+                MODEL,
+                RoutingPool::HttpRegular,
+                None,
+                inputs,
+                Stated::nothing,
+            );
+            assert!(placed.is_ok(), "{} tokens", prompt.len());
+            assert_eq!(shadowed(), counted, "{} tokens", prompt.len());
+        }
+    }
+    let named = serde_json::json!([
+        { "header": KEY },
+        { "header": "x-smg-target-worker", "target": true },
+    ]);
+    for host in tables() {
+        let ended = refusal(keyed(named.clone()), host).await;
+        assert_eq!(
+            ended,
+            "Grand Central: bindings[0].routing_key.sources[1].target: a target source in a \
+             document that matches by a fact of the request is not in this build"
+        );
+    }
+}
+
 /// The catalog says the gateway states a band with its priority scheduler
 /// on or off. The start takes a spec that matches by a band either way,
 /// over either table, and the engine is told a request's band under the

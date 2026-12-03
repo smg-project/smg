@@ -563,6 +563,10 @@ struct BindingContext<'a> {
     /// Whether a binding of the document matches by a fact of the request
     /// ([`matches_requests`]).
     matches_requests: bool,
+    /// Whether the host keys a request by the request's own binding
+    /// ([`StageRegistry::keying_by_binding`]). One that does not say so
+    /// may key it by its model alone.
+    keys_by_binding: bool,
     /// Whether the host hands the engine the profile a request names
     /// (`StageRegistry::naming_profiles`).
     names_profiles: bool,
@@ -773,12 +777,20 @@ const PLAN_BESIDE_A_REQUEST_MATCH: &str =
     "a plan of several sides in a document that matches by a fact of the request";
 const ROUTING_KEY_BESIDE_A_REQUEST_MATCH: &str =
     "a routing key in a document that matches by a fact of the request";
+const TARGET_BESIDE_A_REQUEST_MATCH: &str =
+    "a target source in a document that matches by a fact of the request";
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
     "a shadow in a document that matches by a fact of the request";
+const SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
+    "a shadow that reads who holds a prompt in a document that matches by a fact of the request";
 const RING_BESIDE_A_REQUEST_MATCH: &str =
     "a hash ring in a document that matches by a fact of the request";
 const SECOND_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request";
+const ROUTING_KEY_UNDER_A_PAIR: &str =
+    "a routing key on a binding of the pd-pair plan in a document that matches by a fact of the request";
+const SHADOW_UNDER_A_PAIR: &str =
+    "a shadow on a binding of the pd-pair plan in a document that matches by a fact of the request";
 
 /// What this build lacks on a binding of a plan of several sides in a
 /// document that matches by a fact of the request, as a refusal prints it
@@ -851,12 +863,9 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 
 /// Notes what this build lacks in the binding `b` of a document one of
 /// whose bindings matches by a fact of the request. Such a document's
-/// engine finds a request's binding by the request where it decides. What
-/// a host reads of a binding ahead of the request's facts is still asked
-/// of the model alone: a routing key's sources and a shadow's word. So each
-/// of the two is refused there, by its own path, on every binding of the
-/// document, and so is a plan of several sides this build does not decide
-/// there ([`plan_lacks_beside_request_match`]). A canary is taken: the
+/// engine finds a request's binding by the request where it decides. A
+/// plan of several sides this build does not decide there is refused by
+/// its path ([`plan_lacks_beside_request_match`]). A canary is taken: the
 /// engine asks it of a request where the decision finds the request's
 /// binding. The binding a named profile stands in is found by the request
 /// too, where the call that takes a name places it
@@ -878,6 +887,26 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// holds the bindings one request can be taken by to one key
 /// ([`check_keys_alike`]).
 ///
+/// A routing key is taken on a binding of one profile under a host that
+/// says the word (`keys_by_binding` of the context): the key's sources
+/// are read off the binding that takes the request. Under a host that
+/// does not say it the key stays refused, by its own path: the check of
+/// one key reads the bindings' rules, and counts on that refusal.
+///
+/// A target source in a key that is taken stays refused, by the source's
+/// own path, on every binding of the document. The number a request names
+/// its worker by is read of the model alone, ahead of the request's facts.
+/// Under a model whose first binding asks a fact it would not be read,
+/// and the request would be placed as one that names no worker.
+///
+/// The shadow of a binding of one profile is taken: the engine asks it of
+/// a request behind the decision that finds the request's binding. One
+/// whose profile reads who holds a prompt (`holders` of the context) is
+/// refused by the shadow's path. A list keeps one table of holders, named
+/// for the profiles that decide its model's requests
+/// ([`check_holders_alike`]), and such a shadow is owed rows named for
+/// itself, which no caller builds.
+///
 /// A binding of a plan of several sides is decided there, by the request's
 /// own binding: a pair's at each of its decisions, and an encode request's
 /// at its pass, which decides its pair inside. Two things stand refused
@@ -889,6 +918,15 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 /// model's requests can take name one decode profile
 /// ([`check_pairs_alike`]).
 ///
+/// A routing key and a shadow stand refused on such a binding too, each
+/// by its own path. A `pd-pair` binding's key is refused in words that
+/// name its plan under a host that keys by the request's binding: no
+/// case of this build holds a pair's two decisions to one key read by its
+/// own binding's sources. Its shadow is refused in such words under every
+/// host: a pair's sides ask their shadows of the model alone. An `epd`
+/// binding's key and shadow are refused in the words they had under
+/// every plan.
+///
 /// A binding of a plan of several sides matches by a tenant or a priority
 /// band as a binding of one profile does, under a host that states that
 /// fact: the host's word is said of each request, a pair's and an encode
@@ -896,7 +934,7 @@ fn plan_lacks_beside_request_match(plan: PlanName, by_request: bool) -> Option<&
 ///
 /// A canary stands refused on such a binding too, by the canary's path and
 /// in words that name its plan. A pair's canary decides both of the pair's
-/// decisions, and a later decode whose request no binding takes asks the
+/// decisions, and a later decode whose request no binding takes goes by the
 /// canary of the first binding its model's requests can take, which may be
 /// another binding's, or none. An encode request's pair is decided as a
 /// pair is. Under a host that takes no pair's canary the canary's own
@@ -911,26 +949,45 @@ fn note_beside_request_match(
     if let Some(lacks) = plan_lacks_beside_request_match(plan, cx.pairs_by_request) {
         deferred.note(at.field("plan"), lacks);
     }
-    let beside = [
-        (
-            "routing_key",
-            b.routing_key.is_some(),
-            ROUTING_KEY_BESIDE_A_REQUEST_MATCH,
-        ),
-        ("shadow", b.shadow.is_some(), SHADOW_BESIDE_A_REQUEST_MATCH),
-    ];
-    for (field, stated, what) in beside {
-        if stated {
+    // Under a host that does not key by the request's binding the key is
+    // noted in the words of every plan.
+    let routing_key = b.routing_key.as_ref().and(match plan {
+        PlanName::Single if cx.keys_by_binding => None,
+        PlanName::PdPair if cx.keys_by_binding => Some(ROUTING_KEY_UNDER_A_PAIR),
+        _ => Some(ROUTING_KEY_BESIDE_A_REQUEST_MATCH),
+    });
+    // Whether the profile of a name reads who holds a prompt.
+    let holds = |name: &str| {
+        let place = cx.profiles.get(name).copied();
+        let named = place.and_then(|place| cx.holders.get(usize::from(place)));
+        named.is_some_and(Option::is_some)
+    };
+    let shadow = b.shadow.as_ref().and_then(|shadow| match (plan, shadow) {
+        (PlanName::Single, ShadowSpec::Profile(name)) => {
+            holds(name).then_some(SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH)
+        }
+        (PlanName::PdPair, _) => Some(SHADOW_UNDER_A_PAIR),
+        _ => Some(SHADOW_BESIDE_A_REQUEST_MATCH),
+    });
+    let beside = [("routing_key", routing_key), ("shadow", shadow)];
+    for (field, lacks) in beside {
+        if let Some(what) = lacks {
             deferred.note(at.field(field), what);
         }
+    }
+    // A key names no target beside its sources. Where the key itself is
+    // refused, its own note stands ahead of this one.
+    let key = b.routing_key.as_ref();
+    let sources = key.map_or(&[][..], |block| &block.sources[..]);
+    if let Some(target) = sources.iter().position(|source| source.target) {
+        let source = At::new(format!("{}.routing_key.sources[{target}]", at.0));
+        deferred.note(source.field("target"), TARGET_BESIDE_A_REQUEST_MATCH);
     }
     let Some(under) = UnderAPlan::of(plan) else {
         return;
     };
     for (side, profile) in &b.profiles {
-        let place = cx.profiles.get(profile.as_str()).copied();
-        let named = place.and_then(|place| cx.holders.get(usize::from(place)));
-        if named.is_some_and(Option::is_some) {
+        if holds(profile) {
             let path = at.sub("profiles").field(side);
             deferred.note(path, under.holders);
         }
@@ -2111,6 +2168,7 @@ impl PolicySpec {
                 by_assignment: &by_assignment,
                 stated,
                 matches_requests,
+                keys_by_binding: catalog.keys_by_binding(),
                 names_profiles: catalog.names_profiles(),
                 issues_session_ids: catalog.issues_session_ids(),
                 holds_labels: catalog.holds_labels(),

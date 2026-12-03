@@ -33,7 +33,10 @@
 //! the engine's own lookup finds: where a request's draw is asked
 //! ([`Engine::drawn_by_request`]) and where it is decided
 //! ([`Engine::decide_by_request`]). A canary decides for its own binding
-//! alone.
+//! alone. Where a binding of the model names a shadow, that decision keeps
+//! the place of the binding it found
+//! ([`Engine::decide_keeping_by_request`]): the binding's shadow reads the
+//! same find.
 //!
 //! **What this build decides.** A canary of a binding of one profile whose
 //! canary profile decides over what a decision of the binding's own
@@ -77,8 +80,8 @@ pub(super) const OWN: u8 = 0;
 pub(super) const TAKEN: u8 = 1;
 /// The canary is asked of the request where the decision finds its
 /// binding, and decides the request it takes
-/// ([`Engine::decide_by_request`]).
-#[cfg(feature = "in-process")]
+/// ([`Engine::decide_by_request`]). The entries' body names the word for
+/// its keeping form ([`Engine::decide_keeping_by_request`]).
 pub(super) const ASKED: u8 = 2;
 
 /// The requests a canary decides, by the one form its document writes.
@@ -619,5 +622,36 @@ impl Engine {
         scratch: &mut Scratch,
     ) -> Decision {
         self.decide_as::<false, ASKED>(facts, pool, candidates, cx, scratch)
+    }
+
+    /// [`Self::decide_by_request`] for a request whose own binding's shadow
+    /// may be asked behind it: a binding the model's requests can take
+    /// names a shadow ([`Self::SHADOW_BY_REQUEST`]). It makes the same
+    /// decision, as the keeping entry makes its own
+    /// ([`Self::decide_keeping`]): under a sessions rule the scratch keeps
+    /// what the decision learned of the request's key.
+    ///
+    /// The scratch keeps one thing more: the place of the binding this
+    /// decision's lookup found, where that binding's own profile decided.
+    /// The request's shadow is asked of that place
+    /// ([`Self::shadow_found`], [`Self::shadow_kept`]), so the binding is
+    /// found once a request, and its canary and its shadow read that one
+    /// find. No place is kept where the canary took the request, where no
+    /// binding took it, and where the decision answered ahead of its
+    /// lookup: a place an earlier decision left is forgotten first.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn decide_keeping_by_request(
+        &self,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        candidates: &[Candidate],
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        // No reading and no place yet: what an earlier decision left is no
+        // word of this request.
+        scratch.sessions_found.forget();
+        scratch.found = None;
+        self.decide_as::<true, ASKED>(facts, pool, candidates, cx, scratch)
     }
 }

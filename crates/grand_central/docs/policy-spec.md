@@ -563,9 +563,10 @@ In this build a spec that states one of the four is refused where it also holds 
 
 | Beside the field | The refusal names |
 |---|---|
-| A binding with a `routing_key`. | `bindings[N].routing_key` |
+| A binding with a `routing_key`, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].routing_key` |
+| A `routing_key` with a target source, in any host. | `bindings[N].routing_key.sources[M].target` |
 | A binding with `sessions` whose key another binding of the same requests does not name, in a host whose catalog does not say `keying_by_binding`. | `bindings[N].sessions` |
-| A binding with a `shadow`. | `bindings[N].shadow` |
+| A binding whose `shadow` profile has `prefix-affinity` or `warmup-slice`. | `bindings[N].shadow` |
 | A profile with `consistent-hash`. | `profiles.NAME` |
 | A second profile with `prefix-affinity` or `warmup-slice` for one model's requests, which reads rows of its own, in a host whose catalog does not say `asking_by_placing_calls`. | `bindings[N].profile` or `bindings[N].profiles.single`, the later binding |
 
@@ -597,6 +598,10 @@ A binding of such a spec can name a `canary`. [A canary profile](#a-canary-profi
 A binding of such a spec can say `override: allowed` too. [A request that names its profile](#a-request-that-names-its-profile) says which binding's word counts there.
 
 A binding of such a spec can state a `sessions` rule. A host whose catalog says `StageRegistry::keying_by_binding` takes rules of two keys on the bindings one request can be taken by. Any other host holds them to one key. [Sessions](#sessions) says how its keys and its pins go there, and which hosts say the word.
+
+A binding of such a spec can name a `routing_key` in such a host too. [The request's key](#the-requests-key) says whose sources read a request there.
+
+A `single` binding of such a spec can name a `shadow`. [A shadow profile](#a-shadow-profile) says whose shadow decides behind a request there.
 
 ### A pair beside a match on the request
 
@@ -641,7 +646,9 @@ In this build such a spec is refused where it holds one of these:
 | A `pd-pair` or `epd` binding, in the standalone service. | `bindings[N].plan` |
 | A side of either plan whose profile holds `prefix-affinity` or `warmup-slice`. | `bindings[N].profiles.prefill`, `bindings[N].profiles.decode` or `bindings[N].profiles.encode` |
 | A `pd-pair` or `epd` binding that says `override: allowed`. | `bindings[N].override` |
+| A `pd-pair` or `epd` binding with a `routing_key`, in any host. | `bindings[N].routing_key` |
 | A `pd-pair` or `epd` binding with a `canary`, in any host. | `bindings[N].canary` |
+| A `pd-pair` or `epd` binding with a `shadow`, in any host. | `bindings[N].shadow` |
 | Two bindings that can take one model's requests, under two plans. | `bindings[N].plan`, the later binding's |
 | Two such bindings with two decode profiles. | `bindings[N].profiles.decode`, the later binding's |
 | Two such `epd` bindings with two encode profiles. | `bindings[N].profiles.encode`, the later binding's |
@@ -988,6 +995,15 @@ bindings:
 - Without it, the rule's own headers are the sources.
 - A binding with neither gives its requests no key.
 
+**Beside a match on the request.** A spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can name a `routing_key` in a host whose catalog says `StageRegistry::keying_by_binding`:
+
+- A request's key is read off the sources of the binding that takes the request. So two bindings of one model can read two headers.
+- A request whose binding names no source carries no key, whichever of its model's bindings names one.
+- Over any other catalog the validator refuses the block by its path, `bindings[N].routing_key`. Such a host reads one key by the model, and this build holds its bindings to that key by their `sessions` rules alone.
+- A target entry is refused there in every host, by its path, `bindings[N].routing_key.sources[M].target`. The number is read by the model alone, ahead of the request's facts.
+- A binding under `pd-pair` or `epd` cannot name the block there yet, in any host. No case of this build holds a pair's two decisions to one key read by its own binding's sources.
+- [Sessions](#sessions) names the hosts that say the word.
+
 ### A ring that holds a key across the overload veto
 
 A plain ring under `single` can keep a key on its worker while that worker is over its thresholds. All of these must hold:
@@ -1022,6 +1038,16 @@ A `single` binding can name a second profile, as in `shadow: next`. An apply in 
 - A request placed with an encode side shadows no side at its first decision. One that names a worker and is answered as a pair is shadowed as a pair.
 - Name a profile that no binding uses live.
 - A shadow profile can hold a [plugin](#plugins) stage: a `single` binding's, and each side's of a pair.
+
+**Beside a match on the request.** A `single` binding of a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes) can name a shadow, in every host:
+
+- The shadow is its binding's. The engine finds a request's binding once, and that binding's shadow decides behind the live decision.
+- A binding's canary is asked first there too. The shadow is asked for the requests the canary does not decide.
+- The count is the binding's, by its position, as under any spec.
+- A request whose binding names no shadow asks none, whichever of its model's bindings names one. It takes the whole decision all the same, as a shadowed request does.
+- A shadow profile that holds `prefix-affinity` or `warmup-slice` is refused there by its path, `bindings[N].shadow`. No caller names such a shadow rows of its own.
+- A binding under `pd-pair` or `epd` cannot name a shadow there, in any host. A pair's sides ask their shadows by the model alone.
+- `Engine::shadow`, which a host calls itself, answers none for a model whose first binding matches on such a fact.
 
 **A plugin stage in a shadow.**
 
@@ -1121,9 +1147,9 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 
 **Beside a match on the request.** A canary can stand in a spec that [matches on a fact of the request](#what-a-match-on-the-request-changes), on any of its bindings of one profile:
 
-- A `pd-pair` or an `epd` binding of such a spec names no canary yet. The validator refuses it at `canary`: a later decode whose request no binding takes would ask the canary of another binding.
+- A `pd-pair` or an `epd` binding of such a spec names no canary yet. The validator refuses it at `canary`: a later decode whose request no binding takes would follow the canary of another binding.
 - The first binding whose match holds takes the request. Then that binding's canary takes the request or leaves it. A canary decides for its own binding alone.
-- Such a spec holds no `routing_key` yet. Under a `sessions` rule there, a canary by `percent` draws a keyed request by its key, read off the binding that takes the request. So a session stays on one side.
+- A canary by `percent` draws a keyed request by its key there, read off the binding that takes the request. The key comes of that binding's `routing_key`, or of its `sessions` rule's own headers. So a session stays on one side.
 - A request that carries no key is drawn by its decision's seed.
 - The SMG gateway seeds each decision anew. So one prompt sent twice can fall on both sides.
 - A host that states a request's seed itself keeps the request on one side while it states that seed.
