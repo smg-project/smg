@@ -16,7 +16,7 @@
 //!   prefix-cache reset is built on it by the adapter.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ops::ControlFlow,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
@@ -639,6 +639,10 @@ struct ClientInner<P: EngineProtocol> {
     /// written) and their payload bytes, for the bound.
     waiting_adds: AtomicUsize,
     waiting_add_bytes: AtomicUsize,
+    /// When each waiting add-request was queued, oldest first: one entry per
+    /// frame `waiting_adds` counts, pushed in the order the frames enter the
+    /// input queue and popped as the writer takes them.
+    waiting_since: Mutex<VecDeque<Instant>>,
     /// Logical payload bytes held by queued frames and the active write.
     retained_input_bytes: Arc<AtomicUsize>,
     /// Data allowance: [`ENGINE_INPUT_RETAINED_BYTES`] unless
@@ -934,7 +938,10 @@ impl<P: EngineProtocol> ClientInner<P> {
 
     /// Admit an add-request of `bytes` to the input queue. Free while the
     /// zeromq accepts frames locally; once admission has stalled for a whole
-    /// send window (the transport-owned payload budget is full), a request that would take the waiting
+    /// send window (the transport-owned payload budget is full), or the oldest
+    /// waiting add-request has waited a whole window behind writes that each
+    /// finished inside one (an input that accepts, but slower than the adds
+    /// come), a request that would take the waiting
     /// add-requests past the queue bound is refused at once with
     /// [`Error::EngineInputFull`]: it is better served elsewhere than parked
     /// here for the death window, and the frames already waiting keep their
@@ -949,10 +956,14 @@ impl<P: EngineProtocol> ClientInner<P> {
     /// engines and can return [`Error::EngineInputBytesFull`].
     fn admit_add(&self, bytes: usize) -> Result<()> {
         let send_timeout = *self.send_timeout.lock();
-        let blocked = self
-            .writing_since
-            .lock()
-            .is_some_and(|since| since.elapsed() >= send_timeout);
+        // The write in progress pending a whole window, or the oldest add
+        // waiting behind the writes for one.
+        let writing_since = *self.writing_since.lock();
+        let oldest_waiting = self.waiting_since.lock().front().copied();
+        let blocked = [writing_since, oldest_waiting]
+            .into_iter()
+            .flatten()
+            .any(|since| since.elapsed() >= send_timeout);
         if !blocked {
             return Ok(());
         }
@@ -1080,9 +1091,13 @@ impl<P: EngineProtocol> ClientInner<P> {
                 usize::MAX
             },
         )?;
-        if let Some(bytes) = counted {
+        // Held across the send, so the queue times are in the order the frames
+        // enter the input queue, which is the order the writer pops them.
+        let mut waiting_since = counted.map(|_| self.waiting_since.lock());
+        if let (Some(bytes), Some(waiting_since)) = (counted, waiting_since.as_mut()) {
             self.waiting_adds.fetch_add(1, Ordering::AcqRel);
             self.waiting_add_bytes.fetch_add(bytes, Ordering::AcqRel);
+            waiting_since.push_back(Instant::now());
         }
         self.input_tx
             .send(InputFrame {
@@ -1097,9 +1112,10 @@ impl<P: EngineProtocol> ClientInner<P> {
             .map_err(|_writer_gone| {
                 // A failed enqueue was never popped by the writer. Return its
                 // waiting charge here; RetainedInput returns payload bytes.
-                if let Some(bytes) = counted {
+                if let (Some(bytes), Some(waiting_since)) = (counted, waiting_since.as_mut()) {
                     self.waiting_adds.fetch_sub(1, Ordering::AcqRel);
                     self.waiting_add_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                    waiting_since.pop_back();
                 }
                 Error::ClientClosed {
                     message: "the engine input writer ended".to_string(),
@@ -1387,6 +1403,7 @@ impl<P: EngineProtocol> Client<P> {
             input_budget: Arc::new(InputBudget::default()),
             waiting_adds: AtomicUsize::new(0),
             waiting_add_bytes: AtomicUsize::new(0),
+            waiting_since: Mutex::new(VecDeque::new()),
             retained_input_bytes: Arc::new(AtomicUsize::new(0)),
             input_byte_limit: AtomicUsize::new(ENGINE_INPUT_RETAINED_BYTES),
             writing_since: Mutex::new(None),
@@ -2386,6 +2403,7 @@ async fn run_input_writer<P: EngineProtocol>(
         if let Some(bytes) = frame.counted {
             inner.waiting_adds.fetch_sub(1, Ordering::AcqRel);
             inner.waiting_add_bytes.fetch_sub(bytes, Ordering::AcqRel);
+            inner.waiting_since.lock().pop_front();
         }
         let death_timeout = *inner.input_death_timeout.lock();
         *inner.writing_since.lock() = Some(Instant::now());

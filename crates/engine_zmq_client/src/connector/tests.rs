@@ -3111,6 +3111,71 @@ async fn a_blocked_input_refuses_add_requests_past_the_byte_bound() {
     assert_eq!(adds, ["req-large", "req-small"], "{seen:?}");
 }
 
+/// An input that accepts every frame inside its window, but slower than the
+/// adds come, refuses past the byte bound: the oldest waiting add has waited
+/// a whole window although no single write did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_input_that_keeps_accepting_still_refuses_past_the_byte_bound() {
+    const PADDING: usize = 5;
+    let (client, mut engine, _ns) = connect().await;
+    client.set_send_timeout(SEND_WINDOW);
+    client.set_input_queue_limit(usize::MAX, 1 << 20);
+    for _ in 0..PADDING {
+        let (request, aux) = large_request("slow-padding");
+        client
+            .inner
+            .queue_frame(
+                &EngineId::from_engine_index(0),
+                VllmProtocol::add_frame(),
+                encode_msgpack(&request).unwrap(),
+                aux,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    // Each frame is read within half a window of the last: no write stalls
+    // a whole window.
+    #[expect(clippy::disallowed_methods, reason = "the reader is awaited below")]
+    let reader = tokio::spawn(async move {
+        for _ in 0..=PADDING {
+            engine.recv().await.unwrap();
+            tokio::time::sleep(SEND_WINDOW / 2).await;
+        }
+        engine
+    });
+    // Neither add passes the bound alone; together they do.
+    let behind = client.submit_with_aux(
+        request_for("req-behind", 0),
+        vec![Bytes::from(vec![0u8; 512 << 10])],
+    );
+    let (behind, big) = tokio::join!(behind, async {
+        tokio::time::sleep(SEND_WINDOW + SEND_WINDOW / 3).await;
+        let started = std::time::Instant::now();
+        let result = client
+            .submit_with_aux(
+                request_for("req-big", 0),
+                vec![Bytes::from(vec![0u8; 768 << 10])],
+            )
+            .await;
+        (result, started.elapsed())
+    });
+    let error = behind.err().expect("the add waits behind the padding");
+    assert!(
+        matches!(error, Error::EngineInputBlocked { .. }),
+        "{error:?}"
+    );
+    let (big, waited) = big;
+    let error = big.err().expect("the waiting payload would pass the bound");
+    assert!(matches!(error, Error::EngineInputFull { .. }), "{error:?}");
+    assert!(
+        waited < SEND_WINDOW / 2,
+        "refused at once, not after a window: {waited:?}"
+    );
+    assert!(client.is_alive());
+    drop(reader.await.unwrap());
+}
+
 /// The silence watchdog counts from the moment work became in flight when
 /// no output came since: a request registered just before its tick, whose
 /// first output takes longer than the tick's remainder, is served, not
