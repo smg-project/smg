@@ -277,6 +277,24 @@ fn a_request_the_engine_rejects_after_its_first_chunk_is_a_validation_error() {
     assert_eq!(router_error_reason(&rendered), "invalid_request");
 }
 
+/// A worker's refusal of a constraint that arrives on the stream (a grammar
+/// the engine failed to compile after the call returned) names itself in the
+/// SSE event as the collected answer's 400 does, on either side of a pair.
+#[test]
+fn a_constraint_refusal_on_the_stream_carries_the_refusals_code() {
+    let why = "Invalid structured outputs: the grammar failed to compile: Invalid range";
+    let refusal = smg_grpc_client::constraint_refused_status(why);
+    for failure in [
+        StreamFailure::upstream(refusal.clone(), 0),
+        StreamFailure::prefill(refusal.clone()),
+    ] {
+        assert_eq!(failure.code(), Some("unsupported_constraint"));
+    }
+    // An INVALID_ARGUMENT without the trailer is no refusal.
+    let plain = tonic::Status::invalid_argument(why);
+    assert_eq!(StreamFailure::upstream(plain, 0).code(), None);
+}
+
 /// The gateway's own request timeout names itself in the event as its
 /// 504 does; a deadline the engine reports has no code of its own.
 #[test]
