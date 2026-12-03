@@ -57,6 +57,18 @@ fn bounds_crossed_are_named_as_the_public_api_names_them() {
             "Expected an array with maximum length 4, but got an array with length 5",
         ),
         (
+            "stop",
+            json!(["a", "s".repeat(1025)]),
+            "stop_sequence_too_long",
+            "each stop sequence must be at most 1024 bytes, but one is 1025 bytes",
+        ),
+        (
+            "stop",
+            json!("s".repeat(1025)),
+            "stop_sequence_too_long",
+            "each stop sequence must be at most 1024 bytes, but one is 1025 bytes",
+        ),
+        (
             "messages",
             json!([]),
             "empty_array",
@@ -82,6 +94,7 @@ fn bounds_crossed_are_named_as_the_public_api_names_them() {
         ("top_p", json!(1.0)),
         ("top_p", json!(0.1)),
         ("stop", json!(["a", "b", "c", "d"])),
+        ("stop", json!(["s".repeat(1024)])),
     ] {
         let mut body = base.clone();
         body[field] = value;
