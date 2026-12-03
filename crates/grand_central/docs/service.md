@@ -313,6 +313,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A realtime session's set-up is not asked either. The gateway's own engine places it as a `single` request of its model. The service holds no lease of it and counts no send of it.
 - A pushed spec goes in force under the next generation number of the gateway's own engine. A push the gateway refuses is answered in the refusal's words, and the spec in force stays.
 - A spec the gateway runs already is answered taken and is not applied again, so a session dialed again costs no generation.
+- A pushed spec can be an [audit's](guarantees.md#an-audit): the standing spec with the audit's shadows, under profile names that begin with `audit/`. The gateway takes it as it takes every pushed spec.
 - One reader takes the pushes. If it ends, the gateway logs one error and runs the spec in force until it starts again.
 - At its shutdown the gateway leaves the service behind its drain. It ends its reader and its link and waits for both, so the service reads the session's end then.
 - A pushed spec also rules how the gateway pairs and whether its routes shed: its `plans.pd-pair.pairing` and its bindings' `shed_when_all_vetoed`. Where the bindings differ on the shed word, the routes steer.

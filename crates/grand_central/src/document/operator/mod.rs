@@ -2,15 +2,17 @@
 //!
 //! A host applies its start's document through [`DocumentManager::apply`]. It
 //! can read the running document and status and check another document with a
-//! dry run. Without a spec store, an enforce and a rollback are refused. A host
-//! that runs a document and keeps no store for it checks another against the
-//! one it runs with [`dry_run_against`]. The calls run on the caller's thread.
+//! dry run. Without a spec store, an enforce, an audit and a rollback are
+//! refused. A host that runs a document and keeps no store for it checks
+//! another against the one it runs with [`dry_run_against`]. The calls run on
+//! the caller's thread.
 //!
 //! A host that starts from a file names the file's form with [`Format::of`]
 //! and reads the file's bytes with [`Format::read`]: the read every source's
 //! document passes, an apply's too.
 
 mod answers;
+mod audit;
 mod document_manager;
 pub(crate) mod reader;
 #[cfg(feature = "controller")]

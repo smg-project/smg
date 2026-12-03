@@ -530,6 +530,37 @@ impl Generations {
         document: Vec<u8>,
         format: Format,
     ) -> Result<EnforceOutcome, Unanswered> {
+        self.written_in_turn(expected, document, format, DocumentManager::enforce)
+            .await
+    }
+
+    /// [`DocumentManager::audit`] off the runtime's workers, as an enforce
+    /// runs ([`Generations::enforce_in_turn`]): behind the write calls
+    /// that came first, with the same two refusals at once.
+    pub(crate) async fn audit_in_turn(
+        self: &Arc<Self>,
+        expected: String,
+        document: Vec<u8>,
+        format: Format,
+    ) -> Result<EnforceOutcome, Unanswered> {
+        self.written_in_turn(expected, document, format, DocumentManager::audit)
+            .await
+    }
+
+    /// One write of a call's document, `write`, in the write calls' turn
+    /// ([`Generations::in_turn`]): an enforce's or an audit's.
+    async fn written_in_turn(
+        self: &Arc<Self>,
+        expected: String,
+        document: Vec<u8>,
+        format: Format,
+        write: fn(
+            &DocumentManager,
+            &str,
+            Vec<u8>,
+            Format,
+        ) -> Result<EnforceOutcome, EnforceRefused>,
+    ) -> Result<EnforceOutcome, Unanswered> {
         if expected.len() > DIGEST_TEXT_LEN {
             // It names no digest: the guard refuses it.
             self.guarded(&expected)?;
@@ -543,11 +574,8 @@ impl Generations {
                 needs: None,
             });
         }
-        self.in_turn(move |door| {
-            door.enforce(&expected, document, format)
-                .map_err(Into::into)
-        })
-        .await
+        self.in_turn(move |door| write(door, &expected, document, format).map_err(Into::into))
+            .await
     }
 
     /// [`DocumentManager::roll_back`] off the runtime's workers, in the write
@@ -684,8 +712,9 @@ impl Generations {
     /// and the door has its source from here on ([`Generations::bound`]).
     fn defer(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {
         self.admit_deferred(|standing| {
-            let Checked { digest, line, next } =
-                self.pass(standing, &document, format, Line::Claim)?;
+            let Checked {
+                digest, line, next, ..
+            } = self.pass(standing, &document, format, Line::Claim)?;
             if let Some(next) = next {
                 above(standing.0, next.generation())?;
             }
@@ -968,12 +997,14 @@ impl Generations {
         // The standing digest is no part of this pass: the leader's number
         // is taken whatever the document under it.
         let rule = Line::Record(number);
-        let (digest, next) = match self.pass((standing, None), &push.document, format, rule) {
+        let (digest, next, audit) = match self.pass((standing, None), &push.document, format, rule)
+        {
             Ok(Checked {
                 digest,
                 next: Some(next),
+                audit,
                 ..
-            }) => (digest, next),
+            }) => (digest, next, audit),
             Ok(Checked { next: None, .. }) => return Ok(following(turn, None)),
             Err(rejected) => {
                 warn!(
@@ -1003,6 +1034,7 @@ impl Generations {
             document: push.document.clone(),
             format,
             applied,
+            audit,
         };
         Ok(following(turn, Some((next, kept))))
     }

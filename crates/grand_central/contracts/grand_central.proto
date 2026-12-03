@@ -1516,7 +1516,10 @@ message LeaseRow {
 enum ApplyMode {
   APPLY_MODE_UNSPECIFIED = 0;
   APPLY_MODE_ENFORCE = 1;
-  // A new generation runs as the shadow of the current one.
+  // The document serves no request: its profiles run as shadows beside the
+  // bindings of the standing generation, in a new generation its controller
+  // composes of the two. Served under a spec store, as an enforce is. No
+  // dry run of an audit is served.
   APPLY_MODE_AUDIT = 2;
   // Validate and report the needs diff; nothing persisted.
   APPLY_MODE_DRY_RUN = 3;
@@ -1660,10 +1663,12 @@ message ApplyRequest {
 }
 
 // Persisted first, then applied; under `source: file` every answer is
-// read_only: an enforce and a rollback carry the standing number and digest
-// and take nothing. A dry run answers OK whatever its verdict: accepted,
-// with the number the document would run under, which is not reserved, and
-// its digest; or not accepted, with the standing number and digest and one
+// read_only: an enforce, an audit and a rollback carry the standing number
+// and digest and take nothing. Under a spec store an audit's number and
+// digest are those of the generation its controller composed. No mode sets
+// `audit_id`. A dry run answers OK whatever its verdict: accepted, with the
+// number the document would run under, which is not reserved, and its
+// digest; or not accepted, with the standing number and digest and one
 // issue. `needs` is the feed before and after a document that would run.
 message ApplyResult {
   bool accepted = 1;

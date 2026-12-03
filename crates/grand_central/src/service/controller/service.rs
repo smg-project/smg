@@ -1414,17 +1414,22 @@ impl GrandCentral for Service {
     /// `ApplyPolicySpec` by a controller with a spec source, its checks in
     /// one order: the scope, the lead, the mode, the source, the guard, the
     /// document. A replica that does not lead refuses by the leader's name.
-    /// A write states its mode: none is refused by its field, and audit is
-    /// not served by this build. Under a file, which no call writes, an
-    /// enforce answers `read_only` with the standing number and digest,
-    /// whatever its guard and its document. Under a spec store an enforce
-    /// whose `expected_digest` is not the standing one is refused: another
-    /// apply landed first. Any other is persisted, then applied as the next
-    /// generation, one apply at a time ([`Generations::enforce_in_turn`]),
-    /// and answers the number it runs under, or the one issue it was
-    /// refused by. A dry run is guarded alike and answers its document's
-    /// verdict with nothing applied, one dry run at a time
-    /// ([`Generations::dry_run_in_turn`]).
+    /// A write states its mode: none is refused by its field. Under a file,
+    /// which no call writes, an enforce and an audit answer `read_only`
+    /// with the standing number and digest, whatever the guard and the
+    /// document. Under a spec store an enforce whose `expected_digest` is
+    /// not the standing one is refused: another apply landed first. Any
+    /// other is persisted, then applied as the next generation, one apply
+    /// at a time ([`Generations::enforce_in_turn`]), and answers the number
+    /// it runs under, or the one issue it was refused by. An audit is
+    /// guarded alike and takes the same turn
+    /// ([`Generations::audit_in_turn`]): its document serves no request,
+    /// and what is persisted and applied is the standing document with the
+    /// audited profiles beside its bindings as shadows. It answers that
+    /// document's number and digest. A dry run is guarded alike and answers
+    /// its document's verdict with nothing applied, one dry run at a time
+    /// ([`Generations::dry_run_in_turn`]). It checks a document as an
+    /// enforce's: no dry run of an audit is served.
     async fn apply_policy_spec(
         &self,
         request: Request<proto::ApplyRequest>,
@@ -1436,14 +1441,15 @@ impl GrandCentral for Service {
         self.admit(Call::ApplyPolicySpec, &request)?;
         self.leading(Instant::now())?;
         let apply = request.into_inner();
-        let enforce = match proto::ApplyMode::try_from(apply.mode) {
-            Ok(proto::ApplyMode::DryRun) => false,
-            Ok(proto::ApplyMode::Enforce) if generations.writable() => true,
-            Ok(proto::ApplyMode::Enforce) => return Ok(Response::new(read_only(generations))),
-            Ok(proto::ApplyMode::Audit) => {
-                return Err(Status::unimplemented(
-                    "ApplyPolicySpec in audit mode is not served by this build",
-                ));
+        let mode = match proto::ApplyMode::try_from(apply.mode) {
+            Ok(proto::ApplyMode::DryRun) => proto::ApplyMode::DryRun,
+            Ok(write @ (proto::ApplyMode::Enforce | proto::ApplyMode::Audit))
+                if generations.writable() =>
+            {
+                write
+            }
+            Ok(proto::ApplyMode::Enforce | proto::ApplyMode::Audit) => {
+                return Ok(Response::new(read_only(generations)));
             }
             Ok(proto::ApplyMode::Unspecified) | Err(_) => {
                 return Err(Status::invalid_argument(
@@ -1461,17 +1467,7 @@ impl GrandCentral for Service {
         };
         // The guard is the door's to read, behind the turn its pass waits.
         let (expected, document) = (apply.expected_digest, apply.document);
-        let answer = if enforce {
-            let EnforceOutcome {
-                standing,
-                ran,
-                needs,
-            } = generations
-                .enforce_in_turn(expected, document, format)
-                .await
-                .map_err(unanswered)?;
-            verdict(standing, ran, needs, false)
-        } else {
+        let answer = if mode == proto::ApplyMode::DryRun {
             let DryRun {
                 standing,
                 would_run,
@@ -1481,6 +1477,20 @@ impl GrandCentral for Service {
                 .await
                 .map_err(unanswered)?;
             verdict(standing, would_run, needs, !generations.writable())
+        } else {
+            let written = if mode == proto::ApplyMode::Audit {
+                generations.audit_in_turn(expected, document, format).await
+            } else {
+                generations
+                    .enforce_in_turn(expected, document, format)
+                    .await
+            };
+            let EnforceOutcome {
+                standing,
+                ran,
+                needs,
+            } = written.map_err(unanswered)?;
+            verdict(standing, ran, needs, false)
         };
         Ok(Response::new(answer))
     }
