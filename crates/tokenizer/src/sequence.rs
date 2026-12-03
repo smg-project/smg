@@ -90,21 +90,35 @@ fn replacement_run(text: &str, ids: usize) -> bool {
 /// the stream skips and an id the vocabulary lacks render none, every
 /// other id does. An id that renders nothing alone may still render in a
 /// run, as a space byte does that a strip of the first space takes off a
-/// text of its own; such an id renders nothing alone also where no token is
-/// skipped, a skipped one does.
+/// text of its own; whether the stream skips it is read from the special
+/// tokens, since a step of the decoder may take away the text of a special
+/// token that is not skipped as well.
 fn renders_in_window(
     tokenizer: &dyn TokenizerTrait,
     id: TokenIdType,
     skip_special_tokens: bool,
 ) -> bool {
-    let alone = |skip| tokenizer.decode(&[id], skip).ok();
-    match alone(skip_special_tokens) {
-        Some(text) if !text.is_empty() => true,
-        Some(_) => {
-            tokenizer.id_to_token(id).is_some()
-                && (!skip_special_tokens || alone(false).is_some_and(|text| text.is_empty()))
-        }
-        None => false,
+    match tokenizer.decode(&[id], skip_special_tokens) {
+        Ok(text) if !text.is_empty() => true,
+        Ok(_) => tokenizer.id_to_token(id).is_some_and(|token| {
+            let special = tokenizer.get_special_tokens();
+            let named = [
+                &special.bos_token,
+                &special.eos_token,
+                &special.unk_token,
+                &special.sep_token,
+                &special.pad_token,
+                &special.cls_token,
+                &special.mask_token,
+            ];
+            !skip_special_tokens
+                || !named
+                    .into_iter()
+                    .flatten()
+                    .chain(&special.additional_special_tokens)
+                    .any(|name| *name == token)
+        }),
+        Err(_) => false,
     }
 }
 

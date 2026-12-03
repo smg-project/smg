@@ -3534,16 +3534,15 @@ fn decode_stream_sends_no_replacement_character_of_the_prompt_again() {
     }
 }
 
-/// A space byte that a strip of the first space takes off renders nothing
-/// alone and is still a byte of the run it stands in: where the prompt ends
-/// in that space and the first bytes of a character, the stream completes
-/// the character and streams every one behind it as the whole decode reads
-/// them, with no replacement character. An id the vocabulary lacks among
-/// those bytes renders nothing in any run, and leaves the character whole.
+/// A space byte that a strip of the first space, or of the first two, takes
+/// off renders nothing alone and is still a byte of the run it stands in:
+/// where the prompt ends in that space and the first bytes of a character,
+/// the stream completes the character and streams every one behind it as
+/// the whole decode reads them, with no replacement character. An id the
+/// vocabulary lacks among those bytes renders nothing in any run, and
+/// leaves the character whole.
 #[test]
 fn decode_stream_completes_an_open_character_behind_a_space_byte_the_strip_takes_off() {
-    let strip = vec![serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0})];
-    let tokenizer = byte_fallback_full_tokenizer(strip);
     // A space and the first two bytes of `日` (300 is no id of the
     // vocabulary); its last byte, three more `日` and `x`.
     let prompts: [&[u32]; 2] = [&[34, 232, 153], &[34, 232, 300, 153]];
@@ -3553,14 +3552,36 @@ fn decode_stream_completes_an_open_character_behind_a_space_byte_the_strip_takes
     }
     steps.push(1);
     let want = format!("{}x", "\u{65e5}".repeat(4));
-    for (prompt, skip) in prompts.into_iter().flat_map(|p| [(p, true), (p, false)]) {
-        let whole = tokenizer.decode(&[prompt, &steps].concat(), skip);
-        assert_eq!(whole.unwrap(), want, "prompt {prompt:?} skip={skip}");
-        let chunks = decode_stream_chunks(&tokenizer, prompt, &steps, skip);
+    for start in [1, 2] {
+        let strip = serde_json::json!({"type": "Strip", "content": " ", "start": start, "stop": 0});
+        let tokenizer = byte_fallback_full_tokenizer(vec![strip]);
+        for (prompt, skip) in prompts.into_iter().flat_map(|p| [(p, true), (p, false)]) {
+            let case = format!("strip {start} prompt {prompt:?} skip={skip}");
+            let whole = tokenizer.decode(&[prompt, &steps].concat(), skip);
+            assert_eq!(whole.unwrap(), want, "{case}");
+            let chunks = decode_stream_chunks(&tokenizer, prompt, &steps, skip);
+            assert_eq!(chunks.concat(), want, "{case}: {chunks:?}");
+        }
+    }
+}
+
+/// A special token renders nothing in a window where the stream skips it
+/// and where a step of the decoder takes its text away: skipped, it leaves
+/// the prompt bytes around it to complete their literal replacement
+/// character with the stream's byte, text of the stream; not skipped, it
+/// ends their run, and the stream's byte renders a replacement character
+/// of its own.
+#[test]
+fn decode_stream_skips_a_special_token_a_decoder_step_also_takes_away() {
+    let replace =
+        vec![serde_json::json!({"type": "Replace", "pattern": {"String": "[EOS]"}, "content": ""})];
+    let tokenizer = byte_fallback_full_tokenizer(replace);
+    let rows: [&[u32]; 2] = [&[241, 258, 193], &[257, 241, 258, 193]];
+    for (prompt, skip) in rows.into_iter().flat_map(|p| [(p, true), (p, false)]) {
         assert_eq!(
-            chunks.concat(),
-            want,
-            "prompt {prompt:?} skip={skip}: {chunks:?}"
+            decode_stream_chunks(&tokenizer, prompt, &[191, 1], skip).concat(),
+            "\u{FFFD}x",
+            "prompt {prompt:?} skip={skip}"
         );
     }
 }
