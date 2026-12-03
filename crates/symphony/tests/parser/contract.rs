@@ -1353,6 +1353,12 @@ const M3_OUTPUTS: &[&str] = &[
      ]<]minimax[>[</city>]<]minimax[>[</tool_call>",
     "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\nsee</invoke> there\n\
      </tool_call>",
+    // A closing tag between invokes that something ends before its `>`: the separator, the
+    // block's close, and the end of the output.
+    "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci]<]minimax[>[\
+     <invoke name=\"g\"></invoke>\n</tool_call>",
+    "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci</tool_call>",
+    "<tool_call>\n<invoke name=\"get_weather\"><city>Paris</city></invoke>\n</ci",
     "<tool_call>\nprose where an invoke should be\n</tool_call>",
     "</mm:think>Hello, no call.]<]minimax[>[ And a stray separator.",
     "Plain prose with no marker at all.",
@@ -2774,11 +2780,14 @@ fn check_well_formed(subject: &Subject, text: &str, cuts: &[usize], events: &[Ev
                     MalformedReason::OpenAtTheStop | MalformedReason::OpenAtTheMarker
                 ) && text.text.is_empty();
                 after_the_stops_word = stops_word;
-                // A word of a reading that costs the call nothing (an element left open, closed
-                // with what it holds): the call stays whole, and its end checks its arguments as
-                // for a call no word was said about. No quote with nothing behind it follows.
-                let costs_nothing =
-                    matches!(why, MalformedReason::OpenAtTheParentsClose) && text.text.is_empty();
+                // A word of a reading that costs the call nothing (a closing tag that names
+                // nothing open, ignored; an element left open, closed with what it holds): the
+                // call stays whole, and its end checks its arguments as for a call no word was
+                // said about. No quote with nothing behind it follows.
+                let costs_nothing = matches!(
+                    why,
+                    MalformedReason::StrayClosingTag | MalformedReason::OpenAtTheParentsClose
+                ) && text.text.is_empty();
                 for index in &started {
                     if !ended.contains(index)
                         && !malformed_inside.contains(index)
