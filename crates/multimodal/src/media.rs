@@ -3451,9 +3451,11 @@ async fn decode_selected_video(
         }
     }
     // A failed selection is resampled by rate, a change of sampling rule a
-    // deployment hears of with the decoder's own words rather than by finding
-    // another frame count. A run the decoder refused (or a seek that did not
-    // land) is a property of the build and warns; a selection that came back
+    // deployment hears of from this line rather than by finding another frame
+    // count; the decoder's own words are at the debug level of the run that
+    // failed, as the error reads one fixed sentence. A run the decoder
+    // refused (or a seek that did not land) is a property of the build and
+    // warns; a selection that came back
     // short, a probed frame count past the stream's end, is a property of the
     // clip and informs.
     if is_short_selection(&selected_error) {

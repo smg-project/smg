@@ -28,7 +28,7 @@ use tracing::debug;
 
 use crate::{
     error::{MediaConnectorError, TransformError},
-    media::{external_decode_failed, read_decoder_text, read_pipe},
+    media::{external_decode_failed, read_decoder_text, read_pipe, VIDEO_COMMAND_TEXT_BYTES},
 };
 
 const DEFAULT_AUDIO_PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -268,7 +268,8 @@ async fn decode_audio_with_ffmpeg(bytes: Bytes) -> Result<DecodedAudio, MediaCon
             "flt",
             "pipe:1",
         ]);
-    let output = run_audio_command_checked(command, "ffmpeg").await?;
+    let pcm_limit = audio_max_decoded_bytes().saturating_add(size_of::<f32>());
+    let output = run_audio_command_checked(command, "ffmpeg", pcm_limit).await?;
     ensure_decoded_byte_limit(output.stdout.len(), audio_max_decoded_bytes())
         .map_err(audio_decode)?;
     if output.stdout.len() % 4 != 0 {
@@ -375,7 +376,7 @@ async fn probe_audio_sample_rate(input_path: &Path) -> Result<usize, MediaConnec
             "default=noprint_wrappers=1:nokey=1",
         ])
         .arg(input_path);
-    let output = run_audio_command_checked(command, "ffprobe").await?;
+    let output = run_audio_command_checked(command, "ffprobe", VIDEO_COMMAND_TEXT_BYTES).await?;
     parse_probed_sample_rate(&String::from_utf8_lossy(&output.stdout)).map_err(audio_decode)
 }
 
@@ -427,12 +428,15 @@ fn write_temp_audio_file(
 /// operator's terms, and so is the command's own I/O (a pipe that breaks:
 /// [`MediaConnectorError::DecodeIo`]); only what the decoder says about the
 /// clip, and a decode that runs out of its time, is the media's. Standard
-/// output is read to the decoded byte limit and a sample past it, the bound
-/// the decode asks of ffmpeg; one byte more ends the run, refused as over
-/// that limit. Of the diagnostics, what [`read_decoder_text`] keeps is kept.
+/// output is read to `stdout_limit`, the bound of the caller (a decode its
+/// decoded byte limit and a sample past it, a probe the text bound of the
+/// video probes); one byte more ends the run, refused as over the decoded
+/// limit where it passes it and as over the bound of the caller otherwise.
+/// Of the diagnostics, what [`read_decoder_text`] keeps is kept.
 async fn run_audio_command_output(
     mut command: Command,
     program: &'static str,
+    stdout_limit: usize,
 ) -> Result<Output, MediaConnectorError> {
     command
         .stdin(Stdio::null())
@@ -448,7 +452,6 @@ async fn run_audio_command_output(
         MediaConnectorError::DecoderUnavailable(std::io::Error::new(e.kind(), message))
     })?;
 
-    let stdout_limit = audio_max_decoded_bytes().saturating_add(size_of::<f32>());
     let (mut stdout_pipe, mut stderr_pipe) = (child.stdout.take(), child.stderr.take());
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let run = futures::future::try_join3(
@@ -461,8 +464,11 @@ async fn run_audio_command_output(
             )
             .await?;
             if stdout.len() > stdout_limit {
-                return ensure_decoded_byte_limit(stdout.len(), audio_max_decoded_bytes())
-                    .map_err(audio_decode);
+                ensure_decoded_byte_limit(stdout.len(), audio_max_decoded_bytes())
+                    .map_err(audio_decode)?;
+                return Err(MediaConnectorError::AudioDecode(format!(
+                    "{program} wrote more than the {stdout_limit} bytes its caller reads"
+                )));
             }
             Ok(())
         },
@@ -491,8 +497,9 @@ async fn run_audio_command_output(
 async fn run_audio_command_checked(
     command: Command,
     program: &'static str,
+    stdout_limit: usize,
 ) -> Result<Output, MediaConnectorError> {
-    let output = run_audio_command_output(command, program).await?;
+    let output = run_audio_command_output(command, program, stdout_limit).await?;
     if !output.status.success() {
         debug!(
             program,
@@ -591,10 +598,7 @@ fn is_mp3_frame_sync(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        error::{MediaErrorCode, MediaFault},
-        media::VIDEO_COMMAND_TEXT_BYTES,
-    };
+    use crate::error::{MediaErrorCode, MediaFault};
 
     /// A 16-bit PCM WAV whose `fmt ` chunk says what the caller asks: the
     /// sample rate and channel count as given, the byte rate and block align
@@ -794,9 +798,10 @@ mod tests {
     async fn a_decoder_that_cannot_start_is_our_fault() {
         let dir = tempfile::tempdir().expect("a temp dir");
         let missing = dir.path().join("ffprobe");
-        let error = run_audio_command_output(Command::new(&missing), "ffprobe")
-            .await
-            .expect_err("a decoder that is not there");
+        let error =
+            run_audio_command_output(Command::new(&missing), "ffprobe", VIDEO_COMMAND_TEXT_BYTES)
+                .await
+                .expect_err("a decoder that is not there");
         assert!(
             matches!(&error, MediaConnectorError::DecoderUnavailable(io) if io.kind() == std::io::ErrorKind::NotFound),
             "{error}"
@@ -811,9 +816,13 @@ mod tests {
 
         let not_executable = dir.path().join("ffmpeg");
         std::fs::write(&not_executable, b"not a program").expect("a plain file");
-        let error = run_audio_command_output(Command::new(&not_executable), "ffmpeg")
-            .await
-            .expect_err("a decoder that cannot be run");
+        let error = run_audio_command_output(
+            Command::new(&not_executable),
+            "ffmpeg",
+            VIDEO_COMMAND_TEXT_BYTES,
+        )
+        .await
+        .expect_err("a decoder that cannot be run");
         assert!(
             matches!(&error, MediaConnectorError::DecoderUnavailable(io) if io.kind() == std::io::ErrorKind::PermissionDenied),
             "{error}"
@@ -842,20 +851,46 @@ mod tests {
     #[tokio::test]
     async fn a_failed_decoder_text_is_bounded_and_not_answered() {
         let written = 2 * VIDEO_COMMAND_TEXT_BYTES;
-        let output = run_audio_command_output(failing_decoder(written), "ffmpeg")
-            .await
-            .expect("the stand-in runs");
+        let output =
+            run_audio_command_output(failing_decoder(written), "ffmpeg", VIDEO_COMMAND_TEXT_BYTES)
+                .await
+                .expect("the stand-in runs");
         assert!(!output.status.success());
         assert_eq!(output.stderr.len(), VIDEO_COMMAND_TEXT_BYTES);
 
-        let error = run_audio_command_checked(failing_decoder(written), "ffprobe")
-            .await
-            .expect_err("a failed decode");
+        let error = run_audio_command_checked(
+            failing_decoder(written),
+            "ffprobe",
+            VIDEO_COMMAND_TEXT_BYTES,
+        )
+        .await
+        .expect_err("a failed decode");
         assert!(
             matches!(&error, MediaConnectorError::AudioDecode(text) if *text == external_decode_failed("ffprobe")),
             "{error}"
         );
         assert_eq!(error.fault(), MediaFault::Client);
+    }
+
+    /// A probe answers a short text: one that writes past the text bound of
+    /// the video probes is refused as over that bound, not by the size error
+    /// of a decode, and its read ends there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_probe_past_the_text_bound_is_refused_as_a_probe() {
+        let script = format!("head -c {} /dev/zero", 2 * VIDEO_COMMAND_TEXT_BYTES);
+        let mut probe = Command::new("sh");
+        probe.args(["-c", script.as_str()]);
+        let error = run_audio_command_output(probe, "ffprobe", VIDEO_COMMAND_TEXT_BYTES)
+            .await
+            .expect_err("a probe past its bound");
+        let expected = format!(
+            "ffprobe wrote more than the {VIDEO_COMMAND_TEXT_BYTES} bytes its caller reads"
+        );
+        assert!(
+            matches!(&error, MediaConnectorError::AudioDecode(text) if *text == expected),
+            "{error}"
+        );
     }
 
     /// The scratch file the external decoder reads from is this process's
