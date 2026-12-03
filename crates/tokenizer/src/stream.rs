@@ -24,8 +24,12 @@ pub(crate) const INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET: usize = 5;
 ///
 /// The decode of the last prompt ids is text already sent: the first token
 /// streams what the decode gains behind it, with the leading space it has
-/// behind the prompt. A character the prompt leaves open streams whole where
-/// the first tokens complete it; no other prompt byte reaches the text.
+/// behind the prompt; a stream that ends while a character the prompt left
+/// open is still open decodes its own tokens alone, as a text of their own.
+/// A character the prompt leaves open streams whole where the first tokens
+/// complete it, except behind the default step of the trait where the
+/// tokenizer renders a cut sequence as one replacement character; no other
+/// prompt byte reaches the text.
 pub struct DecodeStream {
     /// The incremental decode of the stream, seeded with the end of the
     /// prompt.
