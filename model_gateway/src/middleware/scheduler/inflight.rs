@@ -59,7 +59,7 @@ impl InflightHandle {
 
     /// Construct a handle for a freshly admitted request. The scheduler
     /// places the resulting `Arc<Self>` in the admission order of its
-    /// class, so per-class iteration (preemption, metrics) can find it.
+    /// class, so the preemption search can find it.
     pub fn new(class: Class, request_id: RequestId) -> Self {
         Self {
             class,
