@@ -365,32 +365,39 @@ impl Sides {
 
     /// The read of the dispatch `said`, where that dispatch filed the lease
     /// again: the store hands the lease as the end of its dispatch deadline
-    /// left a lease it took whole. The dispatch names the record's own
-    /// side, a single's lease or a pair's prefill, and that side stands
-    /// released as abandoned. A store hands a lease so with the one
-    /// dispatch that filed it again, and with no other: a dispatch it tells
-    /// of a lease on file found the side it names waiting, or a decode side
-    /// chosen. `None` for any other word.
+    /// left it, off its file. The side the dispatch names stands released
+    /// as abandoned: the record's own side, a single's lease or a pair's
+    /// prefill, or a pair's decode, the side that waited where its prefill
+    /// had ended. A store hands a lease so with the one dispatch that filed
+    /// it again, and with no other: a dispatch it tells of a lease on file
+    /// found the side it names waiting, or a decode side chosen. `None` for
+    /// any other word.
     ///
-    /// The record's state is read first: where it stands otherwise, the
-    /// answer is `None` whatever the word says.
+    /// The word is read first, and a dispatch reads the state of the one
+    /// side it names: no other word is asked a state.
     #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn filed_again_by(&self, said: Said) -> Option<Instant> {
-        if self.record.state != LeaseState::Released(ReleaseReason::Abandoned) {
-            return None;
-        }
         let Said::Dispatched(dispatch, at) = said else {
             return None;
         };
-        (self.decode.is_none() || dispatch.side == Side::Prefill).then_some(at)
+        let abandoned = |state| state == LeaseState::Released(ReleaseReason::Abandoned);
+        let named = match (dispatch.side, self.decode) {
+            (Side::Decode, Some(decode)) => abandoned(decode.state),
+            (Side::Prefill, _) | (_, None) => abandoned(self.record.state),
+            _ => false,
+        };
+        named.then_some(at)
     }
 
     /// The lease as its store filed it again ahead of the dispatch that
     /// names it ([`Self::filed_again_by`]): each side the deadline's end
-    /// released stands issued, and a decode side that stood chosen stands
-    /// chosen. The dispatch is told over this lease, by the rule of a lease
-    /// on file.
+    /// released stands issued. A decode side that stood chosen stands
+    /// chosen, and a side that had ended stands as it ended. The store
+    /// remembers no pair a side of which an earlier word released as
+    /// abandoned, so each side that reads so here is one that end took.
+    /// The dispatch is told over this lease, by the rule of a lease on
+    /// file.
     #[cfg(feature = "controller")]
     pub(crate) fn issued_again(&self) -> Self {
         let again = |state| match state {

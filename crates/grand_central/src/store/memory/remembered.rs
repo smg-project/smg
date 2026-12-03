@@ -8,12 +8,17 @@
 //! and its send comes late. The worker then runs a request the file no
 //! longer holds, so no count reads it and no end of it is heard.
 //!
-//! So a file keeps a lease that end took whole, as the end found it
+//! So a file keeps a lease that end took off the file, as the end found it
 //! ([`Remembered::keep`]): a single's lease, and a pair's each side of
-//! which waited or stood chosen. A dispatch on the record's own side files
-//! it again ([`Remembered::take`]), and from there it is a lease on file. A
-//! pair one side of which was sent or had ended is not kept: what is left
-//! of it leaves the file by the rule it left by before.
+//! which waited, stood chosen or had ended. A dispatch on the first side
+//! that waited files it again ([`Remembered::take`]), and from there it is
+//! a lease on file: the record's own side, or a pair's decode where its
+//! prefill had ended.
+//!
+//! Two pairs are not kept. A pair with a side in flight stays on file by
+//! that side, and the side its deadline ended there takes no later
+//! dispatch. A pair a side of which an earlier word released as abandoned
+//! leaves the file as it did: a lease filed again is told by that state.
 //!
 //! **Two bounds, whichever comes first.** A file remembers a lease for
 //! [`REMEMBERED_FOR`] from its end, and the last [`REMEMBERED`] ends at

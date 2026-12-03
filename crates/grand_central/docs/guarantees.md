@@ -81,7 +81,7 @@ This page says what a decision books and what the service refuses. It also cover
 - A gateway's decide streams are counted at each replica.
 - A gateway's grace runs up to 20 seconds while a session it replaced still runs. A new leadership term starts it anew.
 - A watch page's first row passes at any size.
-- A file remembers a lease that its dispatch deadline gave up whole. The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first. [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
+- A file remembers a lease that its dispatch deadline took off the file. The two bounds hold together: 120 seconds, unless 4,096 newer leases of the file ended first. [When a gateway loses its stream](#when-a-gateway-loses-its-stream) says what a late dispatch reads.
 - A controller keeps one file of leases for each deciding thread.
 
 ### The decide stream
@@ -177,8 +177,11 @@ A gateway asks the stock controller for decisions on a stream. A pick carries a 
 - As a rule a side that no dispatch names within five seconds is given up.
 - A pair's decode side that was issued with its prefill is held while that prefill is dispatched. Once the prefill has ended, the side has at least five seconds to be dispatched.
 - A pair whose gateway says that the request's encode is out is held while its prefill waits. It is held until the prefill's dispatch, a release, or the end of the gateway. The crate's client says so for an encode request that its controller placed.
-- A lease given up whole is remembered for 120 seconds: a single's, or a pair's with neither side sent or ended. A dispatch said in that time files it again, for a pair its prefill's dispatch.
+- A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight. A dispatch said in that time files it again.
+- A pair is filed again by its prefill's dispatch. One whose prefill had ended is filed again by its decode's: a decode sent over five seconds behind that prefill's end.
 - Each side that waited then books its worker again, and the request is counted until its end.
+- A pair with a side in flight stays on file, and the side given up there takes no later dispatch. That is a decode a call issued, or a prefill whose decode was sent first: sent later, it runs uncounted.
+- A pair with a side its gateway released as abandoned is not remembered.
 - Past 120 seconds, or behind 4,096 newer leases given up on the same file, a dispatch names no lease. The request then runs uncounted: no count of requests in flight reads it, and its end reaches no circuit breaker and no stage.
 - A release or a completion that names a remembered lease finds none, and the lease is remembered no more.
 

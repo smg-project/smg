@@ -2493,15 +2493,22 @@ places an encode request by its controller's answer (`Asked::place`), so its hos
 more. In a host's own process no deadline runs, and nothing is said.
 
 A host can send a request later than that deadline: it waited for something ahead of its send.
-The release stands, and the file remembers a lease the deadline took whole: a single's, or a
-pair's with neither side sent or ended. It remembers one for 120 seconds from the release, and
+The release stands, and the file remembers a lease that release took off the file: a single's,
+or a pair's with no side in flight. It remembers one for 120 seconds from the release, and
 the last 4,096 such leases at most. A dispatch said in that time files the lease again
 (`store/memory/remembered.rs`). Each side that waited is issued again and books its worker, and
 the stages hear that issue first, dated at the read of the dispatch's frame. A pair is filed
 again by its prefill's dispatch, and the counts of sends take its decode at that issue
-(Decision 16). From there the lease lives and ends as any lease on file. Past either bound the
-dispatch names no lease, and the request runs uncounted. A release or a completion that names
-a remembered lease finds none, and ends what the file remembers of it.
+(Decision 16). A pair whose prefill had ended is filed again by its decode's dispatch: a decode
+sent later than its own deadline behind that prefill's end. From there the lease lives and ends
+as any lease on file. Past either bound the dispatch names no lease, and the request runs
+uncounted. A release or a completion that names a remembered lease finds none, and ends what
+the file remembers of it.
+
+Two pairs are not remembered. A pair with a side in flight stays on file by that side, and the
+side the deadline released there takes no later dispatch: a decode a call issued, or a prefill
+whose decode was sent first. A pair with a side its host released as abandoned leaves the file
+as it did: a lease filed again is told by that state.
 
 The engine stores nothing about a lease. The host keeps what it was handed and hands it back
 with each event (`DecisionEngine::say`). The crate has a guard for that, `DecisionGuard`
