@@ -205,7 +205,14 @@ is a later step).
   after the last is held, a terminal the table ignores inside it in its place, and dropped as
   the template's spacing when a row ends the stay or the stream does. So a client reads prose
   between two calls, or after a call's object, as the model wrote it, byte for byte, whole and
-  streamed alike.
+  streamed alike. One syntax reads tags there: between a block's calls of the XML syntax, whose
+  calls are tags, a closing tag with no text before it since the last call names nothing open,
+  since no call is, and is ignored as the syntax ignores one between a call's members
+  (`Engine::wrapping_tags`; after text of the stay it is the prose's, and stays in it): one
+  `Malformed { StrayClosingTag }` event of no bytes, the tag's bytes `Dropped { MalformedCall }`
+  and never content. The tag is read across deltas, its bytes held from `</` while they can
+  still spell one, up to 128 after the `<`; bytes that spell none after all are the stay's text, as
+  before.
 - A call given as data (`CallSyntax::Shaped`) opens only when the header after its terminal
   matches: the engine holds the terminal and every byte after it, and takes no row, until the
   header decides. A header that cannot match gives the terminal back: its first character is the

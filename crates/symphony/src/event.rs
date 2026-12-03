@@ -216,7 +216,8 @@ malformed_reasons! {
     /// Text where the call's syntax has only tags: between a tag and the next, outside a value.
     TextBetweenTags => "text between a call's tags",
     /// A tag of the syntax where it has no place: a value's close with no value open, a
-    /// parameter tag before the function's.
+    /// parameter tag before the function's. The XML syntax alone names a closing tag that
+    /// names nothing open by a reason of its own, [`Self::StrayClosingTag`].
     TagOutOfPlace => "a tag where the call's syntax has none",
     /// A tag another tag, or the call's end, cut short before it closed.
     TagCutShort => "a tag that another tag or the call's end cut short",
@@ -298,6 +299,15 @@ malformed_reasons! {
     /// its own so that the rate of the reading can be counted: had the model meant the tag as
     /// the string's text, the string ends early.
     OpenAtASiblingsTag => "a string value left open at the tag of a parameter declared beside it",
+    /// A closing tag of the XML syntax that names nothing open, where the syntax has the next
+    /// member's tag, the next call or a close: between a call's members, or between a block's
+    /// calls with no text before it since the last call. The tag is ignored: it carries no
+    /// member, the call it stands in or beside is as whole after it as before, and what
+    /// follows is read where it stands. The event carries no bytes and stands before the
+    /// tag's own, which leave as `Dropped { MalformedCall }`, never content. Only the XML
+    /// syntax gives the reason: the other syntaxes of tags count a closing tag between a
+    /// call's members as a tag out of its place ([`Self::TagOutOfPlace`]).
+    StrayClosingTag => "a closing tag that names nothing open",
 }
 
 impl std::fmt::Display for MalformedReason {

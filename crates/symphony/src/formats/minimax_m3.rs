@@ -1888,9 +1888,10 @@ mod tests {
             .collect()
     }
 
-    /// A stray closing tag between elements, one that names nothing open, is refused and
-    /// counted but costs the call nothing: it carries no member the client could lose, so the
-    /// call closes whole. A tag the invoke's end cut short between elements is a member the
+    /// A stray closing tag between elements, one that names nothing open, is ignored: counted
+    /// by one `Malformed { StrayClosingTag }` event of no bytes, its bytes refused, and it
+    /// costs the call nothing, since it carries no member the client could lose, so the call
+    /// closes whole. A tag the invoke's end cut short between elements is a member the
     /// model had begun: refused as cut short, the call gets no close, and the stop announces
     /// none for it.
     #[test]
@@ -1914,7 +1915,7 @@ mod tests {
         let events = read(&[&output]);
         assert_eq!(bytes(&events), output);
         assert_eq!(arguments(&events), value!({"name": "x", "count": 3}));
-        assert_eq!(reported(&events), [MalformedReason::TagOutOfPlace]);
+        assert_eq!(reported(&events), [MalformedReason::StrayClosingTag]);
         assert_eq!(refused(&events), "</count>");
         assert_eq!(ends(&events), 1);
 
@@ -2339,9 +2340,207 @@ mod tests {
             arguments(&events),
             value!({"filter": {"range": {"gte": 5}}, "limit": 10})
         );
-        assert_eq!(reported(&events), [MalformedReason::TagOutOfPlace]);
+        assert_eq!(reported(&events), [MalformedReason::StrayClosingTag]);
         assert_eq!(refused(&events), "</bogus>");
         assert_eq!(ends(&events), 1);
+    }
+
+    /// A closing tag between a block's invokes names nothing open, since no invoke is: it is
+    /// ignored, counted by one `Malformed { StrayClosingTag }` event of no bytes, its bytes
+    /// dropped as a malformed call's and never content. The call before it is whole, and one
+    /// after it is read. Other text between invokes is still text where a call should be.
+    #[test]
+    fn a_closing_tag_between_a_blocks_invokes_is_ignored() {
+        use crate::testing::the_same_at_every_cut;
+        let call = "<invoke name=\"get_weather\"><city>Seattle</city></invoke>";
+        let next = "<invoke name=\"get_weather\"><city>NYC</city></invoke>";
+        let read = |pieces: &[&str]| run_with(get_weather(), "", pieces);
+        for (output, calls, ignored) in [
+            (format!("<tool_call>\n{call}\n</invoke>"), 1, "</invoke>"),
+            (
+                format!("<tool_call>\n{call}\n</invoke></tool_call>"),
+                1,
+                "</invoke>",
+            ),
+            (
+                format!("<tool_call>\n{call}</city>\n</tool_call>"),
+                1,
+                "</city>",
+            ),
+            (
+                format!("<tool_call>\n{call}\n</invoke>\n{next}\n</tool_call>"),
+                2,
+                "</invoke>",
+            ),
+        ] {
+            let output = separated(&output);
+            the_same_at_every_cut(|pieces| read(pieces), &output);
+            let events = read(&[&output]);
+            assert_eq!(bytes(&events), output);
+            assert_eq!(names(&events).len(), calls, "{output}");
+            assert_eq!(arguments(&events), value!({"city": "Seattle"}), "{output}");
+            assert_eq!(
+                malformed(&events),
+                [(String::new(), MalformedReason::StrayClosingTag)],
+                "{output}"
+            );
+            assert_eq!(refused(&events), ignored, "{output}");
+            assert_eq!(content(&events), "", "{output}");
+            assert!(
+                endings(&events)
+                    .iter()
+                    .all(|(_, ended)| *ended == CallEnd::Closed),
+                "{output}"
+            );
+        }
+        let prose = separated(&format!("<tool_call>\n{call}\nand then\n</tool_call>"));
+        let events = read(&[&prose]);
+        let reasons: Vec<MalformedReason> =
+            malformed(&events).into_iter().map(|(_, why)| why).collect();
+        assert!(
+            !reasons.is_empty()
+                && reasons
+                    .iter()
+                    .all(|why| *why == MalformedReason::TextBetweenCalls),
+            "{reasons:?}"
+        );
+    }
+
+    /// A closing tag in prose between a block's invokes is the prose's: once the model has
+    /// written text there, a closing tag after it stands where the model wrote it, in the
+    /// content the client reads, whole and at every cut. Only a closing tag with no text before
+    /// it since the last invoke is ignored. The prose is still text where a call should be.
+    #[test]
+    fn a_closing_tag_in_prose_between_a_blocks_invokes_stays_in_the_prose() {
+        let call = "<invoke name=\"get_weather\"><city>Seattle</city></invoke>";
+        let next = "<invoke name=\"get_weather\"><city>NYC</city></invoke>";
+        for (output, prose, calls) in [
+            (
+                format!("<tool_call>\n{call}\nNow <code>g</code> next\n{next}\n</tool_call>"),
+                "Now <code>g</code> next",
+                2,
+            ),
+            (
+                "<tool_call>\nI would call </tool> here\n</tool_call>".to_string(),
+                "I would call </tool> here",
+                0,
+            ),
+            (
+                format!("<tool_call>\n{call}\nsee</invoke>\n</tool_call>"),
+                "see</invoke>",
+                1,
+            ),
+            (
+                format!("<tool_call>\n{call}\nsee ]<]minimax[>[</city> there\n</tool_call>"),
+                "see </city> there",
+                1,
+            ),
+        ] {
+            let read = |pieces: &[&str]| run_with(get_weather(), "", pieces);
+            let whole = read(&[&output]);
+            assert_eq!(bytes(&whole), output);
+            assert_eq!(names(&whole).len(), calls, "{output}");
+            assert_eq!(shown(&whole).as_deref(), Some(prose), "{output}");
+            assert_eq!(streamed(&whole), prose, "{output}");
+            assert!(reported(&whole).is_empty(), "{output}: {whole:#?}");
+            assert_eq!(refused(&whole), "", "{output}");
+            let reasons: Vec<MalformedReason> =
+                malformed(&whole).into_iter().map(|(_, why)| why).collect();
+            assert!(
+                !reasons.is_empty()
+                    && reasons
+                        .iter()
+                        .all(|why| *why == MalformedReason::TextBetweenCalls),
+                "{output}: {reasons:?}"
+            );
+            for cut in (1..output.len()).filter(|&cut| output.is_char_boundary(cut)) {
+                let events = read(&[&output[..cut], &output[cut..]]);
+                assert_eq!(bytes(&events), output, "cut at {cut}");
+                assert_eq!(shown(&events).as_deref(), Some(prose), "cut at {cut}");
+                assert_eq!(streamed(&events), prose, "cut at {cut}");
+            }
+            let pieces: Vec<&str> = output
+                .char_indices()
+                .map(|(at, c)| &output[at..at + c.len_utf8()])
+                .collect();
+            let events = read(&pieces);
+            assert_eq!(shown(&events).as_deref(), Some(prose), "{output}");
+        }
+    }
+
+    /// Whether a closing tag between a block's invokes stands in prose is asked of each byte of a
+    /// piece once, however many tags follow: a piece of spaces, a word and as many closing tags,
+    /// fed whole, costs work in proportion to its length, where asking the run before each tag
+    /// would cost the square of it. The tags are the prose's, as the model wrote them.
+    #[test]
+    fn prose_before_the_tags_between_invokes_is_asked_of_each_byte_once() {
+        let n = 2_000;
+        let piece = format!("{}x{}", " ".repeat(n), "</a>".repeat(n));
+        let output = format!("</mm:think><tool_call>\n{piece}\n</tool_call>");
+        crate::engine::PROSE_ASKED.with(|asked| asked.set(0));
+        let events = run_with(get_weather(), "", &[&output]);
+        let asked = crate::engine::PROSE_ASKED.with(|asked| asked.get());
+        assert!(
+            asked <= piece.len(),
+            "{asked} bytes asked of a {}-byte piece",
+            piece.len()
+        );
+        assert_eq!(bytes(&events), output);
+        assert!(reported(&events).is_empty(), "{:?}", reported(&events));
+        assert_eq!(shown(&events).as_deref(), Some(piece.trim_start()));
+    }
+
+    /// A closing tag between a block's invokes is held while it is read, up to 128 bytes: a
+    /// longer run that has not closed is no tag's name, and is the stay's text from there,
+    /// released as it arrives. Fed a byte at a time, the bytes no event has accounted for stay
+    /// within that bound, and the output reads the same as in one piece.
+    #[test]
+    fn a_tag_read_between_a_blocks_invokes_is_held_within_a_bound() {
+        let call = "<invoke name=\"get_weather\"><city>Seattle</city></invoke>";
+        for tail in [
+            format!("</{}", "x".repeat(20_000)),
+            format!("</{}>\n</tool_call>", "x".repeat(300)),
+            format!("</{}>\n</tool_call>", "x".repeat(120)),
+        ] {
+            let output = format!("<tool_call>\n{call}\n{tail}");
+            let mut engine = Engine::new(minimax_m3(), get_weather());
+            let mut events = Vec::new();
+            let mut accounted = 0;
+            let mut most = 0;
+            for (fed, c) in output.char_indices() {
+                let mut out = crate::Events::new();
+                crate::Parser::feed(
+                    &mut engine,
+                    crate::Input::Delta {
+                        token_ids: &[],
+                        text: &output[fed..fed + c.len_utf8()],
+                        spans: &[],
+                    },
+                    &mut out,
+                )
+                .expect("a delta");
+                accounted += out.text().len();
+                most = most.max(fed + c.len_utf8() - accounted);
+                events.extend(out.into_owned().drain());
+            }
+            let mut out = crate::Events::new();
+            crate::Parser::feed(
+                &mut engine,
+                crate::Input::End {
+                    finish: EngineFinish::Stop,
+                },
+                &mut out,
+            )
+            .expect("the end");
+            events.extend(out.into_owned().drain());
+            assert!(most <= 128 + SEPARATOR.len(), "{most} bytes held");
+            assert_eq!(bytes(&events), output);
+            let whole = run_with(get_weather(), "", &[&output]);
+            assert_eq!(crate::testing::said(&events), crate::testing::said(&whole));
+            // A tag within the bound is read as one, and ignored; a longer one is text.
+            let ignored = reported(&whole) == [MalformedReason::StrayClosingTag];
+            assert_eq!(ignored, tail.len() < 200 && tail.ends_with("</tool_call>"));
+        }
     }
 
     /// The draw a fleet verifier once saw on the attributed syntax, on this one: an invoke that
