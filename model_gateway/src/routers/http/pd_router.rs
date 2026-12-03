@@ -413,6 +413,17 @@ struct PDRequestContext<'a> {
     headers: Option<HeaderMap>,
 }
 
+/// What the decode side of a KV connector attempt states, read off the body
+/// the attempt builds, so that the sequential dispatch does not parse the
+/// side again to learn it.
+#[derive(Clone, Copy)]
+struct DecodeSideFacts {
+    /// The side's `n` is at most 1, so the KV handoff can relay.
+    relay: bool,
+    /// The side already carries `kv_transfer_params`.
+    holds_kv_params: bool,
+}
+
 /// What the PD dispatch needs to know about a request beyond what every
 /// generation request tells: its route, its batch size, whether logprobs come
 /// back, and the text or tokens the routing policies read when they ask.
@@ -1170,6 +1181,11 @@ impl PDRouter {
                 KvConnectorMode::MoriIo => Some(format!("tx-{}", uuid::Uuid::now_v7().simple())),
                 _ => None,
             };
+            // Set by the closure, which runs once before the sides exist.
+            let mut decode_facts = DecodeSideFacts {
+                relay: true,
+                holds_kv_params: true,
+            };
             let sides =
                 lease.serialize_sides_with(|view| -> Result<(Vec<u8>, Vec<u8>), Box<Response>> {
                     let serialization_error =
@@ -1233,6 +1249,11 @@ impl PDRouter {
                             .map_err(serialization_error)?,
                         );
                     }
+
+                    decode_facts = DecodeSideFacts {
+                        relay,
+                        holds_kv_params: body.contains("kv_transfer_params"),
+                    };
 
                     let prefill_bytes = prefill_body
                         .to_bytes(raw_body_len)
@@ -1385,6 +1406,7 @@ impl PDRouter {
                 .execute_sequential_dispatch_internal(
                     headers,
                     (prefill_body, decode_body),
+                    decode_facts,
                     mode,
                     transfer_id,
                     dp_rank,
@@ -2134,6 +2156,27 @@ impl PDRouter {
             .unwrap_or(1)
     }
 
+    /// The decode side with `kv_transfer_params` added as its last field,
+    /// without parsing the side again. The side is an object this router
+    /// serialized, compact and without that field, so the field goes in
+    /// ahead of the closing brace: the bytes [`RawBody::insert`] and
+    /// [`RawBody::to_bytes`] write for it.
+    fn append_kv_transfer_params(side: &[u8], params: &RawValue) -> Vec<u8> {
+        const FIELD: &[u8] = b"\"kv_transfer_params\":";
+        let params = params.get().as_bytes();
+        let close = side.len().saturating_sub(1);
+        debug_assert_eq!(side.get(close), Some(&b'}'));
+        let mut out = Vec::with_capacity(side.len() + 1 + FIELD.len() + params.len());
+        out.extend_from_slice(&side[..close]);
+        if close > 1 {
+            out.push(b',');
+        }
+        out.extend_from_slice(FIELD);
+        out.extend_from_slice(params);
+        out.push(b'}');
+        out
+    }
+
     /// Sanitize the prefill side for a KV handoff: the prefill engine computes
     /// KV for the prompt and must produce (at most) one token, unstreamed.
     /// The output-cap key is per-endpoint.
@@ -2284,6 +2327,7 @@ impl PDRouter {
         &self,
         headers: Option<&HeaderMap>,
         side_bodies: (Bytes, Bytes),
+        decode_facts: DecodeSideFacts,
         mode: KvConnectorMode,
         transfer_id: Option<String>,
         dp_rank: Option<usize>,
@@ -2303,14 +2347,10 @@ impl PDRouter {
         } = PdSetup::new(headers, side_bodies, guards, prefill.as_ref());
         let headers = Some(&*headers_with_trace);
 
-        let decode_side = match RawBody::parse(&decode_body) {
-            Ok(body) => body,
-            Err(e) => return Self::handle_serialization_error(e),
-        };
         // The KV handoff is single-consumer, so an n>1 fan-out cannot use it —
         // and without the handoff a prefill side is pure wasted GPU work plus
         // serial latency. Skip prefill entirely and let decode own the prompt.
-        let relay = Self::sampling_n(&decode_side) <= 1;
+        let relay = decode_facts.relay;
         Metrics::record_pd_kv_connector_mode(mode.metrics_label());
 
         let dispatch_start = Instant::now();
@@ -2443,11 +2483,19 @@ impl PDRouter {
             _ => None,
         };
         // The decode side goes out as serialized unless the handoff params are
-        // added; then the side's own length bounds the reserialization and the
-        // slack covers the injected kv_transfer_params.
+        // added. A side without them takes them as its last field; a side that
+        // states them already is parsed and has them replaced in place, its
+        // own length bounding the reserialization and the slack covering the
+        // injected kv_transfer_params.
         let decode_body = match decode_params {
+            Some(params) if !decode_facts.holds_kv_params => {
+                Bytes::from(Self::append_kv_transfer_params(&decode_body, &params))
+            }
             Some(params) => {
-                let mut decode_side = decode_side;
+                let mut decode_side = match RawBody::parse(&decode_body) {
+                    Ok(body) => body,
+                    Err(e) => return Self::handle_serialization_error(e),
+                };
                 decode_side.insert("kv_transfer_params", params);
                 match decode_side.to_bytes(Some(decode_body.len())) {
                     Ok(body) => Bytes::from(body),
@@ -13125,3 +13173,8 @@ mod under_controller;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/http/pd_router/stated_id.rs"]
 mod stated_id;
+
+// The handoff params a KV connector attempt splices into its decode side.
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/http/pd_router/kv_params_splice.rs"]
+mod kv_params_splice;
