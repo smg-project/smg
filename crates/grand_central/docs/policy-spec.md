@@ -947,7 +947,7 @@ In this build such a spec is refused where it holds one of these:
 | Two such bindings with two sets of `match.labels`. | `bindings[N].match.labels`, the later binding's |
 | Two such `pd-pair` bindings that name two decode profiles for a canary's pairs. | `bindings[N].canary.profiles.decode`, the later binding's |
 
-The last six refusals also name the earlier binding, the one the field differs from.
+Each refusal of two bindings also names the earlier binding, the one the field differs from.
 A `pd-pair` binding names a `canary` there under a host that takes a pair's canary: [a canary profile](#a-canary-profile) has the rule of its decode profile.
 
 ### The workers' labels

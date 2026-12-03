@@ -239,7 +239,7 @@ It still calls the policy spec "the policy document".
 - An SMG gateway that presents a certificate of its own to a standalone service.
   Under `--grand-central-ca-cert-path` it proves the service's certificate, and the service takes the gateway's name as told.
 
-- A match on a prompt size, a header, a tenant or a priority beside three things.
+- A match on a prompt size, a header, a tenant or a priority beside these things.
   A spec with one is refused if it also has a `consistent-hash` scorer, a target source in a routing key, or a shadow profile with `prefix-affinity` or `warmup-slice`.
 
 - A pair plan beside such a match, outside one case.

@@ -273,7 +273,7 @@ An admission adds three words of that kind, over the bindings that can take one 
 
 - Their profiles of one side keep one tally of sends: the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
-Four notes more:
+More notes:
 
 - An admission with `enabled: false` is checked for shape and does nothing.
   So is one that no binding names.

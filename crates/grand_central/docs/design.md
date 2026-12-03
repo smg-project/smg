@@ -324,7 +324,7 @@ A pair a canary took reads the canary of the binding its own request finds, and 
 So those bindings name one decode profile for such a pair, and a canary names another than their own only where each of them names it.
 The engine's own two decode entries hold no pair: they find their binding by the later call's request and ask its canary again.
 
-Every host refuses four things beside such a field, on a binding of either plan.
+Every host refuses these things beside such a field, on a binding of either plan.
 They are a side that reads who holds a prompt, `override: allowed`, a routing key and a shadow.
 A routing key is refused since no case of this build holds a pair's two decisions to one key read by its own binding's sources, and a shadow since a pair's sides ask their shadows of the model alone.
 An `epd` binding's `canary` is refused there too: no encode request's pair is decided under one beside such a field yet.
@@ -4039,12 +4039,12 @@ What a worker states for the other demands crosses already **[built]**: a regist
 A worker whose row states none meets no demand for a runtime, for media by reference or for a way to decide a constraint.
 It takes a request of any size.
 
-Five things differ there from a gateway's own process (section 8.2).
-The first three are open under rule 6.
-The last two stand only behind a frame that states its later decode.
-The crate's placing call states it (section 11), for a pair that names its worker too, so the fourth stands for such a request.
+These things differ there from a gateway's own process (section 8.2).
+The rule, the order and the named prefill are open under rule 6.
+The booking at a dispatch and the refusal of a decode call stand only behind a frame that states its later decode.
+The crate's placing call states it (section 11), for a pair that names its worker too, so the booking at a dispatch stands for such a request.
 A handle its host asks by itself states its request's own word the same way (`DecisionGuard::asked`), over a session of protocol 2 or later.
-The fifth stands with the decode call.
+That refusal stands with the decode call.
 The crate's placing call makes it over a link (section 11), and such a handle makes it by its own call (`DecisionGuard::asked_decode`).
 
 - **The route's rule is not asked.**
@@ -5003,7 +5003,7 @@ It is bounded by the tree's size bound and the time between two eviction passes.
 ### What is missing, part by part
 
 - Bindings by a fact of the request: its prompt size, tenant, priority or a header (`match.prompt_tokens`, `match.tenant`, `match.priority`, `match.header`): built where no profile of the document reads a hash ring, no shadow names a profile that reads who holds a prompt, no routing key names a target source, and the profiles that read who holds a prompt for one model's requests are named the same rows, or read rows of their own in a host that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), which keeps a table of holders for each;
-  built under the `pd-pair` plan and the `epd` plan too, by any of the four fields in a host's own process, where the bindings one model's requests can take state one plan, one decode profile, one encode profile, one overload block and one set of labels and no side of the plan reads who holds a prompt;
+  built under the `pd-pair` plan and the `epd` plan too, by any of those fields in a host's own process, where the bindings one model's requests can take state one plan, one decode profile, one encode profile, one overload block and one set of labels and no side of the plan reads who holds a prompt;
   a `pd-pair` binding's `canary` stands there, where those bindings name one decode profile for a canary's pairs, a binding that names no canary its own;
   not built: a plan of several sides beside such a field through a served controller, a routing key, a shadow or `override: allowed` on a binding of such a plan there, a `canary` on an `epd` binding there, and a decode profile or an encode profile chosen by the request;
   a document that states such a field beside one of those is refused as not in this build, by the path of what stands beside it;

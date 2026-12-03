@@ -1094,7 +1094,7 @@ The spec slice includes retained generations with a store.
   Its summary is of its own index.
 
 - A standby refuses a request that names the health, the loads, the sessions, the leases or the gateways: `UNAVAILABLE`, by the slices' names, with the leader it knows.
-  It answers no slice beside a refused one: ask the leader for those five.
+  It answers no slice beside a refused one: ask the leader for the slices it refuses.
 
 - A standby that is not synced refuses every snapshot as it refuses a watch: `UNAVAILABLE`, with the leader it knows.
 

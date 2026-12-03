@@ -122,7 +122,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A request that names its worker by a number counts the workers the labels leave out too, and a number that reaches one of them is shed.
   An empty list sets nothing.
 
-- A binding's labels at an SMG gateway's draw of a router family, in two cases.
+- A binding's labels at an SMG gateway's draw of a router family, in these cases.
   They are a request that names no model, and a model whose first binding asks a fact of the request.
   The draw is handed the model alone.
   It counts no labelled worker there.
@@ -132,7 +132,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
 - A binding's labels on two roads of an SMG gateway, which read no binding by design: a provider's request, and a call sent to every worker or to the first.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
-- A binding that matches on a fact of the request, beside four things.
+- A binding that matches on a fact of the request, beside these things.
   The fields are `match.prompt_tokens`, `match.tenant`, `match.priority` and `match.header`.
   A document that states one is refused where a binding of it states a target source in its routing key, or a shadow whose profile reads who holds a prompt.
   It is refused too where a profile of it reads a hash ring (`consistent-hash`).
@@ -174,7 +174,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The controller refuses the plan there by its path.
   A host takes it where the engine runs in its own process.
   An encode request finds its binding by its own facts there, as a pair does.
-  A binding of either plan stands beside any of the four request fields.
+  A binding of either plan stands beside any of the request fields.
   `match.tenant` and `match.priority` need a host that states the fact, as on a binding of one profile.
 
 - `override: allowed` on a `pd-pair` or an `epd` binding of such a document.
@@ -280,10 +280,10 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The document's `plugins` block names a plugin that a host loaded in code, a WebAssembly component or a gRPC service.
   Neither the gateway nor the stock controller takes a list of plugins yet.
 
-- One of the nine slices of the snapshot call, `GetSnapshot`: the plugins' state.
+- One slice of the snapshot call, `GetSnapshot`: the plugins' state.
   The stock controller serves the worker rows, their health, their load reports, the leases in flight, the spec's status, the cache index's summary and the gateways.
   It also tells where the session keys a call asks are pinned, 128 keys a call at most, and never the whole session table.
-  It refuses a request for the plugins' slice by the slice's name, and a request that names no slice asks for all nine.
+  It refuses a request for the plugins' slice by the slice's name, and a request that names no slice asks for every slice.
   It also refuses a request for identifiers in clear.
 
 - A dry run of an audit.
@@ -308,7 +308,7 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   A retry there, and a first attempt that names an adapter or asks for token scoring, are so held and decided by the gateway itself.
   Its gRPC pair route asks for a pair's decode again behind its prefill too, and its gRPC encode stage for an encode request's, by a call that states no hold.
 
-- Three things of a followed worker's dial, on an SMG gateway under a controller.
+- These things of a followed worker's dial, on an SMG gateway under a controller.
   The gateway presents no client certificate to a followed worker, so `--client-cert-path` and `--client-key-path` reach none.
   It gives a followed worker no key: `--api-key` is no such worker's key.
   And a followed worker that discovery did not find by an `http://` address is dialed over HTTP/1.1 on a clear-text URL, also under `--upstream-http2`: its row states no HTTP/2.
