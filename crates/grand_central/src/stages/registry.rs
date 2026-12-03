@@ -556,8 +556,8 @@ impl StageRegistry {
     /// Over any other it also refuses a limit by tenant of an admission
     /// that is on, at the limit's `by`: such a limit would count nobody.
     /// The word is said of every plan the host places: a pair's request
-    /// states its tenant as a single request does, and a `pd-pair` binding
-    /// matches by it.
+    /// and an encode request state their tenant as a single request does,
+    /// and a `pd-pair` or an `epd` binding matches by it.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the tenant its
@@ -585,7 +585,8 @@ impl StageRegistry {
     /// this catalog. Over any other it refuses the field as not in this
     /// build: under a host that states no band every request is in band
     /// zero. The word is said of every plan the host places, a pair's
-    /// request too: a `pd-pair` binding matches by the band.
+    /// request and an encode request too: a `pd-pair` or an `epd` binding
+    /// matches by the band.
     ///
     /// The standalone controller says the word of itself, over every
     /// catalog it is bound over: a decision there takes the band its

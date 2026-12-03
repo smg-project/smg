@@ -241,30 +241,40 @@ fn a_pairs_canary_by_tenants_is_held_to_the_keys_this_gateway_resolves() {
 
 /// An `epd` binding's canary by a share and one by a header are taken at
 /// the start: this gateway's catalog says the word, and neither reads a
-/// caller. One by `tenants` is refused by the list's path, as a thing
-/// this build lacks: an encode request states no caller yet, in any
-/// host, so the document's own check refuses it. A pair's is taken: the
-/// pair routes state their request's caller.
+/// caller. One by `tenants` is checked as a pair's is: this gateway's
+/// encode route states its request's caller too. The start takes one whose
+/// ids are tenant keys, and the engine says the spec reads the tenant. An
+/// id no request resolves to is refused by the canary's own path, by the
+/// two rules of a `match.tenant`.
 #[test]
-fn an_epd_canary_is_taken_by_a_share_or_a_header_and_refused_by_tenants() {
+fn an_epd_canary_is_taken_by_a_share_a_header_or_tenant_keys() {
     let config = gateway(false, false);
     for by in [r#""percent":10"#, r#""header":{"name":"x-canary"}"#] {
         assert_eq!(hosted(&config, &epd_canary(by)), Ok(()), "{by}");
     }
 
-    let by_tenants = epd_canary(r#""tenants":["auth:acme","anonymous"]"#);
-    let refused = hosted(&config, &by_tenants).expect_err("a refusal");
-    assert!(
-        matches!(refused, SpecError::NotInBuild { .. }),
-        "{refused:?}"
-    );
-    let sentence = "bindings[0].canary.tenants: a canary by tenants on a binding of the epd \
-                    plan is not in this build";
-    assert_eq!(refused.to_string(), sentence);
+    let stages = config.stage_table(None);
+    let by_keys = epd_canary(r#""tenants":["auth:acme","anonymous"]"#);
+    let taken = config.hosted_policy(&by_keys, &stages);
+    let taken = taken.expect("an epd binding's canary by tenant keys");
+    assert_eq!(taken.engine().asks_of_callers(), (true, false));
 
-    // A fault of the document's own check answers ahead of that refusal,
-    // as it did: the list is a lack the check notes behind every fault.
-    let mut stray = by_tenants;
+    for (ids, id, reason) in [
+        (r#"["auth:acme","acme"]"#, "acme", NO_TENANT_KEY),
+        (r#"["header:acme"]"#, "header:acme", HEADER_KEY_UNTRUSTED),
+    ] {
+        let refusal = Err(SpecError::BadField {
+            path: "bindings[0].canary.tenants".to_owned(),
+            value: id.to_owned(),
+            reason,
+        });
+        let by_ids = epd_canary(&format!(r#""tenants":{ids}"#));
+        assert_eq!(hosted(&config, &by_ids), refusal, "{ids}");
+    }
+
+    // A fault of the document's own check is answered under such a canary
+    // as under every other.
+    let mut stray = by_keys;
     let canary = stray.bindings[0].canary.as_mut().expect("the canary");
     canary
         .profiles

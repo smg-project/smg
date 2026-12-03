@@ -681,7 +681,8 @@ impl WorkerSelectionStage {
         // (`RateLimitReserveStage`: the route handed it a cell, and the
         // request a tenant): the count of every prompt's token ids, the
         // reserve's own number. The call rides with three references. A
-        // single request and a pair state their caller by this one call.
+        // single request, a pair and an encode request state their caller
+        // by this one call.
         let (policies, input) = (&self.policy_registry, &ctx.input);
         let caller = move || {
             let (headers, meta) = (&input.headers, &input.tenant_request_meta);
@@ -854,13 +855,14 @@ impl WorkerSelectionStage {
                             // This mode captures no context requirements, so
                             // this call reads the budget off the body, and
                             // the media's counts off what the stage holds of
-                            // them. The placement makes it only where Grand
-                            // Central decides. The call takes its one
-                            // reference by value.
+                            // them. It states the request's caller under
+                            // that budget, as a pair's selection does. The
+                            // placement makes it only where Grand Central
+                            // decides. The call takes its references by
+                            // value.
                             move || EncodeStated {
-                                stated: placement::Stated::of_limit(output_budget(
-                                    &request.input.request_type,
-                                )),
+                                stated: caller()
+                                    .limited(output_budget(&request.input.request_type)),
                                 media: multimodal::media_counts(
                                     request.state.multimodal_intermediate.as_ref(),
                                     request.state.multimodal_refs.as_ref(),
@@ -1088,16 +1090,15 @@ impl WorkerSelectionStage {
                 // What the attempt before stated to Grand Central of its
                 // body, as its decode's answer kept it. The body dropped at
                 // the build, and the encode mode's snapshot keeps no budget.
-                // A pair's caller is stated again off the meta the build
-                // kept, under the spec in force at this attempt, as a
-                // single retry states it. An encode request states none.
+                // The request's caller is stated again off the meta the
+                // build kept, under the spec in force at this attempt, as a
+                // single retry states it: a pair's, and an encode request's.
                 // The placement makes this call only where the engine
                 // decides, and lays the demand's budget over it where it
                 // holds one. The call takes its references by value.
                 let before = &ctx.workers;
                 let policies = &self.policy_registry;
-                let pair = self.mode == WorkerSelectionMode::PrefillDecode;
-                let caller = ctx.caller.as_ref().filter(|_| pair);
+                let caller = ctx.caller.as_ref();
                 let restated = move || {
                     let kept = before
                         .as_ref()
@@ -1418,8 +1419,9 @@ impl WorkerSelectionStage {
     /// placement makes that call where the engine decides, and a classic
     /// selection never makes it. A first selection hands the call that
     /// states the request's caller, which rides with two references. A
-    /// retry hands what its first answer kept of the body, and states a
-    /// pair's caller again under the spec in force at that attempt.
+    /// retry hands what its first answer kept of the body, and states the
+    /// request's caller again under the spec in force at that attempt: a
+    /// pair's, and an encode request's.
     ///
     /// Under a controller a pair pinned to no wire is asked ahead of the
     /// admission ([`Self::ask_pd_pair`]), and the wait is awaited here,
@@ -4803,6 +4805,10 @@ mod callers;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
 mod pair_callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/encode_callers.rs"]
+mod encode_callers;
 
 #[cfg(test)]
 mod tests {
@@ -12024,8 +12030,8 @@ mod tests {
     /// traced under the label of that binding's prefill profile: `long` for
     /// a prompt of eight token ids or more, `gold` for the header
     /// `x-tier: gold`, and `short` for every other request. The mode
-    /// states no caller, and the check refuses a tenant in the `match` of
-    /// an `epd` binding by its path.
+    /// states the request's caller too: those cases stand in a file of
+    /// their own (`encode_callers`).
     #[tokio::test]
     async fn an_encode_request_is_placed_by_the_binding_its_size_or_its_header_names() {
         use smg_grand_central::document::PolicySpec;
@@ -12076,15 +12082,6 @@ mod tests {
             ..RouterConfig::default()
         };
         let stages = config.stage_table(None);
-        let by_tenant = document(r#""tenant":"auth:acme""#);
-        let refused = config.hosted_policy(&by_tenant, &stages);
-        assert_eq!(
-            refused.err().map(|refused| refused.to_string()).as_deref(),
-            Some(
-                "bindings[0].match.tenant: a tenant match on a binding of the epd plan \
-                 is not in this build"
-            )
-        );
         let by_size = document(r#""prompt_tokens":{"min":8}"#);
         let spec = config.hosted_policy(&by_size, &stages);
         let spec = spec.expect("the gateway's check takes the epd plan beside a match");
@@ -12164,8 +12161,8 @@ mod tests {
     /// request is traced under the binding's own, `live` and `later`. That
     /// holds for a request that carries an image and for one that carries
     /// none: each is traced by both rows, the prefill's and then the
-    /// decode's. The mode states no caller, so the check refuses the
-    /// canary by `tenants`, by its path.
+    /// decode's. The mode states a request's caller too: a canary by
+    /// `tenants` stands in the file of those cases (`encode_callers`).
     #[tokio::test]
     async fn an_encode_request_is_placed_by_its_bindings_canary_by_a_header() {
         use smg_grand_central::document::PolicySpec;
@@ -12205,12 +12202,6 @@ mod tests {
             ..RouterConfig::default()
         };
         let stages = config.stage_table(None);
-        let by_tenants = document(r#""tenants":["auth:acme"]"#);
-        let refused = config.hosted_policy(&by_tenants, &stages);
-        let said = refused.err().map(|refused| refused.to_string());
-        let said = said.unwrap_or_default();
-        let begins = "bindings[0].canary.tenants: a canary by tenants on a binding of the epd plan";
-        assert!(said.starts_with(begins), "{said}");
         let by_header = document(r#""header":{"name":"x-canary","values":["on"]}"#);
         let spec = config.hosted_policy(&by_header, &stages);
         let spec = spec.expect("the gateway's check takes a canary under the epd plan");
@@ -16540,7 +16531,7 @@ mod tests {
 
     /// A router-processed single-image intermediate, carrying under
     /// `grid_key` the grid tensor a decode side derives its positions from.
-    fn image_intermediate(grid_key: Option<&str>) -> multimodal::MultimodalIntermediate {
+    pub(super) fn image_intermediate(grid_key: Option<&str>) -> multimodal::MultimodalIntermediate {
         use llm_multimodal::{
             EncoderFieldLayouts, ImageDetail, ImageFrame, ImageSource, ModelSpecificValue,
             PlaceholderRange, PreprocessedEncoderInputs,

@@ -171,28 +171,35 @@ fn a_models_epd_bindings_list_their_labels_alike() {
 }
 
 /// What this build lacks on an `epd` binding beside a match on the request
-/// is refused by its path, in words that name the `epd` plan: a match by a
-/// tenant or a priority band, which a pair's binding takes, a side whose
+/// is refused by its path, in words that name the `epd` plan: a side whose
 /// profile reads who holds a prompt, the encode side among them, and a
-/// binding that lets a request name its profile.
+/// binding that lets a request name its profile. An `epd` binding matches
+/// by a tenant or a priority band as a pair's binding and a binding of one
+/// profile do: taken under a host that states the fact, and refused by the
+/// field's own name under one that does not.
 #[test]
 fn what_is_not_built_on_an_epd_binding_beside_a_match_is_refused_by_its_path() {
-    // A tenant and a band, under a host that states them.
+    // A tenant and a band are the request's own on an `epd` binding too,
+    // under a host that states them. A host that states neither refuses
+    // each by the field's own name, as on every plan.
+    let stock = StageRegistry::builtin();
     for (matcher, path, what) in [
         (
             r#""tenant":"acme""#,
             "bindings[0].match.tenant",
-            "a tenant match on a binding of the epd plan",
+            "the tenant matcher",
         ),
         (
             r#""priority":{"max":-1}"#,
             "bindings[0].match.priority",
-            "a priority match on a binding of the epd plan",
+            "the priority matcher",
         ),
     ] {
         let bindings = format!(r#"{{"match":{{"model":"m",{matcher}}},{EPD}}}"#);
+        let validated = document(&bindings).validate_in(&stating(), &[]);
+        assert!(validated.is_ok(), "{bindings}: {:?}", validated.err());
         assert_eq!(
-            lacks(refusal(&bindings, &stating())),
+            lacks(refusal(&bindings, &stock)),
             (path.to_owned(), what),
             "{matcher}"
         );
