@@ -1435,3 +1435,79 @@ fn the_count_answers_nothing_where_no_one_binding_holds_every_request_to_labels(
         "no binding names it"
     );
 }
+
+/// A host that sends a model's requests down more routes than one asks
+/// whether a binding places the request each route makes. A single
+/// request is placed under the single plan, a pair's two sides under a
+/// pair's, and an encode request under `epd` alone. A model no binding
+/// names is placed at no phase.
+///
+/// At a pair's phase the word answers for a side of a pair. Under a plan
+/// of one profile it says no there, while the document holds a place for
+/// a lone request of that phase: another call's answer.
+///
+/// Where a prompt's size chooses among a model's bindings, the word says
+/// yes where any of them has the side: a single binding behind a pair's
+/// that asks a size places the model's single requests.
+#[test]
+fn the_plans_word_answers_for_the_request_a_hosts_route_makes() {
+    use crate::engine::framework::Place;
+
+    let planned = |plan: &str| {
+        let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
+        let encode = if plan == "epd" {
+            r#""encode":"items","#
+        } else {
+            ""
+        };
+        let sides = if plan == "single" {
+            r#""profile":"first""#.to_owned()
+        } else {
+            format!(r#""plan":"{plan}","profiles":{{{encode}"prefill":"first","decode":"later"}}"#)
+        };
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":1,
+                "profiles":{{"items":{turns},"first":{turns},"later":{turns}}},
+                "bindings":[{{"match":{{"model":"gold-*"}},{sides}}}]}}"#
+        );
+        holding(&serde_json::from_str(&text).expect("a well-formed document"))
+    };
+    let phases = [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode];
+    for (plan, places) in [
+        ("single", [true, false, false, false]),
+        ("pd-pair", [false, true, true, false]),
+        ("epd", [false, true, true, true]),
+    ] {
+        let engine = planned(plan);
+        let said = phases.map(|phase| engine.plan_places(GOLD, phase));
+        assert_eq!(said, places, "{plan}");
+        let unnamed = phases.map(|phase| engine.plan_places("other-1", phase));
+        assert_eq!(unnamed, [false; 4], "{plan}: no binding names the model");
+    }
+
+    let handle = planned("single").spec();
+    let lone = handle.place_for(GOLD, Phase::Prefill);
+    assert!(
+        !matches!(lone, Place::Unbound | Place::NoSide),
+        "a lone prefill under a plan of one profile: {lone:?}"
+    );
+
+    // Two single bindings, the first of which asks a size: no pair.
+    let asked_first = long_held();
+    assert!(asked_first.plan_places(MODEL, Phase::Single));
+    assert!(!asked_first.plan_places(MODEL, Phase::Prefill));
+
+    // A pair's binding that asks a size, and a single one behind it.
+    let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{{"first":{turns},"later":{turns}}},
+            "bindings":[
+              {{"match":{{"model":"gold-*","prompt_tokens":{{"min":8}}}},"plan":"pd-pair",
+                "profiles":{{"prefill":"first","decode":"later"}}}},
+              {{"match":{{"model":"gold-*","phase":["single"]}},"profile":"first"}}]}}"#
+    );
+    let by_size = holding(&serde_json::from_str(&text).expect("a well-formed document"));
+    let said = phases.map(|phase| by_size.plan_places(GOLD, phase));
+    assert_eq!(said, [true, true, true, false], "a size chooses the plan");
+}

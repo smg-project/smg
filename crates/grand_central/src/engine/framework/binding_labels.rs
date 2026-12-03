@@ -126,8 +126,7 @@ impl Engine {
             return None;
         }
         let entry = self.entry(model, phase)?;
-        let plan = entry.binding.plan;
-        let placed = plan.pairs(phase) || (plan == super::Plan::Single && phase == Phase::Single);
+        let placed = entry.binding.plan.places(phase);
         (placed && entry.labels != 0).then_some(entry.labels)
     }
 
