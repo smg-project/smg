@@ -885,8 +885,12 @@ impl MemoryResponseStorage {
     /// `store_response`.
     pub fn replace_response(&self, response: StoredResponse) -> ResponseId {
         let now = Utc::now();
+        // Built before the lock: the shared record and the id the caller gets
+        // are no work of the store, so no writer or reader waits for them.
+        let response_id = response.id.clone();
+        let stored = Arc::new(response);
         let mut store = self.store.write();
-        let response_id = store.insert(response, now).id.clone();
+        store.insert(stored, now);
         store.evict(&self.bounds, now);
         response_id
     }
@@ -905,7 +909,7 @@ impl MemoryResponseStorage {
         if !store.holds(held) {
             return false;
         }
-        store.insert(response, now);
+        store.insert(Arc::new(response), now);
         store.evict(&self.bounds, now);
         true
     }
@@ -948,7 +952,7 @@ impl MemoryResponseStorage {
         if store.responses.contains_key(&response.id) {
             return Err(Box::new(response));
         }
-        let stored = store.insert(response, now);
+        let stored = store.insert(Arc::new(response), now);
         store.evict(&self.bounds, now);
         Ok(stored)
     }
@@ -994,12 +998,12 @@ impl InnerStore {
             .is_some_and(|stored| Arc::ptr_eq(stored, held))
     }
 
-    /// Puts `response` under its id (the index keeps one entry per id); a
-    /// new id joins the order at `now`, a replaced record keeps its place.
-    /// Answers the record as stored.
-    fn insert(&mut self, response: StoredResponse, now: DateTime<Utc>) -> Arc<StoredResponse> {
-        let response_id = response.id.clone();
-        let stored = Arc::new(response);
+    /// Puts the record `stored` under its id (the index keeps one entry per
+    /// id); a new id joins the order at `now`, a replaced record keeps its
+    /// place. Answers the record as stored. It takes the shared record, so a
+    /// caller that always writes builds it before it takes the lock.
+    fn insert(&mut self, stored: Arc<StoredResponse>, now: DateTime<Utc>) -> Arc<StoredResponse> {
+        let response_id = stored.id.clone();
         let replaced = self.responses.insert(response_id.clone(), stored.clone());
         // A record stored again with its identifier is listed already. One
         // stored again with another identifier, or with none, leaves the list
@@ -1056,7 +1060,7 @@ impl ResponseStorage for MemoryResponseStorage {
             ))),
             Some(_) => {
                 let now = Utc::now();
-                store.insert(response, now);
+                store.insert(Arc::new(response), now);
                 store.evict(&self.bounds, now);
                 Ok(ConditionalStore::Stored)
             }
