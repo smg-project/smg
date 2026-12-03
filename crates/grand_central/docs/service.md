@@ -315,6 +315,14 @@ A gateway you host can call the standalone service. Use the generated client or 
 - An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it and is not asked. Nor is one that names its worker. A retry selects its pair alone, and the gateway's own engine decides it.
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes. Until the first push it runs the spec its own flags mean.
 - A request the gateway decides so under a session that stands tells the service its end, and no dispatch ([what each call does](#what-each-call-does)). With no session it tells nothing.
+- It says the veto of its own circuit breaker. Where an answer names a worker that breaker refuses, the gateway passes the target over. It tells the service where another worker stands. It says no veto of the liveness kind.
+- The service then answers that gateway the worker no more until the breaker's open window ends, and answers every other gateway as before. No lift is said: a breaker that lets requests through sooner leaves the veto standing until then.
+- The window is the gateway's `--cb-timeout-duration-secs`: 60 seconds where none is stated. With `--disable-circuit-breaker` no breaker opens, so the gateway says no veto.
+- Another worker stands where the service can still answer it to this gateway. It is ready by its status, the gateway dials it, it states every wire the refused worker states, and it bears no veto of this gateway.
+- The request's own list is read. For a worker of several models, so are each model's workers of its role.
+- A worker the veto would leave alone says nothing: the service answers it on, and the gateway passes it over as before.
+- While a veto stands, the list's other workers can go out: by a leave, by their status, or behind the service's own breaker. The service then sheds that gateway's requests of the list until the veto ends.
+- A breaker that lets a request through sooner leaves the veto standing. Until its end the service sheds a request that the refused worker alone can take: one whose binding holds it to labels that worker alone carries. The gateway's own engine would place it.
 - An encode request with no item is not asked: it is its pair alone, and the gateway's own engine decides it. So it does the pair of the pair router's deep health probe.
 - The pair router's token count is not asked. It is a single request over the prefill workers. A `Decide` frame names no worker list, and the service would read the model's `single` workers for it. The gateway's own engine places it, and the service holds no lease of it.
 - On the gRPC routes a request held to one runtime and transport is not asked: every retry, and a first attempt that names an adapter or asks for token scoring. The gateway's own engine decides it, since the service knows a worker's runtime only from its registration.
@@ -361,6 +369,9 @@ A gateway you host can call the standalone service. Use the generated client or 
 - An ask takes one credit and waits for its own answer inside its budget. With no credit left an ask does not wait for one: it is refused at once.
 - An ask the link sends again says so (`DecideRequest.again`), once, where a session's end left its id with no answer read. The controller then ends what the unread answer issued, unless it answers the ask busy before it decides it.
 - `Link::veto` says the host's veto of a kind on a worker for a length, about 71 minutes at most. A length of zero lifts it. Every hello of the link lists the vetoes that stand, so a controller holds them after each dial.
+- `Link::say_breaker_vetoes` leaves the breaker's kind to the crate. The asked call's second half then says the host's veto where it passes a target over for the host's own circuit breaker.
+- It says one frame a window, for what is left of the breaker's open window, and only where another worker stands.
+- That veto is counted and said under one session, by the gateway its welcome names, and ends with it. On such a link the next hello lists no veto of the breaker's kind, and a window still open says its veto again.
 - Reports go through a bounded queue, and a full queue ends the link.
 
 **What stays with the host.** The host handles dispatch, fallbacks, retries and lease ownership. It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-link). There is no bundled operator CLI.
@@ -484,7 +495,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 
 - The health and the loads slices tell of the workers the worker rows name, under the same limit.
 - One page's bytes bound a worker's row, its health and its sample together, so every slice asked ends at the same worker.
-- A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it.
+- A health row is what a decision reads of the worker at the call, with the count of gateways whose veto stands on it. An SMG gateway's breaker veto counts there until its window ends.
 - Its `probe_failures` counts the worker's failed probes in a row. A passed probe sets the count to 0, and so does a health verdict. A replica that never probed the worker reads 0.
 - The verdict on a ready worker and on a not ready one stands on that count. A pending worker's verdict counts all of its probes, not this run. A failed worker's count grows until a probe passes.
 - Its `since_ms` is how long the worker's status has stood at this replica, at least. It reads 0 while the status moves, and the field's largest value for a longer time.
@@ -661,6 +672,13 @@ let placement = asked.place(&request)?;
 - The worker is the host's own object for the target's row. A row the watch has not told yet is passed over.
 - A worker's place in a list of more than 21 workers is looked up by its object's address, with no walk of the list. The list's cell keeps the places: a map of under 40 bytes a worker, made by the list's first answer and never written again.
 - A pair's target needs both its workers, each in its own list. It also needs the host's own word of the pair: the places a side may take, the host's vetoes, its pair classes and its admission.
+- Where the host turned the saying on, a target passed over for the host's own circuit breaker says the host's veto of its worker. It says it only where another worker stands. A pair's side, a decode call's decode and an encoder say theirs alike.
+- Another worker stands where it is ready by its status and the host dials it. It states every wire the refused worker states, and the link holds no veto of any kind on it.
+- The list the target was found in is read. For a worker of several models, so are each model's workers of its role in the holder's registry.
+- A veto the host says itself can land on the other worker while the breaker's stands. The list is then empty for the host, and the controller sheds its requests of the list until a veto ends.
+- A breaker that lets a request through sooner leaves the veto standing. Until its end the controller sheds a request that the refused worker alone can take, by a demand its frame states or by its binding's labels. The host's own engine would place it.
+- A worker the veto would leave alone says nothing: the controller answers it on, and each such target is passed over.
+- A target passed over for its status or for a missing object says nothing. Neither does one the route's rule refuses while its breaker lets it through. A worker both refuse says the breaker's veto.
 - An encode request's items go to the encoders the answer names beside its pair. Each must stand in the host's encoder list, be ready, and take the items by the host's own word of it.
 - A placement that names an encoder says the controller the encode side's dispatch at this call, and the host says nothing for it. The controller keeps the pair's lease from there while the encode runs, however long it runs.
 - The placement holds the controller's lease, so its `sent` and `ended` reach the controller over the link.

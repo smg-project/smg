@@ -10,7 +10,8 @@
 //! streams through, and a multipart transcription. A request whose named
 //! worker cannot take it is refused under a controller as in process. A
 //! session keeps its worker under a sessions rule beside a match on the
-//! request. And the name the gateway states to its controller. A followed
+//! request. And the name the gateway states to its controller, and the
+//! veto it says of a worker its own circuit breaker refuses. A followed
 //! HTTP worker is dialed with the gateway's client settings, less its
 //! client certificate, and a followed worker's breaker takes the gateway's
 //! settings.
@@ -52,12 +53,15 @@ use smg_grand_central::{
         proto::GatewayAckRow,
         worker_follower::WorkerFollowerSettings,
     },
-    store::{token, HealthPolicy, HttpVersion, MemoryStore, Registrant, WorkerFacts},
+    store::{
+        token, GatewayId, HealthPolicy, HttpVersion, MemoryStore, Reachability, Registrant,
+        WorkerFacts,
+    },
     worker_host::{self, Objects},
 };
 use smg_worker::{
     health::{
-        circuit_breaker::{CircuitBreakerConfig as WorkerBreaker, CircuitState},
+        circuit_breaker::{CircuitBreaker, CircuitBreakerConfig as WorkerBreaker, CircuitState},
         resilience::resolve_resilience,
     },
     identity::basic::{BasicWorker, ConnectionMode, Worker, WorkerType},
@@ -1245,9 +1249,9 @@ async fn a_gateway_that_leaves_its_controller_ends_its_session_there() {
 
         // The leave, under a context that still stands: the session ends.
         // The leave waits with no bound of its own, so each is held to the
-        // file's. The registry lets go of its side first, so a request
-        // behind the leave asks no controller, and no clone of the link is
-        // kept there.
+        // file's. The keeper's stop empties the registry's cell first, so a
+        // request behind the leave asks no controller, and no clone of the
+        // link is kept there.
         let leave = || tokio::time::timeout(WITHIN, crate::server::leave_the_controller(&app));
         assert!(app.policy_registry.controller().is_some());
         leave().await.expect("the leave ends");
@@ -1443,6 +1447,26 @@ pub(crate) fn tell_over(
     model: &str,
     wire_modes: WireModes,
 ) {
+    tell_reached(
+        store,
+        holder,
+        url,
+        role,
+        model,
+        (wire_modes, Reachability::Any),
+    );
+}
+
+/// [`tell_over`] for a worker that states who dials it too: every gateway,
+/// or the one gateway whose host-local worker it is.
+fn tell_reached(
+    store: &MemoryStore,
+    holder: &Objects<worker_host::Members>,
+    url: &str,
+    role: Role,
+    model: &str,
+    (wire_modes, reachable_from): (WireModes, Reachability),
+) {
     let stated = WorkerFacts {
         key: url.to_owned(),
         engine: url.to_owned(),
@@ -1451,6 +1475,7 @@ pub(crate) fn tell_over(
         models: vec![model.to_owned()],
         dp_size: 1,
         wire_modes,
+        reachable_from,
         health: HealthPolicy {
             probes: false,
             ..HealthPolicy::default()
@@ -1671,6 +1696,8 @@ struct Placing {
     /// controller its end. With no session the gateway's own tells nothing,
     /// under a spec whose stages keep nothing of a request.
     tells_end: bool,
+    /// The address of the worker the request was placed on.
+    url: String,
 }
 
 /// Places one request of [`MODEL`] as the regular HTTP router places it,
@@ -1713,6 +1740,7 @@ async fn placing_stating(app: &AppContext, stated: Stated) -> Option<Placing> {
     Some(Placing {
         by_controller: selections.any(|line| line.contains("policy=\"controller\"")),
         tells_end: placed.tells_end(),
+        url: placed.worker().url().to_owned(),
     })
 }
 
@@ -3087,4 +3115,396 @@ async fn a_request_asked_of_a_controller_is_taken_by_the_binding_its_caller_name
 #[tokio::test]
 async fn a_request_decided_behind_no_answer_is_taken_by_the_binding_its_caller_names() {
     Box::pin(an_asked_request_states_its_caller(false)).await;
+}
+
+/// How many vetoes of gateways stand at the controller, summed over its
+/// workers. Its snapshot counts them in each worker's health row, read on
+/// `control`, the controller's control listener.
+async fn vetoes_the_controller_holds(control: SocketAddr) -> u32 {
+    use smg_grand_central::service::proto::{
+        grand_central_client::GrandCentralClient, snapshot_request::Slice, SnapshotRequest,
+    };
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    let mut client = GrandCentralClient::connect(format!("http://{control}"))
+        .await
+        .expect("the control listener accepts");
+    let mut read = Request::new(SnapshotRequest {
+        slices: vec![Slice::Health.into()],
+        ..SnapshotRequest::default()
+    });
+    let operator = AsciiMetadataValue::from_static("operator");
+    read.metadata_mut().insert("x-smg-principal", operator);
+    let snapshot = client.get_snapshot(read).await;
+    let rows = snapshot.expect("the snapshot call").into_inner().health;
+    rows.iter().map(|row| row.vetoing_gateways).sum()
+}
+
+/// The workers the controller's answers place `count` requests of [`MODEL`]
+/// on at `app` ([`placing`]), [`WITHIN`] at most. A request whose answer
+/// came behind the wait is decided here and counts for nothing, so no
+/// count of a case depends on an answer inside the wait.
+async fn workers_the_controller_names(app: &AppContext, count: usize) -> Vec<String> {
+    let mut named = Vec::new();
+    let asked = async {
+        while named.len() < count {
+            let placed = placing(app).await;
+            if placed.by_controller {
+                named.push(placed.url);
+            }
+        }
+    };
+    tokio::time::timeout(WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for the controller's placements"));
+    named
+}
+
+/// Asks at `app` until the controller's answer places a request of
+/// [`MODEL`] on the worker at `url` ([`workers_the_controller_names`]).
+async fn the_controller_names(app: &AppContext, url: &str) {
+    let asked = async { while workers_the_controller_names(app, 1).await[0] != url {} };
+    tokio::time::timeout(WITHIN, asked)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for an answer that names {url}"));
+}
+
+/// The open window the case gives a breaker: long enough for the counts it
+/// takes inside the window, and short enough to wait out.
+const WINDOW: Duration = Duration::from_secs(2);
+
+/// Fails `object`, a gateway's own object of a worker, until its circuit
+/// breaker opens.
+fn fails_until_its_breaker_opens(object: &Arc<dyn Worker>) {
+    for _ in 0..64 {
+        if !object.circuit_breaker_can_execute() {
+            break;
+        }
+        object.record_circuit_breaker_outcome(false);
+    }
+    assert!(!object.circuit_breaker_can_execute(), "the breaker is open");
+}
+
+/// A gateway under a controller says the veto of its own circuit breaker.
+/// The controller is told two workers, and two gateways follow both. One
+/// worker fails the first gateway until the breaker of that gateway's own
+/// object opens. The next answer that names the worker is passed over, and
+/// the gateway says its veto: the controller's snapshot counts one. Inside
+/// the breaker's window the controller answers that worker to this gateway
+/// no more, though the gateway's own breaker would let it through again,
+/// and it answers the worker to the other gateway. The veto ends with the
+/// window and no lift is said: the snapshot counts none, and the
+/// controller answers the worker to the first gateway again.
+#[tokio::test]
+async fn a_gateway_says_its_breakers_veto_and_is_answered_that_worker_no_more() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateways = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (refused, _) = counting_worker().await;
+        tell(&store, &holder, &refused, Role::Single, MODEL);
+        let app = gateway_following(address, &refused).await;
+        let (other, _) = counting_worker().await;
+        tell(&store, &holder, &other, Role::Single, MODEL);
+        // A second gateway, under another port and so under another name.
+        let config = RouterConfig {
+            grand_central: true,
+            grand_central_address: Some(address.to_string()),
+            port: RouterConfig::default().port + 1,
+            ..RouterConfig::default()
+        };
+        let elsewhere = AppContext::from_config(config, 60, None, None)
+            .await
+            .expect("a second gateway starts");
+        for gateway in [&*app, &elsewhere] {
+            let follows_both = || {
+                let workers = gateway.worker_registry.get_all();
+                workers.len() == 2 && workers.iter().all(|worker| worker.is_healthy())
+            };
+            until("the two workers the controller told", follows_both).await;
+            the_controller_places(gateway).await;
+        }
+
+        // The worker fails the first gateway until its breaker opens: the
+        // breaker of that gateway's own object, here with a short window.
+        let workers = app.worker_registry.get_all();
+        let object = workers.iter().find(|worker| worker.url() == refused);
+        let object = object.expect("the gateway's own object of the worker");
+        let basic = object.as_any().downcast_ref::<BasicWorker>();
+        let basic = basic.expect("a followed object is the worker crate's own");
+        let settings = WorkerBreaker {
+            timeout_duration: WINDOW,
+            ..basic.circuit_breaker_config()
+        };
+        let breaker = CircuitBreaker::with_config_and_label(settings, refused.clone());
+        basic.circuit_breaker.store(Arc::new(breaker));
+        fails_until_its_breaker_opens(object);
+
+        // The next answer that names the worker is passed over, and the
+        // gateway says its veto: the controller counts it. The wait ends
+        // inside the window, while the breaker still refuses the worker.
+        let said = async {
+            while vetoes_the_controller_holds(control).await == 0 {
+                let placed = placing(&app).await;
+                assert_eq!(placed.url, other, "the breaker refuses the worker");
+            }
+        };
+        tokio::time::timeout(WINDOW / 2, said)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the gateway's veto"));
+
+        // Inside the window the controller answers the worker to this
+        // gateway no more, though the gateway's own breaker would let it
+        // through again, and it answers the worker to the other gateway.
+        object.reset_circuit_breaker();
+        let here = workers_the_controller_names(&app, 6).await;
+        the_controller_names(&elsewhere, &refused).await;
+        let standing = vetoes_the_controller_holds(control).await;
+        assert_eq!(standing, 1, "the counts were read inside the window");
+        assert!(here.iter().all(|url| *url == other), "{here:?}");
+
+        // The veto ends with the window, and the controller answers the
+        // worker to the first gateway again.
+        let ended = async {
+            while vetoes_the_controller_holds(control).await != 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(WITHIN, ended)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for the veto's end"));
+        the_controller_names(&app, &refused).await;
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateways);
+    served.expect("the controller stops clean");
+}
+
+/// A gateway says no veto of a worker that the veto would leave alone. The
+/// controller is told one worker of the model, and a gateway follows it.
+/// The worker fails the gateway until the breaker of the gateway's own
+/// object opens, under the gateway's own settings. Each answer that names
+/// the worker is passed over with nothing said, and the gateway's own
+/// engine refuses the request, as with no controller: the controller's
+/// snapshot counts no veto. The worker's status then turns away and back,
+/// by the registry's write that a followed status takes, and the open
+/// breaker goes on trial ahead of its window. The next answer places its
+/// request on the worker, inside that window. A veto would have stood to
+/// the window's end, and the controller's shed would have been the
+/// request's answer.
+#[tokio::test]
+async fn a_gateway_says_no_veto_of_the_one_worker_of_its_model() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (alone, _) = counting_worker().await;
+        tell(&store, &holder, &alone, Role::Single, MODEL);
+        let app = gateway_following(address, &alone).await;
+        the_controller_places(&app).await;
+
+        // The breaker of the gateway's own object opens, with the window
+        // the gateway's settings give it.
+        let workers = app.worker_registry.get_all();
+        let object = &workers[0];
+        let basic = object.as_any().downcast_ref::<BasicWorker>();
+        let basic = basic.expect("a followed object is the worker crate's own");
+        let window = basic.circuit_breaker_config().timeout_duration;
+        let opened = Instant::now();
+        fails_until_its_breaker_opens(object);
+
+        // Each answer that names the worker is passed over, and nothing is
+        // said: the gateway's own engine refuses the request, and the
+        // controller counts no veto.
+        for _ in 0..16 {
+            let refused = placing_stating(&app, Stated::nothing()).await;
+            assert!(refused.is_none(), "the breaker refuses the one worker");
+        }
+        let said = vetoes_the_controller_holds(control).await;
+        assert_eq!(said, 0, "a veto would leave the gateway no worker");
+
+        // The worker's status turns away and back, and the registry puts
+        // the open breaker on trial at the return, ahead of its window.
+        let registry = &app.worker_registry;
+        let id = registry.get_id_by_url(&alone).expect("the worker's id");
+        let away = registry.transition_status(&id, WorkerStatus::NotReady);
+        away.expect("the worker stands, and its status turns away");
+        // Back by this write, or by the follower's own copy of the row.
+        let _ = registry.transition_status(&id, WorkerStatus::Ready);
+        let on_trial = || object.circuit_breaker_state() == CircuitState::HalfOpen;
+        until("the breaker on trial", on_trial).await;
+
+        // The trial request is placed on the worker by the controller's
+        // answer, inside the window a veto would have stood for.
+        the_controller_names(&app, &alone).await;
+        assert!(opened.elapsed() < window, "inside the breaker's window");
+        assert_eq!(vetoes_the_controller_holds(control).await, 0);
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
+}
+
+/// A gateway says no veto of the one worker it dials where the model's
+/// other worker is another gateway's own. The controller is told two
+/// workers of the model: one every gateway dials, and a host-local one
+/// that another gateway alone dials. The gateway follows both rows. Its
+/// holder was told the gateway's own name where its watch opened, so it
+/// keeps the second row and puts no object of it in the registry: the
+/// gateway's lists hold the first worker alone. That worker fails the
+/// gateway until the breaker of the gateway's own object opens. Each
+/// answer that names it is passed over with nothing said: the
+/// controller's snapshot counts no veto. A veto would have left this
+/// gateway none, and the controller's shed would have been each request's
+/// answer to the window's end. The worker's status then turns away and
+/// back, the open breaker goes on trial ahead of its window, and the next
+/// answer places its request on the worker.
+///
+/// The crate's own cases hold the guard's test of who dials a worker: a
+/// host whose holder was told no name holds such a worker's object.
+#[tokio::test]
+async fn a_gateway_holds_no_object_of_another_gateways_worker_and_says_no_veto_of_its_own() {
+    let file = tempfile::NamedTempFile::new().expect("a spec file");
+    std::fs::write(file.path(), PUSHED[1]).expect("the spec is written");
+    let mut controller = Controller::bind(controller_config())
+        .await
+        .expect("the controller binds");
+    for listener in ["gateway", "control"] {
+        controller
+            .identity_as_told(listener)
+            .expect("a listener of the configuration");
+    }
+    controller
+        .spec_file(file.path())
+        .await
+        .expect("the controller takes the file's spec");
+    let addresses = controller.addresses();
+    let address = addresses
+        .of(Scope::Gateway)
+        .expect("the gateway scope is mounted");
+    let control = addresses
+        .of(Scope::Control)
+        .expect("the control scope is mounted");
+    let mut readiness = controller.readiness();
+    let (store, holder) = (controller.store(), controller.workers());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = controller.serve(async {
+        let _ = stopped.await;
+    });
+
+    let gateway = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let (dialed, _) = counting_worker().await;
+        let (theirs, _) = counting_worker().await;
+        tell(&store, &holder, &dialed, Role::Single, MODEL);
+        let app = gateway_following(address, &dialed).await;
+        // The other worker is told behind the gateway's start, which waits
+        // for one row. Its key is of a gateway that is not this one: no
+        // name's key is it.
+        let another = Reachability::Gateway(GatewayId(u64::MAX));
+        let reached = (WireModes::default(), another);
+        tell_reached(&store, &holder, &theirs, Role::Single, MODEL, reached);
+        let registry = &app.worker_registry;
+        // The gateway's holder keeps the row and lays no object of it: the
+        // registry reserves the row's address, and lists the dialed worker
+        // alone.
+        let kept = || registry.get_id_by_url_or_reservation(&theirs).is_some();
+        until("both rows followed", kept).await;
+        assert_eq!(registry.get_all().len(), 1, "no object of another's worker");
+        the_controller_places(&app).await;
+
+        // The breaker of the gateway's own object of the worker it dials
+        // opens, with the window the gateway's settings give it.
+        let workers = registry.get_all();
+        let dials = |worker: &&Arc<dyn Worker>| worker.url() == dialed;
+        let object = workers.iter().find(dials).expect("the dialed worker");
+        let basic = object.as_any().downcast_ref::<BasicWorker>();
+        let basic = basic.expect("a followed object is the worker crate's own");
+        let window = basic.circuit_breaker_config().timeout_duration;
+        let opened = Instant::now();
+        fails_until_its_breaker_opens(object);
+
+        // Each answer names the dialed worker and is passed over, and
+        // nothing is said: the controller counts no veto. What the
+        // gateway's own engine makes of the request is not this case's.
+        for _ in 0..16 {
+            let _ = placing_stating(&app, Stated::nothing()).await;
+        }
+        let said = vetoes_the_controller_holds(control).await;
+        assert_eq!(said, 0, "a veto would leave the gateway no worker");
+
+        // The worker's status turns away and back, and the registry puts
+        // the open breaker on trial at the return, ahead of its window.
+        let id = registry.get_id_by_url(&dialed).expect("the worker's id");
+        let away = registry.transition_status(&id, WorkerStatus::NotReady);
+        away.expect("the worker stands, and its status turns away");
+        // Back by this write, or by the follower's own copy of the row.
+        let _ = registry.transition_status(&id, WorkerStatus::Ready);
+        let on_trial = || object.circuit_breaker_state() == CircuitState::HalfOpen;
+        until("the breaker on trial", on_trial).await;
+
+        // The trial request is placed on the worker by the controller's
+        // answer, inside the window a veto would have stood for.
+        the_controller_names(&app, &dialed).await;
+        assert!(opened.elapsed() < window, "inside the breaker's window");
+        assert_eq!(vetoes_the_controller_holds(control).await, 0);
+
+        stop.send(()).expect("the controller still serves");
+    };
+    let (served, ()) = tokio::join!(served, gateway);
+    served.expect("the controller stops clean");
 }

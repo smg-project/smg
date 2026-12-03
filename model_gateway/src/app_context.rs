@@ -106,7 +106,8 @@ impl std::error::Error for AppContextBuildError {}
 /// follows the controller's worker list on that link's channel, and which
 /// keeps the reader of the policy specs the controller pushes over it
 /// ([`LinkKeeper::read_pushes`]). Dropped unstopped, the keeper ends
-/// without a wait. The crate's client builds on Linux and macOS (the
+/// without a wait, and empties the cell the gateway's requests ask
+/// through. The crate's client builds on Linux and macOS (the
 /// manifest says why). On any other target no such thing exists, and the
 /// validator refuses a controller's address there.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1538,6 +1539,9 @@ impl AppContextBuilder {
             // made, as the start's own spec is.
             let stages = stages.unwrap_or_else(|| config.stage_table(None));
             let denied = config.denied_view_headers().map(str::to_owned);
+            // Where an answer names a worker this gateway's own circuit
+            // breaker refuses, the link says the gateway's veto of it.
+            keeper.link().say_breaker_vetoes();
             // The registry's cell is the keeper's: a request's ask of the
             // controller goes through the link, and names each worker by
             // the holder's record. The keeper empties it where it stops.

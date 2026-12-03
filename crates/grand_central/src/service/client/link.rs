@@ -2,7 +2,16 @@
 //! one decide stream carries the host's concurrent asks. A watch opens on
 //! the same channel in a stream of its own.
 
-use std::{collections::VecDeque, mem, pin::pin, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    mem,
+    pin::pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use parking_lot::{Mutex, MutexGuard};
 use prost::{length_delimiter_len, Message as _};
@@ -38,9 +47,10 @@ use crate::{
         },
         protocol::{
             frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID, VETOES_MAX},
-            PAGED_FROM, PAGE_NAMED,
+            gateway_id, PAGED_FROM, PAGE_NAMED,
         },
     },
+    store::GatewayId,
     tracking::lease::REMEMBERED_FOR,
 };
 
@@ -68,6 +78,20 @@ const PAGE_LEASES: usize = 512;
 /// under 160 together.
 const ENTRY_MAX: usize = MAX_REQUEST_ID + 160;
 
+/// How far apart two readings of the end of one open window of a circuit
+/// breaker lie at the most: the worker crate's breaker counts its window in
+/// whole milliseconds, on a clock of its own. A window's veto said again
+/// inside this much of the end the link holds is that window's own, and
+/// one frame says it ([`Link::veto_window`]).
+const WINDOW_GRAIN: Duration = Duration::from_millis(2);
+
+/// The kinds of a gateway's veto, as the contract names them: each is a
+/// key of the link's table beside its worker. A worker is vetoed for the
+/// gateway while one kind stands, so a read of whether a worker is vetoed
+/// asks each. A case holds the list to the contract's kinds.
+const VETO_KINDS: [gateway_veto::Kind; 2] =
+    [gateway_veto::Kind::Breaker, gateway_veto::Kind::Liveness];
+
 /// A stream's clean end, as the message of the `OK` status the link keeps
 /// of it ([`Link::ended`]).
 const SESSION_ENDED: &str = "the session ended";
@@ -88,6 +112,9 @@ const DECIDE_ENDED: &str = "the decide stream ended";
 ///
 /// A host says its vetoes of workers through the link ([`Link::veto`]).
 /// The link keeps the ones that stand, and every hello lists them whole.
+/// A host can leave the vetoes of its circuit breakers to the crate
+/// ([`Link::say_breaker_vetoes`]): a veto of that kind then ends with its
+/// session, and no later hello lists it.
 ///
 /// The link keeps each single request's lease its asks were answered,
 /// from the answer its asker took to the report of the lease's end. A
@@ -531,6 +558,14 @@ impl Link {
     /// session at the controller's own count of them, and the next hello
     /// is inside the bound.
     ///
+    /// A host that turned the saying of its breaker vetoes on leaves the
+    /// breaker's kind to the crate ([`Self::say_breaker_vetoes`]): a veto
+    /// of that kind said here and the crate's own move each other's end.
+    /// Each stands for one session then: the one that takes its frame.
+    /// The link's next session is seated with neither and its hello lists
+    /// neither, so one said here with no session standing and none seated
+    /// reaches no controller.
+    ///
     /// # Errors
     ///
     /// [`VetoRefused::NoKind`] for the kind that is none.
@@ -545,7 +580,156 @@ impl Link {
         kind: gateway_veto::Kind,
         standing: Duration,
     ) -> Result<(), VetoRefused> {
-        self.shared.veto(worker, kind, standing)
+        self.shared.veto(worker, kind, standing, None)
+    }
+
+    /// Turns on the saying of the host's breaker vetoes over this link,
+    /// for every clone of it and for good. A link that was not told says
+    /// none, and no call turns the saying off.
+    ///
+    /// From this call the second half of the host's asked call says a veto
+    /// where it passes a controller's target over for the host's own
+    /// circuit breaker ([`Asked::place`](crate::engine::Asked::place)): the
+    /// worker is ready by its status, and the breaker of the host's own
+    /// object refuses it. That is what a host alone knows of a worker at
+    /// the instant of a send. The veto is of the breaker's kind and stands
+    /// for what is left of the breaker's open window. So the controller
+    /// answers the host that worker no more until that window's end, and
+    /// it answers every other host as before.
+    ///
+    /// The veto is said only where another worker stands for the host. A
+    /// controller sheds a request all of whose workers its host vetoed,
+    /// and that shed is the request's answer. So the list the target was
+    /// found in must hold another worker that the controller can still
+    /// answer this host. That worker is ready by its status, this host
+    /// dials it, it states every wire the refused worker states, and it
+    /// bears no veto of any kind of this link. A worker that names more
+    /// than one model is held to that among each such model's workers of
+    /// its role, as the holder's registry lists them. A worker the veto
+    /// would leave alone says nothing: the controller answers it on, and
+    /// the host passes it over as a host that says no veto does.
+    ///
+    /// The lists are read as they stand at the pass-over, and the link's
+    /// own vetoes again under the lock that writes this one. A list can
+    /// still go empty while the veto stands: its other workers leave,
+    /// turn not ready, go behind the controller's own breaker, or come
+    /// under a veto the host says itself. The controller then sheds the
+    /// host's requests of that list until the veto ends.
+    ///
+    /// The veto ends by its length or with its session, and no lift is
+    /// sent. A breaker that lets requests through ahead of its window, as
+    /// one whose worker turned ready again, leaves the veto standing to
+    /// that window's end.
+    /// Until then the controller sheds a request that the refused worker
+    /// alone can take, by a demand its frame states or by the labels of
+    /// its binding, where the host's own engine would place it.
+    ///
+    /// One frame is said a window in one session, however many targets it
+    /// refuses. A target passed over for its status or for an object that
+    /// left says nothing. Neither does one the route's rule refuses while
+    /// its breaker lets it through: the rule is asked of a ready worker
+    /// alone, so a worker both refuse says the veto. Nor does a worker
+    /// whose object is not the worker crate's own: it states no window.
+    ///
+    /// A veto is judged and said under one session. The crate counts the
+    /// workers a veto leaves the host by the welcome of the session that
+    /// stands, and says the veto on that session alone. A link dialed
+    /// again meanwhile says nothing: its next welcome can name another
+    /// gateway, which dials other workers. So a veto of the breaker's
+    /// kind ends at the link with its session. The next session is seated
+    /// with none and its hello lists none. That lifts each at the
+    /// controller for the gateway the next welcome names: under another
+    /// name the controller keeps the old name's until they end. A window
+    /// still open says its veto again at its next target passed over,
+    /// counted by the welcome that stands then.
+    ///
+    /// A host that turns the saying on leaves the breaker's kind to the
+    /// crate. A veto of that kind it says itself ([`Self::veto`]) is moved
+    /// by the crate's next one where that one ends later, its lift lifts
+    /// the crate's, and it ends with its session as the crate's does. The
+    /// liveness kind stays the host's own, and every hello lists it.
+    pub fn say_breaker_vetoes(&self) {
+        self.shared.says_breaker.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the host turned the saying of its breaker vetoes on
+    /// ([`Self::say_breaker_vetoes`]): one relaxed load, and no lock.
+    pub(crate) fn says_breaker_vetoes(&self) -> bool {
+        self.shared.says_breaker.load(Ordering::Relaxed)
+    }
+
+    /// Says the host's veto of the breaker's kind on `worker` for `left`,
+    /// what is left of the open window of the host's own breaker, once a
+    /// window ([`Self::say_breaker_vetoes`]). Nothing is said where the
+    /// link holds a veto of that kind on that worker to the same end or a
+    /// later one. Two readings of one window's end lie inside
+    /// [`WINDOW_GRAIN`] of each other, and count as one end. Else the veto
+    /// is said as [`Self::veto`] says one. A link that holds as many
+    /// vetoes as a controller keeps says nothing more.
+    ///
+    /// `beside` are the workers its caller found the veto to leave the
+    /// host. The veto is said only while the link holds no veto of any
+    /// kind on any of them, tested under the lock that writes it. So of
+    /// two sayings at one instant, each beside the other's worker, one is
+    /// said.
+    ///
+    /// `session` is the session its caller found them under
+    /// ([`Self::standing_session`]): its welcome names the gateway they
+    /// were counted for. The veto is said only while that session stands,
+    /// tested under the same lock. A session seated since takes none of
+    /// it, ahead of its welcome or behind it, and the link keeps none.
+    pub(crate) fn veto_window(
+        &self,
+        worker: WorkerId,
+        left: Duration,
+        beside: &[WorkerId],
+        session: u64,
+    ) {
+        let breaker = gateway_veto::Kind::Breaker;
+        // A full table refuses the veto: the worker is passed over as it
+        // was, and its window's next target says the veto again.
+        let _ = self
+            .shared
+            .veto(worker, breaker, left, Some((beside, session)));
+    }
+
+    /// Whether the link holds a veto on `worker` whose end has not passed,
+    /// of any kind: one the crate said of a breaker's window
+    /// ([`Self::veto_window`]), or one the host said itself, of either
+    /// kind ([`Self::veto`]). A worker is vetoed for the gateway while one
+    /// kind stands, and the controller answers the host no such worker.
+    /// One lock and one lookup a kind, asked where a target is passed over.
+    pub(crate) fn vetoed(&self, worker: WorkerId) -> bool {
+        self.shared.state.lock().vetoed(worker, Instant::now())
+    }
+
+    /// The store's key of the gateway this link is at its controller
+    /// ([`gateway_id`]): what the controller keys it by, and names for a
+    /// worker this gateway alone dials. It is the key of the subject the
+    /// link's welcome echoes: the welcome of the session that stands, or
+    /// of the last one ([`Self::welcome`]). `None` where that welcome
+    /// echoes no principal, or one with no subject. A link that never had
+    /// a session reads so.
+    ///
+    /// The link keeps no key. It reads the welcome under its lock where
+    /// it is asked: where a target is passed over, and where a watch
+    /// opens on the link (`Watcher::open_on`). So the two read one
+    /// filter. Nothing a dial states makes the key, and a dial that fails
+    /// moves none.
+    pub(crate) fn gateway(&self) -> Option<GatewayId> {
+        self.shared.state.lock().gateway()
+    }
+
+    /// The session that stands, by its number, beside the key of the
+    /// gateway this link is under it ([`Self::gateway`]): one lock reads
+    /// both. A veto the crate says is counted by that key and said under
+    /// that session ([`Self::veto_window`]). `None` while no session
+    /// stands. From a session's end to the next one's welcome the link
+    /// keeps the welcome of the last one, and nothing is counted by it.
+    pub(crate) fn standing_session(&self) -> Option<(u64, Option<GatewayId>)> {
+        let state = self.shared.state.lock();
+        let stands = state.open.is_some();
+        stands.then(|| (state.session, state.gateway()))
     }
 
     /// Gives back the leases of a decision its host could not read.
@@ -592,6 +776,9 @@ struct Shared {
     dialing: AsyncMutex<()>,
     // The document the controller pushed last, for the link's holder.
     spec: watch::Sender<Option<Arc<SpecPush>>>,
+    // Whether the host turned the saying of its breaker vetoes on
+    // (`Link::say_breaker_vetoes`). It is never turned off.
+    says_breaker: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -626,7 +813,9 @@ struct State {
     generation: u64,
     // The end of each veto the host said, by its worker and kind. One
     // whose end passed leaves at the next hello, or where the table is
-    // full. Every hello lists the rest.
+    // full. Every hello lists the rest. On a link that says its breaker's
+    // vetoes itself, one of that kind leaves where the next session is
+    // seated: it stood for the session it was said under.
     vetoes: FxHashMap<(WorkerId, gateway_veto::Kind), Instant>,
     // The ids the ended sessions' tables held with no answer read. The
     // next ask under one says so.
@@ -734,6 +923,27 @@ fn ended(frame: &gateway_frame::Frame) -> Option<u64> {
 }
 
 impl State {
+    /// The store's key of the subject the welcome echoes
+    /// ([`Link::gateway`]): `None` where it echoes no principal, or one
+    /// with no subject.
+    fn gateway(&self) -> Option<GatewayId> {
+        let by = self.welcome.principal.as_ref();
+        let subject = by.map(|by| by.subject.as_str());
+        subject
+            .filter(|subject| !subject.is_empty())
+            .map(gateway_id)
+    }
+
+    /// Whether the table holds a veto on `worker`, of any kind, whose end
+    /// has not passed at `now` ([`VETO_KINDS`]).
+    fn vetoed(&self, worker: WorkerId, now: Instant) -> bool {
+        let stands = |kind: &gateway_veto::Kind| {
+            let held = self.vetoes.get(&(worker, *kind));
+            held.is_some_and(|end| *end > now)
+        };
+        VETO_KINDS.iter().any(stands)
+    }
+
     fn observe(&mut self, term: u64) -> Option<&mut Open> {
         let open = self.open.as_mut()?;
         if term < self.floor {
@@ -984,6 +1194,7 @@ impl Shared {
             }),
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
+            says_breaker: AtomicBool::new(false),
         })
     }
 
@@ -991,6 +1202,13 @@ impl Shared {
     /// the session's seat, and the floor its hello states: the link's
     /// floor never falls. The session stands once its welcome comes
     /// ([`Self::start`]).
+    ///
+    /// On a link that says its breaker's vetoes itself
+    /// ([`Link::say_breaker_vetoes`]), the vetoes of the breaker's kind
+    /// leave the table here. Each was counted by the welcome of a session
+    /// that is let go, and the next welcome can name another gateway. So
+    /// the next hello lists none of them, and the controller lifts each
+    /// for the gateway it welcomes that session as.
     fn seat(
         &self,
         stub: Stub,
@@ -1001,6 +1219,10 @@ impl Shared {
         let (stop, stopped) = watch::channel(());
         let mut state = self.state.lock();
         let before = (state.close(Error::Redialed), state.seated.take());
+        if self.says_breaker.load(Ordering::Relaxed) {
+            let breaker = gateway_veto::Kind::Breaker;
+            state.vetoes.retain(|(_, kind), _| *kind != breaker);
+        }
         state.floor = state.floor.max(floor);
         state.session += 1;
         state.stopped = stopped;
@@ -1200,11 +1422,19 @@ impl Shared {
         frames
     }
 
+    /// A veto's write: the table first, then a frame ([`Link::veto`]).
+    /// `window` is the crate's own saying of a breaker's open window, said
+    /// once a window ([`Link::veto_window`]), with the workers it is said
+    /// beside and the session they were found under. Nothing is written
+    /// where that session no longer stands, or where the table holds that
+    /// veto to the same end or a later one, or a veto of any kind on one
+    /// of those workers.
     fn veto(
         &self,
         worker: WorkerId,
         kind: gateway_veto::Kind,
         standing: Duration,
+        window: Option<(&[WorkerId], u64)>,
     ) -> Result<(), VetoRefused> {
         if kind == gateway_veto::Kind::Unspecified {
             return Err(VetoRefused::NoKind);
@@ -1219,19 +1449,37 @@ impl Shared {
         let key = (worker, kind);
         let now = Instant::now();
         let mut state = self.state.lock();
+        // A window's veto was counted by one session's welcome, and that
+        // session takes it or none does. A session stands under the number
+        // seated last, and this lock seats and starts each.
+        if window.is_some_and(|(_, session)| state.open.is_none() || state.session != session) {
+            return Ok(());
+        }
         // The table first, a queue second. A hello built behind this lists
         // the veto, and a session seated ahead of it takes the frame: the
         // controller is told by one of them, or by both.
         if for_micros == 0 {
             state.vetoes.remove(&key);
         } else {
+            let end = now + Duration::from_micros(for_micros.into());
+            // One frame a window: the table holds this window's veto, to
+            // an end inside the grain of this one, or a later veto.
+            let stands = |held: &Instant| *held + WINDOW_GRAIN >= end;
+            if window.is_some() && state.vetoes.get(&key).is_some_and(stands) {
+                return Ok(());
+            }
+            // A window's veto is said beside workers that bear no veto of
+            // any kind: read here, under the lock of the write.
+            let vetoed = |row: &WorkerId| state.vetoed(*row, now);
+            if window.is_some_and(|(beside, _)| beside.iter().any(vetoed)) {
+                return Ok(());
+            }
             if state.vetoes.len() >= VETOES_MAX && !state.vetoes.contains_key(&key) {
                 state.vetoes.retain(|_, end| *end > now);
                 if state.vetoes.len() >= VETOES_MAX {
                     return Err(VetoRefused::Full);
                 }
             }
-            let end = now + Duration::from_micros(for_micros.into());
             state.vetoes.insert(key, end);
         }
         let frame = gateway_frame::Frame::Veto(GatewayVeto {
