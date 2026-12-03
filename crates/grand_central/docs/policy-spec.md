@@ -561,8 +561,8 @@ bindings:
 Here a `chat-` pair with a prompt of 4096 tokens or more picks its prefill by `long`. Every other `chat-` pair picks its prefill by `short`. Both pick their decode by `decode`.
 
 - A pair's first decision is made under the first binding that takes its request.
-- The bindings that can take one model's requests state the same plan. Under `pd-pair` they also name the same `profiles.decode` and state the same `overload` block.
-- So such bindings differ in `match` and in `profiles.prefill` alone. No fact of a request chooses its decode profile yet.
+- The bindings that can take one model's requests state the same plan. Under `pd-pair` they also name the same `profiles.decode`, state the same `overload` block and list the same `match.labels`.
+- So such bindings differ in what `match` asks of a request and in `profiles.prefill` alone. No fact of a request chooses its decode profile or its labels yet.
 - A decode picked after its prefill reads no fact of its request. It runs that one decode profile, whatever size its call states.
 
 In this build such a spec is refused where it holds one of these:
@@ -606,9 +606,13 @@ Here every `chat-` request uses `reserved`, on a worker whose `tier` label is `g
 - The pick is their rotation's next turn under `round-robin`. Under `passthrough` it is the first of them in the list's order that passes the health tests. Under `random` and `best` it is a draw among those that pass, of the calling thread's own sequence. A pick names no alternate.
 - The exception holds for a profile that one pick decides: no scorer orders a single request's workers, and no filter stands beyond the health tests. Under a spec that keeps a sample, or one of whose stages is told when a request is sent or ends, the request is made.
 - A request that names its worker by a number counts every worker, the ones the labels leave out too. A number that reaches one of those is shed.
-- A binding under `pd-pair` or `epd` that lists labels is refused.
+- Under `pd-pair` and `epd` the labels hold each list of the request on its own: the prefills, the decodes and the encoders. A request with no item is held to no encoder.
+- There the shed names the side of the first list that holds no such worker: the prefills, then the decodes. A shed for the encoders names no side.
+- A hard demand of such a request is judged among the workers the labels left.
+- A pair that names a worker counts every worker on each side. A number that reaches one the labels leave out sheds the pair under `target-worker`, for that side.
+- Where the decode's side alone reads the number, a labelled pair that names a worker is declined under `target-worker`. No decision counts a number among labelled workers yet.
 - The standalone service and the SMG gateway take the field.
-- A gateway under the service asks it for a single request's worker, and the service holds that request to the labels. The gateway's own engine holds a request it decides itself.
+- A gateway under the service asks it for a single request's worker and for a pair, and the service holds each to the labels. The gateway's own engine holds a request it decides itself.
 - A sessions rule's pin is followed among the workers that carry the labels. A pin on a worker outside them is not followed: the rule places the request among them, and the key keeps both pins.
 - A gateway of several routers draws a router family first. Under a labelled binding it draws the two regular families by the workers that carry the labels: a family that holds none takes no request.
 - Three draws keep the pools' sizes: a pair family's, a request that names no model, and a model whose first binding asks a fact of the request. So does a draw the labels leave no regular family. The drawn family then holds the request, or sheds it.

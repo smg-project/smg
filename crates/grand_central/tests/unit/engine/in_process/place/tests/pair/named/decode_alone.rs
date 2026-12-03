@@ -1008,3 +1008,38 @@ fn a_named_decode_no_decode_of_which_can_be_sent_to_takes_the_lists_turn() {
     named.sort_unstable();
     assert_eq!((plain, named), ([0, 600, 600], [0, 0, 600]));
 }
+
+/// A labelled pair whose decode's side alone reads the name is declined
+/// under the target's name where its request names a worker, whichever
+/// decode the number reaches: the number counts the decodes the labels
+/// leave out too, and no decision counts it under labels. A request that
+/// names no worker is placed among the workers that carry the labels.
+#[test]
+fn a_labelled_pair_whose_decode_alone_is_named_is_declined() {
+    let engine = gold("round_robin", "consistent_hashing");
+    // Prefills 0 and 1 carry the label, and decodes 1 and 2.
+    let lists = carrying([&[true, true, false], &[false, true, true]]);
+    let classes = lists.every();
+    for number in ["0", "1", "2", "7"] {
+        let answer = named(engine, &lists, lists.under(&classes, &Open), number);
+        let declined = matches!(
+            answer,
+            Err(Unplaced::Shed {
+                reason: ShedReason::PolicyDeclined,
+                emptied_by: "target-worker",
+                side: None,
+                ..
+            })
+        );
+        assert!(declined, "names {number}: {answer:?}");
+    }
+    for _ in 0..6 {
+        let headers = [(MANUAL_SESSION_HEADER, "talk-1")];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
+        };
+        let (prefill, decode) = placed(engine, &lists, &request).expect("a placement");
+        assert!(prefill < 2 && decode > 0, "({prefill}, {decode})");
+    }
+}

@@ -116,10 +116,11 @@ fn a_models_requests_can_be_held_where_a_binding_they_can_take_lists_a_label() {
 /// does not list is refused by the entry's own path, in the words of a
 /// header the view does not list. Under a host whose catalog does not say
 /// that it holds a binding's labels the field is refused as it was before
-/// the engine kept a mask, and under a pair's plan it is refused in words
-/// that name the plan: one set of places holds one list.
+/// the engine kept a mask, under every plan. Over a catalog that says so
+/// the field is taken under a pair's plan and under an encode request's:
+/// the binding holds its mask, which is its pair's a side at a time.
 #[test]
-fn a_label_the_view_does_not_list_and_a_pair_plan_are_refused() {
+fn a_label_the_view_does_not_list_is_refused_and_every_plan_takes_the_field() {
     let unlisted =
         document(r#"{"match":{"model":"*","labels":["tier=gold","tier"]},"profile":"turns"}"#);
     let refused = checked(&unlisted).expect_err("the entry is refused");
@@ -147,13 +148,22 @@ fn a_label_the_view_does_not_list_and_a_pair_plan_are_refused() {
     );
     assert!(checked(&listed).is_ok());
 
-    let pair = document(
-        r#"{"match":{"model":"*","labels":["zone"]},"plan":"pd-pair",
-            "profiles":{"prefill":"turns","decode":"turns"}}"#,
-    );
-    let under_a_pair = "the label matcher under a pair plan";
-    assert_eq!(not_in_build(checked(&pair)), (field.clone(), under_a_pair));
-    assert_eq!(not_in_build(pair.validate()), (field, "the label matcher"));
+    let sides = [(r#""pd-pair""#, ""), (r#""epd""#, r#""encode":"turns","#)];
+    for (plan, encode) in sides {
+        let several = document(&format!(
+            r#"{{"match":{{"model":"*","labels":["zone"]}},"plan":{plan},
+                "profiles":{{{encode}"prefill":"turns","decode":"turns"}}}}"#
+        ));
+        let unheld = (field.clone(), "the label matcher");
+        assert_eq!(not_in_build(several.validate()), unheld, "{plan}");
+        let engine = checked(&several).expect("the plan takes the field");
+        let held = (engine.labels_at(0), engine.pair_labels("m"));
+        assert_eq!(held, (0b010, 0b010), "{plan}");
+        assert!(engine.holds_labels_for("m", Phase::Prefill), "{plan}");
+    }
+    // A model no pair binding takes is held to no mask as a pair.
+    let single = engine_of(r#"{"match":{"model":"*","labels":["zone"]},"profile":"turns"}"#);
+    assert_eq!(single.pair_labels("m"), 0);
 }
 
 /// One pick is made over every worker its caller hands, and a labelled

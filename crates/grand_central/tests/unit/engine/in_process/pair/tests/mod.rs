@@ -42,6 +42,7 @@ mod binding_rest;
 mod by_request;
 mod decode_again;
 mod kept_rows;
+mod labels;
 mod leases;
 mod selection;
 mod trees;

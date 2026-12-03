@@ -690,7 +690,7 @@ fn check_labels(
     }
     let path = at.sub("match").field("labels");
     check_unique(labels, &path)?;
-    if let Some(lacks) = labels_lack(b.plan.unwrap_or_default(), cx.holds_labels) {
+    if let Some(lacks) = labels_lack(cx.holds_labels) {
         deferred.note(path, lacks);
         return Ok(0);
     }
@@ -718,15 +718,12 @@ fn check_labels(
 /// the field under every plan, in the words it always did: it would place
 /// the binding's requests on workers the binding leaves out.
 ///
-/// The labels hold one list's workers, by one set of places. A pair's
+/// The labels hold a list's workers, by that list's own places. A pair's
 /// request is decided over two lists and an encode request's over three,
-/// so the field is the `single` plan's.
-fn labels_lack(plan: PlanName, holds: bool) -> Option<&'static str> {
-    match plan {
-        _ if !holds => Some("the label matcher"),
-        PlanName::Single => None,
-        PlanName::PdPair | PlanName::Epd => Some("the label matcher under a pair plan"),
-    }
+/// and the engine over worker lists holds each of them a list at a time.
+/// So the field is every plan's.
+fn labels_lack(holds: bool) -> Option<&'static str> {
+    (!holds).then_some("the label matcher")
 }
 
 /// What a host states of each request, by the word of its catalog: a
@@ -802,6 +799,7 @@ const PLAN_BY_REQUEST: &str = "a plan chosen by a fact of the request";
 const DECODE_PROFILE_BY_REQUEST: &str = "a decode profile chosen by a fact of the request";
 const OVERLOAD_BY_REQUEST: &str =
     "an overload block chosen by a fact of the request under the pd-pair plan";
+const LABELS_BY_REQUEST: &str = "labels chosen by a fact of the request under the pd-pair plan";
 
 /// What this build lacks for the plan `plan` of a binding in a document
 /// that matches by a fact of the request, as the refusal prints it. `None`
@@ -953,19 +951,29 @@ fn check_holders_alike(
 /// Holds the bindings one request can be taken by to state alike what a
 /// host asks of a pair ahead of a request's facts, where a pair's plan
 /// stands among them ([`BesideAPair`]): one plan, and under the
-/// `pd-pair` plan one decode profile and one overload block. A model's
-/// pair bindings then differ in their `match` and their prefill profile
-/// alone, and the first of them answers for each such question.
+/// `pd-pair` plan one decode profile, one overload block and one set of
+/// labels (`match.labels`). A model's pair bindings then differ in what
+/// their `match` asks of a request and in their prefill profile alone, and
+/// the first of them answers for each such question: the labels a pair is
+/// held to are asked of the model, ahead of its request's facts
+/// ([`Engine::pair_labels`]).
 ///
 /// A field that differs is refused by its path on the later binding, with
 /// the place of the earlier one. `specs` are the document's bindings,
 /// place for place with the built ones `beside` asks.
 ///
-/// Each binding's three words get one number, so one compare tells two
+/// Each binding's four words get one number, so one compare tells two
 /// bindings that state them alike. Two that differ are asked whether one
 /// request can be taken by both, and no list of them is kept. So a
 /// document of many bindings that ask is checked in little time.
 fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<(), SpecError> {
+    /// The labels a binding lists, whatever their order: a worker carries
+    /// every one.
+    fn labels(b: &BindingSpec) -> Vec<&str> {
+        let mut listed: Vec<&str> = b.matcher.labels.iter().map(String::as_str).collect();
+        listed.sort_unstable();
+        listed
+    }
     let overload = |b: &BindingSpec| b.overload.clone().unwrap_or_default();
     let mut stated = Vec::new();
     let mut numbers = Vec::with_capacity(specs.len());
@@ -974,6 +982,7 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
             b.plan.unwrap_or_default(),
             b.profiles.get("decode"),
             overload(b),
+            labels(b),
         );
         let known = stated.iter().position(|kept| *kept == words);
         numbers.push(known.unwrap_or_else(|| {
@@ -1006,6 +1015,10 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
             }
             if overload(earlier) != overload(later) {
                 return differs(at.field("overload"), OVERLOAD_BY_REQUEST);
+            }
+            if labels(earlier) != labels(later) {
+                let path = at.sub("match").field("labels");
+                return differs(path, LABELS_BY_REQUEST);
             }
         }
     }

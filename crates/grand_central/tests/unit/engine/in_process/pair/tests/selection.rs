@@ -1519,7 +1519,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
     // and its list as a single request's rule does.
     let told = |records: &PoolRecords, (places, stalled, held): Stated<'_>| {
         for start in starts {
-            for unmet in [None, Some(UnmetDemand::Vision)] {
+            for unmet in [None, Some(Unmet::Demand(UnmetDemand::Vision))] {
                 let stated = Beside {
                     places,
                     stalled,
@@ -1547,7 +1547,7 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
                 let mut ruled = Vec::new();
                 let rule = match single::held_in(records, cx, &mut ruled) {
                     Ok(cx) => (cx.places, None),
-                    Err(unmet) => (places, Some(unmet)),
+                    Err(unmet) => (places, Some(Unmet::Demand(unmet))),
                 };
                 let mut kept = start.to_vec();
                 let side = stated.meeting(records, part, &mut kept);
@@ -1663,7 +1663,11 @@ fn a_side_is_judged_where_its_part_of_a_demand_states_something_and_nowhere_else
         };
         let mut kept = vec![MARK];
         let side = stated.meeting(records, part, &mut kept);
-        let handed = (side.places, side.unmet);
+        let demand = side.unmet.map(|unmet| match unmet {
+            Unmet::Demand(demand) => demand,
+            other => panic!("a demand alone was judged: {other:?}"),
+        });
+        let handed = (side.places, demand);
         assert_eq!(handed, (back, unmet), "{places:?}, {part:?}");
         assert_eq!(kept, list, "{places:?}, {part:?}");
     }
