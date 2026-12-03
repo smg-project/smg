@@ -804,6 +804,10 @@ impl Sides {
     /// ([`LeaseRecord::untold`]), which the targets a pick starts from
     /// state ([`targets_under`]), the pick of no target under that word,
     /// and what each pair says of `decode`'s ([`DecodeSide::untold`]).
+    ///
+    /// No pair lent says the canary's bit ([`DecodePlacing::under_canary`]).
+    /// The memory store keeps a pair's word of its canary for the pair's
+    /// decode call alone, and no record here holds it.
     fn words(&self, decode: &DecodeSide) -> (bool, &'static Decision, DecodePlacing) {
         let placing = if decode.untold {
             DecodePlacing::RULE_UNTOLD

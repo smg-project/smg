@@ -1084,7 +1084,7 @@ A pair's side has rules of its own:
 
 ### A canary profile
 
-A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests. A `pd-pair` or an `epd` binding can name one too, by side, in an SMG gateway and in any host that decides in its own process and says the word. See "On a pair" below.
+A `single` binding can name a canary, as in `canary: { profile: next, percent: 5 }`. It is a second profile that decides a share of the binding's requests. A `pd-pair` or an `epd` binding can name one too, by side, in an SMG gateway and in any host that decides in its own process and says the word. The standalone service says it of itself. See "On a pair" below.
 
 A canary names its profiles as its binding does, and exactly one of `percent`, `tenants` and `header`. Under `single` that is `profile`, or `profiles` with the key `single`. Under `pd-pair` and `epd` it is `profiles` by side of the pair: `prefill`, `decode` or both.
 
@@ -1145,6 +1145,7 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - The canary's lease is filed as any lease is, and its words reach every stage that takes them.
 - Where either profile of the binding holds a stage that may refuse by a late report, the controller applies its gateways' late reports ahead of every decision of the binding.
 - A canary beside a match on the request decides the frames of its own binding. A stage that may refuse by a late report may stand in any profile of the model's bindings, own or canary. The controller then applies late reports ahead of every decision of that model.
+- A pair's canary is asked at the pair's first frame, by that frame's key, seed, tenant or header. Under `epd` that frame is the encode request's. The pair's lease keeps the answer, and the decode call that names the lease follows it.
 
 **On a pair.** A `pd-pair` or an `epd` binding names its canary's profiles by side, as in `canary: { profiles: { prefill: next-p, decode: next-d }, percent: 5 }`:
 
@@ -1152,10 +1153,10 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 - Each item's encoder runs the binding's own encode profile, whichever profile decides the pair. So the canary names no profile for the encode side, and the validator refuses `canary.profiles.encode`.
 - It needs a host that asks a pair's later decode with what the pair's first decision held. The host says so on its stage catalog: `StageRegistry::following_first_decisions`.
 - The SMG gateway says the word. Its catalog says the sum of the placing calls (`StageRegistry::asking_by_placing_calls`), and each placing call keeps the word by itself.
-- The standalone service takes the word off every catalog, and refuses a pair's canary by its path.
+- The standalone service says the word of itself, over every catalog. Its file of leases keeps whether the canary took the pair, and the pair's decode call follows that word.
 - A side left out keeps the binding's own profile. `canary.profile` is the `single` plan's word. Under a pair's plan it stays refused, as not in this build.
 - The canary takes a pair whole or leaves it whole. It is asked once, at the pair's first decision. It takes by the session key, by the seed of a pair that carries none, by the request's tenant, or by its header.
-- A decode decided again follows its pair. The pair says whether its canary decided it, and the canary is asked nothing again. That holds for a placement's later decode and for `PairLists::decide` with a held target.
+- A decode decided again follows its pair. The pair says whether its canary decided it, and the canary is asked nothing again. That holds for a placement's later decode, for `PairLists::decide` with a held target and for a decode call through the standalone service.
 - So a later call that states another key, tenant or header moves no pair to the other side.
 - The spec in force names the profile. A pair its canary took is decided by the canary's decode profile as that spec names it, and by the binding's own where it names no canary now. A pair the canary left stays the binding's own.
 - The engine's own two entries hold no pair, and ask the canary again. `Engine::decide_decode` asks by its call's request, and a pair with no key under `percent` is the binding's own there. `Engine::decide_decode_held` asks by the first decision's seed.
@@ -1177,7 +1178,7 @@ A canary names its profiles as its binding does, and exactly one of `percent`, `
 | `canary` | A canary of one `profile` under a pair's plan. |
 | `canary.profiles.encode` | A canary profile for the encode side of `epd`. |
 | `canary` | A canary on a `pd-pair` or an `epd` binding in a spec that matches on a fact of the request. |
-| `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`: the stock controller's. |
+| `canary` | A canary under `pd-pair` or `epd` over a catalog that does not say `following_first_decisions`. An SMG gateway and the standalone service say it. |
 | `canary.profile`, `canary.profiles.<side>` | A profile that would read cached-block rows or a hash ring place of its own. |
 
 **Limits.**

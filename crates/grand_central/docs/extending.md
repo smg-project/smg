@@ -82,7 +82,7 @@ A host that links the library runs an admission under `mode: log-only`, and unde
 
 A word joins the sum only where those calls keep it by themselves, and a case through `InProcess::place` shows it. From that landing every host that says the sum takes what the word opens. A host with a maker or rows of its own says each word it keeps, by that word's own call.
 
-One entry is handed no first decision: `Engine::decide_decode`. A host that decides a later decode by it does not say `following_first_decisions`. The standalone service takes that word off every catalog. It decides a later decode off a file of leases, which keeps no word of the first decision. It takes `issuing_session_ids` off every catalog too: no frame of its clients asks an id.
+One entry is handed no first decision: `Engine::decide_decode`. A host that decides a later decode by it does not say `following_first_decisions`. The standalone service says the word of itself, over every catalog. It decides a later decode off a file of leases, which keeps whether the canary took the pair. It takes `issuing_session_ids` off every catalog: no frame of its clients asks an id.
 
 The policy spec has the rules of [the two fields](policy-spec.md#the-tenant-and-the-priority-band), of [a binding's labels](policy-spec.md#the-workers-labels), of [a request that names its profile](policy-spec.md#a-request-that-names-its-profile) and of [a sessions rule beside a match](policy-spec.md#sessions). It has those of [a pair's canary](policy-spec.md#a-canary-profile) and of [an issued id](policy-spec.md#a-session-id-the-engine-issues) too.
 

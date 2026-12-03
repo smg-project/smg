@@ -407,6 +407,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A frame's model is read as the worker registry reads a request's. The wildcard `unknown` names every model's workers: a host states it for a request that names no model. A frame whose name nobody serves is shed `NoEndpoints`.
 - For a request that names no model, typed or streamed through unread, an SMG gateway's regular HTTP router states the one model its workers name. Where they name none, or more than one, it states the wildcard.
 - A `single` binding's canary decides its requests there too, by the key, the seed, the tenant and the headers the frame carries: see [a canary profile](policy-spec.md#a-canary-profile).
+- A `pd-pair` or an `epd` binding's canary decides a pair there too, at the pair's first frame: under `epd`, the encode request's. The lease keeps whether the canary took the pair, and the decode call that names the lease follows it, whatever that call's frame states.
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 - An encode request's answer names its encoders beside its pick (`DecideAnswer.encode`): one per item, or one for all its items where it sets `one`. No lease is issued for an encoder.
 - A `Dispatched` on `Session` that names the encode side of a pair's lease says that the request's encode is out. While the pair's prefill waits, the controller keeps the lease past its dispatch deadline. The hold ends at the prefill's `Dispatched`, at a `Released`, or with the gateway.
