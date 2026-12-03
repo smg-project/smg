@@ -10,9 +10,11 @@
 //!   gives such a gateway no list.
 //! - With no root the dial is plain, as it always was: a controller that
 //!   serves in clear gives the list.
-//! - A root nobody can read, and a file that holds no certificate, refuse
-//!   the gateway's start, in words that name the flag and the path and
-//!   nothing of the file.
+//! - A root nobody can read, a file that holds no certificate and a file
+//!   with a block that does not decode refuse the gateway's start, in words
+//!   that name the flag and the path and nothing of the file.
+//! - A block that is no certificate beside a root is passed over, as the
+//!   dial passes over it: the gateway takes the list under that root.
 //!
 //! The cases stand on the two targets that build the follower.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -49,6 +51,9 @@ const WITHIN: Duration = Duration::from_secs(20);
 /// was started ahead of that one, and its follower dials again inside this
 /// time.
 const SETTLE: Duration = Duration::from_secs(1);
+
+/// A PEM block that decodes and is no certificate: three zero bytes.
+const NO_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
 /// Installs the process's TLS provider once. A controller binds its
 /// certificate ahead of any gateway's start here, and in a running gateway
@@ -264,4 +269,78 @@ async fn a_root_that_proves_nothing_refuses_the_start() {
         "{refused}"
     );
     assert!(!refused.contains("words that are"), "{refused}");
+}
+
+/// A file whose one block decodes and is no certificate refuses the start.
+/// The dial's root store passes over such a block, so a start that went on
+/// would trust nobody and hold no worker. The refusal names the flag and
+/// the path, and nothing of the file.
+#[tokio::test]
+async fn a_root_whose_one_block_is_no_certificate_refuses_the_start() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+    let hollow = dir.path().join("a-block-of-no-certificate.pem");
+    std::fs::write(&hollow, NO_CERTIFICATE).expect("the file is written");
+
+    let refused = gateway(address, Some(&hollow)).await.err();
+    let refused = refused.expect("a start under a block that is no certificate");
+    assert!(
+        refused.contains("--grand-central-ca-cert-path")
+            && refused.contains("a-block-of-no-certificate.pem")
+            && refused.contains("holds no certificate"),
+        "{refused}"
+    );
+    assert!(!refused.contains("BEGIN CERTIFICATE"), "{refused}");
+}
+
+/// A file with a block cut short refuses the start, behind a root that
+/// reads: the dial reads the whole file at each dial, and fails on a block
+/// that does not decode. The file is an authority's root, and then the
+/// first four lines of it again with no end.
+#[tokio::test]
+async fn a_root_with_a_block_cut_short_refuses_the_start() {
+    let certs = TestCertificates::generate().expect("an authority");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+    let root = std::fs::read_to_string(&certs.ca_cert_path).expect("the root is read");
+    let cut: Vec<&str> = root.lines().take(4).collect();
+    let bundle = dir.path().join("a-block-cut-short.pem");
+    let text = format!("{root}\n{}\n", cut.join("\n"));
+    std::fs::write(&bundle, text).expect("the file is written");
+
+    let refused = gateway(address, Some(&bundle)).await.err();
+    let refused = refused.expect("a start under a block that is cut short");
+    assert!(
+        refused.contains("--grand-central-ca-cert-path")
+            && refused.contains("a-block-cut-short.pem")
+            && refused.contains("holds a block that does not decode"),
+        "{refused}"
+    );
+    assert!(!refused.contains("BEGIN CERTIFICATE"), "{refused}");
+}
+
+/// A root beside a block that decodes and is no certificate takes the list.
+/// The dial's root store passes over the block and trusts the root, so the
+/// start refuses nothing of such a file.
+#[tokio::test]
+async fn a_root_beside_a_block_of_no_certificate_takes_the_list() {
+    let certs = TestCertificates::generate().expect("the controller's certificates");
+    let tls = Tls::of(
+        certs.server_cert_path.clone(),
+        certs.server_key_path.clone(),
+        None,
+    );
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let root = std::fs::read_to_string(&certs.ca_cert_path).expect("the root is read");
+    let bundle = dir.path().join("a-root-and-a-block.pem");
+    std::fs::write(&bundle, format!("{root}\n{NO_CERTIFICATE}")).expect("the file is written");
+    served(Some(&tls), |address| async move {
+        let rooted = gateway(address, Some(&bundle)).await;
+        let rooted = rooted.expect("a gateway under a root beside such a block starts");
+        assert!(
+            takes_the_list(&rooted).await,
+            "the list under the root that the dial takes of the file"
+        );
+    })
+    .await;
 }

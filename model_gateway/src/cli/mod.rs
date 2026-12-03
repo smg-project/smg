@@ -761,7 +761,8 @@ struct RoutingArgs {
     /// the controller's certificate. The gateway trusts that root alone for
     /// the dial, holds the certificate to the address's host, and presents
     /// no certificate of its own. With no file the dial is plain. A file
-    /// that cannot be read, or holds no certificate, refuses the start.
+    /// that cannot be read, that holds a block that does not decode, or
+    /// that holds no certificate, refuses the start.
     /// Needs --grand-central-address
     #[arg(long, value_name = "PATH", help_heading = "Routing Policy")]
     grand_central_ca_cert_path: Option<String>,

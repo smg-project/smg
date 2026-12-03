@@ -1076,8 +1076,9 @@ class RouterArgs:
                 "Dial that controller under TLS: the PEM file of the root that proves the"
                 " controller's certificate. The gateway trusts that root alone for the dial,"
                 " holds the certificate to the address's host, and presents no certificate of"
-                " its own. With no file the dial is plain. A file that cannot be read, or"
-                f" holds no certificate, refuses the start. Needs --{prefix}grand-central-address."
+                " its own. With no file the dial is plain. A file that cannot be read, that"
+                " holds a block that does not decode, or that holds no certificate, refuses"
+                f" the start. Needs --{prefix}grand-central-address."
             ),
         )
         routing_group.add_argument(

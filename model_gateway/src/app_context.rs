@@ -9,7 +9,10 @@ use openai_protocol::profile::ProviderProfile;
 use reasoning_parser::ParserFactory as ReasoningParserFactory;
 use reqwest::Client;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use rustls::pki_types::{pem::PemObject, CertificateDer};
+use rustls::{
+    pki_types::{pem::PemObject, CertificateDer},
+    RootCertStore,
+};
 use smg_data_connector::{
     create_storage, ConversationItemStorage, ConversationStorage, ResponseStorage,
     StorageFactoryConfig,
@@ -459,10 +462,15 @@ const CONTROLLER_ROOT: &str = "--grand-central-ca-cert-path";
 /// holds the certificate to the address's host. The gateway presents no
 /// certificate of its own.
 ///
-/// The file is read once here, so a start under a path nobody can read, or
-/// under a file that holds no certificate, is refused, in words that name
-/// the flag and the path and nothing of the file. The keeper reads the
-/// file again at each dial.
+/// The file is read once here as the keeper's dial reads it at each dial:
+/// every block of it decodes, and its certificates go to a root store that
+/// passes over one it cannot parse. So a start under a path nobody can
+/// read, under a file with a block that does not decode, or under one of
+/// which the store takes no certificate, is refused, in words that name
+/// the flag and the path and nothing of the file. A start that went on
+/// would fail at every dial and hold no worker. A certificate that the
+/// store passes over beside one it takes refuses nothing: the dial trusts
+/// the ones it takes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
     let Some(path) = &config.grand_central_ca_cert_path else {
@@ -470,8 +478,16 @@ fn controller_tls(config: &RouterConfig) -> Result<Option<Tls>, String> {
     };
     let pem = std::fs::read(path)
         .map_err(|error| format!("Grand Central: {CONTROLLER_ROOT} {path:?}: {error}"))?;
-    let certificate = CertificateDer::pem_slice_iter(&pem).next();
-    if !matches!(certificate, Some(Ok(_))) {
+    // The reader's error stays out of the text: it can quote a line of the
+    // file.
+    let blocks = CertificateDer::pem_reader_iter(pem.as_slice()).collect::<Result<Vec<_>, _>>();
+    let Ok(blocks) = blocks else {
+        return Err(format!(
+            "Grand Central: {CONTROLLER_ROOT} {path:?} holds a block that does not decode"
+        ));
+    };
+    let (taken, _passed_over) = RootCertStore::empty().add_parsable_certificates(blocks);
+    if taken == 0 {
         return Err(format!(
             "Grand Central: {CONTROLLER_ROOT} {path:?} holds no certificate"
         ));
@@ -1515,8 +1531,8 @@ impl AppContextBuilder {
                     config.followed_worker_http_client_settings(),
                 )));
             let objects = Arc::new(objects);
-            // A root file nobody can read refuses the start here, ahead of
-            // the first dial.
+            // A root file the dial could not use refuses the start here,
+            // ahead of the first dial.
             let tls = controller_tls(config)?;
             let name = gateway_name(std::env::var("HOSTNAME").ok(), config.port);
             // With no root the line reads as it did, to the letter.
