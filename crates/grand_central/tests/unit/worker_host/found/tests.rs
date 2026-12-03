@@ -306,6 +306,7 @@ fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
             host_pipeline,
             window: 4_096,
             decoding: 2,
+            realtime: false,
         },
     );
     let none = DemandFacts::default();
@@ -827,6 +828,7 @@ fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
         host_pipeline: true,
         window: 1_024,
         decoding: 3,
+        realtime: false,
     };
     let standing = WorkerFacts {
         demand_facts: row,

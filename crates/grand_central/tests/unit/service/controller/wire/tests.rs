@@ -581,6 +581,7 @@ fn demanded() -> (proto::Demands, Demands) {
         input_window: 4_096,
         output_window: 512,
         decoding: 3,
+        realtime: true,
     };
     let read = Demands {
         runtime: 7,
@@ -589,6 +590,7 @@ fn demanded() -> (proto::Demands, Demands) {
         input_window: 4_096,
         output_window: 512,
         decoding: 3,
+        realtime: true,
     };
     (stated, read)
 }

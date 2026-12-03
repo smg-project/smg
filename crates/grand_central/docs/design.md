@@ -4698,10 +4698,13 @@ No other request is asked yet: the pair router's token count is decided by the g
 
 A realtime session's set-up is asked as a `single` request of its model, by the regular HTTP router, with the same wait.
 It states its caller for the ask and for the placing of its answer, as a typed request does.
-The ask states no rule of the route, so the controller picks among every `single` worker of the model.
+The ask states the route's rule as the set-up's one hard demand, a worker that takes a realtime session (`Demands.realtime`).
+The controller then picks among the `single` workers of the model that advertise the `realtime` label, and sheds a model that has none under `realtime`.
+It reads that of the worker's object, by the worker crate's own test of the registration's labels: no field of a registration's block states it.
+A controller built before the demand reads none of it and picks among every `single` worker of the model, so the route's rule still holds the answer.
 Where the answer is placed, the gateway takes the first of its targets that advertises the `realtime` label: the pick, or one of its alternates, and the dispatch names the target taken.
 An answer none of whose targets advertises the label is given up as a commit that failed, and the gateway's own engine decides among the workers that advertise it: such a set-up costs the controller one decision and one release.
-So the controller's own pick stands only where it advertises the label.
+The gateway's own engine is handed no demand: the route's rule holds a set-up it decides, with no controller and behind the wait for one.
 A shed or a queue is the set-up's answer, where the gateway's own engine placed it before the set-up was asked.
 The gateway judges the refusal's kind by its own pool, as it does a typed request's.
 The lease is dispatched at the set-up, where the session's load guard is made, and ends where the handle falls, with no outcome: it stands on the controller's file for the session's time.

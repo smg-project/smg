@@ -824,6 +824,14 @@ message Demands {
   // out of range above, by this field. Only a worker that states the same
   // number takes it. 0 demands none.
   uint32 decoding = 6;
+  // The request is a realtime session's set-up: only a worker that takes
+  // such a session takes it. No field of DemandFacts states that of a
+  // worker. Its registration's labels do (WorkerSpec.labels): the label
+  // `realtime` with the value `true`. False demands none. A controller
+  // built before the field reads none of it, and may answer a worker that
+  // takes no such session: the asking party checks the worker it is
+  // answered.
+  bool realtime = 7;
 }
 
 // The encode items of a request and what it asks for them.

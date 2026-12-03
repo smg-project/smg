@@ -195,6 +195,7 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         input_window,
         output_window,
         decoding,
+        realtime,
     } = *stated;
     let references = match proto::demands::References::try_from(references) {
         Ok(proto::demands::References::None) => References::None,
@@ -213,5 +214,6 @@ pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal
         input_window,
         output_window,
         decoding,
+        realtime,
     })
 }

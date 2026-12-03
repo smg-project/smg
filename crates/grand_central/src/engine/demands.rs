@@ -33,6 +33,15 @@
 //! ([`DemandFacts::decoding`]). The numbers are the registering host's:
 //! the crate holds no rule for them.
 //!
+//! A realtime session's set-up says that it is one
+//! ([`Demands::realtime`]), and only a worker that takes such a session
+//! takes it ([`DemandFacts::realtime`]). No block of a registration states
+//! that fact: a host states it of the worker's object, where it states a
+//! row's fixed facts
+//! ([`FixedFacts::demands`](crate::engine::FixedFacts::demands)). A
+//! controller built before the demand reads none of it, so a host that
+//! asks one checks the worker it is answered.
+//!
 //! A pool the demands leave nobody is shed with no endpoint, under the
 //! stage of one demand ([`UnmetDemand::stage`]). A row is judged by the demand
 //! it fails first, in the order a host answers for them ([`UnmetDemand`]), and
@@ -109,6 +118,12 @@ pub struct Demands {
     /// a worker that states the same number takes it. A prefill worker is
     /// not held to it ([`Self::held_by`]). `0` demands none.
     pub decoding: u8,
+    /// Whether the request is a realtime session's set-up: only a worker
+    /// that takes such a session ([`DemandFacts::realtime`]) takes it,
+    /// whatever its role ([`Self::held_by`]). An encode pass's test of an
+    /// encoder reads none of it. Nor does a controller built before the
+    /// demand: a host that asks one checks the worker it is answered.
+    pub realtime: bool,
 }
 
 impl Demands {
@@ -124,10 +139,11 @@ impl Demands {
             input_window,
             output_window,
             decoding,
+            realtime,
         } = self;
-        // One compare for the numbers, one for the bit and the byte.
+        // One compare for the numbers, one for the two bits and the byte.
         (runtime | input_window | output_window) == 0
-            && (vision as u8 | decoding) == 0
+            && (vision as u8 | decoding | realtime as u8) == 0
             && matches!(references, References::None)
     }
 
@@ -154,6 +170,9 @@ impl Demands {
         }
         if self.decoding != 0 && self.decoding != facts.decoding {
             return Some(UnmetDemand::Decoding);
+        }
+        if self.realtime && !facts.realtime {
+            return Some(UnmetDemand::Realtime);
         }
         None
     }
@@ -267,6 +286,11 @@ pub struct DemandFacts {
     /// and the crate reads no more of it. `0` states none, and meets no
     /// demand for one.
     pub decoding: u8,
+    /// Whether the worker takes a realtime session. No block of a
+    /// registration states it: a host states it of the worker's object,
+    /// where it states a row's fixed facts. `false` meets no demand for
+    /// one ([`Demands::realtime`]).
+    pub realtime: bool,
 }
 
 /// The demand a worker fails first. The order is the order a host answers
@@ -274,8 +298,8 @@ pub struct DemandFacts {
 /// that take images, then to those that process media by reference, then
 /// to the pipeline the request names, then to the windows that hold the
 /// request, then to the workers that decide its constraint as it was
-/// decided. Further demands add their cases: a host's match keeps an arm
-/// for the rest.
+/// decided, then to those that take a realtime session. Further demands
+/// add their cases: a host's match keeps an arm for the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum UnmetDemand {
@@ -293,6 +317,8 @@ pub enum UnmetDemand {
     /// The worker decides a constraint another way than the request's was
     /// decided, or states no way.
     Decoding,
+    /// The worker takes no realtime session.
+    Realtime,
 }
 
 #[cfg(test)]
