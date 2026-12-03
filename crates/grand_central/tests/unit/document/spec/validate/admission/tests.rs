@@ -1,7 +1,7 @@
 //! The cases of a document's `admissions` and of a binding's `admission`:
-//! the forms a binding writes, each field at an edge of its range, the
-//! refusals the policy spec page lists and the three words the bindings of
-//! one model state alike.
+//! the forms a binding writes, each field at an edge of its range, a
+//! limit's four words and their bounds, the refusals the policy spec page
+//! lists and the three words the bindings of one model state alike.
 
 use serde_json::{json, Value};
 
@@ -179,7 +179,9 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
             "priority.min",
             "1",
         ),
-        (json!({ "lines": [] }), "lines", "[]"),
+        // With no line the admission holds no request: the first word of
+        // the hold it writes is refused.
+        (json!({ "lines": [] }), "queue_timeout_ms", "1000"),
         (json!({ "lines": five }), "lines", "5 lines"),
         (
             json!({ "queue_timeout_ms": null }),
@@ -229,20 +231,16 @@ fn each_range_of_an_admission_is_held_at_its_edge() {
         let document = holding(admission(changed.clone()));
         assert_eq!(refused_field(&document), bad(&path, value), "{changed}");
     }
-    // A key left out is refused by its path, as the key with nothing
-    // under it is: no field of an admission is missing where it is read.
-    for (field, value) in [
-        ("lines", "[]"),
-        ("queue_timeout_ms", "unset"),
-        ("queue_size", "unset"),
-        ("retry_after_s", "unset"),
-    ] {
+    // A word of the hold left out is refused by its path, as the key with
+    // nothing under it is: no word of an admission with a line is missing
+    // where it is read.
+    for field in ["queue_timeout_ms", "queue_size", "retry_after_s"] {
         let mut lacking = least();
         let fields = lacking.as_object_mut().expect("an object of fields");
         fields.remove(field);
         let path = format!("admissions.held.{field}");
         let document = holding(lacking);
-        assert_eq!(refused_field(&document), bad(&path, value), "{field}");
+        assert_eq!(refused_field(&document), bad(&path, "unset"), "{field}");
     }
     let four: Vec<Value> = vec![least()["lines"][0].clone(); 4];
     let at_the_edge = [
@@ -390,29 +388,291 @@ fn a_line_that_reads_a_report_needs_its_age_limit() {
     }
 }
 
-/// The list `limits` is reserved. An empty list holds no rule: it reads
-/// as the key left out, and so does the key with nothing under it, down to
-/// the document's bytes and its digest. A list that holds a rule is
-/// refused at its path.
+/// An empty list of limits holds no limit: it reads as the key left out,
+/// and so does the key with nothing under it, down to the document's bytes
+/// and its digest.
 #[test]
-fn an_empty_list_of_limits_reads_as_left_out_and_a_rule_is_refused() {
+fn an_empty_list_of_limits_reads_as_left_out() {
     let plain = holding(least());
     let digest = plain.digest().expect("a digest").to_string();
     let bytes = serde_json::to_string(&plain).expect("JSON");
     for written in [json!([]), Value::Null] {
         let empty = holding(admission(json!({ "limits": written })));
         assert!(empty.validate().is_ok(), "{written}");
+        assert!(empty.admissions["held"].limits.is_empty(), "{written}");
         assert_eq!(empty.digest().expect("a digest").to_string(), digest);
         assert_eq!(serde_json::to_string(&empty).expect("JSON"), bytes);
     }
-    let ruled = holding(admission(json!({ "limits": [{}] })));
+}
+
+/// A limit states four words: whose budget it is, an amount of requests, an
+/// amount of tokens and its mode. An admission that is off validates with
+/// its limits, beside its lines or alone, and the document writes each
+/// limit back as it was written: a word left out where it is the default
+/// stays out.
+#[test]
+fn a_limit_states_four_words_and_is_written_back_as_written() {
+    let limits = json!([
+        { "requests_per_minute": 600, "tokens_per_minute": 2_000_000, "mode": "enforce" },
+        { "by": "admission", "tokens_per_minute": 30_000_000 }
+    ]);
+    let both = holding(admission(json!({ "limits": limits })));
+    assert!(both.validate().is_ok());
+    let alone = holding(json!({ "limits": limits }));
+    assert!(alone.validate().is_ok());
+    let held = &alone.admissions["held"];
+    assert!(held.lines.is_empty() && !held.enabled);
+    assert_eq!(held.limits.len(), 2);
+    let (by_tenant, by_admission) = (&held.limits[0], &held.limits[1]);
+    assert_eq!(by_tenant.by, LimitBy::Tenant);
+    assert_eq!(by_tenant.requests_per_minute, Some(600));
+    assert_eq!(by_tenant.tokens_per_minute, Some(2_000_000));
+    assert_eq!(by_tenant.mode, AdmissionMode::Enforce);
+    assert_eq!(by_admission.by, LimitBy::Admission);
+    assert_eq!(by_admission.requests_per_minute, None);
+    assert_eq!(by_admission.mode, AdmissionMode::LogOnly);
+    let back = serde_json::to_value(held).expect("JSON");
+    assert_eq!(back, json!({ "limits": limits }));
+    // Each default, written out, reads as the same limit.
+    let written = json!({ "limits": [
+        { "by": "tenant", "requests_per_minute": 600, "tokens_per_minute": 2_000_000, "mode": "enforce" },
+        { "by": "admission", "tokens_per_minute": 30_000_000, "mode": "log-only" }
+    ]});
+    assert_eq!(&holding(written).admissions["held"], held);
+    // A word no limit has is refused where the document is read.
+    let unknown = json!({ "limits": [{ "requests_per_minute": 1, "per": "tenant" }] });
+    assert!(serde_json::from_value::<Admission>(unknown).is_err());
+}
+
+/// Each bound of a limit is the validator's: a fifth limit is refused at
+/// the list, a limit with no amount at its place, and an amount of zero at
+/// its own path. The largest amount is taken, and one above it is refused
+/// where the document is read.
+#[test]
+fn each_bound_of_a_limit_is_held_at_its_path() {
+    let limit = |written: Value| holding(json!({ "limits": [written] }));
+    let one = json!({ "by": "admission", "requests_per_minute": 1 });
+    let four = holding(json!({ "limits": vec![one.clone(); 4] }));
+    assert!(four.validate().is_ok());
+    let five = holding(json!({ "limits": vec![one; 5] }));
     assert_eq!(
-        refusal(&ruled),
-        SpecError::Reserved {
-            path: "admissions.held.limits".to_owned(),
-            reason: RESERVED_LIMITS,
+        refused_field(&five),
+        bad("admissions.held.limits", "5 limits")
+    );
+    for empty in [json!({}), json!({ "by": "admission", "mode": "enforce" })] {
+        let told = bad("admissions.held.limits[0]", "no amount");
+        assert_eq!(refused_field(&limit(empty.clone())), told, "{empty}");
+    }
+    for amount in ["requests_per_minute", "tokens_per_minute"] {
+        let zero = limit(json!({ "by": "admission", amount: 0 }));
+        let path = format!("admissions.held.limits[0].{amount}");
+        assert_eq!(refused_field(&zero), bad(&path, "0"), "{amount}");
+        let most = limit(json!({ "by": "admission", amount: u32::MAX }));
+        assert!(most.validate().is_ok(), "{amount}");
+        let over = json!({ "limits": [{ amount: u64::from(u32::MAX) + 1 }] });
+        assert!(
+            serde_json::from_value::<Admission>(over).is_err(),
+            "{amount}"
+        );
+    }
+    // The second limit's fault is named at its own place.
+    let second = holding(json!({ "limits": [
+        { "by": "admission", "tokens_per_minute": 1 },
+        { "by": "admission", "tokens_per_minute": 0 }
+    ]}));
+    let told = bad("admissions.held.limits[1].tokens_per_minute", "0");
+    assert_eq!(refused_field(&second), told);
+}
+
+/// An admission states lines, limits or both. With no line the hold's
+/// rules fall away: the longest wait, the cap and the retry range are left
+/// out, and no line names a `sent.` term. An admission that is off may
+/// state neither, and one that is on with neither is refused by its name.
+#[test]
+fn an_admission_states_lines_limits_or_both() {
+    let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
+    for written in [
+        json!({ "limits": limits }),
+        admission(json!({ "limits": limits })),
+        json!({ "share": 0.5, "limits": limits }),
+        json!({}),
+    ] {
+        assert!(holding(written.clone()).validate().is_ok(), "{written}");
+    }
+    let bare = holding(json!({ "enabled": true }));
+    let told = bad("admissions.held", "on, with no line and no limit");
+    assert_eq!(refused_field(&bare), told);
+    // The share is held to its range with no line too.
+    let none = holding(json!({ "share": 0.0, "limits": [{ "requests_per_minute": 1 }] }));
+    assert_eq!(refused_field(&none), bad("admissions.held.share", "0"));
+}
+
+/// A word of the hold says nothing in an admission with no line: the
+/// longest wait, the cap and the retry range are refused where they are
+/// written, and the mode and the bands where they are not at their
+/// defaults.
+#[test]
+fn a_word_of_the_hold_is_refused_in_an_admission_with_no_line() {
+    let alone = |changed: Value| {
+        let mut written = json!({ "limits": [{ "by": "admission", "requests_per_minute": 600 }] });
+        for (field, value) in changed.as_object().expect("an object of fields") {
+            written[field] = value.clone();
+        }
+        holding(written)
+    };
+    let refused = [
+        (json!({ "mode": "enforce" }), "mode", "enforce"),
+        (
+            json!({ "priority": { "max": 0 } }),
+            "priority",
+            "{ max: 0 }",
+        ),
+        (
+            json!({ "queue_timeout_ms": 1000 }),
+            "queue_timeout_ms",
+            "1000",
+        ),
+        (json!({ "queue_size": 8 }), "queue_size", "8"),
+        (
+            json!({ "retry_after_s": { "min": 1, "max": 2 } }),
+            "retry_after_s",
+            "{ min: 1, max: 2 }",
+        ),
+    ];
+    for (changed, field, value) in refused {
+        let path = format!("admissions.held.{field}");
+        assert_eq!(refused_field(&alone(changed)), bad(&path, value), "{field}");
+    }
+    // Each default, written out, is taken.
+    let defaults = alone(json!({ "mode": "log-only", "priority": { "max": -1 } }));
+    assert!(defaults.validate().is_ok());
+    // An admission with no limit either is held to the same words.
+    let empty = holding(json!({ "queue_size": 8 }));
+    assert_eq!(
+        refused_field(&empty),
+        bad("admissions.held.queue_size", "8")
+    );
+}
+
+/// No build counts a limit yet: an admission that is on and states one is
+/// refused as not in this build, behind every check of its shape. A limit
+/// by tenant under a host that states no tenant is told so first, at its
+/// `by`. The band is the hold's word, so an admission with no line asks no
+/// host for one.
+#[test]
+fn an_admission_that_is_on_and_states_a_limit_is_refused_by_name() {
+    let on = |limits: Value| holding(json!({ "enabled": true, "limits": limits }));
+    let refused = |document: &PolicySpec, catalog: &StageRegistry| {
+        let checked = document.validate_in(catalog, &[]);
+        checked.expect_err("a refused document")
+    };
+    let lacks = |path: &str, what| SpecError::NotInBuild {
+        path: path.to_owned(),
+        what,
+    };
+    let by_admission = on(json!([{ "by": "admission", "requests_per_minute": 600 }]));
+    let by_tenant = on(json!([
+        { "by": "admission", "requests_per_minute": 600 },
+        { "tokens_per_minute": 2_000_000 }
+    ]));
+    // The stock catalog states no band and no tenant.
+    let stock = StageRegistry::builtin();
+    let counted = || lacks("admissions.held.limits", LIMIT_ON);
+    assert_eq!(refused(&by_admission, &stock), counted());
+    let unstated = lacks("admissions.held.limits[1].by", BY_TENANT_WITH_NO_TENANT);
+    assert_eq!(refused(&by_tenant, &stock), unstated);
+    let tenants = StageRegistry::builtin().stating_tenants();
+    assert_eq!(refused(&by_tenant, &tenants), counted());
+    // An admission that is off states a limit by tenant under either host.
+    let off = holding(json!({ "limits": [{ "tokens_per_minute": 2_000_000 }] }));
+    assert!(off.validate().is_ok());
+    // With a line the hold's own words come first, then the limit's.
+    let held = |catalog: &StageRegistry| {
+        let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
+        let both = admission(json!({ "enabled": true, "limits": limits }));
+        refused(&holding(both), catalog)
+    };
+    let banded = lacks("admissions.held.enabled", ON_WITH_NO_BANDS);
+    assert_eq!(held(&stock), banded);
+    let bands = StageRegistry::builtin().stating_priorities();
+    assert_eq!(held(&bands), counted());
+    // A fault of shape outranks what the build lacks.
+    let misshapen = on(json!([{ "by": "admission" }]));
+    let told = bad("admissions.held.limits[0]", "no amount");
+    assert_eq!(refused_field(&misshapen), told);
+}
+
+/// An admission with no line keeps no order: two of them stand among the
+/// bindings of one model and one plan, and one stands beside a hold. The
+/// profiles of its bindings may keep two tallies of sends. An admission
+/// with a line and a limit keeps its order, as any hold does.
+#[test]
+fn an_admission_with_no_line_keeps_no_order() {
+    let limit = json!({ "limits": [{ "by": "admission", "requests_per_minute": 600 }] });
+    let limited = admission(json!({ "limits": limit["limits"] }));
+    let listed = json!({ "first": limit, "second": limit, "held": least(), "both": limited });
+    let bound = |matcher: Value, admission: &str| json!({ "match": matcher, "profile": "p", "admission": admission });
+    let small = |admission: &str| {
+        let matcher = json!({ "model": "m", "prompt_tokens": { "max": 100 } });
+        bound(matcher, admission)
+    };
+    let rest = |admission: &str| bound(json!({ "model": "m" }), admission);
+    for (earlier, later) in [("first", "second"), ("held", "second"), ("first", "both")] {
+        let two = document(listed.clone(), json!([small(earlier), rest(later)]));
+        assert!(two.validate().is_ok(), "{earlier} and {later}");
+    }
+    let holds = document(listed, json!([small("held"), rest("both")]));
+    assert_eq!(
+        refusal(&holds),
+        SpecError::NotAlikeInBuild {
+            path: "bindings[1].admission".to_owned(),
+            what: SECOND_ADMISSION,
+            other: 0,
         }
     );
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p": { "score": ["least-load"], "pick": "best", "sent_ttl_ms": 2000 },
+            "q": { "score": ["least-load"], "pick": "best", "sent_ttl_ms": 3000 }
+        },
+        "admissions": { "first": limit },
+        "bindings": [
+            {
+                "match": { "model": "m", "prompt_tokens": { "max": 100 } },
+                "profile": "p",
+                "admission": "first"
+            },
+            { "match": { "model": "m" }, "profile": "q", "admission": "first" }
+        ]
+    });
+    let tallies: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
+    assert!(tallies.validate().is_ok());
+}
+
+/// The bindings of one admission with no line state other `match.labels`:
+/// one budget may span different workers.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_bindings_of_an_admission_with_no_line_state_other_labels() {
+    let catalog = StageRegistry::builtin().holding_labels();
+    let limit = json!({ "limits": [{ "by": "admission", "requests_per_minute": 600 }] });
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "view": { "labels": ["tier", "zone"] },
+        "profiles": { "p": { "score": ["least-load"], "pick": "best" } },
+        "admissions": { "first": limit },
+        "bindings": [
+            {
+                "match": { "model": "m", "prompt_tokens": { "max": 100 }, "labels": ["tier"] },
+                "profile": "p",
+                "admission": "first"
+            },
+            { "match": { "model": "m", "labels": ["zone"] }, "profile": "p", "admission": "first" }
+        ]
+    });
+    let labelled: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
+    assert!(labelled.validate_in(&catalog, &[]).is_ok());
 }
 
 /// A document lists sixteen admissions at the most, and each name is

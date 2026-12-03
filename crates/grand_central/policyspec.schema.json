@@ -61,7 +61,7 @@
       }
     },
     "admissions": {
-      "description": "The admissions the document's bindings name, by name: a name is\nwritten as a signal's. At most 16. One name is one hold.",
+      "description": "The admissions the document's bindings name, by name: a name is\nwritten as a signal's. At most 16. One name with a line is one\nhold.",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/Admission"
@@ -1316,7 +1316,7 @@
       ]
     },
     "Admission": {
-      "description": "An admission of a document's `admissions`: one hold, which its\nbindings name. It keeps one cap in a host, and one order and its lines'\nsums for each model. An admission that is off, and one that no binding\nnames, is checked for its shape and does nothing.",
+      "description": "An admission of a document's `admissions`, which its bindings name: a\nhold, a list of limits, or both. With a line it is a hold: it keeps one\ncap in a host, and one order and its lines' sums for each model. An\nadmission that is off, and one that no binding names, is checked for\nits shape and does nothing.",
       "type": "object",
       "properties": {
         "enabled": {
@@ -1324,15 +1324,15 @@
           "type": "boolean"
         },
         "mode": {
-          "description": "Whether the admission holds, or judges and counts alone (default\n`log-only`).",
+          "description": "Whether the admission holds, or judges and counts alone (default\n`log-only`). A word of the hold: an admission with no line leaves\nit at its default.",
           "$ref": "#/$defs/AdmissionMode"
         },
         "priority": {
-          "description": "The bands the admission may hold: `min` and `max`, both inclusive\n(default `{ max: -1 }`, every band under 0).",
+          "description": "The bands the admission may hold: `min` and `max`, both inclusive\n(default `{ max: -1 }`, every band under 0). A word of the hold: an\nadmission with no line leaves it at its default.",
           "$ref": "#/$defs/Bounds_for_int32"
         },
         "lines": {
-          "description": "The pressure lines: at most 4. An admission with no line is\nrefused.",
+          "description": "The pressure lines of the hold: at most 4. An admission with no\nline holds no request, and one that is on then states a limit.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/AdmissionLine"
@@ -1340,7 +1340,7 @@
           "maxItems": 4
         },
         "queue_timeout_ms": {
-          "description": "The longest a ticket waits, from its request's first decision, in\nmilliseconds: from 1 to 3599999. An admission that leaves it out is\nrefused.",
+          "description": "The longest a ticket waits, from its request's first decision, in\nmilliseconds: from 1 to 3599999. An admission with a line that\nleaves it out is refused, and so is one with no line that writes it.",
           "type": [
             "integer",
             "null"
@@ -1350,7 +1350,7 @@
           "maximum": 3599999
         },
         "queue_size": {
-          "description": "The most tickets the admission holds in one host: from 1 to 65535.\nAn admission that leaves it out is refused.",
+          "description": "The most tickets the admission holds in one host: from 1 to 65535.\nAn admission with a line that leaves it out is refused, and so is\none with no line that writes it.",
           "type": [
             "integer",
             "null"
@@ -1360,7 +1360,7 @@
           "maximum": 65535
         },
         "retry_after_s": {
-          "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. An\nadmission that leaves it out is refused.",
+          "description": "The range a refusal's retry hint is drawn from, in seconds: `min`\nand `max`, each from 1 to 65535, `min` at or under `max`. An\nadmission with a line that leaves it out is refused, and so is one\nwith no line that writes it.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bounds_for_uint16"
@@ -1378,26 +1378,29 @@
           "maximum": 1
         },
         "limits": {
-          "description": "Reserved for a rate limit: a list that holds a rule is refused. An\nempty list reads as the key left out.",
+          "description": "The limits: at most 4, each a budget for a minute. A key with\nnothing under it, and an empty list, read as the key left out. No\nbuild counts a limit yet.",
           "type": [
             "array",
             "null"
           ],
-          "items": true
+          "items": {
+            "$ref": "#/$defs/AdmissionLimit"
+          },
+          "maxItems": 4
         }
       },
       "additionalProperties": false
     },
     "AdmissionMode": {
-      "description": "How an admission treats a request of a band it may hold.",
+      "description": "How an admission treats a request of a band it may hold, and how one of\nits limits treats a request over its budget.",
       "oneOf": [
         {
-          "description": "The admission judges each request and counts what it would hold.",
+          "description": "The admission judges each request and counts what it would hold. A\nlimit judges each request and counts what it would refuse.",
           "type": "string",
           "const": "log-only"
         },
         {
-          "description": "The admission also holds.",
+          "description": "The admission also holds. A limit also refuses.",
           "type": "string",
           "const": "enforce"
         }
@@ -1496,6 +1499,54 @@
         }
       },
       "additionalProperties": false
+    },
+    "AdmissionLimit": {
+      "description": "One limit of an admission's `limits`: a budget for a minute, in\nrequests, in tokens or in both. The validator holds its shape. No build\ncounts a limit yet: an admission that is on and states one is refused.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "description": "Whose budget the limit is (default `tenant`).",
+          "$ref": "#/$defs/LimitBy"
+        },
+        "requests_per_minute": {
+          "description": "The budget in requests a minute: from 1 to 4294967295. Left out,\nrequests have no budget.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "tokens_per_minute": {
+          "description": "The budget in tokens a minute: from 1 to 4294967295. Left out,\ntokens have no budget.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "mode": {
+          "description": "Whether the limit refuses a request over its budget, or judges and\ncounts alone (default `log-only`).",
+          "$ref": "#/$defs/AdmissionMode"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LimitBy": {
+      "description": "Whose budget a limit of an admission is.",
+      "oneOf": [
+        {
+          "description": "Each tenant's own: one budget for each tenant a request states.",
+          "type": "string",
+          "const": "tenant"
+        },
+        {
+          "description": "The admission's: one budget for every request of the bindings that\nname the admission.",
+          "type": "string",
+          "const": "admission"
+        }
+      ]
     },
     "PlansSpec": {
       "description": "The plans' rules, by plan name.",
@@ -1658,7 +1709,7 @@
           "$ref": "#/$defs/Override"
         },
         "admission": {
-          "description": "The admission that may hold the binding's requests: the name of an\nadmission the document lists under `admissions`. The block v1\nreserved is still read: `{ enabled: false }` names no admission,\nand `{ enabled: true }` is refused.",
+          "description": "The admission the binding's requests are under, a hold, a list of\nlimits or both: the name of an admission the document lists under\n`admissions`. The block v1 reserved is still read:\n`{ enabled: false }` names no admission, and `{ enabled: true }` is\nrefused.",
           "anyOf": [
             {
               "$ref": "#/$defs/BindingAdmission"
