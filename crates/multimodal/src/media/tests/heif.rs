@@ -442,12 +442,9 @@ fn heif_feature_decodes_monochrome_avif_and_heic() {
 fn heif_feature_enforces_dimension_and_memory_limits() {
     use image::error::LimitErrorKind;
 
-    let (has_hevc, has_av1) = available_codecs();
+    let (has_hevc, _has_av1) = available_codecs();
 
-    for (label, bytes, codec_available) in [
-        ("heic", SAMPLE_HEIC, has_hevc),
-        ("avif", SAMPLE_AVIF, has_av1),
-    ] {
+    for (label, bytes) in [("heic", SAMPLE_HEIC), ("avif", SAMPLE_AVIF)] {
         // Strict dimension limit must fail in `set_limits` regardless of codec availability.
         let mut decoder = open_image_reader(bytes)
             .and_then(|reader| reader.into_decoder().map_err(MediaConnectorError::Image))
@@ -466,7 +463,9 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
             "{label} dimension limit: expected DimensionError, got {err:?}"
         );
 
-        // Tight `max_alloc` must propagate into `HeifContext` security limits and reject decode.
+        // Tight `max_alloc` propagates into `HeifContext` security limits (`max_image_size_pixels`
+        // and memory caps), rejecting in `libheif` before codec lookup regardless of whether
+        // codecs are installed.
         let mut decoder = open_image_reader(bytes)
             .and_then(|reader| reader.into_decoder().map_err(MediaConnectorError::Image))
             .unwrap_or_else(|e| panic!("{label} into_decoder for max_alloc: {e}"));
@@ -481,25 +480,46 @@ fn heif_feature_enforces_dimension_and_memory_limits() {
         let err = decoder
             .read_image(&mut buf)
             .expect_err("1-byte allocation cap must reject decode");
-        if codec_available {
-            assert!(
-                matches!(
-                    err,
-                    image::ImageError::Limits(ref limit)
-                        if limit.kind() == LimitErrorKind::InsufficientMemory
-                ),
-                "{label} memory limit: expected InsufficientMemory, got {err:?}"
-            );
-            let mapped = MediaConnectorError::Image(err);
-            assert_eq!(mapped.fault(), MediaFault::Client, "{label} limit fault");
-            assert_eq!(
-                mapped.code(),
-                MediaErrorCode::TooLarge,
-                "{label} limit code"
-            );
-        } else {
-            assert_client_image_error(MediaConnectorError::Image(err), label);
-        }
+        assert!(
+            matches!(
+                err,
+                image::ImageError::Limits(ref limit)
+                    if limit.kind() == LimitErrorKind::InsufficientMemory
+            ),
+            "{label} memory limit: expected InsufficientMemory, got {err:?}"
+        );
+        let mapped = MediaConnectorError::Image(err);
+        assert_eq!(mapped.fault(), MediaFault::Client, "{label} limit fault");
+        assert_eq!(
+            mapped.code(),
+            MediaErrorCode::TooLarge,
+            "{label} limit code"
+        );
+    }
+
+    // Exact output dimension bounds (`8x8`) must allow a cropped HEIC whose coded plane is larger
+    // (`SAMPLE_HEIC` has a 64x64 HEVC `ispe` plane cropped via `clap` to 8x8 output).
+    let mut decoder = open_image_reader(SAMPLE_HEIC)
+        .and_then(|reader| reader.into_decoder().map_err(MediaConnectorError::Image))
+        .unwrap_or_else(|e| panic!("heic boundary into_decoder: {e}"));
+    let mut exact_limits = image::Limits::default();
+    exact_limits.max_image_width = Some(8);
+    exact_limits.max_image_height = Some(8);
+    decoder
+        .set_limits(exact_limits)
+        .unwrap_or_else(|e| panic!("heic exact output dimension limits must succeed: {e}"));
+    let total = usize::try_from(decoder.total_bytes())
+        .unwrap_or_else(|e| panic!("heic boundary total_bytes: {e}"));
+    let mut buf = vec![0u8; total];
+    if has_hevc {
+        decoder
+            .read_image(&mut buf)
+            .unwrap_or_else(|e| panic!("cropped HEIC must decode under exact 8x8 limits: {e}"));
+    } else {
+        let err = decoder
+            .read_image(&mut buf)
+            .expect_err("missing HEVC codec must return an error cleanly");
+        assert_client_image_error(MediaConnectorError::Image(err), "heic exact limits");
     }
 }
 

@@ -105,7 +105,12 @@ fn cap_nonzero_limit(current: u64, bound: u64) -> u64 {
     }
 }
 
-/// Applies `image::Limits` to a [`HeifContext`]'s [`SecurityLimits`].
+/// Applies `image::Limits` memory caps to a [`HeifContext`]'s [`SecurityLimits`].
+///
+/// Output dimension limits (`max_image_width` / `max_image_height`) are checked separately on
+/// post-transformation output dimensions via [`Limits::check_dimensions`]; `libheif`'s
+/// `max_image_size_pixels` guards pre-crop coded planes (e.g., an HEVC 64×64 coded frame
+/// cropped via `clap` to 8×8) and is bounded only by `max_alloc`.
 fn apply_security_limits(context: &mut HeifContext<'_>, limits: &Limits) -> ImageResult<()> {
     let mut security = SecurityLimits::default();
     if let Some(max_alloc) = limits.max_alloc {
@@ -117,13 +122,6 @@ fn apply_security_limits(context: &mut HeifContext<'_>, limits: &Limits) -> Imag
         security.set_max_image_size_pixels(cap_nonzero_limit(
             security.max_image_size_pixels(),
             max_alloc,
-        ));
-    }
-    if let (Some(max_w), Some(max_h)) = (limits.max_image_width, limits.max_image_height) {
-        let max_pixels = u64::from(max_w).saturating_mul(u64::from(max_h));
-        security.set_max_image_size_pixels(cap_nonzero_limit(
-            security.max_image_size_pixels(),
-            max_pixels,
         ));
     }
     context.set_security_limits(&security).map_err(heif_error)
@@ -235,6 +233,9 @@ impl ImageDecoder for HeifDecoder<'_> {
             ImageError::Limits(LimitError::from_kind(LimitErrorKind::InsufficientMemory))
         })?;
         options.set_convert_hdr_to_8bit(true);
+        // Non-strict mode silently skips broken/missing grid tiles leaving black blocks and
+        // only attaches a warning; fail cleanly on malformed inputs instead.
+        options.set_strict_decoding(true);
 
         let target_color_space = match self.color_type {
             ColorType::L8 => ColorSpace::Monochrome,
