@@ -405,8 +405,8 @@ impl Router {
     /// Asks the controller this gateway is under for the worker of one
     /// request, over the pool [`Self::select_worker_for_model`] places
     /// over, and answers the wait. The route waits on it in its own frame
-    /// and places its request by the answer
-    /// ([`placement::AskedSingle::place`]).
+    /// and hands the answer to its selection
+    /// ([`Self::select_asked_worker_for_model`]).
     fn ask_worker<'k>(
         &self,
         asking: &'k placement::Asking,
@@ -416,6 +416,29 @@ impl Router {
     ) -> placement::Ask<'k> {
         let pool = RoutingPool::HttpRegular;
         asking.ask(&self.worker_registry, model_id, pool, None, inputs, stated)
+    }
+
+    /// [`Self::select_worker_for_model`] by `asked`, the answer of the
+    /// gateway's controller, behind the route's wait for it
+    /// ([`Self::ask_worker`]). The same pool is read anew: the answer names
+    /// the registry's objects of now. The placer's selection states the
+    /// request again and places it by the answer
+    /// ([`placement::OwnPlacer::select_single_of`]).
+    fn select_asked_worker_for_model(
+        &self,
+        own: placement::OwnPlacer,
+        asked: placement::AskedSingle<'_>,
+        model_id: &str,
+        inputs: PlacementInputs<'_>,
+        stated: impl FnOnce() -> placement::Stated,
+    ) -> Result<placement::Placed, placement::SingleMiss> {
+        let pool = RoutingPool::HttpRegular;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
+        let snapshot = workers.get_routing_snapshot(model_id);
+        let answer = Some(asked);
+        own.select_single_of(
+            workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
+        )
     }
 
     /// Select a local, realtime-capable worker for the given model, as the
@@ -905,7 +928,8 @@ impl Router {
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else.
                 placement::Decider::Controller(asking) => {
-                    self.ask_worker_for_attempt(attempt, &asking, served).await
+                    self.ask_worker_for_attempt(attempt, own, &asking, served)
+                        .await
                 }
             }
         };
@@ -981,7 +1005,9 @@ impl Router {
 
     /// The worker of one attempt of a gateway under a controller: the
     /// controller is asked, its answer waited for, and the request placed
-    /// by it.
+    /// by it, by the route's own selection
+    /// ([`Self::select_asked_worker_for_model`]). `own` is the gateway's own
+    /// placer, as the route read it where it learned who decides.
     ///
     /// The placement stands in two halves around the wait, each over the
     /// attempt's inputs as the lease lends them
@@ -993,6 +1019,7 @@ impl Router {
     async fn ask_worker_for_attempt<T: GenerationRequest>(
         &self,
         attempt: &TypedAttempt<'_, T>,
+        own: placement::OwnPlacer,
         asking: &placement::Asking,
         model_id: &str,
     ) -> Result<placement::Placed, placement::SingleMiss> {
@@ -1005,9 +1032,13 @@ impl Router {
             self.ask_worker(asking, model_id, &inputs, stated)
         });
         let asked = ask.await;
-        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
-        Self::with_attempt_inputs(attempt, |inputs, _| {
-            asked.place(workers, policies, model_id, inputs)
+        Self::with_attempt_inputs(attempt, |inputs, request| {
+            // Stated again as the gateway's own placer states it, the
+            // caller with it: the engine places the answer by one request.
+            let stated = move || placement::Stated::of_limit(request.max_output_tokens());
+            let (headers, caller) = (attempt.headers, attempt.caller);
+            let stated = placement::stating(&self.policy_registry, headers, caller, stated);
+            self.select_asked_worker_for_model(own, asked, model_id, inputs, stated)
         })
     }
 
@@ -1559,7 +1590,7 @@ impl Router {
                 // A gateway under a controller asks it, and waits for its
                 // answer here and nowhere else.
                 placement::Decider::Controller(asking) => {
-                    self.ask_transcription_worker(attempt, &asking).await
+                    self.ask_transcription_worker(attempt, own, &asking).await
                 }
             }
         };
@@ -1737,9 +1768,12 @@ impl Router {
     /// asked over the model's HTTP pool as a read of its snapshot gives it,
     /// and an empty pool is refused there, unasked. Behind the wait the
     /// route reads the snapshot anew, as a typed request's placement does
-    /// ([`placement::AskedSingle::place`]): the answer is placed over that
-    /// read, which judges the refusal too
-    /// ([`Self::select_transcription_worker`]).
+    /// ([`Self::select_asked_worker_for_model`]): the route's selection
+    /// places the answer over that read
+    /// ([`placement::OwnPlacer::select_single_of`]), which judges the
+    /// refusal too ([`Self::select_transcription_worker`]). `own` is the
+    /// gateway's own placer, as the route read it where it learned who
+    /// decides.
     ///
     /// The placement stands in two halves around the wait, each over the
     /// attempt's inputs as [`Self::with_transcription_inputs`] lends them:
@@ -1747,6 +1781,7 @@ impl Router {
     async fn ask_transcription_worker(
         &self,
         attempt: &TranscriptionAttempt<'_>,
+        own: placement::OwnPlacer,
         asking: &placement::Asking,
     ) -> Result<placement::Placed, Response> {
         let model_id = attempt.model_id;
@@ -1770,9 +1805,15 @@ impl Router {
         // object of a worker the registry has since laid again, under the
         // address it left.
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
-        let policies = &self.policy_registry;
+        let (workers, policies) = (&self.worker_registry, &self.policy_registry);
         let placed = Self::with_transcription_inputs(attempt, |inputs| {
-            asked.place_of(policies, model_id, &snapshot, inputs)
+            // Stated again with its caller, as the gateway's own placer
+            // states a transcription.
+            let (stated, answer) = (placement::Stated::nothing, Some(asked));
+            let stated = placement::stating(policies, inputs.headers, attempt.caller, stated);
+            own.select_single_of(
+                workers, policies, model_id, &snapshot, pool, None, inputs, stated, answer,
+            )
         });
         placed.map_err(|miss| self.transcription_refusal(model_id, snapshot.pool(pool), miss))
     }
@@ -3140,10 +3181,13 @@ impl Router {
                 // as a value: no borrow of the request's body stands across
                 // the wait.
                 placement::Decider::Controller(asking) => {
-                    let (workers, policies) = (&self.worker_registry, &self.policy_registry);
                     let stated = self.streamed_caller(&req);
                     let ask = self.ask_worker(&asking, served, &inputs, stated);
-                    ask.await.place(workers, policies, served, inputs)
+                    let asked = ask.await;
+                    // The selection states the caller again where it places
+                    // the answer, under the spec in force behind the wait.
+                    let stated = || self.streamed_caller(&req);
+                    self.select_asked_worker_for_model(own, asked, served, inputs, stated)
                 }
             }
         };
