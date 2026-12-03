@@ -785,6 +785,67 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     }
 }
 
+/// A routing key and a shadow on a pair's binding stay refused beside a
+/// match on the request, each by its path. No case of this build holds a
+/// pair's two decisions to one key read by its own binding's sources, and
+/// a pair's sides ask their shadows of the model alone. The key is refused
+/// in the pair's words under a host that keys a request by the request's
+/// own binding, and in the words of every plan over the stock catalog. The
+/// shadow is refused in the pair's words over both. A pair's binding
+/// states each under no match, as before.
+#[test]
+fn a_pairs_routing_key_and_its_shadows_beside_a_match_are_refused_by_their_paths() {
+    const KEYED: &str = "a routing key on a binding of the pd-pair plan in a document that matches by a fact of the request";
+    const EVERY_PLAN: &str = "a routing key in a document that matches by a fact of the request";
+    const SHADOWED: &str = "a shadow on a binding of the pd-pair plan in a document that matches by a fact of the request";
+    const KEY: &str = r#""routing_key":{"sources":[{"rid":true}]}"#;
+    const SHADOW: &str = r#""shadow":{"prefill":"first"}"#;
+    let lacks = |refused: SpecError| match refused {
+        SpecError::NotInBuild { path, what } => (path, what),
+        other => panic!("refused as {other:?}"),
+    };
+    let stock = StageRegistry::builtin();
+    let by_binding = StageRegistry::builtin().keying_by_binding();
+    // On the pair's binding that asks, and on one that asks nothing.
+    let on_each = |stated: &str| {
+        [
+            format!(r#"{{{SIZED},{PAIR},{stated}}},{{"match":{{"model":"m"}},{PAIR}}}"#),
+            format!(r#"{{{SIZED},{PAIR}}},{{"match":{{"model":"m"}},{PAIR},{stated}}}"#),
+        ]
+    };
+    for (at, bindings) in on_each(KEY).iter().enumerate() {
+        let path = format!("bindings[{at}].routing_key");
+        assert_eq!(
+            lacks(refusal(bindings, &by_binding)),
+            (path.clone(), KEYED),
+            "{bindings}"
+        );
+        assert_eq!(
+            lacks(refusal(bindings, &stock)),
+            (path, EVERY_PLAN),
+            "{bindings}"
+        );
+    }
+    for (at, bindings) in on_each(SHADOW).iter().enumerate() {
+        let path = format!("bindings[{at}].shadow");
+        for catalog in [&stock, &by_binding] {
+            assert_eq!(
+                lacks(refusal(bindings, catalog)),
+                (path.clone(), SHADOWED),
+                "{bindings}"
+            );
+        }
+    }
+    // Under no match a pair's binding states each, as before.
+    for stated in [KEY, SHADOW] {
+        let plain = format!(r#"{{"match":{{"model":"m"}},{PAIR},{stated}}}"#);
+        for catalog in [&stock, &by_binding] {
+            let validated = document(&plain).validate_in(catalog, &[]);
+            assert!(validated.is_ok(), "{plain}: {:?}", validated.err());
+        }
+    }
+}
+
 /// The stock presets a pair's side takes beside a match on the request, by
 /// name: seven of the ten, on either side and in any two. The pair is
 /// [`PolicySpec::pair_presets`]'s, its binding stated twice: ahead for the

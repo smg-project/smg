@@ -711,6 +711,12 @@ impl AppliedSpec {
     /// [`StageRegistry::keying_by_binding`] the validator holds the
     /// bindings one request can be taken by to one key. So a host that
     /// reads by this call under such a document states each request's key.
+    ///
+    /// The number a request names its worker by ([`KeySources::target`])
+    /// is read by the model's own lookup alone, this call's first step,
+    /// which answers none for such a model. So the validator refuses a
+    /// target source in such a document: under that model the number would
+    /// not be read.
     #[must_use]
     pub fn key_sources_for(&self, model: &str, phase: Phase) -> Option<&KeySources> {
         match self.engine.binding_position(model, phase) {
@@ -778,8 +784,10 @@ impl AppliedSpec {
     ///
     /// A host that derives its keys by this call says so on its catalog
     /// ([`StageRegistry::keying_by_binding`]). Over that catalog alone the
-    /// validator takes sessions rules of two keys on the bindings one
-    /// request can be taken by.
+    /// validator takes a routing key beside such a match, and sessions
+    /// rules of two keys on the bindings one request can be taken by. A
+    /// binding that names no source answers `None` here: its requests carry
+    /// no key, whichever of the model's bindings names one.
     #[must_use]
     pub fn key_sources_of(&self, facts: &RequestFacts<'_>) -> Option<&KeySources> {
         let at = self.engine.binding_position_of(facts, facts.phase)?;

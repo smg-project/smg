@@ -409,7 +409,8 @@ pub(crate) struct PoolMembers {
     /// of a model whose requests are named their holders by the request
     /// stands in its place, and so does the word of a model one of whose
     /// bindings names a canary beside a request field
-    /// ([`Engine::SECOND_BY_REQUEST`]).
+    /// ([`Engine::SECOND_BY_REQUEST`]), or a shadow there
+    /// ([`Engine::SHADOW_BY_REQUEST`]).
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,
     /// What a decision whose stages read affinity keeps of the list
     /// ([`Self::affinity`]): read at the list's first such decision, and by
@@ -556,7 +557,10 @@ impl PoolMembers {
     /// word where a shadowed one is decided ([`with_shadow::decide`]). So
     /// does the word of a model one of whose bindings names a canary
     /// there ([`Engine::SECOND_BY_REQUEST`]): each request of it asks the
-    /// canary of its own binding.
+    /// canary of its own binding. And so does the word of a model one of
+    /// whose bindings names a shadow there ([`Engine::SHADOW_BY_REQUEST`]):
+    /// each request of it asks the canary and the shadow of its own
+    /// binding, found once.
     fn second<'a>(&self, spec: &'a AppliedSpec, model: &str, phase: Phase) -> Second<'a> {
         let find = || {
             let engine = spec.engine();

@@ -5,7 +5,9 @@
 use super::*;
 use crate::engine::{framework::InTheWay, view::fingerprint};
 
+mod keys;
 mod sessions;
+mod shadows;
 
 /// Prompts of eight tokens or more under `long`, every other request
 /// under `short`, with every decision kept as a sample.
@@ -352,9 +354,9 @@ fn two_profiles_named_alike_read_and_write_one_table_of_a_models_holders() {
 /// decides a share of that binding's requests. Here prompts of eight
 /// tokens or more are the first binding's, whose canary takes half of
 /// them, and every other request is the second's, which names none. The
-/// call gives each request a seed of its own, and no session key stands
-/// under such a document: each long prompt is drawn anew, about half fall
-/// to the canary, and one prompt sent again may change sides. The
+/// call gives each request a seed of its own, and this document names no
+/// source of a key: each long prompt is drawn anew, about half fall to
+/// the canary, and one prompt sent again may change sides. The
 /// placement names the profile that decided, and the kept record the
 /// binding the request resolved to. No short prompt is the canary's.
 #[test]

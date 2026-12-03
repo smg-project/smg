@@ -572,7 +572,8 @@ pub(super) fn noted(
 /// request ([`ByRequest`]). A fifth asks the canary of the request's
 /// binding where the engine finds that binding ([`SecondByRequest`]). A
 /// sixth is the first again, over the bare facts of a request that was
-/// not made ([`Unmade`]).
+/// not made ([`Unmade`]). A seventh is the fifth with the shadow of the
+/// binding found behind it (`ShadowByRequest`, in [`super::with_shadow`]).
 pub(super) trait WholeDecision {
     /// Whether a keyed request is answered by the rows its key names
     /// where they answer, ahead of this decision ([`keys::decide`]). Those
@@ -605,9 +606,10 @@ pub(super) trait WholeDecision {
     /// for a request that is named none, one for the list's own table,
     /// and above it a later set of rows
     /// ([`overlap::PoolAffinity::of_rows`]). Every form says the list's
-    /// own table of its type but two, which say their request's own word
-    /// ([`ByRequest`], [`SecondByRequest`]): a form that names every
-    /// request holds no test of this.
+    /// own table of its type but three, which say their request's own word
+    /// ([`ByRequest`], [`SecondByRequest`] and the shadow's form beside a
+    /// request match): a form that names every request holds no test of
+    /// this.
     #[inline(always)]
     fn rows(&self) -> u16 {
         1
@@ -959,7 +961,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
     // The rows the request is named its holders from: a constant under
-    // every form but the two that say their request's own word.
+    // every form but the three that say their request's own word.
     let rows = whole.rows();
     // A keyed request is decided by the rows its key names, where they say
     // what the whole pass would: its key's pin, or its ring's walk.

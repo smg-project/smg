@@ -754,6 +754,22 @@ impl Engine {
         Some((entry, index, profile))
     }
 
+    /// [`Self::resolve_of`] with the place of the binding in this
+    /// generation, for the entry that keeps the place for the request's
+    /// shadow: one lookup answers both ([`Self::binding_position_of`]).
+    #[inline(always)]
+    pub(super) fn resolve_placed_of(
+        &self,
+        facts: &RequestFacts<'_>,
+        phase: Phase,
+    ) -> Option<(Option<u32>, &Entry, u16, &Profile)> {
+        let at = self.binding_position_of(facts, phase)?;
+        let entry = self.bindings.get(at as usize)?;
+        let index = profile_index(&entry.binding, phase)?;
+        let profile = self.profiles.get(usize::from(index))?;
+        Some((Some(at), entry, index, profile))
+    }
+
     /// [`Self::binding_position`] by a request: the position in this
     /// generation of the binding the request of `facts` resolves to at
     /// `phase` ([`Self::entry_of`]). It reads of `facts` what a binding's
@@ -865,14 +881,25 @@ impl Engine {
     /// and marks, as the answer for one such binding does
     /// ([`Self::reads_for`]): a request of the model that names a profile
     /// reads what that profile reads.
+    ///
+    /// `shadowed` says the marks carry the scope of each binding's shadow
+    /// profile too, as the answer for one binding does
+    /// ([`Self::with_shadow_scope`]): a shadow reads the rows its live
+    /// decision read, so a host writes them for the two.
     #[cold]
     #[inline(never)]
-    pub(super) fn asked_reads(&self, model: &str, phase: Phase) -> (Needs, Marks) {
+    pub(super) fn asked_reads(&self, model: &str, phase: Phase, shadowed: bool) -> (Needs, Marks) {
         let mut reads = (Needs::default(), Marks::default());
         let mut named = false;
         for (entry, asks) in self.takers(model, phase) {
             if let Some(index) = profile_index(&entry.binding, phase) {
-                let own = self.place_reads(entry, index, phase);
+                let (needs, marks) = self.place_reads(entry, index, phase);
+                let marks = if shadowed {
+                    self.with_shadow_scope(&entry.binding, phase, marks)
+                } else {
+                    marks
+                };
+                let own = (needs, marks);
                 let (needs, marks) = self.with_canary_reads(entry.canary.as_ref(), phase, own);
                 let asked = asks.map_or(Needs::NONE, RequestMatch::needs);
                 reads = (reads.0.or(needs).or(asked), Marks(reads.1 .0 | marks.0));
@@ -1005,11 +1032,27 @@ impl Engine {
     pub(crate) const SECOND_BY_REQUEST: (u32, super::ShadowRows) =
         (u32::MAX - 1, super::ShadowRows::Unnamed);
 
+    /// The word of a list whose model's requests ask their binding's shadow
+    /// by the request, in its shadow word's place: a binding of one profile
+    /// that the model's requests can take names a shadow, and no one
+    /// binding takes them all. A request's binding is found once, where it
+    /// is decided, and its canary takes the request there or leaves it
+    /// ([`Self::decide_keeping_by_request`]). The decision keeps the place
+    /// of a binding whose own profile decided, and that binding's shadow
+    /// decides behind it, read at the place ([`Self::shadow_found`],
+    /// [`Self::shadow_kept`]). The word stands one under
+    /// [`Self::SECOND_BY_REQUEST`]: a host tells the three from a binding's
+    /// position by one test.
+    #[cfg(feature = "in-process")]
+    pub(crate) const SHADOW_BY_REQUEST: (u32, super::ShadowRows) =
+        (u32::MAX - 2, super::ShadowRows::Unnamed);
+
     /// [`Self::list_word_at`] where the lookup of the model alone misses:
-    /// [`Self::SECOND_BY_REQUEST`] for a model one of whose bindings names
-    /// a canary, [`Self::BY_REQUEST`] for another whose requests are named
-    /// their holders by the request, and `None` for any other, a model no
-    /// binding names among them.
+    /// [`Self::SHADOW_BY_REQUEST`] for a model one of whose bindings names
+    /// a single's shadow, [`Self::SECOND_BY_REQUEST`] for another one of
+    /// whose bindings names a canary, [`Self::BY_REQUEST`] for another
+    /// whose requests are named their holders by the request, and `None`
+    /// for any other, a model no binding names among them.
     ///
     /// Cold and out of line: a model one binding takes whole never comes
     /// here.
@@ -1017,8 +1060,14 @@ impl Engine {
     #[cold]
     #[inline(never)]
     pub(super) fn asked_word(&self, model: &str, phase: Phase) -> Option<(u32, super::ShadowRows)> {
-        let mut takers = self.takers(model, phase);
-        if takers.any(|(entry, _)| entry.canary.is_some()) {
+        let mut canary = false;
+        for (entry, _) in self.takers(model, phase) {
+            if entry.binding.single_shadow().is_some() {
+                return Some(Self::SHADOW_BY_REQUEST);
+            }
+            canary |= entry.canary.is_some();
+        }
+        if canary {
             return Some(Self::SECOND_BY_REQUEST);
         }
         self.names_by_request(model, phase)
