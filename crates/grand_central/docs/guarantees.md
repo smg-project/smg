@@ -716,8 +716,16 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Not built: a dry run of an audit.
   `DRY_RUN` checks a spec as an enforce's.
 
-- A pair's audit counts nothing through a served controller, which asks no pair side's shadow.
-  Zeros there are no agreement.
+- A pair's audit counts each side beside the pair's first decision through a served controller.
+  A decode call's decode decided again and an encode request's first decision ask no shadow there yet.
+  Their zeros are no agreement.
+
+- A pair that a controller answers ahead of the pair's decision counts no side.
+  That is a pair with a list that holds no worker, or none that its gateway dials.
+  It is also one whose wire modes or subset hint leave it none of those workers.
+
+- A served pair whose workers its gateway vetoes is decided by its profiles.
+  Where they shed it, each side is counted as `skipped`.
 
 ### An audit under a file
 

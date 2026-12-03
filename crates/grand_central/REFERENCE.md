@@ -193,7 +193,9 @@ So do the reads of a host that keeps worker objects, and the worker jobs of a ho
   The stock controller says both: its clients' frames state the two facts.
   An SMG gateway says both, with its priority scheduler on or off.
 
-- A pair's shadows beside a side its sessions rule or its picker's assignment places, and through a served controller.
+- A pair's shadows beside a side its sessions rule or its picker's assignment places.
+  Through a served controller, a pair's shadows at an encode request's first decision and at a decode call's decode decided again.
+  A served controller asks each side's shadow at a pair's first decision, and counts it behind the filing of the pair's leases.
 
 - An admission that is on in the standalone service, `mode: enforce` in an SMG gateway, and an admission's rate limit.
   A document lists its admissions under `admissions`, and a binding names one: `admission: NAME`.
