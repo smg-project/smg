@@ -182,7 +182,7 @@ is a later step).
   in its place with it as `Dropped { Wrapper }`, nothing counted, and the text around it is
   kept. For that the engine holds the ignored terminal in the stay's run until the next piece,
   which places it as it places any held terminal, one at a time where several come in a row
-  with nothing undecided before them;
+  with nothing else held before them;
   without the terminal right before it the closer is text, as above, and so it is where the
   request shows the closer (`Format::without_calls`). Such a table has no start row, which
   would enter its first state afresh past a terminal held.

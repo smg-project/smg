@@ -1451,19 +1451,15 @@ impl Engine {
             })
     }
 
-    /// A run the stay holds of ignored terminals alone, nothing undecided before them, is
-    /// dropped now, in its place, as the stay would drop it: the separator that closers are
-    /// dropped behind is about to be held, and only the last one stands before a closer, so a
-    /// run of them holds one at a time.
+    /// A lone ignored terminal the stay holds, nothing undecided before it, is dropped now, in
+    /// its place, as the stay would drop it: the separator that closers are dropped behind is
+    /// about to be held, and only the last one stands before a closer, so a run of separators
+    /// holds one at a time. Behind anything else the run is held as it was, and the test looks
+    /// at the run's one slot, never along it, so a long run costs no walk per separator.
     #[cold]
     #[inline(never)]
     fn drop_held_terminals(&mut self, out: &mut Events) {
-        if self
-            .stay
-            .held
-            .iter()
-            .all(|held| matches!(held, Held::Ignored(_)))
-        {
+        if matches!(self.stay.held.as_slice(), [Held::Ignored(_)]) {
             self.end_stay(out);
         }
     }
