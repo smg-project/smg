@@ -719,10 +719,11 @@ fn row_name(policies: &PolicyRegistry, side: Option<RowSide>, label: &'static st
 /// of the request's blocks a placement states its worker holds
 /// ([`Placement::overlap`]), a miss as zero. `blocks` of `of` are that
 /// statement's two numbers. One that states nothing, `of` at zero, observes
-/// nothing.
+/// nothing. It is observed under the selection [`BY_ENGINE`]: no selection
+/// policy of the gateway decided it.
 fn observe_match_ratio(blocks: u16, of: u16) {
     if of != 0 {
-        Metrics::record_cache_aware_match_ratio(f64::from(blocks) / f64::from(of));
+        Metrics::record_cache_aware_match_ratio(BY_ENGINE, f64::from(blocks) / f64::from(of));
     }
 }
 
@@ -11253,11 +11254,11 @@ pub(crate) mod tests {
             let (went_back, cache_aware) = observed(cache_aware, inputs);
             assert!(went_back, "the prompt's next request goes to its worker");
             for series in [
-                "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-                "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-                "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-                "smg_cache_aware_match_ratio_sum 1",
-                "smg_cache_aware_match_ratio_count 2",
+                "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+                "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+                "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+                "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+                "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
             ] {
                 assert!(
                     cache_aware.iter().any(|line| line == series),
@@ -11339,11 +11340,11 @@ pub(crate) mod tests {
         let (went_back, both) = observed("cache_aware", "cache_aware");
         assert!(went_back, "the prompt's next pair goes to its prefill");
         for series in [
-            "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-            "smg_cache_aware_match_ratio_sum 1",
-            "smg_cache_aware_match_ratio_count 2",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+            "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+            "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
         ] {
             assert!(
                 both.iter().any(|line| line == series),

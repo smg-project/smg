@@ -555,16 +555,18 @@ fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
         .build_recorder();
     let handle = recorder.handle();
     metrics::with_local_recorder(&recorder, || {
-        Metrics::record_worker_cache_aware_policy_branch("tree_match");
-        Metrics::record_worker_cache_aware_policy_branch("tree_match");
-        Metrics::record_worker_cache_aware_policy_branch("spill");
-        Metrics::record_cache_aware_match_ratio(0.0);
-        Metrics::record_cache_aware_match_ratio(0.75);
+        Metrics::record_worker_cache_aware_policy_branch("cache-aware-default", "tree_match");
+        Metrics::record_worker_cache_aware_policy_branch("cache-aware-default", "tree_match");
+        Metrics::record_worker_cache_aware_policy_branch("cache-aware-default", "spill");
+        Metrics::record_cache_aware_match_ratio("cache-aware-default", 0.0);
+        Metrics::record_cache_aware_match_ratio("cache-aware-default", 0.75);
     });
     let rendered = handle.render();
 
     for (branch, value) in [("tree_match", "2"), ("spill", "1")] {
-        let series = format!("smg_cache_aware_policy_branch_total{{branch=\"{branch}\"}} {value}");
+        let series = format!(
+            "smg_cache_aware_policy_branch_total{{selection=\"cache-aware-default\",branch=\"{branch}\"}} {value}"
+        );
         assert!(
             rendered.lines().any(|l| l == series),
             "{series} missing; rendered:\n{rendered}"
@@ -577,7 +579,9 @@ fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
         ("1", "2"),
         ("+Inf", "2"),
     ] {
-        let series = format!("smg_cache_aware_match_ratio_bucket{{le=\"{le}\"}} {count}");
+        let series = format!(
+            "smg_cache_aware_match_ratio_bucket{{selection=\"cache-aware-default\",le=\"{le}\"}} {count}"
+        );
         assert!(
             rendered.lines().any(|l| l == series),
             "{series} missing; rendered:\n{rendered}"
@@ -586,7 +590,7 @@ fn cache_aware_decision_metrics_render_counter_and_bucketed_histogram() {
     assert!(
         rendered
             .lines()
-            .any(|l| l == "smg_cache_aware_match_ratio_count 2"),
+            .any(|l| l == "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 2"),
         "histogram count missing; rendered:\n{rendered}"
     );
     assert!(
@@ -623,6 +627,7 @@ fn first_token_and_per_output_token_families_render_on_their_own_edges() {
             input_tokens: Some(10),
             cached_tokens: None,
             output_tokens: 3,
+            selection: None,
         });
     });
     let rendered = handle.render();
@@ -671,6 +676,62 @@ fn first_token_and_per_output_token_families_render_on_their_own_edges() {
     }
 }
 
+/// A streamed answer from a cache-aware pick files its first token under
+/// the pick's class too, on the first-token edges (a 120 ms first token
+/// under 150 ms); an answer with no first token, or from no such pick,
+/// files nothing there.
+#[test]
+fn a_streamed_answer_files_its_first_token_under_its_picks_class() {
+    let mut builder = PrometheusBuilder::new();
+    for (matcher, buckets) in histogram_bucket_overrides(None) {
+        builder = builder
+            .set_buckets_for_metric(matcher, &buckets)
+            .expect("bucket override");
+    }
+    let recorder = builder.build_recorder();
+    let handle = recorder.handle();
+    let class = PickClass {
+        selection: "cache-aware-default",
+        outcome: "deepest_holder",
+    };
+    let answer = |ttft: Option<Duration>, selection| StreamingMetricsParams {
+        router_type: metrics_labels::ROUTER_GRPC,
+        backend_type: metrics_labels::BACKEND_REGULAR,
+        model_id: "m1",
+        endpoint: metrics_labels::ENDPOINT_CHAT,
+        ttft,
+        dispatch_wait: None,
+        dispatch_wait_after_body: None,
+        generation_duration: Duration::from_millis(156),
+        input_tokens: Some(10),
+        cached_tokens: None,
+        output_tokens: 3,
+        selection,
+    };
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::record_streaming_metrics(answer(Some(Duration::from_millis(120)), Some(class)));
+        Metrics::record_streaming_metrics(answer(None, Some(class)));
+        Metrics::record_streaming_metrics(answer(Some(Duration::from_millis(120)), None));
+    });
+    let rendered = handle.render();
+    let labels = "model=\"m1\",selection=\"cache-aware-default\",outcome=\"deepest_holder\"";
+    for series in [
+        format!("{SELECTION_TIME_TO_FIRST_TOKEN_SECONDS}_bucket{{{labels},le=\"0.1\"}} 0"),
+        format!("{SELECTION_TIME_TO_FIRST_TOKEN_SECONDS}_bucket{{{labels},le=\"0.15\"}} 1"),
+        format!("{SELECTION_TIME_TO_FIRST_TOKEN_SECONDS}_count{{{labels}}} 1"),
+    ] {
+        assert!(
+            rendered.lines().any(|l| l == series),
+            "{series} missing; rendered:\n{rendered}"
+        );
+    }
+    let filed = rendered
+        .lines()
+        .filter(|l| l.starts_with(&format!("{SELECTION_TIME_TO_FIRST_TOKEN_SECONDS}_count")))
+        .count();
+    assert_eq!(filed, 1, "{rendered}");
+}
+
 /// The dispatch wait renders as a histogram on the request-duration edges
 /// once the buckets are registered the way `start_prometheus` does. Its name
 /// ends in `_wait_seconds`, which no suffix matcher covers: without its own
@@ -699,6 +760,7 @@ fn the_dispatch_wait_renders_on_the_request_duration_edges() {
             input_tokens: Some(10),
             cached_tokens: None,
             output_tokens: 3,
+            selection: None,
         });
     });
     let rendered = handle.render();
@@ -750,6 +812,7 @@ fn the_dispatch_wait_after_body_renders_on_the_dispatch_wait_edges() {
             input_tokens: Some(10),
             cached_tokens: None,
             output_tokens: 3,
+            selection: None,
         });
     });
     let rendered = handle.render();
@@ -1264,6 +1327,7 @@ fn router_stream_families_name_the_attempt_anchor() {
             input_tokens: None,
             cached_tokens: None,
             output_tokens: 2,
+            selection: None,
         });
     });
     let help = |family: &str| -> String {
@@ -1324,6 +1388,7 @@ fn the_dispatch_wait_help_names_its_clock_its_answers_and_its_sum_with_the_ttft(
             input_tokens: None,
             cached_tokens: None,
             output_tokens: 2,
+            selection: None,
         });
     });
     let help = rendered
@@ -1367,6 +1432,7 @@ fn the_dispatch_wait_after_body_help_names_what_it_takes_off_and_what_each_famil
             input_tokens: None,
             cached_tokens: None,
             output_tokens: 2,
+            selection: None,
         });
     });
     let family = DISPATCH_WAIT_AFTER_BODY_SECONDS;
@@ -1413,6 +1479,7 @@ fn the_dispatch_wait_after_body_is_recorded_beside_the_dispatch_wait() {
                 input_tokens: Some(4),
                 cached_tokens: None,
                 output_tokens: 2,
+                selection: None,
             });
         }
     };
@@ -1472,6 +1539,7 @@ fn the_dispatch_wait_is_recorded_whenever_an_answer_carries_one() {
             input_tokens: Some(4),
             cached_tokens: None,
             output_tokens: 2,
+            selection: None,
         });
     };
     let (rendered, ()) = with_test_recorder(|| {
@@ -1688,6 +1756,7 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
                 input_tokens,
                 cached_tokens: input_tokens.map(|input| input / 10),
                 output_tokens,
+                selection: None,
             });
         }
         Metrics::record_streaming_metrics(StreamingMetricsParams {
@@ -1702,6 +1771,7 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
             input_tokens: None,
             cached_tokens: None,
             output_tokens: 1,
+            selection: None,
         });
     };
     let built = render_with_recorder(records);
@@ -1744,6 +1814,69 @@ fn the_stream_timing_set_renders_the_same_through_kept_handles() {
         "model=\"m2\",endpoint=\"generate\",token_type=\"cached\"",
     ] {
         assert!(!kept.contains(absent), "unexpected {absent} in:\n{kept}");
+    }
+}
+
+/// The selection series render the same through the kept handles a
+/// process with an installed recorder uses as through handles built for
+/// each record: the first-token family by class and model, the decisions
+/// by class, and the branch and match-ratio series by selection policy.
+#[test]
+fn the_selection_series_render_the_same_through_kept_handles() {
+    let deepest = PickClass {
+        selection: "cache-aware-default",
+        outcome: "deepest_holder",
+    };
+    let miss = PickClass {
+        selection: "cache-aware-default",
+        outcome: "miss",
+    };
+    let records = || {
+        for (model_id, class, ttft_ms) in
+            [("m1", deepest, 40), ("m1", deepest, 60), ("m2", miss, 90)]
+        {
+            Metrics::record_streaming_metrics(StreamingMetricsParams {
+                router_type: metrics_labels::ROUTER_GRPC,
+                backend_type: metrics_labels::BACKEND_REGULAR,
+                model_id,
+                endpoint: metrics_labels::ENDPOINT_CHAT,
+                ttft: Some(Duration::from_millis(ttft_ms)),
+                dispatch_wait: None,
+                dispatch_wait_after_body: None,
+                generation_duration: Duration::from_millis(100),
+                input_tokens: None,
+                cached_tokens: None,
+                output_tokens: 1,
+                selection: Some(class),
+            });
+        }
+        Metrics::record_selection_decision(deepest);
+        Metrics::record_selection_decision(deepest);
+        Metrics::record_selection_decision(miss);
+        Metrics::record_worker_cache_aware_policy_branch("cache-aware-default", "event_hit");
+        Metrics::record_cache_aware_match_ratio("cache-aware-default", 1.0);
+        Metrics::record_cache_aware_match_ratio("engine", 0.5);
+    };
+    let built = render_with_recorder(records);
+    let kept = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        records();
+        handles::reset();
+    });
+    assert_eq!(sorted_series(&kept), sorted_series(&built));
+    for expected in [
+        "smg_selection_time_to_first_token_seconds_count{model=\"m1\",selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 2",
+        "smg_selection_time_to_first_token_seconds_count{model=\"m2\",selection=\"cache-aware-default\",outcome=\"miss\"} 1",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 2",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"event_hit\"} 1",
+        "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 1",
+        "smg_cache_aware_match_ratio_count{selection=\"engine\"} 1",
+    ] {
+        assert!(
+            kept.lines().any(|line| line == expected),
+            "missing {expected} in:\n{kept}"
+        );
     }
 }
 
@@ -1837,6 +1970,7 @@ fn time_per_router_record() {
             input_tokens: Some(128),
             cached_tokens: Some(64),
             output_tokens: 128,
+            selection: None,
         });
         duration();
     };
@@ -1959,15 +2093,15 @@ fn the_per_request_records_render_the_same_through_kept_handles() {
             "m2",
             "random",
         );
-        Metrics::record_worker_cache_aware_policy_branch("tree_match");
-        Metrics::record_worker_cache_aware_policy_branch("tree_match");
-        Metrics::record_worker_cache_aware_policy_branch("spill");
+        Metrics::record_worker_cache_aware_policy_branch("cache-aware-default", "tree_match");
+        Metrics::record_worker_cache_aware_policy_branch("cache-aware-default", "tree_match");
+        Metrics::record_worker_cache_aware_policy_branch("cache-aware-default", "spill");
         Metrics::record_worker_manual_policy_branch("occupied_hit");
         Metrics::record_worker_manual_policy_branch("occupied_hit");
         Metrics::record_worker_consistent_hashing_policy_branch("routing_key_hit");
         Metrics::record_worker_prefix_hash_policy_branch("ring_hit");
-        Metrics::record_cache_aware_match_ratio(0.25);
-        Metrics::record_cache_aware_match_ratio(0.75);
+        Metrics::record_cache_aware_match_ratio("cache-aware-default", 0.25);
+        Metrics::record_cache_aware_match_ratio("cache-aware-default", 0.75);
         Metrics::record_kv_index_lookup("chain", 0.000_002);
         Metrics::record_kv_index_lookup("chain", 0.000_004);
         Metrics::record_kv_index_lookup("reference", 0.000_008);
@@ -2007,12 +2141,12 @@ fn the_per_request_records_render_the_same_through_kept_handles() {
     for expected in [
         "smg_worker_selection_total{worker_type=\"regular\",connection_mode=\"grpc\",model=\"m1\",policy=\"cache_aware\"} 2",
         "smg_worker_selection_total{worker_type=\"prefill\",connection_mode=\"grpc\",model=\"m2\",policy=\"random\"} 1",
-        "smg_cache_aware_policy_branch_total{branch=\"tree_match\"} 2",
-        "smg_cache_aware_policy_branch_total{branch=\"spill\"} 1",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"tree_match\"} 2",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"spill\"} 1",
         "smg_manual_policy_branch_total{branch=\"occupied_hit\"} 2",
         "smg_consistent_hashing_policy_branch_total{branch=\"routing_key_hit\"} 1",
         "smg_prefix_hash_policy_branch_total{branch=\"ring_hit\"} 1",
-        "smg_cache_aware_match_ratio_count 2",
+        "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 2",
         "smg_kv_index_lookup_seconds_count{index=\"chain\"} 2",
         "smg_kv_index_lookup_seconds_count{index=\"reference\"} 1",
         "smg_kv_index_lookup_seconds_sum{index=\"reference\"} 0.000008",
@@ -2053,8 +2187,11 @@ fn time_per_request_records() {
                     "m1",
                     "cache_aware",
                 );
-                Metrics::record_worker_cache_aware_policy_branch("tree_match");
-                Metrics::record_cache_aware_match_ratio(0.5);
+                Metrics::record_worker_cache_aware_policy_branch(
+                    "cache-aware-default",
+                    "tree_match",
+                );
+                Metrics::record_cache_aware_match_ratio("cache-aware-default", 0.5);
                 Metrics::record_request_body_path("buffered", "single_worker");
                 Metrics::record_request_buffers_released_early(300);
                 WorkerMetrics::record_worker_cb_outcome(&breaker, "success");

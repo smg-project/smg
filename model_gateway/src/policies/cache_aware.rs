@@ -128,6 +128,7 @@ use super::{
     },
     normalize_model_key,
     prefix_hash::CHARS_PER_TOKEN,
+    selection_tag::{self, PickClass},
     utils::PeriodicTask,
     CacheAwareConfig, CacheNamespace, LeastLoadPolicy, LoadBalancingPolicy, NamedList,
     SelectWorkerInfo, WorkerRole,
@@ -2632,6 +2633,10 @@ impl CacheAwarePolicy {
                 cap: cap.filter(|_| wants_all),
             }
         };
+        // Only an uncapped `All` reads each holder's own depth: under any
+        // other gather a worker read at no overlap may still hold a shorter
+        // prefix than the deepest.
+        let every_holder_read = matches!(gather, Gather::All { cap: None });
         let candidates = Self::overlap_candidates_for_hashes(
             workers,
             &content_hashes,
@@ -2681,15 +2686,24 @@ impl CacheAwarePolicy {
                 .find(|candidate| candidate.idx == idx)
                 .map_or(0.0, |candidate| candidate.raw_score)
         };
+        let selection = self.selection.name();
         let observe = |overlap: f64| {
-            Metrics::record_cache_aware_match_ratio(overlap / request_blocks);
+            Metrics::record_cache_aware_match_ratio(selection, overlap / request_blocks);
+        };
+        // The pick's class against the deepest holder the decision read, by
+        // the index's own view: a prediction of the selection's accounting
+        // that a worker will hold more is not counted as held.
+        let note = |idx: usize| {
+            let outcome = selection_tag::outcome(overlap_of(idx), best_overlap, every_holder_read);
+            self.note_pick(info, &workers[idx], outcome);
         };
         let thin_overlap = best_overlap / request_blocks <= f64::from(self.config.cache_threshold)
             || (best_overlap <= WARMUP_MISS_BLOCKS && best_overlap * 2.0 < request_blocks);
         if thin_overlap {
             if let Some(idx) = self.warmup_slice(workers, &table, indexer, info, avg_load) {
-                Metrics::record_worker_cache_aware_policy_branch("warmup_slice");
+                Metrics::record_worker_cache_aware_policy_branch(selection, "warmup_slice");
                 observe(overlap_of(idx));
+                note(idx);
                 debug!(
                     worker = workers[idx].redacted_url(),
                     branch = "warmup_slice",
@@ -2706,8 +2720,9 @@ impl CacheAwarePolicy {
             &candidates,
             best_overlap / request_blocks,
         ) {
-            Metrics::record_worker_cache_aware_policy_branch("warmup_divert");
+            Metrics::record_worker_cache_aware_policy_branch(selection, "warmup_divert");
             observe(overlap_of(idx));
+            note(idx);
             debug!(
                 worker = workers[idx].redacted_url(),
                 branch = "warmup_divert",
@@ -2739,8 +2754,9 @@ impl CacheAwarePolicy {
         } else {
             "event_spill"
         };
-        Metrics::record_worker_cache_aware_policy_branch(branch);
+        Metrics::record_worker_cache_aware_policy_branch(selection, branch);
         observe(overlap);
+        note(idx);
         debug!(
             worker = workers[idx].redacted_url(),
             branch,
@@ -3101,6 +3117,50 @@ impl CacheAwarePolicy {
         candidates.last().map(|c| c.idx)
     }
 
+    /// Note a prefill or single-worker pick of a tree or event decision: its
+    /// class is counted and becomes the request's selection tag. A decode
+    /// pick follows its prefill and notes nothing.
+    fn note_pick(&self, info: &SelectWorkerInfo, worker: &Arc<dyn Worker>, outcome: &'static str) {
+        if info.role == WorkerRole::Decode {
+            return;
+        }
+        let class = PickClass {
+            selection: self.selection.name(),
+            outcome,
+        };
+        Metrics::record_selection_decision(class);
+        selection_tag::note(worker, class);
+    }
+
+    /// [`Self::note_pick`] for a tree decision. The tree names the tenants of
+    /// the deepest match alone, so a pick outside them reads no depth of its
+    /// own.
+    fn note_tree_pick(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        selected: Option<usize>,
+        matched_units: usize,
+        matched_tenants: &[TenantId],
+        info: &SelectWorkerInfo,
+    ) {
+        let Some(idx) = selected else {
+            return;
+        };
+        let deepest = if matched_tenants.is_empty() {
+            0.0
+        } else {
+            matched_units as f64
+        };
+        let url = workers[idx].url();
+        let holds = matched_tenants.iter().any(|tenant| tenant.as_ref() == url);
+        let held = if holds { deepest } else { 0.0 };
+        self.note_pick(
+            info,
+            &workers[idx],
+            selection_tag::outcome(held, deepest, false),
+        );
+    }
+
     /// One decision per tree-routed request: the branch counter and match
     /// ratio histogram always, the debug line when enabled. `selected_url ==
     /// None` means the caller fell back to `fallback_url` (first healthy).
@@ -3135,8 +3195,9 @@ impl CacheAwarePolicy {
                 }
             }
         };
-        Metrics::record_worker_cache_aware_policy_branch(branch);
-        Metrics::record_cache_aware_match_ratio(histogram_ratio);
+        let selection = self.selection.name();
+        Metrics::record_worker_cache_aware_policy_branch(selection, branch);
+        Metrics::record_cache_aware_match_ratio(selection, histogram_ratio);
         // `credited_units` is what the served worker is expected to have
         // cached: the matched prefix only when it serves the request. On the
         // fallback and spill branches the match belongs to another tenant, so
@@ -3463,6 +3524,13 @@ impl CacheAwarePolicy {
             &result.matched_tenants,
             model_id,
         );
+        self.note_tree_pick(
+            workers,
+            selected_idx,
+            result.matched_token_count.saturating_sub(marker_len),
+            &result.matched_tenants,
+            info,
+        );
 
         let idx = selected_idx?;
         if let Some(node_hash) = path_hash {
@@ -3542,6 +3610,13 @@ impl CacheAwarePolicy {
             result.input_char_count.saturating_sub(marker_len),
             &result.matched_tenants,
             model_id,
+        );
+        self.note_tree_pick(
+            workers,
+            selected_idx,
+            result.matched_char_count.saturating_sub(marker_len),
+            &result.matched_tenants,
+            info,
         );
 
         let idx = selected_idx?;

@@ -198,6 +198,7 @@ fn dispatch() -> context::DispatchMetadata {
         model: "eof-test".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     }
 }
 
@@ -374,6 +375,7 @@ async fn streamed_generate(
         model: "eof-test".to_string(),
         expected_choices: choices,
         dispatch_wait: None,
+        selection: None,
     };
     let (tx, rx) = sse_channel();
     let result = if with_input_logprobs {

@@ -79,7 +79,7 @@ use crate::{
         cache_trace,
         metrics::{bool_to_static_str, metrics_labels, Metrics},
     },
-    policies::PolicyRegistry,
+    policies::{selection_tag, PolicyRegistry},
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
@@ -624,7 +624,9 @@ impl RequestPipeline {
             // Fresh worker selection per attempt; the retained plan is
             // re-stamped (engine ids, sampling defaults, the forced tool
             // call's shape, PD rooms) for the new workers. Buffered decode
-            // state from the failed attempt is reset.
+            // state from the failed attempt is reset. The reselection's pick
+            // is the one the attempt's stream is filed under, never the
+            // failed attempt's (reselect forgets that one first).
             self.stages
                 .worker_selection
                 .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)
@@ -711,18 +713,27 @@ impl RequestPipeline {
         retry_config: Option<&'a RetryConfig>,
     ) -> RunFuture<'a> {
         let requested = cache_trace::requested(ctx.input.headers.as_ref());
+        // Each run holds a slot for its cache-aware picks: an attempt's
+        // dispatch reads the class of the pick that chose its worker.
         if !cache_trace::enabled() && !requested {
-            return Box::pin(self.run_inner(ctx, metrics_endpoint, retry_config));
+            return Box::pin(selection_tag::scope(self.run_inner(
+                ctx,
+                metrics_endpoint,
+                retry_config,
+            )));
         }
         let root_id = helpers::middleware_request_id(ctx.input.tenant_request_meta.as_ref())
             .map(str::to_owned);
-        Box::pin(cache_trace::scope(requested, async move {
-            let result = self.run_inner(ctx, metrics_endpoint, retry_config).await;
-            if let Err(response) = &result {
-                cache_trace::failure(root_id.as_deref(), response.status().as_u16());
-            }
-            result
-        }))
+        Box::pin(selection_tag::scope(cache_trace::scope(
+            requested,
+            async move {
+                let result = self.run_inner(ctx, metrics_endpoint, retry_config).await;
+                if let Err(response) = &result {
+                    cache_trace::failure(root_id.as_deref(), response.status().as_u16());
+                }
+                result
+            },
+        )))
     }
 
     /// The run itself, as the future [`Self::run`] boxes: an `async move`

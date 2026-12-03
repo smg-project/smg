@@ -39,8 +39,8 @@ use crate::{
     middleware::{tenant_resolution::AcceptedAt, SHED_RETRY_AFTER_SECS},
     observability::metrics::{metrics_labels, Metrics},
     policies::{
-        hash_ring::HashRing, policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy,
-        PolicyRegistry, SelectWorkerInfo, Side, WorkerRole,
+        hash_ring::HashRing, policy_reads_hash_ring, selection_tag, CacheNamespace,
+        LoadBalancingPolicy, PolicyRegistry, SelectWorkerInfo, Side, WorkerRole,
     },
     routers::{
         common::{
@@ -959,6 +959,10 @@ impl WorkerSelectionStage {
         ctx: &mut DispatchContext,
         plan: &ExecutionPlan,
     ) -> Result<(), Response> {
+        // The failed attempt's pick is never the retry's: a reselection that
+        // notes no pick of its own (a policy that is not cache-aware, a
+        // placement) leaves its attempt untagged, even on the same worker.
+        selection_tag::clear();
         self.reselect_workers(ctx, plan).await.map_err(|refusal| {
             self.report_refusal(
                 "WorkerSelectionStage::reselect",
@@ -4310,7 +4314,11 @@ fn assign_prepared_encode_workers(
             overload_lifted,
             named: None,
         };
-        let Some(worker_idx) = policy.select_worker_bounded(&candidates, &info) else {
+        // An encoder never answers the prompt: its pick is never the
+        // request's selection tag.
+        let Some(worker_idx) =
+            selection_tag::kept(|| policy.select_worker_bounded(&candidates, &info))
+        else {
             // A concurrent status change made the remaining fan-out candidates unselectable;
             // discard provisional assignments and fall back to one encoder from the full pool.
             return assign_encode_workers(
@@ -4374,11 +4382,15 @@ fn assign_encode_workers(
                 overload_lifted,
                 named: None,
             };
-            let worker_idx = if bounded_ch {
-                policy.select_worker_bounded(encode_workers, &info)?
-            } else {
-                policy.select_worker(encode_workers, &info)?
-            };
+            // An encoder never answers the prompt: its pick is never the
+            // request's selection tag.
+            let worker_idx = selection_tag::kept(|| {
+                if bounded_ch {
+                    policy.select_worker_bounded(encode_workers, &info)
+                } else {
+                    policy.select_worker(encode_workers, &info)
+                }
+            })?;
             let worker = encode_workers[worker_idx].clone();
             Metrics::record_worker_selection(
                 metrics_labels::WORKER_ENCODE,
@@ -4781,6 +4793,10 @@ mod callers;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/pair_callers.rs"]
 mod pair_callers;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/worker_selection/selection_tags.rs"]
+mod selection_tags;
 
 #[cfg(test)]
 mod tests {
@@ -19292,6 +19308,7 @@ mod tests {
             model: "m".to_string(),
             created: 0,
             weight_version: None,
+            selection: None,
         });
         ctx
     }
