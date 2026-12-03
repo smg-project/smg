@@ -1185,9 +1185,9 @@ impl Engine {
         // began in it: a tag begun in an earlier piece has every byte so far held.
         let mut plain = 0;
         let mut began: Option<usize> = None;
-        // How far this piece was looked at for prose before a closing tag, and whether prose
-        // was found: each byte is looked at once, however many tags follow it in the piece.
-        let mut scanned = 0;
+        // Whether prose was found in the run of this piece before a closing tag: once it is,
+        // no later tag of the piece asks again, and a run with none is handed on with the stray
+        // tag after it, so each byte is looked at once, however many tags follow it.
         let mut prose = false;
         for (at, c) in text.char_indices() {
             let spells = match self.stay.tag.as_mut() {
@@ -1236,14 +1236,11 @@ impl Engine {
                 // model wrote it: begun in this piece it stays in the run it stands in, begun
                 // in an earlier one the bytes held go on as text.
                 let before = here.unwrap_or(plain);
-                // The run since `plain` is the stay's prose once a byte of it is not
-                // whitespace; the bytes up to `scanned` were looked at already.
-                let from = scanned.max(plain);
-                if !self.stay.begun && !prose && from < before {
+                // The run since `plain` is the stay's prose once a byte of it is not whitespace.
+                if !self.stay.begun && !prose && plain < before {
                     #[cfg(test)]
-                    PROSE_ASKED.with(|asked| asked.set(asked.get() + before - from));
-                    prose = text[from..before].contains(|c: char| !c.is_whitespace());
-                    scanned = before;
+                    PROSE_ASKED.with(|asked| asked.set(asked.get() + before - plain));
+                    prose = text[plain..before].contains(|c: char| !c.is_whitespace());
                 }
                 let in_prose = self.stay.begun || prose;
                 if in_prose {
