@@ -5666,6 +5666,16 @@ impl Plan {
             Self::Epd { .. } => !matches!(phase, Phase::Single),
         }
     }
+
+    /// Whether this plan has a side for the request a host's route makes
+    /// at `phase`: a single request under the single plan, a side of a
+    /// pair under a pair's ([`Self::pairs`]), an encode request under
+    /// `epd`. A lone request of a pair's phase, which a plan of one profile
+    /// decides, is no such request.
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn places(self, phase: Phase) -> bool {
+        self.pairs(phase) || matches!((self, phase), (Self::Single, Phase::Single))
+    }
 }
 
 /// The profile a binding resolves a phase to, by position; `None` when the

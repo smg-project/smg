@@ -779,6 +779,32 @@ impl Engine {
             })
     }
 
+    /// Whether a binding places the request a host's route makes of
+    /// `model` at `phase`: a binding that such a request can take states
+    /// a plan with a side for it
+    /// ([`Plan::places`](super::Plan::places)). False where no binding
+    /// names the model for the phase.
+    ///
+    /// The first binding such a request can take answers where its plan
+    /// has the side ([`Self::first_taker`]). Where it has none and the
+    /// document states a request field, the bindings behind it are asked
+    /// too ([`Self::takers`]): one may take a request that the first's
+    /// fields do not hold for, and no check of a document holds a model's
+    /// bindings to one plan at the single phase. A document that states
+    /// no request field is not walked: its first binding takes every
+    /// request.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn plan_places(&self, model: &str, phase: Phase) -> bool {
+        let Some(first) = self.first_taker(model, phase) else {
+            return false;
+        };
+        if first.binding.plan.places(phase) {
+            return true;
+        }
+        let mut takers = self.takers(model, phase);
+        self.matches_requests() && takers.any(|(entry, _)| entry.binding.plan.places(phase))
+    }
+
     /// What the decisions of `phase` for `model` read where no one binding
     /// answers for the model ([`Self::reads_for`]'s miss): the union over
     /// the bindings a request of the model can take ([`Self::takers`]),
