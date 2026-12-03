@@ -16,7 +16,7 @@ use crate::{
     },
     store::{
         pairing::{PairingDescriptor, LAYOUT_FACTS},
-        HealthPolicy, Overload, WorkerFacts, WorkerRow,
+        HealthPolicy, HttpVersion, Overload, WorkerFacts, WorkerRow,
     },
 };
 
@@ -81,6 +81,9 @@ fn cards(worker: &dyn Worker) -> (Vec<String>, Option<u32>) {
 /// and its KV connector are laid among them. So is the KV transfer engine
 /// id in force on the worker, and the policy its spec states for
 /// constrained decoding, under its label ([`ConstrainedDecoding::LABEL`]).
+///
+/// The HTTP version is the standing row's as well. The object holds the
+/// version its own host dials by, which is not what the worker answered.
 pub fn facts(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> WorkerFacts {
     reading(worker, standing).0
 }
@@ -144,6 +147,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
             window: context_window.unwrap_or(standing.demand_facts.window),
             ..standing.demand_facts
         },
+        http_version: standing.http_version,
     };
     (facts, context_window)
 }
@@ -265,6 +269,10 @@ fn window(checks: &HealthCheckConfig, standing: Option<u32>) -> Option<u32> {
 /// and the worker waits the default, and so does the row's context window
 /// where the worker states none. An add over no standing rank finds no row
 /// to keep any of them from.
+///
+/// The HTTP version is stated here and by no other reading: a registration
+/// dialed `built`, so it holds what the worker answered ([`answered`]). An
+/// update in place dials no worker and keeps the row's.
 #[cfg_attr(
     not(any(test, feature = "discovery")),
     expect(dead_code, reason = "the replica's own door reads a worker so")
@@ -285,10 +293,33 @@ pub(crate) fn stated(
                     window: context_window.unwrap_or(0),
                     ..facts.demand_facts
                 },
+                http_version: answered(built),
                 ..facts
             }
         }
-        Some(Over::Updated(_)) | None => facts,
+        Some(Over::Updated(_)) => facts,
+        None => WorkerFacts {
+            http_version: answered(built),
+            ..facts
+        },
+    }
+}
+
+/// The HTTP version the worker of `built` answered its registration, as a
+/// row states it. The registration's probes found it where the worker
+/// speaks HTTP on a clear-text URL: HTTP/2 by prior knowledge where that
+/// probe was answered, else HTTP/1.1. A worker on another wire states
+/// none, and neither does one under `https://`, where the handshake picks
+/// the version at each dial.
+fn answered(built: &dyn Worker) -> HttpVersion {
+    let metadata = built.metadata();
+    let spec = &metadata.spec;
+    if spec.connection_mode != ConnectionMode::Http || spec.url.starts_with("https://") {
+        HttpVersion::Unknown
+    } else if metadata.http2() {
+        HttpVersion::Http2
+    } else {
+        HttpVersion::Http11
     }
 }
 

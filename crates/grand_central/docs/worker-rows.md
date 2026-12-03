@@ -21,6 +21,7 @@ A registration states the row's facts. One that states a fact past its bound bel
 - A control call's row is weighed as the wire frames it.
 - A row that a job's step writes at the controller's door is weighed by the store's own measure (`WorkerFacts::weight`). Its numbers weigh 160 bytes, and each text it counts weighs its bytes and 5 more.
 - Such a row weighs 22 bytes more where its worker states a fact for a request's hard demands, and 3 more where it takes images. It weighs 11 more where its encode offer states anything. A priority other than zero weighs 7 more, and a drain window 7.
+- A row that states the HTTP version its worker answered weighs 3 bytes more.
 - Three texts are weighed twice: the URL, the runtime under a scrape interval, and the value of a `policy` label. The engine's address is a text of its own beside the URL.
 - A provider's row also weighs its maker's name and key.
 - That measure is never under the wire's weight, so a row within the bound fits a frame.

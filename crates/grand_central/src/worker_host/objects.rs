@@ -55,7 +55,8 @@ use super::{
     kv_tables::KvTables,
     membership_writer::RowRevision,
     object::{
-        builder, dial_address, dials_http, external, status, takes_default, thresholds, unchecked,
+        answers_http2, builder, dial_address, dials_http, external, status, takes_default,
+        thresholds, unchecked,
     },
     remainder::RowRemainder,
     steps::DISCOVERY,
@@ -657,9 +658,11 @@ impl<G: Generation> Objects<G> {
     /// `clients`, the host's own cache, when it is built: so a worker of
     /// another's list is dialed with the host's request timeout, its pooled
     /// connection's idle timeout and its private CAs, as a worker the host
-    /// registers is. A row states no pool and no HTTP version of its own:
-    /// its client is the cache's for the default pool, over HTTP/1.1 on a
-    /// clear-text URL.
+    /// registers is. A row states no pool of its own: its client is the
+    /// cache's for the default pool. On a clear-text URL that client speaks
+    /// HTTP/2 by prior knowledge where the row states that its worker
+    /// answered it ([`WorkerFacts::http_version`]) and the cache is built
+    /// for HTTP/2 upstreams, and HTTP/1.1 else.
     ///
     /// The cache carries what the host built it with. Where that holds a
     /// client certificate, every such worker is presented it: a host that
@@ -1373,12 +1376,15 @@ impl<G: Generation> Objects<G> {
         // The one cache the object's HTTP client comes from: the found
         // clients for a row the host's own discovery made, where the host
         // handed them, else the host's own where the row dials over HTTP. A
-        // row states no pool and no HTTP version of its own.
+        // row states no pool of its own. It states the HTTP version its
+        // worker answered, and a cache built for HTTP/2 upstreams dials by
+        // it: the host's own switch stands over the row's word.
         let found_clients = self.found_clients.as_ref().filter(|_| found);
         let host_clients = || self.http_clients.as_ref().filter(|_| dials_http(row));
         if let Some(clients) = found_clients.or_else(host_clients) {
-            match clients.get(&HttpPoolConfig::default(), false) {
-                Ok(client) => worker = worker.http_client(client),
+            let http2 = clients.upstream_http2() && answers_http2(row);
+            match clients.get(&HttpPoolConfig::default(), http2) {
+                Ok(client) => worker = worker.http_client(client).http2(http2),
                 Err(reason) if found_clients.is_some() => warn!(
                     worker = ?row.id,
                     reason,

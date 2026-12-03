@@ -9,8 +9,8 @@ use super::{found::facts, membership_writer::RowRevision, object::row_status};
 use crate::{
     engine::{demands::DemandFacts, view::WireModes},
     store::{
-        encoding::EncodeOffer, pairing::PairingDescriptor, HealthPolicy, Overload, Reachability,
-        Registrant, Signals, WorkerFacts, WorkerRow,
+        encoding::EncodeOffer, pairing::PairingDescriptor, HealthPolicy, HttpVersion, Overload,
+        Reachability, Registrant, Signals, WorkerFacts, WorkerRow,
     },
 };
 
@@ -18,8 +18,8 @@ use crate::{
 /// holder keeps one beside each object, and the two together state the row
 /// ([`Objects::row_of`](super::Objects::row_of)).
 ///
-/// Of the 24 facts a row states it holds 18 as stated and one bit of a
-/// nineteenth, the engine. Of the facts the object holds whole it keeps
+/// Of the 25 facts a row states it holds 19 as stated and one bit of a
+/// twentieth, the engine. Of the facts the object holds whole it keeps
 /// one, the models: the key, the role, the labels, the cache block size
 /// and the bootstrap port are the object's alone, and so is the status.
 ///
@@ -40,7 +40,7 @@ use crate::{
 /// decides nothing by a label of the row before, so the labels stand
 /// once, on the object.
 ///
-/// Eight facts stand twice, in a narrower form on the object and stated
+/// Nine facts stand twice, in a narrower form on the object and stated
 /// here; of the engine one bit stands here. The rank and the width share
 /// a line:
 ///
@@ -53,6 +53,7 @@ use crate::{
 /// | `health` | its checks in whole seconds, off where its host cannot dial the worker | a part of a second, and the policy of a row built with its checks off |
 /// | `overload` | the thresholds its host's monitor judges by, the row's own over the host's defaults, its own alone for an external row or while the host's document switches the defaults off, or none | which of them the row stated |
 /// | `drain_settle_secs` | the window in force | a window stated equal to the object's default, which reads back as none with no word of the row |
+/// | `http_version` | the version its host dials it by: HTTP/2 where the row states it and the host's own clients are built for HTTP/2 upstreams | what the worker answered where its host dials another way, and HTTP/1.1 apart from none found |
 ///
 /// Ten are not carried to the object: the incarnation, and the facts a
 /// decision or a collector reads of the row alone. Four of them have a
@@ -108,6 +109,8 @@ pub(crate) struct RowRemainder {
     pub signals: Signals,
     /// What the worker states for a request's hard demands.
     pub demand_facts: DemandFacts,
+    /// The HTTP version the worker answered its registration.
+    pub http_version: HttpVersion,
     /// The models as the row stated them, in its order: one id each, and
     /// no card.
     pub models: Box<[String]>,
@@ -151,6 +154,7 @@ impl RowRemainder {
             overload,
             drain_settle_secs,
             demand_facts,
+            http_version,
         } = facts;
         Self {
             standing: RowRevision {
@@ -177,6 +181,7 @@ impl RowRemainder {
             reachable_from: *reachable_from,
             signals: *signals,
             demand_facts: *demand_facts,
+            http_version: *http_version,
             models: models.as_slice().into(),
         }
     }
@@ -212,6 +217,7 @@ impl RowRemainder {
             reachable_from,
             signals,
             demand_facts,
+            http_version,
             // A read of a row states the models its object serves now.
             models: _,
         } = self;
@@ -249,6 +255,7 @@ impl RowRemainder {
                 overload: *overload,
                 drain_settle_secs: *drain_settle_secs,
                 demand_facts: *demand_facts,
+                http_version: *http_version,
             },
             status: row_status(worker.status()),
             revision: standing.revision,

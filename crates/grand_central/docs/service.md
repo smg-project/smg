@@ -252,6 +252,9 @@ The Slurm provider runs `squeue` and `scontrol`. The stock image holds neither c
 - A registration waits for a worker that is still starting as a gateway's does, under the gateway's three flags: `--worker-startup-timeout-secs`, `--worker-startup-delay` and `--worker-startup-check-interval`. With none of them it takes a gateway's defaults: no delay, 30 seconds between two probes, and a timeout of 1800 seconds.
 - A timeout or a check interval of 0 is refused at the start, under its flag. A delay of 0 probes a found worker at once.
 - A delay or a check interval over one year, 31,536,000 seconds, is refused at the start too, under its flag. A gateway takes such a value under the same flag: the controller differs from it there. The timeout keeps its range.
+- A registration finds the HTTP version of a worker whose address states `http://`. It probes HTTP/2 by prior knowledge beside HTTP/1.1, and the worker's row states what answered. No flag turns that probe off.
+- An address with no scheme is probed over HTTP/1.1 alone, beside gRPC: a gRPC server answers the HTTP/2 probe with a status of success. Such a worker's row states HTTP/1.1 where it speaks HTTP.
+- A registration's own reads of a worker follow the version its probe found. The object that stands for the worker's row is dialed over HTTP/1.1.
 - A found worker's row states the worker crate's default health checks.
 - A found gRPC worker's row asks for its engine's cache events where the policy spec in force at its write reads them. The spec is asked for the worker's first model, in the phase of the worker's role.
 - Behind a spec applied later, the leader's discovery states that word again for the rows it made. A row whose word moved is written once in place, with its id. Each replica then starts the worker's stream again: with its cache events, or with its load records alone.
@@ -339,7 +342,7 @@ A gateway you host can call the standalone service. Use the generated client or 
 - A worker of the list takes the gateway's own breaker settings, as a worker it registers does: `--cb-failure-threshold`, `--cb-success-threshold`, `--cb-timeout-duration-secs`, `--cb-window-duration-secs` and `--disable-circuit-breaker`. With none stated, 10 failures in a row open its breaker for 60 seconds.
 - The service keeps a breaker of its own for each worker, by [its own numbers](#what-each-call-does). No option of a gateway reaches that one, so two breakers judge one worker.
 - The gateway presents no client certificate to a worker of the list and calls it with no key. `--client-cert-path` and `--client-key-path` reach no such worker, and `--api-key` is no such worker's key.
-- A worker of the list on a clear-text URL is dialed over HTTP/1.1, also under `--upstream-http2`. The list states no HTTP version, and the gateway probes none.
+- Under `--upstream-http2`, a worker of the list on a clear-text URL is dialed over HTTP/2 where its row states that it answered HTTP/2. The gateway probes none. A row that states no HTTP/2 is dialed over HTTP/1.1: a control call's row, and one found by an address with no scheme.
 - It states its name as `<HOSTNAME>-<port>`, with its own listen port. With no `HOSTNAME`, or under port 0, the name is random.
 - Two gateways that state one name end each other's session in turn: `ABORTED`, "a newer session of this gateway took this one's place". Each gateway's retry warning then says that another gateway states its name, with the name as `gateway_id`.
 

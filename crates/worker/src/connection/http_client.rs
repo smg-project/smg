@@ -138,6 +138,12 @@ impl WorkerHttpClientCache {
         }
     }
 
+    /// Whether the host built this cache for HTTP/2 upstreams
+    /// ([`WorkerHttpClientSettings::upstream_http2`]).
+    pub fn upstream_http2(&self) -> bool {
+        self.settings.upstream_http2
+    }
+
     /// The shared client for a worker's effective pool config and HTTP
     /// version, rebuilt when no live worker holds it anymore.
     pub fn get(
